@@ -24,7 +24,7 @@ public static class EventStorage
         builder.AddStorageOptions();
         builder.AddQueryLimits();
         var provider = builder.Configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.Provider)}"];
-        var migration = provider is null ? EventMigrationState.Read(ResolveDataPath(builder)) : null;
+        var migration = provider is null ? ReadMigration(ResolveDataPath(builder)) : null;
         provider ??= migration?.Phase == EventMigrationPhase.CutOver ? StorageOptions.ClickHouseProvider : StorageOptions.EmbeddedProvider;
         if (provider.Equals(StorageOptions.ClickHouseProvider, StringComparison.OrdinalIgnoreCase))
         {
@@ -65,13 +65,28 @@ public static class EventStorage
     /// <summary>
     /// The embedded store, refusing segment rewrites (compaction, per-filter retention) while a migration to ClickHouse
     /// is copying segments: the migration snapshots and checkpoints segment files, so their set may only shrink then
-    /// (whole-segment retention, which it tolerates). Checked again right before each rewrite commits.
+    /// (whole-segment retention, which it tolerates). Checked again right before each rewrite commits. An unreadable
+    /// state file refuses them too.
     /// </summary>
     public static DuckDbEventStore OpenEmbedded(string dataPath)
     {
         var store = DuckDbEventStore.Open(dataPath);
-        store.RewritesAllowed = () => EventMigrationState.Read(dataPath) is not { Phase: EventMigrationPhase.Backfilling };
+        store.RewritesAllowed = () =>
+            !File.Exists(EventMigrationState.PathIn(dataPath)) || ReadMigration(dataPath) is { Phase: EventMigrationPhase.CutOver };
         return store;
+    }
+
+    // Unreadable: the server starts on the embedded store; StorageMigration logs why and the wizard shows it.
+    private static EventMigrationState? ReadMigration(string dataPath)
+    {
+        try
+        {
+            return EventMigrationState.Read(dataPath);
+        }
+        catch (Exception e) when (e is System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     // The schema is migrated when the store is first resolved, which the ingest writer does at startup. Selected by a

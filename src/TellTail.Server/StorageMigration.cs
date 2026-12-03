@@ -42,12 +42,14 @@ public sealed record MigrationTarget(string Host, int Port, bool Secure, string 
 /// <list type="bullet">
 /// <item>Copy: in the background, the segments sealed before the start, then those sealed since (after a write
 /// barrier, so none of their rows is still being dual-written). Restarted with the server unless paused; the pause
-/// is a marker file next to the state, so it survives restarts too.</item>
-/// <item>Cutover: needs the embedded store to itself, which this process has: it holds ingest writes
+/// is a marker file next to the state, so it survives restarts too. A pause takes effect once the segment in progress
+/// is checkpointed (shown as pausing until then).</item>
+/// <item>Cutover: first, with ingest flowing, copies what was sealed since and counts ClickHouse per day. Then it needs
+/// the embedded store to itself, which this process has: it holds ingest writes
 /// (<see cref="DualWriteStore.HoldWritesAsync"/>; requests wait in the ingest queue), seals the hot tables, copies
-/// what is left, verifies per segment and per day and records the switch. From then on new batches go to ClickHouse
-/// first; reads move to ClickHouse at the next start. Switching reads live would mean swapping every store and query
-/// service under running requests; a restart is simpler and safe.</item>
+/// what is left, verifies per segment and per day (recounting only days the new segments touch) and records the
+/// switch. From then on new batches go to ClickHouse first; reads move to ClickHouse at the next start. Switching
+/// reads live would mean swapping every store and query service under running requests; a restart is simpler and safe.</item>
 /// </list>
 /// </summary>
 public sealed partial class StorageMigration(
@@ -59,9 +61,19 @@ public sealed partial class StorageMigration(
     /// <summary>How long a connection check waits for ClickHouse.</summary>
     public static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>How long shutdown waits for an interrupted cutover to unwind (release ingest, report) once out of time.</summary>
+    private static readonly TimeSpan InterruptGrace = TimeSpan.FromSeconds(5);
+
+    private static readonly MigrationRefusal ShuttingDown =
+        new(StatusCodes.Status503ServiceUnavailable, "The server is shutting down; try again once it is back.");
+
     private readonly SemaphoreSlim _operations = new(1, 1);
     private readonly CancellationTokenSource _stopping = new();
     private volatile bool _stopRequested;
+    private volatile bool _shuttingDown;
+    private readonly Lock _requestsLock = new();
+    private int _requests;
+    private TaskCompletionSource _requestsDone = Done();
     private Task _copy = Task.CompletedTask;
     private string? _error;
     private string? _current;
@@ -80,38 +92,102 @@ public sealed partial class StorageMigration(
             {
                 return ReadState() is { } state && MigrationTarget.Of(state.ConnectionString) is var t ? $"{t.Host}:{t.Port}/{t.Database}" : null;
             }
-            catch (System.Text.Json.JsonException)
+            catch (Exception e) when (IsUnreadable(e))
             {
                 return null;
             }
         }
     }
 
+    /// <summary>For the admin: the state file exists but can't be used.</summary>
+    private static string StateUnreadable =>
+        $"The migration's state file ({EventMigrationState.FileName} in the data folder) can't be read. Restore it from a backup, " +
+        "or delete it and start over into an empty ClickHouse database. Until then the server stays on the embedded store.";
+
     private string PausedPath => Path.Combine(dataPath, PausedFileName);
 
     private bool Copying => !_copy.IsCompleted;
 
-    /// <summary>Resumes a migration in progress unless it was paused (in the background: startup doesn't wait for ClickHouse).</summary>
+    /// <summary>
+    /// Resumes a migration in progress unless it was paused (in the background: startup doesn't wait for ClickHouse).
+    /// An unreadable state file is logged and shown in the wizard; it doesn't stop the server.
+    /// </summary>
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        if (ReadState() is { Phase: EventMigrationPhase.Backfilling } && !File.Exists(PausedPath))
+        try
         {
-            LaunchCopy(null);
+            if (ReadState() is { Phase: EventMigrationPhase.Backfilling } && !File.Exists(PausedPath))
+            {
+                LaunchCopy(null);
+            }
+        }
+        catch (Exception e) when (IsUnreadable(e))
+        {
+            LogStateUnreadable(e, EventMigrationState.PathIn(dataPath));
         }
 
         return Task.CompletedTask;
     }
 
-    // The copy stops after the segment in progress (see StopCopyAsync); only if shutdown runs out of time is it cancelled.
+    /// <summary>
+    /// Lets admin requests in progress (a cutover) finish and be audited, and the copy's segment in progress. Only if
+    /// shutdown runs out of time are they cancelled: a cutover then reports, and is audited, within <see cref="InterruptGrace"/>.
+    /// </summary>
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _shuttingDown = true;
         _stopRequested = true;
         await using (cancellationToken.Register(_stopping.Cancel))
         {
+            Task requests;
+            lock (_requestsLock)
+            {
+                requests = _requestsDone.Task;
+            }
+
+            await requests.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await requests.WaitAsync(InterruptGrace).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
             await _copy.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
         await Stop();
+    }
+
+    /// <summary>
+    /// Runs an admin request's change and its audit entry; shutdown waits for both (see <see cref="StopAsync"/>).
+    /// </summary>
+    public async Task<T> RequestAsync<T>(Func<Task<T>> request)
+    {
+        lock (_requestsLock)
+        {
+            if (_requests++ == 0)
+            {
+                _requestsDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        try
+        {
+            return await request();
+        }
+        finally
+        {
+            lock (_requestsLock)
+            {
+                if (--_requests == 0)
+                {
+                    _requestsDone.TrySetResult();
+                }
+            }
+        }
+    }
+
+    private static TaskCompletionSource Done()
+    {
+        var done = new TaskCompletionSource();
+        done.SetResult();
+        return done;
     }
 
     // The host may dispose its services before stopping them (a failed start): stop the copy, keep the tokens usable.
@@ -189,7 +265,10 @@ public sealed partial class StorageMigration(
         return null;
     });
 
-    /// <summary>Stops copying (the segment being copied is redone on resume) and remembers that across restarts. Dual-writing goes on.</summary>
+    /// <summary>
+    /// Stops copying once the segment in progress is copied and checkpointed (until then the status says pausing), and
+    /// remembers that across restarts. Returns at once. Dual-writing goes on.
+    /// </summary>
     public Task<MigrationRefusal?> PauseAsync() => ExclusiveAsync(async () =>
     {
         if (ReadState() is not { Phase: EventMigrationPhase.Backfilling })
@@ -198,7 +277,7 @@ public sealed partial class StorageMigration(
         }
 
         await File.WriteAllTextAsync(PausedPath, "", CancellationToken.None);
-        await StopCopyAsync();
+        _stopRequested = true;
         return null;
     });
 
@@ -212,7 +291,7 @@ public sealed partial class StorageMigration(
 
         if (Copying)
         {
-            return null;
+            return _stopRequested ? Conflict("Still pausing: the segment being copied finishes first. Resume once it says paused.") : null;
         }
 
         var (ok, message) = await ProbeAsync(state.ConnectionString, requireEmpty: false, cancellationToken);
@@ -233,8 +312,9 @@ public sealed partial class StorageMigration(
     });
 
     /// <summary>
-    /// Holds ingest writes, seals, copies the rest, verifies and records the switch (see the class summary). Runs to
-    /// the end even if the caller goes away. The verification is kept for <see cref="GetStatusAsync"/>, passed or not.
+    /// Copies what was sealed since the copy, then holds ingest writes, seals, copies the rest, verifies and records the
+    /// switch (see the class summary). Runs to the end even if the caller goes away; only shutdown running out of time
+    /// interrupts it, before anything is switched. The verification is kept for <see cref="GetStatusAsync"/>, passed or not.
     /// </summary>
     public Task<MigrationRefusal?> CutOverAsync() => ExclusiveAsync(async () =>
     {
@@ -271,19 +351,30 @@ public sealed partial class StorageMigration(
         _stopRequested = false;
         _error = null;
         StartRun();
+        var progress = new SyncProgress(p => OnCopied(p, pausable: false));
         try
         {
+            // Outside the hold, so it only covers what is sealed from here on (see CopyAsync for the barrier).
+            var sealedSince = await ListSegmentsAsync(cancellationToken);
+            using (await writes.HoldWritesAsync(cancellationToken))
+            {
+            }
+
+            var baseline = await migration.PrepareCutOverAsync(sealedSince, progress, cancellationToken);
+            TimeSpan held;
             using (await writes.HoldWritesAsync(cancellationToken))
             {
                 LogCutOverStarted();
-                var days = await migration.CutOverAsync(store, new SyncProgress(OnCopied), cancellationToken);
+                var holding = time.GetTimestamp();
+                var days = await migration.CutOverAsync(store, progress, cancellationToken, baseline);
                 writes.WriteClickHouseFirst();
                 _cutOverHere = true;
                 _verification = new MigrationVerification(true, time.GetUtcNow(), days, null);
+                held = time.GetElapsedTime(holding);
             }
 
             File.Delete(PausedPath);
-            LogCutOver();
+            LogCutOver(held);
             return null;
         }
         catch (VerificationFailedException e)
@@ -291,7 +382,14 @@ public sealed partial class StorageMigration(
             _verification = new MigrationVerification(false, time.GetUtcNow(), e.Days, e.Message);
             return Conflict($"{e.Message} Ingest has resumed; fix the cause and try again.");
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (OperationCanceledException e) when (cancellationToken.IsCancellationRequested)
+        {
+            // Shutdown ran out of time. The switch is recorded last, so nothing was switched.
+            LogCutOverInterrupted(e);
+            return new MigrationRefusal(
+                StatusCodes.Status503ServiceUnavailable, "The server shut down during the cutover; nothing was switched. Cut over again once it is back.");
+        }
+        catch (Exception e)
         {
             LogCutOverFailed(e);
             return new MigrationRefusal(
@@ -311,9 +409,9 @@ public sealed partial class StorageMigration(
         {
             state = ReadState();
         }
-        catch (System.Text.Json.JsonException)
+        catch (Exception e) when (IsUnreadable(e))
         {
-            return new MigrationStatus(MigrationPhases.Failed, null, null, null, null, [], "The migration's state file can't be read.", null, false);
+            return new MigrationStatus(MigrationPhases.Failed, null, null, null, null, [], StateUnreadable, null, false);
         }
 
         if (state is null)
@@ -335,7 +433,7 @@ public sealed partial class StorageMigration(
 
         var phase = state.Phase == EventMigrationPhase.CutOver ? MigrationPhases.CutOver
             : _cuttingOver ? MigrationPhases.CuttingOver
-            : Copying ? MigrationPhases.Copying
+            : Copying ? (_stopRequested ? MigrationPhases.Pausing : MigrationPhases.Copying)
             : File.Exists(PausedPath) ? MigrationPhases.Paused
             : _error is not null ? MigrationPhases.Failed
             : state.Snapshot.All(p => state.Copied.ContainsKey(p) || !File.Exists(Path.Combine(dataPath, p))) ? MigrationPhases.Ready
@@ -355,18 +453,42 @@ public sealed partial class StorageMigration(
 
     private EventMigrationState? ReadState() => EventMigrationState.Read(dataPath);
 
+    private static bool IsUnreadable(Exception e) => e is System.Text.Json.JsonException or IOException or UnauthorizedAccessException;
+
+    /// <summary>One change at a time. An unreadable state file and shutdown are refusals, so the endpoint audits them.</summary>
     private async Task<MigrationRefusal?> ExclusiveAsync(Func<Task<MigrationRefusal?>> operation)
     {
-        await _operations.WaitAsync(_stopping.Token);
         try
         {
-            return await operation();
+            await _operations.WaitAsync(_stopping.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return ShuttingDown;
+        }
+
+        try
+        {
+            return _shuttingDown ? ShuttingDown : await operation();
+        }
+        catch (System.Text.Json.JsonException e)
+        {
+            LogStateUnreadable(e, EventMigrationState.PathIn(dataPath));
+            return Conflict(StateUnreadable);
+        }
+        catch (OperationCanceledException e) when (_stopping.IsCancellationRequested)
+        {
+            LogInterrupted(e);
+            return ShuttingDown;
         }
         finally
         {
             _operations.Release();
         }
     }
+
+    private async Task<List<string>> ListSegmentsAsync(CancellationToken cancellationToken) =>
+        [.. (await store.ListSegmentsAsync(cancellationToken)).Concat(await store.ListSpanSegmentsAsync(cancellationToken)).OrderBy(s => s.MinTimestamp).Select(s => s.Path)];
 
     private async Task<(ClickHouseMigration? Migration, MigrationRefusal? Refusal)> OpenAsync(string? connectionString, CancellationToken cancellationToken)
     {
@@ -394,30 +516,19 @@ public sealed partial class StorageMigration(
         _copy = Task.Run(() => CopyAsync(opened, cancellationToken), CancellationToken.None);
     }
 
-    /// <summary>
-    /// Stops the copy once the segment in progress is copied and checkpointed. Cancelling mid-segment would leave its
-    /// insert running in ClickHouse, and an immediate resume could then store the same rows twice.
-    /// </summary>
-    private async Task StopCopyAsync()
-    {
-        _stopRequested = true;
-        await _copy.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-    }
-
     private async Task CopyAsync(ClickHouseMigration? opened, CancellationToken cancellationToken)
     {
         ClickHouseMigration? migration = opened;
         try
         {
             migration ??= await ClickHouseMigration.OpenAsync(dataPath, null, cancellationToken);
-            var progress = new SyncProgress(OnCopied);
+            var progress = new SyncProgress(p => OnCopied(p, pausable: true));
             await migration.BackfillAsync(progress, cancellationToken);
             ThrowIfStopRequested();
 
             // Segments sealed since the start may hold rows also dual-written. Waiting for the batch being written (a
             // barrier) means every row in the segments listed here has finished its dual-write, so none is stored twice.
-            var sealedSince = (await store.ListSegmentsAsync(cancellationToken)).Concat(await store.ListSpanSegmentsAsync(cancellationToken))
-                .OrderBy(s => s.MinTimestamp).Select(s => s.Path).ToList();
+            var sealedSince = await ListSegmentsAsync(cancellationToken);
             using (await writes.HoldWritesAsync(cancellationToken))
             {
             }
@@ -447,12 +558,16 @@ public sealed partial class StorageMigration(
         _current = null;
     }
 
-    // Reported after each segment's checkpoint: where a pause takes effect.
-    private void OnCopied(EventMigrationProgress progress)
+    // Reported after each segment's checkpoint: where a pause (or shutdown) stops the copy. Cancelling mid-segment would
+    // leave its inserts running in ClickHouse until the redo stops them. A cutover isn't paused.
+    private void OnCopied(EventMigrationProgress progress, bool pausable)
     {
         _runRows += progress.Rows;
         _current = progress.Path;
-        ThrowIfStopRequested();
+        if (pausable)
+        {
+            ThrowIfStopRequested();
+        }
     }
 
     private void ThrowIfStopRequested()
@@ -478,6 +593,7 @@ public sealed partial class StorageMigration(
             ClickHouseServerException { ErrorCode: 516 } => "ClickHouse refused the user name or password.",
             ClickHouseServerException { ErrorCode: 497 } => "The ClickHouse user lacks a permission the migration needs (error 497).",
             ClickHouseServerException server => $"ClickHouse returned error {server.ErrorCode}; its server log has the details.",
+            OperationCanceledException or TimeoutException => "ClickHouse didn't answer in time.",
             HttpRequestException when inner is System.Net.Sockets.SocketException socket => $"Couldn't connect ({socket.SocketErrorCode}).",
             HttpRequestException => "The server didn't answer as ClickHouse over HTTP(S). Check the port and the HTTPS setting.",
             IOException or UnauthorizedAccessException => e.Message,
@@ -494,11 +610,20 @@ public sealed partial class StorageMigration(
     [LoggerMessage(LogLevel.Warning, "ClickHouse migration: cutover started; ingest writes are held until it ends")]
     private partial void LogCutOverStarted();
 
-    [LoggerMessage(LogLevel.Warning, "ClickHouse migration: cut over. New events go to ClickHouse; restart the server to read from it")]
-    private partial void LogCutOver();
+    [LoggerMessage(LogLevel.Warning, "ClickHouse migration: cut over (ingest held for {Held}). New events go to ClickHouse; restart the server to read from it")]
+    private partial void LogCutOver(TimeSpan held);
 
     [LoggerMessage(LogLevel.Error, "ClickHouse migration: the cutover failed; nothing was switched")]
     private partial void LogCutOverFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Error, "ClickHouse migration: shutdown interrupted the cutover; nothing was switched")]
+    private partial void LogCutOverInterrupted(Exception exception);
+
+    [LoggerMessage(LogLevel.Warning, "ClickHouse migration: shutdown interrupted a change before it switched anything")]
+    private partial void LogInterrupted(Exception exception);
+
+    [LoggerMessage(LogLevel.Error, "ClickHouse migration: the state file {Path} can't be read; the server stays on the embedded store and the wizard shows the error")]
+    private partial void LogStateUnreadable(Exception exception, string path);
 
     /// <summary>Reports on the calling thread.</summary>
     private sealed class SyncProgress(Action<EventMigrationProgress> report) : IProgress<EventMigrationProgress>
@@ -514,6 +639,7 @@ public static class MigrationPhases
 {
     public const string None = "none";
     public const string Copying = "copying";
+    public const string Pausing = "pausing";
     public const string Paused = "paused";
     public const string Stopped = "stopped";
     public const string Failed = "failed";

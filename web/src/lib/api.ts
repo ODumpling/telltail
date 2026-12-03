@@ -510,6 +510,7 @@ export type ClickHouseConnection = {
 export type MigrationPhase =
   | 'none'
   | 'copying'
+  | 'pausing'
   | 'paused'
   | 'stopped'
   | 'failed'

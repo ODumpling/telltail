@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using TellTail.Core.Events;
 using TellTail.Data.Audit;
 using TellTail.Migration.Events;
@@ -171,6 +173,167 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'after the refusal'"));
     }
 
+    [Fact]
+    public async Task Pause_answers_at_once_and_takes_effect_after_the_segment_being_copied()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        await SealedSegmentsAsync(server, server.Services.GetRequiredService<DuckDbEventStore>());
+        await SlowCopiesAsync(database, seconds: 2);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        await WaitUntilAsync(ch, "SELECT count() FROM system.processes WHERE startsWith(query_id, 'telltail-migration:')", running => running > 0);
+
+        // Mid-segment: the answer doesn't wait for it.
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/pause", null, Ct)).StatusCode);
+        Assert.Equal(MigrationPhases.Pausing, (await StatusAsync(admin)).Status.Phase);
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsync($"{Api}/resume", null, Ct)).StatusCode);
+
+        var paused = await WaitForAsync(admin, MigrationPhases.Paused);
+        Assert.Equal(1, paused.Progress!.SegmentsDone);
+        Assert.Equal(0L, await CountAsync(ch, "SELECT count() FROM system.processes WHERE startsWith(query_id, 'telltail-migration:')"));
+
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/resume", null, Ct)).StatusCode);
+        Assert.Equal(3, (await WaitForAsync(admin, MigrationPhases.Ready)).Progress!.SegmentsDone);
+        Assert.Equal(4L, await CountAsync(ch, "SELECT uniqExact(id) FROM events"));
+        Assert.Equal(4L, await CountAsync(ch, "SELECT count() FROM events"));
+    }
+
+    [Fact]
+    public async Task Ingest_during_the_cutover_waits_for_it_and_is_stored_once_in_both_stores()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await SealedSegmentsAsync(server, store);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+
+        // Sealed since the copy (the cutover copies it before holding ingest), then rows left hot (copied while holding it).
+        await SlowCopiesAsync(database, seconds: 1.5);
+        await IngestAsync(server, "sealed since the copy", T0);
+        await store.SealAsync(Ct);
+        await IngestAsync(server, "hot", T0);
+
+        var cutover = admin.PostAsync($"{Api}/cutover", null, Ct);
+        var acknowledged = new List<string>();
+        var slowest = TimeSpan.Zero;
+        for (var i = 0; !cutover.IsCompleted; i++)
+        {
+            var sent = Stopwatch.StartNew();
+            (await PostEventAsync(server, $"during the cutover {i}", T0.AddDays(i % 3))).EnsureSuccessStatusCode();
+            acknowledged.Add($"during the cutover {i}");
+            slowest = TimeSpan.FromTicks(Math.Max(slowest.Ticks, sent.Elapsed.Ticks));
+        }
+
+        Assert.Equal(HttpStatusCode.NoContent, (await cutover).StatusCode);
+        Assert.True(slowest > TimeSpan.FromSeconds(1), $"No ingest request waited for the cutover (slowest {slowest}).");
+        var status = (await StatusAsync(admin)).Status;
+        Assert.Equal(MigrationPhases.CutOver, status.Phase);
+        Assert.All(status.Verification!.Days, d => Assert.Equal(d.Embedded, d.ClickHouse));
+
+        var embedded = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 1000 }, Ct);
+        foreach (var message in acknowledged)
+        {
+            Assert.Equal(1L, await CountAsync(ch, $"SELECT count() FROM events WHERE message = '{message}'"));
+            Assert.Single(embedded, e => e.Message == message);
+        }
+    }
+
+    [Fact]
+    public async Task After_the_cutover_a_batch_ClickHouse_can_not_take_fails_and_is_not_acknowledged()
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        using var proxy = new TcpProxy(connection.Host!, connection.Port!.Value);
+        connection = connection with { Host = "127.0.0.1", Port = proxy.Port };
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        await SealedSegmentsAsync(server, server.Services.GetRequiredService<DuckDbEventStore>());
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+        await WaitForAsync(admin, MigrationPhases.Ready);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+
+        proxy.Down();
+        Assert.Equal(HttpStatusCode.InternalServerError, (await PostEventAsync(server, "while ClickHouse is down", T0)).StatusCode);
+        var query = server.Services.GetRequiredService<IEventQuery>();
+        Assert.DoesNotContain(await query.SearchAsync(new EventSearch { Limit = 100 }, Ct), e => e.Message == "while ClickHouse is down");
+
+        // The client's retry, once ClickHouse is back.
+        proxy.Up();
+        (await PostEventAsync(server, "while ClickHouse is down", T0)).EnsureSuccessStatusCode();
+        Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'while ClickHouse is down'"));
+        Assert.Single(await query.SearchAsync(new EventSearch { Limit = 100 }, Ct), e => e.Message == "while ClickHouse is down");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Shutdown_lets_a_cutover_finish_or_interrupts_it_with_nothing_switched_and_audits_it(bool outOfTime)
+    {
+        var (connection, database) = Connection();
+        using var ch = clickHouse.Client(database);
+        Action<IServiceCollection> shutdown = s => s.Configure<HostOptions>(o => o.ShutdownTimeout = outOfTime ? TimeSpan.FromMilliseconds(300) : TimeSpan.FromSeconds(30));
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, services: shutdown))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            await SealedSegmentsAsync(server, server.Services.GetRequiredService<DuckDbEventStore>());
+            Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync(Api, connection, Ct)).StatusCode);
+            await WaitForAsync(admin, MigrationPhases.Ready);
+            await SlowCopiesAsync(database, seconds: 2);
+            await IngestAsync(server, "hot", T0);
+
+            // Stopped while the cutover copies the sealed hot rows, ingest held.
+            var cutover = admin.PostAsync($"{Api}/cutover", null, Ct);
+            await WaitUntilAsync(ch, "SELECT count() FROM system.processes WHERE startsWith(query_id, 'telltail-migration:')", running => running > 0);
+            await server.DisposeAsync();
+            await cutover.ContinueWith(_ => { }, Ct);
+        }
+
+        Assert.Equal(outOfTime ? EventMigrationPhase.Backfilling : EventMigrationPhase.CutOver, EventMigrationState.Read(_dataPath)!.Phase);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, new Dictionary<string, string> { ["Storage:Provider"] = "Embedded" }))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            var audit = await admin.GetStringAsync($"/api/audit?action={AuditActions.StorageCutOver}", Ct);
+            Assert.Contains(outOfTime ? "The server shut down during the cutover; nothing was switched." : "Verified and switched", audit);
+            if (outOfTime)
+            {
+                // Resumed with the server; then the cutover is redone (its interrupted insert stopped first).
+                await WaitForAsync(admin, MigrationPhases.Ready);
+                Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsync($"{Api}/cutover", null, Ct)).StatusCode);
+                Assert.Equal(1L, await CountAsync(ch, "SELECT count() FROM events WHERE message = 'hot'"));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task An_unreadable_state_file_does_not_stop_the_server_and_the_wizard_says_why()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(EventMigrationState.PathIn(_dataPath))!);
+        await File.WriteAllTextAsync(EventMigrationState.PathIn(_dataPath), "{ not json", Ct);
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        await IngestAsync(server, "still ingesting", T0);
+
+        var status = (await StatusAsync(admin)).Status;
+        Assert.Equal(MigrationPhases.Failed, status.Phase);
+        Assert.Contains("can't be read", status.Error);
+        foreach (var action in new[] { "resume", "pause", "cutover" })
+        {
+            var refused = await admin.PostAsync($"{Api}/{action}", null, Ct);
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("can't be read", await refused.Content.ReadAsStringAsync(Ct));
+        }
+
+        var audit = await admin.GetStringAsync("/api/audit?action=storage", Ct);
+        Assert.Contains(AuditActions.StorageCutOver, audit);
+        Assert.Contains("can't be read", audit);
+    }
+
     private (ConnectionRequest Request, string Database) Connection()
     {
         var database = "w" + Guid.NewGuid().ToString("N");
@@ -198,6 +361,27 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         await store.SealSpansAsync(Ct);
     }
 
+    /// <summary>The migration's inserts (by query id) into events and spans take <paramref name="seconds"/> per block before writing it.</summary>
+    private async Task SlowCopiesAsync(string database, double seconds)
+    {
+        await ClickHouseSchema.MigrateAsync(new ClickHouseOptions { ConnectionString = clickHouse.ConnectionString(database) }, Ct);
+        using var ch = clickHouse.Client(database);
+        foreach (var table in new[] { "events", "spans" })
+        {
+            await ch.ExecuteNonQueryAsync(
+                $"ALTER TABLE {table} ADD COLUMN slow UInt8 DEFAULT if(startsWith(queryID(), 'telltail-migration:'), sleep({seconds.ToString(CultureInfo.InvariantCulture)}), 0)",
+                null, null, Ct);
+        }
+    }
+
+    private static async Task WaitUntilAsync(ClickHouseClient client, string count, Func<long, bool> done)
+    {
+        for (var deadline = DateTime.UtcNow.AddSeconds(30); !done(await CountAsync(client, count)); await Task.Delay(50, Ct))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"Timed out waiting on {count}");
+        }
+    }
+
     private static LogEvent Event(string message, DateTimeOffset at) => new()
     {
         Id = Guid.CreateVersion7(),
@@ -209,10 +393,13 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         TemplateHash = 1,
     };
 
-    private static async Task IngestAsync(TellTailFactory server, string message, DateTimeOffset at)
+    private static async Task IngestAsync(TellTailFactory server, string message, DateTimeOffset at) =>
+        (await PostEventAsync(server, message, at)).EnsureSuccessStatusCode();
+
+    private static async Task<HttpResponseMessage> PostEventAsync(TellTailFactory server, string message, DateTimeOffset at)
     {
         using var content = new StringContent($$"""[{ "timestamp": "{{at:O}}", "message": "{{message}}" }]""", System.Text.Encoding.UTF8, "application/json");
-        (await server.CreateClient().PostAsync("/api/ingest/json", content, Ct)).EnsureSuccessStatusCode();
+        return await server.CreateClient().PostAsync("/api/ingest/json", content, Ct);
     }
 
     private static async Task<MigrationStatusDto> StatusAsync(HttpClient admin) =>
