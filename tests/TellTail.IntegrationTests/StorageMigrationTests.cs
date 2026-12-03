@@ -50,6 +50,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
                 .Content.ReadFromJsonAsync<ConnectionTestResult>(Ct);
             Assert.False(wrong!.Ok);
             Assert.DoesNotContain("not-the-password-123", wrong.Message);
+            Assert.Contains("refused the user name or password", wrong.Message); // worded here, not quoted from the target
             var invalid = await admin.PostAsJsonAsync($"{Api}/test", connection with { Host = "http://x/y", Port = 0 }, Ct);
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
             Assert.Contains("\"host\"", await invalid.Content.ReadAsStringAsync(Ct));

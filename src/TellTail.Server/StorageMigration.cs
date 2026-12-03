@@ -108,7 +108,7 @@ public sealed partial class StorageMigration(
         _stopRequested = true;
         await using (cancellationToken.Register(_stopping.Cancel))
         {
-            await _copy.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await _copy.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
 
         await Stop();
@@ -133,7 +133,8 @@ public sealed partial class StorageMigration(
         {
             // The database may not exist yet (the migration creates it).
             using var client = new ClickHouseClient(new ClickHouseClientSettings(settings) { Database = "default", Timeout = ProbeTimeout });
-            var version = Convert.ToString(await client.ExecuteScalarAsync("SELECT version()", null, null, timeout.Token), CultureInfo.InvariantCulture);
+            var version = Convert.ToString(await client.ExecuteScalarAsync("SELECT version()", null, null, timeout.Token), CultureInfo.InvariantCulture) ?? "";
+            version = version.Length <= 32 && version.All(c => char.IsAsciiDigit(c) || c == '.') ? version : "(unknown version)";
             var parameters = new ClickHouseParameterCollection();
             parameters.AddParameter("database", settings.Database);
             var exists = Convert.ToInt64(
@@ -157,7 +158,7 @@ public sealed partial class StorageMigration(
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            return (false, $"Couldn't connect to {name}: {Describe(e, connectionString)}");
+            return (false, $"Couldn't connect to {name}: {Describe(e)}");
         }
     }
 
@@ -294,7 +295,7 @@ public sealed partial class StorageMigration(
         {
             LogCutOverFailed(e);
             return new MigrationRefusal(
-                StatusCodes.Status500InternalServerError, $"The cutover failed and nothing was switched: {Describe(e, migration.State.ConnectionString)}");
+                StatusCodes.Status500InternalServerError, $"The cutover failed and nothing was switched: {Describe(e)}");
         }
         finally
         {
@@ -379,7 +380,7 @@ public sealed partial class StorageMigration(
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            return (null, new MigrationRefusal(StatusCodes.Status400BadRequest, Describe(e, connectionString ?? ReadState()?.ConnectionString)));
+            return (null, new MigrationRefusal(StatusCodes.Status400BadRequest, Describe(e)));
         }
     }
 
@@ -429,7 +430,7 @@ public sealed partial class StorageMigration(
         }
         catch (Exception e)
         {
-            _error = Describe(e, migration?.State.ConnectionString ?? ReadState()?.ConnectionString);
+            _error = Describe(e);
             LogCopyFailed(e);
         }
         finally
@@ -464,24 +465,24 @@ public sealed partial class StorageMigration(
 
     private static MigrationRefusal Conflict(string message) => new(StatusCodes.Status409Conflict, message);
 
-    /// <summary>An error's message for an admin: never the connection string's password, never very long.</summary>
-    private static string Describe(Exception e, string? connectionString)
+    /// <summary>
+    /// An error for the admin, worded here: never text from the target (it could echo the credentials). Local file
+    /// errors and the migration's own refusals keep their message; the server log has the full exception.
+    /// </summary>
+    private static string Describe(Exception e)
     {
-        var message = e is EventMigrationException ? e.Message : e.GetBaseException().Message;
-        try
+        var inner = e.GetBaseException();
+        return e switch
         {
-            var password = connectionString is null ? "" : new ClickHouseClientSettings(connectionString).Password;
-            if (!string.IsNullOrEmpty(password))
-            {
-                message = message.Replace(password, "***", StringComparison.Ordinal);
-            }
-        }
-        catch (Exception)
-        {
-            // Not parseable: nothing to scrub.
-        }
-
-        return message.Length > 400 ? message[..400] + "…" : message;
+            EventMigrationException => e.Message,
+            ClickHouseServerException { ErrorCode: 516 } => "ClickHouse refused the user name or password.",
+            ClickHouseServerException { ErrorCode: 497 } => "The ClickHouse user lacks a permission the migration needs (error 497).",
+            ClickHouseServerException server => $"ClickHouse returned error {server.ErrorCode}; its server log has the details.",
+            HttpRequestException when inner is System.Net.Sockets.SocketException socket => $"Couldn't connect ({socket.SocketErrorCode}).",
+            HttpRequestException => "The server didn't answer as ClickHouse over HTTP(S). Check the port and the HTTPS setting.",
+            IOException or UnauthorizedAccessException => e.Message,
+            _ => $"Unexpected error ({e.GetType().Name}); the server log has the details.",
+        };
     }
 
     [LoggerMessage(LogLevel.Information, "ClickHouse migration: every sealed segment is copied; ready to cut over")]
