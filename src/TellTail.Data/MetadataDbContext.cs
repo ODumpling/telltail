@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Retention;
 using TellTail.Data.Users;
@@ -20,6 +21,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<RetentionSettings> RetentionSettings => Set<RetentionSettings>();
 
+    public DbSet<AlertRule> AlertRules => Set<AlertRule>();
+
+    public DbSet<AlertHistoryEntry> AlertHistory => Set<AlertHistoryEntry>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -34,6 +39,19 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             NormalizedName = role.ToUpperInvariant(),
             ConcurrencyStamp = Role.Id(role),
         }));
+
+        var rule = modelBuilder.Entity<AlertRule>();
+        rule.Property(r => r.Title).HasMaxLength(AlertRule.MaxTitleLength);
+        rule.Property(r => r.WebhookUrl).HasMaxLength(AlertRule.MaxUrlLength);
+        rule.Property(r => r.WebhookSecret).HasMaxLength(AlertRule.MaxSecretLength);
+        rule.Property(r => r.Operator).HasConversion<string>().HasMaxLength(32);
+        rule.Property(r => r.Status).HasConversion<string>().HasMaxLength(16);
+
+        var history = modelBuilder.Entity<AlertHistoryEntry>();
+        history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);
+        history.Property(h => h.Delivery).HasConversion<string>().HasMaxLength(16);
+        history.HasIndex(h => new { h.RuleId, h.Id });
+        history.HasOne<AlertRule>().WithMany().HasForeignKey(h => h.RuleId).OnDelete(DeleteBehavior.Cascade);
 
         var apiKey = modelBuilder.Entity<ApiKey>();
         apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);

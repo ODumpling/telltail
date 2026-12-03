@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Hosting.Systemd;
 using Microsoft.Extensions.Hosting.WindowsServices;
+using TellTail.Alerts;
 using TellTail.Server;
 
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -17,6 +18,7 @@ builder.AddServiceDefaults();
 builder.AddEventStorage();
 builder.AddIngestPipeline();
 builder.AddMetadataStorage();
+builder.Services.AddAlerts();
 builder.AddApiKeyAuthentication();
 builder.AddUserAuthentication();
 
