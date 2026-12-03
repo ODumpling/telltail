@@ -45,12 +45,22 @@ public static class EventEndpoints
 
     /// <summary>
     /// Newest-first events; optional <c>from</c> (inclusive) / <c>to</c> (exclusive) time range and TQL <c>filter</c>.
-    /// An invalid filter is a 400 whose <c>errors.filter</c> says what is wrong and whose <c>position</c>/<c>length</c>
+    /// Keyset paging: a full page carries <c>next</c>, an opaque cursor; pass it back as <c>after</c> (with the same
+    /// filter and range) for the following page. Events ingested meanwhile never shift later pages.
+    /// A malformed cursor is a 400 on <c>errors.after</c>. An invalid filter is a 400 whose <c>errors.filter</c> says what is wrong and whose <c>position</c>/<c>length</c>
     /// (UTF-16 offsets into the filter) say where.
     /// </summary>
     private static async Task<IResult> Search(
-        IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, CancellationToken cancellationToken)
+        IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after,
+        CancellationToken cancellationToken)
     {
+        EventCursor? cursor = null;
+        if (after is not null && !EventCursor.TryParse(after, out cursor))
+        {
+            return TypedResults.ValidationProblem(
+                new Dictionary<string, string[]> { ["after"] = ["Invalid cursor; use the next value from a previous page."] });
+        }
+
         Predicate? predicate = null;
         if (!string.IsNullOrWhiteSpace(filter))
         {
@@ -67,12 +77,21 @@ public static class EventEndpoints
             }
         }
 
-        var search = new EventSearch { Limit = limit ?? EventSearch.DefaultLimit, From = from, To = to, Filter = predicate };
+        var search = new EventSearch
+        {
+            Limit = limit ?? EventSearch.DefaultLimit,
+            From = from,
+            To = to,
+            After = cursor,
+            Filter = predicate,
+        };
         var events = await query.SearchAsync(search, cancellationToken);
-        return TypedResults.Ok(new EventPage(events));
+        var next = events.Count == search.Limit ? EventCursor.From(events[^1]).ToString() : null;
+        return TypedResults.Ok(new EventPage(events, next));
     }
 
     public sealed record IngestResult(int Ingested);
 
-    public sealed record EventPage(IReadOnlyList<LogEvent> Events);
+    /// <summary>A page of events; <c>Next</c> is the cursor for the following page, null when this one wasn't full.</summary>
+    public sealed record EventPage(IReadOnlyList<LogEvent> Events, string? Next);
 }

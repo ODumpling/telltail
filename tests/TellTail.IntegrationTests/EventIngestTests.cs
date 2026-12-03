@@ -159,7 +159,7 @@ public sealed class EventPersistenceTests
     }
 }
 
-internal sealed record EventPageDto(List<EventDto> Events);
+internal sealed record EventPageDto(List<EventDto> Events, string? Next = null);
 
 internal sealed record EventDto(
     Guid Id,

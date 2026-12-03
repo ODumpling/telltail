@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
@@ -58,7 +58,7 @@ describe('Events page', () => {
     expect(within(rows[1]).getByText('Payment failed for order 7')).toBeInTheDocument()
     expect(within(rows[1]).getByText('Error')).toBeInTheDocument()
     expect(within(rows[2]).getByText('User 42 logged in')).toBeInTheDocument()
-    expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=100', expect.anything())
+    expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=500', expect.anything())
   })
 
   it('explains how to send events when there are none', async () => {
@@ -88,13 +88,24 @@ describe('Events page', () => {
     const cell = await screen.findByText('GET   /orders    200', { normalizer: (text) => text })
     expect(cell).toHaveClass('whitespace-pre')
   })
+
+  it.each(['\n', '\r\n', '\u2028', '\u2029'])('shows only the first line of a multiline message (%j)', async (br) => {
+    const message = `Unhandled error${br}  at Foo()`
+    stubApi({ '/api/version': version, '/api/events': () => Response.json({ events: [event({ message })] }) })
+
+    renderApp('/events')
+
+    const cell = await screen.findByText('Unhandled error …')
+    expect(cell).toHaveAttribute('title', message)
+  })
+
 })
 
 describe('Events filter', () => {
   it('applies a typed filter through /api/events and the URL', async () => {
     const fetchMock = stubApi({
       '/api/version': version,
-      '/api/events?limit=100&filter=': () =>
+      '/api/events?limit=500&filter=': () =>
         Response.json({ events: [event({ level: 'Error', message: 'Payment failed' })] }),
       '/api/events': () => Response.json({ events: [event({ message: 'Everything' })] }),
     })
@@ -106,10 +117,10 @@ describe('Events filter', () => {
 
     expect(await screen.findByText('Payment failed')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(
-      '/api/events?limit=100&filter=%40Level+%3D+%27Error%27',
+      '/api/events?limit=500&filter=%40Level+%3D+%27Error%27',
       expect.anything(),
     )
-    expect(screen.getByText('Newest 100 events matching the filter.')).toBeInTheDocument()
+    expect(screen.getByText(/Matching events, newest first/)).toBeInTheDocument()
   })
 
   it('loads the filter from the URL and says when nothing matches', async () => {
@@ -119,7 +130,7 @@ describe('Events filter', () => {
 
     expect(await screen.findByText('No events match this filter.')).toBeInTheDocument()
     expect(screen.getByRole('textbox', { name: 'Filter' })).toHaveValue('Elapsed > 500')
-    expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=100&filter=Elapsed+%3E+500', expect.anything())
+    expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=500&filter=Elapsed+%3E+500', expect.anything())
   })
 
   it.each(['true', '123', 'null', '1e3', '%22x%22'])('keeps a typed ?filter=%s as filter text', async (filter) => {
@@ -128,7 +139,7 @@ describe('Events filter', () => {
     renderApp(`/events?filter=${filter}`)
 
     expect(await screen.findByText('No events match this filter.')).toBeInTheDocument()
-    expect(fetchMock).toHaveBeenCalledWith(`/api/events?limit=100&filter=${filter}`, expect.anything())
+    expect(fetchMock).toHaveBeenCalledWith(`/api/events?limit=500&filter=${filter}`, expect.anything())
   })
 
   it('shows a parse error inline, pointing at the problem', async () => {
@@ -174,7 +185,126 @@ describe('Events filter', () => {
     await user.clear(screen.getByRole('textbox', { name: 'Filter' }))
     await user.click(screen.getByRole('button', { name: 'Apply' }))
 
-    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/api/events?limit=100', expect.anything()))
+    await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/api/events?limit=500', expect.anything()))
     expect(await screen.findByText(/No events yet/)).toBeInTheDocument()
+  })
+})
+
+const page = (events: LogEvent[], next: string | null = null) => () => Response.json({ events, next })
+const lastEventsUrl = (fetchMock: ReturnType<typeof stubApi>) =>
+  new URL(String(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/events')).at(-1)![0]), 'http://x')
+
+describe('Events paging', () => {
+  const many = (n: number, offset = 0) =>
+    Array.from({ length: n }, (_, i) => event({ message: `event ${offset + i}` }))
+
+  it('renders only the visible rows and loads the next page near the end', async () => {
+    const fetchMock = stubApi({
+      '/api/version': version,
+      '/api/events?limit=500&after=c1': page(many(10, 500)),
+      '/api/events': page(many(500), 'c1'),
+    })
+
+    renderApp('/events')
+
+    expect(await screen.findByText('event 0')).toBeInTheDocument()
+    expect(screen.getAllByRole('row').length).toBeLessThan(100)
+    expect(screen.getByRole('table')).toHaveAttribute('aria-rowcount', '-1')
+    expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('after='), expect.anything())
+
+    const body = screen.getAllByRole('rowgroup')[1]
+    body.scrollTop = 500 * 36 - 800
+    fireEvent.scroll(body)
+
+    expect(await screen.findByText('event 509')).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=500&after=c1', expect.anything())
+    expect(screen.getByRole('table')).toHaveAttribute('aria-rowcount', '511')
+    expect(screen.getByText(/510 loaded\./)).toBeInTheDocument()
+  })
+
+  it('offers a retry when the next page fails', async () => {
+    let fail = true
+    stubApi({
+      '/api/version': version,
+      '/api/events?limit=500&after=c1': () => (fail ? new Response(null, { status: 500 }) : page(many(1, 9))()),
+      '/api/events': page(many(5), 'c1'),
+    })
+    const user = userEvent.setup()
+
+    renderApp('/events')
+
+    expect(await screen.findByText('Couldn’t load more events.')).toBeInTheDocument()
+    expect(screen.getByText('event 4')).toBeInTheDocument()
+    fail = false
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('event 9')).toBeInTheDocument()
+  })
+})
+
+describe('Events time range', () => {
+  it('applies a relative preset through the URL and resolves it when searching', async () => {
+    const fetchMock = stubApi({ '/api/version': version, '/api/events': page([]) })
+    const user = userEvent.setup()
+
+    const { router } = renderApp('/events?filter=a')
+    await screen.findByText('No events match this filter.')
+    await user.click(screen.getByRole('button', { name: 'Time range: All time' }))
+    await user.click(screen.getByRole('button', { name: 'Last hour' }))
+
+    expect(await screen.findByText('No events match this filter in this time range.')).toBeInTheDocument()
+    expect(router.state.location.search).toEqual({ filter: 'a', range: '1h' })
+    const url = lastEventsUrl(fetchMock)
+    expect(url.searchParams.get('filter')).toBe('a')
+    expect(Date.parse(url.searchParams.get('to')!) - Date.parse(url.searchParams.get('from')!)).toBe(3_600_000)
+    expect(screen.getByRole('button', { name: 'Time range: Last hour' })).toBeInTheDocument()
+  })
+
+  it('reads an absolute range from the URL', async () => {
+    const fetchMock = stubApi({ '/api/version': version, '/api/events': page([]) })
+
+    renderApp('/events?from=2026-12-03T10:00:00.000Z&to=2026-12-03T11:00:00.000Z&range=1h')
+
+    expect(await screen.findByText('No events in this time range.')).toBeInTheDocument()
+    const url = lastEventsUrl(fetchMock)
+    expect(url.searchParams.get('from')).toBe('2026-12-03T10:00:00.000Z')
+    expect(url.searchParams.get('to')).toBe('2026-12-03T11:00:00.000Z')
+    expect(screen.getByRole('button', { name: /^Time range: .+ → .+$/ })).toBeInTheDocument()
+  })
+
+  it.each(['?range=2h', '?from=yesterday', '?range=123'])('ignores an invalid %s', async (query) => {
+    const fetchMock = stubApi({ '/api/version': version, '/api/events': page([]) })
+
+    renderApp(`/events${query}`)
+
+    expect(await screen.findByText(/No events yet/)).toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=500', expect.anything())
+  })
+
+  it('applies an absolute range and rejects an empty one', async () => {
+    const fetchMock = stubApi({ '/api/version': version, '/api/events': page([]) })
+    const user = userEvent.setup()
+
+    const { router } = renderApp('/events?range=15m')
+    await screen.findByText('No events in this time range.')
+    await user.click(screen.getByRole('button', { name: 'Time range: Last 15 minutes' }))
+    const from = screen.getByLabelText('From')
+    const to = screen.getByLabelText('To')
+    expect(from).not.toHaveValue('')
+
+    await user.clear(from)
+    await user.type(from, '2026-12-03T12:00')
+    await user.clear(to)
+    await user.type(to, '2026-12-03T11:00')
+    await user.click(screen.getByRole('button', { name: 'Apply range' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('Start must be before end.')
+
+    await user.clear(to)
+    await user.click(screen.getByRole('button', { name: 'Apply range' }))
+
+    const expectedFrom = new Date('2026-12-03T12:00').toISOString()
+    await waitFor(() => expect(router.state.location.search).toEqual({ from: expectedFrom }))
+    expect(lastEventsUrl(fetchMock).searchParams.get('from')).toBe(expectedFrom)
+    expect(lastEventsUrl(fetchMock).searchParams.has('to')).toBe(false)
+    expect(screen.getByRole('button', { name: /^Time range: Since / })).toBeInTheDocument()
   })
 })

@@ -1,6 +1,6 @@
 using System.Globalization;
 using DuckDB.NET.Data;
-using TellTail.Query.Sql;
+using TellTail.Core.Events;
 
 namespace TellTail.Storage.Embedded;
 
@@ -243,55 +243,41 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    private static async Task<List<string>> ListSegmentPathsAsync(
-        DuckDBConnection connection, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
+    /// <summary>Segments that may hold matches for <paramref name="search"/>, newest data first.</summary>
+    private static async Task<List<(string Path, DateTimeOffset MaxTimestamp)>> ListSegmentsToSearchAsync(
+        DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken)
     {
-        var where = new List<string>();
-        if (from is not null)
+        var where = new List<string>(3);
+        if (search.From is not null)
         {
             where.Add("max_ts >= $from");
         }
 
-        if (to is not null)
+        if (search.To is not null)
         {
             where.Add("min_ts < $to");
         }
 
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT path FROM segments"
-            + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
-            + " ORDER BY max_ts DESC";
-        AddTimeParameters(command, from, to);
+        if (search.After is { } after)
+        {
+            where.Add("min_ts <= $after_ts");
+            command.Parameters.Add(new DuckDBParameter("after_ts", after.Timestamp));
+        }
 
-        var paths = new List<string>();
+        command.CommandText = "SELECT path, max_ts FROM segments"
+            + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
+            + " ORDER BY max_ts DESC, id DESC";
+        AddTimeParameters(command, search.From, search.To);
+
+        var segments = new List<(string, DateTimeOffset)>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            paths.Add(reader.GetString(0));
+            segments.Add((reader.GetString(0), reader.GetFieldValue<DateTimeOffset>(1)));
         }
 
-        return paths;
-    }
-
-    private static string Where(DateTimeOffset? from, DateTimeOffset? to, SqlFilter? filter)
-    {
-        var conditions = new List<string>(3);
-        if (from is not null)
-        {
-            conditions.Add("timestamp >= $from");
-        }
-
-        if (to is not null)
-        {
-            conditions.Add("timestamp < $to");
-        }
-
-        if (filter is not null)
-        {
-            conditions.Add(filter.Sql);
-        }
-
-        return conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions);
+        return segments;
     }
 
     private static void AddTimeParameters(DuckDBCommand command, DateTimeOffset? from, DateTimeOffset? to)

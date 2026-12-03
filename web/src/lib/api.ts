@@ -1,4 +1,5 @@
-import { queryOptions } from '@tanstack/react-query'
+import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
+import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
 
@@ -85,7 +86,8 @@ export type LogEvent = {
   apiKeyId: number | null
 }
 
-export type EventPage = { events: LogEvent[] }
+/** `next` is the cursor for the following page; null when there is none. */
+export type EventPage = { events: LogEvent[]; next: string | null }
 
 /** A TQL filter the server rejected; `position`/`length` locate the problem in the filter text. */
 export class InvalidFilterError extends Error {
@@ -105,9 +107,16 @@ export const shouldRetry = (failures: number, error: Error) =>
 
 type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number; length?: number }
 
-async function searchEvents(limit: number, filter: string): Promise<EventPage> {
-  const params = new URLSearchParams({ limit: String(limit) })
+export const eventsPageSize = 500
+
+type EventsRequest = { filter: string; from?: string; to?: string; after?: string }
+
+async function searchEvents({ filter, from, to, after }: EventsRequest): Promise<EventPage> {
+  const params = new URLSearchParams({ limit: String(eventsPageSize) })
   if (filter) params.set('filter', filter)
+  if (from) params.set('from', from)
+  if (to) params.set('to', to)
+  if (after) params.set('after', after)
   const response = await fetch(`/api/events?${params}`, { headers: { Accept: 'application/json' } })
   if (response.status === 401) throw new UnauthorizedError('/api/events failed: 401')
   if (response.status === 400) {
@@ -119,11 +128,26 @@ async function searchEvents(limit: number, filter: string): Promise<EventPage> {
   return (await response.json()) as EventPage
 }
 
-/** Newest events, optionally narrowed by a TQL `filter`. */
-export const eventsQuery = ({ limit = 100, filter = '' }: { limit?: number; filter?: string } = {}) =>
-  queryOptions({
-    queryKey: ['events', { limit, filter }],
-    queryFn: () => searchEvents(limit, filter),
+/** A loaded page plus the concrete bounds it was searched with. */
+type EventsPageResult = EventPage & { from?: string; to?: string }
+
+/**
+ * Newest-first events, optionally narrowed by a TQL `filter` and a time range, one keyset page at a time.
+ * A relative range is resolved once, by the first page, and later pages reuse those bounds, so scrolling
+ * never shifts. Not refetched in place (a refetch would re-run every page): reset it to reload.
+ */
+export const eventsInfiniteQuery = ({ filter = '', range = {} }: { filter?: string; range?: TimeRange } = {}) =>
+  infiniteQueryOptions({
+    queryKey: ['events', { filter, ...range }],
+    initialPageParam: null as EventsRequest | null,
+    queryFn: async ({ pageParam }): Promise<EventsPageResult> => {
+      const request = pageParam ?? { filter, ...resolveTimeRange(range) }
+      return { ...(await searchEvents(request)), from: request.from, to: request.to }
+    },
+    getNextPageParam: (last): EventsRequest | undefined =>
+      last.next ? { filter, from: last.from, to: last.to, after: last.next } : undefined,
+    staleTime: Infinity,
+    gcTime: 0,
   })
 
 export const logLevels = ['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal'] as const
