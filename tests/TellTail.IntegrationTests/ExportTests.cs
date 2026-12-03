@@ -81,6 +81,39 @@ public sealed class ExportTests : IAsyncDisposable
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"host.name":"web-1"}"""), JsonNode.Parse(paid["resource"])));
     }
 
+    [Theory]
+    [InlineData("=1+1")]
+    [InlineData("+1")]
+    [InlineData("-1")]
+    [InlineData("@SUM(A1)")]
+    [InlineData("\tx")]
+    [InlineData("\rx")]
+    [InlineData("\n=1")]
+    [InlineData("\uFF1D1+1")]
+    [InlineData("\uFF0B1")]
+    [InlineData("\uFF0D1")]
+    [InlineData("\uFF20SUM(A1)")]
+    public void Csv_defuses_every_formula_start(string message)
+    {
+        var output = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new TellTail.Server.EventExportWriter(TellTail.Server.ExportFormat.Csv, output))
+        {
+            writer.Write(new LogEvent
+            {
+                Id = Guid.CreateVersion7(),
+                Timestamp = DateTimeOffset.UnixEpoch,
+                IngestedAt = DateTimeOffset.UnixEpoch,
+                Level = "Information",
+                MessageTemplate = "t",
+                Message = message,
+                TemplateHash = 0,
+            });
+        }
+
+        var cells = ParseCsv(Encoding.UTF8.GetString(output.WrittenSpan))[0];
+        Assert.Equal("'" + message, cells[2]);
+    }
+
     [Fact]
     public async Task Json_is_the_search_results_as_one_array()
     {

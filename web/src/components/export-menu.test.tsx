@@ -127,6 +127,46 @@ describe('Export', () => {
     expect(screen.getByRole('button', { name: 'Export' })).toBeEnabled()
   })
 
+  it('says why the server refused or cut short an event export', async () => {
+    let cut = false
+    stubApi({
+      '/api/events/export': () =>
+        cut
+          ? new Response(new ReadableStream({ start: (c) => c.error(new TypeError('network error')) }), { headers: { 'Content-Type': 'text/csv' } })
+          : Response.json({ errors: { signals: ['Unknown signal.'] } }, { status: 400 }),
+      '/api/events': () => Response.json({ events: [event], next: null }),
+    })
+
+    renderApp('/events')
+    await screen.findByText('boom')
+    await choose('Export', 'CSV')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unknown signal.')
+
+    cut = true
+    await choose('Export', 'JSON')
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/The download was cut short/))
+    expect(saved).toHaveLength(0)
+  })
+
+  it('sends the user to sign in when the session ended', async () => {
+    stubApi({
+      '/api/events/export': () => new Response(null, { status: 401 }),
+      '/api/events': () => Response.json({ events: [event], next: null }),
+    })
+
+    const { router } = renderApp('/events')
+    await screen.findByText('boom')
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url === '/api/auth/state') return Response.json({ enabled: true, setupRequired: false, user: null })
+      if (url.startsWith('/api/events/export')) return new Response(null, { status: 401 })
+      return new Response(null, { status: 404 })
+    }))
+    await choose('Export', 'CSV')
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/login'))
+  })
+
   it('has nothing to export without events', async () => {
     stubApi({ '/api/events': () => Response.json({ events: [], next: null }) })
 

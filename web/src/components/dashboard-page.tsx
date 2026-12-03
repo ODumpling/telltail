@@ -179,7 +179,8 @@ function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: 
             <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
           </Link>
         </h2>
-        {data && data.rows.length > 0 && (
+        {/* Only while the panel shows the result it would save (a failed refresh keeps the old data). */}
+        {data && !error && data.rows.length > 0 && (
           <ExportMenu
             compact
             label={`Download ${panel.title}`}

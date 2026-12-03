@@ -198,6 +198,9 @@ async function searchEvents({ filter, signals, from, to, after }: EventsRequest)
 
 export type EventExportFormat = 'csv' | 'json' | 'clef'
 
+/** An export the server refused or cut short; the message says what to change. */
+export class ExportError extends Error {}
+
 /**
  * Downloads `GET /api/events/export` (streamed by the server, newest first, at most `Query:MaxRows` events) for the
  * filter, signals and concrete bounds. Fails like a search: {@link InvalidFilterError}, {@link QueryLimitError}, or a
@@ -221,13 +224,19 @@ export async function exportEvents({
   const limited = await queryLimitError(response)
   if (limited) throw limited
   if (response.status === 400) {
-    const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
+    const problem = (await response.json().catch(() => null)) as (InvalidFilterProblem & { errors?: Record<string, string[]> }) | null
     const message = problem?.errors?.filter?.[0]
     if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+    const other = Object.values(problem?.errors ?? {})[0]?.[0]
+    if (other) throw new ExportError(other)
   }
   if (!response.ok) throw new Error(`/api/events/export failed: ${response.status}`)
   const fileName = /filename="?([^";]+)"?/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? `telltail-events.${format}`
-  return { blob: await response.blob(), fileName }
+  try {
+    return { blob: await response.blob(), fileName }
+  } catch {
+    throw new ExportError('The download was cut short, usually by the query timeout. Narrow the time range or the filter, then try again.')
+  }
 }
 
 /** A loaded page plus the concrete bounds it was searched with. */

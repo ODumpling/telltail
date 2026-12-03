@@ -19,7 +19,7 @@ public enum ExportFormat
 /// Writes events in an <see cref="ExportFormat"/>, one at a time, to a buffer the caller flushes between pages:
 /// <list type="bullet">
 /// <item><b>csv</b>: RFC 4180 with a header row; <c>properties</c> and <c>resource</c> are JSON objects. A cell that
-/// starts with <c>= + - @</c>, a tab or a carriage return gets a leading <c>'</c>, so spreadsheets don't run it as a formula.</item>
+/// starts with <c>= + - @</c> (or their full-width forms), a tab, carriage return or line feed gets a leading <c>'</c>, so spreadsheets don't run it as a formula.</item>
 /// <item><b>json</b>: one array of events, each as <c>GET /api/events</c> returns it.</item>
 /// <item><b>clef</b>: newline-delimited CLEF (<c>@t @mt @m @l @x @i @tr @sp</c> plus the properties, a leading <c>@</c>
 /// escaped as <c>@@</c>); <c>Service</c>, <c>Environment</c> and <c>Resource</c> are added as properties unless one
@@ -33,6 +33,9 @@ public sealed class EventExportWriter : IDisposable
 
     // Readable UTF-8 rather than \u escapes; the file is a download, never HTML.
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>First characters spreadsheets may read as a formula (full-width forms included).</summary>
+    public const string FormulaStart = "=+-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20";
 
     private readonly ExportFormat _format;
     private readonly IBufferWriter<byte> _output;
@@ -148,7 +151,7 @@ public sealed class EventExportWriter : IDisposable
             return;
         }
 
-        var guarded = value[0] is '=' or '+' or '-' or '@' or '\t' or '\r';
+        var guarded = FormulaStart.Contains(value[0]);
         if (guarded || value.AsSpan().IndexOfAny(",\"\r\n") >= 0)
         {
             _line.Append('"');
@@ -225,8 +228,6 @@ public sealed class EventExportWriter : IDisposable
 
     private void Raw(string text)
     {
-        var span = _output.GetSpan(Encoding.UTF8.GetMaxByteCount(text.Length));
-        var written = Encoding.UTF8.GetBytes(text, span);
-        _output.Advance(written);
+        Encoding.UTF8.GetBytes(text, _output);
     }
 }

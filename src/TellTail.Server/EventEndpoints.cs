@@ -84,6 +84,9 @@ public static class EventEndpoints
         return TypedResults.Ok(new EventPage(events, next));
     }
 
+    /// <summary>Export output is flushed once this much is buffered, so large events don't pile up in memory.</summary>
+    private const int FlushBytes = 64 * 1024;
+
     /// <summary>
     /// Streams every event matching the filter, signals and range (as <see cref="Search"/> takes them), newest first, as a
     /// download in <c>format</c> (<see cref="EventExportWriter"/>): at most <c>limit</c> events, default and cap
@@ -115,18 +118,28 @@ public static class EventEndpoints
         var search = new EventSearch { Limit = remaining, From = from, To = to, Filter = combined };
         var page = await query.SearchAsync(search, cancellationToken);
 
+        // A timeout so far is still a plain 503. Once started, the response is never replaced by an error body: a later
+        // timeout aborts the connection (QueryLimits) rather than appending a problem to the file.
+        cancellationToken.ThrowIfCancellationRequested();
         var response = http.Response;
         response.ContentType = EventExportWriter.ContentType(exportFormat);
         var name = $"telltail-events-{time.GetUtcNow():yyyyMMdd'T'HHmmss'Z'}.{EventExportWriter.Extension(exportFormat)}";
         response.Headers.ContentDisposition = $"attachment; filename=\"{name}\"";
         response.Headers.CacheControl = "no-store";
+        await response.StartAsync(CancellationToken.None);
+
         using var writer = new EventExportWriter(exportFormat, response.BodyWriter);
         writer.Start();
         while (true)
         {
             foreach (var e in page)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 writer.Write(e);
+                if (!response.BodyWriter.CanGetUnflushedBytes || response.BodyWriter.UnflushedBytes >= FlushBytes)
+                {
+                    await response.BodyWriter.FlushAsync(cancellationToken);
+                }
             }
 
             remaining -= page.Count;

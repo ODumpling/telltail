@@ -29,14 +29,15 @@ export function exportFileName(base: string, extension: string, now = new Date()
 }
 
 /**
- * One RFC 4180 cell. As in the server's event CSV, a value starting with `= + - @`, a tab or a carriage return gets a
+ * One RFC 4180 cell. As in the server's event CSV, a value starting with `= + - @` (or their full-width forms), a tab,
+ * carriage return or line feed gets a
  * leading `'` so spreadsheets don't run it as a formula; numbers are written as they are.
  */
 export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return ''
   if (typeof value === 'number') return String(value)
   let text = typeof value === 'string' ? value : JSON.stringify(value)
-  const guarded = /^[=+\-@\t\r]/.test(text)
+  const guarded = /^[=+\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20]/.test(text)
   if (guarded) text = `'${text}`
   return guarded || /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
 }

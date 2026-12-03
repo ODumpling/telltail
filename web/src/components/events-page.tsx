@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
@@ -15,6 +15,7 @@ import { TimeRangePicker } from '@/components/time-range-picker'
 import {
   aggregateQuery,
   eventsInfiniteQuery,
+  ExportError,
   exportEvents,
   InvalidFilterError,
   isAggregateQuery,
@@ -138,11 +139,14 @@ export function EventsPage() {
   const openEvent = (id: string | undefined) => void navigate({ search: (prev) => ({ ...prev, event: id }) })
 
   // The bounds the list was searched with, so the file has the list's events; live, the range up to now.
-  const exportList = async (format: EventExportFormat) => {
-    const bounds = live || !data ? resolveTimeRange(range) : { from: data.pages[0].from, to: data.pages[0].to }
-    const { blob, fileName } = await exportEvents({ format, filter, signals: signals.ids, ...bounds })
-    saveFile(blob, fileName)
-  }
+  // A mutation, so a lost session sends the user to sign in like any other request.
+  const exportList = useMutation({
+    mutationFn: async (format: EventExportFormat) => {
+      const bounds = live || !data ? resolveTimeRange(range) : { from: data.pages[0].from, to: data.pages[0].to }
+      const { blob, fileName } = await exportEvents({ format, filter, signals: signals.ids, ...bounds })
+      saveFile(blob, fileName)
+    },
+  })
 
   return (
     <div className="flex h-svh flex-col gap-4 p-6">
@@ -220,11 +224,13 @@ export function EventsPage() {
           </Button>
           {!aggregate && (
             <ExportMenu
+              // A new search clears an earlier export's error.
+              key={`${filter}\n${signals.key}\n${preset ?? ''}\n${from ?? ''}\n${to ?? ''}`}
               options={eventExportOptions}
-              onExport={exportList}
+              onExport={exportList.mutateAsync}
               note="Matching events, newest first, up to the server’s row limit."
               disabled={Boolean(filterError) || events.length === 0}
-              errorMessage={(e) => (e instanceof InvalidFilterError ? e.message : queryErrorMessage(e, 'Couldn’t export. Check that the server is running, then try again.'))}
+              errorMessage={(e) => (e instanceof InvalidFilterError || e instanceof ExportError ? e.message : queryErrorMessage(e, 'Couldn’t export. Check that the server is running, then try again.'))}
             />
           )}
         </div>
