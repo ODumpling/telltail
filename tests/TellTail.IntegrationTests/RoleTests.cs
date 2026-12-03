@@ -36,6 +36,7 @@ public sealed class RoleTests : IAsyncDisposable
     {
         // method, path, anonymous, Viewer, Editor, Admin
         { "GET", "/api/events", 401, 200, 200, 200 },
+        { "POST", "/api/query", 401, 200, 200, 200 },
         { "GET", "/api/admin/storage", 401, 200, 200, 200 },
         { "GET", "/api/apikeys", 401, 403, 403, 200 },
         { "POST", "/api/apikeys", 401, 403, 403, 201 },
@@ -74,6 +75,7 @@ public sealed class RoleTests : IAsyncDisposable
                     "/api/users/missing/password" => new { password = Password },
                     "/api/retention" => new { eventsDays = 30 },
                     "/api/retention/run" => new { },
+                    "/api/query" => new { query = "select count(*)" },
                     _ => new { role = "Viewer" },
                 });
             }

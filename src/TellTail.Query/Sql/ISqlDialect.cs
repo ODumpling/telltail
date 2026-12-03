@@ -6,6 +6,7 @@ public enum SqlType
     String,
     Number,
     Boolean,
+    Integer,
     Timestamp,
     Uuid,
 }
@@ -45,4 +46,23 @@ public interface ISqlDialect
 
     /// <summary>SQL condition: text <paramref name="expression"/> contains the text bound at <paramref name="text"/>, ignoring case; no wildcards.</summary>
     string ContainsIgnoreCase(string expression, string text);
+
+    /// <summary>
+    /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as canonical JSON text,
+    /// equal for equal values (so it groups and counts distinct values); NULL when the path is missing or holds JSON null.
+    /// </summary>
+    string JsonText(string column, string path);
+
+    /// <summary>
+    /// SQL expression: the start of the fixed-width bucket holding <paramref name="timestamp"/>, a timestamp
+    /// expression; <paramref name="widthMilliseconds"/> is a placeholder bound to an <see cref="SqlType.Integer"/>.
+    /// Buckets are aligned to whole multiples of the width counted in UTC.
+    /// </summary>
+    string TimeBucket(string timestamp, string widthMilliseconds);
+
+    /// <summary>
+    /// SQL aggregate: the <paramref name="fraction"/> (a placeholder bound to a 0-1 <see cref="SqlType.Number"/>)
+    /// quantile of numeric <paramref name="expression"/>, interpolated linearly between values; NULLs are skipped.
+    /// </summary>
+    string Percentile(string expression, string fraction);
 }

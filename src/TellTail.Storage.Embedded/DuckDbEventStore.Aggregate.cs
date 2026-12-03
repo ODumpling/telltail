@@ -1,0 +1,77 @@
+using System.Globalization;
+using System.Text.Json;
+using DuckDB.NET.Data;
+using TellTail.Core.Events;
+using TellTail.Query;
+using TellTail.Query.Sql;
+
+namespace TellTail.Storage.Embedded;
+
+public sealed partial class DuckDbEventStore
+{
+    /// <summary>
+    /// Aggregates over the hot table plus the cataloged segments overlapping the time range, in one snapshot
+    /// (a seal committing meanwhile can't hide or double rows).
+    /// </summary>
+    public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
+    {
+        using var lease = _reaper.Enter();
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        var segments = await ListSegmentsToSearchAsync(
+            connection, new EventSearch { From = aggregation.From, To = aggregation.To }, cancellationToken);
+        var source = segments.Count == 0
+            ? "events"
+            : $"(SELECT {Columns} FROM events UNION ALL SELECT {Columns} FROM read_parquet([{string.Join(", ", segments.Select(s => Literal(FullPath(s.Path))))}])) AS e";
+
+        var conditions = new List<string>(2);
+        if (aggregation.From is not null)
+        {
+            conditions.Add("timestamp >= $from");
+        }
+
+        if (aggregation.To is not null)
+        {
+            conditions.Add("timestamp < $to");
+        }
+
+        var statement = SqlTranslator.TranslateAggregate(aggregation.Query, DuckDbDialect.Instance, source, conditions, "$limit");
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = statement.Sql;
+        command.Parameters.Add(new DuckDBParameter("limit", aggregation.Limit + 1));
+        AddTimeParameters(command, aggregation.From, aggregation.To);
+        foreach (var parameter in statement.Parameters)
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
+        var columns = aggregation.Query.Columns;
+        var rows = new List<object?[]>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (rows.Count == aggregation.Limit)
+            {
+                return new AggregateResult(columns, rows, Truncated: true);
+            }
+
+            var row = new object?[columns.Count];
+            for (var i = 0; i < row.Length; i++)
+            {
+                row[i] = reader.IsDBNull(i) ? null : columns[i].Type switch
+                {
+                    ColumnType.Time => reader.GetFieldValue<DateTimeOffset>(i),
+                    ColumnType.String => reader.GetString(i),
+                    ColumnType.Number => Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture),
+                    _ => JsonElement.Parse(reader.GetString(i)),
+                };
+            }
+
+            rows.Add(row);
+        }
+
+        return new AggregateResult(columns, rows, Truncated: false);
+    }
+}

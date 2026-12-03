@@ -34,6 +34,13 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string ContainsIgnoreCase(string expression, string text) => $"contains(lower({expression}), lower({text}))";
 
+    public string JsonText(string column, string path) => $"nullif(CAST(json_extract({column}, {path}) AS VARCHAR), 'null')";
+
+    public string TimeBucket(string timestamp, string widthMilliseconds) =>
+        $"time_bucket(to_milliseconds({widthMilliseconds}), {timestamp}, TIMESTAMPTZ '1970-01-01 00:00:00+00')";
+
+    public string Percentile(string expression, string fraction) => $"quantile_cont({expression}, {fraction})";
+
     // Makes every character literal in a LIKE ... ESCAPE '\' pattern.
     private static string EscapeLike(string text) => text
         .Replace("\\", "\\\\", StringComparison.Ordinal)
