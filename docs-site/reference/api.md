@@ -10,7 +10,7 @@ Everything the UI does goes through this JSON API, so scripts can do the same. A
 | Access | Meaning |
 | --- | --- |
 | Public | No sign-in |
-| Ingest | An API key with ingest permission (`Authorization: Bearer <key>` or the compat header), or none when `Ingest:RequireApiKey=false` |
+| Ingest | An API key with ingest permission (`Authorization: Bearer <key>`, the compat header or `?apiKey=<key>`), or none when `Ingest:RequireApiKey=false` |
 | Read | A signed-in user, or an API key with read permission |
 | Viewer, Editor, Admin | A signed-in user with at least that role |
 

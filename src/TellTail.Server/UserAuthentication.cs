@@ -166,7 +166,7 @@ public static class UserAuthentication
             var request = http.Request;
             var safe = HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method) || HttpMethods.IsOptions(request.Method);
             if (!safe
-                && http.GetEndpoint()?.Metadata.GetOrderedMetadata<IAuthorizeData>().Any(a => a.Policy == ApiKeyAuthentication.IngestPolicy) != true
+                && !ApiKeyAuthentication.IsIngestEndpoint(http)
                 && (request.Cookies.ContainsKey(CookieName) || request.Path.StartsWithSegments(AuthEndpoints.Path))
                 && string.IsNullOrEmpty(request.Headers[CsrfHeader]))
             {

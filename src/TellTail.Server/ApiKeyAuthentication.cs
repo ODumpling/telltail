@@ -10,7 +10,8 @@ using TellTail.Data.ApiKeys;
 namespace TellTail.Server;
 
 /// <summary>
-/// API key authentication for ingest: <c>Authorization: Bearer &lt;token&gt;</c> or the compat header.
+/// API key authentication for ingest: <c>Authorization: Bearer &lt;token&gt;</c>, the compat header, or (ingest
+/// endpoints only) the <c>apiKey</c> query parameter for clients that can't set headers.
 /// </summary>
 public static class ApiKeyAuthentication
 {
@@ -21,6 +22,9 @@ public static class ApiKeyAuthentication
 
     /// <summary>Compat header accepted by existing structured-logging clients.</summary>
     public const string CompatHeader = "X-Seq-ApiKey";
+
+    /// <summary>Query parameter accepted on ingest endpoints only; headers win when both are sent.</summary>
+    public const string QueryParameter = "apiKey";
 
     public static IHostApplicationBuilder AddApiKeyAuthentication(this IHostApplicationBuilder builder)
     {
@@ -45,8 +49,19 @@ public static class ApiKeyAuthentication
         var authorization = request.Headers.Authorization.ToString();
         const string bearer = "Bearer ";
         token = authorization.StartsWith(bearer, StringComparison.OrdinalIgnoreCase) ? authorization[bearer.Length..].Trim() : null;
+        if (!string.IsNullOrEmpty(token))
+        {
+            return true;
+        }
+
+        // Keys in URLs end up in proxy and access logs, so only ingest endpoints take one.
+        token = IsIngestEndpoint(request.HttpContext) ? request.Query[QueryParameter].ToString().Trim() : null;
         return !string.IsNullOrEmpty(token);
     }
+
+    /// <summary>Whether the request's endpoint requires <see cref="IngestPolicy"/>.</summary>
+    internal static bool IsIngestEndpoint(HttpContext context) =>
+        context.GetEndpoint()?.Metadata.GetOrderedMetadata<IAuthorizeData>().Any(a => a.Policy == IngestPolicy) == true;
 
     private sealed class ApiKeyAuthenticationHandler(
         IOptionsMonitor<AuthenticationSchemeOptions> options,
