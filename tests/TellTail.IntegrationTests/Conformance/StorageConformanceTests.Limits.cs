@@ -98,6 +98,11 @@ public abstract partial class StorageConformanceTests<TBackend>
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
         }
 
+        // An invalid filter is reported before the range.
+        var invalid = await data.Client.GetAsync("/api/events?filter=%40Level%20%3D", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.True((await invalid.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("filter", out _));
+
         var count = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = "2026-12-03T10:00:00Z", to = "2026-12-03T11:00:00Z" }, Ct);
         Assert.Equal("[[2]]", (await count.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
 

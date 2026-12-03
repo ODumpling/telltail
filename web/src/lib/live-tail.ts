@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { HubConnection, ISubscription } from '@microsoft/signalr'
 import { noSignals, type LogEvent, type SelectedSignals } from '@/lib/api'
 
@@ -28,18 +28,23 @@ export async function createTailConnection(): Promise<HubConnection> {
 
 /**
  * Streams newly stored events matching the TQL `filter` (all when empty) and the selected `signals` (combined by the
- * server, as for searches) while `enabled`; a new filter or signal selection starts a new stream. `onSubscribed` runs
- * once the server is sending (again, after a reconnect), so the caller can reload history without a gap; `onBatch`
- * gets every push after that.
+ * server, as for searches) while `enabled`. The connection stays open while `enabled`; a new filter or signal
+ * selection starts a new stream on it. The stream waits while `ready` is false (the caller is still checking the
+ * filter). `onSubscribed` runs once the server is sending (again, after a reconnect or a new filter), so the caller
+ * can reload history without a gap; `onBatch` gets every push after that.
  */
 export function useLiveTail(
   enabled: boolean,
   filter: string,
   signals: SelectedSignals,
   handlers: { onSubscribed: () => void; onBatch: (batch: LiveBatch) => void },
+  ready = true,
 ): LiveStatus {
   const signalIds = signals.ids.join(',')
   const [status, setStatus] = useState<Exclude<LiveStatus, 'off'>>('connecting')
+  const [connection, setConnection] = useState<HubConnection>()
+  // Bumped on reconnect: the old stream ended with the old transport.
+  const [round, setRound] = useState(0)
   const handlersRef = useRef(handlers)
   useEffect(() => {
     handlersRef.current = handlers
@@ -48,50 +53,65 @@ export function useLiveTail(
   useEffect(() => {
     if (!enabled) return
     let disposed = false
-    let subscription: ISubscription<LiveBatch> | undefined
-    let connection: HubConnection | undefined
+    let created: HubConnection | undefined
     const update = (next: Exclude<LiveStatus, 'off'>) => {
       if (!disposed) setStatus(next)
     }
 
-    const subscribe = (connection: HubConnection) => {
-      subscription?.dispose()
-      let subscribed = false
-      const ids = signalIds ? signalIds.split(',').map(Number) : null
-      subscription = connection.stream<LiveBatch>('Tail', filter || null, ids).subscribe({
-        next: (batch) => {
-          if (disposed) return
-          if (subscribed) return handlersRef.current.onBatch(batch)
-          // The first (empty) push says the server is sending.
-          subscribed = true
-          update('live')
-          handlersRef.current.onSubscribed()
-        },
-        // A dropped connection ends the stream too; reconnecting (if it does) resubscribes.
-        error: () => update(connection.state === 'Reconnecting' ? 'reconnecting' : 'error'),
-        complete: () => update('error'),
-      })
-    }
-
     update('connecting')
     const start = async () => {
-      const created = await createTailConnection()
+      created = await createTailConnection()
       if (disposed) return
-      connection = created
-      created.onreconnecting(() => update('reconnecting'))
-      created.onreconnected(() => subscribe(created))
-      created.onclose(() => update('error'))
-      await created.start()
-      if (!disposed) subscribe(created)
+      const started = created
+      started.onreconnecting(() => update('reconnecting'))
+      started.onreconnected(() => {
+        if (!disposed) setRound((r) => r + 1)
+      })
+      started.onclose(() => update('error'))
+      await started.start()
+      if (!disposed) setConnection(started)
     }
     start().catch(() => update('error'))
 
     return () => {
       disposed = true
-      subscription?.dispose()
-      void connection?.stop()
+      setConnection(undefined)
+      void created?.stop()
     }
-  }, [enabled, filter, signalIds, signals.key])
+  }, [enabled])
+
+  useEffect(() => {
+    // While reconnecting (or closed), keep that status; reconnecting bumps `round`, which runs this again.
+    if (connection?.state !== 'Connected') return
+    let disposed = false
+    const update = (next: Exclude<LiveStatus, 'off'>) => {
+      if (!disposed) setStatus(next)
+    }
+
+    update('connecting')
+    if (!ready) return
+    let subscribed = false
+    const ids = signalIds ? signalIds.split(',').map(Number) : null
+    const subscription: ISubscription<LiveBatch> = connection.stream<LiveBatch>('Tail', filter || null, ids).subscribe({
+      next: (batch) => {
+        if (disposed) return
+        if (subscribed) return handlersRef.current.onBatch(batch)
+        // The first (empty) push says the server is sending.
+        subscribed = true
+        update('live')
+        handlersRef.current.onSubscribed()
+      },
+      // A dropped connection ends the stream too; reconnecting (if it does) resubscribes. Otherwise the server
+      // refused or ended the stream.
+      error: () => update(connection.state === 'Reconnecting' ? 'reconnecting' : 'error'),
+      complete: () => update('error'),
+    })
+
+    return () => {
+      disposed = true
+      subscription.dispose()
+    }
+  }, [connection, round, ready, filter, signalIds, signals.key])
 
   return enabled ? status : 'off'
 }
@@ -116,7 +136,8 @@ export const liveFlushMs = 250
  * Live tail state for the Events list: `rows` (newest first, capped) grows every {@link liveFlushMs} while not
  * `paused`; while paused, arrivals wait (the newest {@link liveRowCap}) and `waiting` counts them. `dropped` counts
  * events the server skipped because we fell behind. Everything resets when live mode is turned off or the filter
- * or signals change.
+ * or signals change. A (re)subscription while paused leaves the view as it is: `behind` is set (events stored while
+ * the stream was down aren't counted) and `onSubscribed` runs on `resume()` instead.
  */
 export function useLiveEvents(
   enabled: boolean,
@@ -124,30 +145,52 @@ export function useLiveEvents(
   paused: boolean,
   onSubscribed: () => void,
   signals: SelectedSignals = noSignals,
+  ready = true,
 ) {
   const [rows, setRows] = useState<LogEvent[]>([])
   const [waiting, setWaiting] = useState(0)
   const [dropped, setDropped] = useState(0)
+  const [behind, setBehind] = useState(false)
+  // Read by callbacks and the timer, which may run before `behind` re-renders.
+  const behindRef = useRef(false)
+  const markBehind = (value: boolean) => {
+    behindRef.current = value
+    setBehind(value)
+  }
   const pending = useRef<LogEvent[]>([])
   const arrived = useRef(0)
   const droppedTotal = useRef(0)
-
-  const status = useLiveTail(enabled, filter, signals, {
-    // History is reloaded from here on, so earlier streamed rows would only duplicate it.
-    onSubscribed: () => {
-      pending.current = []
-      arrived.current = 0
-      setRows([])
-      setWaiting(0)
-      onSubscribed()
-    },
-    onBatch: (batch) => {
-      pending.current.push(...batch.events)
-      if (pending.current.length > liveRowCap) pending.current = pending.current.slice(-liveRowCap)
-      arrived.current += batch.events.length
-      droppedTotal.current += batch.dropped
-    },
+  const latest = useRef({ paused, onSubscribed })
+  useEffect(() => {
+    latest.current = { paused, onSubscribed }
   })
+
+  // History is reloaded from here on, so earlier streamed rows would only duplicate it.
+  const reload = useCallback(() => {
+    pending.current = []
+    arrived.current = 0
+    behindRef.current = false
+    setRows([])
+    setWaiting(0)
+    setBehind(false)
+    latest.current.onSubscribed()
+  }, [])
+
+  const status = useLiveTail(
+    enabled,
+    filter,
+    signals,
+    {
+      onSubscribed: () => (latest.current.paused ? markBehind(true) : reload()),
+      onBatch: (batch) => {
+        pending.current.push(...batch.events)
+        if (pending.current.length > liveRowCap) pending.current = pending.current.slice(-liveRowCap)
+        arrived.current += batch.events.length
+        droppedTotal.current += batch.dropped
+      },
+    },
+    ready,
+  )
 
   useEffect(() => {
     if (!enabled) return
@@ -157,6 +200,8 @@ export function useLiveEvents(
         setWaiting(arrived.current)
         return
       }
+      // Resumed after a (re)subscription while paused (in case resume() ran before it was known).
+      if (behindRef.current) return reload()
       if (pending.current.length === 0) return
       // Arrival order; the newest goes on top.
       const incoming = pending.current.reverse()
@@ -166,7 +211,7 @@ export function useLiveEvents(
       setRows((current) => mergeNewestFirst(incoming, current))
     }, liveFlushMs)
     return () => clearInterval(timer)
-  }, [enabled, paused])
+  }, [enabled, paused, reload])
 
   useEffect(
     () => () => {
@@ -176,9 +221,15 @@ export function useLiveEvents(
       setRows([])
       setWaiting(0)
       setDropped(0)
+      markBehind(false)
     },
     [enabled, filter, signals.key],
   )
 
-  return { status, rows, waiting, dropped }
+  // Call when unpausing: catches up after a (re)subscription while paused.
+  const resume = () => {
+    if (behindRef.current) reload()
+  }
+
+  return { status, rows, waiting, dropped, behind, resume }
 }

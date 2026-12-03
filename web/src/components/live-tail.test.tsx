@@ -14,6 +14,8 @@ const hub = vi.hoisted(() => {
     started: 0,
     stopped: 0,
     push: (batch: unknown) => state.observer?.next(batch),
+    reconnecting: () => {},
+    reconnected: () => {},
   }
   const connection = {
     state: 'Connected',
@@ -23,11 +25,15 @@ const hub = vi.hoisted(() => {
       subscribe: (observer: Observer) => {
         state.streams.push(args)
         state.observer = observer
-        return { dispose: () => (state.observer = undefined) }
+        return {
+          dispose: () => {
+            if (state.observer === observer) state.observer = undefined
+          },
+        }
       },
     }),
-    onreconnecting: () => {},
-    onreconnected: () => {},
+    onreconnecting: (callback: () => void) => void (state.reconnecting = callback),
+    onreconnected: (callback: () => void) => void (state.reconnected = callback),
     onclose: () => {},
   }
   return { state, connection }
@@ -109,6 +115,7 @@ async function goLive() {
 }
 
 beforeEach(() => {
+  hub.connection.state = 'Connected'
   hub.state.observer = undefined
   hub.state.streams = []
   hub.state.started = 0
@@ -150,6 +157,76 @@ describe('Events live mode', () => {
 
     await user.click(screen.getByRole('button', { name: 'Resume' }))
     await waitFor(() => expect(messages()).toEqual(['while paused', 'old']))
+  })
+
+  it('keeps the paused view in place across a reconnect and catches up on resume', async () => {
+    let stored = [event('old')]
+    const fetchMock = stubEvents(() => stored)
+    const searches = () => fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/events')).length
+    renderApp('/events')
+    await screen.findByText('old')
+    const user = await goLive()
+    await push({ events: [event('streamed')], dropped: 0 })
+    await waitFor(() => expect(messages()).toEqual(['streamed', 'old']))
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+
+    act(() => hub.state.reconnecting())
+    expect(await screen.findByText('Connection lost, reconnecting…')).toBeInTheDocument()
+    stored = [event('stored while down'), event('streamed'), event('old')]
+    act(() => hub.state.reconnected())
+    await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    const before = searches()
+    await push({ events: [], dropped: 0 })
+    await push({ events: [event('after reconnect')], dropped: 0 })
+
+    expect(await screen.findByText('Paused. New events load when you resume.')).toBeInTheDocument()
+    expect(messages()).toEqual(['streamed', 'old'])
+    expect(searches()).toBe(before)
+
+    await user.click(screen.getByRole('button', { name: 'Resume' }))
+    await waitFor(() => expect(messages()).toEqual(['stored while down', 'streamed', 'old']))
+    expect(searches()).toBe(before + 1)
+    await screen.findByText(/new events appear at the top/)
+  })
+
+  it.each(['ack first', 'click first'])('catches up when Resume is clicked as the new stream starts (%s)', async (order) => {
+    let stored = [event('old')]
+    stubEvents(() => stored)
+    renderApp('/events')
+    await screen.findByText('old')
+    const user = await goLive()
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+    act(() => hub.state.reconnecting())
+    act(() => hub.state.reconnected())
+    await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    stored = [event('stored while down'), event('old')]
+
+    // The subscription and the click land before a re-render, in either order.
+    act(() => {
+      if (order === 'ack first') hub.state.push({ events: [], dropped: 0 })
+      screen.getByRole('button', { name: 'Resume' }).click()
+      if (order === 'click first') hub.state.push({ events: [], dropped: 0 })
+    })
+
+    await waitFor(() => expect(messages()).toEqual(['stored while down', 'old']))
+  })
+
+  it('waits for the reconnect before streaming a new filter', async () => {
+    stubEvents((filter) => [event(`old ${filter}`)])
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    hub.connection.state = 'Reconnecting'
+    act(() => hub.state.reconnecting())
+    await act(() => router.navigate({ to: '/events', search: { filter: 'bang' } }))
+    await screen.findByText('old bang')
+    expect(screen.getByText('Connection lost, reconnecting…')).toBeInTheDocument()
+    expect(hub.state.streams).toHaveLength(1)
+
+    hub.connection.state = 'Connected'
+    act(() => hub.state.reconnected())
+    await waitFor(() => expect(hub.state.streams).toEqual([['Tail', 'boom', null], ['Tail', 'bang', null]]))
   })
 
   it('keeps the rows in view in place when new ones arrive above them', async () => {
@@ -208,8 +285,10 @@ describe('Events live mode', () => {
     await waitFor(() => expect(messages()).toEqual(['boom 1', 'old boom']))
 
     await act(() => router.navigate({ to: '/events', search: { filter: '@Level = "Error"' } }))
-    await waitFor(() => expect(hub.state.stopped).toBe(1))
+    // A new stream on the open connection.
     await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    expect(hub.state.started).toBe(1)
+    expect(hub.state.stopped).toBe(0)
     expect(hub.state.streams[1]).toEqual(['Tail', '@Level = "Error"', null])
     await push({ events: [], dropped: 0 })
     await push({ events: [event('error 1')], dropped: 3 })
@@ -240,6 +319,76 @@ describe('Events live mode', () => {
 
     expect(await screen.findByRole('button', { name: 'Live' })).toBeDisabled()
     expect(hub.state.started).toBe(0)
+  })
+
+  it('turns off without a stream when the filter becomes invalid', async () => {
+    stubEvents((filter) =>
+      filter === '@Level ='
+        ? Response.json(
+            { errors: { filter: ['Query ends too early.'] }, position: 9, length: 0 },
+            { status: 400, headers: { 'Content-Type': 'application/problem+json' } },
+          )
+        : [event(`old ${filter}`)],
+    )
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    await act(() => router.navigate({ to: '/events', search: { filter: '@Level =' } }))
+
+    expect(await screen.findByText(/Query ends too early/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Live' })).toBeDisabled()
+    expect(screen.queryByText(/Live updates stopped/)).not.toBeInTheDocument()
+    // The server is never asked to stream the invalid filter.
+    expect(hub.state.streams).toEqual([['Tail', 'boom', null]])
+    await waitFor(() => expect(hub.state.stopped).toBe(1))
+  })
+
+  it('checks the filter again when switching back to an earlier one', async () => {
+    // Searches for 'slow' never answer; the next 'boom' search waits for `release`.
+    let release = () => {}
+    let held = false
+    stubEvents((filter) => [event(`old ${filter}`)])
+    const answer = globalThis.fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input)
+        if (url.includes('filter=slow')) return new Promise<Response>(() => {})
+        if (held && url.includes('filter=boom')) await new Promise<void>((resolve) => (release = resolve))
+        return answer(input, init)
+      }),
+    )
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    held = true
+    await act(() => router.navigate({ to: '/events', search: { filter: 'slow' } }))
+    await act(() => router.navigate({ to: '/events', search: { filter: 'boom' } }))
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+    expect(hub.state.streams).toHaveLength(1)
+
+    act(() => release())
+    await waitFor(() => expect(hub.state.streams).toEqual([['Tail', 'boom', null], ['Tail', 'boom', null]]))
+  })
+
+  it('holds one stream while the search fails for another reason', async () => {
+    const fetchMock = stubEvents((filter) => (filter === 'down' ? new Response(null, { status: 503 }) : [event(`old ${filter}`)]))
+    const searches = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('filter=down')).length
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    await act(() => router.navigate({ to: '/events', search: { filter: 'down' } }))
+    await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    expect(hub.state.streams[1]).toEqual(['Tail', 'down', null])
+    // Subscribed: the history reload fails again, which must not restart the stream.
+    for (let i = 0; i < 3; i++) await push({ events: [], dropped: 0 })
+    await waitFor(() => expect(searches()).toBe(2))
+
+    expect(hub.state.streams).toHaveLength(2)
+    expect(await screen.findByText(/new matching events appear at the top/)).toBeInTheDocument()
   })
 
   it('is unavailable while the filter is invalid', async () => {

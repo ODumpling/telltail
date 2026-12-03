@@ -265,9 +265,23 @@ public sealed class TailHub(
 {
     public const string Path = "/hubs/tail";
 
+    public override Task OnConnectedAsync()
+    {
+        Context.Items[typeof(SignInCheck)] = new SignInCheck { At = time.GetTimestamp() };
+        return base.OnConnectedAsync();
+    }
+
     public async IAsyncEnumerable<LiveTailBatch> Tail(
         string? filter, int[]? signals, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        // A new stream on an open connection (a new filter) keeps the connection's re-check clock.
+        var check = (SignInCheck)Context.Items[typeof(SignInCheck)]!;
+        if (!await SignInHoldsAsync(check))
+        {
+            Context.Abort();
+            yield break;
+        }
+
         var predicate = await CompileFilterAsync(filter, signals ?? [], cancellationToken);
         LiveTailSubscription subscription;
         try
@@ -282,26 +296,69 @@ public sealed class TailHub(
         using (subscription)
         {
             yield return LiveTailBatch.Empty;
-            var checkedAt = time.GetTimestamp();
             while (true)
             {
-                var batch = await subscription.ReadAsync(options.Value.MaxBatch, cancellationToken);
-
-                // The cookie was checked when the connection opened; re-check before sending more so a disabled or
-                // deleted user, or one who lost the Viewer role, stops receiving events. (Expiry: CloseOnAuthenticationExpiration.)
-                if (time.GetElapsedTime(checkedAt) >= options.Value.RecheckInterval)
+                // Wait no longer than the next re-check is due, so it runs even while nothing matches (nothing to send).
+                var interval = options.Value.RecheckInterval;
+                var due = interval - time.GetElapsedTime(Volatile.Read(ref check.At));
+                var min = interval > TimeSpan.Zero ? 0 : IdleRecheckWait.Ticks;
+                var batch = await ReadAsync(subscription, Math.Clamp(due.Ticks, min, MaxRecheckWait.Ticks), cancellationToken);
+                if (!await SignInHoldsAsync(check))
                 {
-                    if (!await IsStillViewerAsync(Context.User))
-                    {
-                        Context.Abort();
-                        yield break;
-                    }
-
-                    checkedAt = time.GetTimestamp();
+                    Context.Abort();
+                    yield break;
                 }
 
-                yield return batch;
+                if (batch is not null)
+                {
+                    yield return batch;
+                }
             }
+        }
+    }
+
+    // When this connection's sign-in was last checked; shared by its streams.
+    private sealed class SignInCheck
+    {
+        public long At;
+    }
+
+    // The cookie was checked when the connection opened; re-check once RecheckInterval has passed so a disabled or
+    // deleted user, one whose sessions were ended, or one who lost the Viewer role, stops receiving events. (Expiry:
+    // CloseOnAuthenticationExpiration.)
+    private async Task<bool> SignInHoldsAsync(SignInCheck check)
+    {
+        if (time.GetElapsedTime(Volatile.Read(ref check.At)) < options.Value.RecheckInterval)
+        {
+            return true;
+        }
+
+        if (!await IsStillViewerAsync(Context.User))
+        {
+            return false;
+        }
+
+        Volatile.Write(ref check.At, time.GetTimestamp());
+        return true;
+    }
+
+    // The wait between re-checks while nothing is sent with RecheckInterval zero (which re-checks before every message),
+    // and the longest one timer takes (a timer can't wait 50 days; a longer interval just wakes up idle now and then).
+    private static readonly TimeSpan IdleRecheckWait = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MaxRecheckWait = TimeSpan.FromDays(1);
+
+    // The next batch, or null once wait (ticks) has passed without one.
+    private async Task<LiveTailBatch?> ReadAsync(LiveTailSubscription subscription, long wait, CancellationToken cancellationToken)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromTicks(wait), time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        try
+        {
+            return await subscription.ReadAsync(options.Value.MaxBatch, linked.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
         }
     }
 

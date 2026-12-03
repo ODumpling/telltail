@@ -201,6 +201,54 @@ public sealed class LiveTailTests
     }
 
     [Fact]
+    public async Task Disabled_user_is_disconnected_while_nothing_matches_the_filter()
+    {
+        await using var factory = TellTailFactory.With(new Dictionary<string, string> { ["LiveTail:RecheckInterval"] = "00:00:00.200" });
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Closed += _ =>
+        {
+            closed.TrySetResult();
+            return Task.CompletedTask;
+        };
+        var batches = await TailAsync(hub, Ct, "@Message = 'never sent'");
+
+        var admin = factory.CreateAuthenticatedClient();
+        var users = await admin.GetFromJsonAsync<UserEndpoints.UserSummary[]>("/api/users", Ct);
+        var viewer = users!.Single(u => u.UserName == "viewer");
+        (await admin.PatchAsJsonAsync($"/api/users/{viewer.Id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+
+        // Nothing is sent, yet the re-check runs on time.
+        await closed.Task.WaitAsync(Timeout, Ct);
+        Assert.False(batches.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task New_stream_on_an_open_connection_rechecks_the_sign_in_once_due()
+    {
+        await using var factory = TellTailFactory.With(new Dictionary<string, string> { ["LiveTail:RecheckInterval"] = "00:00:00.300" });
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Closed += _ =>
+        {
+            closed.TrySetResult();
+            return Task.CompletedTask;
+        };
+
+        var admin = factory.CreateAuthenticatedClient();
+        var users = await admin.GetFromJsonAsync<UserEndpoints.UserSummary[]>("/api/users", Ct);
+        var viewer = users!.Single(u => u.UserName == "viewer");
+        (await admin.PatchAsJsonAsync($"/api/users/{viewer.Id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+        await Task.Delay(TimeSpan.FromMilliseconds(400), Ct);
+
+        // E.g. a new filter: the connection's sign-in is past due, so it is checked before subscribing.
+        await Assert.ThrowsAnyAsync<Exception>(() => TailAsync(hub, Ct));
+        await closed.Task.WaitAsync(Timeout, Ct);
+    }
+
+    [Fact]
     public async Task Browser_requests_from_another_origin_are_rejected()
     {
         await using var factory = new TellTailFactory();
