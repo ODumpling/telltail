@@ -28,7 +28,8 @@ namespace TellTail.Query;
 /// <para>
 /// Live tail runs .NET's backtracking engine for <see cref="BacktrackingTimeout"/>, then finishes the value with the
 /// linear-time NonBacktracking engine (so a pattern like <c>(a+)+$</c> can't hang it); past <see cref="MatchTimeout"/>
-/// there, or when the pattern is too large for that engine, the value doesn't match.
+/// there, or when the pattern is too large for that engine, the value doesn't match. After one such timeout the pattern
+/// goes straight to the linear-time engine, so a pattern that backtracks badly costs one timeout, not one per value.
 /// </para>
 /// <para>
 /// Known differences: live tail's <c>\b</c>/<c>\B</c> also count non-ASCII letters and digits as word characters,
@@ -89,6 +90,9 @@ public static class TqlRegex
 
         private readonly Lazy<Regex?> _linear;
 
+        // Set once the backtracking engine times out: later values (for every subscriber sharing this matcher) skip it.
+        private volatile bool _linearFirst;
+
         internal Matcher(string translated)
         {
             _backtracking = new Regex(translated, RegexOptions.CultureInvariant, BacktrackingTimeout);
@@ -115,12 +119,18 @@ public static class TqlRegex
         public bool IsMatch(string value)
         {
             ArgumentNullException.ThrowIfNull(value);
+            if (_linearFirst)
+            {
+                return LinearIsMatch(value);
+            }
+
             try
             {
                 return _backtracking.IsMatch(value);
             }
             catch (RegexMatchTimeoutException)
             {
+                _linearFirst = _linear.Value is not null;
                 return LinearIsMatch(value);
             }
         }

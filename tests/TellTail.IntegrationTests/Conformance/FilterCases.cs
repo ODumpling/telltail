@@ -391,6 +391,7 @@ public static class FilterCases
         { @"@Message matches 'a.b\*c'", ["r6"] },
         { @"@Message matches '[]a]\.b'", ["r6"] },
         { "@Message matches '[^]a]a'", ["r1", "r3", "r6", "r7"] },
+        { "@Message matches '[^])]paren'", ["r6"] },
         { @"@Message matches '\x47ET'", ["r1"] },
         { @"@Message matches '\pL\.b'", ["r6"] },
         { @"@Message matches '\PN😀'", ["r4"] },

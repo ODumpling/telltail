@@ -222,6 +222,23 @@ public sealed class TqlRegexTests
         Assert.True(matcher.LinearIsMatch(new string('é', 150)));
     }
 
+    [Fact]
+    public void After_a_timeout_later_values_skip_the_backtracking_engine()
+    {
+        var regex = TqlRegex.Compile("^(a|aa)+$");
+        var value = new string('a', 60) + "!";
+        Assert.False(regex.IsMatch(value));
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 50; i++)
+        {
+            Assert.False(regex.IsMatch(value));
+        }
+
+        Assert.True(regex.IsMatch("aaa"));
+        Assert.True(watch.Elapsed < TimeSpan.FromMilliseconds(500), $"took {watch.Elapsed}");
+    }
+
     [Theory]
     [InlineData("^(a+)+$", "!", false)]
     [InlineData("(?:a+)+$x|zzz", "zzz", true)]

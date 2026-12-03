@@ -46,8 +46,9 @@ public sealed class ClickHouseDialect : ISqlDialect
     // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on). Its
     // required-substring analysis (the match prefilter and the message skip index) misreads some patterns ([^]a]a,
     // \x41, \pLé, a multi-byte character before ?) and skips values that match; a never-matching alternative with no
-    // text (\b\B) leaves it no required substring, so it is off.
-    public string RegexPattern(string pattern) => $"(?-s)(?:{pattern})|\\b\\B";
+    // text (\b\B) leaves it no required substring, so it is off. It goes first: the analysis can lose its place in
+    // the pattern ([^])] reads as the group's end) and never see a later branch.
+    public string RegexPattern(string pattern) => $"(?-s)\\b\\B|(?:{pattern})";
 
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 
