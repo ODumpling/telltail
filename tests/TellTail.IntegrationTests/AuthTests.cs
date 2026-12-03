@@ -57,7 +57,7 @@ public sealed class AuthTests : IAsyncDisposable
         Assert.Equal(TellTailFactory.AdminUserName, (await setup.Content.ReadFromJsonAsync<UserDto>(Ct))!.UserName);
         AssertAuthCookie(setup);
 
-        Assert.Equal(new AuthStateDto(true, false, new UserDto("admin")), await client.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct));
+        Assert.Equal(new AuthStateDto(true, false, new UserDto("admin", "Admin")), await client.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct));
         Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/apikeys", Ct)).StatusCode);
 
         var again = await client.PostAsJsonAsync("/api/auth/setup", new { userName = "intruder", password = "another long password" }, Ct);
@@ -249,7 +249,7 @@ public sealed class AuthTests : IAsyncDisposable
 
     private static StringContent Json(string json) => new(json, Encoding.UTF8, "application/json");
 
-    private sealed record UserDto(string UserName);
+    private sealed record UserDto(string UserName, string? Role = null);
 
     private sealed record AuthStateDto(bool Enabled, bool SetupRequired, UserDto? User);
 }

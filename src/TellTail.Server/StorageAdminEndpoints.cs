@@ -2,12 +2,12 @@ using TellTail.Storage.Embedded;
 
 namespace TellTail.Server;
 
-/// <summary>Storage administration: <c>/api/admin/storage</c>, with the last retention pass.</summary>
+/// <summary>Storage administration: <c>/api/admin/storage</c>, with the last retention pass. Readable by every role.</summary>
 public static class StorageAdminEndpoints
 {
     public static RouteGroupBuilder MapStorageAdminEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/admin/storage", GetStorage).WithName("GetStorage");
+        api.MapGet("/admin/storage", GetStorage).WithName("GetStorage").RequireAuthorization(UserAuthentication.ViewerPolicy);
         return api;
     }
 

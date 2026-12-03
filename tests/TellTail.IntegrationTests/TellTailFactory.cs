@@ -79,11 +79,31 @@ public class TellTailFactory : WebApplicationFactory<Program>
     /// </summary>
     public HttpClient CreateAuthenticatedClient() => SignIn().GetAwaiter().GetResult();
 
-    private async Task<HttpClient> SignIn()
+    /// <summary>
+    /// A client signed in as a new user with <paramref name="role"/> (created by the admin), named
+    /// <paramref name="userName"/> (default: the role in lower case) with password <see cref="AdminPassword"/>.
+    /// </summary>
+    public HttpClient CreateAuthenticatedClient(string role, string? userName = null) => SignInAs(role, userName).GetAwaiter().GetResult();
+
+    private async Task<HttpClient> SignInAs(string role, string? userName)
+    {
+        userName ??= role.ToLowerInvariant();
+        var admin = await SignIn();
+        (await admin.PostAsJsonAsync("/api/users", new { userName, password = AdminPassword, role })).EnsureSuccessStatusCode();
+        return await SignIn(userName);
+    }
+
+    private async Task<HttpClient> SignIn(string userName = AdminUserName)
     {
         var client = CreateClient();
         client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
-        var credentials = new { userName = AdminUserName, password = AdminPassword };
+        var credentials = new { userName, password = AdminPassword };
+        if (userName != AdminUserName)
+        {
+            (await client.PostAsJsonAsync("/api/auth/login", credentials)).EnsureSuccessStatusCode();
+            return client;
+        }
+
         var setup = await client.PostAsJsonAsync("/api/auth/setup", credentials);
         if (setup.StatusCode == HttpStatusCode.Conflict)
         {

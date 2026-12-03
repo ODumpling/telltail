@@ -1,0 +1,190 @@
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import { renderApp, signedInAs } from '@/test/render-app'
+import type { Role, User } from '@/lib/api'
+
+type Handler = (init: RequestInit | undefined) => Response
+
+const version = () => Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
+
+function stubApi(role: Role, routes: Record<string, Handler> = {}) {
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input)
+    const handler = routes[`${init?.method ?? 'GET'} ${url}`]
+    if (handler) return handler(init)
+    if (url === '/api/auth/state') return signedInAs(role)
+    if (url === '/api/version') return version()
+    if (url.startsWith('/api/events')) return Response.json({ events: [] })
+    if (url === '/api/admin/storage')
+      return Response.json({
+        totalRows: 0,
+        totalBytes: 0,
+        hotRows: 0,
+        hotBytes: 0,
+        segmentCount: 0,
+        segmentRows: 0,
+        segmentBytes: 0,
+        segments: [],
+      })
+    return new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+const user = (overrides: Partial<User>): User => ({ id: 'u1', userName: 'admin', role: 'Admin', disabled: false, ...overrides })
+
+const body = (fetchMock: ReturnType<typeof stubApi>, method: string, url: string) =>
+  JSON.parse(String(fetchMock.mock.calls.find(([u, init]) => String(u) === url && init?.method === method)?.[1]?.body)) as unknown
+
+describe('Settings > Users', () => {
+  it('lists users; your own row has no role, disable or delete controls', async () => {
+    stubApi('Admin', {
+      'GET /api/users': () =>
+        Response.json([user({}), user({ id: 'u2', userName: 'bob', role: 'Editor', disabled: true })]),
+    })
+
+    renderApp('/settings/users')
+
+    const rows = await screen.findAllByRole('row')
+    expect(rows).toHaveLength(3)
+    expect(within(rows[1]).getByText('(you)')).toBeInTheDocument()
+    expect(within(rows[1]).queryByRole('combobox')).not.toBeInTheDocument()
+    expect(within(rows[1]).queryByRole('button', { name: /Disable|Delete/ })).not.toBeInTheDocument()
+    expect(within(rows[1]).getByRole('button', { name: 'Reset password for admin' })).toBeInTheDocument()
+    expect(within(rows[2]).getByRole('combobox', { name: 'Role for bob' })).toHaveValue('Editor')
+    expect(within(rows[2]).getByText('Disabled')).toBeInTheDocument()
+    expect(within(rows[2]).getByRole('button', { name: 'Enable bob' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Users' })).toHaveAttribute('aria-current', 'page')
+  })
+
+  it('adds a user with an initial password and role', async () => {
+    const actor = userEvent.setup()
+    let users = [user({})]
+    const fetchMock = stubApi('Admin', {
+      'GET /api/users': () => Response.json(users),
+      'POST /api/users': (init) => {
+        const request = JSON.parse(String(init?.body)) as { userName: string; role: Role }
+        const created = user({ id: 'u3', userName: request.userName, role: request.role })
+        users = [...users, created]
+        return Response.json(created, { status: 201 })
+      },
+    })
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Add user' }))
+    const form = screen.getByRole('form', { name: 'Add user' })
+    await actor.click(within(form).getByRole('button', { name: 'Add user' }))
+    expect(within(form).getByText('Enter a user name.')).toBeInTheDocument()
+    expect(within(form).getByText('Use at least 12 characters.')).toBeInTheDocument()
+
+    await actor.type(within(form).getByLabelText('User name'), ' carol ')
+    await actor.type(within(form).getByLabelText('Initial password'), 'a long enough password')
+    await actor.selectOptions(within(form).getByLabelText('Role'), 'Editor')
+    await actor.click(within(form).getByRole('button', { name: 'Add user' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Added carol')
+    expect(body(fetchMock, 'POST', '/api/users')).toEqual({ userName: 'carol', password: 'a long enough password', role: 'Editor' })
+    expect(await screen.findByRole('cell', { name: 'carol' })).toBeInTheDocument()
+  })
+
+  it('shows server validation errors on the add form', async () => {
+    const actor = userEvent.setup()
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({})]),
+      'POST /api/users': () =>
+        Response.json({ title: 'One or more validation errors occurred.', errors: { userName: ["Username 'admin' is already taken."] } }, { status: 400 }),
+    })
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Add user' }))
+    const form = screen.getByRole('form', { name: 'Add user' })
+    await actor.type(within(form).getByLabelText('User name'), 'admin')
+    await actor.type(within(form).getByLabelText('Initial password'), 'a long enough password')
+    await actor.click(within(form).getByRole('button', { name: 'Add user' }))
+
+    expect(await within(form).findByText("Username 'admin' is already taken.")).toBeInTheDocument()
+    expect(within(form).getByLabelText('User name')).toHaveAttribute('aria-invalid', 'true')
+  })
+
+  it('changes a role, disables, resets a password and deletes', async () => {
+    const actor = userEvent.setup()
+    let bob = user({ id: 'u2', userName: 'bob', role: 'Viewer' })
+    let users = () => [user({}), bob]
+    const fetchMock = stubApi('Admin', {
+      'GET /api/users': () => Response.json(users()),
+      'PATCH /api/users/u2': (init) => {
+        bob = { ...bob, ...(JSON.parse(String(init?.body)) as Partial<User>) }
+        return Response.json(bob)
+      },
+      'POST /api/users/u2/password': () => new Response(null, { status: 204 }),
+      'DELETE /api/users/u2': () => {
+        users = () => [user({})]
+        return new Response(null, { status: 204 })
+      },
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    renderApp('/settings/users')
+    await actor.selectOptions(await screen.findByRole('combobox', { name: 'Role for bob' }), 'Editor')
+    expect(body(fetchMock, 'PATCH', '/api/users/u2')).toEqual({ role: 'Editor' })
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Role for bob' })).toHaveValue('Editor'))
+
+    await actor.click(screen.getByRole('button', { name: 'Disable bob' }))
+    expect(await screen.findByRole('button', { name: 'Enable bob' })).toBeInTheDocument()
+
+    await actor.click(screen.getByRole('button', { name: 'Reset password for bob' }))
+    const form = screen.getByRole('form', { name: 'Reset password for bob' })
+    await actor.type(within(form).getByLabelText('New password for bob'), 'another long password')
+    await actor.click(within(form).getByRole('button', { name: 'Set password' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Password for bob changed')
+    expect(body(fetchMock, 'POST', '/api/users/u2/password')).toEqual({ password: 'another long password' })
+
+    await actor.click(screen.getByRole('button', { name: 'Delete bob' }))
+    await waitFor(() => expect(screen.queryByRole('cell', { name: 'bob' })).not.toBeInTheDocument())
+  })
+
+  it('shows why the server refused a change', async () => {
+    const actor = userEvent.setup()
+    stubApi('Admin', {
+      'GET /api/users': () => Response.json([user({}), user({ id: 'u2', userName: 'root', role: 'Admin' })]),
+      'PATCH /api/users/u2': () => Response.json({ title: 'At least one enabled Admin must remain.' }, { status: 409 }),
+    })
+
+    renderApp('/settings/users')
+    await actor.click(await screen.findByRole('button', { name: 'Disable root' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('At least one enabled Admin must remain.')
+  })
+})
+
+describe('Role-based UI', () => {
+  it.each(['Viewer', 'Editor'] as const)('%s sees only Storage in Settings and no admin pages', async (role) => {
+    const fetchMock = stubApi(role)
+
+    const { router } = renderApp('/settings')
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/settings/storage'))
+    const nav = await screen.findByRole('navigation', { name: 'Settings' })
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Storage'])
+    expect(screen.getByText(role)).toBeInTheDocument()
+
+    await router.navigate({ to: '/settings/users' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
+    await router.navigate({ to: '/settings/api-keys' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/users')
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/apikeys')
+  })
+
+  it('Admin sees every Settings section', async () => {
+    stubApi('Admin', { 'GET /api/apikeys': () => Response.json([]) })
+
+    const { router } = renderApp('/settings')
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/settings/api-keys'))
+    const nav = await screen.findByRole('navigation', { name: 'Settings' })
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Storage'])
+  })
+})

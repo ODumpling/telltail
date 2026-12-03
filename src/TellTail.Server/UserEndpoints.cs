@@ -1,0 +1,293 @@
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using TellTail.Data;
+using TellTail.Data.Users;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// User management for Admins: <c>/api/users</c>. Every user has exactly one role. An Admin can't change their own
+/// role, disable or delete themselves, and no change may leave no enabled Admin.
+/// </summary>
+public static class UserEndpoints
+{
+    public static RouteGroupBuilder MapUserEndpoints(this RouteGroupBuilder api)
+    {
+        var users = api.MapGroup("/users").RequireAuthorization(UserAuthentication.AdminPolicy);
+        users.MapGet("", List).WithName("ListUsers");
+        users.MapPost("", Create).WithName("CreateUser");
+        users.MapPatch("/{id}", Update).WithName("UpdateUser");
+        users.MapPost("/{id}/password", ResetPassword).WithName("ResetUserPassword");
+        users.MapDelete("/{id}", Delete).WithName("DeleteUser");
+        return api;
+    }
+
+    /// <summary>Creates a user with <paramref name="role"/> in one transaction; on failure returns a validation problem.</summary>
+    internal static async Task<(TellTailUser? User, IResult? Errors)> CreateUserAsync(
+        UserManager<TellTailUser> users, MetadataDbContext db, string? userName, string? password, string role, CancellationToken cancellationToken)
+    {
+        var user = new TellTailUser(userName?.Trim() ?? "");
+        if (string.IsNullOrEmpty(user.UserName))
+        {
+            return (null, ValidationProblem(IdentityResult.Failed(new IdentityError { Code = "InvalidUserName", Description = "A user name is required." })));
+        }
+
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var created = await users.CreateAsync(user, password ?? "");
+        if (created.Succeeded)
+        {
+            created = await users.AddToRoleAsync(user, role);
+        }
+
+        if (!created.Succeeded)
+        {
+            return (null, ValidationProblem(created));
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return (user, null);
+    }
+
+    private static async Task<IResult> List(MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        var users = await db.Users.AsNoTracking().OrderBy(u => u.NormalizedUserName).ToListAsync(cancellationToken);
+        var roles = await RolesByUserAsync(db, cancellationToken);
+        return TypedResults.Ok(users.Select(u => ToDto(u, roles.GetValueOrDefault(u.Id))));
+    }
+
+    private static async Task<IResult> Create(
+        CreateUserRequest request,
+        UserManager<TellTailUser> users,
+        MetadataDbContext db,
+        UserAuthentication.UserGate gate,
+        CancellationToken cancellationToken)
+    {
+        if (Role.Normalize(request.Role) is not { } role)
+        {
+            return InvalidRole();
+        }
+
+        await gate.Lock.WaitAsync(cancellationToken);
+        try
+        {
+            var (user, errors) = await CreateUserAsync(users, db, request.UserName, request.Password, role, cancellationToken);
+            return user is null ? errors! : TypedResults.Created((string?)null, ToDto(user, role));
+        }
+        finally
+        {
+            gate.Lock.Release();
+        }
+    }
+
+    private static async Task<IResult> Update(
+        string id,
+        UpdateUserRequest request,
+        HttpContext http,
+        UserManager<TellTailUser> users,
+        MetadataDbContext db,
+        UserAuthentication.UserGate gate,
+        CancellationToken cancellationToken)
+    {
+        string? newRole = null;
+        if (request.Role is not null && (newRole = Role.Normalize(request.Role)) is null)
+        {
+            return InvalidRole();
+        }
+
+        await gate.Lock.WaitAsync(cancellationToken);
+        try
+        {
+            if (await users.FindByIdAsync(id) is not { } user)
+            {
+                return TypedResults.NotFound();
+            }
+
+            var currentRoles = await users.GetRolesAsync(user);
+            var currentRole = Role.All.FirstOrDefault(currentRoles.Contains);
+            newRole ??= currentRole;
+            var disabled = request.Disabled ?? user.Disabled;
+            if (newRole == currentRole && disabled == user.Disabled)
+            {
+                return TypedResults.Ok(ToDto(user, currentRole));
+            }
+
+            if (id == users.GetUserId(http.User))
+            {
+                return Conflict("You can't change your own role or disable yourself.");
+            }
+
+            if (await RemovesLastAdminAsync(db, user, currentRole, cancellationToken) && (newRole != Role.Admin || disabled))
+            {
+                return Conflict("At least one enabled Admin must remain.");
+            }
+
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            if (newRole != currentRole)
+            {
+                var changed = await users.RemoveFromRolesAsync(user, currentRoles);
+                if (changed.Succeeded)
+                {
+                    changed = await users.AddToRoleAsync(user, newRole!);
+                }
+
+                if (!changed.Succeeded)
+                {
+                    return ValidationProblem(changed);
+                }
+            }
+
+            if (disabled != user.Disabled)
+            {
+                user.Disabled = disabled;
+
+                // A new stamp also ends the user's existing sessions.
+                var changed = await users.UpdateSecurityStampAsync(user);
+                if (!changed.Succeeded)
+                {
+                    return ValidationProblem(changed);
+                }
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            return TypedResults.Ok(ToDto(user, newRole));
+        }
+        finally
+        {
+            gate.Lock.Release();
+        }
+    }
+
+    private static async Task<IResult> ResetPassword(
+        string id,
+        PasswordRequest request,
+        HttpContext http,
+        UserManager<TellTailUser> users,
+        SignInManager<TellTailUser> signIn,
+        UserAuthentication.UserGate gate,
+        CancellationToken cancellationToken)
+    {
+        await gate.Lock.WaitAsync(cancellationToken);
+        try
+        {
+            if (await users.FindByIdAsync(id) is not { } user)
+            {
+                return TypedResults.NotFound();
+            }
+
+            var password = request.Password ?? "";
+            var errors = new List<IdentityError>();
+            foreach (var validator in users.PasswordValidators)
+            {
+                errors.AddRange((await validator.ValidateAsync(users, user, password)).Errors);
+            }
+
+            if (errors.Count > 0)
+            {
+                return ValidationProblem(IdentityResult.Failed([.. errors]));
+            }
+
+            // New hash, lockout cleared, new security stamp (ends the user's sessions) in one save.
+            user.PasswordHash = users.PasswordHasher.HashPassword(user, password);
+            user.AccessFailedCount = 0;
+            user.LockoutEnd = null;
+            var updated = await users.UpdateSecurityStampAsync(user);
+            if (!updated.Succeeded)
+            {
+                return ValidationProblem(updated);
+            }
+
+            if (id == users.GetUserId(http.User))
+            {
+                // Keep the Admin who reset their own password signed in.
+                await signIn.SignInAsync(user, isPersistent: false);
+            }
+
+            return TypedResults.NoContent();
+        }
+        finally
+        {
+            gate.Lock.Release();
+        }
+    }
+
+    private static async Task<IResult> Delete(
+        string id,
+        HttpContext http,
+        UserManager<TellTailUser> users,
+        MetadataDbContext db,
+        UserAuthentication.UserGate gate,
+        CancellationToken cancellationToken)
+    {
+        await gate.Lock.WaitAsync(cancellationToken);
+        try
+        {
+            if (await users.FindByIdAsync(id) is not { } user)
+            {
+                return TypedResults.NotFound();
+            }
+
+            if (id == users.GetUserId(http.User))
+            {
+                return Conflict("You can't delete yourself.");
+            }
+
+            var role = Role.All.FirstOrDefault((await users.GetRolesAsync(user)).Contains);
+            if (await RemovesLastAdminAsync(db, user, role, cancellationToken))
+            {
+                return Conflict("At least one enabled Admin must remain.");
+            }
+
+            var deleted = await users.DeleteAsync(user);
+            return deleted.Succeeded ? TypedResults.NoContent() : ValidationProblem(deleted);
+        }
+        finally
+        {
+            gate.Lock.Release();
+        }
+    }
+
+    /// <summary>True when <paramref name="user"/> is the only enabled Admin.</summary>
+    private static async Task<bool> RemovesLastAdminAsync(MetadataDbContext db, TellTailUser user, string? role, CancellationToken cancellationToken)
+    {
+        if (role != Role.Admin || user.Disabled)
+        {
+            return false;
+        }
+
+        var adminId = Role.Id(Role.Admin);
+        return !await db.UserRoles.AnyAsync(
+            ur => ur.RoleId == adminId && ur.UserId != user.Id && db.Users.Any(u => u.Id == ur.UserId && !u.Disabled),
+            cancellationToken);
+    }
+
+    private static async Task<Dictionary<string, string>> RolesByUserAsync(MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        var assignments = await db.UserRoles.AsNoTracking().ToListAsync(cancellationToken);
+        return assignments
+            .Select(a => (a.UserId, Role: Role.All.FirstOrDefault(r => Role.Id(r) == a.RoleId)))
+            .Where(a => a.Role is not null)
+            .GroupBy(a => a.UserId)
+            .ToDictionary(g => g.Key, g => Role.All.First(r => g.Any(a => a.Role == r)));
+    }
+
+    private static UserSummary ToDto(TellTailUser user, string? role) => new(user.Id, user.UserName!, role, user.Disabled);
+
+    private static IResult InvalidRole() =>
+        TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["role"] = [$"Expected one of {string.Join(", ", Role.All)}."] });
+
+    private static IResult Conflict(string title) => TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: title);
+
+    private static IResult ValidationProblem(IdentityResult result) =>
+        TypedResults.ValidationProblem(result.Errors
+            .GroupBy(e => e.Code.StartsWith("Password", StringComparison.Ordinal) ? "password" : "userName")
+            .ToDictionary(g => g.Key, g => g.Select(e => e.Description).ToArray()));
+
+    public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled);
+
+    public sealed record CreateUserRequest(string? UserName, string? Password, string? Role);
+
+    /// <summary>Omitted fields stay as they are.</summary>
+    public sealed record UpdateUserRequest(string? Role, bool? Disabled);
+
+    public sealed record PasswordRequest(string? Password);
+}

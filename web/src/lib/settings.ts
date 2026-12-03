@@ -1,0 +1,8 @@
+import type { Role } from '@/lib/api'
+
+/** Settings sections in nav order, each shown only to users whose role can use it. */
+export const settingsSections: readonly { to: '/settings/api-keys' | '/settings/users' | '/settings/storage'; label: string; minimum: Role }[] = [
+  { to: '/settings/api-keys', label: 'API keys', minimum: 'Admin' },
+  { to: '/settings/users', label: 'Users', minimum: 'Admin' },
+  { to: '/settings/storage', label: 'Storage', minimum: 'Viewer' },
+]

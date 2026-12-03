@@ -1,6 +1,7 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider, createMemoryHistory, createRouter } from '@tanstack/react-router'
 import { render } from '@testing-library/react'
+import type { Role } from '@/lib/api'
 import { createQueryClient } from '@/lib/query-client'
 import { searchSerialization } from '@/lib/search'
 import { routeTree } from '@/routeTree.gen'
@@ -24,5 +25,9 @@ export function renderApp(path = '/') {
   }
 }
 
-/** `/api/auth/state` for a signed-in admin. */
-export const signedIn = () => Response.json({ enabled: true, setupRequired: false, user: { userName: 'admin' } })
+/** `/api/auth/state` for a signed-in user named after their role in lower case. */
+export const signedInAs = (role: Role) =>
+  Response.json({ enabled: true, setupRequired: false, user: { userName: role.toLowerCase(), role } })
+
+/** `/api/auth/state` for the signed-in admin. */
+export const signedIn = () => signedInAs('Admin')

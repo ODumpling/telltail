@@ -16,7 +16,12 @@ async function getJson<T>(path: string): Promise<T> {
   return (await response.json()) as T
 }
 
-export type AuthUser = { userName: string }
+export type Role = 'Admin' | 'Editor' | 'Viewer'
+
+/** Highest first. */
+export const roles: readonly Role[] = ['Admin', 'Editor', 'Viewer']
+
+export type AuthUser = { userName: string; role: Role | null }
 
 /** `enabled: false` means sign-in is turned off (local dev): no setup, no login. */
 export type AuthState = { enabled: boolean; setupRequired: boolean; user: AuthUser | null }
@@ -175,13 +180,15 @@ export type CreateApiKeyRequest = {
 /** The token is only ever returned here, once. */
 export type CreatedApiKey = { apiKey: ApiKey; token: string }
 
-/** A failed API call; `errors` holds field validation messages from a 400 response. */
+/** A failed API call; `errors` holds field validation messages from a 400 response, `title` the server's reason. */
 export class ApiError extends Error {
   readonly errors: Record<string, string[]>
+  readonly title: string | undefined
 
-  constructor(message: string, errors: Record<string, string[]> = {}) {
+  constructor(message: string, errors: Record<string, string[]> = {}, title?: string) {
     super(message)
     this.errors = errors
+    this.title = title
   }
 }
 
@@ -197,8 +204,8 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
   })
   if (response.ok) return response
   if (response.status === 401) throw new UnauthorizedError(`${method} ${path} failed: 401`)
-  const problem = (await response.json().catch(() => null)) as { errors?: Record<string, string[]> } | null
-  throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors)
+  const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
+  throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors, problem?.title)
 }
 
 export const apiKeysQuery = queryOptions({
@@ -273,4 +280,31 @@ export async function saveRetention(settings: RetentionSettings): Promise<Retent
 
 export async function runRetention(): Promise<RetentionRun> {
   return (await (await send('POST', '/api/retention/run')).json()) as RetentionRun
+}
+
+export type User = { id: string; userName: string; role: Role | null; disabled: boolean }
+
+export const usersQuery = queryOptions({
+  queryKey: ['users'],
+  queryFn: () => getJson<User[]>('/api/users'),
+})
+
+export type CreateUserRequest = { userName: string; password: string; role: Role }
+
+export async function createUser(request: CreateUserRequest): Promise<User> {
+  return (await (await send('POST', '/api/users', request)).json()) as User
+}
+
+/** Changes the role and/or enables or disables the user; omitted fields stay as they are. */
+export async function updateUser(id: string, changes: { role?: Role; disabled?: boolean }): Promise<User> {
+  return (await (await send('PATCH', `/api/users/${encodeURIComponent(id)}`, changes)).json()) as User
+}
+
+/** Sets a new password and signs the user out everywhere. */
+export async function resetPassword(id: string, password: string): Promise<void> {
+  await send('POST', `/api/users/${encodeURIComponent(id)}/password`, { password })
+}
+
+export async function deleteUser(id: string): Promise<void> {
+  await send('DELETE', `/api/users/${encodeURIComponent(id)}`)
 }

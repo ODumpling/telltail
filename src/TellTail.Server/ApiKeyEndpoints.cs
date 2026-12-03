@@ -3,7 +3,7 @@ using TellTail.Data.ApiKeys;
 
 namespace TellTail.Server;
 
-/// <summary>API key management: <c>/api/apikeys</c>. The token is returned only by create.</summary>
+/// <summary>API key management (Admins): <c>/api/apikeys</c>. The token is returned only by create.</summary>
 public static class ApiKeyEndpoints
 {
     private const string IngestPermission = "ingest";
@@ -11,7 +11,7 @@ public static class ApiKeyEndpoints
 
     public static RouteGroupBuilder MapApiKeyEndpoints(this RouteGroupBuilder api)
     {
-        var keys = api.MapGroup("/apikeys");
+        var keys = api.MapGroup("/apikeys").RequireAuthorization(UserAuthentication.AdminPolicy);
         keys.MapGet("", List).WithName("ListApiKeys");
         keys.MapPost("", Create).WithName("CreateApiKey");
         keys.MapDelete("/{id:int}", Revoke).WithName("RevokeApiKey");
