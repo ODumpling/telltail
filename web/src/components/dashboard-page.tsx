@@ -114,8 +114,8 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
     void navigate({
       search: { range: next.range ?? (next.from || next.to ? undefined : 'all'), from: next.from, to: next.to },
     })
-  // Reruns every panel; a relative range moves to now.
-  const refresh = () => void queryClient.refetchQueries({ queryKey: ['query'] })
+  // Reruns every panel on screen; a relative range moves to now.
+  const refresh = () => void queryClient.refetchQueries({ queryKey: ['query'], type: 'active' })
 
   return (
     <div className="flex flex-col gap-4 p-6">
@@ -243,8 +243,6 @@ const newPanel = (key: number): DraftPanel => ({
   width: 6,
   height: 2,
 })
-
-const widths = [2, 3, 4, 6, 8, 9, 12]
 
 /** The panel at `index` moved `by` places. */
 function move(draft: Draft, index: number, by: number): Draft {
@@ -549,7 +547,7 @@ function PanelEditor({
         {select(
           'width',
           'Width',
-          [...new Set([...widths, panel.width])].sort((a, b) => a - b).map((w) => (
+          Array.from({ length: panelColumns }, (_, i) => i + 1).map((w) => (
             <option key={w} value={w}>
               {widthLabel(w)}
             </option>

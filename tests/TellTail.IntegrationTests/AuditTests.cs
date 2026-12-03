@@ -118,7 +118,7 @@ public sealed class AuditTests : IAsyncDisposable
         var adminUser = await db.Users.AsNoTracking().SingleAsync(Ct);
         var key = await db.ApiKeys.AsNoTracking().SingleAsync(Ct);
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Changed webhook URL, webhook secret" });
-        Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "1 panel" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         string[] secrets = [Password, NewPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));

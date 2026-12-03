@@ -41,18 +41,19 @@ public static class DashboardEndpoints
     private static async Task<IResult> Update(
         int id, DashboardInput request, DashboardService dashboards, IAuditLog audit, CancellationToken cancellationToken)
     {
+        var before = await dashboards.GetAsync(id, cancellationToken);
         var (dashboard, errors) = await dashboards.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
         }
 
-        if (dashboard is null)
+        if (dashboard is null || before is null)
         {
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.DashboardUpdate, Target(dashboard), Summary(dashboard), cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.DashboardUpdate, Target(dashboard), Changes(before, dashboard), cancellationToken: cancellationToken);
         return TypedResults.Ok(ToDto(dashboard));
     }
 
@@ -73,6 +74,19 @@ public static class DashboardEndpoints
     private static AuditTarget Target(Dashboard dashboard) =>
         new(AuditTargets.Dashboard, dashboard.Id.ToString(CultureInfo.InvariantCulture), dashboard.Title);
 
+    /// <summary>Names of the changed settings, then the panel count.</summary>
+    private static string Changes(Dashboard before, Dashboard after)
+    {
+        var changed = new (string Name, bool Changed)[]
+        {
+            ("title", before.Title != after.Title),
+            ("time range", before.TimeRange != after.TimeRange),
+            ("auto-refresh", before.RefreshInterval != after.RefreshInterval),
+            ("panels", !before.Panels.Select(PanelDto.From).SequenceEqual(after.Panels.Select(PanelDto.From))),
+        }.Where(c => c.Changed).Select(c => c.Name).ToList();
+        return $"{(changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}")}; {Summary(after)}";
+    }
+
     private static string Summary(Dashboard dashboard) =>
         dashboard.Panels.Count == 1 ? "1 panel" : $"{dashboard.Panels.Count.ToString(CultureInfo.InvariantCulture)} panels";
 
@@ -81,8 +95,7 @@ public static class DashboardEndpoints
         dashboard.Title,
         dashboard.TimeRange,
         dashboard.RefreshInterval,
-        dashboard.Panels.Select(p => new PanelDto(
-            p.Title, p.Query, p.Visualization.ToString().ToLowerInvariant(), p.Width, p.Height)).ToList(),
+        dashboard.Panels.Select(PanelDto.From).ToList(),
         dashboard.CreatedAt,
         dashboard.UpdatedAt);
 
@@ -98,5 +111,9 @@ public static class DashboardEndpoints
         DateTimeOffset UpdatedAt);
 
     /// <param name="Visualization"><c>chart</c>, <c>table</c> or <c>value</c>.</param>
-    public sealed record PanelDto(string Title, string Query, string Visualization, int Width, int Height);
+    public sealed record PanelDto(string Title, string Query, string Visualization, int Width, int Height)
+    {
+        public static PanelDto From(DashboardPanel panel) =>
+            new(panel.Title, panel.Query, panel.Visualization.ToString().ToLowerInvariant(), panel.Width, panel.Height);
+    }
 }
