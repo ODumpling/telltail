@@ -89,13 +89,13 @@ public sealed class EventNormalizerTests
     public void Numbers_beyond_the_double_range_become_the_largest_finite_double_of_their_sign()
     {
         using var json = JsonDocument.Parse("""
-            {"message":"x","big":1e400,"neg":-1E+999,"nested":{"a":[1,2e308]},"ok":123456789012345678901234567890,"tiny":1e-400}
+            {"message":"x","big":1e400,"neg":-1E+999,"nested":{"a":[1,2e308],"t":"Zürich <a&b>"},"ok":123456789012345678901234567890,"tiny":1e-400}
             """);
 
         var e = EventNormalizer.NormalizeJson(json.RootElement, IngestedAt);
 
         Assert.Equal(
-            ["1.7976931348623157E+308", "-1.7976931348623157E+308", """{"a":[1,1.7976931348623157E+308]}""", "123456789012345678901234567890", "1e-400"],
+            ["1.7976931348623157E+308", "-1.7976931348623157E+308", """{"a":[1,1.7976931348623157E+308],"t":"Zürich <a&b>"}""", "123456789012345678901234567890", "1e-400"],
             new[] { "big", "neg", "nested", "ok", "tiny" }.Select(name => e.Attributes[name].GetRawText()));
     }
 

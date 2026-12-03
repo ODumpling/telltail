@@ -7,7 +7,8 @@ public sealed class ClickHouseTranslatorTests
 {
     private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,17})$'), "
         + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
-    private const string Num = $"if(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), NULL)";
+    private const string Num = $"multiIf(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), "
+        + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), toFloat64OrNull({Raw}), NULL)";
     private const string Str = $"if(JSONType({Raw}) = 'String', JSONExtractString({Raw}), NULL)";
     private const string Bool = $"if(JSONType({Raw}) = 'Bool', JSONExtractBool({Raw}) = 1, NULL)";
 
@@ -77,12 +78,13 @@ public sealed class ClickHouseTranslatorTests
             TqlParser.ParseAggregate("select count(distinct UserId) where @Level = 'Error' group by Status, @Resource.host.name"),
             ClickHouseDialect.Instance, "events", ["timestamp >= {from:DateTime64(9, 'UTC')}"], "{limit:UInt32}");
 
-        var d = $"JSONExtractFloat({Raw})";
-        var status = $"multiIf(JSONType({Raw}) = 'Null', NULL, JSONType({Raw}) = 'Double', "
-            + $"multiIf(isInfinite({d}), if({d} > 0, '1.7976931348623157e308', '-1.7976931348623157e308'), "
+        static string Key(string d) =>
+            $"multiIf(isInfinite({d}), if({d} > 0, '1.7976931348623157e308', '-1.7976931348623157e308'), "
             + $"{d} = trunc({d}) AND {d} >= -9.223372036854775808e18 AND {d} < 9.223372036854775808e18, toString(toInt64({d})), "
-            + $"{d} = trunc({d}) AND {d} >= 0 AND {d} < 1.8446744073709551616e19, toString(toUInt64({d})), toString({d})), "
-            + $"JSONType({Raw}) = 'Int64', toString(JSONExtractInt({Raw})), {Raw})";
+            + $"{d} = trunc({d}) AND {d} >= 0 AND {d} < 1.8446744073709551616e19, toString(toUInt64({d})), toString({d}))";
+        var status = $"multiIf(JSONType({Raw}) = 'Double', {Key($"JSONExtractFloat({Raw})")}, "
+            + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), {Key($"toFloat64OrNull({Raw})")}, "
+            + $"JSONType({Raw}) = 'Null', NULL, JSONType({Raw}) = 'Int64', toString(JSONExtractInt({Raw})), {Raw})";
         Assert.Equal(
             $"SELECT {status} AS g0, if(mapContains(resource, {{tql1:String}}), resource[{{tql1:String}}], NULL) AS g1, "
             + $"count(DISTINCT {status.Replace("tql0", "tql2", StringComparison.Ordinal)}) AS a0 FROM events "

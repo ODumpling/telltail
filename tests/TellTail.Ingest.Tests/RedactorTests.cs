@@ -176,13 +176,25 @@ public sealed class RedactorTests
             DurationNs = 1,
             Status = SpanStatuses.Unset,
             IngestedAt = DateTimeOffset.UnixEpoch,
+            Service = "Server=x;Password=p",
             Resource = new Dictionary<string, string> { ["db.connection_string"] = "Server=x;Password=p", ["host.name"] = "web-1" },
+        };
+        var masked = new Redactor(RedactionRuleSet.Empty, new RedactionRuleSet([new("service.name", RedactionAction.Mask)]));
+        var named = Event("Order placed", "Order placed") with
+        {
+            Service = "billing-internal",
+            Environment = "billing-internal-prod",
+            Resource = new Dictionary<string, string> { ["service.name"] = "billing-internal" },
         };
 
         Assert.Equal($"app --password {Masked}", Defaults.Apply([e]).Single().Resource["process.command_line"]);
+        var redactedSpan = Defaults.Apply([span]).Single();
         Assert.Equal(
             [$"db.connection_string={Masked}", "host.name=web-1"],
-            Defaults.Apply([span]).Single().Resource.Select(kv => $"{kv.Key}={kv.Value}").Order(StringComparer.Ordinal));
+            redactedSpan.Resource.Select(kv => $"{kv.Key}={kv.Value}").Order(StringComparer.Ordinal));
+        Assert.Equal(Masked, redactedSpan.Service);
+        var redactedNamed = masked.Apply([named]).Single();
+        Assert.Equal((Masked, $"{Masked}-prod"), (redactedNamed.Service, redactedNamed.Environment));
     }
 
     [Fact]

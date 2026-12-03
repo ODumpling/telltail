@@ -54,12 +54,13 @@ internal static class OtlpValues
 
     /// <summary>
     /// A trace or span id as lowercase hex, or null when empty or all zero ("not set"); any other length than
-    /// <paramref name="bytes"/> is rejected.
+    /// <paramref name="bytes"/> is rejected, zeros included.
     /// </summary>
     public static string? Id(ByteString id, int bytes, string field) =>
-        id.Span.IndexOfAnyExcept((byte)0) < 0 ? null
-        : id.Length == bytes ? Convert.ToHexStringLower(id.Span)
-        : throw new InvalidEventException($"'{field}' must be {bytes} bytes.");
+        id.IsEmpty ? null
+        : id.Length != bytes ? throw new InvalidEventException($"'{field}' must be {bytes} bytes.")
+        : id.Span.IndexOfAnyExcept((byte)0) < 0 ? null
+        : Convert.ToHexStringLower(id.Span);
 
     public static string NoNul(string value, string field) => value.Contains('\0')
         ? throw new InvalidEventException($"'{field}' must not contain NUL characters.")

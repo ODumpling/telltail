@@ -70,7 +70,7 @@ public sealed class RedactionRuleSet
 /// <remarks>
 /// Names are matched at every depth: top-level properties and keys nested in object or array values, and resource
 /// attribute keys. A masked or dropped string or number value is also replaced wherever it appears in the event's
-/// message, template, exception, other top-level string properties and resource values (values shorter than
+/// message, template, exception, service, environment, other top-level string properties and resource values (values shorter than
 /// <see cref="MinScrubLength"/> excepted, so short values such as <c>1</c> don't mangle unrelated text), and a message
 /// rendered from properties is re-rendered from its template. Events no rule touches are returned as-is, without allocating.
 /// </remarks>
@@ -162,6 +162,8 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
             Message = Scrub(message, secrets)!,
             MessageTemplate = Scrub(e.MessageTemplate, secrets)!, // a message without a template is its own template
             Exception = Scrub(e.Exception, secrets),
+            Service = Scrub(e.Service, secrets), // taken from resource attributes, which may be redacted
+            Environment = Scrub(e.Environment, secrets),
         };
     }
 
@@ -216,6 +218,8 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
             Events = events ?? span.Events,
             Links = links ?? span.Links,
             Resource = resource ?? span.Resource,
+            Service = Scrub(span.Service, secrets),
+            Environment = Scrub(span.Environment, secrets),
             StatusMessage = Scrub(span.StatusMessage, secrets),
         };
     }

@@ -120,16 +120,17 @@ describe('Aggregate queries', () => {
     expect(screen.getByText(/more matched/)).toBeInTheDocument()
   })
 
-  it('shows group keys beyond 2^53 with every digit', async () => {
-    const result = `{"columns":[{"name":"UserId","type":"json","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}],
-      "rows":[[9007199254740993,2],[9007199254740992,1]],"truncated":false}`
+  it('shows group keys beyond 2^53 with every digit and aggregates as numbers', async () => {
+    const result = `{"columns":[{"name":"UserId","type":"json","kind":"group"},{"name":"sum(n)","type":"number","kind":"aggregate"}],
+      "rows":[[9007199254740993,10000000000000000],[9007199254740992,1]],"truncated":false}`
     stubApi(() => new Response(result, { headers: { 'Content-Type': 'application/json' } }))
 
-    renderApp(`/events?filter=${encodeURIComponent('select count(*) group by UserId')}`)
+    renderApp(`/events?filter=${encodeURIComponent('select sum(n) group by UserId')}`)
 
     const table = await screen.findByRole('table', { name: 'Query result' })
     expect(within(table).getByText('9007199254740993')).toBeInTheDocument()
     expect(within(table).getByText('9007199254740992')).toBeInTheDocument()
+    expect(within(table).getByText((10_000_000_000_000_000).toLocaleString())).toBeInTheDocument()
   })
 
   it('sends the time range and highlights an invalid query', async () => {

@@ -195,7 +195,7 @@ An ordinary [filter](#comparisons) that selects the events to aggregate. Without
 | `time(<width>)` | Fixed-width buckets of `@Timestamp`. Width is a whole number with a unit: `s`, `m`, `h` or `d` (`30s`, `5m`, `1h`, `7d`), from 1 second to 366 days. One `time()` per query |
 | a property | Its value. Events without it form one group whose key is null |
 
-Equal numbers form one group, `count(distinct ...)` counts them once, and their key is the same on every storage backend: `1`, `1.0` and `1e0` are all `1`. An integer keeps all its digits (`9007199254740993` and `9007199254740992` are two groups). Any other number is keyed by its 64-bit floating-point value (`1.50` is `1.5`, `1e300` is `1E+300`). A number and a string are different keys (`1` and `'1'`).
+Equal numbers form one group, `count(distinct ...)` counts them once, and their key is the same on every storage backend: `1`, `1.0` and `1e0` are all `1`. An integer in the 64-bit range keeps all its digits (`9007199254740993` and `9007199254740992` are two groups). Any other number, a larger integer included, is keyed by its 64-bit floating-point value (`1.50` is `1.5`, `1e300` is `1E+300`). A number and a string are different keys (`1` and `'1'`).
 
 `@Timestamp` (use `time()`) and `@Id` can't be grouped by. Without `group by`, the result is exactly one row.
 

@@ -182,12 +182,13 @@ public sealed class OtlpLogNormalizerTests
     {
         var shortTrace = new LogRecord { Body = Str("a"), TraceId = ByteString.CopyFrom(1, 2, 3, 4, 5, 6, 7, 8) };
         var longSpan = new LogRecord { Body = Str("b"), SpanId = ByteString.CopyFrom(new byte[16] { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }) };
+        var zeroByte = new LogRecord { Body = Str("d"), SpanId = ByteString.CopyFrom(0) };
         var ok = new LogRecord { Body = Str("c"), TraceId = ByteString.CopyFrom(new byte[16] { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }) };
 
-        var batch = OtlpLogNormalizer.Normalize(Request(shortTrace, longSpan, ok), IngestedAt);
+        var batch = OtlpLogNormalizer.Normalize(Request(shortTrace, longSpan, zeroByte, ok), IngestedAt);
 
         Assert.Equal(["c"], batch.Events.Select(e => e.Message));
-        Assert.Equal(2, batch.Rejected);
+        Assert.Equal(3, batch.Rejected);
         Assert.Equal("'trace_id' must be 16 bytes.", batch.Error);
     }
 

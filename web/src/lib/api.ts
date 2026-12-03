@@ -1,6 +1,6 @@
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
 import { bucketFor, extentBucket, histogramQuery, toHistogram, type Histogram } from '@/lib/histogram'
-import { parseJson } from '@/lib/json'
+import { isRawJson, parseJson } from '@/lib/json'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
@@ -264,6 +264,7 @@ export const eventsInfiniteQuery = ({
       last.next ? { filter, signals: signals.ids, from: last.from, to: last.to, after: last.next } : undefined,
     staleTime: Infinity,
     gcTime: 0,
+    structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
 
 /** The first page (newest first) of events matching `filter` between two ISO instants; `next` set means there are more. */
@@ -271,6 +272,7 @@ export const eventsPageQuery = ({ filter, from, to }: { filter: string; from: st
   queryOptions({
     queryKey: ['events', 'page', { filter, from, to }],
     queryFn: () => searchEvents({ filter, from, to }),
+    structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
 
 /** An event plus the server's JSON for it, copied as is. */
@@ -285,6 +287,7 @@ export const eventQuery = (id: string) =>
       return { event: parseJson<LogEvent>(json), json }
     },
     staleTime: Infinity,
+    structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
 
 export type ColumnType = 'time' | 'string' | 'number' | 'json'
@@ -331,6 +334,7 @@ export const aggregateQuery = ({
     },
     staleTime: Infinity,
     gcTime: 0,
+    structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
 
 /** `POST /api/query` over concrete bounds; `signals` ids are ANDed with the query's `where` by the server. */
@@ -351,7 +355,16 @@ async function runAggregate(query: string, bounds: { from?: string; to?: string 
     if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
   }
   if (!response.ok) throw new Error(`/api/query failed: ${response.status}`)
-  return parseJson<AggregateResult>(await response.text())
+  const result = parseJson<AggregateResult>(await response.text())
+  // Exact digits are for json group keys; number columns (doubles) stay numbers, to chart and format.
+  const numbers = result.columns.flatMap((column, i) => (column.type === 'number' ? [i] : []))
+  for (const row of result.rows) {
+    for (const i of numbers) {
+      const value = row[i]
+      if (isRawJson(value)) row[i] = Number(value.rawJSON)
+    }
+  }
+  return result
 }
 
 /**

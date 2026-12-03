@@ -26,7 +26,7 @@ public sealed class ClickHouseDialect : ISqlDialect
         return type switch
         {
             SqlType.String => $"if(JSONType({raw}) = 'String', JSONExtractString({raw}), NULL)",
-            SqlType.Number => $"if(JSONType({raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({raw}), NULL)",
+            SqlType.Number => $"multiIf(JSONType({raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({raw}), {Overflowed(raw)}, toFloat64OrNull({raw}), NULL)",
             SqlType.Boolean => $"if(JSONType({raw}) = 'Bool', JSONExtractBool({raw}) = 1, NULL)",
             _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
         };
@@ -57,9 +57,13 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string JsonText(string column, string path)
     {
         var raw = Raw(column, path);
-        return $"multiIf(JSONType({raw}) = 'Null', NULL, JSONType({raw}) = 'Double', {NumberKey($"JSONExtractFloat({raw})")}, "
-            + $"JSONType({raw}) = 'Int64', toString(JSONExtractInt({raw})), {raw})";
+        return $"multiIf(JSONType({raw}) = 'Double', {NumberKey($"JSONExtractFloat({raw})")}, {Overflowed(raw)}, {NumberKey($"toFloat64OrNull({raw})")}, "
+            + $"JSONType({raw}) = 'Null', NULL, JSONType({raw}) = 'Int64', toString(JSONExtractInt({raw})), {raw})";
     }
+
+    // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that JSONType can't read ('Null'); missing
+    // values and JSON null are never digits.
+    private static string Overflowed(string raw) => $"JSONType({raw}) = 'Null' AND match({raw}, '^-?[0-9]+$')";
 
     // Millisecond intervals are counted from the Unix epoch.
     public string TimeBucket(string timestamp, string widthMilliseconds) =>
