@@ -15,6 +15,8 @@ public static class ApiEndpoints
         api.MapGet("/version", () => TypedResults.Ok(Build))
             .WithName("GetVersion");
 
+        api.MapEventEndpoints();
+
         return app;
     }
 }

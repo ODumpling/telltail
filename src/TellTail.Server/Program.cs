@@ -3,6 +3,7 @@ using TellTail.Server;
 var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
+builder.AddEventStorage();
 
 var app = builder.Build();
 

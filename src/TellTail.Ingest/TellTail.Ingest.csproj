@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\TellTail.Core\TellTail.Core.csproj" />
+  </ItemGroup>
+
+</Project>
