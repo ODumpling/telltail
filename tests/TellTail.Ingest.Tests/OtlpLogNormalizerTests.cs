@@ -127,6 +127,43 @@ public sealed class OtlpLogNormalizerTests
         Assert.Equal(MessageTemplates.Hash("Paid {Amount} for {OrderId}"), events[0].TemplateHash);
     }
 
+    [Theory]
+    [InlineData(OtlpEncoding.Protobuf)]
+    [InlineData(OtlpEncoding.Json)]
+    public void Serilog_sink_template_attribute_is_the_template_and_the_body_the_message(OtlpEncoding encoding)
+    {
+        // Shaped like the Serilog OTLP sink's output: rendered body, template and its metadata as attributes.
+        var request = Request(new LogRecord
+        {
+            Body = Str("Paid 12.50 for 7"),
+            Attributes =
+            {
+                Kv("Amount", new AnyValue { DoubleValue = 12.5 }),
+                Kv("OrderId", new AnyValue { IntValue = 7 }),
+                Kv("message_template.text", Str("Paid {Amount:0.00} for {OrderId}")),
+                Kv("message_template.hash.md5", Str("6d0f1b5e0b3c1a6f9d2b2c8e4a7f3e11")),
+                Kv("message_template.renderings", new AnyValue { ArrayValue = new ArrayValue { Values = { Str("12.50") } } }),
+            },
+        });
+        var payload = encoding == OtlpEncoding.Json ? Encoding.UTF8.GetBytes(JsonFormatter.Default.Format(request)) : request.ToByteArray();
+
+        var e = Single(OtlpPayload.Parse<ExportLogsServiceRequest>(payload, encoding));
+
+        Assert.Equal("Paid {Amount:0.00} for {OrderId}", e.MessageTemplate);
+        Assert.Equal("Paid 12.50 for 7", e.Message);
+        Assert.Equal(MessageTemplates.Hash("Paid {Amount:0.00} for {OrderId}"), e.TemplateHash);
+        Assert.Equal(["Amount", "OrderId"], e.Attributes.Keys.Order());
+    }
+
+    [Fact]
+    public void Template_attribute_that_is_not_a_string_is_kept_as_an_attribute()
+    {
+        var e = Single(Request(new LogRecord { Body = Str("hi"), Attributes = { Kv("message_template.text", new AnyValue { IntValue = 1 }) } }));
+
+        Assert.Equal(("hi", "hi"), (e.MessageTemplate, e.Message));
+        Assert.Equal(1, e.Attributes["message_template.text"].GetInt64());
+    }
+
     [Fact]
     public void Structured_or_missing_body_becomes_json_or_the_event_name()
     {

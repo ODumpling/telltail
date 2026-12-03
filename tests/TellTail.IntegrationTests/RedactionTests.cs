@@ -38,6 +38,38 @@ public sealed class RedactionTests
     }
 
     [Fact]
+    public async Task Otlp_template_attribute_is_stored_and_redaction_renders_from_it()
+    {
+        await using var factory = new TellTailFactory();
+        var run = Guid.NewGuid().ToString("N");
+        var ingest = factory.CreateClient();
+
+        // Serilog OTLP sink shape: rendered body + message_template.text.
+        var protobuf = OtlpIngestTests.Request(run);
+        var record = protobuf.ResourceLogs[0].ScopeLogs[0].LogRecords[0];
+        record.Body = new AnyValue { StringValue = "Order 1042 failed" };
+        record.Attributes.Add(Kv("message_template.text", "Order {OrderId} failed"));
+        Assert.Equal(HttpStatusCode.OK, (await ingest.PostAsync("/v1/logs", OtlpIngestTests.Protobuf(protobuf), Ct)).StatusCode);
+
+        var json = $$$"""
+            {"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"Login ada with hunter22"},"attributes":[
+              {"key":"User","value":{"stringValue":"ada"}},{"key":"Password","value":{"stringValue":"hunter22"}},
+              {"key":"message_template.text","value":{"stringValue":"Login {User} with {Password}"}},
+              {"key":"Run","value":{"stringValue":"{{{run}}}"}}]}]}]}]}
+            """;
+        Assert.Equal(HttpStatusCode.OK, (await ingest.PostAsync("/v1/logs", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+
+        var events = await EventsOfRun(factory, run);
+        Assert.Equal(2, events.Count);
+        var order = Assert.Single(events, e => e.MessageTemplate == "Order {OrderId} failed");
+        Assert.Equal("Order 1042 failed", order.Message);
+        var login = Assert.Single(events, e => e.MessageTemplate == "Login {User} with {Password}");
+        Assert.Equal($"Login ada with {Masked}", login.Message);
+        Assert.Equal(Masked, login.Attributes["Password"].GetString());
+        Assert.All(events, e => Assert.False(e.Attributes.ContainsKey("message_template.text")));
+    }
+
+    [Fact]
     public async Task Saved_default_rules_apply_to_json_otlp_logs_and_spans()
     {
         await using var factory = new TellTailFactory();
