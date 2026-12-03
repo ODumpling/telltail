@@ -14,6 +14,7 @@ public sealed class SpanFilterTests
         { "@Service = 'api'", "coalesce(service = $tql0, false)", ["api"] },
         { "@Timestamp >= '2026-12-03T10:00:00Z'", "(start >= $tql0)", [DateTimeOffset.Parse("2026-12-03T10:00:00Z")] },
         { "'orders'", "(contains(lower(name), lower($tql0)))", ["orders"] },
+        { "@Name matches '^GET /api/'", "(regexp_matches(name, $tql0))", ["^GET /api/"] },
     };
 
     [Theory]

@@ -36,6 +36,9 @@ public static class TqlRegex
     /// <summary>Largest <c>{n,m}</c> count, and largest product of nested counts.</summary>
     public const int MaxRepeat = 1000;
 
+    /// <summary>Deepest nesting of groups.</summary>
+    public const int MaxDepth = 64;
+
     /// <summary>Largest estimated program size (about one unit per character, plus one per range of each class, times repeats).</summary>
     public const int MaxSize = 100_000;
 
@@ -48,20 +51,42 @@ public static class TqlRegex
 
     /// <summary>Checks <paramref name="pattern"/> and builds the equivalent .NET regex.</summary>
     /// <exception cref="TqlException">The pattern is invalid or unsupported; the span is an offset range in <paramref name="pattern"/>.</exception>
+    /// <remarks>
+    /// Building a NonBacktracking regex for a large class such as <c>\p{L}</c> takes a fraction of a second, so recent
+    /// patterns are cached: the parser's check and live tail's compile of the same filter share one regex (a
+    /// <see cref="Regex"/> is safe to use from several threads).
+    /// </remarks>
     public static Regex Compile(string pattern)
     {
         ArgumentNullException.ThrowIfNull(pattern);
+        if (Cache.TryGetValue(pattern, out var cached))
+        {
+            return cached;
+        }
+
         var translated = new Parser(pattern).Run();
+        Regex regex;
         try
         {
-            return new Regex(translated, Options, MatchTimeout);
+            regex = new Regex(translated, Options, MatchTimeout);
         }
         catch (Exception e) when (e is ArgumentException or NotSupportedException)
         {
             // Past the NonBacktracking engine's size limit (large Unicode classes repeated many times hit it first).
             throw new TqlException(TooLarge, new TextSpan(0, pattern.Length));
         }
+
+        if (Cache.Count >= CacheSize)
+        {
+            Cache.Clear();
+        }
+
+        return Cache.GetOrAdd(pattern, regex);
     }
+
+    private const int CacheSize = 256;
+
+    private static readonly ConcurrentDictionary<string, Regex> Cache = new(StringComparer.Ordinal);
 
     /// <summary>The .NET pattern <see cref="Compile"/> uses (for tests and diagnostics).</summary>
     /// <exception cref="TqlException">The pattern is invalid or unsupported.</exception>
@@ -106,6 +131,8 @@ public static class TqlRegex
     private sealed class Parser(string pattern)
     {
         private int _position;
+
+        private int _depth;
 
         /// <summary>Source spans of repeated non-ASCII literal characters (<c>😀?</c>), filled by <see cref="Run"/>.</summary>
         public List<(int Start, int End)> WideRepeats { get; } = [];
@@ -303,6 +330,11 @@ public static class TqlRegex
         private Node Group(ref Flags flags)
         {
             var start = _position++;
+            if (++_depth > MaxDepth)
+            {
+                throw Error($"Groups are nested too deeply (over {MaxDepth} levels).", start, 1);
+            }
+
             var inner = flags;
             if (Peek() == '?')
             {
@@ -325,6 +357,7 @@ public static class TqlRegex
                         {
                             // (?flags): applies to the rest of the enclosing group; nothing to repeat.
                             flags = inner;
+                            _depth--;
                             return new Node("", 0, 1, Atomic: false, CannotRepeat: true);
                         }
 
@@ -339,6 +372,7 @@ public static class TqlRegex
             }
 
             _position++;
+            _depth--;
             return new Node($"(?:{node.Text})", node.Size + 1, node.Repeats, Atomic: true);
         }
 
@@ -417,9 +451,14 @@ public static class TqlRegex
                 var loStart = _position;
                 var lo = ClassChar();
                 var hi = lo;
-                if (Peek() == '-' && Peek(1) is not ']' and not '\0')
+                if (Peek() == '-' && _position + 1 < pattern.Length && pattern[_position + 1] != ']')
                 {
                     _position++;
+                    if (Peek() == '\\' && Peek(1) is 'd' or 'D' or 'w' or 'W' or 's' or 'S' or 'p' or 'P')
+                    {
+                        throw Error("A range can't end in a class such as \\d; put '-' first or last to match it.", loStart, _position + 2 - loStart);
+                    }
+
                     hi = ClassChar();
                     if (hi < lo)
                     {
@@ -555,7 +594,7 @@ public static class TqlRegex
                         inClass && c is 'b' or 'B' or 'A' or 'z'
                             ? $"\\{c} can't be used inside [...]."
                             : $"Unsupported escape \\{c}; escape only punctuation, or use \\d \\w \\s \\b \\p{{L}} \\t \\n \\x41.",
-                        start, char.IsSurrogate(c) ? 3 : 2);
+                        start, char.IsHighSurrogate(c) && char.IsLowSurrogate(Peek()) ? 3 : 2);
             }
         }
 
@@ -692,7 +731,8 @@ public static class TqlRegex
                 .Where(c => Abbreviation(c) is { } a && a is not ("Cn" or "Cs") && (a == name || (name.Length == 1 && a[0] == name[0])))
                 .ToHashSet();
 
-            var set = new CodeSet();
+            // Codes ascend, so extend the last range or start one; already sorted, so safe to share across threads.
+            var ranges = new List<(int Lo, int Hi)>();
             for (var code = 0; code <= MaxCode; code++)
             {
                 if (code is >= 0xD800 and <= 0xDFFF)
@@ -703,11 +743,18 @@ public static class TqlRegex
 
                 if (categories.Contains(CharUnicodeInfo.GetUnicodeCategory(code)))
                 {
-                    set.AddRange(code, code);
+                    if (ranges.Count > 0 && ranges[^1].Hi == code - 1)
+                    {
+                        ranges[^1] = (ranges[^1].Lo, code);
+                    }
+                    else
+                    {
+                        ranges.Add((code, code));
+                    }
                 }
             }
 
-            return set;
+            return new CodeSet { _ranges = ranges };
         }
 
         public CodeSet Union(CodeSet other)
@@ -842,13 +889,22 @@ public static class TqlRegex
                 return;
             }
 
-            pairs.Add(Escape(loHigh) + Class(loLow, 0xDFFF));
-            if (hiHigh - loHigh > 1)
+            // A partial first and last high surrogate, and one branch for every whole one between.
+            var (first, last) = (loLow == 0xDC00 ? loHigh : loHigh + 1, hiLow == 0xDFFF ? hiHigh : hiHigh - 1);
+            if (loLow != 0xDC00)
             {
-                pairs.Add(Class(loHigh + 1, hiHigh - 1) + Class(0xDC00, 0xDFFF));
+                pairs.Add(Escape(loHigh) + Class(loLow, 0xDFFF));
             }
 
-            pairs.Add(Escape(hiHigh) + Class(0xDC00, hiLow));
+            if (first <= last)
+            {
+                pairs.Add(Class(first, last) + Class(0xDC00, 0xDFFF));
+            }
+
+            if (hiLow != 0xDFFF)
+            {
+                pairs.Add(Escape(hiHigh) + Class(0xDC00, hiLow));
+            }
 
             static (int High, int Low) Split(int code) => (0xD800 + ((code - 0x10000) >> 10), 0xDC00 + ((code - 0x10000) & 0x3FF));
 

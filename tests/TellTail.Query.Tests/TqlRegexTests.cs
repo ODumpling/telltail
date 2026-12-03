@@ -78,6 +78,9 @@ public sealed class TqlRegexTests
     [InlineData("[a-]", "-", true)]
     [InlineData(@"[\d-z]", "-", true)]
     [InlineData("(a|b)*c", "ababc", true)]
+    [InlineData("(?m)^$", "a\n", true)]
+    [InlineData("^[^\n]$", "\U0010FFFF", true)]
+    [InlineData("^.$", "\U00010000", true)]
     public void Matches_like_re2(string pattern, string value, bool expected) =>
         Assert.Equal(expected, TqlRegex.Compile(pattern).IsMatch(value));
 
@@ -117,6 +120,8 @@ public sealed class TqlRegexTests
     [InlineData(@"\x{D800}", "Bad \\x escape", 0, 8)]
     [InlineData(@"\x4", "Bad \\x escape", 0, 3)]
     [InlineData("a\\", "Trailing backslash", 1, 1)]
+    [InlineData(@"[a-\d]", "A range can't end in a class", 1, 4)]
+    [InlineData("\\\uD800", "Unsupported escape", 0, 2)]
     [InlineData(@"\p{L}{200}", "too large", 0, 10)]
     [InlineData(@"\p{L}{100}", "too large", 0, 10)]
     public void Rejects_what_re2_or_the_translation_cannot_do_the_same(string pattern, string message, int start, int length)
@@ -142,6 +147,15 @@ public sealed class TqlRegexTests
     [InlineData("😀", "😀")]
     public void Groups_repeated_non_ascii_characters_for_stores(string pattern, string expected) =>
         Assert.Equal(expected, TqlRegex.GroupRepeatedCharacters(pattern));
+
+    [Fact]
+    public void Rejects_deep_nesting()
+    {
+        Assert.NotNull(TqlRegex.Compile(new string('(', 64) + "a" + new string(')', 64)));
+        var error = Assert.Throws<TqlException>(() => TqlRegex.Compile(new string('(', 65) + "a" + new string(')', 65)));
+        Assert.Contains("nested too deeply", error.Message, StringComparison.Ordinal);
+        Assert.NotNull(TqlRegex.Compile(string.Concat(Enumerable.Repeat("(?i)", 100)) + "a"));
+    }
 
     [Fact]
     public void Large_classes_compile_quickly()
