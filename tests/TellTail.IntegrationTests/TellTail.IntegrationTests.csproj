@@ -16,7 +16,7 @@
 
   <ItemGroup>
     <!-- Shared with the web tests: click-to-filter TQL generated there must parse and match here. -->
-    <None Include="..\fixtures\property-filters.json" Link="fixtures\property-filters.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\web\src\lib\property-filter.cases.json" Link="fixtures\property-filters.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

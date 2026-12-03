@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 // Shared with the integration tests, which check that this TQL parses on the server and matches the event.
-import fixture from '../../../tests/fixtures/property-filters.json'
+import fixture from './property-filter.cases.json'
 import { appendFilter, propertyFilter, type FilterTarget } from '@/lib/property-filter'
 
 describe('propertyFilter', () => {

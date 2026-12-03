@@ -18,7 +18,7 @@ public sealed class EventDetailFixture : IAsyncLifetime
 
     public HttpClient Client { get; private set; } = null!;
 
-    /// <summary><c>tests/fixtures/property-filters.json</c>, shared with the web tests.</summary>
+    /// <summary><c>web/src/lib/property-filter.cases.json</c>, shared with the web tests.</summary>
     public static JsonElement File { get; } =
         JsonDocument.Parse(System.IO.File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "property-filters.json"))).RootElement;
 
