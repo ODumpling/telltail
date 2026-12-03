@@ -135,6 +135,7 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
             var status = await StatusAsync(admin);
             Assert.Equal((false, "clickHouse"), (status.Available, status.Unavailable));
             Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsync($"{Api}/pause", null, Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, (await admin.PostAsJsonAsync($"{Api}/test", connection, Ct)).StatusCode);
         }
     }
 

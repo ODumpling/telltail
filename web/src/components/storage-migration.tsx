@@ -398,7 +398,9 @@ function Done({ status, overridden }: { status: MigrationStatus; overridden: boo
       ) : (
         <>Cut over{status.cutOverAt && ` at ${new Date(status.cutOverAt).toLocaleString()}`}.</>
       )}{' '}
-      The embedded files (hot.duckdb, segments/) are no longer used; delete them when you no longer need them.
+      {overridden
+        ? 'The server still uses the embedded files (hot.duckdb, segments/); keep them.'
+        : 'Keep the embedded files (hot.duckdb, segments/) until the server runs on ClickHouse; after that it no longer uses them.'}
     </Notice>
   )
 }

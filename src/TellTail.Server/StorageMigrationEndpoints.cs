@@ -37,16 +37,24 @@ public static partial class StorageMigrationEndpoints
         return TypedResults.Ok(new MigrationStatusDto(true, null, provider, await migration.GetStatusAsync(cancellationToken)));
     }
 
-    private static async Task<IResult> Test(ConnectionRequest request, IAuditLog audit, CancellationToken cancellationToken)
+    // The message (shown to the admin) quotes the server's error; the audit log gets no text from the target.
+    private static async Task<IResult> Test(
+        ConnectionRequest request, [FromServices] StorageMigration? migration, IAuditLog audit, CancellationToken cancellationToken)
     {
         if (!TryValidate(request, out var target, out var errors))
         {
             return TypedResults.ValidationProblem(errors, title: "Check the connection details");
         }
 
+        if (migration is null)
+        {
+            return await RunAsync(AuditActions.StorageMigrationTest, target.Name, migration, audit, "", _ => Task.FromResult<MigrationRefusal?>(null));
+        }
+
         var (ok, message) = await StorageMigration.ProbeAsync(target.ConnectionString, requireEmpty: true, cancellationToken);
         await audit.RecordAsync(
-            AuditActions.StorageMigrationTest, Target(target.Name), message, ok ? AuditOutcome.Success : AuditOutcome.Failure, cancellationToken: cancellationToken);
+            AuditActions.StorageMigrationTest, Target(target.Name), ok ? "Connected" : "Couldn't connect, or the database isn't empty",
+            ok ? AuditOutcome.Success : AuditOutcome.Failure, cancellationToken: cancellationToken);
         return TypedResults.Ok(new ConnectionTestResult(ok, message));
     }
 
@@ -80,9 +88,12 @@ public static partial class StorageMigrationEndpoints
         var refusal = migration is null
             ? new MigrationRefusal(StatusCodes.Status409Conflict, "Events are already stored in ClickHouse; there is nothing to migrate.")
             : await operation(migration);
+        // Connection and copy errors quote ClickHouse; the audit log keeps only refusals worded here.
+        var details = refusal is null ? success
+            : refusal.Status == StatusCodes.Status409Conflict ? refusal.Message
+            : "Couldn't reach ClickHouse, or the copy failed; see the server log";
         await audit.RecordAsync(
-            action, Target(targetName), refusal?.Message ?? success, refusal is null ? AuditOutcome.Success : AuditOutcome.Failure,
-            cancellationToken: CancellationToken.None);
+            action, Target(targetName), details, refusal is null ? AuditOutcome.Success : AuditOutcome.Failure, cancellationToken: CancellationToken.None);
         return refusal is null
             ? TypedResults.NoContent()
             : TypedResults.Problem(title: refusal.Message, statusCode: refusal.Status);

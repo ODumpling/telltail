@@ -61,7 +61,7 @@ public sealed partial class StorageMigration(
 
     private readonly SemaphoreSlim _operations = new(1, 1);
     private readonly CancellationTokenSource _stopping = new();
-    private CancellationTokenSource? _copyCancel;
+    private volatile bool _stopRequested;
     private Task _copy = Task.CompletedTask;
     private string? _error;
     private string? _current;
@@ -102,10 +102,16 @@ public sealed partial class StorageMigration(
         return Task.CompletedTask;
     }
 
+    // The copy stops after the segment in progress (see StopCopyAsync); only if shutdown runs out of time is it cancelled.
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        _stopRequested = true;
+        await using (cancellationToken.Register(_stopping.Cancel))
+        {
+            await _copy.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
         await Stop();
-        await _copy.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     // The host may dispose its services before stopping them (a failed start): stop the copy, keep the tokens usable.
@@ -261,6 +267,7 @@ public sealed partial class StorageMigration(
 
         using var migration = opened.Migration!;
         _cuttingOver = true;
+        _stopRequested = false;
         _error = null;
         StartRun();
         try
@@ -379,21 +386,20 @@ public sealed partial class StorageMigration(
     // Called with the operations lock held (or at startup).
     private void LaunchCopy(ClickHouseMigration? opened)
     {
-        _copyCancel?.Dispose();
-        _copyCancel = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+        _stopRequested = false;
         _error = null;
         StartRun();
-        var cancellationToken = _copyCancel.Token;
+        var cancellationToken = _stopping.Token;
         _copy = Task.Run(() => CopyAsync(opened, cancellationToken), CancellationToken.None);
     }
 
+    /// <summary>
+    /// Stops the copy once the segment in progress is copied and checkpointed. Cancelling mid-segment would leave its
+    /// insert running in ClickHouse, and an immediate resume could then store the same rows twice.
+    /// </summary>
     private async Task StopCopyAsync()
     {
-        if (_copyCancel is not null)
-        {
-            await _copyCancel.CancelAsync();
-        }
-
+        _stopRequested = true;
         await _copy.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
@@ -405,6 +411,7 @@ public sealed partial class StorageMigration(
             migration ??= await ClickHouseMigration.OpenAsync(dataPath, null, cancellationToken);
             var progress = new SyncProgress(OnCopied);
             await migration.BackfillAsync(progress, cancellationToken);
+            ThrowIfStopRequested();
 
             // Segments sealed since the start may hold rows also dual-written. Waiting for the batch being written (a
             // barrier) means every row in the segments listed here has finished its dual-write, so none is stored twice.
@@ -417,7 +424,7 @@ public sealed partial class StorageMigration(
             await migration.CatchUpAsync(sealedSince, progress, cancellationToken);
             LogCopied();
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _stopRequested)
         {
         }
         catch (Exception e)
@@ -439,10 +446,20 @@ public sealed partial class StorageMigration(
         _current = null;
     }
 
+    // Reported after each segment's checkpoint: where a pause takes effect.
     private void OnCopied(EventMigrationProgress progress)
     {
         _runRows += progress.Rows;
         _current = progress.Path;
+        ThrowIfStopRequested();
+    }
+
+    private void ThrowIfStopRequested()
+    {
+        if (_stopRequested)
+        {
+            throw new OperationCanceledException("Paused.");
+        }
     }
 
     private static MigrationRefusal Conflict(string message) => new(StatusCodes.Status409Conflict, message);
