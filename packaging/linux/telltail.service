@@ -1,0 +1,48 @@
+[Unit]
+Description=TellTail log server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# The app signals READY=1 once it is listening.
+Type=notify
+User=telltail
+Group=telltail
+WorkingDirectory=/opt/telltail
+ExecStart=/opt/telltail/TellTail.Server
+# Creates /var/lib/telltail owned by the service user.
+StateDirectory=telltail
+StateDirectoryMode=0750
+Environment=Storage__DataPath=/var/lib/telltail
+Environment=ASPNETCORE_HTTP_PORTS=5341
+# Overrides (port, URLs, other settings): systemctl edit telltail, or this file.
+EnvironmentFile=-/etc/telltail/telltail.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+# Hardening. No MemoryDenyWriteExecute: the .NET JIT needs writable+executable memory.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

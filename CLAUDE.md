@@ -11,6 +11,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - `src/TellTail.Data` — EF Core metadata store (API keys, ...). Provider-neutral `MetadataDbContext`; each provider derives its own context with its own migration set (`SqliteMetadataDbContext` → `<data>/telltail.db`, `Migrations/Sqlite`). Migrated on startup
 - `src/TellTail.ServiceDefaults` — OpenTelemetry, health checks, resilience
 - `src/TellTail.AppHost` — Aspire dev orchestration (server + Vite dev server)
+- `packaging/` — self-contained service packages: `publish.sh`, systemd unit + install scripts (`linux/`), Windows service scripts (`windows/`), end-user `README.md`
 - `tests/TellTail.IntegrationTests` — xUnit v3 + `WebApplicationFactory<Program>`
 - `web/` — Vite + React 19 + TS, TanStack Router (file routes in `web/src/routes`) + Query, Tailwind v4 + shadcn/ui (`web/src/components/ui`), dark by default
 
@@ -22,12 +23,13 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Lint / typecheck: `pnpm -C web lint` · `pnpm -C web typecheck` (.NET: warnings are errors)
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Web deps: `pnpm -C web install` (pnpm only)
+- Service packages: `packaging/publish.sh <linux-x64|linux-arm64|win-x64>` → `artifacts/telltail-<ver>-<rid>.{tar.gz,zip}`. `release.yml` builds all, install-tests on systemd + Windows runners, attaches to a GitHub release on `v*` tags
 - Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail` (non-root, data dir via `Storage__DataPath=/data`; CI builds + smoke-tests, no push)
 - New SQLite migration: `dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context SqliteMetadataDbContext --output-dir Migrations/Sqlite`
 
 ## Config
 
-- `Storage:DataPath` — data folder (default `data`, relative to content root). Tests use a temp dir via `TellTailFactory` (`WithDataPath(path, settings, requireApiKey)` for restarts/overrides).
+- `Storage:DataPath` — data folder (default `data`, relative to content root; content root is the app folder when running as a Windows service / systemd unit). Services set it: `/var/lib/telltail`, `C:\ProgramData\TellTail`. Tests use a temp dir via `TellTailFactory` (`WithDataPath(path, settings, requireApiKey)` for restarts/overrides).
 - `Storage:Seal:Interval` (default `00:15:00`) / `Storage:Seal:MaxRows` (default `1000000`) — seal triggers; set low to force seals.
 - `Ingest:RequireApiKey` — default `true`: ingest needs a key with ingest permission (`Authorization: Bearer <key>` or the compat header, `ApiKeyAuthentication.CompatHeader`) else 401. `false` in `appsettings.Development.json` and `TellTailFactory`; a key that is sent is always checked. Keys: `/api/apikeys` (create returns the token once; only its SHA-256 is stored). Key management is unauthenticated until UI login lands.
 
