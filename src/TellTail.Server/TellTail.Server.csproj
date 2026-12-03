@@ -11,6 +11,7 @@
     <ProjectReference Include="..\TellTail.Core\TellTail.Core.csproj" />
     <ProjectReference Include="..\TellTail.Data\TellTail.Data.csproj" />
     <ProjectReference Include="..\TellTail.Ingest\TellTail.Ingest.csproj" />
+    <ProjectReference Include="..\TellTail.Storage.ClickHouse\TellTail.Storage.ClickHouse.csproj" />
     <ProjectReference Include="..\TellTail.Storage.Embedded\TellTail.Storage.Embedded.csproj" />
     <ProjectReference Include="..\TellTail.ServiceDefaults\TellTail.ServiceDefaults.csproj" />
   </ItemGroup>
