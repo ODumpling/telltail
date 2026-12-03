@@ -115,6 +115,7 @@ async function goLive() {
 }
 
 beforeEach(() => {
+  hub.connection.state = 'Connected'
   hub.state.observer = undefined
   hub.state.streams = []
   hub.state.started = 0
@@ -186,6 +187,24 @@ describe('Events live mode', () => {
     await waitFor(() => expect(messages()).toEqual(['stored while down', 'streamed', 'old']))
     expect(searches()).toBe(before + 1)
     await screen.findByText(/new events appear at the top/)
+  })
+
+  it('waits for the reconnect before streaming a new filter', async () => {
+    stubEvents((filter) => [event(`old ${filter}`)])
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    hub.connection.state = 'Reconnecting'
+    act(() => hub.state.reconnecting())
+    await act(() => router.navigate({ to: '/events', search: { filter: 'bang' } }))
+    await screen.findByText('old bang')
+    expect(screen.getByText('Connection lost, reconnecting…')).toBeInTheDocument()
+    expect(hub.state.streams).toHaveLength(1)
+
+    hub.connection.state = 'Connected'
+    act(() => hub.state.reconnected())
+    await waitFor(() => expect(hub.state.streams).toEqual([['Tail', 'boom', null], ['Tail', 'bang', null]]))
   })
 
   it('keeps the rows in view in place when new ones arrive above them', async () => {

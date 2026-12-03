@@ -81,7 +81,8 @@ export function useLiveTail(
   }, [enabled])
 
   useEffect(() => {
-    if (!connection) return
+    // While reconnecting (or closed), keep that status; reconnecting bumps `round`, which runs this again.
+    if (connection?.state !== 'Connected') return
     let disposed = false
     const update = (next: Exclude<LiveStatus, 'off'>) => {
       if (!disposed) setStatus(next)
