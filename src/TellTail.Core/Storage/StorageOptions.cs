@@ -5,6 +5,12 @@ public sealed class StorageOptions
 {
     public const string SectionName = "Storage";
 
+    public const string EmbeddedProvider = "Embedded";
+    public const string ClickHouseProvider = "ClickHouse";
+
+    /// <summary>Event store: <see cref="EmbeddedProvider"/> (DuckDB + Parquet under <see cref="DataPath"/>) or <see cref="ClickHouseProvider"/>.</summary>
+    public string Provider { get; set; } = EmbeddedProvider;
+
     /// <summary>Data folder; relative paths resolve against the server's content root.</summary>
     public string DataPath { get; set; } = "data";
 

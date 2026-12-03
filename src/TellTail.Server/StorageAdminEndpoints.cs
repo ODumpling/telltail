@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Mvc;
+using TellTail.Storage.ClickHouse;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.Server;
@@ -11,9 +13,18 @@ public static class StorageAdminEndpoints
         return api;
     }
 
-    private static async Task<IResult> GetStorage(DuckDbEventStore store, RetentionRunner retention, CancellationToken cancellationToken)
+    // Exactly one store is registered (Storage:Provider). ClickHouse reports its events table as one total.
+    private static async Task<IResult> GetStorage(
+        [FromServices] DuckDbEventStore? embedded, [FromServices] ClickHouseEventStore? clickHouse, RetentionRunner retention,
+        CancellationToken cancellationToken)
     {
-        var usage = await store.GetUsageAsync(cancellationToken);
+        if (embedded is null)
+        {
+            var (rows, bytes) = await clickHouse!.GetUsageAsync(cancellationToken);
+            return TypedResults.Ok(new StorageDto(rows, bytes, 0, 0, 0, 0, 0, [], retention.LastRun));
+        }
+
+        var usage = await embedded.GetUsageAsync(cancellationToken);
         return TypedResults.Ok(new StorageDto(
             usage.TotalRows,
             usage.TotalBytes,
