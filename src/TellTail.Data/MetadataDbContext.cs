@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
@@ -17,7 +18,7 @@ namespace TellTail.Data;
 /// each database provider has a derived context that owns its own migration set.
 /// Users and roles are the standard ASP.NET Core Identity tables; the roles in <see cref="Role.All"/> are seeded.
 /// </summary>
-public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbContext<TellTailUser>(options)
+public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbContext<TellTailUser>(options), IDataProtectionKeyContext
 {
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
 
@@ -32,6 +33,9 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
     public DbSet<Dashboard> Dashboards => Set<Dashboard>();
+
+    /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
+    public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

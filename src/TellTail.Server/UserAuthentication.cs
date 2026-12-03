@@ -106,12 +106,16 @@ public static class UserAuthentication
             };
         });
 
-        // Keep cookie keys in the data folder so sign-ins survive restarts and container rebuilds.
+        // Keep cookie keys in the data folder so sign-ins survive restarts and container rebuilds (scaled mode: in the
+        // metadata database, see Cluster.AddCluster).
         builder.Services.AddDataProtection().SetApplicationName("TellTail");
-        builder.Services.AddOptions<KeyManagementOptions>().Configure<IServiceProvider>((keys, sp) =>
-            keys.XmlRepository = new FileSystemXmlRepository(
-                new DirectoryInfo(Path.Combine(EventStorage.ResolveDataPath(sp), "keys")),
-                sp.GetRequiredService<ILoggerFactory>()));
+        if (!ClusterOptions.From(builder.Configuration).Enabled)
+        {
+            builder.Services.AddOptions<KeyManagementOptions>().Configure<IServiceProvider>((keys, sp) =>
+                keys.XmlRepository = new FileSystemXmlRepository(
+                    new DirectoryInfo(Path.Combine(EventStorage.ResolveDataPath(sp), "keys")),
+                    sp.GetRequiredService<ILoggerFactory>()));
+        }
 
         builder.Services.AddSingleton<IAuthorizationHandler, ReadAuthorizationHandler>();
         builder.Services.AddSingleton<IAuthorizationHandler, RoleAuthorizationHandler>();

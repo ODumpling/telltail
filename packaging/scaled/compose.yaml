@@ -1,0 +1,81 @@
+# Scaled mode: N stateless TellTail nodes behind a load balancer, sharing ClickHouse (events), Postgres (metadata,
+# leader lock for alerts/retention, sign-in cookie keys) and Redis (live tail between nodes).
+#   docker compose -f packaging/scaled/compose.yaml up -d --build
+#   TELLTAIL_NODES=5 TELLTAIL_PORT=8080 TELLTAIL_OTLP_GRPC_PORT=4317 docker compose -f packaging/scaled/compose.yaml up -d
+# Set POSTGRES_PASSWORD and CLICKHOUSE_PASSWORD (e.g. in a .env file next to this one) before exposing it.
+name: telltail-scaled
+
+services:
+  telltail:
+    build:
+      context: ../..
+    image: ${TELLTAIL_IMAGE:-telltail:local}
+    deploy:
+      replicas: ${TELLTAIL_NODES:-3}
+    environment:
+      Cluster__Enabled: "true"
+      Cluster__Redis: redis:6379
+      Storage__Provider: ClickHouse
+      Storage__ClickHouse__ConnectionString: Host=clickhouse;Port=8123;Protocol=http;Database=telltail;Username=telltail;Password=${CLICKHOUSE_PASSWORD:-telltail}
+      Metadata__Provider: Postgres
+      Metadata__ConnectionString: Host=postgres;Database=telltail;Username=telltail;Password=${POSTGRES_PASSWORD:-telltail}
+      # Client IPs (login rate limit, audit log) come from the load balancer's X-Forwarded-For.
+      ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
+    restart: unless-stopped
+    depends_on:
+      clickhouse: { condition: service_healthy }
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  lb:
+    image: caddy:2.10-alpine
+    ports:
+      - "${TELLTAIL_PORT:-5341}:80"
+      - "${TELLTAIL_OTLP_GRPC_PORT:-4317}:4317"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    restart: unless-stopped
+    depends_on:
+      - telltail
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_USER: telltail
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-telltail}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8123/ping"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: telltail
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-telltail}
+      POSTGRES_DB: telltail
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "telltail", "-d", "telltail"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  clickhouse:
+  postgres:

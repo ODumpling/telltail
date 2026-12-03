@@ -1,56 +1,52 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Cluster;
 
 namespace TellTail.Alerts;
 
 /// <summary>
-/// Decides whether this node runs the alert scheduler. One node: always. With several server nodes only one may
-/// evaluate rules (else notifications repeat); a leader-election implementation replaces this registration.
-/// </summary>
-public interface IAlertLeadership
-{
-    ValueTask<bool> IsLeaderAsync(CancellationToken cancellationToken);
-}
-
-/// <summary>The single-node default: this node is always the leader.</summary>
-public sealed class SingleNodeLeadership : IAlertLeadership
-{
-    public ValueTask<bool> IsLeaderAsync(CancellationToken cancellationToken) => ValueTask.FromResult(true);
-}
-
-/// <summary>
-/// Every <see cref="AlertOptions.TickInterval"/>, while this node is the leader, starts the rules that are due.
-/// Off when <see cref="AlertOptions.Enabled"/> is false.
+/// Every <see cref="AlertOptions.TickInterval"/>, while this node is the leader (<see cref="ILeaderElection"/>: one
+/// node evaluates rules cluster-wide, else notifications repeat), starts the rules that are due. Losing leadership
+/// cancels the scheduler and the evaluations it started. Off when <see cref="AlertOptions.Enabled"/> is false.
 /// </summary>
 public sealed partial class AlertScheduler(
-    AlertRunner runner, IAlertLeadership leadership, IOptions<AlertOptions> options, TimeProvider time, ILogger<AlertScheduler> logger)
+    AlertRunner runner, ILeaderElection leadership, IOptions<AlertOptions> options, TimeProvider time, ILogger<AlertScheduler> logger)
     : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        if (!options.Value.Enabled)
-        {
-            return;
-        }
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        options.Value.Enabled ? leadership.RunWhileLeaderAsync(RunTermAsync, stoppingToken) : Task.CompletedTask;
 
-        var tick = options.Value.TickInterval > TimeSpan.Zero ? options.Value.TickInterval : TimeSpan.FromSeconds(5);
-        using var timer = new PeriodicTimer(tick, time);
-        while (await timer.WaitForNextTickAsync(stoppingToken))
+    private async Task RunTermAsync(CancellationToken cancellationToken)
+    {
+        LogLeading();
+        try
         {
-            try
+            var tick = options.Value.TickInterval > TimeSpan.Zero ? options.Value.TickInterval : TimeSpan.FromSeconds(5);
+            using var timer = new PeriodicTimer(tick, time);
+            while (await timer.WaitForNextTickAsync(cancellationToken))
             {
-                if (await leadership.IsLeaderAsync(stoppingToken))
+                try
                 {
-                    await runner.StartDueAsync(stoppingToken);
+                    await runner.StartDueAsync(cancellationToken);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    LogTickFailed(ex);
                 }
             }
-            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-            {
-                LogTickFailed(ex);
-            }
+        }
+        finally
+        {
+            LogStopped();
         }
     }
+
+    [LoggerMessage(LogLevel.Information, "Alert scheduler started on this node (leader)")]
+    private partial void LogLeading();
+
+    [LoggerMessage(LogLevel.Information, "Alert scheduler stopped on this node")]
+    private partial void LogStopped();
 
     [LoggerMessage(LogLevel.Error, "Alert scheduler pass failed")]
     private partial void LogTickFailed(Exception exception);

@@ -26,6 +26,7 @@ if (MigrateCommand.Matches(args))
 }
 
 builder.AddServiceDefaults();
+builder.AddCluster();
 builder.AddEventStorage();
 builder.AddIngestPipeline();
 builder.AddOtlpGrpc();
@@ -37,7 +38,7 @@ builder.AddUserAuthentication();
 
 var app = builder.Build();
 
-app.MigrateMetadataStorage();
+app.InitializeMetadata();
 
 app.MapDefaultEndpoints();
 app.UseSpaFiles();

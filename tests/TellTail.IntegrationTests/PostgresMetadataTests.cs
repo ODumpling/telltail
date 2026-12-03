@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using DotNet.Testcontainers.Builders;
+using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -177,6 +178,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 Value = 5,
                 Delivery = AlertDelivery.Sent,
             });
+            db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
             await db.SaveChangesAsync(Ct);
         }
 
