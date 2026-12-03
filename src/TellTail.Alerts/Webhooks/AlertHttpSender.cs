@@ -55,9 +55,12 @@ public sealed partial class AlertHttpSender : IDisposable
         return IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) ? _policy.Check(ip) : null;
     }
 
-    /// <summary>POSTs <paramref name="body"/> as JSON; <paramref name="configure"/> adds headers to each attempt.</summary>
+    /// <summary>
+    /// POSTs <paramref name="body"/> as JSON; <paramref name="configure"/> adds headers to each attempt, which
+    /// <paramref name="gate"/> (if any) allows first.
+    /// </summary>
     public async Task<DeliveryResult> PostJsonAsync(
-        string channel, string url, byte[] body, Action<HttpRequestMessage>? configure, CancellationToken cancellationToken)
+        string channel, string url, byte[] body, Action<HttpRequestMessage>? configure, DeliveryGate? gate, CancellationToken cancellationToken)
     {
         if (Validate(url, int.MaxValue) is { } invalid)
         {
@@ -70,6 +73,7 @@ public sealed partial class AlertHttpSender : IDisposable
             _time,
             ct => AttemptAsync(url, body, configure, ct),
             (attempt, error) => LogAttemptFailed(channel, attempt, error),
+            gate,
             cancellationToken);
     }
 

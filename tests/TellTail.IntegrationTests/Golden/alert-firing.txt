@@ -69,7 +69,7 @@
         "body": [
           {
             "type": "TextBlock",
-            "text": "Firing: Checkout <errors> & timeouts",
+            "text": "Firing: Checkout \\<errors> & timeouts",
             "size": "Large",
             "weight": "Bolder",
             "color": "Attention",

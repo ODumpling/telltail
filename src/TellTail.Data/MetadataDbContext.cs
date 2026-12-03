@@ -77,11 +77,17 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         rule.Property(r => r.Operator).HasConversion<string>().HasMaxLength(32);
         rule.Property(r => r.Status).HasConversion<string>().HasMaxLength(16);
 
-        // Rule ↔ channel links: deleting a rule drops its links; a channel still linked to a rule can't be deleted.
-        rule.HasMany(r => r.Channels).WithMany(c => c.Rules).UsingEntity(
-            "AlertRuleChannels",
-            l => l.HasOne(typeof(NotificationChannel)).WithMany().HasForeignKey("ChannelId").OnDelete(DeleteBehavior.Restrict),
-            r => r.HasOne(typeof(AlertRule)).WithMany().HasForeignKey("RuleId").OnDelete(DeleteBehavior.Cascade));
+        // Rule ↔ channel links (with each channel's delivery state): deleting a rule drops its links; a channel still
+        // linked to a rule can't be deleted.
+        rule.HasMany(r => r.Channels).WithMany(c => c.Rules).UsingEntity<AlertRuleChannel>(
+            l => l.HasOne<NotificationChannel>().WithMany().HasForeignKey(x => x.ChannelId).OnDelete(DeleteBehavior.Restrict),
+            r => r.HasOne<AlertRule>().WithMany(x => x.ChannelStates).HasForeignKey(x => x.RuleId).OnDelete(DeleteBehavior.Cascade),
+            j =>
+            {
+                j.ToTable("AlertRuleChannels");
+                j.HasKey(x => new { x.ChannelId, x.RuleId });
+                j.Property(x => x.NotificationError).HasMaxLength(AlertRule.MaxErrorLength);
+            });
 
         var channel = modelBuilder.Entity<NotificationChannel>();
         channel.Property(c => c.Name).HasMaxLength(NotificationChannel.MaxNameLength);

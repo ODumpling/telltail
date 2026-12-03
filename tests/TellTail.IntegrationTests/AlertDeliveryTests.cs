@@ -1,0 +1,268 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
+using TellTail.Alerts;
+using TellTail.Alerts.Chat;
+using TellTail.Alerts.Email;
+using TellTail.Data;
+using TellTail.Data.Alerts;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Alert delivery at the edges: a scheduler that stops right after a notification got out, a channel deleted while a
+/// rule that picks it is saved, unsafe SMTP settings, and Teams markdown.
+/// </summary>
+public sealed class AlertDeliveryTests
+{
+    private static readonly DateTimeOffset T0 = new(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>Email settings that let email channels be saved; the notifier itself is replaced by a fake.</summary>
+    private static Dictionary<string, string> Settings(bool scheduler = false) => new(AlertTests.Settings())
+    {
+        ["Alerts:Enabled"] = scheduler ? "true" : "false",
+        ["Alerts:TickInterval"] = "00:00:00.100",
+        ["Alerts:Email:Host"] = "127.0.0.1",
+        ["Alerts:Email:From"] = "alerts@telltail.test",
+    };
+
+    private static Action<IServiceCollection> Notifier(FakeEmailNotifier fake) => services =>
+    {
+        services.RemoveAll<IAlertNotifier>();
+        services.AddSingleton<IAlertNotifier>(fake);
+    };
+
+    private static async Task<int> CreateRule(HttpClient client, int channel, double threshold = 3)
+    {
+        var response = await client.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold, window = "1m", interval = "10s", suppressFor = "5m", channelIds = new[] { channel } },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+    }
+
+    private static async Task Errors(HttpClient client, int count, DateTimeOffset at) =>
+        (await client.PostAsJsonAsync(
+            "/api/ingest/json", Enumerable.Range(0, count).Select(i => new { timestamp = at.AddMilliseconds(i), level = "Error", message = "boom" }), Ct))
+        .EnsureSuccessStatusCode();
+
+    [Fact]
+    public async Task A_notification_sent_as_the_scheduler_stops_is_saved_and_not_sent_again()
+    {
+        var fake = new FakeEmailNotifier();
+        await using var server = TellTailFactory.With(Settings(), Notifier(fake));
+        var client = server.CreateAuthenticatedClient();
+        var channel = await AlertTests.CreateChannel(client, "Mail", "email", recipients: "ops@example.com");
+        var id = await CreateRule(client, channel);
+        await Errors(client, 4, T0.AddSeconds(-10));
+        var runner = server.Services.GetRequiredService<AlertRunner>();
+
+        // Leadership ends (or the server stops) the moment the notification is out.
+        using var stop = new CancellationTokenSource();
+        fake.AfterSend = stop.Cancel;
+        Assert.True(await runner.EvaluateAsync(id, T0, stop.Token));
+        fake.AfterSend = null;
+
+        var state = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.Equal(("firing", T0), (state.GetProperty("status").GetString(), state.GetProperty("lastNotifiedAt").GetDateTimeOffset()));
+        await runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(1, fake.Sent);
+    }
+
+    [Fact]
+    public async Task A_stopping_server_waits_for_running_evaluations_to_save_what_they_sent()
+    {
+        var dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
+        var fake = new FakeEmailNotifier();
+        try
+        {
+            int id;
+            await using (var server = TellTailFactory.WithDataPath(dataPath, Settings(scheduler: true), services: Notifier(fake)))
+            {
+                var client = server.CreateAuthenticatedClient();
+                await Errors(client, 1, DateTimeOffset.UtcNow);
+                var channel = await AlertTests.CreateChannel(client, "Mail", "email", recipients: "ops@example.com");
+
+                // The delivery is still finishing when the server is told to stop.
+                var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                fake.AfterSend = () =>
+                {
+                    sending.TrySetResult();
+                    Thread.Sleep(500);
+                };
+                id = await CreateRule(client, channel, threshold: 0);
+                await sending.Task.WaitAsync(TimeSpan.FromSeconds(15), Ct);
+            }
+
+            Assert.Equal(1, fake.Sent);
+            SqliteConnection.ClearAllPools();
+            fake.AfterSend = null;
+            await using var restarted = TellTailFactory.WithDataPath(dataPath, Settings(), services: Notifier(fake));
+            var state = (await restarted.CreateAuthenticatedClient().GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+            Assert.Equal("firing", state.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.String, state.GetProperty("lastNotifiedAt").ValueKind);
+
+            await restarted.Services.GetRequiredService<AlertRunner>().EvaluateAsync(id, DateTimeOffset.UtcNow, Ct);
+            Assert.Equal(1, fake.Sent);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("POST")]
+    [InlineData("PUT")]
+    public async Task Saving_a_rule_whose_channel_is_deleted_meanwhile_is_a_conflict(string method)
+    {
+        var race = new DeleteChannelOnSave();
+        await using var server = TellTailFactory.With(
+            AlertTests.Settings(), services => services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(race)));
+        var client = server.CreateAuthenticatedClient();
+        var kept = await AlertTests.CreateChannel(client, "Kept", "webhook", "https://hooks.example.com/kept");
+        var doomed = await AlertTests.CreateChannel(client, "Doomed", "webhook", "https://hooks.example.com/doomed");
+        var id = method == "PUT" ? await CreateRule(client, kept) : 0;
+
+        race.Arm(doomed, SqliteMetadataDbContext.ConnectionString(server.DataPath));
+        var rule = new { title = "Errors", query = "", @operator = ">", threshold = 1, window = "1m", interval = "10s", suppressFor = "0s", channelIds = new[] { kept, doomed } };
+        var response = method == "PUT" ? await client.PutAsJsonAsync($"/api/alerts/{id}", rule, Ct) : await client.PostAsJsonAsync("/api/alerts", rule, Ct);
+
+        Assert.True(race.Deleted);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("A chosen channel no longer exists; reload and choose again.", problem.GetProperty("errors").GetProperty("channelIds")[0].GetString());
+        Assert.Equal(method == "PUT" ? 1 : 0, (await client.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData("None", "ops", true)]
+    [InlineData("StartTls", "ops", false)]
+    [InlineData("None", null, false)]
+    public async Task Signing_in_to_smtp_without_tls_is_warned_about_at_startup(string security, string? userName, bool warned)
+    {
+        var logs = new ListLoggerProvider();
+        var settings = new Dictionary<string, string>(Settings()) { ["Alerts:Email:Security"] = security };
+        if (userName is not null)
+        {
+            settings["Alerts:Email:UserName"] = userName;
+            settings["Alerts:Email:Password"] = "hunter2";
+        }
+
+        await using var server = TellTailFactory.With(settings, services => services.AddSingleton<ILoggerProvider>(logs));
+        _ = server.Services;
+        var warning = logs.Messages.Where(m => m.Level == LogLevel.Warning && m.Text.Contains("Alerts:Email:Security=None")).ToList();
+        Assert.Equal(warned, warning.Count == 1);
+        Assert.DoesNotContain(logs.Messages, m => m.Text.Contains("hunter2"));
+    }
+
+    [Theory]
+    [InlineData("Errors in *checkout* and _cart_", @"Errors in \*checkout\* and \_cart\_")]
+    [InlineData("a [link](https://x) ~~gone~~ `code` <b> back\\slash", @"a \[link\](https://x) \~\~gone\~\~ \`code\` \<b> back\\slash")]
+    [InlineData("# Not a heading", @"\# Not a heading")]
+    [InlineData("- not a list\n2. nor this\n  + nor this", "\\- not a list\n2\\. nor this\n  \\+ nor this")]
+    [InlineData("count(*) > 3 in 1m, 1.5 - 2 + #3", @"count(\*) > 3 in 1m, 1.5 - 2 + #3")]
+    public void Teams_cards_escape_markdown_from_rules(string text, string escaped) =>
+        Assert.Equal(escaped, TeamsNotifier.Escape(text));
+
+    [Fact]
+    public void Teams_cards_escape_the_title_query_and_facts()
+    {
+        var rule = new AlertRule
+        {
+            Title = "*Checkout* _errors_",
+            Query = "select max(Elapsed) where Path like '%_admin%'",
+            Operator = AlertOperator.GreaterThan,
+            Threshold = 3,
+            Window = TimeSpan.FromMinutes(1),
+        };
+        var message = AlertMessage.From(new AlertNotification(AlertNotificationKind.Firing, rule, 4, T0, T0), null);
+        var card = TeamsNotifier.Payload(message)["attachments"]![0]!["content"]!["body"]!;
+        Assert.Equal(@"Firing: \*Checkout\* \_errors\_", card[0]!["text"]!.GetValue<string>());
+        Assert.Equal(@"select max(Elapsed) where Path like '%\_admin%'", card[2]!["text"]!.GetValue<string>());
+        Assert.Equal(@"max(Elapsed) = 4", card[1]!["facts"]![0]!["value"]!.GetValue<string>());
+        Assert.Equal("[FIRING] *Checkout* _errors_: max(Elapsed) = 4 (max(Elapsed) > 3 in 1m)", TeamsNotifier.Payload(message)["summary"]!.GetValue<string>());
+    }
+
+    /// <summary>Stands in for email delivery: counts sends (always delivered) and runs <see cref="AfterSend"/> after each.</summary>
+    private sealed class FakeEmailNotifier : IAlertNotifier
+    {
+        private int _sent;
+
+        public int Sent => _sent;
+
+        public Action? AfterSend { get; set; }
+
+        public ChannelKind Kind => ChannelKind.Email;
+
+        public Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, DeliveryGate? gate, CancellationToken cancellationToken)
+        {
+            if (message.Kind == AlertNotificationKind.Firing)
+            {
+                Interlocked.Increment(ref _sent);
+            }
+
+            AfterSend?.Invoke();
+            return Task.FromResult(new DeliveryResult(1, null));
+        }
+    }
+
+    /// <summary>Once armed, deletes a channel just before the next save that adds a rule ↔ channel link.</summary>
+    private sealed class DeleteChannelOnSave : SaveChangesInterceptor
+    {
+        private int _channel;
+        private string? _connectionString;
+
+        public bool Deleted { get; private set; }
+
+        public void Arm(int channel, string connectionString) => (_channel, _connectionString) = (channel, connectionString);
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (_connectionString is { } connectionString && eventData.Context!.ChangeTracker.Entries()
+                .Any(e => e.State == EntityState.Added && e.Metadata.GetTableName() == "AlertRuleChannels"))
+            {
+                _connectionString = null;
+                var options = new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(connectionString).Options;
+                await using var other = new SqliteMetadataDbContext(options);
+                Deleted = await other.NotificationChannels.Where(c => c.Id == _channel).ExecuteDeleteAsync(cancellationToken) == 1;
+            }
+
+            return result;
+        }
+    }
+
+    private sealed class ListLoggerProvider : ILoggerProvider
+    {
+        public ConcurrentQueue<(LogLevel Level, string Text)> Messages { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => new Logger(this);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class Logger(ListLoggerProvider provider) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+                provider.Messages.Enqueue((logLevel, formatter(state, exception)));
+        }
+    }
+}

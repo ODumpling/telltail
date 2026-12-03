@@ -26,7 +26,7 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
 
     public ChannelKind Kind => ChannelKind.Webhook;
 
-    public Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, CancellationToken cancellationToken)
+    public Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, DeliveryGate? gate, CancellationToken cancellationToken)
     {
         var body = JsonSerializer.SerializeToUtf8Bytes(Payload(message), Json);
         var delivery = Guid.CreateVersion7().ToString();
@@ -41,7 +41,7 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
                 request.Headers.Add(TimestampHeader, timestamp);
                 request.Headers.Add(SignatureHeader, Sign(channel.Secret, timestamp, body));
             }
-        }, cancellationToken);
+        }, gate, cancellationToken);
     }
 
     /// <summary><c>sha256=</c> + lowercase hex HMAC-SHA256 of <c>{timestamp}.{body}</c>.</summary>

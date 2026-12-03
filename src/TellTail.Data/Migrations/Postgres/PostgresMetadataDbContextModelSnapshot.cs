@@ -22,21 +22,6 @@ namespace TellTail.Data.Migrations.Postgres
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
-            modelBuilder.Entity("AlertRuleChannels", b =>
-                {
-                    b.Property<int>("ChannelId")
-                        .HasColumnType("integer");
-
-                    b.Property<int>("RuleId")
-                        .HasColumnType("integer");
-
-                    b.HasKey("ChannelId", "RuleId");
-
-                    b.HasIndex("RuleId");
-
-                    b.ToTable("AlertRuleChannels");
-                });
-
             modelBuilder.Entity("Microsoft.AspNetCore.DataProtection.EntityFrameworkCore.DataProtectionKey", b =>
                 {
                     b.Property<int>("Id")
@@ -320,6 +305,35 @@ namespace TellTail.Data.Migrations.Postgres
                     b.HasKey("Id");
 
                     b.ToTable("AlertRules");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertRuleChannel", b =>
+                {
+                    b.Property<int>("ChannelId")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("RuleId")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("FiringNotified")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset?>("LastNotifiedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("NotificationError")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<int>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
+                    b.HasKey("ChannelId", "RuleId");
+
+                    b.HasIndex("RuleId");
+
+                    b.ToTable("AlertRuleChannels", (string)null);
                 });
 
             modelBuilder.Entity("TellTail.Data.Alerts.NotificationChannel", b =>
@@ -666,21 +680,6 @@ namespace TellTail.Data.Migrations.Postgres
                     b.ToTable("AspNetUsers", (string)null);
                 });
 
-            modelBuilder.Entity("AlertRuleChannels", b =>
-                {
-                    b.HasOne("TellTail.Data.Alerts.NotificationChannel", null)
-                        .WithMany()
-                        .HasForeignKey("ChannelId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
-                        .WithMany()
-                        .HasForeignKey("RuleId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>
                 {
                     b.HasOne("Microsoft.AspNetCore.Identity.IdentityRole", null)
@@ -741,6 +740,21 @@ namespace TellTail.Data.Migrations.Postgres
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertRuleChannel", b =>
+                {
+                    b.HasOne("TellTail.Data.Alerts.NotificationChannel", null)
+                        .WithMany()
+                        .HasForeignKey("ChannelId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
+                        .WithMany("ChannelStates")
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("TellTail.Data.Dashboards.Dashboard", b =>
                 {
                     b.OwnsMany("TellTail.Data.Dashboards.DashboardPanel", "Panels", b1 =>
@@ -776,6 +790,11 @@ namespace TellTail.Data.Migrations.Postgres
                         });
 
                     b.Navigation("Panels");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertRule", b =>
+                {
+                    b.Navigation("ChannelStates");
                 });
 #pragma warning restore 612, 618
         }

@@ -1,0 +1,31 @@
+using System.ComponentModel.DataAnnotations;
+
+namespace TellTail.Data.Alerts;
+
+/// <summary>
+/// A rule's link to one of its channels, with what that channel got of the rule's current firing: each channel is
+/// tracked on its own, so one that failed (or was added, or pointed somewhere new) is caught up without re-sending to
+/// the others. Written by the scheduler; reset by channel changes (see <see cref="Revision"/>).
+/// </summary>
+public sealed class AlertRuleChannel
+{
+    public int RuleId { get; set; }
+
+    public int ChannelId { get; set; }
+
+    /// <summary>Whether this channel got a firing notification for the current firing (so it gets the resolve).</summary>
+    public bool FiringNotified { get; set; }
+
+    /// <summary>When this channel last got a firing notification (its suppression starts here).</summary>
+    public DateTimeOffset? LastNotifiedAt { get; set; }
+
+    /// <summary>Why the last notification to this channel failed; null if it was delivered.</summary>
+    public string? NotificationError { get; set; }
+
+    /// <summary>
+    /// Bumped when the channel's receiver changes (or its state is reset otherwise): a delivery that started before
+    /// stops retrying, and its outcome is not saved over the reset (concurrency token).
+    /// </summary>
+    [ConcurrencyCheck]
+    public int Revision { get; set; }
+}

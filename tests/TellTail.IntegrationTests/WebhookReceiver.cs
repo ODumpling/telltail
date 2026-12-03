@@ -13,7 +13,7 @@ namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// A real HTTP server on a free loopback port that records webhook deliveries. Responds 200 unless statuses are
-/// queued with <see cref="Respond"/> (one per request, in order).
+/// queued with <see cref="Respond"/> (one per request, in order) or <see cref="OnDelivery"/> picks one.
 /// </summary>
 public sealed class WebhookReceiver : IAsyncDisposable
 {
@@ -23,6 +23,12 @@ public sealed class WebhookReceiver : IAsyncDisposable
     private WebhookReceiver(WebApplication app) => _app = app;
 
     public ConcurrentQueue<Delivery> Deliveries { get; } = new();
+
+    /// <summary>
+    /// Runs for each delivery (after it is recorded) before the response is sent; a status it returns is the response
+    /// (else the queued one, or 200).
+    /// </summary>
+    public Func<Delivery, Task<HttpStatusCode?>>? OnDelivery { get; set; }
 
     /// <summary>Base URL, e.g. <c>http://127.0.0.1:54321</c>.</summary>
     public string Url { get; private set; } = "";
@@ -38,11 +44,13 @@ public sealed class WebhookReceiver : IAsyncDisposable
         {
             using var reader = new StreamReader(http.Request.Body);
             var body = await reader.ReadToEndAsync();
-            receiver.Deliveries.Enqueue(new Delivery(
+            var delivery = new Delivery(
                 http.Request.Path,
                 http.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString(), StringComparer.OrdinalIgnoreCase),
-                body));
-            var status = receiver._statuses.TryDequeue(out var s) ? s : 200;
+                body);
+            receiver.Deliveries.Enqueue(delivery);
+            var picked = receiver.OnDelivery is { } onDelivery ? await onDelivery(delivery) : null;
+            var status = picked is { } p ? (int)p : receiver._statuses.TryDequeue(out var s) ? s : 200;
             http.Response.StatusCode = status;
             if (status is >= 300 and < 400)
             {

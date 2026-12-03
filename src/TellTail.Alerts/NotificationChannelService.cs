@@ -62,19 +62,24 @@ public sealed class NotificationChannelService(
             return (null, errors);
         }
 
+        channel.UpdatedAt = time.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await db.SaveChangesAsync(cancellationToken);
         if (channel.Kind != kind || channel.Url != url || channel.Recipients != recipients)
         {
-            // A new receiver hasn't seen its rules' current firings: notify afresh (and don't send it a resolve it can't match).
-            foreach (var rule in channel.Rules)
-            {
-                rule.FiringNotified = false;
-                rule.LastNotifiedAt = null;
-                rule.NotificationError = null;
-            }
+            // A new receiver hasn't seen its rules' current firings: each rule notifies it afresh (and doesn't send it a
+            // resolve it can't match). The new revision stops a delivery to the old receiver that is waiting to retry,
+            // and keeps its outcome from being saved over this.
+            await db.Set<AlertRuleChannel>().Where(l => l.ChannelId == id).ExecuteUpdateAsync(
+                set => set
+                    .SetProperty(l => l.FiringNotified, false)
+                    .SetProperty(l => l.LastNotifiedAt, (DateTimeOffset?)null)
+                    .SetProperty(l => l.NotificationError, (string?)null)
+                    .SetProperty(l => l.Revision, l => l.Revision + 1),
+                cancellationToken);
         }
 
-        channel.UpdatedAt = time.GetUtcNow();
-        await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return (channel, null);
     }
 

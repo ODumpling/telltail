@@ -17,8 +17,11 @@ public sealed record AlertRuleInput(
     bool? Muted,
     int[]? ChannelIds);
 
-/// <summary>Field errors for an <see cref="AlertRuleInput"/>; <c>QuerySpan</c> locates a query error.</summary>
-public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan);
+/// <summary>
+/// Field errors for an <see cref="AlertRuleInput"/>; <c>QuerySpan</c> locates a query error. <c>Conflict</c>: the input
+/// was valid, but a chosen channel was deleted while the rule was being saved.
+/// </summary>
+public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan, bool Conflict = false);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
 public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
@@ -32,11 +35,15 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     public static readonly TimeSpan MaxInterval = TimeSpan.FromDays(1);
     public static readonly TimeSpan MaxSuppress = TimeSpan.FromDays(30);
 
+    /// <summary>With their channels and each channel's delivery state.</summary>
     public async Task<IReadOnlyList<AlertRule>> ListAsync(CancellationToken cancellationToken = default) =>
-        await db.AlertRules.AsNoTracking().Include(r => r.Channels).OrderBy(r => r.Title).ThenBy(r => r.Id).ToListAsync(cancellationToken);
+        await db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
+            .OrderBy(r => r.Title).ThenBy(r => r.Id).ToListAsync(cancellationToken);
 
+    /// <summary>With its channels and each channel's delivery state.</summary>
     public Task<AlertRule?> GetAsync(int id, CancellationToken cancellationToken = default) =>
-        db.AlertRules.AsNoTracking().Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
+        db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
+            .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
     /// <summary>Newest first.</summary>
     public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(int id, int limit, CancellationToken cancellationToken = default) =>
@@ -55,8 +62,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
 
         rule.UpdatedAt = now;
         db.AlertRules.Add(rule);
-        await db.SaveChangesAsync(cancellationToken);
-        return (rule, null);
+        return await SaveAsync(rule, cancellationToken);
     }
 
     /// <summary>
@@ -65,31 +71,52 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     /// </summary>
     public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(int id, AlertRuleInput input, CancellationToken cancellationToken = default)
     {
-        var rule = await db.AlertRules.Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
+        var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
+            .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
         if (rule is null)
         {
             return (null, null);
         }
 
-        var previous = rule.Channels.Select(c => c.Id).ToHashSet();
         if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
 
-        if (rule.Channels.Any(c => !previous.Contains(c.Id)))
-        {
-            // A new channel hasn't seen this firing: notify afresh (and don't send it a resolve it can't match).
-            rule.FiringNotified = false;
-            rule.LastNotifiedAt = null;
-            rule.NotificationError = null;
-        }
-
+        // A new channel gets a link of its own that hasn't seen the current firing: the scheduler sends it just to
+        // that channel. The others keep their state.
         rule.UpdatedAt = time.GetUtcNow();
         rule.LastEvaluatedAt = null;
-        await db.SaveChangesAsync(cancellationToken);
-        return (rule, null);
+        rule.NotificationError = AlertEvaluator.DescribeErrors(rule);
+        return await SaveAsync(rule, cancellationToken);
     }
+
+    /// <summary>Saves a created or updated rule; a conflict if a chosen channel was deleted after it was checked.</summary>
+    private async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> SaveAsync(AlertRule rule, CancellationToken cancellationToken)
+    {
+        var channelIds = rule.Channels.Select(c => c.Id).ToArray();
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            return (rule, null);
+        }
+        catch (DbUpdateException)
+        {
+            if (!await MissingChannelAsync(channelIds, cancellationToken))
+            {
+                throw;
+            }
+
+            db.ChangeTracker.Clear();
+            return (null, new AlertRuleErrors(
+                new Dictionary<string, string[]> { ["channelIds"] = [ChannelGone] }, null, Conflict: true));
+        }
+    }
+
+    private async Task<bool> MissingChannelAsync(int[] ids, CancellationToken cancellationToken) =>
+        ids.Length > 0 && await db.NotificationChannels.CountAsync(c => ids.Contains(c.Id), cancellationToken) < ids.Length;
+
+    private const string ChannelGone = "A chosen channel no longer exists; reload and choose again.";
 
     /// <summary>Mutes or unmutes; null if the rule doesn't exist.</summary>
     public async Task<AlertRule?> SetMutedAsync(int id, bool muted, CancellationToken cancellationToken = default)
@@ -150,7 +177,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         }
         else if (channels.Count != ids.Length)
         {
-            errors["channelIds"] = ["A chosen channel no longer exists; reload and choose again."];
+            errors["channelIds"] = [ChannelGone];
         }
 
         if (errors.Count > 0)

@@ -88,4 +88,8 @@ public sealed class EmailOptions
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(2);
 
     public bool IsConfigured => !string.IsNullOrWhiteSpace(Host) && !string.IsNullOrWhiteSpace(From);
+
+    /// <summary>Signs in with <see cref="Security"/> <c>None</c>: the user name and password cross the network unencrypted.</summary>
+    public bool SignsInWithoutTls =>
+        IsConfigured && !string.IsNullOrEmpty(UserName) && Security == MailKit.Security.SecureSocketOptions.None;
 }

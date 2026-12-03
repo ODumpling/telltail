@@ -45,15 +45,16 @@ The first counts matching events in the window; the others compare one aggregate
 
 ### States and notifications
 
-A rule is **OK** or **Firing**. **Suppress for** is measured from the last delivered firing notification or reminder.
+A rule is **OK** or **Firing**. Each channel of a rule is tracked on its own: **Suppress for** is measured from the last firing notification or reminder that channel got.
 
-- When the condition becomes true the rule fires and notifies, unless that last notification was less than **Suppress for** ago; then it notifies once that has passed, if still firing.
-- While it keeps firing it reminds after each **Suppress for** period (never when it is 0).
-- A firing notification that was muted, suppressed or failed is retried on a later evaluation while the rule still fires, is unmuted, has channels and is outside **Suppress for**.
-- When the condition becomes false the rule resolves; a resolve notification is sent only if the firing one was delivered, and never while muted.
+- When the condition becomes true the rule fires and notifies each channel, unless that channel's last notification was less than **Suppress for** ago; then it notifies it once that has passed, if still firing.
+- While it keeps firing it reminds each channel after each **Suppress for** period (never when it is 0).
+- A channel that hasn't got the current firing (it failed, was muted or suppressed, was just added to the rule, or was pointed at a new URL or recipients) gets it on a later evaluation while the rule still fires, is unmuted and the channel is outside **Suppress for**. The other channels aren't sent it again.
+- When the condition becomes false the rule resolves; a resolve notification goes to the channels that got the firing, and never while muted.
+- A delivery waiting to retry stops if the rule is muted or deleted, or the channel is changed or removed from the rule, before the next attempt.
 - A query that fails or times out (`Query:AlertTimeout`, default 10 s) records an error instead.
 
-Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, error and test, with the value and delivery result. State survives restarts. With several nodes, only one node evaluates rules at a time.
+Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, error and test, with the value and delivery result. State survives restarts. With several nodes, only one node evaluates rules at a time. A node that stops (or hands over leadership) first lets running evaluations save what they sent, so the next leader doesn't send it again. Delivery is at least once: a node that is killed, or stopped in the middle of a request, may leave a notification to be sent again.
 
 **Test** sends a test notification to a rule's channels, or to one channel.
 
@@ -72,7 +73,9 @@ Channels are set up once and shared by rules. A channel in use can't be deleted.
 | Microsoft Teams | Incoming webhook URL | An Adaptive Card |
 | Webhook | URL, optional secret | A JSON `POST` |
 
-Viewers see channel names and kinds only; URLs, secrets and recipients are visible to Editors and Admins.
+Viewers see channel names and kinds only; URLs, secrets and recipients are visible to Editors and Admins. Instead of delivery errors they see "Delivery failed." when every channel failed and "Delivery failed for some channels." when only some did.
+
+Teams cards are markdown: formatting characters in rule titles and queries (`*`, `_`, `[`, and so on) are escaped so they show as typed.
 
 ### Webhook payload
 
@@ -105,4 +108,4 @@ def verify(secret: str, headers, body: bytes) -> bool:
 
 ### Delivery and network policy
 
-HTTP channels (webhook, Slack, Teams) retry network errors, timeouts, `5xx` and `429` (`Alerts:Webhook:MaxAttempts`, default 3, with doubling delays), don't follow redirects and don't use a proxy. Because the server makes these requests, the destination address is checked when connecting: loopback is blocked unless `Alerts:Webhook:AllowLoopback=true`; private networks are allowed unless `Alerts:Webhook:AllowPrivateNetworks=false`; link-local (cloud metadata), and other reserved ranges are always blocked unless listed in `Alerts:Webhook:AllowedNetworks`. `Alerts:Webhook:DeniedNetworks` blocks more. Email retries connection errors, timeouts and `4xx` replies the same way. See [Configuration](/reference/configuration#alerts).
+HTTP channels (webhook, Slack, Teams) retry network errors, timeouts, `5xx` and `429` (`Alerts:Webhook:MaxAttempts`, default 3, with doubling delays), don't follow redirects and don't use a proxy. Because the server makes these requests, the destination address is checked when connecting: loopback is blocked unless `Alerts:Webhook:AllowLoopback=true`; private networks are allowed unless `Alerts:Webhook:AllowPrivateNetworks=false`; link-local (cloud metadata), and other reserved ranges are always blocked unless listed in `Alerts:Webhook:AllowedNetworks`. `Alerts:Webhook:DeniedNetworks` blocks more. Email retries connection errors, timeouts and `4xx` replies the same way. Signing in to SMTP with `Alerts:Email:Security=None` sends the password unencrypted; the server logs a warning at startup. See [Configuration](/reference/configuration#alerts).
