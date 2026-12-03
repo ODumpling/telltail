@@ -237,7 +237,7 @@ public sealed class RoleTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_change_queued_behind_the_callers_demotion_is_refused()
+    public async Task A_change_queued_behind_the_callers_disabling_is_refused()
     {
         var admin = _server.CreateAuthenticatedClient();
         var second = _server.CreateAuthenticatedClient(Role.Admin, "admin2");
@@ -245,14 +245,15 @@ public sealed class RoleTests : IAsyncDisposable
         var secondId = await IdOf(admin, "admin2");
         var gate = _server.Services.GetRequiredService<UserAuthentication.UserGate>();
 
-        // admin2's delete passes authorization, then waits for the gate while admin2 is demoted.
+        // admin2's delete passes authorization, then waits for the gate while admin2 is disabled. (Arriving after the
+        // disabling would get 401 from cookie validation, not this 403.)
         await gate.Lock.WaitAsync(Ct);
         Task<HttpResponseMessage> queued;
         try
         {
             queued = second.DeleteAsync($"/api/users/{victimId}", Ct);
-            await Task.Delay(200, Ct);
-            await Scalar($"UPDATE AspNetUserRoles SET RoleId = 'viewer' WHERE UserId = '{secondId}'");
+            await Task.Delay(500, Ct);
+            await Scalar($"UPDATE AspNetUsers SET Disabled = 1 WHERE Id = '{secondId}'");
         }
         finally
         {

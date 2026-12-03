@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -74,7 +75,7 @@ public static class UserEndpoints
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
-            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
             {
                 return TypedResults.Forbid();
             }
@@ -108,7 +109,7 @@ public static class UserEndpoints
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
-            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
             {
                 return TypedResults.Forbid();
             }
@@ -179,6 +180,7 @@ public static class UserEndpoints
         HttpContext http,
         UserManager<TellTailUser> users,
         SignInManager<TellTailUser> signIn,
+        MetadataDbContext db,
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         CancellationToken cancellationToken)
@@ -186,7 +188,7 @@ public static class UserEndpoints
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
-            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
             {
                 return TypedResults.Forbid();
             }
@@ -245,7 +247,7 @@ public static class UserEndpoints
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
-            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
             {
                 return TypedResults.Forbid();
             }
@@ -277,11 +279,24 @@ public static class UserEndpoints
 
     /// <summary>
     /// Re-checks, holding the gate, that the caller is still an enabled Admin with a current session: a change queued
-    /// behind their own demotion, disabling or password reset must not run.
+    /// behind their own demotion, disabling or password reset must not run. Reads the database directly, not the
+    /// caller entity cookie validation already loaded (and tracked) earlier in this request.
     /// </summary>
-    private static async Task<bool> CallerIsStillAdminAsync(HttpContext http, SignInManager<TellTailUser> signIn, IOptions<AuthOptions> options) =>
-        !options.Value.Enabled
-        || (await signIn.ValidateSecurityStampAsync(http.User) is { } caller && await signIn.UserManager.IsInRoleAsync(caller, Role.Admin));
+    private static async Task<bool> CallerIsStillAdminAsync(
+        HttpContext http, SignInManager<TellTailUser> signIn, MetadataDbContext db, IOptions<AuthOptions> options, CancellationToken cancellationToken)
+    {
+        if (!options.Value.Enabled)
+        {
+            return true;
+        }
+
+        var id = signIn.UserManager.GetUserId(http.User);
+        var stamp = http.User.FindFirstValue(signIn.Options.ClaimsIdentity.SecurityStampClaimType);
+        var adminId = Role.Id(Role.Admin);
+        return id is not null && stamp is not null && await db.Users.AsNoTracking().AnyAsync(
+            u => u.Id == id && !u.Disabled && u.SecurityStamp == stamp && db.UserRoles.Any(ur => ur.UserId == u.Id && ur.RoleId == adminId),
+            cancellationToken);
+    }
 
     /// <summary>True when <paramref name="user"/> is the only enabled Admin.</summary>
     private static async Task<bool> RemovesLastAdminAsync(MetadataDbContext db, TellTailUser user, string? role, CancellationToken cancellationToken)
