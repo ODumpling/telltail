@@ -1,0 +1,160 @@
+using System.Globalization;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Authorization;
+using TellTail.Alerts;
+using TellTail.Data.Alerts;
+using TellTail.Data.Audit;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// Notification channels, shared by alert rules: <c>/api/alerts/channels</c>. Viewers see names and kinds; Editors
+/// also see and change the URL, secret and recipients (URLs of Slack and Teams webhooks are credentials), test-send
+/// and delete unused channels.
+/// </summary>
+public static class AlertChannelEndpoints
+{
+    public static RouteGroupBuilder MapAlertChannelEndpoints(this RouteGroupBuilder alerts)
+    {
+        var channels = alerts.MapGroup("/channels");
+        channels.MapGet("", List).WithName("ListAlertChannels");
+
+        var manage = channels.MapGroup("").RequireAuthorization(UserAuthentication.EditorPolicy);
+        manage.MapPost("", Create).WithName("CreateAlertChannel");
+        manage.MapPut("/{id:int}", Update).WithName("UpdateAlertChannel");
+        manage.MapDelete("/{id:int}", Delete).WithName("DeleteAlertChannel");
+        manage.MapPost("/{id:int}/test", Test).WithName("TestAlertChannel");
+        return alerts;
+    }
+
+    private static async Task<IResult> List(
+        NotificationChannelService channels, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
+    {
+        var editor = (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
+        return TypedResults.Ok((await channels.ListAsync(cancellationToken)).Select(c => ToDto(c, editor)));
+    }
+
+    private static async Task<IResult> Create(
+        NotificationChannelInput request, NotificationChannelService channels, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        var (channel, errors) = await channels.CreateAsync(request, cancellationToken);
+        if (errors is not null)
+        {
+            return Invalid(errors);
+        }
+
+        await audit.RecordAsync(AuditActions.ChannelCreate, Target(channel!), $"Kind: {NotificationChannelService.KindName(channel!.Kind)}", cancellationToken: cancellationToken);
+        return TypedResults.Created($"/api/alerts/channels/{channel.Id}", ToDto(channel, editor: true));
+    }
+
+    private static async Task<IResult> Update(
+        int id, NotificationChannelInput request, NotificationChannelService channels, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        var before = await channels.GetAsync(id, cancellationToken);
+        var (channel, errors) = await channels.UpdateAsync(id, request, cancellationToken);
+        if (errors is not null)
+        {
+            return Invalid(errors);
+        }
+
+        if (channel is null || before is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(AuditActions.ChannelUpdate, Target(channel), Changes(before, channel), cancellationToken: cancellationToken);
+        return TypedResults.Ok(ToDto(channel, editor: true));
+    }
+
+    /// <summary>409 with the rules that use it if any do.</summary>
+    private static async Task<IResult> Delete(int id, NotificationChannelService channels, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        var channel = await channels.GetAsync(id, cancellationToken);
+        if (channel is null || await channels.DeleteAsync(id, cancellationToken) is not { } result)
+        {
+            return TypedResults.NotFound();
+        }
+
+        if (!result.Deleted)
+        {
+            var usedBy = result.UsedBy.Count > 0 ? $": {string.Join(", ", result.UsedBy)}" : "";
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: $"Rules still notify this channel{usedBy}. Remove it from them first.");
+        }
+
+        await audit.RecordAsync(AuditActions.ChannelDelete, Target(channel), cancellationToken: cancellationToken);
+        return TypedResults.NoContent();
+    }
+
+    /// <summary>Sends a test notification to the saved channel.</summary>
+    private static async Task<IResult> Test(int id, NotificationChannelService channels, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        if (await channels.GetAsync(id, cancellationToken) is not { } channel)
+        {
+            return TypedResults.NotFound();
+        }
+
+        var (delivery, error) = await channels.TestAsync(channel, cancellationToken);
+        var delivered = delivery == AlertDelivery.Sent;
+
+        // The outcome only: the error can echo the channel's URL.
+        await audit.RecordAsync(
+            AuditActions.ChannelTest,
+            Target(channel),
+            $"Test notification: {(delivered ? "sent" : "failed")}",
+            delivered ? AuditOutcome.Success : AuditOutcome.Failure,
+            cancellationToken: cancellationToken);
+        return TypedResults.Ok(new ChannelTestDto(delivered, error));
+    }
+
+    private static AuditTarget Target(NotificationChannel channel) =>
+        new(AuditTargets.Channel, channel.Id.ToString(CultureInfo.InvariantCulture), channel.Name);
+
+    /// <summary>Names of the changed settings; never their values (URLs and secrets carry credentials).</summary>
+    private static string Changes(NotificationChannel before, NotificationChannel after)
+    {
+        var changed = new (string Name, bool Changed)[]
+        {
+            ("name", before.Name != after.Name),
+            ("kind", before.Kind != after.Kind),
+            ("URL", before.Url != after.Url),
+            ("secret", before.Secret != after.Secret),
+            ("recipients", before.Recipients != after.Recipients),
+        }.Where(c => c.Changed).Select(c => c.Name).ToList();
+        return changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}";
+    }
+
+    private static IResult Invalid(IReadOnlyDictionary<string, string[]> errors) =>
+        TypedResults.ValidationProblem(errors, title: "Invalid channel");
+
+    private static ChannelDto ToDto(NotificationChannel channel, bool editor) => new(
+        channel.Id,
+        channel.Name,
+        NotificationChannelService.KindName(channel.Kind),
+        editor ? channel.Url : null,
+        editor ? channel.Secret : null,
+        editor ? channel.Recipients : null,
+        [.. channel.Rules.Select(r => r.Id).Order()],
+        channel.CreatedAt,
+        channel.UpdatedAt);
+
+    /// <param name="Kind"><c>webhook</c>, <c>email</c>, <c>slack</c> or <c>teams</c>.</param>
+    /// <param name="Url">Webhook, Slack, Teams; null for Viewers.</param>
+    /// <param name="Secret">Webhook signing secret; null for Viewers.</param>
+    /// <param name="Recipients">Email, comma-separated; null for Viewers.</param>
+    /// <param name="RuleIds">Rules that notify this channel.</param>
+    public sealed record ChannelDto(
+        int Id,
+        string Name,
+        string Kind,
+        string? Url,
+        string? Secret,
+        string? Recipients,
+        int[] RuleIds,
+        DateTimeOffset CreatedAt,
+        DateTimeOffset UpdatedAt);
+
+    /// <param name="Error">Why it failed (Editors only reach this endpoint).</param>
+    public sealed record ChannelTestDto(bool Delivered, string? Error);
+}

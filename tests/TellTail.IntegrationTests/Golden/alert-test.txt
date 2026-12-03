@@ -1,0 +1,145 @@
+== slack ==
+{
+  "text": "[TEST] Checkout &lt;errors&gt; &amp; timeouts: test notification from TellTail",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "\uD83E\uDDEA Test: Checkout <errors> & timeouts"
+      }
+    },
+    {
+      "type": "section",
+      "fields": [
+        {
+          "type": "mrkdwn",
+          "text": "*Condition*\navg(Elapsed) &gt;= 250 in 5m"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Time*\n2026-12-03 12:00:00 UTC"
+        }
+      ]
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Query*\n```select avg(Elapsed) where @Service = 'checkout' and Elapsed &gt; 100```"
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Open events"
+          },
+          "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+        }
+      ]
+    }
+  ]
+}
+== teams ==
+{
+  "type": "message",
+  "summary": "[TEST] Checkout <errors> & timeouts: test notification from TellTail",
+  "attachments": [
+    {
+      "contentType": "application/vnd.microsoft.card.adaptive",
+      "content": {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "msteams": {
+          "width": "Full"
+        },
+        "body": [
+          {
+            "type": "TextBlock",
+            "text": "Test: Checkout <errors> & timeouts",
+            "size": "Large",
+            "weight": "Bolder",
+            "color": "Accent",
+            "wrap": true
+          },
+          {
+            "type": "FactSet",
+            "facts": [
+              {
+                "title": "Condition",
+                "value": "avg(Elapsed) >= 250 in 5m"
+              },
+              {
+                "title": "Time",
+                "value": "2026-12-03 12:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "type": "TextBlock",
+            "text": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
+            "fontType": "Monospace",
+            "isSubtle": true,
+            "wrap": true
+          }
+        ],
+        "actions": [
+          {
+            "type": "Action.OpenUrl",
+            "title": "Open events",
+            "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+          }
+        ]
+      }
+    }
+  ]
+}
+== webhook ==
+{
+  "status": "test",
+  "reminder": false,
+  "text": "[TEST] Checkout <errors> & timeouts: test notification from TellTail",
+  "rule": {
+    "id": 7,
+    "title": "Checkout <errors> & timeouts",
+    "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
+    "condition": "avg(Elapsed) >= 250 in 5m"
+  },
+  "value": null,
+  "operator": ">=",
+  "threshold": 250,
+  "window": "5m",
+  "firingSince": null,
+  "at": "2026-12-03T12:00:00+00:00",
+  "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+}
+== email subject ==
+[TEST] Checkout <errors> & timeouts: test notification from TellTail
+== email text ==
+Test notification for Checkout <errors> & timeouts.
+
+Condition: avg(Elapsed) >= 250 in 5m
+Time: 2026-12-03 12:00:00 UTC
+Query: select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100
+
+Open events: https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z
+
+-- 
+Sent by TellTail
+== email html ==
+<!DOCTYPE html>
+<html><body style="font-family: system-ui, sans-serif; font-size: 14px; color: #111;">
+<h2 style="margin: 0 0 12px; color: #1d4ed8;">Test: Checkout &lt;errors&gt; &amp; timeouts</h2>
+<table style="border-collapse: collapse;">
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Condition</th><td>avg(Elapsed) &gt;= 250 in 5m</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Time</th><td>2026-12-03 12:00:00 UTC</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Query</th><td style="font-family: ui-monospace, monospace;">select avg(Elapsed) where @Service = &#39;checkout&#39; and Elapsed &gt; 100</td></tr>
+</table>
+<p><a href="https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&amp;from=2026-12-03T11%3A55%3A00Z&amp;to=2026-12-03T12%3A00%3A00Z">Open events</a></p>
+<p style="color: #777; font-size: 12px;">Sent by TellTail</p>
+</body></html>

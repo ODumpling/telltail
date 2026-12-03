@@ -301,6 +301,14 @@ export class ApiError extends Error {
   }
 }
 
+/** Field errors from a failed request (one message per field), or `form` with a fallback message. */
+export function errorsFrom(error: Error, fallback: string): Record<string, string> {
+  const fieldErrors = error instanceof ApiError ? error.errors : {}
+  return Object.keys(fieldErrors).length > 0
+    ? Object.fromEntries(Object.entries(fieldErrors).map(([field, messages]) => [field, messages.join(' ')]))
+    : { form: (error instanceof ApiError && error.title) || fallback }
+}
+
 async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const response = await fetch(path, {
     method,
@@ -515,8 +523,8 @@ export type AlertRuleInput = {
   interval: string
   suppressFor: string
   muted: boolean
-  webhookUrl: string | null
-  webhookSecret: string | null
+  /** Channels notified on fire and resolve (see `channelsQuery`). */
+  channelIds: number[]
 }
 
 export type AlertState = {
@@ -531,10 +539,8 @@ export type AlertState = {
   notificationError: string | null
 }
 
-/** `webhookUrl` and `webhookSecret` are null for Viewers; `hasWebhook` says whether one is set. */
 export type AlertRule = AlertRuleInput & {
   id: number
-  hasWebhook: boolean
   state: AlertState
   createdAt: string
   updatedAt: string
@@ -624,4 +630,59 @@ export async function updateDashboard(id: number, dashboard: DashboardInput): Pr
 
 export async function deleteDashboard(id: number): Promise<void> {
   await send('DELETE', `/api/dashboards/${id}`)
+}
+
+export type ChannelKind = 'webhook' | 'email' | 'slack' | 'teams'
+
+export const channelKinds: readonly { kind: ChannelKind; label: string }[] = [
+  { kind: 'email', label: 'Email' },
+  { kind: 'slack', label: 'Slack' },
+  { kind: 'teams', label: 'Microsoft Teams' },
+  { kind: 'webhook', label: 'Webhook' },
+]
+
+export const channelKindLabel = (kind: ChannelKind) => channelKinds.find((k) => k.kind === kind)?.label ?? kind
+
+/**
+ * A notification channel, shared by rules. `url`: webhook, Slack and Teams; `secret`: webhook signing secret;
+ * `recipients`: email addresses, comma or line separated.
+ */
+export type ChannelInput = {
+  name: string
+  kind: ChannelKind
+  url: string | null
+  secret: string | null
+  recipients: string | null
+}
+
+/** `url`, `secret` and `recipients` are null for Viewers. */
+export type Channel = ChannelInput & {
+  id: number
+  /** Rules that notify this channel. */
+  ruleIds: number[]
+  createdAt: string
+  updatedAt: string
+}
+
+export const channelsQuery = queryOptions({
+  queryKey: ['alerts', 'channels'],
+  queryFn: () => getJson<Channel[]>('/api/alerts/channels'),
+})
+
+export async function createChannel(channel: ChannelInput): Promise<Channel> {
+  return (await (await send('POST', '/api/alerts/channels', channel)).json()) as Channel
+}
+
+export async function updateChannel(id: number, channel: ChannelInput): Promise<Channel> {
+  return (await (await send('PUT', `/api/alerts/channels/${id}`, channel)).json()) as Channel
+}
+
+/** Fails with 409 (`ApiError.title` names the rules) while rules still use it. */
+export async function deleteChannel(id: number): Promise<void> {
+  await send('DELETE', `/api/alerts/channels/${id}`)
+}
+
+/** Sends a test notification to the saved channel. */
+export async function testChannel(id: number): Promise<{ delivered: boolean; error: string | null }> {
+  return (await (await send('POST', `/api/alerts/channels/${id}/test`)).json()) as { delivered: boolean; error: string | null }
 }

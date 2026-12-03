@@ -25,7 +25,7 @@ public sealed partial class AlertRunner(
     /// Starts evaluating every rule that is due and not already running: never evaluated, or its interval has passed
     /// since the last evaluation (less half a scheduler tick, so ticks that land a moment early still count). Returns
     /// at once; at most <see cref="AlertOptions.MaxConcurrency"/> run together, each at the time it actually starts,
-    /// so a slow webhook delays only its own rule.
+    /// so a slow channel delays only its own rule.
     /// </summary>
     public async Task<int> StartDueAsync(CancellationToken cancellationToken = default)
     {
@@ -86,7 +86,7 @@ public sealed partial class AlertRunner(
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        var rule = await db.AlertRules.FindAsync([ruleId], cancellationToken);
+        var rule = await db.AlertRules.Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
         if (rule is null)
         {
             return false;
@@ -114,7 +114,7 @@ public sealed partial class AlertRunner(
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        var rule = await db.AlertRules.AsNoTracking().SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
+        var rule = await db.AlertRules.AsNoTracking().Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
         if (rule is null)
         {
             return null;

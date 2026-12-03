@@ -17,6 +17,7 @@ const actionFilters: readonly { value: string; label: string }[] = [
   { value: 'apikey', label: 'API key changes' },
   { value: 'retention', label: 'Retention' },
   { value: 'alert', label: 'Alert rule changes' },
+  { value: 'channel', label: 'Notification channel changes' },
 ]
 
 const actionLabels: Record<string, string> = {
@@ -40,6 +41,10 @@ const actionLabels: Record<string, string> = {
   'alert.unmute': 'Alert rule unmuted',
   'alert.delete': 'Alert rule deleted',
   'alert.test': 'Alert test sent',
+  'channel.create': 'Channel created',
+  'channel.update': 'Channel changed',
+  'channel.delete': 'Channel deleted',
+  'channel.test': 'Channel test sent',
 }
 
 const actorKinds: Record<AuditEntry['actor']['type'], string | null> = {
@@ -70,7 +75,7 @@ export function AuditLogPage() {
           Audit log
         </h2>
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-          Sign-ins, user and role changes, API key, alert rule and settings changes: who, what, when and from where. Entries
+          Sign-ins, user and role changes, API key, alert rule, channel and settings changes: who, what, when and from where. Entries
           can’t be edited; old ones are removed as set under Retention.
         </p>
       </div>
