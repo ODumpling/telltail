@@ -36,6 +36,21 @@ The sidebar lists [signals](/features/live-tail-signals#signals): saved filters 
 
 **Live** streams new events as they are stored, filtered by the current query. See [Live tail](/features/live-tail-signals#live-tail).
 
+## Export
+
+**Export** downloads what the page shows:
+
+- **Events**: the events matching the query box, the selected signals and the time range, newest first, as **CSV**, **JSON** or **CLEF** (newline-delimited JSON). A relative range is fixed when the list loads, so the file has the same events as the list. An export holds at most `Query:MaxRows` events (default 10000): narrow the time range to reach older ones.
+- **Aggregate results**: the result table as **CSV** or **JSON**, exactly as shown. Each [dashboard](/features/dashboards-alerts#dashboards) panel has the same download.
+
+| Format | Contents |
+| --- | --- |
+| CSV | A header row, then `timestamp, level, message, exception, service, environment, traceId, spanId, id, messageTemplate, properties, resource`; `properties` and `resource` are JSON objects. A value starting with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'` so spreadsheets don't run it as a formula |
+| JSON | One array of events, each as `GET /api/events` returns it |
+| CLEF | One JSON object per line: `@t`, `@mt`, `@m`, `@l`, `@x`, `@i`, `@tr`, `@sp` and the properties (a leading `@` doubled). `Service`, `Environment` and `Resource` are added as properties unless one already has that name. The file can be sent back to [`/ingest/clef`](/ingest/http#clef) |
+
+The download is streamed, a page of events at a time, and runs under `Query:Timeout` like any search: a timeout before the first event is a `503`, a later one cuts the connection, so the browser reports a failed download rather than saving a short file.
+
 ## From the API
 
 The same search is `GET /api/events`:
@@ -49,3 +64,13 @@ curl -G http://localhost:5341/api/events \
 ```
 
 The key needs the **Read events** permission. The response is `{ "events": [...], "next": "..." }`; pass `next` back as `after` (with the same filter and range) for the next page. `next` is null once a page comes back short; a full last page still has a `next`, whose page is empty. Aggregates are `POST /api/query`; see the [API reference](/reference/api).
+
+Export the same search as a file with `GET /api/events/export` and `format=csv`, `json` or `clef`:
+
+```sh
+curl -G http://localhost:5341/api/events/export -o errors.csv \
+  -H "Authorization: Bearer $TELLTAIL_KEY" \
+  --data-urlencode "filter=@Level = 'Error'" \
+  --data-urlencode "from=2026-12-03T00:00:00Z" \
+  -d format=csv
+```

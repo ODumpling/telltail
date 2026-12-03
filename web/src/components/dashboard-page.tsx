@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
+import { ExportMenu } from '@/components/export-menu'
 import { QueryEditor } from '@/components/query-editor'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { Button } from '@/components/ui/button'
@@ -30,6 +31,7 @@ import {
   type PanelVisualization,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
+import { aggregateExportOptions, saveAggregate } from '@/lib/export'
 import { rangePresets, type RangePreset, type TimeRange } from '@/lib/time-range'
 import { formatValue, toTimeSeries } from '@/lib/time-series'
 import type { DashboardSearch } from '@/routes/dashboards.$dashboardId'
@@ -165,17 +167,28 @@ function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: 
 
   return (
     <section aria-label={panel.title} style={panelStyle(panel)} className={`${panelClass} overflow-hidden`}>
-      <h2 className="truncate text-sm font-medium">
-        <Link
-          to="/events"
-          search={{ filter: panel.query, range: range.range, from: range.from, to: range.to }}
-          className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline"
-          title={`Open in Events: ${panel.query}`}
-        >
-          <span className="truncate">{panel.title}</span>
-          <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
-        </Link>
-      </h2>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="min-w-0 truncate text-sm font-medium">
+          <Link
+            to="/events"
+            search={{ filter: panel.query, range: range.range, from: range.from, to: range.to }}
+            className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline"
+            title={`Open in Events: ${panel.query}`}
+          >
+            <span className="truncate">{panel.title}</span>
+            <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
+          </Link>
+        </h2>
+        {data && data.rows.length > 0 && (
+          <ExportMenu
+            compact
+            label={`Download ${panel.title}`}
+            options={aggregateExportOptions}
+            onExport={(format) => saveAggregate(data, format, panel.title)}
+            note="The panel’s result table, every row."
+          />
+        )}
+      </div>
       <div className="flex min-h-0 flex-1 flex-col">
         {isPending ? (
           <p className="text-sm text-muted-foreground">Running query…</p>

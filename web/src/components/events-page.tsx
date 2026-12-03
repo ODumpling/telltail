@@ -6,6 +6,7 @@ import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
 import { EventDetails } from '@/components/event-details'
+import { ExportMenu } from '@/components/export-menu'
 import { EventHistogram } from '@/components/event-histogram'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
@@ -14,16 +15,25 @@ import { TimeRangePicker } from '@/components/time-range-picker'
 import {
   aggregateQuery,
   eventsInfiniteQuery,
+  exportEvents,
   InvalidFilterError,
   isAggregateQuery,
   queryErrorMessage,
   signalsQuery,
+  type EventExportFormat,
   type LogEvent,
 } from '@/lib/api'
+import { saveFile, type ExportOption } from '@/lib/export'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { appendFilter } from '@/lib/property-filter'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
-import type { TimeRange } from '@/lib/time-range'
+import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
+
+const eventExportOptions: ExportOption<EventExportFormat>[] = [
+  { format: 'csv', label: 'CSV' },
+  { format: 'json', label: 'JSON' },
+  { format: 'clef', label: 'CLEF (newline-delimited JSON)' },
+]
 
 export function EventsPage() {
   const { filter = '', signals: signalsParam, event: openId, range: preset, from, to } = useSearch({ from: '/events' })
@@ -127,6 +137,13 @@ export function EventsPage() {
 
   const openEvent = (id: string | undefined) => void navigate({ search: (prev) => ({ ...prev, event: id }) })
 
+  // The bounds the list was searched with, so the file has the list's events; live, the range up to now.
+  const exportList = async (format: EventExportFormat) => {
+    const bounds = live || !data ? resolveTimeRange(range) : { from: data.pages[0].from, to: data.pages[0].to }
+    const { blob, fileName } = await exportEvents({ format, filter, signals: signals.ids, ...bounds })
+    saveFile(blob, fileName)
+  }
+
   return (
     <div className="flex h-svh flex-col gap-4 p-6">
       <div className="flex items-start justify-between gap-4">
@@ -201,6 +218,15 @@ export function EventsPage() {
             <RefreshCw className={refreshing ? 'animate-spin' : undefined} aria-hidden />
             Refresh
           </Button>
+          {!aggregate && (
+            <ExportMenu
+              options={eventExportOptions}
+              onExport={exportList}
+              note="Matching events, newest first, up to the server’s row limit."
+              disabled={Boolean(filterError) || events.length === 0}
+              errorMessage={(e) => (e instanceof InvalidFilterError ? e.message : queryErrorMessage(e, 'Couldn’t export. Check that the server is running, then try again.'))}
+            />
+          )}
         </div>
       </div>
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}

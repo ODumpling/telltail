@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
+import { ExportMenu } from '@/components/export-menu'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AggregateQueryResult, ResultColumn } from '@/lib/api'
+import { aggregateExportOptions, saveAggregate } from '@/lib/export'
 import { formatValue, isolatedPoints, maxSeries, toTimeSeries, type TimeSeries } from '@/lib/time-series'
 
 type View = 'chart' | 'table'
@@ -22,15 +24,23 @@ export function AggregateResults({ result }: { result: AggregateQueryResult }) {
           {result.truncated && ' (more matched; narrow the time range or use wider time buckets)'}
           {view === 'chart' && series && series.hidden > 0 && `. Chart shows the ${maxSeries} largest series; the table has all.`}
         </p>
-        {series && (
-          <div role="group" aria-label="View" className="flex shrink-0 gap-1">
-            {(['chart', 'table'] as const).map((v) => (
-              <Button key={v} variant={view === v ? 'secondary' : 'ghost'} size="sm" aria-pressed={view === v} onClick={() => setChosen(v)}>
-                {v === 'chart' ? 'Chart' : 'Table'}
-              </Button>
-            ))}
-          </div>
-        )}
+        <div className="flex shrink-0 gap-2">
+          {series && (
+            <div role="group" aria-label="View" className="flex gap-1">
+              {(['chart', 'table'] as const).map((v) => (
+                <Button key={v} variant={view === v ? 'secondary' : 'ghost'} size="sm" aria-pressed={view === v} onClick={() => setChosen(v)}>
+                  {v === 'chart' ? 'Chart' : 'Table'}
+                </Button>
+              ))}
+            </div>
+          )}
+          <ExportMenu
+            options={aggregateExportOptions}
+            onExport={(format) => saveAggregate(result, format, 'telltail-query')}
+            note="The result table, every row."
+            disabled={result.rows.length === 0}
+          />
+        </div>
       </div>
       {view === 'chart' && series ? <TimeSeriesChart data={series} /> : <ResultTable result={result} />}
     </div>

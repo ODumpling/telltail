@@ -196,6 +196,40 @@ async function searchEvents({ filter, signals, from, to, after }: EventsRequest)
   return (await response.json()) as EventPage
 }
 
+export type EventExportFormat = 'csv' | 'json' | 'clef'
+
+/**
+ * Downloads `GET /api/events/export` (streamed by the server, newest first, at most `Query:MaxRows` events) for the
+ * filter, signals and concrete bounds. Fails like a search: {@link InvalidFilterError}, {@link QueryLimitError}, or a
+ * plain error when the server cut the download short (a timeout after the first page).
+ */
+export async function exportEvents({
+  format,
+  filter,
+  signals,
+  from,
+  to,
+}: Omit<EventsRequest, 'after'> & { format: EventExportFormat }): Promise<{ blob: Blob; fileName: string }> {
+  const params = new URLSearchParams({ format })
+  if (filter) params.set('filter', filter)
+  if (signals?.length) params.set('signals', signals.join(','))
+  if (from) params.set('from', from)
+  if (to) params.set('to', to)
+  const response = await fetch(`/api/events/export?${params}`)
+  if (response.status === 401) throw new UnauthorizedError('/api/events/export failed: 401')
+  if (response.status === 403) throw new ForbiddenError('/api/events/export failed: 403')
+  const limited = await queryLimitError(response)
+  if (limited) throw limited
+  if (response.status === 400) {
+    const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
+    const message = problem?.errors?.filter?.[0]
+    if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+  }
+  if (!response.ok) throw new Error(`/api/events/export failed: ${response.status}`)
+  const fileName = /filename="?([^";]+)"?/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? `telltail-events.${format}`
+  return { blob: await response.blob(), fileName }
+}
+
 /** A loaded page plus the concrete bounds it was searched with. */
 type EventsPageResult = EventPage & { from?: string; to?: string }
 
