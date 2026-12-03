@@ -115,3 +115,53 @@ jobs:
       - name: Container logs
         if: failure()
         run: docker logs telltail
+
+  helm:
+    name: Helm chart lint and kind install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CHART: packaging/helm/telltail
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v4
+
+      - name: Lint and validate manifests
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar xz -C "$RUNNER_TEMP" kubeconform
+          helm lint --strict "$CHART"
+          helm lint --strict "$CHART" -f "$CHART/ci/scaled-values.yaml"
+          helm template t "$CHART" --set ingress.enabled=true | "$RUNNER_TEMP/kubeconform" -strict -summary
+          helm template t "$CHART" -f "$CHART/ci/scaled-values.yaml" --set ingress.enabled=true | "$RUNNER_TEMP/kubeconform" -strict -summary
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: telltail:ci
+          cache-from: type=gha
+
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: telltail
+
+      # Single node, then scaled mode (2 pods) with bundled ClickHouse, PostgreSQL and Redis.
+      - name: Install
+        run: |
+          kind load docker-image telltail:ci --name telltail
+          helm install single "$CHART" -n single --create-namespace --set image.tag=ci --wait --timeout 5m
+          helm install scaled "$CHART" -n scaled --create-namespace -f "$CHART/ci/scaled-values.yaml" --set image.tag=ci --wait --timeout 8m
+          for ns in single scaled; do
+            kubectl -n "$ns" run probe --rm -i --restart=Never --image=curlimages/curl -- -fsS "http://$ns-telltail/health/ready"
+          done
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -A
+          kubectl -n single logs -l app.kubernetes.io/component=server --tail=100 || true
+          kubectl -n scaled logs -l app.kubernetes.io/component=server --tail=100 --prefix || true

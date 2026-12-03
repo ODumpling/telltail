@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "telltail.fullname" . }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+  {{- $annotations := deepCopy .Values.service.annotations }}
+  {{- if and .Values.ingress.enabled .Values.ingress.stickySessions }}
+  {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.sticky.cookie" "true" }}
+  {{- $_ := set $annotations "traefik.ingress.kubernetes.io/service.sticky.cookie.name" "telltail_node" }}
+  {{- end }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+    - name: otlp-grpc
+      port: {{ .Values.service.otlpGrpcPort }}
+      targetPort: otlp-grpc
+      appProtocol: kubernetes.io/h2c
+  selector:
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 4 }}

@@ -1,0 +1,73 @@
+{{- if and (include "telltail.scaled" .) .Values.postgres.bundled.enabled }}
+{{- $name := include "telltail.storeName" (dict "ctx" . "store" "postgres") }}
+{{- $b := .Values.postgres.bundled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+spec:
+  ports:
+    - name: postgres
+      port: 5432
+  selector:
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "postgres") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "postgres") | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "telltail.selectorLabels" (dict "ctx" . "component" "postgres") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "telltail.selectorLabels" (dict "ctx" . "component" "postgres") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: {{ $b.image }}
+          env:
+            - name: POSTGRES_USER
+              value: telltail
+            - name: POSTGRES_DB
+              value: telltail
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ include "telltail.fullname" . }}, key: postgres-password } }
+            # A subdirectory: the volume's root may hold lost+found.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec: { command: [pg_isready, -U, telltail, -d, telltail] }
+            periodSeconds: 5
+          {{- with $b.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $b.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $b.persistence.size }}
+{{- end }}

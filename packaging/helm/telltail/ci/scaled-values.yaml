@@ -1,0 +1,9 @@
+# CI: scaled mode with every store bundled.
+mode: scaled
+replicaCount: 2
+clickhouse:
+  bundled: { enabled: true }
+postgres:
+  bundled: { enabled: true }
+redis:
+  bundled: { enabled: true }

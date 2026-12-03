@@ -1,0 +1,19 @@
+{{- if and (not (include "telltail.scaled" .)) (not .Values.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "telltail.fullname" . }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+  annotations:
+    # Uninstalling keeps the data.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}

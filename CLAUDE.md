@@ -30,6 +30,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Web deps: `pnpm -C web install` (pnpm only)
 - Service packages: `packaging/publish.sh <linux-x64|linux-arm64|win-x64>` → `artifacts/telltail-<ver>-<rid>.{tar.gz,zip}`. `release.yml` builds all, install-tests on systemd + Windows runners, attaches to a GitHub release on `v*` tags
 - Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail` (non-root, data dir via `Storage__DataPath=/data`; CI builds + smoke-tests, no push)
+- Helm: `packaging/helm/telltail` (`mode: single|scaled`, stores external or `<store>.bundled`; `values.schema.json` must list new values). CI `helm` job: lint, kubeconform, kind install of both modes (`ci/scaled-values.yaml`)
 - New metadata migration (both providers; `PostgresMetadataTests` fails if either is missing): `for p in Sqlite Postgres; do dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context ${p}MetadataDbContext --output-dir Migrations/$p; done`
 
 ## Config
