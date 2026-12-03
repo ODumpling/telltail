@@ -23,6 +23,7 @@ public static class IngestPipeline
         builder.Services.AddMetrics();
         builder.Services.AddSingleton<IngestMetrics>();
         builder.Services.AddSingleton<IngestQueue>();
+        builder.Services.AddSingleton<IngestRedaction>();
         builder.Services.AddHostedService<BatchWriter>();
         builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
         return builder;
@@ -43,18 +44,34 @@ public static class IngestPipeline
     /// <see cref="StoreAsync"/> for endpoints with their own error format: returns the failure's status and title
     /// (<c>Retry-After</c> is already set), or <c>null</c> once stored.
     /// </summary>
-    public static Task<StoreFailure?> TryStoreAsync(
-        this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken) =>
-        events.Count == 0
-            ? Task.FromResult<StoreFailure?>(null)
-            : http.TryStoreAsync(queue => (queue.TryEnqueue(events, out var committed), committed), "events", cancellationToken);
+    /// <remarks>Redaction rules (<see cref="IngestRedaction"/>) are applied here, so every ingest format and live tail see redacted events.</remarks>
+    public static async Task<StoreFailure?> TryStoreAsync(
+        this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
+    {
+        if (events.Count == 0)
+        {
+            return null;
+        }
+
+        var redacted = (await http.RedactorAsync(cancellationToken)).Apply(events);
+        return await http.TryStoreAsync(queue => (queue.TryEnqueue(redacted, out var committed), committed), "events", cancellationToken);
+    }
 
     /// <summary><see cref="TryStoreAsync(HttpContext, IReadOnlyList{LogEvent}, CancellationToken)"/> for spans.</summary>
-    public static Task<StoreFailure?> TryStoreAsync(
-        this HttpContext http, IReadOnlyList<Span> spans, CancellationToken cancellationToken) =>
-        spans.Count == 0
-            ? Task.FromResult<StoreFailure?>(null)
-            : http.TryStoreAsync(queue => (queue.TryEnqueue(spans, out var committed), committed), "spans", cancellationToken);
+    public static async Task<StoreFailure?> TryStoreAsync(
+        this HttpContext http, IReadOnlyList<Span> spans, CancellationToken cancellationToken)
+    {
+        if (spans.Count == 0)
+        {
+            return null;
+        }
+
+        var redacted = (await http.RedactorAsync(cancellationToken)).Apply(spans);
+        return await http.TryStoreAsync(queue => (queue.TryEnqueue(redacted, out var committed), committed), "spans", cancellationToken);
+    }
+
+    private static ValueTask<Ingest.Redaction.Redactor> RedactorAsync(this HttpContext http, CancellationToken cancellationToken) =>
+        http.RequestServices.GetRequiredService<IngestRedaction>().GetAsync(http.GetApiKey(), cancellationToken);
 
     private static async Task<StoreFailure?> TryStoreAsync(
         this HttpContext http, Func<IngestQueue, (EnqueueResult, Task)> enqueue, string what, CancellationToken cancellationToken)

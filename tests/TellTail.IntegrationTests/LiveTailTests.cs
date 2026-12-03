@@ -50,6 +50,22 @@ public sealed class LiveTailTests
     }
 
     [Fact]
+    public async Task Tail_receives_events_already_redacted()
+    {
+        await using var factory = new TellTailFactory();
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct);
+
+        var body = new StringContent("""[{"messageTemplate":"Login {User} with {Password}","User":"ada","Password":"hunter22"}]""", Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync("/api/ingest/json", body, Ct)).StatusCode);
+
+        var e = Assert.Single((await batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct)).Events);
+        Assert.Equal("Login ada with [REDACTED]", e.Message);
+        Assert.Equal("[REDACTED]", e.Attributes["Password"].GetString());
+    }
+
+    [Fact]
     public async Task Filtered_tail_receives_only_matching_events()
     {
         await using var factory = new TellTailFactory();

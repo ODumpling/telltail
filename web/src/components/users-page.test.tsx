@@ -213,6 +213,6 @@ describe('Role-based UI', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings/api-keys'))
     const nav = await screen.findByRole('navigation', { name: 'Settings' })
-    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Retention', 'Audit log', 'Storage'])
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Redaction', 'Retention', 'Audit log', 'Storage'])
   })
 })

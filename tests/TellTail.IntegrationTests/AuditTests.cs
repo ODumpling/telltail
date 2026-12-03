@@ -75,6 +75,10 @@ public sealed class AuditTests : IAsyncDisposable
                 (keyId, token) = (created.ApiKey.Id, created.Token);
                 return response;
             }),
+            ("SaveApiKeyRedaction", AuditActions.ApiKeyRedactionUpdate, () => admin.PutAsJsonAsync(
+                $"/api/apikeys/{keyId}/redaction", new { rules = new[] { new { pattern = "password", action = "keep" } } }, Ct)),
+            ("SaveRedaction", AuditActions.RedactionUpdate, () => admin.PutAsJsonAsync(
+                "/api/redaction", new { rules = new[] { new { pattern = "*secret*", action = "drop" } } }, Ct)),
             ("RevokeApiKey", AuditActions.ApiKeyRevoke, () => admin.DeleteAsync($"/api/apikeys/{keyId}", Ct)),
             ("SaveRetention", AuditActions.RetentionUpdate, () => admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)),
             ("RunRetention", AuditActions.RetentionRun, () => admin.PostAsync("/api/retention/run", null, Ct)),
@@ -131,6 +135,8 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         string[] secrets = [Password, NewPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)

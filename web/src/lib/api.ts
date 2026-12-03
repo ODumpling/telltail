@@ -287,6 +287,8 @@ export type ApiKey = {
   minimumLevel: string | null
   appliedProperties: Record<string, string>
   permissions: ApiKeyPermission[]
+  /** This key's redaction rules; they override the default rules for the names they match. */
+  redactionRules: RedactionRule[]
   createdAt: string
   revokedAt: string | null
 }
@@ -349,6 +351,28 @@ export async function createApiKey(request: CreateApiKeyRequest): Promise<Create
 
 export async function revokeApiKey(id: number): Promise<void> {
   await send('DELETE', `/api/apikeys/${id}`)
+}
+
+/** `keep` exempts a property from the default rules; API key rules only. */
+export type RedactionAction = 'mask' | 'drop' | 'keep'
+
+/** Masks or drops properties whose name matches `pattern` (glob: `*`, `?`; case-insensitive) at ingest. */
+export type RedactionRule = { pattern: string; action: RedactionAction }
+
+/** The default rules, and the built-in defaults to restore them. */
+export type Redaction = { rules: RedactionRule[]; defaults: RedactionRule[] }
+
+export const redactionQuery = queryOptions({
+  queryKey: ['redaction'],
+  queryFn: () => getJson<Redaction>('/api/redaction'),
+})
+
+export async function saveRedaction(rules: RedactionRule[]): Promise<Redaction> {
+  return (await (await send('PUT', '/api/redaction', { rules })).json()) as Redaction
+}
+
+export async function saveApiKeyRedaction(id: number, rules: RedactionRule[]): Promise<RedactionRule[]> {
+  return (await (await send('PUT', `/api/apikeys/${id}/redaction`, { rules })).json()) as RedactionRule[]
 }
 
 /** A sealed Parquet segment from the catalog. `path` is relative to the data folder. */

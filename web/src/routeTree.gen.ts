@@ -21,6 +21,7 @@ import { Route as DashboardsDashboardIdRouteImport } from './routes/dashboards.$
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
+import { Route as SettingsRedactionRouteImport } from './routes/settings.redaction'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
 import { Route as SettingsUsersRouteImport } from './routes/settings.users'
@@ -87,6 +88,11 @@ const SettingsAuditLogRoute = SettingsAuditLogRouteImport.update({
   path: '/audit-log',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsRedactionRoute = SettingsRedactionRouteImport.update({
+  id: '/redaction',
+  path: '/redaction',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsRetentionRoute = SettingsRetentionRouteImport.update({
   id: '/retention',
   path: '/retention',
@@ -124,6 +130,7 @@ export interface FileRoutesByFullPath {
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -142,6 +149,7 @@ export interface FileRoutesByTo {
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -162,6 +170,7 @@ export interface FileRoutesById {
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -183,6 +192,7 @@ export interface FileRouteTypes {
     | '/dashboards/$dashboardId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
@@ -201,6 +211,7 @@ export interface FileRouteTypes {
     | '/dashboards/$dashboardId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
@@ -220,6 +231,7 @@ export interface FileRouteTypes {
     | '/dashboards/$dashboardId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
@@ -329,6 +341,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsAuditLogRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/redaction': {
+      id: '/settings/redaction'
+      path: '/redaction'
+      fullPath: '/settings/redaction'
+      preLoaderRoute: typeof SettingsRedactionRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/retention': {
       id: '/settings/retention'
       path: '/retention'
@@ -370,6 +389,7 @@ declare module '@tanstack/react-router' {
 interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsAuditLogRoute: typeof SettingsAuditLogRoute
+  SettingsRedactionRoute: typeof SettingsRedactionRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
   SettingsStorageRoute: typeof SettingsStorageRoute
   SettingsUsersRoute: typeof SettingsUsersRoute
@@ -379,6 +399,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsAuditLogRoute: SettingsAuditLogRoute,
+  SettingsRedactionRoute: SettingsRedactionRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
   SettingsStorageRoute: SettingsStorageRoute,
   SettingsUsersRoute: SettingsUsersRoute,

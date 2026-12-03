@@ -1,3 +1,5 @@
+using TellTail.Core.Redaction;
+
 namespace TellTail.Data.ApiKeys;
 
 [Flags]
@@ -32,6 +34,9 @@ public sealed class ApiKey
 
     /// <summary>Properties added to (and overriding) every event ingested with this key.</summary>
     public Dictionary<string, string> AppliedProperties { get; set; } = [];
+
+    /// <summary>Redaction rules for events ingested with this key; they override the default rules for the names they match.</summary>
+    public List<RedactionRule> RedactionRules { get; set; } = [];
 
     public ApiKeyPermissions Permissions { get; set; } = ApiKeyPermissions.Ingest;
 

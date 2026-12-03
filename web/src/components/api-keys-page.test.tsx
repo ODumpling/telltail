@@ -13,6 +13,7 @@ function apiKey(overrides: Partial<ApiKey>): ApiKey {
     minimumLevel: null,
     appliedProperties: {},
     permissions: ['ingest'],
+    redactionRules: [],
     createdAt: '2026-12-03T10:00:00Z',
     revokedAt: null,
     ...overrides,
