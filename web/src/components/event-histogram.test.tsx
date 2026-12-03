@@ -53,6 +53,7 @@ vi.mock('@microsoft/signalr', () => ({
 
 afterEach(() => {
   plots.length = 0
+  vi.useRealTimers()
 })
 
 function event(level: string): LogEvent {
@@ -155,6 +156,9 @@ describe('Event histogram', () => {
   })
 
   it('zooms the URL’s time range to the dragged span', async () => {
+    // The zoom is clamped to the current range (last hour), so pin "now" just after the dragged span.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
     stubApi(({ from }) => Response.json(counts([[from, 'Information', 1]])))
     const { router } = renderApp('/events?range=1h&filter=a')
     await waitFor(() => expect(plots).toHaveLength(1))
