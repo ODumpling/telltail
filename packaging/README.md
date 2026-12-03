@@ -79,7 +79,7 @@ sudo -u telltail env Storage__DataPath=/var/lib/telltail Metadata__ConnectionStr
 
 ## Moving events to ClickHouse
 
-Copies events and spans from the data folder into an empty ClickHouse database, then switches the server to it. Start it while the service runs (it copies the sealed segments; from then on the service writes new events and spans to both stores):
+Copies events and spans from the data folder into an empty ClickHouse database, then switches the server to it. Admins can do it all in the web UI: **Settings › Storage › Move to ClickHouse** tests the connection, copies in the background with progress (pause and resume, also across restarts), then cuts over without stopping the service: ingest waits while the rest is copied and the counts are verified; restart the service afterwards to read from ClickHouse. Or from the command line: start it while the service runs (it copies the sealed segments; from then on the service writes new events and spans to both stores):
 
 ```sh
 sudo -u telltail env Storage__DataPath=/var/lib/telltail Storage__ClickHouse__ConnectionString='Host=ch;Port=8123;Database=telltail;Username=...;Password=...' /opt/telltail/TellTail.Server migrate events --to clickhouse

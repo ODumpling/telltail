@@ -1,0 +1,232 @@
+import { screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import { renderApp, signedIn, signedInAs } from '@/test/render-app'
+import type { MigrationStatus, StorageMigration, StorageUsage } from '@/lib/api'
+
+const usage: StorageUsage = {
+  totalRows: 0,
+  totalBytes: 0,
+  hotRows: 0,
+  hotBytes: 0,
+  segmentCount: 0,
+  segmentRows: 0,
+  segmentBytes: 0,
+  segments: [],
+  lastRetentionRun: null,
+}
+
+const idle: MigrationStatus = {
+  phase: 'none',
+  target: null,
+  startedAt: null,
+  cutOverAt: null,
+  progress: null,
+  recentSegments: [],
+  error: null,
+  verification: null,
+  restartRequired: false,
+}
+
+const target = { host: 'ch.internal', port: 8123, secure: false, database: 'telltail', username: 'default' }
+
+function migration(status: Partial<MigrationStatus>, extra: Partial<StorageMigration> = {}): StorageMigration {
+  return { available: true, unavailable: null, providerOverride: null, status: { ...idle, ...status }, ...extra }
+}
+
+type Call = { method: string; url: string; body: unknown }
+
+/** Serves the storage page; `/api/admin/storage/migration` GETs return `statuses` in turn (the last repeats). */
+function stub(statuses: StorageMigration[], posts: Record<string, () => Response> = {}, role?: 'Viewer') {
+  const calls: Call[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined })
+      if (url === '/api/auth/state') return role ? signedInAs(role) : signedIn()
+      if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
+      if (url === '/api/admin/storage') return Response.json(usage)
+      if (method === 'POST') return posts[url]?.() ?? new Response(null, { status: 204 })
+      if (url === '/api/admin/storage/migration') return Response.json(statuses.length > 1 ? statuses.shift()! : statuses[0])
+      return new Response(null, { status: 404 })
+    }),
+  )
+  return calls
+}
+
+const posted = (calls: Call[], url: string) => calls.filter((c) => c.method === 'POST' && c.url === url)
+
+describe('Settings > Storage > Move to ClickHouse', () => {
+  it('tests the connection before starting, shows why a test failed, then starts with the details', async () => {
+    let attempt = 0
+    const calls = stub([migration({}), migration({ phase: 'copying', target })], {
+      '/api/admin/storage/migration/test': () =>
+        Response.json(
+          attempt++ === 0
+            ? { ok: false, message: 'No answer from wrong:8123 within 5 seconds.' }
+            : { ok: true, message: 'Connected to ClickHouse 25.8. Database telltail will be created.' },
+        ),
+    })
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    const form = await screen.findByRole('form', { name: 'ClickHouse connection' })
+    const start = within(form).getByRole('button', { name: 'Start migration' })
+    expect(start).toBeDisabled()
+
+    await user.type(within(form).getByLabelText('Host'), 'wrong')
+    await user.type(within(form).getByLabelText('Password'), 's3cret')
+    await user.click(within(form).getByRole('button', { name: 'Test connection' }))
+    expect(await within(form).findByText('No answer from wrong:8123 within 5 seconds.')).toBeInTheDocument()
+    expect(start).toBeDisabled()
+
+    await user.clear(within(form).getByLabelText('Host'))
+    await user.type(within(form).getByLabelText('Host'), 'ch.internal')
+    await user.click(within(form).getByRole('button', { name: 'Test connection' }))
+    expect(await within(form).findByText(/Connected to ClickHouse 25.8/)).toBeInTheDocument()
+    expect(start).toBeEnabled()
+
+    // Changing a field needs a new test.
+    await user.type(within(form).getByLabelText('Database'), '2')
+    expect(start).toBeDisabled()
+    await user.click(within(form).getByRole('button', { name: 'Test connection' }))
+    await within(form).findByText(/Connected to ClickHouse/)
+    await user.click(start)
+
+    expect(await screen.findByText('Copying segments')).toBeInTheDocument()
+    expect(posted(calls, '/api/admin/storage/migration')[0].body).toEqual({
+      host: 'ch.internal',
+      port: 8123,
+      secure: false,
+      database: 'telltail2',
+      username: 'default',
+      password: 's3cret',
+    })
+  })
+
+  it('shows field errors from the server', async () => {
+    stub([migration({})], {
+      '/api/admin/storage/migration/test': () =>
+        Response.json({ title: 'Check the connection details', errors: { host: ['Enter a host name.'] } }, { status: 400 }),
+    })
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    const form = await screen.findByRole('form', { name: 'ClickHouse connection' })
+    await user.click(within(form).getByRole('button', { name: 'Test connection' }))
+    expect(await within(form).findByText('Enter a host name.')).toBeInTheDocument()
+    expect(within(form).getByLabelText('Host')).toHaveAttribute('aria-invalid', 'true')
+  })
+
+  it('shows live progress with rate and time left, and pauses and resumes', async () => {
+    const progress = { segmentsDone: 3, segmentsTotal: 8, rowsDone: 30_000, rowsTotal: 80_000, rowsPerSecond: 2_500, etaSeconds: 20, current: 'segments/events/x.parquet' }
+    const calls = stub([
+      migration({ phase: 'copying', target, progress }),
+      migration({ phase: 'paused', target, progress: { ...progress, rowsPerSecond: null, etaSeconds: null } }),
+    ])
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText('Copying segments')).toBeInTheDocument()
+    expect(screen.getByText('3 of 8')).toBeInTheDocument()
+    expect(screen.getByText(`${(30_000).toLocaleString()} of ${(80_000).toLocaleString()}`)).toBeInTheDocument()
+    expect(screen.getByText(`${(2_500).toLocaleString()} rows/s`)).toBeInTheDocument()
+    expect(screen.getByText('20 s')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar', { name: 'Rows copied' })).toHaveAttribute('aria-valuenow', '37')
+    expect(screen.getByText('To http://ch.internal:8123, database telltail')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Cut over to ClickHouse' })).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+    expect(posted(calls, '/api/admin/storage/migration/pause')).toHaveLength(1)
+    expect(await screen.findByText('Paused')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Resume' }))
+    expect(posted(calls, '/api/admin/storage/migration/resume')).toHaveLength(1)
+  })
+
+  it('cuts over only after the admin confirms, then asks for a restart', async () => {
+    const verification = {
+      passed: true,
+      at: '2026-12-03T10:00:00Z',
+      days: [{ signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 10, duplicates: 0 }],
+      message: null,
+    }
+    const calls = stub([
+      migration({ phase: 'ready', target }),
+      migration({ phase: 'cutOver', target, cutOverAt: '2026-12-03T10:00:00Z', verification, restartRequired: true }),
+    ])
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    const cutOver = await screen.findByRole('button', { name: 'Cut over to ClickHouse' })
+    expect(cutOver).toBeDisabled()
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(cutOver)
+
+    expect(posted(calls, '/api/admin/storage/migration/cutover')).toHaveLength(1)
+    expect(await screen.findByText('Restart the server')).toBeInTheDocument()
+    expect(screen.getByText('Every segment and every day matches.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Cut over to ClickHouse' })).not.toBeInTheDocument()
+  })
+
+  it('lists the days that differ first when verification fails, and shows the refusal', async () => {
+    const verification = {
+      passed: false,
+      at: '2026-12-03T10:00:00Z',
+      days: [
+        { signal: 'events', day: '2026-12-01', embedded: 5, clickHouse: 5, duplicates: 0 },
+        { signal: 'events', day: '2026-12-02', embedded: 10, clickHouse: 7, duplicates: 0 },
+      ],
+      message: 'Verification failed on 1 day(s); nothing was switched.',
+    }
+    stub([migration({ phase: 'ready', target, verification })], {
+      '/api/admin/storage/migration/cutover': () =>
+        Response.json({ title: 'Verification failed on 1 day(s); nothing was switched. Ingest has resumed.' }, { status: 409 }),
+    })
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText(/1 day differs/)).toBeInTheDocument()
+    const rows = screen.getAllByRole('row').filter((row) => within(row).queryByText(/^2026-12-0/))
+    expect(within(rows[0]).getByText('3 missing')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('Match')).toBeInTheDocument()
+
+    await user.click(screen.getByLabelText(/I understand ingest pauses/))
+    await user.click(screen.getByRole('button', { name: 'Cut over to ClickHouse' }))
+    expect(await screen.findByText(/Ingest has resumed/)).toBeInTheDocument()
+  })
+
+  it('warns when Storage:Provider overrides the cutover', async () => {
+    stub([migration({}, { providerOverride: 'Embedded' })])
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText(/It wins over the cutover/)).toBeInTheDocument()
+  })
+
+  it('is replaced by a note in scaled mode or on ClickHouse, and hidden from non-admins', async () => {
+    stub([migration({}, { available: false, unavailable: 'scaled' })])
+    const { unmount } = renderApp('/settings/storage')
+    expect(await screen.findByText(/Not available in scaled mode/)).toBeInTheDocument()
+    expect(screen.queryByRole('form', { name: 'ClickHouse connection' })).not.toBeInTheDocument()
+    unmount()
+
+    stub([migration({}, { available: false, unavailable: 'clickHouse' })])
+    const second = renderApp('/settings/storage')
+    expect(await screen.findByText(/already stored in ClickHouse/)).toBeInTheDocument()
+    second.unmount()
+
+    const calls = stub([migration({})], {}, 'Viewer')
+    renderApp('/settings/storage')
+    await screen.findByText('Total events')
+    expect(screen.queryByText('Move to ClickHouse')).not.toBeInTheDocument()
+    expect(calls.some((c) => c.url === '/api/admin/storage/migration')).toBe(false)
+  })
+})

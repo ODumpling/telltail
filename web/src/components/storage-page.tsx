@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { RefreshCw } from 'lucide-react'
 import { RetentionRunSummary } from '@/components/retention-run'
+import { StorageMigrationSection } from '@/components/storage-migration'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { authStateQuery, storageQuery, type Segment, type StorageUsage } from '@/lib/api'
@@ -50,6 +51,7 @@ export function StoragePage() {
               </p>
             )}
           </div>
+          {canChangeRetention && <StorageMigrationSection />}
           <h3 className="mt-2 text-base font-semibold tracking-tight">Segments</h3>
           {data.segments.length === 0 ? (
             <p className="text-sm text-muted-foreground">No sealed segments yet.</p>
