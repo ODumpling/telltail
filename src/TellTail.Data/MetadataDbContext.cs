@@ -1,13 +1,17 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using TellTail.Core.Redaction;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
+using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
 using TellTail.Data.Users;
 
@@ -23,6 +27,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
 
     public DbSet<RetentionSettings> RetentionSettings => Set<RetentionSettings>();
+
+    public DbSet<RedactionSettings> RedactionSettings => Set<RedactionSettings>();
 
     public DbSet<AlertRule> AlertRules => Set<AlertRule>();
 
@@ -44,6 +50,11 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         var retention = modelBuilder.Entity<RetentionSettings>();
         retention.Property(r => r.Id).ValueGeneratedNever();
         retention.HasData(new RetentionSettings());
+
+        var redaction = modelBuilder.Entity<RedactionSettings>();
+        redaction.Property(r => r.Id).ValueGeneratedNever();
+        redaction.Property(r => r.Rules).HasConversion(RulesConverter, RulesComparer);
+        redaction.HasData(new RedactionSettings { Rules = [.. RedactionRule.Defaults] });
 
         modelBuilder.Entity<IdentityRole>().HasData(Role.All.Select(role => new IdentityRole(role)
         {
@@ -115,5 +126,18 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                     (a, b) => a!.Count == b!.Count && !a.Except(b).Any(),
                     v => v.Aggregate(0, (hash, kv) => HashCode.Combine(hash, kv.Key, kv.Value)),
                     v => new Dictionary<string, string>(v)));
+        apiKey.Property(k => k.RedactionRules).HasConversion(RulesConverter, RulesComparer).HasDefaultValue(new List<RedactionRule>());
     }
+
+    // Rule lists are stored as one JSON text column: [{"Pattern":"*password*","Action":"Mask"}, ...].
+    private static readonly JsonSerializerOptions RulesJson = new() { Converters = { new JsonStringEnumConverter() } };
+
+    private static readonly ValueConverter<List<RedactionRule>, string> RulesConverter = new(
+        v => JsonSerializer.Serialize(v, RulesJson),
+        v => JsonSerializer.Deserialize<List<RedactionRule>>(v, RulesJson) ?? new());
+
+    private static readonly ValueComparer<List<RedactionRule>> RulesComparer = new(
+        (a, b) => a!.SequenceEqual(b!),
+        v => v.Aggregate(0, (hash, rule) => HashCode.Combine(hash, rule)),
+        v => new List<RedactionRule>(v));
 }

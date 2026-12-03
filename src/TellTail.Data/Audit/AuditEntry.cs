@@ -78,6 +78,8 @@ public static class AuditActions
     public const string UserLink = "user.link";
     public const string ApiKeyCreate = "apikey.create";
     public const string ApiKeyRevoke = "apikey.revoke";
+    public const string ApiKeyRedactionUpdate = "apikey.redaction_update";
+    public const string RedactionUpdate = "redaction.update";
     public const string RetentionUpdate = "retention.update";
     public const string RetentionRun = "retention.run";
     public const string AlertCreate = "alert.create";

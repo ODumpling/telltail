@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using TellTail.Data;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
+using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
 
 namespace TellTail.Server;
@@ -37,6 +38,7 @@ public static class MetadataStorage
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddScoped<ApiKeyService>();
         builder.Services.AddScoped<RetentionSettingsService>();
+        builder.Services.AddScoped<RedactionSettingsService>();
         builder.Services.AddScoped<AuditLogStore>();
         builder.Services.AddScoped<DashboardService>();
         builder.Services.AddHttpContextAccessor();

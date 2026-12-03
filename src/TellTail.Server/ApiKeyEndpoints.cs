@@ -122,6 +122,7 @@ public static class ApiKeyEndpoints
             .. key.Permissions.HasFlag(ApiKeyPermissions.Ingest) ? [IngestPermission] : Array.Empty<string>(),
             .. key.Permissions.HasFlag(ApiKeyPermissions.Read) ? [ReadPermission] : Array.Empty<string>(),
         ],
+        RedactionEndpoints.ToDto(key.RedactionRules),
         key.CreatedAt,
         key.RevokedAt);
 
@@ -138,6 +139,7 @@ public static class ApiKeyEndpoints
         string? MinimumLevel,
         IReadOnlyDictionary<string, string> AppliedProperties,
         IReadOnlyList<string> Permissions,
+        IReadOnlyList<RedactionEndpoints.RuleDto> RedactionRules,
         DateTimeOffset CreatedAt,
         DateTimeOffset? RevokedAt);
 

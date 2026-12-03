@@ -366,6 +366,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<int>("Permissions")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("RedactionRules")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[]");
+
                     b.Property<DateTimeOffset?>("RevokedAt")
                         .HasColumnType("TEXT");
 
@@ -485,6 +491,27 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasKey("Id");
 
                     b.ToTable("Dashboards");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Redaction.RedactionSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Rules")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("RedactionSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            Rules = "[{\"Pattern\":\"*password*\",\"Action\":\"Mask\"},{\"Pattern\":\"*passwd*\",\"Action\":\"Mask\"},{\"Pattern\":\"pwd\",\"Action\":\"Mask\"},{\"Pattern\":\"*secret*\",\"Action\":\"Mask\"},{\"Pattern\":\"*token\",\"Action\":\"Mask\"},{\"Pattern\":\"*authorization*\",\"Action\":\"Mask\"},{\"Pattern\":\"*cookie*\",\"Action\":\"Mask\"},{\"Pattern\":\"*api?key*\",\"Action\":\"Mask\"},{\"Pattern\":\"*apikey*\",\"Action\":\"Mask\"},{\"Pattern\":\"*credential*\",\"Action\":\"Mask\"},{\"Pattern\":\"*private?key*\",\"Action\":\"Mask\"},{\"Pattern\":\"*privatekey*\",\"Action\":\"Mask\"},{\"Pattern\":\"*connection?string*\",\"Action\":\"Mask\"},{\"Pattern\":\"*connectionstring*\",\"Action\":\"Mask\"},{\"Pattern\":\"*card?number*\",\"Action\":\"Mask\"},{\"Pattern\":\"*cardnumber*\",\"Action\":\"Mask\"},{\"Pattern\":\"cvv\",\"Action\":\"Mask\"}]"
+                        });
                 });
 
             modelBuilder.Entity("TellTail.Data.Retention.RetentionSettings", b =>
