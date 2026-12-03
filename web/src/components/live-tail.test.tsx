@@ -189,7 +189,7 @@ describe('Events live mode', () => {
     await screen.findByText(/new events appear at the top/)
   })
 
-  it('catches up when Resume is clicked as the new stream starts', async () => {
+  it.each(['ack first', 'click first'])('catches up when Resume is clicked as the new stream starts (%s)', async (order) => {
     let stored = [event('old')]
     stubEvents(() => stored)
     renderApp('/events')
@@ -201,10 +201,11 @@ describe('Events live mode', () => {
     await waitFor(() => expect(hub.state.streams).toHaveLength(2))
     stored = [event('stored while down'), event('old')]
 
-    // The subscription and the click land before a re-render.
+    // The subscription and the click land before a re-render, in either order.
     act(() => {
-      hub.state.push({ events: [], dropped: 0 })
+      if (order === 'ack first') hub.state.push({ events: [], dropped: 0 })
       screen.getByRole('button', { name: 'Resume' }).click()
+      if (order === 'click first') hub.state.push({ events: [], dropped: 0 })
     })
 
     await waitFor(() => expect(messages()).toEqual(['stored while down', 'old']))
