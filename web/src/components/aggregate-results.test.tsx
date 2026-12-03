@@ -1,0 +1,155 @@
+import { screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { renderApp, signedIn } from '@/test/render-app'
+import { isAggregateQuery, type AggregateResult } from '@/lib/api'
+
+// uPlot draws on a canvas jsdom doesn't have; record what the chart is given instead.
+const plots = vi.hoisted(() => [] as { options: { series: { label?: string }[] }; data: unknown[][] }[])
+vi.mock('uplot', () => ({
+  default: class {
+    constructor(options: (typeof plots)[number]['options'], data: unknown[][]) {
+      plots.push({ options, data })
+    }
+    setSize() {}
+    destroy() {}
+  },
+}))
+
+afterEach(() => {
+  plots.length = 0
+})
+
+function stubApi(query: (body: { query: string; from?: string; to?: string }) => Response) {
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input)
+    if (url === '/api/auth/state') return signedIn()
+    if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
+    if (url === '/api/query') return query(JSON.parse(String(init?.body)))
+    if (url.startsWith('/api/events')) return Response.json({ events: [] })
+    return new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+const byService: AggregateResult = {
+  columns: [
+    { name: 'time(1h)', type: 'time', kind: 'group' },
+    { name: '@Service', type: 'string', kind: 'group' },
+    { name: 'count(*)', type: 'number', kind: 'aggregate' },
+  ],
+  rows: [
+    ['2026-12-03T10:00:00+00:00', 'api', 2],
+    ['2026-12-03T10:00:00+00:00', 'web', 1],
+    ['2026-12-03T12:00:00+00:00', 'api', 1],
+    ['2026-12-03T12:00:00+00:00', null, 1],
+  ],
+  truncated: false,
+}
+
+describe('Aggregate queries', () => {
+  it('runs a select through POST /api/query and charts one series per group', async () => {
+    const fetchMock = stubApi(() => Response.json(byService))
+
+    renderApp(`/events?filter=${encodeURIComponent('select count(*) group by time(1h), @Service')}`)
+
+    expect(await screen.findByRole('img', { name: /chart/ })).toBeInTheDocument()
+    await vi.waitFor(() => expect(plots).toHaveLength(1))
+    expect(screen.getByText(/Aggregate query results/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Chart', pressed: true })).toBeInTheDocument()
+    const call = fetchMock.mock.calls.find(([url]) => url === '/api/query')!
+    expect(call[1]?.method).toBe('POST')
+    expect(call[1]?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
+    expect(JSON.parse(String(call[1]?.body))).toEqual({ query: 'select count(*) group by time(1h), @Service', limit: 10_000 })
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('/api/events'))).toBe(false)
+
+    const plot = plots.at(-1)!
+    expect(plot.options.series.slice(1).map((s) => s.label)).toEqual(['api', 'web', '(none)'])
+    // Hourly buckets from the first to the last, the empty 11:00 bucket counted as 0.
+    const hour = 3600
+    const start = Date.parse('2026-12-03T10:00:00Z') / 1000
+    expect(plot.data).toEqual([
+      [start, start + hour, start + 2 * hour],
+      [2, 0, 1],
+      [1, 0, 0],
+      [0, 0, 1],
+    ])
+  })
+
+  it('switches to a table of every row', async () => {
+    stubApi(() => Response.json(byService))
+    const user = userEvent.setup()
+
+    renderApp(`/events?filter=${encodeURIComponent('select count(*) group by time(1h), @Service')}`)
+    await user.click(await screen.findByRole('button', { name: 'Table' }))
+
+    const table = screen.getByRole('table', { name: 'Query result' })
+    const rows = within(table).getAllByRole('row')
+    expect(rows.map((r) => within(r).getAllByRole(rows.indexOf(r) === 0 ? 'columnheader' : 'cell').map((c) => c.textContent))).toEqual([
+      ['time(1h)', '@Service', 'count(*)'],
+      [expect.stringMatching(/^2026-12-0\d \d\d:00:00$/), 'api', '2'],
+      [expect.any(String), 'web', '1'],
+      [expect.any(String), 'api', '1'],
+      [expect.any(String), '(none)', '1'],
+    ])
+  })
+
+  it('shows results without a time bucket as a table only, with JSON values', async () => {
+    stubApi(() =>
+      Response.json({
+        columns: [
+          { name: 'Status', type: 'json', kind: 'group' },
+          { name: 'avg(Elapsed)', type: 'number', kind: 'aggregate' },
+        ],
+        rows: [
+          [200, 150.12345],
+          [{ code: 'x' }, null],
+        ],
+        truncated: true,
+      } satisfies AggregateResult),
+    )
+
+    renderApp(`/events?filter=${encodeURIComponent('select avg(Elapsed) group by Status')}`)
+
+    const table = await screen.findByRole('table', { name: 'Query result' })
+    expect(screen.queryByRole('button', { name: 'Chart' })).not.toBeInTheDocument()
+    expect(within(table).getByText('200')).toBeInTheDocument()
+    expect(within(table).getByText('150.123')).toBeInTheDocument()
+    expect(within(table).getByText('{"code":"x"}')).toBeInTheDocument()
+    expect(screen.getByText(/more matched/)).toBeInTheDocument()
+  })
+
+  it('sends the time range and highlights an invalid query', async () => {
+    const fetchMock = stubApi(() =>
+      Response.json(
+        { title: 'Invalid query', errors: { query: ['time() takes a bucket width such as 30s, 5m, 1h or 1d.'] }, position: 30, length: 1 },
+        { status: 400 },
+      ),
+    )
+
+    renderApp(`/events?range=1h&filter=${encodeURIComponent('select count(*) group by time(5)')}`)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('bucket width')
+    expect(within(alert).getByTestId('filter-error-span')).toHaveTextContent('5')
+    const body = JSON.parse(String(fetchMock.mock.calls.find(([url]) => url === '/api/query')![1]?.body))
+    expect(Date.parse(body.to) - Date.parse(body.from)).toBe(3_600_000)
+  })
+
+  it.each([
+    ['select count(*)', true],
+    ['  SELECT avg(x) group by @Level', true],
+    ['select @Level', true],
+    ['select = 1', false],
+    ["select like 'ok'", false],
+    ["select CI_CONTAINS 'ok'", false],
+    ['select likes(x)', true],
+    ['select.x = 1', false],
+    ['selected = 1', false],
+    ["'select count(*)'", false],
+    ['select', false],
+  ])('isAggregateQuery(%j) is %s', (text, expected) => {
+    expect(isAggregateQuery(text)).toBe(expected)
+  })
+})

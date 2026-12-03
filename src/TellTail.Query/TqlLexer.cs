@@ -19,6 +19,9 @@ internal enum TokenKind
     LeftParen,
     RightParen,
     Minus,
+    Comma,
+    Star,
+    Duration,
     Equal,
     NotEqual,
     Less,
@@ -27,7 +30,8 @@ internal enum TokenKind
     GreaterOrEqual,
 }
 
-/// <param name="Text">Identifier path or built-in name (without <c>@</c>); the unescaped value of a string.</param>
+/// <param name="Text">Identifier path or built-in name (without <c>@</c>); the unescaped value of a string; a duration's unit.</param>
+/// <param name="Number">A number's value; a duration's count of <see cref="Text"/> units.</param>
 internal readonly record struct Token(TokenKind Kind, TextSpan Span, string Text = "", double Number = 0);
 
 /// <summary>Splits TQL into tokens. Keywords are case-insensitive; property names are not.</summary>
@@ -67,6 +71,10 @@ internal sealed class TqlLexer(string text)
                 return Single(TokenKind.RightParen);
             case '-':
                 return Single(TokenKind.Minus);
+            case ',':
+                return Single(TokenKind.Comma);
+            case '*':
+                return Single(TokenKind.Star);
             case '=':
                 return Single(TokenKind.Equal);
             case '!':
@@ -185,6 +193,11 @@ internal sealed class TqlLexer(string text)
         }
 
         var span = new TextSpan(start, _position - start);
+        if (ReadDurationUnit(start) is { } duration)
+        {
+            return duration;
+        }
+
         if (IsIdentifierPart(Peek(0)) || Peek(0) == '.')
         {
             while (IsIdentifierPart(Peek(0)) || Peek(0) == '.')
@@ -202,6 +215,26 @@ internal sealed class TqlLexer(string text)
         }
 
         return new Token(TokenKind.Number, span, Number: value);
+    }
+
+    // An integer followed directly by a unit (5m, 30s, 1h, 7d) is a duration, used by time(...).
+    private Token? ReadDurationUnit(int start)
+    {
+        var end = _position;
+        while (end < text.Length && char.IsAsciiLetter(text[end]))
+        {
+            end++;
+        }
+
+        var unit = text[_position..end];
+        if (unit is not ("s" or "m" or "h" or "d") || (end < text.Length && IsIdentifierPart(text[end]))
+            || !long.TryParse(text.AsSpan(start, _position - start), NumberStyles.None, CultureInfo.InvariantCulture, out var count))
+        {
+            return null;
+        }
+
+        _position = end;
+        return new Token(TokenKind.Duration, new TextSpan(start, end - start), unit, count);
     }
 
     private void SkipDigits()

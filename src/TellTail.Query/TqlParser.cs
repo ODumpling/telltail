@@ -8,6 +8,7 @@ namespace TellTail.Query;
 /// <c>or</c>, <c>and</c>, prefix <c>not</c>, comparisons (<c>= != &lt;&gt; &lt; &lt;= &gt; &gt;= like ci_contains</c>,
 /// not chainable). Strings are single- or double-quoted. A string standing alone as a condition is a message search
 /// (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
+/// <see cref="ParseAggregate"/> parses <c>select aggregate, ... [where filter] [group by key, ...]</c>.
 /// </summary>
 public static partial class TqlParser
 {
@@ -16,16 +17,56 @@ public static partial class TqlParser
     /// <summary>Deepest nesting of parentheses and <c>not</c> accepted.</summary>
     public const int MaxDepth = 64;
 
+    /// <summary>Most aggregates in one <c>select</c>.</summary>
+    public const int MaxAggregates = 16;
+
+    /// <summary>Most <c>group by</c> keys.</summary>
+    public const int MaxGroupKeys = 8;
+
+    /// <summary>Narrowest and widest <c>time(...)</c> bucket.</summary>
+    public static readonly TimeSpan MinBucket = TimeSpan.FromSeconds(1);
+
+    public static readonly TimeSpan MaxBucket = TimeSpan.FromDays(366);
+
+    /// <summary>Parses a filter (a condition on events).</summary>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static Predicate Parse(string text)
+    public static Predicate Parse(string text) => new Parser(CheckLength(text)).ParseFilter();
+
+    /// <summary>Parses an aggregate query: <c>select ... [where ...] [group by ...]</c>.</summary>
+    /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
+    public static AggregateQuery ParseAggregate(string text) => new Parser(CheckLength(text)).ParseSelect();
+
+    /// <summary>
+    /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
+    /// other than <c>like</c>/<c>ci_contains</c> (so <c>select = 1</c> is still a filter on an attribute called select).
+    /// </summary>
+    public static bool IsAggregate(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
-        if (text.Length > MaxLength)
+        try
         {
-            throw new TqlException($"Query is too long (over {MaxLength} characters).", new TextSpan(MaxLength, text.Length - MaxLength));
+            var lexer = new TqlLexer(text);
+            // select like 'x' / select ci_contains 'x' are filters on an attribute called select.
+            return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next
+                && !IsWord(next, "like") && !IsWord(next, "ci_contains");
         }
+        catch (TqlException)
+        {
+            return false;
+        }
+    }
 
-        return new Parser(text).ParseFilter();
+    private static bool IsSelect(Token token) => IsWord(token, "select");
+
+    private static bool IsWord(Token token, string word) =>
+        token.Kind == TokenKind.Identifier && token.Text.Equals(word, StringComparison.OrdinalIgnoreCase);
+
+    private static string CheckLength(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return text.Length > MaxLength
+            ? throw new TqlException($"Query is too long (over {MaxLength} characters).", new TextSpan(MaxLength, text.Length - MaxLength))
+            : text;
     }
 
     [GeneratedRegex(@"^\s*\d{4}-\d{2}-\d{2}")]
@@ -50,6 +91,11 @@ public static partial class TqlParser
                 throw new TqlException("Enter a condition, such as @Level = 'Error'.", _current.Span);
             }
 
+            if (IsAggregate(text))
+            {
+                throw new TqlException("select queries return aggregates, not events; run them as a query, not a filter.", _current.Span);
+            }
+
             var filter = RequirePredicate(ParseExpression(0));
             if (_current.Kind != TokenKind.End)
             {
@@ -60,6 +106,245 @@ public static partial class TqlParser
 
             return filter;
         }
+
+        public AggregateQuery ParseSelect()
+        {
+            Advance();
+            var select = Advance();
+            if (!IsSelect(select))
+            {
+                throw select.Kind == TokenKind.End
+                    ? new TqlException("Enter a query, such as select count(*) group by time(5m).", select.Span)
+                    : Unexpected("Aggregate queries start with select, such as select count(*) group by time(5m).", select);
+            }
+
+            var aggregates = new List<Aggregate>();
+            do
+            {
+                if (aggregates.Count == MaxAggregates)
+                {
+                    throw new TqlException($"Too many aggregates (over {MaxAggregates}).", _current.Span);
+                }
+
+                aggregates.Add(ParseAggregateCall());
+            }
+            while (TrySkip(TokenKind.Comma));
+
+            Predicate? where = null;
+            if (IsWord(_current, "where"))
+            {
+                Advance();
+                if (_current.Kind == TokenKind.End)
+                {
+                    throw new TqlException("Query ends too early; expected a condition after where.", _current.Span);
+                }
+
+                where = RequirePredicate(ParseExpression(0));
+            }
+
+            var groupBy = new List<GroupKey>();
+            if (IsWord(_current, "group"))
+            {
+                Advance();
+                if (!IsWord(_current, "by"))
+                {
+                    throw Unexpected("Expected by after group.");
+                }
+
+                Advance();
+                do
+                {
+                    if (groupBy.Count == MaxGroupKeys)
+                    {
+                        throw new TqlException($"Too many group by keys (over {MaxGroupKeys}).", _current.Span);
+                    }
+
+                    var key = ParseGroupKey();
+                    if (key is TimeBucket && groupBy.OfType<TimeBucket>().Any())
+                    {
+                        throw new TqlException("Group by one time(...) only.", key.Span);
+                    }
+
+                    groupBy.Add(key);
+                }
+                while (TrySkip(TokenKind.Comma));
+            }
+
+            if (_current.Kind != TokenKind.End)
+            {
+                throw _current.Kind == TokenKind.RightParen
+                    ? new TqlException("Unmatched ')'.", _current.Span)
+                    : Unexpected(where is null && groupBy.Count == 0
+                        ? "Expected a comma, where, group by or the end of the query."
+                        : groupBy.Count == 0 ? "Expected and/or, group by or the end of the query." : "Expected a comma or the end of the query.");
+            }
+
+            // Column names must be unique: dashboards and alerts address result columns by name.
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var column in groupBy.Cast<TqlNode>().Concat(aggregates))
+            {
+                if (!names.Add(column.ToString()!))
+                {
+                    throw new TqlException($"{column} is listed twice.", column.Span);
+                }
+            }
+
+            return new AggregateQuery(aggregates, where, groupBy, TextSpan.Between(select.Span, _current.Span));
+        }
+
+        // name(argument[, percentile]).
+        private Aggregate ParseAggregateCall()
+        {
+            var name = Advance();
+            var function = name.Kind == TokenKind.Identifier ? AggregateName(name.Text) : null;
+            if (function is null)
+            {
+                throw name.Kind == TokenKind.End
+                    ? new TqlException("Query ends too early; expected an aggregate, such as count(*).", name.Span)
+                    : Unexpected("Expected an aggregate: count, sum, avg, min, max or percentile, such as count(*).", name);
+            }
+
+            var open = Expect(TokenKind.LeftParen, $"Expected '(' after {name.Text}.");
+            Property? argument = null;
+            double? percentile = null;
+            if (function == AggregateFunction.Count && _current.Kind == TokenKind.Star)
+            {
+                Advance();
+            }
+            else
+            {
+                if (function == AggregateFunction.Count && IsWord(_current, "distinct") && _current.Kind == TokenKind.Identifier)
+                {
+                    var distinct = Advance();
+                    if (_current.Kind == TokenKind.RightParen)
+                    {
+                        argument = new AttributeProperty([distinct.Text], distinct.Span); // an attribute called distinct
+                    }
+                    else
+                    {
+                        function = AggregateFunction.CountDistinct;
+                    }
+                }
+
+                argument ??= ParsePropertyArgument(function.Value);
+                if (function == AggregateFunction.Percentile)
+                {
+                    Expect(TokenKind.Comma, "percentile() takes a property and a percentile, such as percentile(Elapsed, 95).");
+                    var number = Advance();
+                    if (number.Kind != TokenKind.Number || number.Number is < 0 or > 100)
+                    {
+                        throw new TqlException("The percentile is a number from 0 to 100, such as percentile(Elapsed, 95).", number.Span);
+                    }
+
+                    percentile = number.Number;
+                }
+            }
+
+            if (_current.Kind != TokenKind.RightParen)
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Missing ')' to close this '('.", open.Span)
+                    : Unexpected($"Expected ')' to close {name.Text}(.");
+            }
+
+            var close = Advance();
+            return new Aggregate(function.Value, argument, percentile, TextSpan.Between(name.Span, close.Span));
+        }
+
+        private Property ParsePropertyArgument(AggregateFunction function)
+        {
+            var token = Advance();
+            var property = PropertyOf(token) ?? throw (token.Kind == TokenKind.End
+                ? new TqlException("Query ends too early; expected a property.", token.Span)
+                : Unexpected(function == AggregateFunction.Count ? "Expected *, distinct or a property." : "Expected a property.", token));
+            if (function is not (AggregateFunction.Count or AggregateFunction.CountDistinct) && property is BuiltInProperty)
+            {
+                var name = function.ToString().ToLowerInvariant();
+                throw new TqlException($"{name}() takes a numeric attribute, such as {name}(Elapsed); {property} isn't one.", token.Span);
+            }
+
+            return property;
+        }
+
+        private GroupKey ParseGroupKey()
+        {
+            var token = Advance();
+            if (IsWord(token, "time") && _current.Kind == TokenKind.LeftParen)
+            {
+                var open = Advance();
+                var duration = Advance();
+                if (duration.Kind != TokenKind.Duration)
+                {
+                    throw new TqlException("time() takes a bucket width such as 30s, 5m, 1h or 1d.", duration.Span);
+                }
+
+                var width = duration.Text switch
+                {
+                    "s" => TimeSpan.FromSeconds(1),
+                    "m" => TimeSpan.FromMinutes(1),
+                    "h" => TimeSpan.FromHours(1),
+                    _ => TimeSpan.FromDays(1),
+                };
+                if (duration.Number * width.Ticks is var ticks && (ticks < MinBucket.Ticks || ticks > MaxBucket.Ticks))
+                {
+                    throw new TqlException("Time buckets are 1s to 366d wide.", duration.Span);
+                }
+
+                if (_current.Kind != TokenKind.RightParen)
+                {
+                    throw _current.Kind == TokenKind.End
+                        ? new TqlException("Missing ')' to close this '('.", open.Span)
+                        : Unexpected("time() takes one bucket width; expected ')'.");
+                }
+
+                var close = Advance();
+                return new TimeBucket(TimeSpan.FromTicks((long)(duration.Number * width.Ticks)), TextSpan.Between(token.Span, close.Span));
+            }
+
+            var property = PropertyOf(token) ?? throw (token.Kind == TokenKind.End
+                ? new TqlException("Query ends too early; expected time(...) or a property to group by.", token.Span)
+                : Unexpected("Group by time(...) or a property, such as group by time(5m), @Service.", token));
+            if (property is BuiltInProperty { Field: Query.BuiltIn.Timestamp or Query.BuiltIn.Id } builtIn)
+            {
+                throw new TqlException(
+                    builtIn.Field == Query.BuiltIn.Timestamp ? "Group by time buckets, such as time(5m), not @Timestamp." : "@Id is unique per event, so it can't be grouped by.",
+                    token.Span);
+            }
+
+            return new PropertyGroup(property, token.Span);
+        }
+
+        private static Property? PropertyOf(Token token) => token.Kind switch
+        {
+            TokenKind.Identifier => new AttributeProperty(token.Text.Split('.'), token.Span),
+            TokenKind.BuiltIn => BuiltIn(token),
+            _ => null,
+        };
+
+        private static AggregateFunction? AggregateName(string name) => name.ToLowerInvariant() switch
+        {
+            "count" => AggregateFunction.Count,
+            "sum" => AggregateFunction.Sum,
+            "avg" => AggregateFunction.Avg,
+            "min" => AggregateFunction.Min,
+            "max" => AggregateFunction.Max,
+            "percentile" => AggregateFunction.Percentile,
+            _ => null,
+        };
+
+        private bool TrySkip(TokenKind kind)
+        {
+            if (_current.Kind != kind)
+            {
+                return false;
+            }
+
+            Advance();
+            return true;
+        }
+
+        private Token Expect(TokenKind kind, string hint) =>
+            _current.Kind == kind ? Advance() : throw Unexpected(hint);
 
         private TqlNode ParseExpression(int minPrecedence)
         {

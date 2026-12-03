@@ -1,13 +1,14 @@
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { RefreshCw } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { AggregateResults } from '@/components/aggregate-results'
 import { TimeRangePicker } from '@/components/time-range-picker'
-import { eventsInfiniteQuery, InvalidFilterError, type LogEvent } from '@/lib/api'
+import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, type LogEvent } from '@/lib/api'
 import type { TimeRange } from '@/lib/time-range'
 
 export function EventsPage() {
@@ -18,15 +19,22 @@ export function EventsPage() {
   )
   const navigate = useNavigate({ from: '/events' })
   const queryClient = useQueryClient()
+  // A `select ...` runs as an aggregate query (chart/table) instead of an event search.
+  const aggregate = isAggregateQuery(filter)
   const query = eventsInfiniteQuery({ filter, range })
   const { data, error, isPending, isError, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
-    useInfiniteQuery(query)
+    useInfiniteQuery({ ...query, enabled: !aggregate })
+  const selectQuery = aggregateQuery({ query: filter, range })
+  const results = useQuery({ ...selectQuery, enabled: aggregate })
   const events = useMemo(() => data?.pages.flatMap((page) => page.events) ?? [], [data])
-  const filterError = error instanceof InvalidFilterError ? error : null
+  const activeError = aggregate ? results.error : error
+  const filterError = activeError instanceof InvalidFilterError ? activeError : null
   const narrowed = Boolean(filter || preset || from || to)
+  const refreshing = aggregate ? results.isFetching : isFetching && !isFetchingNextPage
 
   // Back to the first page: refetching in place would re-run every loaded page.
-  const reload = () => void queryClient.resetQueries({ queryKey: query.queryKey, exact: true })
+  const reload = () =>
+    void queryClient.resetQueries({ queryKey: aggregate ? selectQuery.queryKey : query.queryKey, exact: true })
 
   const applyFilter = (next: string) => {
     if (next.trim() === filter.trim()) reload()
@@ -42,8 +50,12 @@ export function EventsPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Events</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {narrowed ? 'Matching events, newest first.' : 'Structured log events, newest first.'}
-            {data && events.length > 0 && (
+            {aggregate
+              ? 'Aggregate query results.'
+              : narrowed
+                ? 'Matching events, newest first.'
+                : 'Structured log events, newest first.'}
+            {!aggregate && data && events.length > 0 && (
               <span className="tabular-nums">
                 {' '}
                 {events.length.toLocaleString()} loaded{hasNextPage ? ', scroll for more.' : '.'}
@@ -53,15 +65,25 @@ export function EventsPage() {
         </div>
         <div className="flex shrink-0 gap-2">
           <TimeRangePicker value={range} onChange={applyRange} />
-          <Button variant="outline" size="sm" onClick={reload} disabled={isFetching && !isFetchingNextPage}>
-            <RefreshCw className={isFetching && !isFetchingNextPage ? 'animate-spin' : undefined} aria-hidden />
+          <Button variant="outline" size="sm" onClick={reload} disabled={refreshing}>
+            <RefreshCw className={refreshing ? 'animate-spin' : undefined} aria-hidden />
             Refresh
           </Button>
         </div>
       </div>
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
       <FilterForm key={filter} filter={filter} error={filterError} onApply={applyFilter} />
-      {isPending ? (
+      {aggregate ? (
+        results.isPending ? (
+          <p className="text-sm text-muted-foreground">Running query…</p>
+        ) : filterError ? null : results.isError ? (
+          <p role="alert" className="text-sm text-destructive">
+            Couldn’t run the query. Check that the server is running, then refresh.
+          </p>
+        ) : (
+          <AggregateResults result={results.data} />
+        )
+      ) : isPending ? (
         <p className="text-sm text-muted-foreground">Loading events…</p>
       ) : filterError ? null : isError && events.length === 0 ? (
         <p role="alert" className="text-sm text-destructive">
@@ -119,7 +141,7 @@ function FilterForm({
         <Input
           aria-label="Filter"
           className="font-mono"
-          placeholder="@Level >= 'Warning' and 'timeout'"
+          placeholder="@Level >= 'Warning' and 'timeout', or select count(*) group by time(5m)"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           spellCheck={false}

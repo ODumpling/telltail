@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 
 namespace TellTail.Query;
 
@@ -213,4 +214,140 @@ public sealed record UuidLiteral(Guid Value, TextSpan Span) : Literal(Span)
 public sealed record TimestampLiteral(DateTimeOffset Value, TextSpan Span) : Literal(Span)
 {
     public override string ToString() => $"'{Value.UtcDateTime:O}'";
+}
+
+/// <summary>
+/// <c>select aggregate, ... [where filter] [group by key, ...]</c>: one row per group with one column per group key
+/// (in order) then one per aggregate (in order). Without <c>group by</c> there is exactly one row.
+/// </summary>
+public sealed record AggregateQuery(
+    IReadOnlyList<Aggregate> Aggregates, Predicate? Where, IReadOnlyList<GroupKey> GroupBy, TextSpan Span) : TqlNode(Span)
+{
+    /// <summary>The time bucket key, if the query groups by <c>time(...)</c>.</summary>
+    public TimeBucket? TimeBucket => GroupBy.OfType<TimeBucket>().FirstOrDefault();
+
+    /// <summary>The result columns: group keys then aggregates, named by their TQL text.</summary>
+    public IReadOnlyList<ResultColumn> Columns =>
+    [
+        .. GroupBy.Select(g => new ResultColumn(g.ToString()!, g.Type, ColumnKind.Group)),
+        .. Aggregates.Select(a => new ResultColumn(a.ToString(), ColumnType.Number, ColumnKind.Aggregate)),
+    ];
+
+    public override string ToString() =>
+        "select " + string.Join(", ", Aggregates)
+        + (Where is null ? "" : $" where {Where}")
+        + (GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", GroupBy));
+}
+
+public enum AggregateFunction
+{
+    /// <summary><c>count(*)</c>: events; <c>count(p)</c>: events where <c>p</c> is present and not null.</summary>
+    Count,
+
+    /// <summary><c>count(distinct p)</c>: distinct non-null values of <c>p</c>.</summary>
+    CountDistinct,
+
+    Sum,
+    Avg,
+    Min,
+    Max,
+
+    /// <summary><c>percentile(p, n)</c>: the n-th percentile (0-100), interpolated between values.</summary>
+    Percentile,
+}
+
+/// <summary>
+/// An aggregate over the matching events of a group. Numeric aggregates (sum, avg, min, max, percentile) only see
+/// numeric values of their attribute (strings and other types are skipped, as in <see cref="Comparison"/>) and are
+/// null when there are none. <see cref="object.ToString"/> is the result column's name.
+/// </summary>
+/// <param name="Argument">The property; null for <c>count(*)</c>.</param>
+/// <param name="Percentile">For <see cref="AggregateFunction.Percentile"/>: 0-100.</param>
+public sealed record Aggregate(AggregateFunction Function, Property? Argument, double? Percentile, TextSpan Span) : TqlNode(Span)
+{
+    public override string ToString() => Function switch
+    {
+        AggregateFunction.Count => $"count({(Argument is null ? "*" : Argument.ToString())})",
+        AggregateFunction.CountDistinct => $"count(distinct {Argument})",
+        AggregateFunction.Percentile => $"percentile({Argument}, {Percentile!.Value.ToString("R", CultureInfo.InvariantCulture)})",
+        _ => $"{Function.ToString().ToLowerInvariant()}({Argument})",
+    };
+}
+
+/// <summary>A <c>group by</c> key. <see cref="object.ToString"/> is the result column's name.</summary>
+public abstract record GroupKey(TextSpan Span) : TqlNode(Span)
+{
+    public abstract ColumnType Type { get; }
+}
+
+/// <summary>A column of an aggregate result.</summary>
+public sealed record ResultColumn(string Name, ColumnType Type, ColumnKind Kind);
+
+/// <summary>Whether a result column is a group key or an aggregate. Serialized as lower-case text.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ColumnKind>))]
+public enum ColumnKind
+{
+    [JsonStringEnumMemberName("group")]
+    Group,
+
+    [JsonStringEnumMemberName("aggregate")]
+    Aggregate,
+}
+
+/// <summary>What a result column holds. Serialized as lower-case text.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ColumnType>))]
+public enum ColumnType
+{
+    /// <summary>A time bucket's start, UTC.</summary>
+    [JsonStringEnumMemberName("time")]
+    Time,
+
+    /// <summary>Text (a text built-in); null when missing.</summary>
+    [JsonStringEnumMemberName("string")]
+    String,
+
+    /// <summary>A number; null when there is nothing to aggregate.</summary>
+    [JsonStringEnumMemberName("number")]
+    Number,
+
+    /// <summary>An attribute's JSON value (string, number, boolean, object or array); null when missing or null.</summary>
+    [JsonStringEnumMemberName("json")]
+    Json,
+}
+
+/// <summary>
+/// <c>time(5m)</c>: fixed-width buckets of <c>@Timestamp</c>; the column holds each bucket's start (UTC).
+/// Units: ms, s, m, h, d.
+/// </summary>
+public sealed record TimeBucket(TimeSpan Width, TextSpan Span) : GroupKey(Span)
+{
+    public override ColumnType Type => ColumnType.Time;
+
+    public override string ToString() => $"time({FormatWidth(Width)})";
+
+    private static string FormatWidth(TimeSpan width)
+    {
+        foreach (var (unit, size) in new[] { ("d", TimeSpan.FromDays(1)), ("h", TimeSpan.FromHours(1)), ("m", TimeSpan.FromMinutes(1)), ("s", TimeSpan.FromSeconds(1)) })
+        {
+            if (width.Ticks % size.Ticks == 0)
+            {
+                return (width.Ticks / size.Ticks).ToString(CultureInfo.InvariantCulture) + unit;
+            }
+        }
+
+        return width.ToString("c", CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>Groups by a property's value; events without it form one group whose key is null.</summary>
+public sealed record PropertyGroup(Property Property, TextSpan Span) : GroupKey(Span)
+{
+    public override ColumnType Type => Property switch
+    {
+        BuiltInProperty { Field: BuiltIn.EventType } => ColumnType.Number,
+        BuiltInProperty => ColumnType.String,
+        _ => ColumnType.Json,
+    };
+
+    public override string ToString() => Property.ToString()!;
 }

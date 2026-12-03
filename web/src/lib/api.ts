@@ -167,6 +167,58 @@ export const eventsInfiniteQuery = ({ filter = '', range = {} }: { filter?: stri
     gcTime: 0,
   })
 
+export type ColumnType = 'time' | 'string' | 'number' | 'json'
+
+/** A result column: a `group by` key or an aggregate, named by its TQL text (`time(5m)`, `count(*)`). */
+export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'aggregate' }
+
+/**
+ * An aggregate query's result: group keys then aggregates, one row (values in column order) per group.
+ * `time` values are ISO instants, `json` values any JSON value; missing values are null.
+ */
+export type AggregateResult = { columns: ResultColumn[]; rows: unknown[][]; truncated: boolean }
+
+/**
+ * Same rule as the server: `select` followed by a name other than `like`/`ci_contains` (so `select = 1` and
+ * `select like 'x'` stay filters on an attribute called select).
+ */
+export const isAggregateQuery = (text: string) =>
+  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
+
+/** Server maximum (`EventAggregation.MaxLimit`). */
+export const aggregateRowLimit = 10_000
+
+/** A loaded aggregate result plus the concrete bounds it ran over. */
+export type AggregateQueryResult = AggregateResult & { from?: string; to?: string }
+
+type InvalidQueryProblem = { errors?: { query?: string[] }; position?: number; length?: number }
+
+/** Runs a TQL `select` over the time range (a relative range is resolved when it runs). Reset it to rerun. */
+export const aggregateQuery = ({ query, range = {} }: { query: string; range?: TimeRange }) =>
+  queryOptions({
+    queryKey: ['query', { query, ...range }],
+    queryFn: async (): Promise<AggregateQueryResult> => {
+      const bounds = resolveTimeRange(range)
+      const response = await fetch('/api/query', {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
+        // The most the server returns: charts need every bucket.
+        body: JSON.stringify({ query, ...bounds, limit: aggregateRowLimit }),
+      })
+      if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
+      if (response.status === 403) throw new ForbiddenError('/api/query failed: 403')
+      if (response.status === 400) {
+        const problem = (await response.json().catch(() => null)) as InvalidQueryProblem | null
+        const message = problem?.errors?.query?.[0]
+        if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+      }
+      if (!response.ok) throw new Error(`/api/query failed: ${response.status}`)
+      return { ...((await response.json()) as AggregateResult), ...bounds }
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+
 export const logLevels = ['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal'] as const
 
 export type ApiKeyPermission = 'ingest' | 'read'

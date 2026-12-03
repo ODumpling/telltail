@@ -8,6 +8,9 @@ public sealed record SqlParameter(string Name, object Value);
 /// <summary>A SQL condition plus the parameters it references.</summary>
 public sealed record SqlFilter(string Sql, IReadOnlyList<SqlParameter> Parameters);
 
+/// <summary>A SQL statement plus the parameters it references.</summary>
+public sealed record SqlStatement(string Sql, IReadOnlyList<SqlParameter> Parameters);
+
 /// <summary>
 /// Translates a TQL <see cref="Predicate"/> into a SQL condition over the logical event schema
 /// (columns <c>id</c>, <c>timestamp</c>, <c>level</c>, <c>message</c>, <c>message_template</c>, <c>template_hash</c>,
@@ -28,6 +31,65 @@ public static class SqlTranslator
         var sql = new StringBuilder();
         context.Write(filter, sql);
         return new SqlFilter(sql.ToString(), context.Parameters);
+    }
+
+    /// <summary>
+    /// Translates an aggregate query into a <c>SELECT</c> over <paramref name="source"/> returning
+    /// <see cref="AggregateQuery.Columns"/> in order. Rows are ordered by the time bucket (oldest first), then by the
+    /// first aggregate (largest first), then by the other group keys; at most <paramref name="limit"/> rows.
+    /// </summary>
+    /// <param name="source">The relation to read, with the logical event schema (a table name or a subquery).</param>
+    /// <param name="conditions">Extra SQL conditions, ANDed with the query's <c>where</c> (e.g. the time range); their parameters are the caller's.</param>
+    /// <param name="limit">Placeholder (or number) for the row limit.</param>
+    /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
+    public static SqlStatement TranslateAggregate(
+        AggregateQuery query, ISqlDialect dialect, string source, IReadOnlyList<string> conditions, string limit,
+        string parameterPrefix = "tql")
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ArgumentNullException.ThrowIfNull(dialect);
+        var context = new Context(dialect, parameterPrefix);
+
+        // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
+        // parameters) appears once.
+        var select = new List<string>();
+        for (var i = 0; i < query.GroupBy.Count; i++)
+        {
+            select.Add($"{context.GroupKey(query.GroupBy[i])} AS g{i}");
+        }
+
+        for (var i = 0; i < query.Aggregates.Count; i++)
+        {
+            select.Add($"{context.Aggregate(query.Aggregates[i])} AS a{i}");
+        }
+
+        var where = new List<string>(conditions);
+        if (query.Where is not null)
+        {
+            var filter = new StringBuilder();
+            context.Write(query.Where, filter);
+            where.Add(filter.ToString());
+        }
+
+        var sql = new StringBuilder("SELECT ").AppendJoin(", ", select).Append(" FROM ").Append(source);
+        if (where.Count > 0)
+        {
+            sql.Append(" WHERE ").AppendJoin(" AND ", where);
+        }
+
+        if (query.GroupBy.Count > 0)
+        {
+            var keys = Enumerable.Range(0, query.GroupBy.Count).ToList();
+            var time = keys.Where(i => query.GroupBy[i] is TimeBucket).ToList();
+            var order = time.Select(i => $"g{i} ASC")
+                .Append("a0 DESC NULLS LAST")
+                .Concat(keys.Except(time).Select(i => $"g{i} ASC NULLS LAST"));
+            sql.Append(" GROUP BY ").AppendJoin(", ", keys.Select(i => $"g{i}"))
+                .Append(" ORDER BY ").AppendJoin(", ", order);
+        }
+
+        sql.Append(" LIMIT ").Append(limit);
+        return new SqlStatement(sql.ToString(), context.Parameters);
     }
 
     private static (string Column, SqlType Type, bool Nullable) Column(BuiltIn field) => field switch
@@ -89,6 +151,50 @@ public static class SqlTranslator
                     throw new NotSupportedException($"Unsupported predicate {predicate.GetType().Name}.");
             }
         }
+
+        public string GroupKey(GroupKey key) => key switch
+        {
+            TimeBucket bucket => dialect.TimeBucket(Column(BuiltIn.Timestamp).Column, Bind((long)bucket.Width.TotalMilliseconds, SqlType.Integer)),
+            PropertyGroup group => Value(group.Property),
+            _ => throw new NotSupportedException($"Unsupported group key {key.GetType().Name}."),
+        };
+
+        public string Aggregate(Aggregate aggregate)
+        {
+            if (aggregate.Argument is null)
+            {
+                return "count(*)";
+            }
+
+            switch (aggregate.Function)
+            {
+                case AggregateFunction.Count:
+                    return $"count({Value(aggregate.Argument)})";
+                case AggregateFunction.CountDistinct:
+                    return $"count(DISTINCT {Value(aggregate.Argument)})";
+            }
+
+            // The parser only lets attributes through to numeric aggregates.
+            var attribute = (AttributeProperty)aggregate.Argument;
+            var number = dialect.JsonValue(AttributesColumn, Path(attribute), SqlType.Number);
+            return aggregate.Function switch
+            {
+                AggregateFunction.Sum => $"sum({number})",
+                AggregateFunction.Avg => $"avg({number})",
+                AggregateFunction.Min => $"min({number})",
+                AggregateFunction.Max => $"max({number})",
+                AggregateFunction.Percentile => dialect.Percentile(number, Bind(aggregate.Percentile!.Value / 100, SqlType.Number)),
+                _ => throw new NotSupportedException($"Unsupported aggregate {aggregate.Function}."),
+            };
+        }
+
+        // A property's value to group or count by: the column, or the attribute's JSON text; NULL when missing or null.
+        private string Value(Property property) => property switch
+        {
+            BuiltInProperty b => Column(b.Field).Column,
+            AttributeProperty a => dialect.JsonText(AttributesColumn, Path(a)),
+            _ => throw Unsupported(property),
+        };
 
         private void Binary(Predicate left, string op, Predicate right, StringBuilder sql)
         {
