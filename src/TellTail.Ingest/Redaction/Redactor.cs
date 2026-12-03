@@ -162,8 +162,8 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
             Message = Scrub(message, secrets)!,
             MessageTemplate = Scrub(e.MessageTemplate, secrets)!, // a message without a template is its own template
             Exception = Scrub(e.Exception, secrets),
-            Service = Scrub(e.Service, secrets), // taken from resource attributes, which may be redacted
-            Environment = Scrub(e.Environment, secrets),
+            Service = Scrub(Derived(e.Service, e.Resource, ServiceKeys), secrets), // taken from resource attributes
+            Environment = Scrub(Derived(e.Environment, e.Resource, EnvironmentKeys), secrets),
         };
     }
 
@@ -218,8 +218,8 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
             Events = events ?? span.Events,
             Links = links ?? span.Links,
             Resource = resource ?? span.Resource,
-            Service = Scrub(span.Service, secrets),
-            Environment = Scrub(span.Environment, secrets),
+            Service = Scrub(Derived(span.Service, span.Resource, ServiceKeys), secrets),
+            Environment = Scrub(Derived(span.Environment, span.Resource, EnvironmentKeys), secrets),
             StatusMessage = Scrub(span.StatusMessage, secrets),
         };
     }
@@ -248,6 +248,24 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         }
 
         return result;
+    }
+
+    private static readonly string[] ServiceKeys = ["service.name"];
+    private static readonly string[] EnvironmentKeys = ["deployment.environment.name", "deployment.environment"];
+
+    // Service and environment are copied from the first of their resource keys present; when that key is redacted the
+    // copy is too, however short the value (scrubbing skips values under 3 characters).
+    private string? Derived(string? value, IReadOnlyDictionary<string, string> resource, string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (resource.TryGetValue(key, out var source))
+            {
+                return source == value && Match(key) is { } action ? action == RedactionAction.Drop ? null : RedactionRule.MaskText : value;
+            }
+        }
+
+        return value;
     }
 
     /// <summary>The redacted copy of resource attributes (flat text), or null when no rule matched a key.</summary>

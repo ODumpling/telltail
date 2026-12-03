@@ -52,6 +52,7 @@ public sealed class OtlpLogNormalizerTests
                 Kv("Paid", new AnyValue { BoolValue = true }),
                 Kv("Amount", new AnyValue { DoubleValue = 12.5 }),
                 Kv("Ratio", new AnyValue { DoubleValue = double.NaN }),
+                Kv("Large", new AnyValue { DoubleValue = 1.2345678901234567e17 }),
                 Kv("Blob", new AnyValue { BytesValue = ByteString.CopyFrom(1, 2, 3) }),
                 Kv("Tags", new AnyValue { ArrayValue = new ArrayValue { Values = { Str("a"), new AnyValue { IntValue = 2 } } } }),
                 Kv("Order", new AnyValue { KvlistValue = new KeyValueList { Values = { Kv("Id", new AnyValue { IntValue = 7 }), Kv("Note", new AnyValue()) } } }),
@@ -98,6 +99,7 @@ public sealed class OtlpLogNormalizerTests
         Assert.True(e.Attributes["Paid"].GetBoolean());
         Assert.Equal(12.5, e.Attributes["Amount"].GetDouble());
         Assert.Equal("NaN", e.Attributes["Ratio"].GetString());
+        Assert.Equal("123456789012345664", e.Attributes["Large"].GetRawText()); // a large whole double as its exact integer
         Assert.Equal("AQID", e.Attributes["Blob"].GetString());
         Assert.Equal("""["a",2]""", e.Attributes["Tags"].GetRawText());
         Assert.Equal("""{"Id":7,"Note":null}""", e.Attributes["Order"].GetRawText());

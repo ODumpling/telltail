@@ -34,8 +34,12 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string MapValue(string column, string key) => $"if(mapContains({column}, {key}), {column}[{key}], NULL)";
 
-    // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's.
-    public string JsonIsNull(string column, string path) => $"JSONType({Raw(column, path)}) = 'Null'";
+    // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's (but not an Overflowed number's).
+    public string JsonIsNull(string column, string path)
+    {
+        var raw = Raw(column, path);
+        return $"JSONType({raw}) = 'Null' AND NOT match({raw}, '^-?[0-9]+$')";
+    }
 
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 

@@ -168,9 +168,9 @@ public static partial class EventNormalizer
 
         foreach (var name in attributes.Keys.ToArray())
         {
-            if (HasHugeNumber(attributes[name]))
+            if (HasNumberToRewrite(attributes[name]))
             {
-                attributes[name] = ClampHugeNumbers(attributes[name]);
+                attributes[name] = RewriteNumbers(attributes[name]);
             }
         }
 
@@ -279,19 +279,57 @@ public static partial class EventNormalizer
         ? field.Value
         : throw new InvalidEventException($"'{field.Name}' must be an object.");
 
-    // A number beyond the double range (such as 1e400) is stored as the largest finite double of its sign, the same on
-    // every storage backend: queries compare numbers as doubles, JSON has no infinity, and ClickHouse can't read one.
-    private static bool HasHugeNumber(JsonElement value) => value.ValueKind switch
+    // Numbers every storage backend must read alike (queries compare numbers as doubles):
+    // - beyond the double range (such as 1e400): the largest finite double of its sign. JSON has no infinity, and
+    //   ClickHouse can't read one.
+    // - a whole double of 2^53 or more in size, inside the 64-bit integer range, written as a double (1.2e17,
+    //   9223372036854775808.0): its exact integer, which is that double's value. ClickHouse re-serializes such a
+    //   double with trailing zeros (123456789012345660), a different integer than the embedded store reads.
+    private static bool HasNumberToRewrite(JsonElement value) => value.ValueKind switch
     {
-        JsonValueKind.Number => IsHuge(value),
-        JsonValueKind.Object => value.EnumerateObject().Any(p => HasHugeNumber(p.Value)),
-        JsonValueKind.Array => value.EnumerateArray().Any(HasHugeNumber),
+        JsonValueKind.Number => Rewritten(value) is not null,
+        JsonValueKind.Object => value.EnumerateObject().Any(p => HasNumberToRewrite(p.Value)),
+        JsonValueKind.Array => value.EnumerateArray().Any(HasNumberToRewrite),
         _ => false,
     };
 
-    private static bool IsHuge(JsonElement number) => !number.TryGetDouble(out var value) || !double.IsFinite(value);
+    private const double TwoTo53 = 9007199254740992d;
+    private const double TwoTo63 = 9223372036854775808d;
+    private const double TwoTo64 = 18446744073709551616d;
 
-    private static JsonElement ClampHugeNumbers(JsonElement value)
+    /// <summary>What to store for this number instead (a double, or a whole one as an integer), or null to keep it.</summary>
+    private static double? Rewritten(JsonElement number)
+    {
+        if (!number.TryGetDouble(out var value) || !double.IsFinite(value))
+        {
+            return number.GetRawText().StartsWith('-') ? double.MinValue : double.MaxValue;
+        }
+
+        return IsLargeWhole(value) && !number.TryGetInt64(out _) && !number.TryGetUInt64(out _) ? value : null;
+    }
+
+    // Every double of 2^53 or more in size is a whole number; one inside the 64-bit integer range is written as that
+    // integer, which ClickHouse and the embedded store read alike.
+    private static bool IsLargeWhole(double value) => Math.Abs(value) >= TwoTo53 && value >= -TwoTo63 && value < TwoTo64;
+
+    /// <summary>Writes a finite double, a large whole one as its exact integer (see <see cref="HasNumberToRewrite"/>).</summary>
+    internal static void WriteNumber(Utf8JsonWriter writer, double value)
+    {
+        if (!IsLargeWhole(value))
+        {
+            writer.WriteNumberValue(value);
+        }
+        else if (value < 0)
+        {
+            writer.WriteNumberValue((long)value);
+        }
+        else
+        {
+            writer.WriteNumberValue((ulong)value);
+        }
+    }
+
+    private static JsonElement RewriteNumbers(JsonElement value)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
@@ -306,8 +344,8 @@ public static partial class EventNormalizer
         {
             switch (value.ValueKind)
             {
-                case JsonValueKind.Number when IsHuge(value):
-                    writer.WriteNumberValue(value.GetRawText().StartsWith('-') ? double.MinValue : double.MaxValue);
+                case JsonValueKind.Number when Rewritten(value) is { } rewritten:
+                    WriteNumber(writer, rewritten);
                     break;
                 case JsonValueKind.Object:
                     writer.WriteStartObject();

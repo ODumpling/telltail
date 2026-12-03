@@ -198,6 +198,26 @@ public sealed class RedactorTests
     }
 
     [Fact]
+    public void Service_and_environment_follow_their_resource_attribute_however_short()
+    {
+        var redactor = new Redactor(
+            RedactionRuleSet.Empty,
+            new RedactionRuleSet([new("service.name", RedactionAction.Mask), new("deployment.environment*", RedactionAction.Drop)]));
+        var e = Event("Order placed", "Order placed") with
+        {
+            Service = "db",
+            Environment = "qa",
+            Resource = new Dictionary<string, string> { ["service.name"] = "db", ["deployment.environment.name"] = "qa" },
+        };
+        var fromAttributes = Event("Order placed", "Order placed") with { Service = "db", Environment = "qa" };
+
+        var redacted = redactor.Apply([e, fromAttributes]);
+
+        Assert.Equal((Masked, (string?)null), (redacted[0].Service, redacted[0].Environment));
+        Assert.Equal(("db", "qa"), (redacted[1].Service, redacted[1].Environment));
+    }
+
+    [Fact]
     public void Values_shorter_than_three_characters_are_not_scrubbed_from_text()
     {
         var e = Event("Pin {pin} for user 1", "Pin 12 for user 1", ("pin", "12")) with

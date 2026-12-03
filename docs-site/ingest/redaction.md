@@ -16,7 +16,7 @@ A rule is a name pattern and an action:
 
 When several rules match a name the strictest wins: `drop`, then `mask`, then `keep`.
 
-A masked or dropped string or number value is also scrubbed wherever it appears in the event's message, template, exception, other top-level string properties and resource values, and a message rendered from properties is re-rendered from its template. Values shorter than 3 characters are masked or dropped but not scrubbed from text: replacing every `1` or `ok` in a message would mangle unrelated text.
+A masked or dropped string or number value is also scrubbed wherever it appears in the event's message, template, exception, other top-level string properties and resource values, and a message rendered from properties is re-rendered from its template. Values shorter than 3 characters are masked or dropped but not scrubbed from text: replacing every `1` or `ok` in a message would mangle unrelated text. The service and environment copied from a redacted `service.name` or `deployment.environment(.name)` resource attribute are masked or dropped with it, whatever their length.
 
 ## Default rules
 

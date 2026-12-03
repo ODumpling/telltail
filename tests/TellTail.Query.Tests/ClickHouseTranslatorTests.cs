@@ -27,7 +27,7 @@ public sealed class ClickHouseTranslatorTests
         { "Elapsed > 500", $"coalesce({Num} > {{tql1:Float64}}, false)", ["[\"Elapsed\"]", 500.0] },
         { "Service = 'api'", $"coalesce({Str} = {{tql1:String}}, false)", ["[\"Service\"]", "api"] },
         { "Enabled = true", $"coalesce({Bool} = {{tql1:Bool}}, false)", ["[\"Enabled\"]", true] },
-        { "Missing = null", $"(JSONType({Raw}) = 'Null')", ["[\"Missing\"]"] },
+        { "Missing = null", $"(JSONType({Raw}) = 'Null' AND NOT match({Raw}, '^-?[0-9]+$'))", ["[\"Missing\"]"] },
         { "Http.`a.b`.`c\"d` = 'x'", $"coalesce({Str} = {{tql1:String}}, false)", ["[\"Http\",\"a.b\",\"c\\u0022d\"]", "x"] },
         {
             "@Resource.service.version = '1.2'",

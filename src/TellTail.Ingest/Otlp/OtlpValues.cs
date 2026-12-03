@@ -116,7 +116,7 @@ internal static class OtlpValues
                 writer.WriteNumberValue(value.IntValue);
                 break;
             case AnyValue.ValueOneofCase.DoubleValue when double.IsFinite(value.DoubleValue):
-                writer.WriteNumberValue(value.DoubleValue);
+                EventNormalizer.WriteNumber(writer, value.DoubleValue);
                 break;
             case AnyValue.ValueOneofCase.DoubleValue:
                 writer.WriteStringValue(value.DoubleValue.ToString(System.Globalization.CultureInfo.InvariantCulture));

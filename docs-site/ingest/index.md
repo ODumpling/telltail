@@ -29,9 +29,10 @@ Every format ends up as the same event model, so queries, alerts and dashboards 
 
 ### Numbers
 
-Numbers are kept as sent, with two exceptions that keep every storage backend alike:
+Numbers are kept as sent, with three exceptions that keep every storage backend alike:
 
 - A number beyond the 64-bit floating-point range (such as `1e400`) is stored as the largest finite number of its sign (`±1.7976931348623157E+308`).
+- A whole number written as a floating-point number from 2^53 in size up to the 64-bit integer range (such as `1.2e17` or `9223372036854775808.0`) is stored as that number's exact integer (`120000000000000000`). Applies to OTLP double attributes too.
 - On ClickHouse, an integer beyond the 64-bit integer range (above 18446744073709551615 or below -9223372036854775808) is stored as its nearest 64-bit floating-point value, because ClickHouse's JSON functions can't read it. The embedded store keeps its digits.
 
 Queries compare numbers as 64-bit floating point (see [values](/query/reference#values)).

@@ -17,13 +17,15 @@ public sealed record OtlpSpanBatch(IReadOnlyList<Span> Spans, int Rejected, stri
 /// start/end → start + duration (0 when end precedes start; a missing start falls back to ingest time); kind and status
 /// code → canonical names; attributes, events and links keep their attributes as JSON; resource attributes → resource,
 /// with <c>service.name</c> → service and <c>deployment.environment(.name)</c> → environment. Scope name/version are kept
-/// as <c>otel.scope.name</c>/<c>otel.scope.version</c> attributes. Spans that can't be stored are rejected and counted.
+/// as <c>otel.scope.name</c>/<c>otel.scope.version</c> attributes. Spans that can't be stored are rejected and counted;
+/// a span repeated within the request (same trace and span id) keeps its first copy only.
 /// </remarks>
 public static class OtlpSpanNormalizer
 {
     public static OtlpSpanBatch Normalize(ExportTraceServiceRequest request, DateTimeOffset ingestedAt)
     {
         var spans = new List<Span>();
+        var seen = new HashSet<(string TraceId, string SpanId)>();
         var rejected = 0;
         string? error = null;
 
@@ -53,7 +55,11 @@ public static class OtlpSpanNormalizer
                             throw new InvalidEventException(resourceError);
                         }
 
-                        spans.Add(Normalize(span, scopeSpans.Scope, resource, service, environment, ingestedAt));
+                        var normalized = Normalize(span, scopeSpans.Scope, resource, service, environment, ingestedAt);
+                        if (seen.Add((normalized.TraceId, normalized.SpanId)))
+                        {
+                            spans.Add(normalized); // a span sent twice in one request is stored once, as first sent
+                        }
                     }
                     catch (Exception ex) when (ex is InvalidEventException or ArgumentException)
                     {
