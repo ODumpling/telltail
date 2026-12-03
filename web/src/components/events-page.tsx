@@ -1,56 +1,94 @@
-import { useId, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import { RefreshCw } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { eventsQuery, InvalidFilterError, type LogEvent } from '@/lib/api'
+import { TimeRangePicker } from '@/components/time-range-picker'
+import { eventsInfiniteQuery, InvalidFilterError, type LogEvent } from '@/lib/api'
+import type { TimeRange } from '@/lib/time-range'
 
 export function EventsPage() {
-  const { filter = '' } = useSearch({ from: '/events' })
+  const { filter = '', range: preset, from, to } = useSearch({ from: '/events' })
+  const range = useMemo<TimeRange>(
+    () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
+    [preset, from, to],
+  )
   const navigate = useNavigate({ from: '/events' })
-  const { data, error, isPending, isError, isFetching, refetch } = useQuery(eventsQuery({ filter }))
+  const queryClient = useQueryClient()
+  const query = eventsInfiniteQuery({ filter, range })
+  const { data, error, isPending, isError, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
+    useInfiniteQuery(query)
+  const events = useMemo(() => data?.pages.flatMap((page) => page.events) ?? [], [data])
   const filterError = error instanceof InvalidFilterError ? error : null
+  const narrowed = Boolean(filter || preset || from || to)
+
+  // Back to the first page: refetching in place would re-run every loaded page.
+  const reload = () => void queryClient.resetQueries({ queryKey: query.queryKey, exact: true })
 
   const applyFilter = (next: string) => {
-    if (next.trim() === filter.trim()) void refetch()
-    else void navigate({ search: next.trim() ? { filter: next } : {} })
+    if (next.trim() === filter.trim()) reload()
+    else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
   }
 
+  const applyRange = (next: TimeRange) =>
+    void navigate({ search: (prev) => ({ filter: prev.filter, range: next.range, from: next.from, to: next.to }) })
+
   return (
-    <div className="flex flex-col gap-4 p-6">
+    <div className="flex h-svh flex-col gap-4 p-6">
       <div className="flex items-start justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Events</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            {filter ? 'Newest 100 events matching the filter.' : 'Newest 100 structured log events.'}
+            {narrowed ? 'Matching events, newest first.' : 'Structured log events, newest first.'}
+            {data && events.length > 0 && (
+              <span className="tabular-nums">
+                {' '}
+                {events.length.toLocaleString()} loaded{hasNextPage ? ', scroll for more.' : '.'}
+              </span>
+            )}
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
-          <RefreshCw className={isFetching ? 'animate-spin' : undefined} aria-hidden />
-          Refresh
-        </Button>
+        <div className="flex shrink-0 gap-2">
+          <TimeRangePicker value={range} onChange={applyRange} />
+          <Button variant="outline" size="sm" onClick={reload} disabled={isFetching && !isFetchingNextPage}>
+            <RefreshCw className={isFetching && !isFetchingNextPage ? 'animate-spin' : undefined} aria-hidden />
+            Refresh
+          </Button>
+        </div>
       </div>
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
       <FilterForm key={filter} filter={filter} error={filterError} onApply={applyFilter} />
       {isPending ? (
         <p className="text-sm text-muted-foreground">Loading events…</p>
-      ) : filterError ? null : isError ? (
+      ) : filterError ? null : isError && events.length === 0 ? (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t load events. Check that the server is running, then refresh.
         </p>
-      ) : data.events.length === 0 ? (
-        filter ? (
-          <p className="text-sm text-muted-foreground">No events match this filter.</p>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            No events yet. Send some with <code className="font-mono">POST /api/ingest/json</code>.
-          </p>
-        )
+      ) : events.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          {filter && (preset || from || to) ? (
+            'No events match this filter in this time range.'
+          ) : filter ? (
+            'No events match this filter.'
+          ) : narrowed ? (
+            'No events in this time range.'
+          ) : (
+            <>
+              No events yet. Send some with <code className="font-mono">POST /api/ingest/json</code>.
+            </>
+          )}
+        </p>
       ) : (
-        <EventsTable events={data.events} />
+        <EventList
+          events={events}
+          hasNextPage={hasNextPage}
+          isFetchingNextPage={isFetchingNextPage}
+          nextPageFailed={isError}
+          fetchNextPage={() => void fetchNextPage()}
+        />
       )}
     </div>
   )
@@ -117,35 +155,109 @@ function FilterErrorMessage({ id, filter, error }: { id: string; filter: string;
   )
 }
 
-function EventsTable({ events }: { events: LogEvent[] }) {
+const rowHeight = 36
+/** Start loading the next page this many rows before the end. */
+const prefetchRows = 100
+const columns = 'grid grid-cols-[13rem_7rem_minmax(0,1fr)] items-center gap-4 px-3'
+
+/** Virtualized newest-first list; loads the next page as the end scrolls into view. */
+function EventList({
+  events,
+  hasNextPage,
+  isFetchingNextPage,
+  nextPageFailed,
+  fetchNextPage,
+}: {
+  events: LogEvent[]
+  hasNextPage: boolean
+  isFetchingNextPage: boolean
+  nextPageFailed: boolean
+  fetchNextPage: () => void
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const footer = hasNextPage || nextPageFailed
+  // The virtualizer's methods aren't memoizable; fine here, the app doesn't use the React Compiler.
+  // oxlint-disable-next-line react/incompatible-library
+  const virtualizer = useVirtualizer({
+    count: events.length + (footer ? 1 : 0),
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => rowHeight,
+    overscan: 20,
+  })
+  const items = virtualizer.getVirtualItems()
+  const lastVisible = items.at(-1)?.index ?? 0
+
+  useEffect(() => {
+    if (hasNextPage && !isFetchingNextPage && !nextPageFailed && lastVisible >= events.length - prefetchRows)
+      fetchNextPage()
+  }, [hasNextPage, isFetchingNextPage, nextPageFailed, lastVisible, events.length, fetchNextPage])
+
   return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead className="w-48">Timestamp</TableHead>
-          <TableHead className="w-28">Level</TableHead>
-          <TableHead>Message</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {events.map((event) => (
-          <TableRow key={event.id}>
-            <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
-              <time dateTime={event.timestamp} title={event.timestamp}>
-                {formatTimestamp(event.timestamp)}
-              </time>
-            </TableCell>
-            <TableCell>
-              <LevelBadge level={event.level} />
-            </TableCell>
-            {/* whitespace-pre keeps alignment padding in messages; single line, ellipsis on overflow. */}
-            <TableCell className="max-w-0 overflow-hidden text-ellipsis whitespace-pre" title={event.message}>
-              {event.message}
-            </TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
+    <div
+      role="table"
+      aria-label="Events"
+      aria-rowcount={hasNextPage ? -1 : events.length + 1}
+      className="flex min-h-0 flex-1 flex-col rounded-md border text-sm"
+    >
+      {/* Same gutter as the body, so columns line up whether or not a scrollbar shows. */}
+      <div role="rowgroup" className="overflow-hidden border-b [scrollbar-gutter:stable]">
+        <div role="row" aria-rowindex={1} className={`${columns} h-10 font-medium text-muted-foreground`}>
+          <div role="columnheader">Timestamp</div>
+          <div role="columnheader">Level</div>
+          <div role="columnheader">Message</div>
+        </div>
+      </div>
+      <div ref={scrollRef} role="rowgroup" className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+        <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+          {items.map((item) => {
+            const style: CSSProperties = { height: item.size, transform: `translateY(${item.start}px)` }
+            const event = events[item.index]
+            return event ? (
+              <EventRow key={event.id} event={event} rowIndex={item.index + 2} style={style} />
+            ) : (
+              <div key="footer" role="row" style={style} className="absolute inset-x-0 top-0 flex items-center px-3">
+                <div role="cell" className="text-muted-foreground">
+                  {nextPageFailed ? (
+                    <span className="text-destructive">
+                      Couldn’t load more events.{' '}
+                      <Button variant="link" size="sm" className="h-auto p-0" onClick={fetchNextPage}>
+                        Try again
+                      </Button>
+                    </span>
+                  ) : (
+                    'Loading more…'
+                  )}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function EventRow({ event, rowIndex, style }: { event: LogEvent; rowIndex: number; style: CSSProperties }) {
+  return (
+    <div
+      role="row"
+      aria-rowindex={rowIndex}
+      style={style}
+      className={`${columns} absolute inset-x-0 top-0 border-b hover:bg-muted/50`}
+    >
+      <div role="cell" className="font-mono text-xs text-muted-foreground tabular-nums">
+        <time dateTime={event.timestamp} title={event.timestamp}>
+          {formatTimestamp(event.timestamp)}
+        </time>
+      </div>
+      <div role="cell">
+        <LevelBadge level={event.level} />
+      </div>
+      {/* whitespace-pre keeps alignment padding in messages; single line, ellipsis on overflow. */}
+      <div role="cell" className="overflow-hidden text-ellipsis whitespace-pre" title={event.message}>
+        {event.message}
+      </div>
+    </div>
   )
 }
 

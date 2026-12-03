@@ -166,8 +166,14 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     }
 
     /// <summary>
-    /// Newest-first search over the hot table and every cataloged segment overlapping the time range.
+    /// Newest-first keyset search over the hot table and the cataloged segments overlapping the time range.
     /// </summary>
+    /// <remarks>
+    /// Reads hot first, then segments in descending <c>max_ts</c> order, in batches of 1, 2, 4, ... files.
+    /// Once the page is full, a segment whose newest event is older than the page's oldest can't contribute,
+    /// and neither can any after it, so the scan stops: a tail query touches a few segments however much
+    /// history there is. Each batch only returns rows at or after the page's oldest timestamp so far.
+    /// </remarks>
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -175,28 +181,82 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         // One snapshot for catalog + hot: a seal committing in between can't hide or double rows.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        var segments = await ListSegmentPathsAsync(connection, search.From, search.To, cancellationToken);
-
-        // Same conditions on hot and on the Parquet scan, so DuckDB can push them into each.
+        var segments = await ListSegmentsToSearchAsync(connection, search, cancellationToken);
         var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance);
-        var filter = Where(search.From, search.To, tql);
-        var sql = $"SELECT {Columns} FROM events{filter}";
-        if (segments.Count > 0)
+
+        var page = await ReadPageAsync(connection, "events", search, tql, floor: null, cancellationToken);
+        var next = 0;
+        for (var batch = 1; next < segments.Count; batch *= 2)
         {
-            var files = string.Join(", ", segments.Select(p => Literal(FullPath(p))));
-            sql += $" UNION ALL SELECT {Columns} FROM read_parquet([{files}]){filter}";
+            DateTimeOffset? floor = page.Count == search.Limit ? page[^1].Timestamp : null;
+            if (floor is not null && segments[next].MaxTimestamp < floor)
+            {
+                break;
+            }
+
+            var paths = segments.Skip(next).Take(batch).Select(s => Literal(FullPath(s.Path)));
+            next += batch;
+            var rows = await ReadPageAsync(connection, $"read_parquet([{string.Join(", ", paths)}])", search, tql, floor, cancellationToken);
+            page = Merge(page, rows, search.Limit);
+        }
+
+        return page;
+    }
+
+    private static async Task<List<LogEvent>> ReadPageAsync(
+        DuckDBConnection connection, string source, EventSearch search, SqlFilter? tql, DateTimeOffset? floor,
+        CancellationToken cancellationToken)
+    {
+        var conditions = new List<string>(5);
+        if (search.From is not null)
+        {
+            conditions.Add("timestamp >= $from");
+        }
+
+        if (search.To is not null)
+        {
+            conditions.Add("timestamp < $to");
+        }
+
+        if (search.After is not null)
+        {
+            // The plain `<=` lets DuckDB prune Parquet row groups on timestamp min/max.
+            conditions.Add("timestamp <= $after_ts AND (timestamp < $after_ts OR id < $after_id)");
+        }
+
+        if (floor is not null)
+        {
+            conditions.Add("timestamp >= $floor");
+        }
+
+        if (tql is not null)
+        {
+            conditions.Add(tql.Sql);
         }
 
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT * FROM ({sql}) ORDER BY timestamp DESC, id DESC LIMIT $limit";
+        command.CommandText = $"SELECT {Columns} FROM {source}"
+            + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
+            + " ORDER BY timestamp DESC, id DESC LIMIT $limit";
         command.Parameters.Add(new DuckDBParameter("limit", search.Limit));
         AddTimeParameters(command, search.From, search.To);
+        if (search.After is { } after)
+        {
+            command.Parameters.Add(new DuckDBParameter("after_ts", after.Timestamp));
+            command.Parameters.Add(new DuckDBParameter("after_id", after.Id));
+        }
+
+        if (floor is not null)
+        {
+            command.Parameters.Add(new DuckDBParameter("floor", floor.Value));
+        }
+
         foreach (var parameter in tql?.Parameters ?? [])
         {
             command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
         }
 
-        var results = new List<LogEvent>(search.Limit);
+        var results = new List<LogEvent>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -221,6 +281,34 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         }
 
         return results;
+    }
+
+    /// <summary>Merges two newest-first lists, keeping the first <paramref name="limit"/>.</summary>
+    private static List<LogEvent> Merge(List<LogEvent> a, List<LogEvent> b, int limit)
+    {
+        if (b.Count == 0)
+        {
+            return a;
+        }
+
+        var merged = new List<LogEvent>(Math.Min(limit, a.Count + b.Count));
+        int i = 0, j = 0;
+        while (merged.Count < limit && (i < a.Count || j < b.Count))
+        {
+            merged.Add(j == b.Count || (i < a.Count && NewestFirst(a[i], b[j]) <= 0) ? a[i++] : b[j++]);
+        }
+
+        return merged;
+    }
+
+    /// <summary>
+    /// The SQL order <c>timestamp DESC, id DESC</c>. DuckDB orders UUIDs like their text form, as does
+    /// <see cref="Guid.CompareTo(Guid)"/> (fields compared as unsigned, most significant first).
+    /// </summary>
+    private static int NewestFirst(LogEvent x, LogEvent y)
+    {
+        var byTime = y.Timestamp.CompareTo(x.Timestamp);
+        return byTime != 0 ? byTime : y.Id.CompareTo(x.Id);
     }
 
     public void Dispose()
