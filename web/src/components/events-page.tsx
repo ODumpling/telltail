@@ -6,6 +6,7 @@ import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
 import { EventDetails } from '@/components/event-details'
+import { EventHistogram } from '@/components/event-histogram'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
 import { SignalsSidebar } from '@/components/signals-sidebar'
@@ -85,6 +86,7 @@ export function EventsPage() {
   const reload = () => {
     void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
     void queryClient.resetQueries({ queryKey: aggregate ? selectQuery.queryKey : query.queryKey, exact: true })
+    if (!aggregate) void queryClient.resetQueries({ queryKey: ['histogram'] })
   }
 
   const applyFilter = (next: string) => {
@@ -185,6 +187,15 @@ export function EventsPage() {
       </div>
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
       <FilterForm key={filter} filter={filter} error={filterError} onApply={applyFilter} />
+      {/* Over the bounds the list's first page used; live mode adds rows past them, so it hides. */}
+      {!aggregate && !live && data && data.pages[0].events.length > 0 && (
+        <EventHistogram
+          filter={filter}
+          signals={signals}
+          from={data.pages[0].from} to={data.pages[0].to}
+          onZoom={applyRange}
+        />
+      )}
       <div className="flex min-h-0 flex-1 gap-4">
         <SignalsSidebar
           // Room for the list beside the details panel on narrower screens.

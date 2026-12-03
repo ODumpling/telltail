@@ -79,6 +79,14 @@
     --series-6: #008a17;
     --series-7: #6a4ce2;
     --series-8: #ec4647;
+    /* Event levels (histogram), matching the level badges: errors red, warnings amber, the rest neutral. */
+    --level-verbose: oklch(0.87 0 0);
+    --level-debug: oklch(0.708 0 0);
+    --level-information: oklch(0.556 0 0);
+    --level-warning: oklch(0.769 0.188 70.08);
+    --level-error: oklch(0.577 0.245 27.325);
+    --level-fatal: oklch(0.444 0.177 26.899);
+    --level-other: oklch(0.439 0 0);
     --sidebar: oklch(0.985 0 0);
     --sidebar-foreground: oklch(0.145 0 0);
     --sidebar-primary: oklch(0.205 0 0);
@@ -121,6 +129,13 @@
     --series-6: #0aac23;
     --series-7: #9887ef;
     --series-8: #eb6263;
+    --level-verbose: oklch(0.371 0 0);
+    --level-debug: oklch(0.47 0 0);
+    --level-information: oklch(0.62 0 0);
+    --level-warning: oklch(0.769 0.188 70.08);
+    --level-error: oklch(0.704 0.191 22.216);
+    --level-fatal: oklch(0.505 0.213 27.518);
+    --level-other: oklch(0.8 0 0);
     --sidebar: oklch(0.205 0 0);
     --sidebar-foreground: oklch(0.985 0 0);
     --sidebar-primary: oklch(0.488 0.243 264.376);

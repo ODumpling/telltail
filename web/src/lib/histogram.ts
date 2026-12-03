@@ -1,0 +1,96 @@
+import type { AggregateResult } from '@/lib/api'
+
+const second = 1_000
+const minute = 60 * second
+const hour = 60 * minute
+const day = 24 * hour
+
+/** Bucket widths the histogram picks from, as TQL `time()` durations. */
+const steps: { ms: number; tql: string }[] = [
+  ...[1, 2, 5, 10, 15, 30].map((n) => ({ ms: n * second, tql: `${n}s` })),
+  ...[1, 2, 5, 10, 15, 30].map((n) => ({ ms: n * minute, tql: `${n}m` })),
+  ...[1, 2, 3, 6, 12].map((n) => ({ ms: n * hour, tql: `${n}h` })),
+  ...[1, 2, 7, 14, 30, 90, 180, 366].map((n) => ({ ms: n * day, tql: `${n}d` })),
+]
+
+/** At most this many bars across the range. */
+export const maxBuckets = 120
+
+/** The narrowest step that splits `spanMs` into at most {@link maxBuckets} buckets. */
+export function bucketFor(spanMs: number) {
+  return steps.find((s) => spanMs / s.ms <= maxBuckets) ?? steps[steps.length - 1]
+}
+
+/** One day: the coarse first pass that finds where all-time data lies. */
+export const extentBucket = steps.find((s) => s.ms === day)!
+
+/**
+ * Counts per bucket and level for exactly the events the list shows: the same filter in `where` (parenthesised, so
+ * `or` can't escape it) over the same bounds.
+ */
+export function histogramQuery(filter: string, bucket: string, byLevel = true) {
+  const where = filter.trim() ? ` where (${filter.trim()})` : ''
+  return `select count(*)${where} group by time(${bucket})${byLevel ? ', @Level' : ''}`
+}
+
+/** Levels bottom to top; others stack above them in the order they appear. */
+export const levelOrder = ['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal']
+
+/** Bars per level over every bucket from `start` (aligned down) to `end`, with each level's counts. */
+export type Histogram = {
+  /** Bucket starts, ms. */
+  times: number[]
+  width: number
+  levels: { level: string; counts: number[] }[]
+  total: number
+}
+
+/** Rows of `time(...), @Level, count(*)` as per-level counts over every bucket in [start, end). */
+export function toHistogram(result: AggregateResult, width: number, start: number, end: number): Histogram {
+  const first = Math.floor(start / width) * width
+  const counts = new Map<string, Map<number, number>>()
+  let low = first
+  let high = end
+  let total = 0
+  for (const [time, level, count] of result.rows) {
+    const t = Date.parse(String(time))
+    const n = Number(count)
+    const name = level == null ? '(none)' : String(level)
+    const byTime = counts.get(name) ?? new Map<number, number>()
+    byTime.set(t, (byTime.get(t) ?? 0) + n)
+    counts.set(name, byTime)
+    total += n
+    // Data outside the range (an open end, or all time): widen to show it.
+    low = Math.min(low, t)
+    high = Math.max(high, t + width)
+  }
+  const times: number[] = []
+  for (let t = low; t < high; t += width) times.push(t)
+  const known = levelOrder.filter((l) => counts.has(l))
+  const other = [...counts.keys()].filter((l) => !levelOrder.includes(l))
+  return {
+    times,
+    width,
+    total,
+    levels: [...known, ...other].map((level) => ({ level, counts: times.map((t) => counts.get(level)!.get(t) ?? 0) })),
+  }
+}
+
+/** Cumulative counts, bottom level first: the top of each level's bar. */
+export function stack(levels: Histogram['levels']) {
+  const sums: number[][] = []
+  levels.forEach(({ counts }, i) => sums.push(counts.map((n, j) => n + (i > 0 ? sums[i - 1][j] : 0))))
+  return sums
+}
+
+/**
+ * A dragged-over span (ms) as an absolute range, widened to whole seconds but never past the current bounds (edge
+ * buckets reach beyond them); null if nothing of it is inside them.
+ */
+export function zoomRange(fromMs: number, toMs: number, bounds: { from?: string; to?: string } = {}) {
+  const start = Math.floor(Math.min(fromMs, toMs) / second) * second
+  const end = Math.max(Math.ceil(Math.max(fromMs, toMs) / second) * second, start + second)
+  const from = Math.max(start, bounds.from ? Date.parse(bounds.from) : -Infinity)
+  const to = Math.min(end, bounds.to ? Date.parse(bounds.to) : Infinity)
+  return to > from ? { from: new Date(from).toISOString(), to: new Date(to).toISOString() } : null
+}
