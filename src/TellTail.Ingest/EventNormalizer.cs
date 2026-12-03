@@ -305,7 +305,8 @@ public static partial class EventNormalizer
             return number.GetRawText().StartsWith('-') ? double.MinValue : double.MaxValue;
         }
 
-        return IsLargeWhole(value) && !number.TryGetInt64(out _) && !number.TryGetUInt64(out _) ? value : null;
+        // Integer text is kept as written, in range or not.
+        return IsLargeWhole(value) && number.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') >= 0 ? value : null;
     }
 
     // Every double of 2^53 or more in size is a whole number; one inside the 64-bit integer range is written as that

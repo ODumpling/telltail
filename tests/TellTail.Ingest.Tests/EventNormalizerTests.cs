@@ -91,7 +91,7 @@ public sealed class EventNormalizerTests
         using var json = JsonDocument.Parse("""
             {"message":"x","big":1e400,"neg":-1E+999,"nested":{"a":[1,2e308,1.2345678901234567e17],"t":"Zürich <a&b>"},
              "ok":123456789012345678901234567890,"tiny":1e-400,"top":9223372036854775808.0,"low":-9.223372036854775808e18,
-             "small":1e15,"huge":1e20,"half":1.5,"exact":9007199254740993}
+             "small":1e15,"huge":1e20,"half":1.5,"exact":9007199254740993,"under":-9223372036854775809}
             """);
 
         var e = EventNormalizer.NormalizeJson(json.RootElement, IngestedAt);
@@ -99,9 +99,9 @@ public sealed class EventNormalizerTests
         Assert.Equal(
             [
                 "1.7976931348623157E+308", "-1.7976931348623157E+308", """{"a":[1,1.7976931348623157E+308,123456789012345664],"t":"Zürich <a&b>"}""",
-                "123456789012345678901234567890", "1e-400", "9223372036854775808", "-9223372036854775808", "1e15", "1e20", "1.5", "9007199254740993",
+                "123456789012345678901234567890", "1e-400", "9223372036854775808", "-9223372036854775808", "1e15", "1e20", "1.5", "9007199254740993", "-9223372036854775809",
             ],
-            new[] { "big", "neg", "nested", "ok", "tiny", "top", "low", "small", "huge", "half", "exact" }.Select(name => e.Attributes[name].GetRawText()));
+            new[] { "big", "neg", "nested", "ok", "tiny", "top", "low", "small", "huge", "half", "exact", "under" }.Select(name => e.Attributes[name].GetRawText()));
     }
 
     [Theory]
