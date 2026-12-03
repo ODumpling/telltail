@@ -15,14 +15,17 @@ export class NotFoundError extends Error {}
 /** Sent with every state-changing request; the server rejects cookie requests without it (CSRF). */
 const csrfHeaders = { 'X-TellTail-Csrf': '1' }
 
-async function getJson<T>(path: string): Promise<T> {
+/** GET returning the response body as text; throws the typed errors below for failures. */
+async function getText(path: string): Promise<string> {
   const response = await fetch(path, { headers: { Accept: 'application/json' } })
   if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
   if (response.status === 404) throw new NotFoundError(`${path} failed: 404`)
   if (!response.ok) throw new Error(`${path} failed: ${response.status}`)
-  return (await response.json()) as T
+  return await response.text()
 }
+
+const getJson = async <T,>(path: string): Promise<T> => JSON.parse(await getText(path)) as T
 
 export type Role = 'Admin' | 'Editor' | 'Viewer'
 
@@ -165,6 +168,20 @@ export const eventsInfiniteQuery = ({ filter = '', range = {} }: { filter?: stri
       last.next ? { filter, from: last.from, to: last.to, after: last.next } : undefined,
     staleTime: Infinity,
     gcTime: 0,
+  })
+
+/** An event plus the server's JSON for it: copied as is, since parsing rounds integers beyond 2^53. */
+export type EventDetail = { event: LogEvent; json?: string }
+
+/** One event by id (hot or sealed); fails with {@link NotFoundError} when it isn't stored (or was deleted). */
+export const eventQuery = (id: string) =>
+  queryOptions({
+    queryKey: ['event', id],
+    queryFn: async (): Promise<EventDetail> => {
+      const json = await getText(`/api/events/${encodeURIComponent(id)}`)
+      return { event: JSON.parse(json) as LogEvent, json }
+    },
+    staleTime: Infinity,
   })
 
 export type ColumnType = 'time' | 'string' | 'number' | 'json'

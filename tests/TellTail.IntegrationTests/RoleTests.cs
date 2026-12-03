@@ -36,6 +36,7 @@ public sealed class RoleTests : IAsyncDisposable
     {
         // method, path, anonymous, Viewer, Editor, Admin
         { "GET", "/api/events", 401, 200, 200, 200 },
+        { "GET", "/api/events/0193a5c2-7d1e-7c3a-8f00-123456789abc", 401, 404, 404, 404 },
         { "POST", "/api/query", 401, 200, 200, 200 },
         { "GET", "/api/admin/storage", 401, 200, 200, 200 },
         { "GET", "/api/apikeys", 401, 403, 403, 200 },

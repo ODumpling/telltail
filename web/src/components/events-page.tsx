@@ -7,12 +7,14 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { AggregateResults } from '@/components/aggregate-results'
+import { EventDetails } from '@/components/event-details'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, type LogEvent } from '@/lib/api'
+import { appendFilter } from '@/lib/property-filter'
 import type { TimeRange } from '@/lib/time-range'
 
 export function EventsPage() {
-  const { filter = '', range: preset, from, to } = useSearch({ from: '/events' })
+  const { filter = '', event: openId, range: preset, from, to } = useSearch({ from: '/events' })
   const range = useMemo<TimeRange>(
     () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
@@ -42,7 +44,11 @@ export function EventsPage() {
   }
 
   const applyRange = (next: TimeRange) =>
-    void navigate({ search: (prev) => ({ filter: prev.filter, range: next.range, from: next.from, to: next.to }) })
+    void navigate({
+      search: (prev) => ({ filter: prev.filter, event: prev.event, range: next.range, from: next.from, to: next.to }),
+    })
+
+  const openEvent = (id: string | undefined) => void navigate({ search: (prev) => ({ ...prev, event: id }) })
 
   return (
     <div className="flex h-svh flex-col gap-4 p-6">
@@ -73,45 +79,60 @@ export function EventsPage() {
       </div>
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
       <FilterForm key={filter} filter={filter} error={filterError} onApply={applyFilter} />
-      {aggregate ? (
-        results.isPending ? (
-          <p className="text-sm text-muted-foreground">Running query…</p>
-        ) : filterError ? null : results.isError ? (
-          <p role="alert" className="text-sm text-destructive">
-            Couldn’t run the query. Check that the server is running, then refresh.
-          </p>
-        ) : (
-          <AggregateResults result={results.data} />
-        )
-      ) : isPending ? (
-        <p className="text-sm text-muted-foreground">Loading events…</p>
-      ) : filterError ? null : isError && events.length === 0 ? (
-        <p role="alert" className="text-sm text-destructive">
-          Couldn’t load events. Check that the server is running, then refresh.
-        </p>
-      ) : events.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          {filter && (preset || from || to) ? (
-            'No events match this filter in this time range.'
-          ) : filter ? (
-            'No events match this filter.'
-          ) : narrowed ? (
-            'No events in this time range.'
+      <div className="flex min-h-0 flex-1 gap-4">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {aggregate ? (
+            results.isPending ? (
+              <p className="text-sm text-muted-foreground">Running query…</p>
+            ) : filterError ? null : results.isError ? (
+              <p role="alert" className="text-sm text-destructive">
+                Couldn’t run the query. Check that the server is running, then refresh.
+              </p>
+            ) : (
+              <AggregateResults result={results.data} />
+            )
+          ) : isPending ? (
+            <p className="text-sm text-muted-foreground">Loading events…</p>
+          ) : filterError ? null : isError && events.length === 0 ? (
+            <p role="alert" className="text-sm text-destructive">
+              Couldn’t load events. Check that the server is running, then refresh.
+            </p>
+          ) : events.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              {filter && (preset || from || to) ? (
+                'No events match this filter in this time range.'
+              ) : filter ? (
+                'No events match this filter.'
+              ) : narrowed ? (
+                'No events in this time range.'
+              ) : (
+                <>
+                  No events yet. Send some with <code className="font-mono">POST /api/ingest/json</code>.
+                </>
+              )}
+            </p>
           ) : (
-            <>
-              No events yet. Send some with <code className="font-mono">POST /api/ingest/json</code>.
-            </>
+            <EventList
+              events={events}
+              hasNextPage={hasNextPage}
+              isFetchingNextPage={isFetchingNextPage}
+              nextPageFailed={isError}
+              fetchNextPage={() => void fetchNextPage()}
+              openId={openId}
+              onOpen={openEvent}
+            />
           )}
-        </p>
-      ) : (
-        <EventList
-          events={events}
-          hasNextPage={hasNextPage}
-          isFetchingNextPage={isFetchingNextPage}
-          nextPageFailed={isError}
-          fetchNextPage={() => void fetchNextPage()}
-        />
-      )}
+        </div>
+        {!aggregate && openId && (
+          <EventDetails
+            key={openId}
+            id={openId}
+            placeholder={events.find((e) => e.id === openId)}
+            onFilter={(clause) => applyFilter(appendFilter(filter, clause))}
+            onClose={() => openEvent(undefined)}
+          />
+        )}
+      </div>
     </div>
   )
 }
@@ -189,12 +210,16 @@ function EventList({
   isFetchingNextPage,
   nextPageFailed,
   fetchNextPage,
+  openId,
+  onOpen,
 }: {
   events: LogEvent[]
   hasNextPage: boolean
   isFetchingNextPage: boolean
   nextPageFailed: boolean
   fetchNextPage: () => void
+  openId: string | undefined
+  onOpen: (id: string) => void
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const footer = hasNextPage || nextPageFailed
@@ -235,7 +260,14 @@ function EventList({
             const style: CSSProperties = { height: item.size, transform: `translateY(${item.start}px)` }
             const event = events[item.index]
             return event ? (
-              <EventRow key={event.id} event={event} rowIndex={item.index + 2} style={style} />
+              <EventRow
+                key={event.id}
+                event={event}
+                rowIndex={item.index + 2}
+                style={style}
+                open={event.id === openId}
+                onOpen={onOpen}
+              />
             ) : (
               <div key="footer" role="row" style={style} className="absolute inset-x-0 top-0 flex items-center px-3">
                 <div role="cell" className="text-muted-foreground">
@@ -259,13 +291,27 @@ function EventList({
   )
 }
 
-function EventRow({ event, rowIndex, style }: { event: LogEvent; rowIndex: number; style: CSSProperties }) {
+function EventRow({
+  event,
+  rowIndex,
+  style,
+  open,
+  onOpen,
+}: {
+  event: LogEvent
+  rowIndex: number
+  style: CSSProperties
+  open: boolean
+  onOpen: (id: string) => void
+}) {
   return (
+    // The message is the keyboard target (a button); clicking anywhere on the row opens the event too.
     <div
       role="row"
       aria-rowindex={rowIndex}
       style={style}
-      className={`${columns} absolute inset-x-0 top-0 border-b hover:bg-muted/50`}
+      onClick={() => onOpen(event.id)}
+      className={`${columns} absolute inset-x-0 top-0 cursor-pointer border-b hover:bg-muted/50 ${open ? 'bg-muted' : ''}`}
     >
       <div role="cell" className="font-mono text-xs text-muted-foreground tabular-nums">
         <time dateTime={event.timestamp} title={event.timestamp}>
@@ -276,8 +322,15 @@ function EventRow({ event, rowIndex, style }: { event: LogEvent; rowIndex: numbe
         <LevelBadge level={event.level} />
       </div>
       {/* whitespace-pre keeps alignment padding; rows are fixed-height, so only the first line shows. */}
-      <div role="cell" className="overflow-hidden text-ellipsis whitespace-pre" title={event.message}>
-        {firstLine(event.message)}
+      <div role="cell" className="min-w-0">
+        <button
+          type="button"
+          aria-expanded={open}
+          className="w-full overflow-hidden text-left text-ellipsis whitespace-pre rounded-sm outline-ring focus-visible:outline-2"
+          title={event.message}
+        >
+          {firstLine(event.message)}
+        </button>
       </div>
     </div>
   )

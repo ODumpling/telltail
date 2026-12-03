@@ -11,6 +11,7 @@ public static class EventEndpoints
     {
         api.MapPost("/ingest/json", IngestJson).WithName("IngestJson").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy);
+        api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy);
         return api;
     }
 
@@ -88,6 +89,25 @@ public static class EventEndpoints
         var events = await query.SearchAsync(search, cancellationToken);
         var next = events.Count == search.Limit ? EventCursor.From(events[^1]).ToString() : null;
         return TypedResults.Ok(new EventPage(events, next));
+    }
+
+    /// <summary>One event by id, hot or sealed. 400 if the id isn't a UUID, 404 if no such event is stored.</summary>
+    private static async Task<IResult> Get(string id, IEventQuery query, CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(id, out var guid))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["id"] = ["An event id is a UUID."] });
+        }
+
+        // The same search path as the list, so hot rows and every segment are covered (segment stats prune by id).
+        var span = new TextSpan(0, 0);
+        var search = new EventSearch
+        {
+            Limit = 1,
+            Filter = new Comparison(new BuiltInProperty(BuiltIn.Id, span), ComparisonOperator.Equal, new UuidLiteral(guid, span), span),
+        };
+        var events = await query.SearchAsync(search, cancellationToken);
+        return events.Count == 0 ? TypedResults.NotFound() : TypedResults.Ok(events[0]);
     }
 
     public sealed record IngestResult(int Ingested);
