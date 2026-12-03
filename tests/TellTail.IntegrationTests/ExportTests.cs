@@ -88,7 +88,7 @@ public sealed class ExportTests : IAsyncDisposable
     [InlineData("@SUM(A1)")]
     [InlineData("\tx")]
     [InlineData("\rx")]
-    [InlineData("\n=1")]
+    [InlineData("\nx")]
     [InlineData("\uFF1D1+1")]
     [InlineData("\uFF0B1")]
     [InlineData("\uFF0D1")]
@@ -114,8 +114,13 @@ public sealed class ExportTests : IAsyncDisposable
         Assert.Equal("'" + message, cells[2]);
     }
 
-    [Fact]
-    public void Csv_defuses_formula_starts_after_a_semicolon()
+    [Theory]
+    [InlineData("a;=cmd|' /C calc'!A0;b;\uFF20x")]
+    [InlineData("x\n=HYPERLINK(\"http://evil\")")]
+    [InlineData("x\r\n+1;-2")]
+    [InlineData("a,b;\"=1")]
+    [InlineData("a;\"\"@SUM(A1)")]
+    public void Csv_has_no_formula_cell_when_read_with_semicolons(string message)
     {
         var output = new System.Buffers.ArrayBufferWriter<byte>();
         using (var writer = new TellTail.Server.EventExportWriter(TellTail.Server.ExportFormat.Csv, output))
@@ -127,15 +132,16 @@ public sealed class ExportTests : IAsyncDisposable
                 IngestedAt = DateTimeOffset.UnixEpoch,
                 Level = "Information",
                 MessageTemplate = "t",
-                Message = "a;=cmd|' /C calc'!A0;b;\uFF20x",
+                Message = message,
                 TemplateHash = 0,
             });
         }
 
-        var line = Encoding.UTF8.GetString(output.WrittenSpan);
-        Assert.Equal("a;'=cmd|' /C calc'!A0;b;'\uFF20x", ParseCsv(line)[0][2]);
-        // Split on ';' as such a spreadsheet would: no piece starts a formula.
-        Assert.DoesNotContain(line.Split(';').Skip(1), piece => TellTail.Server.EventExportWriter.FormulaStart.Contains(piece[0]));
+        var text = Encoding.UTF8.GetString(output.WrittenSpan);
+        // Read as a ';'-separated spreadsheet would: no cell starts a formula.
+        var cells = ParseCsv(text, ';').SelectMany(r => r).Where(c => c.Length > 0).ToList();
+        Assert.True(cells.Count > 1, "the value should split");
+        Assert.DoesNotContain(cells, c => TellTail.Server.EventExportWriter.FormulaStart.Contains(c[0]));
     }
 
     [Fact]
@@ -280,13 +286,17 @@ public sealed class ExportTests : IAsyncDisposable
         return [.. text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => (string)JsonNode.Parse(line)!["@m"]!)];
     }
 
-    /// <summary>RFC 4180, CRLF rows.</summary>
-    private static List<string[]> ParseCsv(string text)
+    /// <summary>
+    /// Splits CSV as a spreadsheet does: a quote only opens a field at its start (<c>""</c> inside is a quote), and a line
+    /// feed outside quotes ends the row (a CR before it dropped). On the exporter's comma output this is RFC 4180.
+    /// </summary>
+    private static List<string[]> ParseCsv(string text, char delimiter = ',')
     {
         var rows = new List<string[]>();
         var row = new List<string>();
         var cell = new StringBuilder();
         var quoted = false;
+        var fieldStart = true;
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];
@@ -305,32 +315,47 @@ public sealed class ExportTests : IAsyncDisposable
                 {
                     cell.Append(c);
                 }
+
+                continue;
             }
-            else if (c == '"')
+
+            if (c == '"' && fieldStart)
             {
                 quoted = true;
+                fieldStart = false;
             }
-            else if (c == ',')
+            else if (c == delimiter)
             {
                 row.Add(cell.ToString());
                 cell.Clear();
+                fieldStart = true;
             }
-            else if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+            else if (c == '\n')
             {
+                if (cell.Length > 0 && cell[^1] == '\r')
+                {
+                    cell.Length--;
+                }
+
                 row.Add(cell.ToString());
                 cell.Clear();
                 rows.Add([.. row]);
                 row.Clear();
-                i++;
+                fieldStart = true;
             }
             else
             {
                 cell.Append(c);
+                fieldStart = false;
             }
         }
 
-        Assert.Empty(row);
-        Assert.Equal(0, cell.Length);
+        if (row.Count > 0 || cell.Length > 0)
+        {
+            row.Add(cell.ToString());
+            rows.Add([.. row]);
+        }
+
         return rows;
     }
 

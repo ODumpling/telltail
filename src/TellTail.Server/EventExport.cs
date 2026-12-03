@@ -21,7 +21,7 @@ public enum ExportFormat
 /// <list type="bullet">
 /// <item><b>csv</b>: RFC 4180 with a header row; <c>properties</c> and <c>resource</c> are JSON objects. A cell that
 /// starts with <c>= + - @</c> (or their full-width forms), a tab, carriage return or line feed gets a leading <c>'</c>,
-/// as does such a start after a <c>;</c> inside a value, so spreadsheets don't run it as a formula.</item>
+/// as does such a start after a <c>;</c> or line break inside a value, so spreadsheets don't run it as a formula.</item>
 /// <item><b>json</b>: one array of events, each as <c>GET /api/events</c> returns it.</item>
 /// <item><b>clef</b>: newline-delimited CLEF (<c>@t @mt @m @l @x @i @tr @sp</c> plus the properties, a leading <c>@</c>
 /// escaped as <c>@@</c>); <c>Service</c>, <c>Environment</c> and <c>Resource</c> are added as properties unless one
@@ -124,8 +124,9 @@ public sealed partial class EventExportWriter : IDisposable
 
     public void Dispose() => _json.Dispose();
 
-    [GeneratedRegex(";(?=[=+\\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20])")]
-    private static partial Regex FormulaAfterSemicolon();
+    // A ';', CR or LF, any quotes, then a formula start (CR/LF themselves left out so a CRLF pair isn't split).
+    [GeneratedRegex("([;\r\n]\"*)(?=[=+\\-@\t\uFF1D\uFF0B\uFF0D\uFF20])")]
+    private static partial Regex FormulaAfterBreak();
 
     private void WriteCsv(LogEvent e)
     {
@@ -157,10 +158,11 @@ public sealed partial class EventExportWriter : IDisposable
         }
 
         var guarded = FormulaStart.Contains(value[0]);
-        if (value.Contains(';', StringComparison.Ordinal))
+        if (value.AsSpan().IndexOfAny(";\r\n") >= 0)
         {
-            // Excel in locales whose list separator is ';' splits there, so a formula start after one is a cell start too.
-            value = FormulaAfterSemicolon().Replace(value, ";'");
+            // Excel in locales whose list separator is ';' splits lines there and, as quotes only count at a field's
+            // start, at line breaks inside values too: a formula start after one would start a cell.
+            value = FormulaAfterBreak().Replace(value, "$1'");
         }
 
         if (guarded || value.AsSpan().IndexOfAny(",\"\r\n") >= 0)

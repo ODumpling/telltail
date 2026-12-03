@@ -30,7 +30,7 @@ export function exportFileName(base: string, extension: string, now = new Date()
 
 /**
  * One RFC 4180 cell. As in the server's event CSV, a value starting with `= + - @` (or their full-width forms), a tab,
- * carriage return or line feed (also after a `;` inside the value) gets a
+ * carriage return or line feed (also after a `;` or line break inside the value) gets a
  * leading `'` so spreadsheets don't run it as a formula; numbers are written as they are.
  */
 export function csvCell(value: unknown): string {
@@ -39,8 +39,9 @@ export function csvCell(value: unknown): string {
   let text = typeof value === 'string' ? value : JSON.stringify(value)
   const guarded = /^[=+\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20]/.test(text)
   if (guarded) text = `'${text}`
-  // Excel in locales whose list separator is ';' splits there, so a formula start after one is a cell start too.
-  text = text.replace(/;(?=[=+\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20])/g, ";'")
+  // Excel in locales whose list separator is ';' splits lines there and, as quotes only count at a field's start, at
+  // line breaks inside values too: a formula start after one (past any quotes) would start a cell.
+  text = text.replace(/([;\r\n]"*)(?=[=+\-@\t\uFF1D\uFF0B\uFF0D\uFF20])/g, "$1'")
   return guarded || /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
 }
 
