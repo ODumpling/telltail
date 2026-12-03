@@ -76,7 +76,7 @@ For gRPC use the `otlp` exporter with `endpoint: telltail:4317` and `tls: { inse
 | OTLP | TellTail |
 | --- | --- |
 | Severity number (else severity text) | `@Level`: TRACE → `Verbose`, DEBUG → `Debug`, INFO → `Information`, WARN → `Warning`, ERROR → `Error`, FATAL → `Fatal` |
-| Body | `@Message`. A string body is also the template, rendered with the attributes; a .NET `{OriginalFormat}` attribute, when present, is the template |
+| Body | `@Message`. A string body is also the template, rendered with the attributes; a .NET `{OriginalFormat}` attribute or, failing that, a `message_template.text` attribute, when present, is the template |
 | Time | `@Timestamp`; falls back to observed time, then the time received |
 | Attributes | Properties |
 | `exception.stacktrace` attribute | `@Exception` |

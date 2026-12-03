@@ -22,6 +22,9 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:Seal:Interval` | `00:15:00` | Seal the hot table into a Parquet segment once its oldest unsealed row has waited this long (embedded store) |
 | `Storage:Seal:MaxRows` | `1000000` | ... or once the hot table holds this many rows |
 | `Storage:Retention:Interval` | `01:00:00` | Time between [retention](/operations/retention) passes (one also runs at startup) |
+| `Storage:Compaction:Enabled` | `true` | Merge small segments of a finished UTC hour, then of a finished UTC day, in the background (embedded store; leader node only in scaled mode) |
+| `Storage:Compaction:Interval` | `00:10:00` | Time between compaction passes (one also runs at startup) |
+| `Storage:Compaction:MaxRows` | `10000000` | A merged segment holds at most this many rows; segments with half as many are left as they are |
 | `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection, e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
 
 ## Metadata

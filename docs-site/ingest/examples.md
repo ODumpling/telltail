@@ -57,7 +57,7 @@ Log.Information("Order {OrderId} shipped", 42);
 Log.CloseAndFlush();
 ```
 
-Like the .NET exporter, the sink defaults to gRPC: set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` for port 5341. Serilog sends the template in a `message_template.text` attribute, which TellTail keeps as an ordinary property; `@MessageTemplate` is the rendered message.
+Like the .NET exporter, the sink defaults to gRPC: set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` for port 5341. Serilog sends the template in a `message_template.text` attribute; TellTail uses it as the event's `@MessageTemplate` and keeps the rendered text as `@Message`.
 
 ## Node.js
 
