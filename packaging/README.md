@@ -62,3 +62,15 @@ Optional. Register TellTail at your provider (Keycloak, Entra ID, Okta, Google, 
 | `Auth__Oidc__Scope` | Default `openid profile email` |
 
 A first OIDC sign-in whose **verified** email equals a local user's email or user name signs in as that user (create `alice@example.com` in Settings › Users to pre-assign a role). Password sign-in keeps working. Finish setup (the first admin) before using OIDC. Behind a TLS-terminating proxy set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` so the redirect URI uses `https`.
+
+## PostgreSQL metadata
+
+Optional. Users, API keys, settings, alerts, dashboards and the audit log live in `telltail.db` (SQLite) in the data folder by default; events always stay in the data folder. To keep metadata in PostgreSQL instead, set `Metadata__Provider=Postgres` and `Metadata__ConnectionString=Host=db;Database=telltail;Username=telltail;Password=...` (the schema is created on start).
+
+To move existing metadata, stop the service and copy it (ids kept; refuses a database that already has metadata unless `--overwrite`):
+
+```sh
+sudo -u telltail env Storage__DataPath=/var/lib/telltail Metadata__ConnectionString='Host=db;...' /opt/telltail/TellTail.Server migrate metadata --to postgres
+```
+
+(`--connection '<connection string>'` works too, but puts the password in your shell history.) Then set both settings above and start the service.
