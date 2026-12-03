@@ -1,1 +1,27 @@
 /docs/
+
+# .NET
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+
+# Web
+node_modules/
+web/dist/
+*.local
+*.tsbuildinfo
+
+# Web build output hosted by the server
+src/TellTail.Server/wwwroot/
+
+# Local data
+data/
+.data/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
