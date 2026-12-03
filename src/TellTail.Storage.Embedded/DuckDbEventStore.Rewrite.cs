@@ -301,9 +301,11 @@ public sealed partial class DuckDbEventStore
         {
             var defaultAge = signal == SpanSignal ? policy.Spans : policy.Events;
             var rules = signal == SpanSignal ? [] : policy.EventRules;
-            if (defaultAge is null && rules.Count == 0)
+            if (rules.Count == 0)
             {
-                return null;
+                return defaultAge is { } only
+                    ? new Expiry($"{signal.Time} < $expire_cutoff", [new SqlParameter("expire_cutoff", now - only)])
+                    : null;
             }
 
             var parameters = new List<SqlParameter>();

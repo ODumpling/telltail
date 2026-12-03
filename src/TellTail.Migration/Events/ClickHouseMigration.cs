@@ -270,17 +270,30 @@ public sealed class ClickHouseMigration : IDisposable
 
     private async Task<int> CopyAsync(IReadOnlyList<string> paths, IProgress<EventMigrationProgress>? progress, CancellationToken cancellationToken)
     {
+        var copied = 0;
         for (var i = 0; i < paths.Count; i++)
         {
             var path = paths[i];
             var signal = Signals.Single(s => path.StartsWith(s.Folder + "/", StringComparison.Ordinal));
-            var checkpoint = await CopySegmentAsync(signal, path, cancellationToken);
+            SegmentCheckpoint checkpoint;
+            try
+            {
+                checkpoint = await CopySegmentAsync(signal, path, cancellationToken);
+            }
+            catch (IOException) when (!File.Exists(Path.Combine(_dataPath, path)))
+            {
+                // Deleted while listed: by retention, or replaced by a rewrite the server committed just before the
+                // migration started (its rows are in the replacement, copied later). Its staging table is dropped at cutover.
+                continue;
+            }
+
+            copied++;
             _state = _state with { Copied = new Dictionary<string, SegmentCheckpoint>(_state.Copied) { [path] = checkpoint } };
             _state.Write(_dataPath);
             progress?.Report(new EventMigrationProgress(signal.Name, path, i + 1, paths.Count, checkpoint.Rows, checkpoint.Inserted));
         }
 
-        return paths.Count;
+        return copied;
     }
 
     /// <summary>

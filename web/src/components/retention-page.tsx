@@ -31,8 +31,11 @@ export function RetentionPage() {
         </h2>
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
           Data older than this is deleted. Disk space is freed a whole segment at a time, once its newest event is past
-          the limit, so some older events stay a little longer; small segments are merged hourly, then daily, dropping
-          expired events on the way. Retention runs every hour.
+          the limit, so some older events stay a little longer
+          {data?.eventRulesSupported
+            ? '; small segments are merged hourly, then daily, dropping expired events on the way'
+            : ''}
+          . Retention runs every hour.
         </p>
       </div>
 

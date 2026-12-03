@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
+using TellTail.Core.Traces;
 using TellTail.Query;
 using TellTail.Storage.Embedded;
 
@@ -263,6 +264,33 @@ public sealed class CompactionTests : IDisposable
     }
 
     [Fact]
+    public async Task Compaction_drops_rows_past_the_plain_events_and_spans_ages()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var old = Day(-40).AddHours(12);
+        var recent = Day(-20).AddHours(12);
+
+        // Each segment holds one expired and one kept row (so whole-segment retention can't touch it); both pairs end
+        // on the same finished day, so they merge.
+        for (var i = 0; i < 2; i++)
+        {
+            await store.AppendAsync([Event(old.AddMinutes(i), LogLevels.Information), Event(recent.AddMinutes(i), LogLevels.Information)], Ct);
+            await store.SealAsync(Ct);
+            await store.AppendAsync([Span($"old{i}", old.AddMinutes(i)), Span($"new{i}", recent.AddMinutes(i))], Ct);
+            await store.SealSpansAsync(Ct);
+        }
+
+        var result = await store.CompactAsync(new RetentionPolicy(TimeSpan.FromDays(30), TimeSpan.FromDays(30)), Now, MaxRows, Ct);
+
+        Assert.Equal((4, 2, 4L), (result.SegmentsMerged, result.SegmentsWritten, result.RowsDropped));
+        var events = await store.SearchAsync(new EventSearch { Limit = 100 }, Ct);
+        Assert.All(events, e => Assert.True(e.Timestamp >= recent));
+        Assert.Equal(2, events.Count);
+        var spans = Assert.Single(await store.ListSpanSegmentsAsync(Ct));
+        Assert.Equal((2L, recent), (spans.Rows, spans.MinTimestamp));
+    }
+
+    [Fact]
     public async Task Rewrites_wait_while_not_allowed_but_whole_expired_segments_still_go()
     {
         using var store = DuckDbEventStore.Open(_dataPath);
@@ -340,6 +368,18 @@ public sealed class CompactionTests : IDisposable
         await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Event(start.AddSeconds(i), LogLevels.Information, group))], Ct);
         await store.SealAsync(Ct);
     }
+
+    private static Span Span(string spanId, DateTimeOffset start) => new()
+    {
+        TraceId = "4bf92f3577b34da6a3ce929d0e0e4736",
+        SpanId = spanId,
+        Name = "op",
+        Kind = SpanKinds.Server,
+        Start = start,
+        DurationNs = 1_000,
+        Status = SpanStatuses.Ok,
+        IngestedAt = Now,
+    };
 
     private static LogEvent Event(DateTimeOffset timestamp, string level, string service = "svc") => new()
     {

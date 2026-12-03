@@ -102,6 +102,12 @@ public static class RetentionEndpoints
 
         for (var i = 0; i < rules.Count; i++)
         {
+            if (rules[i] is null)
+            {
+                errors[$"eventRules[{i}]"] = ["Enter a filter and a number of days."];
+                continue;
+            }
+
             var filter = rules[i].Filter?.Trim() ?? "";
             if (filter.Length == 0 || filter.Length > EventRetentionRule.MaxFilterLength)
             {
