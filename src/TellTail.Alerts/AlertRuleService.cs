@@ -87,7 +87,6 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         // that channel. The others keep their state.
         rule.UpdatedAt = time.GetUtcNow();
         rule.LastEvaluatedAt = null;
-        rule.NotificationError = AlertEvaluator.DescribeErrors(rule);
         return await SaveAsync(rule, cancellationToken);
     }
 

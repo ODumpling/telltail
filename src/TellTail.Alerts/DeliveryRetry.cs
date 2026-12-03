@@ -1,6 +1,10 @@
 namespace TellTail.Alerts;
 
-/// <summary>Runs delivery attempts with exponential backoff until one succeeds, fails for good, or attempts run out.</summary>
+/// <summary>
+/// Runs delivery attempts with exponential backoff until one succeeds, fails for good, or attempts run out.
+/// Cancellation stops the waits between attempts, not an attempt in progress (it has its own timeout): a receiver
+/// that has the notification gets to say so, or a stopping server would leave it to be sent again.
+/// </summary>
 public static class DeliveryRetry
 {
     /// <param name="attempt">Returns null when delivered, else the error and whether it is worth retrying.</param>
@@ -33,7 +37,7 @@ public static class DeliveryRetry
             }
 
             bool retry;
-            (error, retry) = await attempt(cancellationToken);
+            (error, retry) = await attempt(CancellationToken.None);
             if (error is null)
             {
                 return new DeliveryResult(n, null);

@@ -80,6 +80,32 @@ public sealed class AlertDeliveryTests
     }
 
     [Fact]
+    public async Task A_webhook_that_answers_after_the_scheduler_stops_counts_as_delivered()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await using var server = TellTailFactory.With(Settings());
+        var client = server.CreateAuthenticatedClient();
+        var hook = await AlertTests.CreateChannel(client, "Hook", "webhook", receiver.Url + "/hook");
+        var id = await CreateRule(client, hook);
+        await Errors(client, 4, T0.AddSeconds(-10));
+
+        // The receiver has the notification when the stop comes, and answers a moment later.
+        using var stop = new CancellationTokenSource();
+        receiver.OnDelivery = async _ =>
+        {
+            await stop.CancelAsync();
+            await Task.Delay(300, Ct);
+            return null;
+        };
+        var runner = server.Services.GetRequiredService<AlertRunner>();
+        Assert.True(await runner.EvaluateAsync(id, T0, stop.Token));
+        receiver.OnDelivery = null;
+
+        await runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Single(receiver.Deliveries);
+    }
+
+    [Fact]
     public async Task A_stopping_server_waits_for_running_evaluations_to_save_what_they_sent()
     {
         var dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
@@ -170,8 +196,8 @@ public sealed class AlertDeliveryTests
     [Theory]
     [InlineData("Errors in *checkout* and _cart_", @"Errors in \*checkout\* and \_cart\_")]
     [InlineData("a [link](https://x) ~~gone~~ `code` <b> back\\slash", @"a \[link\](https://x) \~\~gone\~\~ \`code\` \<b> back\\slash")]
-    [InlineData("# Not a heading", @"\# Not a heading")]
-    [InlineData("- not a list\n2. nor this\n  + nor this", "\\- not a list\n2\\. nor this\n  \\+ nor this")]
+    [InlineData("# Not a heading", "# Not a heading")]
+    [InlineData("- not a list\n2. nor this\r  + nor this", "\\- not a list\n2\\. nor this\r  \\+ nor this")]
     [InlineData("count(*) > 3 in 1m, 1.5 - 2 + #3", @"count(\*) > 3 in 1m, 1.5 - 2 + #3")]
     public void Teams_cards_escape_markdown_from_rules(string text, string escaped) =>
         Assert.Equal(escaped, TeamsNotifier.Escape(text));

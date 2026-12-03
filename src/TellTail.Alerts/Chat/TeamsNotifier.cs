@@ -86,7 +86,7 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
 
     /// <summary>
     /// <paramref name="text"/> as literal Adaptive Card markdown: a backslash before each character that can start
-    /// emphasis, code, a link or a tag, and before what would start a heading, quote or list at the start of a line.
+    /// emphasis, code, a link or a tag, and before what would start a list at the start of a line.
     /// </summary>
     public static string Escape(string text)
     {
@@ -112,7 +112,7 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
                     continue;
                 }
 
-                if (c is '#' or '>' || (c is '-' or '+' && SpaceOrEnd(text, i + 1)))
+                if (c is '-' or '+' && SpaceOrEnd(text, i + 1))
                 {
                     escaped.Append('\\').Append(c);
                     continue;
@@ -125,7 +125,7 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
             }
 
             escaped.Append(c);
-            lineStart |= c == '\n';
+            lineStart |= c is '\n' or '\r';
         }
 
         return escaped.ToString();

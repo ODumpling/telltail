@@ -193,7 +193,11 @@ public static class AlertEndpoints
     private static async Task<bool> IsEditor(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
 
-    private static AlertRuleDto ToDto(AlertRule rule, bool editor) => new(
+    private static AlertRuleDto ToDto(AlertRule rule, bool editor)
+    {
+        // From the channels' current errors: a channel's clears when it is pointed somewhere new.
+        var error = AlertEvaluator.DescribeErrors(rule);
+        return new(
         rule.Id,
         rule.Title,
         rule.Query,
@@ -211,9 +215,10 @@ public static class AlertEndpoints
             rule.LastError,
             rule.FiringSince,
             rule.LastNotifiedAt,
-            editor || rule.NotificationError is null ? rule.NotificationError : ViewerDeliveryError(rule)),
+            editor || error is null ? error : ViewerDeliveryError(rule)),
         rule.CreatedAt,
         rule.UpdatedAt);
+    }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
     internal const string DeliveryFailed = "Delivery failed.";

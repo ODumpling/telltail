@@ -42,6 +42,14 @@ public sealed partial class AlertRunner(
                 .ToList();
         }
 
+        foreach (var (id, task) in _running)
+        {
+            if (task.IsCompleted)
+            {
+                _running.TryRemove(id, out _);
+            }
+        }
+
         var started = 0;
         foreach (var (id, last, interval) in rules)
         {
@@ -94,7 +102,8 @@ public sealed partial class AlertRunner(
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
+        // One statement: each channel's settings and its delivery revision are read together.
+        var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).AsSingleQuery()
             .SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
         if (rule is null)
         {
@@ -151,14 +160,14 @@ public sealed partial class AlertRunner(
     private static async Task SaveAsync(MetadataDbContext db, int ruleId, IReadOnlyList<AlertHistoryEntry> entries, CancellationToken cancellationToken)
     {
         db.AlertHistory.AddRange(entries);
-        for (var attempt = 1; ; attempt++)
+        while (true)
         {
             try
             {
                 await db.SaveChangesAsync(cancellationToken);
                 break;
             }
-            catch (DbUpdateConcurrencyException ex) when (attempt < 10 && ex.Entries.All(e => e.Entity is AlertRuleChannel))
+            catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count > 0 && ex.Entries.All(e => e.Entity is AlertRuleChannel))
             {
                 // A channel was changed or taken off the rule while it was being notified: its new state wins.
                 foreach (var entry in ex.Entries)

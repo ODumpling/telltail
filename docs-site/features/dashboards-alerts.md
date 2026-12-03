@@ -54,7 +54,7 @@ A rule is **OK** or **Firing**. Each channel of a rule is tracked on its own: **
 - A delivery waiting to retry stops if the rule is muted or deleted, or the channel is changed or removed from the rule, before the next attempt.
 - A query that fails or times out (`Query:AlertTimeout`, default 10 s) records an error instead.
 
-Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, error and test, with the value and delivery result. State survives restarts. With several nodes, only one node evaluates rules at a time. A node that stops (or hands over leadership) first lets running evaluations save what they sent, so the next leader doesn't send it again. Delivery is at least once: a node that is killed, or stopped in the middle of a request, may leave a notification to be sent again.
+Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, error and test, with the value and delivery result. State survives restarts. With several nodes, only one node evaluates rules at a time. A node that stops (or hands over leadership) first lets running evaluations finish the delivery attempts in progress and save what they sent, so the next leader doesn't send it again. Delivery is at least once: a node that is killed may leave a notification to be sent again.
 
 **Test** sends a test notification to a rule's channels, or to one channel.
 
