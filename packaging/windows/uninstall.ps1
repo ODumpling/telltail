@@ -23,6 +23,14 @@ if ($service) {
     if ($dataSetting -and -not $PSBoundParameters.ContainsKey('DataDir')) { $DataDir = ($dataSetting -split '=', 2)[1] }
 
     Stop-Service -Name $name -Force
+    # Stop-Service can return before the process has exited: wait, or the app folder stays locked.
+    $exe = Join-Path $InstallDir 'TellTail.Server.exe'
+    $ids = @(Get-CimInstance Win32_Process -Filter "Name='TellTail.Server.exe'" |
+        Where-Object { $_.ProcessId -eq $service.ProcessId -or $_.ExecutablePath -eq $exe } | ForEach-Object ProcessId)
+    if ($ids) {
+        Wait-Process -Id $ids -Timeout 60 -ErrorAction SilentlyContinue
+        if (Get-Process -Id $ids -ErrorAction SilentlyContinue) { throw "TellTail.Server.exe ($ids) did not exit within 60 s of stopping the service" }
+    }
     $output = & sc.exe delete $name
     if ($LASTEXITCODE -ne 0) { throw "sc.exe delete $name failed ($LASTEXITCODE): $output" }
 }

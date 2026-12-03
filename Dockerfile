@@ -29,6 +29,8 @@ RUN dotnet publish src/TellTail.Server -c Release --no-restore -o /app \
 # 3. Runtime: glibc-based (not alpine) so native libs such as DuckDB load.
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
 WORKDIR /app
+# tini as PID 1: a process crash (runtime abort) cannot end PID 1 itself, so it would hang instead of exiting.
+RUN apt-get update && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/*
 COPY --from=server /app ./
 # Created before VOLUME so a fresh named volume inherits the non-root owner.
 RUN mkdir /data && chown $APP_UID:$APP_UID /data
@@ -38,4 +40,4 @@ ENV ASPNETCORE_HTTP_PORTS=80 \
 EXPOSE 80 4317
 # Non-root user shipped with the base image (uid 1654). Docker lets it bind port 80.
 USER $APP_UID
-ENTRYPOINT ["dotnet", "TellTail.Server.dll"]
+ENTRYPOINT ["tini", "--", "dotnet", "TellTail.Server.dll"]

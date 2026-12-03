@@ -108,9 +108,10 @@ public sealed class ClusterTests(ClusterFixture cluster) : IClassFixture<Cluster
             settings["Storage:ClickHouse:ConnectionString"] = "Host=localhost;Port=1";
         }
 
-        await using var factory = TellTailFactory.With(settings);
-        var error = Assert.Throws<InvalidOperationException>(() => factory.CreateClient());
-        Assert.Contains(expected, error.Message);
+        var (exitCode, output) = await StartupTests.RunServerAsync(settings);
+        Assert.Equal(1, exitCode);
+        Assert.Contains("InvalidOperationException: Cluster:Enabled needs a shared", output);
+        Assert.Contains(expected, output);
     }
 
     [Fact]

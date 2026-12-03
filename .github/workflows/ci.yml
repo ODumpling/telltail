@@ -112,6 +112,16 @@ jobs:
           curl -fsS http://localhost:5341/ | grep -q '<title>TellTail</title>'
           test "$(docker exec telltail id -u)" != 0
 
+      # A startup failure (here: metadata store unreachable) must exit 1 promptly, not crash or hang.
+      - name: Startup failure exits
+        run: |
+          docker run -d --name telltail-fail -e Metadata__Provider=Postgres \
+            -e 'Metadata__ConnectionString=Host=127.0.0.1;Port=1;Database=x;Username=x;Password=x' telltail:ci
+          code=$(timeout 30 docker wait telltail-fail) || true
+          docker logs telltail-fail 2>&1 | tail -5
+          docker rm -f telltail-fail
+          test "$code" = 1
+
       - name: Container logs
         if: failure()
         run: docker logs telltail

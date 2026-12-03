@@ -39,8 +39,6 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       automountServiceAccountToken: false
-      # The app is not PID 1, which ignores SIGABRT: a crash at startup (e.g. a store not up yet) would hang, not restart.
-      shareProcessNamespace: true
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:

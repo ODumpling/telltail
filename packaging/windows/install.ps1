@@ -54,7 +54,16 @@ if (($DataDir.TrimEnd('\') + '\').StartsWith($InstallDir.TrimEnd('\') + '\', [St
 }
 
 # Stop first so files are not replaced under a running process.
-if ($service) { Stop-Service -Name $name -Force }
+if ($service) {
+    Stop-Service -Name $name -Force
+    # Stop-Service can return before the process has exited (e.g. stopped while starting): wait, or files stay locked.
+    $ids = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" |
+        Where-Object { $_.ProcessId -eq $service.ProcessId -or $_.ExecutablePath -eq $exe } | ForEach-Object ProcessId)
+    if ($ids) {
+        Wait-Process -Id $ids -Timeout 60 -ErrorAction SilentlyContinue
+        if (Get-Process -Id $ids -ErrorAction SilentlyContinue) { throw "$exeName ($ids) did not exit within 60 s of stopping the service" }
+    }
+}
 
 if (Test-Path $InstallDir) { Remove-Item -Path $InstallDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
