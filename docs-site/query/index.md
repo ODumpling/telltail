@@ -40,12 +40,12 @@ The sidebar lists [signals](/features/live-tail-signals#signals): saved filters 
 
 **Export** downloads what the page shows:
 
-- **Events**: the events matching the query box, the selected signals and the time range, newest first, as **CSV**, **JSON** or **CLEF** (newline-delimited JSON). A relative range is fixed when the list loads, so the file has the same events as the list. An export holds at most `Query:MaxRows` events (default 10000): narrow the time range to reach older ones.
+- **Events**: the events matching the query box, the selected signals and the time range, newest first, as **CSV**, **JSON** or **CLEF** (newline-delimited JSON). A relative range (last hour, ...) is fixed when the list loads, so the file has the same events as the list; a range open to now takes events up to the moment you export. An export holds at most `Query:MaxRows` events (default 10000): narrow the time range to reach older ones.
 - **Aggregate results**: the result table as **CSV** or **JSON**, exactly as shown. Each [dashboard](/features/dashboards-alerts#dashboards) panel has the same download.
 
 | Format | Contents |
 | --- | --- |
-| CSV | A header row, then `timestamp, level, message, exception, service, environment, traceId, spanId, id, messageTemplate, properties, resource`; `properties` and `resource` are JSON objects. A value starting with `=`, `+`, `-`, `@` (or their full-width forms), a tab, a carriage return or a line feed gets a leading `'` so spreadsheets don't run it as a formula |
+| CSV | A header row, then `timestamp, level, message, exception, service, environment, traceId, spanId, id, messageTemplate, properties, resource`; `properties` and `resource` are JSON objects. A value starting with `=`, `+`, `-`, `@` (or their full-width forms), a tab, a carriage return or a line feed gets a leading `'`, and so does such a start after a `;` inside a value (spreadsheets in `;` locales split there), so spreadsheets don't run it as a formula |
 | JSON | One array of events, each as `GET /api/events` returns it |
 | CLEF | One JSON object per line: `@t`, `@mt`, `@m`, `@l`, `@x`, `@i`, `@tr`, `@sp` and the properties (a leading `@` doubled). `Service`, `Environment` and `Resource` are added as properties unless one already has that name. The file can be sent back to [`/ingest/clef`](/ingest/http#clef); those three then stay properties (CLEF has no fields for them) |
 

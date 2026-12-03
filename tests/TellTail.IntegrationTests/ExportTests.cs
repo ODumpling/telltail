@@ -115,6 +115,30 @@ public sealed class ExportTests : IAsyncDisposable
     }
 
     [Fact]
+    public void Csv_defuses_formula_starts_after_a_semicolon()
+    {
+        var output = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new TellTail.Server.EventExportWriter(TellTail.Server.ExportFormat.Csv, output))
+        {
+            writer.Write(new LogEvent
+            {
+                Id = Guid.CreateVersion7(),
+                Timestamp = DateTimeOffset.UnixEpoch,
+                IngestedAt = DateTimeOffset.UnixEpoch,
+                Level = "Information",
+                MessageTemplate = "t",
+                Message = "a;=cmd|' /C calc'!A0;b;\uFF20x",
+                TemplateHash = 0,
+            });
+        }
+
+        var line = Encoding.UTF8.GetString(output.WrittenSpan);
+        Assert.Equal("a;'=cmd|' /C calc'!A0;b;'\uFF20x", ParseCsv(line)[0][2]);
+        // Split on ';' as such a spreadsheet would: no piece starts a formula.
+        Assert.DoesNotContain(line.Split(';').Skip(1), piece => TellTail.Server.EventExportWriter.FormulaStart.Contains(piece[0]));
+    }
+
+    [Fact]
     public async Task Json_is_the_search_results_as_one_array()
     {
         var client = await SeededAsync(Sample);

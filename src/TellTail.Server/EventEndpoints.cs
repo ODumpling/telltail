@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
@@ -123,7 +124,8 @@ public static class EventEndpoints
         cancellationToken.ThrowIfCancellationRequested();
         var response = http.Response;
         response.ContentType = EventExportWriter.ContentType(exportFormat);
-        var name = $"telltail-events-{time.GetUtcNow():yyyyMMdd'T'HHmmss'Z'}.{EventExportWriter.Extension(exportFormat)}";
+        var stamp = time.GetUtcNow().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+        var name = $"telltail-events-{stamp}.{EventExportWriter.Extension(exportFormat)}";
         response.Headers.ContentDisposition = $"attachment; filename=\"{name}\"";
         response.Headers.CacheControl = "no-store";
         await response.StartAsync(CancellationToken.None);
@@ -160,9 +162,9 @@ public static class EventEndpoints
     }
 
     /// <summary>
-    /// The TQL <c>filter</c> ANDed with the saved <c>signals</c> (ids, <c>1,4</c>), or the 400 to return: an invalid
-    /// filter (with <c>position</c>/<c>length</c>) first, whatever the range (live mode relies on it), then a range
-    /// wider than <c>Query:MaxRange</c>, then bad signal ids.
+    /// The TQL <c>filter</c> ANDed with the saved <c>signals</c> (ids, <c>1,4</c>), or the 400 to return: malformed
+    /// signal ids, then an invalid filter (with <c>position</c>/<c>length</c>) whatever the range (live mode relies on
+    /// it), then a range wider than <c>Query:MaxRange</c>, then signals that can't be combined.
     /// </summary>
     private static async Task<(Predicate? Filter, IResult? Error)> ResolveFilterAsync(
         string? filter, string? signals, DateTimeOffset? from, DateTimeOffset? to, SignalService signalService,

@@ -8,6 +8,8 @@ describe('Export files', () => {
     expect(csvCell('a,b')).toBe('"a,b"')
     expect(csvCell('say "hi"\nbye')).toBe('"say ""hi""\nbye"')
     for (const formula of ['=1+1', '+1', '-1', '@SUM(A1)', '\tx', '\rx', '\n=1', '＝1+1', '＋1', '－1', '＠SUM(A1)']) expect(csvCell(formula)).toBe(`"'${formula}"`)
+    expect(csvCell('a;=cmd;b;-1')).toBe("a;'=cmd;b;'-1")
+    expect(csvCell('=x;+y')).toBe(`"'=x;'+y"`)
     expect(csvCell(-1.5)).toBe('-1.5')
     expect(csvCell(null)).toBe('')
     expect(csvCell(undefined)).toBe('')

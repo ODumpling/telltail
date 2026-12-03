@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using TellTail.Core.Events;
 
 namespace TellTail.Server;
@@ -19,14 +20,15 @@ public enum ExportFormat
 /// Writes events in an <see cref="ExportFormat"/>, one at a time, to a buffer the caller flushes between pages:
 /// <list type="bullet">
 /// <item><b>csv</b>: RFC 4180 with a header row; <c>properties</c> and <c>resource</c> are JSON objects. A cell that
-/// starts with <c>= + - @</c> (or their full-width forms), a tab, carriage return or line feed gets a leading <c>'</c>, so spreadsheets don't run it as a formula.</item>
+/// starts with <c>= + - @</c> (or their full-width forms), a tab, carriage return or line feed gets a leading <c>'</c>,
+/// as does such a start after a <c>;</c> inside a value, so spreadsheets don't run it as a formula.</item>
 /// <item><b>json</b>: one array of events, each as <c>GET /api/events</c> returns it.</item>
 /// <item><b>clef</b>: newline-delimited CLEF (<c>@t @mt @m @l @x @i @tr @sp</c> plus the properties, a leading <c>@</c>
 /// escaped as <c>@@</c>); <c>Service</c>, <c>Environment</c> and <c>Resource</c> are added as properties unless one
 /// has that name. Re-ingestible through <c>/ingest/clef</c>.</item>
 /// </list>
 /// </summary>
-public sealed class EventExportWriter : IDisposable
+public sealed partial class EventExportWriter : IDisposable
 {
     public static readonly string[] CsvColumns =
         ["timestamp", "level", "message", "exception", "service", "environment", "traceId", "spanId", "id", "messageTemplate", "properties", "resource"];
@@ -122,6 +124,9 @@ public sealed class EventExportWriter : IDisposable
 
     public void Dispose() => _json.Dispose();
 
+    [GeneratedRegex(";(?=[=+\\-@\t\r\n\uFF1D\uFF0B\uFF0D\uFF20])")]
+    private static partial Regex FormulaAfterSemicolon();
+
     private void WriteCsv(LogEvent e)
     {
         AppendCell(e.Timestamp.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
@@ -152,6 +157,12 @@ public sealed class EventExportWriter : IDisposable
         }
 
         var guarded = FormulaStart.Contains(value[0]);
+        if (value.Contains(';', StringComparison.Ordinal))
+        {
+            // Excel in locales whose list separator is ';' splits there, so a formula start after one is a cell start too.
+            value = FormulaAfterSemicolon().Replace(value, ";'");
+        }
+
         if (guarded || value.AsSpan().IndexOfAny(",\"\r\n") >= 0)
         {
             _line.Append('"');
