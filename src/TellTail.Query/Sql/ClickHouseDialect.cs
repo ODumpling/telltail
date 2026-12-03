@@ -43,8 +43,9 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string ContainsIgnoreCase(string expression, string text) => $"position({Lower(expression)}, {Lower(text)}) > 0";
 
-    // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on).
-    public string RegexPattern(string pattern) => "(?-s)" + pattern;
+    // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on). Repeated
+    // multi-byte characters are grouped to keep its substring prefilter from cutting them in half.
+    public string RegexPattern(string pattern) => "(?-s)" + TqlRegex.GroupRepeatedCharacters(pattern);
 
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 

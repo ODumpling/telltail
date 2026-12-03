@@ -377,6 +377,8 @@ public static class FilterCases
         { "s matches '^..$'", [] },
         { "@Message matches '[😀]'", ["r4"] },
         { @"@Message matches '[\x{1F600}-\x{1F64F}] x$'", ["r4"] },
+        { "@Message matches '^(?:GET|emoji) 😀? ?[/x]'", ["r1", "r4"] },
+        { "@Message matches '^GET ü{0,2}/api'", ["r1"] },
         { @"@Message matches '\d'", ["r1", "r6"] },
         { @"@Message matches '\p{Nd}'", ["r1", "r6", "r7"] },
         { @"@Message matches '\bword\b'", ["r7"] },

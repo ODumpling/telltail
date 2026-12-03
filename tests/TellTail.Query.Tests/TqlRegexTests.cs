@@ -102,6 +102,8 @@ public sealed class TqlRegexTests
     [InlineData("(a{100}){11}", "Nested repeats", 8, 4)]
     [InlineData("a{,2}", "Escape '{'", 1, 1)]
     [InlineData("a{x", "Escape '{'", 1, 1)]
+    [InlineData("a{02}", "Escape '{'", 1, 1)]
+    [InlineData("a{1,02}", "Escape '{'", 1, 1)]
     [InlineData("(a", "Missing ')'", 0, 1)]
     [InlineData("a)", "Unmatched ')'", 1, 1)]
     [InlineData("[a", "Missing ']'", 0, 1)]
@@ -132,6 +134,24 @@ public sealed class TqlRegexTests
     [InlineData(".{1000}")]
     [InlineData(@"(?i)[\w.-]+@[\w-]+\.[a-z]{2,}")]
     public void Accepts_patterns_up_to_the_limits(string pattern) => Assert.NotNull(TqlRegex.Compile(pattern));
+
+    [Theory]
+    [InlineData("hello😀?", "hello(?:😀)?")]
+    [InlineData("é{0,2}x*", "(?:é){0,2}x*")]
+    [InlineData("^(é?|[é]?)ü+$", "^((?:é)?|[é]?)(?:ü)+$")]
+    [InlineData("😀", "😀")]
+    public void Groups_repeated_non_ascii_characters_for_stores(string pattern, string expected) =>
+        Assert.Equal(expected, TqlRegex.GroupRepeatedCharacters(pattern));
+
+    [Fact]
+    public void Large_classes_compile_quickly()
+    {
+        var pattern = "[" + string.Concat(Enumerable.Repeat(@"\p{L}", 800)) + "]";
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Matches(TqlRegex.Compile(pattern), "é");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"took {watch.Elapsed}");
+    }
 
     [Fact]
     public void Size_estimate_rejects_classes_of_many_ranges_repeated_many_times()

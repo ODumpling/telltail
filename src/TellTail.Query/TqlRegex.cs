@@ -27,7 +27,8 @@ namespace TellTail.Query;
 /// </para>
 /// <para>
 /// Known differences: live tail's <c>\b</c>/<c>\B</c> also count non-ASCII letters and digits as word characters,
-/// and case folding and <c>\p{...}</c> follow .NET's Unicode version, which can be newer than the store's.
+/// and case folding and <c>\p{...}</c> follow each engine's Unicode tables (.NET's, and the RE2 builds of DuckDB and
+/// ClickHouse, differ in version), so newer or unusual characters can fold or classify differently.
 /// </para>
 /// </remarks>
 public static class TqlRegex
@@ -70,6 +71,25 @@ public static class TqlRegex
         return new Parser(pattern).Run();
     }
 
+    /// <summary>
+    /// <paramref name="pattern"/> (already checked) with each repeated non-ASCII character grouped: <c>😀?</c> becomes
+    /// <c>(?:😀)?</c>. Same matches; for ClickHouse, whose required-substring prefilter drops only the last byte of a
+    /// multi-byte character before <c>?</c>, <c>*</c> or <c>{</c>, and so misses values without it.
+    /// </summary>
+    public static string GroupRepeatedCharacters(string pattern)
+    {
+        ArgumentNullException.ThrowIfNull(pattern);
+        var parser = new Parser(pattern);
+        parser.Run();
+        var grouped = new StringBuilder(pattern);
+        foreach (var (start, end) in parser.WideRepeats.OrderByDescending(s => s.Start))
+        {
+            grouped.Insert(end, ')').Insert(start, "(?:");
+        }
+
+        return grouped.ToString();
+    }
+
     [Flags]
     private enum Flags
     {
@@ -86,6 +106,9 @@ public static class TqlRegex
     private sealed class Parser(string pattern)
     {
         private int _position;
+
+        /// <summary>Source spans of repeated non-ASCII literal characters (<c>😀?</c>), filled by <see cref="Run"/>.</summary>
+        public List<(int Start, int End)> WideRepeats { get; } = [];
 
         public string Run()
         {
@@ -126,6 +149,7 @@ public static class TqlRegex
             long size = 0, repeats = 1;
             var count = 0;
             Node? last = null;
+            (int Start, int End)? wide = null;
             while (_position < pattern.Length && Peek() is not ('|' or ')'))
             {
                 if (TryQuantifier(out var quantifier, out var count1, out var length))
@@ -147,6 +171,11 @@ public static class TqlRegex
                         throw Error("A repeat can't follow another repeat; wrap the first in (?:...).", _position, again);
                     }
 
+                    if (wide is { } span)
+                    {
+                        WideRepeats.Add(span);
+                    }
+
                     var nested = target.Repeats * Math.Max(count1, 1);
                     if (nested > MaxRepeat)
                     {
@@ -164,7 +193,9 @@ public static class TqlRegex
                     continue;
                 }
 
+                var atomStart = _position;
                 var node = Atom(ref flags);
+                wide = pattern[atomStart] >= 0x80 ? (atomStart, _position) : null;
                 text.Append(node.Text);
                 size += node.Size;
                 repeats = Math.Max(repeats, node.Repeats);
@@ -219,7 +250,8 @@ public static class TqlRegex
                     return false;
             }
 
-            static bool IsDigits(string s) => s.Length > 0 && s.All(char.IsAsciiDigit);
+            // RE2 reads a count with a leading zero ({02}) as literal text, not a repeat.
+            static bool IsDigits(string s) => s.Length > 0 && s.All(char.IsAsciiDigit) && (s.Length == 1 || s[0] != '0');
 
             static long ParseCount(string s) => s.Length > 7 ? long.MaxValue : long.Parse(s, CultureInfo.InvariantCulture);
         }
@@ -573,15 +605,45 @@ public static class TqlRegex
     {
         private const int MaxCode = 0x10FFFF;
 
-        private static readonly ConcurrentDictionary<string, CodeSet?> Categories = new();
+        private static readonly ConcurrentDictionary<string, CodeSet> Categories = new();
 
         private static readonly Lazy<(int[] Codes, int[][] Orbits)> FoldOrbits = new(BuildOrbits);
 
         private List<(int Lo, int Hi)> _ranges = [];
 
+        private bool _sorted = true;
+
+        // Sorted, disjoint, non-adjacent.
+        private List<(int Lo, int Hi)> Ranges
+        {
+            get
+            {
+                if (!_sorted)
+                {
+                    _ranges.Sort();
+                    var merged = new List<(int Lo, int Hi)>(_ranges.Count);
+                    foreach (var (lo, hi) in _ranges)
+                    {
+                        if (merged.Count > 0 && lo <= merged[^1].Hi + 1)
+                        {
+                            merged[^1] = (merged[^1].Lo, Math.Max(merged[^1].Hi, hi));
+                        }
+                        else
+                        {
+                            merged.Add((lo, hi));
+                        }
+                    }
+
+                    (_ranges, _sorted) = (merged, true);
+                }
+
+                return _ranges;
+            }
+        }
+
         public static CodeSet All => Range(0, MaxCode);
 
-        public int Single => _ranges is [var (lo, hi)] && lo == hi ? lo : throw new InvalidOperationException("Not a single character.");
+        public int Single => Ranges is [var (lo, hi)] && lo == hi ? lo : throw new InvalidOperationException("Not a single character.");
 
         public static CodeSet Of(int code) => Range(code, code);
 
@@ -613,20 +675,22 @@ public static class TqlRegex
         }
 
         /// <summary>A general category (<c>L</c>, <c>Lu</c>, ...) or <c>Any</c>; null for anything else (scripts included).</summary>
-        public static CodeSet? Category(string name) => Categories.GetOrAdd(name, static name =>
-        {
-            if (name == "Any")
-            {
-                return All;
-            }
+        public static CodeSet? Category(string name) => name == "Any" ? All
+            : CategoryNames.Contains(name) ? Categories.GetOrAdd(name, Scan)
+            : null;
 
-            // RE2 has no Cn (unassigned) and no Cs (surrogates aren't characters in UTF-8), so neither C nor those.
-            var categories = Enum.GetValues<UnicodeCategory>().Where(c => Abbreviation(c) is { } a && a != "Cn" && a != "Cs"
-                && (a == name || (name.Length == 1 && name != "C" && a[0] == name[0]))).ToHashSet();
-            if (categories.Count == 0)
-            {
-                return null;
-            }
+        // RE2 has no Cn (unassigned) and no Cs (surrogates aren't characters in UTF-8), so neither C nor those.
+        private static readonly HashSet<string> CategoryNames =
+        [
+            .. Enum.GetValues<UnicodeCategory>().Select(Abbreviation).OfType<string>().Where(a => a is not ("Cn" or "Cs")),
+            "L", "M", "N", "P", "S", "Z",
+        ];
+
+        private static CodeSet Scan(string name)
+        {
+            var categories = Enum.GetValues<UnicodeCategory>()
+                .Where(c => Abbreviation(c) is { } a && a is not ("Cn" or "Cs") && (a == name || (name.Length == 1 && a[0] == name[0])))
+                .ToHashSet();
 
             var set = new CodeSet();
             for (var code = 0; code <= MaxCode; code++)
@@ -644,7 +708,7 @@ public static class TqlRegex
             }
 
             return set;
-        });
+        }
 
         public CodeSet Union(CodeSet other)
         {
@@ -655,7 +719,7 @@ public static class TqlRegex
 
         public void Add(CodeSet other, bool negated)
         {
-            foreach (var (lo, hi) in negated ? other.Complement()._ranges : other._ranges)
+            foreach (var (lo, hi) in negated ? other.Complement().Ranges : other.Ranges)
             {
                 AddRange(lo, hi);
             }
@@ -665,7 +729,7 @@ public static class TqlRegex
         {
             var set = new CodeSet();
             var next = 0;
-            foreach (var (lo, hi) in _ranges)
+            foreach (var (lo, hi) in Ranges)
             {
                 if (lo > next)
                 {
@@ -688,7 +752,7 @@ public static class TqlRegex
         {
             var (codes, orbits) = FoldOrbits.Value;
             var set = Copy();
-            foreach (var (lo, hi) in _ranges)
+            foreach (var (lo, hi) in Ranges)
             {
                 var i = Array.BinarySearch(codes, lo);
                 for (i = i < 0 ? ~i : i; i < codes.Length && codes[i] <= hi; i++)
@@ -708,7 +772,7 @@ public static class TqlRegex
         {
             var bmp = new StringBuilder();
             var pairs = new List<string>();
-            foreach (var (lo, hi) in _ranges)
+            foreach (var (lo, hi) in Ranges)
             {
                 if (lo <= 0xFFFF)
                 {
@@ -729,7 +793,7 @@ public static class TqlRegex
             var parts = new List<string>();
             if (bmp.Length > 0)
             {
-                parts.Add(_ranges is [var (l, h)] && l == h && l <= 0xFFFF ? Escape(l) : $"[{bmp}]");
+                parts.Add(Ranges is [var (l, h)] && l == h && l <= 0xFFFF ? Escape(l) : $"[{bmp}]");
             }
 
             parts.AddRange(pairs);
@@ -739,10 +803,10 @@ public static class TqlRegex
                 1 when bmp.Length > 0 => parts[0],
                 _ => $"(?:{string.Join('|', parts)})",
             };
-            return new Node(text, _ranges.Count + 1, 1, Atomic: true);
+            return new Node(text, Ranges.Count + 1, 1, Atomic: true);
         }
 
-        private CodeSet Copy() => new() { _ranges = [.. _ranges] };
+        private CodeSet Copy() => new() { _ranges = [.. Ranges] };
 
         private void AddRange(int lo, int hi)
         {
@@ -762,23 +826,9 @@ public static class TqlRegex
                 return;
             }
 
-            // Insert, then merge overlapping or adjacent neighbours.
-            var i = 0;
-            while (i < _ranges.Count && _ranges[i].Hi < lo - 1)
-            {
-                i++;
-            }
-
-            var j = i;
-            while (j < _ranges.Count && _ranges[j].Lo <= hi + 1)
-            {
-                lo = Math.Min(lo, _ranges[j].Lo);
-                hi = Math.Max(hi, _ranges[j].Hi);
-                j++;
-            }
-
-            _ranges.RemoveRange(i, j - i);
-            _ranges.Insert(i, (lo, hi));
+            // Appended unsorted; Ranges sorts and merges once, so building a set is O(n log n).
+            _ranges.Add((lo, hi));
+            _sorted = false;
         }
 
         // Code points lo..hi (all ≥ U+10000) as UTF-16 surrogate pair alternatives.
