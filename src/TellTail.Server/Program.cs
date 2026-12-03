@@ -45,7 +45,6 @@ try
 
     app.InitializeMetadata();
     app.SecureKeyStorage();
-    await app.InitializeSetupTokenAsync();
 
     app.MapDefaultEndpoints();
     app.UseSpaFiles();

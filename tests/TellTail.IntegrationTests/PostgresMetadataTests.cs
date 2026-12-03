@@ -163,7 +163,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             dashboardId = await CreateDashboard(admin, "Ops");
             (await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
 
-            // Rows nothing above creates (external logins, claims, tokens, alert history, setup token), so every table has some.
+            // Rows nothing above creates (external logins, claims, tokens, alert history), so every table has some.
             using var scope = server.Services.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var user = await db.Users.SingleAsync(u => u.UserName == TellTailFactory.AdminUserName, Ct);
@@ -180,7 +180,6 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 Delivery = AlertDelivery.Sent,
             });
             db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
-            db.SetupTokens.Add(new SetupToken { Token = "ABCDEFGH", CreatedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero) });
             await db.SaveChangesAsync(Ct);
         }
 

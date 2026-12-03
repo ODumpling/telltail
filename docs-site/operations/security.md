@@ -2,7 +2,7 @@
 
 ## Sign-in and first-run setup
 
-The UI and API need a signed-in user. On a new server, the first visit creates the first **Admin** account; it needs the one-time **setup token** that the server logs at startup while no user exists (see [Install](/guide/install#after-installing) for where to find it), or the value of `Auth:SetupToken` if you set one. The token is deleted once setup succeeds, and setup is refused as soon as any user exists.
+The UI and API need a signed-in user. On a new server, the first visit creates the first **Admin** account. Anyone who reaches a new server first can do this, so create the admin before exposing the server to others. Setup is refused as soon as any user exists.
 
 - Passwords need at least 12 characters.
 - Five wrong passwords lock the account for 5 minutes. Setup and sign-in are also rate limited per client IP (`Auth:LoginAttemptsPerMinute`, default 10).

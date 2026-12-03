@@ -34,7 +34,7 @@ public sealed class UserGateTests(PostgresFixture postgres) : IClassFixture<Post
 
         var results = await Task.WhenAll(Enumerable.Range(0, 6).Select(i => Browser(server).PostAsJsonAsync(
             "/api/auth/setup",
-            new { userName = $"admin{i}", password = TellTailFactory.AdminPassword, setupToken = TellTailFactory.SetupToken },
+            new { userName = $"admin{i}", password = TellTailFactory.AdminPassword },
             Ct)));
 
         Assert.Single(results, r => r.StatusCode == HttpStatusCode.OK);

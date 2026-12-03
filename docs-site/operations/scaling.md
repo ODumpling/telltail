@@ -49,8 +49,6 @@ POSTGRES_PASSWORD=... CLICKHOUSE_PASSWORD=... docker compose -f packaging/scaled
 | `POSTGRES_PASSWORD`, `CLICKHOUSE_PASSWORD` | `telltail`: set your own before exposing it |
 | `TELLTAIL_IMAGE` | `telltail:local` |
 
-The setup token is in the log of any node: `docker compose -f packaging/scaled/compose.yaml logs telltail | grep "Setup token"`.
-
 ## Kubernetes (Helm)
 
 The chart in `packaging/helm/telltail` runs either mode. Build the image and push it where the cluster can pull it (`docker build -t <registry>/telltail:<tag> .`), then:
@@ -73,7 +71,7 @@ helm install telltail packaging/helm/telltail --set mode=scaled --set replicaCou
 - `ingress.enabled=true` adds an Ingress with cookie affinity for live tail (`ingress.stickySessions`; preset for ingress-nginx and Traefik, other controllers need their own annotations).
 - OTLP gRPC is on the Service's port 4317; use `service.type: LoadBalancer` to expose it.
 - Other configuration goes in `env`. Every value is listed in the chart's `values.yaml`.
-- `helm status telltail` shows how to find the setup token.
+- `helm status telltail` shows how to open it and create the admin.
 
 ## Sizing hints
 

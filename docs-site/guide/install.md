@@ -86,16 +86,7 @@ For development, `dotnet run --project src/TellTail.AppHost` starts the server a
 curl http://localhost:5341/health/ready   # Healthy
 ```
 
-Open `http://<host>:5341` and create the admin account with the one-time **setup token** the server logs at startup while no user exists:
-
-| Install | Find the token |
-| --- | --- |
-| Docker | `docker logs <container> 2>&1 \| grep "Setup token"` |
-| Linux service | `journalctl -u telltail \| grep "Setup token"` |
-| Windows service | Windows Event Log, Application, source `TellTail.Server` |
-| Several nodes | The log of any node |
-
-To choose the token yourself (automated installs), set `Auth__SetupToken`. Then follow the [quick start](/guide/getting-started#_3-create-an-api-key) from step 3, and set up [HTTPS](/operations/security#https) before using it over a network.
+Open `http://<host>:5341` and create the admin account. Whoever opens a new server first can create it, so do this before exposing the server to others. Then follow the [quick start](/guide/getting-started#_3-create-an-api-key) from step 3, and set up [HTTPS](/operations/security#https) before using it over a network.
 
 ### Ports and URLs
 

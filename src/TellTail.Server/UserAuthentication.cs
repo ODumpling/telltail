@@ -26,9 +26,6 @@ public sealed class AuthOptions
 
     /// <summary>Setup and login attempts allowed per client IP per minute.</summary>
     public int LoginAttemptsPerMinute { get; set; } = 10;
-
-    /// <summary>The token first-run setup needs; unset = generated and logged at startup while no user exists.</summary>
-    public string? SetupToken { get; set; }
 }
 
 /// <summary>

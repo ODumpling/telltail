@@ -86,9 +86,6 @@ export const authStateQuery = queryOptions({
 
 export type Credentials = { userName: string; password: string }
 
-/** `setupToken`: printed in the server log at startup while no user exists. */
-export type SetupCredentials = Credentials & { setupToken: string }
-
 /** A rejected setup or login (HTTP `status`); `errors` holds field messages (setup validation). */
 export class AuthError extends Error {
   readonly status: number
@@ -101,7 +98,7 @@ export class AuthError extends Error {
   }
 }
 
-async function postAuth(path: string, credentials: Credentials | SetupCredentials): Promise<AuthUser> {
+async function postAuth(path: string, credentials: Credentials): Promise<AuthUser> {
   const response = await fetch(path, {
     method: 'POST',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
@@ -115,7 +112,7 @@ async function postAuth(path: string, credentials: Credentials | SetupCredential
 }
 
 /** First-run setup: creates the admin and signs them in. */
-export const setup = (credentials: SetupCredentials) => postAuth('/api/auth/setup', credentials)
+export const setup = (credentials: Credentials) => postAuth('/api/auth/setup', credentials)
 
 export const login = (credentials: Credentials) => postAuth('/api/auth/login', credentials)
 

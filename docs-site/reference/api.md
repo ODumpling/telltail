@@ -63,7 +63,7 @@ See [Sending data](/ingest/).
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc }` |
-| `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password, setupToken }` creates the first Admin and signs in |
+| `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password }` creates the first Admin and signs in |
 | `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie |
 | `POST` | `/api/auth/logout` | Public | Clears the cookie |
 | `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
