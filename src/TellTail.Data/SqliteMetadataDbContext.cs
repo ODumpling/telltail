@@ -1,6 +1,8 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Design;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using TellTail.Data.Audit;
 
 namespace TellTail.Data;
 
@@ -11,6 +13,15 @@ public sealed class SqliteMetadataDbContext(DbContextOptions<SqliteMetadataDbCon
 
     public static string ConnectionString(string dataPath) =>
         new SqliteConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ToString();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+
+        // SQLite can't compare or order DateTimeOffset text; audit times are filtered by range, so store them as integers
+        // (always UTC, so they sort correctly).
+        modelBuilder.Entity<AuditEntry>().Property(e => e.Timestamp).HasConversion(new DateTimeOffsetToBinaryConverter());
+    }
 }
 
 /// <summary>Lets <c>dotnet ef migrations add</c> build the SQLite context without the server.</summary>

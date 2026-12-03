@@ -19,6 +19,7 @@ import { Route as SetupRouteImport } from './routes/setup'
 import { Route as SignalsRouteImport } from './routes/signals'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
+import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
 import { Route as SettingsUsersRouteImport } from './routes/settings.users'
@@ -75,6 +76,11 @@ const SettingsApiKeysRoute = SettingsApiKeysRouteImport.update({
   path: '/api-keys',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsAuditLogRoute = SettingsAuditLogRouteImport.update({
+  id: '/audit-log',
+  path: '/audit-log',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsRetentionRoute = SettingsRetentionRouteImport.update({
   id: '/retention',
   path: '/retention',
@@ -111,6 +117,7 @@ export interface FileRoutesByFullPath {
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -127,6 +134,7 @@ export interface FileRoutesByTo {
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -145,6 +153,7 @@ export interface FileRoutesById {
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
@@ -164,6 +173,7 @@ export interface FileRouteTypes {
     | '/setup'
     | '/signals'
     | '/settings/api-keys'
+    | '/settings/audit-log'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
@@ -180,6 +190,7 @@ export interface FileRouteTypes {
     | '/setup'
     | '/signals'
     | '/settings/api-keys'
+    | '/settings/audit-log'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
@@ -197,6 +208,7 @@ export interface FileRouteTypes {
     | '/setup'
     | '/signals'
     | '/settings/api-keys'
+    | '/settings/audit-log'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
@@ -290,6 +302,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsApiKeysRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/audit-log': {
+      id: '/settings/audit-log'
+      path: '/audit-log'
+      fullPath: '/settings/audit-log'
+      preLoaderRoute: typeof SettingsAuditLogRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/retention': {
       id: '/settings/retention'
       path: '/retention'
@@ -330,6 +349,7 @@ declare module '@tanstack/react-router' {
 
 interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
+  SettingsAuditLogRoute: typeof SettingsAuditLogRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
   SettingsStorageRoute: typeof SettingsStorageRoute
   SettingsUsersRoute: typeof SettingsUsersRoute
@@ -338,6 +358,7 @@ interface SettingsRouteChildren {
 
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
+  SettingsAuditLogRoute: SettingsAuditLogRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
   SettingsStorageRoute: SettingsStorageRoute,
   SettingsUsersRoute: SettingsUsersRoute,

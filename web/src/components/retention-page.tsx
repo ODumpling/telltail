@@ -57,6 +57,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
   const id = useId()
   const [events, setEvents] = useState(retention.eventsDays?.toString() ?? '')
   const [spans, setSpans] = useState(retention.spansDays?.toString() ?? '')
+  const [audit, setAudit] = useState(retention.auditDays?.toString() ?? '')
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const save = useMutation({
@@ -77,15 +78,17 @@ function RetentionForm({ retention }: { retention: Retention }) {
     event.preventDefault()
     const eventsDays = parseDays(events)
     const spansDays = parseDays(spans)
+    const auditDays = parseDays(audit)
     const next: Record<string, string> = {}
     if (typeof eventsDays === 'string') next.eventsDays = eventsDays
     if (typeof spansDays === 'string') next.spansDays = spansDays
+    if (typeof auditDays === 'string') next.auditDays = auditDays
     setErrors(next)
-    if (typeof eventsDays === 'string' || typeof spansDays === 'string') return
-    save.mutate({ eventsDays, spansDays })
+    if (typeof eventsDays === 'string' || typeof spansDays === 'string' || typeof auditDays === 'string') return
+    save.mutate({ eventsDays, spansDays, auditDays })
   }
 
-  const field = (name: 'eventsDays' | 'spansDays', label: string, value: string, set: (v: string) => void, hint: string) => (
+  const field = (name: 'eventsDays' | 'spansDays' | 'auditDays', label: string, value: string, set: (v: string) => void, hint: string) => (
     <div className="flex flex-col gap-2">
       <Label htmlFor={`${id}-${name}`}>{label}</Label>
       <div className="flex items-center gap-2">
@@ -119,6 +122,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
     <form aria-label="Retention" onSubmit={submit} noValidate className="flex max-w-xl flex-col gap-4 rounded-md border p-4">
       {field('eventsDays', 'Events', events, setEvents, 'Log events, by their timestamp. Leave empty to keep everything.')}
       {field('spansDays', 'Spans', spans, setSpans, 'Trace spans.')}
+      {field('auditDays', 'Audit log', audit, setAudit, 'Sign-ins and changes to users, API keys and settings. Default 365.')}
 
       {errors.form && (
         <p role="alert" className="text-sm text-destructive">

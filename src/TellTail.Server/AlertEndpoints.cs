@@ -3,6 +3,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using TellTail.Alerts;
 using TellTail.Data.Alerts;
+using TellTail.Data.Audit;
 
 namespace TellTail.Server;
 
@@ -53,30 +54,84 @@ public static class AlertEndpoints
         return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, cancellationToken)).Select(e => ToDto(e, editor)));
     }
 
-    private static async Task<IResult> Create(AlertRuleInput request, AlertRuleService rules, CancellationToken cancellationToken)
+    private static async Task<IResult> Create(AlertRuleInput request, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
     {
         var (rule, errors) = await rules.CreateAsync(request, cancellationToken);
-        return errors is not null ? Invalid(errors) : TypedResults.Created($"/api/alerts/{rule!.Id}", ToDto(rule, editor: true));
+        if (errors is not null)
+        {
+            return Invalid(errors);
+        }
+
+        await audit.RecordAsync(AuditActions.AlertCreate, Target(rule!), $"Query: {rule!.Query}", cancellationToken: cancellationToken);
+        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true));
     }
 
-    private static async Task<IResult> Update(int id, AlertRuleInput request, AlertRuleService rules, CancellationToken cancellationToken)
+    private static async Task<IResult> Update(
+        int id, AlertRuleInput request, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
     {
+        var before = await rules.GetAsync(id, cancellationToken);
         var (rule, errors) = await rules.UpdateAsync(id, request, cancellationToken);
-        return errors is not null ? Invalid(errors)
-            : rule is null ? TypedResults.NotFound()
-            : TypedResults.Ok(ToDto(rule, editor: true));
+        if (errors is not null)
+        {
+            return Invalid(errors);
+        }
+
+        if (rule is null || before is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
+        return TypedResults.Ok(ToDto(rule, editor: true));
     }
 
-    private static async Task<IResult> Mute(int id, MuteRequest request, AlertRuleService rules, CancellationToken cancellationToken) =>
-        await rules.SetMutedAsync(id, request.Muted, cancellationToken) is { } rule
-            ? TypedResults.Ok(ToDto(rule, editor: true))
-            : TypedResults.NotFound();
+    private static async Task<IResult> Mute(int id, MuteRequest request, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        if (await rules.SetMutedAsync(id, request.Muted, cancellationToken) is not { } rule)
+        {
+            return TypedResults.NotFound();
+        }
 
-    private static async Task<IResult> Delete(int id, AlertRuleService rules, CancellationToken cancellationToken) =>
-        await rules.DeleteAsync(id, cancellationToken) ? TypedResults.NoContent() : TypedResults.NotFound();
+        await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
+        return TypedResults.Ok(ToDto(rule, editor: true));
+    }
+
+    private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        var rule = await rules.GetAsync(id, cancellationToken);
+        if (rule is null || !await rules.DeleteAsync(id, cancellationToken))
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(AuditActions.AlertDelete, Target(rule), cancellationToken: cancellationToken);
+        return TypedResults.NoContent();
+    }
+
+    private static AuditTarget Target(AlertRule rule) =>
+        new(AuditTargets.Alert, rule.Id.ToString(CultureInfo.InvariantCulture), rule.Title);
+
+    /// <summary>Names of the changed settings; never the webhook URL or secret themselves (they often carry credentials).</summary>
+    private static string Changes(AlertRule before, AlertRule after)
+    {
+        var changed = new (string Name, bool Changed)[]
+        {
+            ("title", before.Title != after.Title),
+            ("query", before.Query != after.Query),
+            ("condition", before.Operator != after.Operator || !before.Threshold.Equals(after.Threshold)),
+            ("window", before.Window != after.Window),
+            ("interval", before.Interval != after.Interval),
+            ("suppression", before.SuppressFor != after.SuppressFor),
+            ("muted", before.Muted != after.Muted),
+            ("webhook URL", before.WebhookUrl != after.WebhookUrl),
+            ("webhook secret", before.WebhookSecret != after.WebhookSecret),
+        }.Where(c => c.Changed).Select(c => c.Name).ToList();
+        return changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}";
+    }
 
     /// <summary>Sends a test notification with the saved settings; 400 if the rule has no notifier set up.</summary>
-    private static async Task<IResult> Test(int id, AlertRuleService rules, AlertRunner runner, AlertNotifications notifications, CancellationToken cancellationToken)
+    private static async Task<IResult> Test(
+        int id, AlertRuleService rules, AlertRunner runner, AlertNotifications notifications, IAuditLog audit, CancellationToken cancellationToken)
     {
         if (await rules.GetAsync(id, cancellationToken) is not { } rule)
         {
@@ -88,7 +143,19 @@ public static class AlertEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["webhookUrl"] = ["Add a webhook URL and save first."] });
         }
 
-        return await runner.TestAsync(id, cancellationToken) is { } entry ? TypedResults.Ok(ToDto(entry, editor: true)) : TypedResults.NotFound();
+        if (await runner.TestAsync(id, cancellationToken) is not { } entry)
+        {
+            return TypedResults.NotFound();
+        }
+
+        // The delivery outcome only: the detail can echo the receiver's URL.
+        await audit.RecordAsync(
+            AuditActions.AlertTest,
+            Target(rule),
+            $"Test notification: {entry.Delivery.ToString().ToLower(CultureInfo.InvariantCulture)}",
+            entry.Delivery == AlertDelivery.Failed ? AuditOutcome.Failure : AuditOutcome.Success,
+            cancellationToken: cancellationToken);
+        return TypedResults.Ok(ToDto(entry, editor: true));
     }
 
     private static IResult Invalid(AlertRuleErrors errors) =>

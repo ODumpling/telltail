@@ -1,5 +1,6 @@
 using TellTail.Core.Events;
 using TellTail.Data.ApiKeys;
+using TellTail.Data.Audit;
 
 namespace TellTail.Server;
 
@@ -21,7 +22,8 @@ public static class ApiKeyEndpoints
     private static async Task<IResult> List(ApiKeyService keys, CancellationToken cancellationToken) =>
         TypedResults.Ok((await keys.ListAsync(cancellationToken)).Select(ToDto));
 
-    private static async Task<IResult> Create(CreateApiKeyRequest request, ApiKeyService keys, CancellationToken cancellationToken)
+    private static async Task<IResult> Create(
+        CreateApiKeyRequest request, ApiKeyService keys, IAuditLog audit, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
 
@@ -81,11 +83,34 @@ public static class ApiKeyEndpoints
         }
 
         var (key, token) = await keys.CreateAsync(title, minimumLevel, applied, permissions, cancellationToken);
-        return TypedResults.Created((string?)null, new CreatedApiKey(ToDto(key), token));
+        var dto = ToDto(key);
+
+        // Never the token, its hash or its prefix; applied property names only (values are free text).
+        var details = $"Permissions: {string.Join(", ", dto.Permissions)}"
+            + (minimumLevel is null ? "" : $"; minimum level: {minimumLevel}")
+            + (applied.Count == 0 ? "" : $"; applied properties: {string.Join(", ", applied.Keys.Order(StringComparer.Ordinal))}");
+        await audit.RecordAsync(AuditActions.ApiKeyCreate, Target(key), details, cancellationToken: cancellationToken);
+        return TypedResults.Created((string?)null, new CreatedApiKey(dto, token));
     }
 
-    private static async Task<IResult> Revoke(int id, ApiKeyService keys, CancellationToken cancellationToken) =>
-        await keys.RevokeAsync(id, cancellationToken) ? TypedResults.NoContent() : TypedResults.NotFound();
+    private static async Task<IResult> Revoke(int id, ApiKeyService keys, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        if (await keys.RevokeAsync(id, cancellationToken) is not { } revoked)
+        {
+            return TypedResults.NotFound();
+        }
+
+        var (key, changed) = revoked;
+        if (changed)
+        {
+            await audit.RecordAsync(AuditActions.ApiKeyRevoke, Target(key), cancellationToken: cancellationToken);
+        }
+
+        return TypedResults.NoContent();
+    }
+
+    private static AuditTarget Target(ApiKey key) =>
+        new(AuditTargets.ApiKey, key.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), key.Title);
 
     private static ApiKeyDto ToDto(ApiKey key) => new(
         key.Id,

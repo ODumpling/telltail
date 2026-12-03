@@ -1,11 +1,12 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
+using TellTail.Data.Audit;
 using TellTail.Data.Retention;
 
 namespace TellTail.Server;
 
-/// <summary>One retention pass: when it ran and what it removed, or why it failed.</summary>
+/// <summary>One retention pass: when it ran and what it removed (segments, audit log entries), or why it failed.</summary>
 public sealed record RetentionRun(
     DateTimeOffset StartedAt,
     DateTimeOffset FinishedAt,
@@ -13,11 +14,12 @@ public sealed record RetentionRun(
     int SegmentsDeleted,
     long RowsDeleted,
     long BytesDeleted,
+    int AuditEntriesDeleted,
     string? Error);
 
 /// <summary>
-/// Applies the saved retention policy to the event store, one pass at a time, and remembers the last pass
-/// (in memory; a pass runs at startup).
+/// Applies the saved retention policy to the event store and the audit log, one pass at a time, and remembers the
+/// last pass (in memory; a pass runs at startup).
 /// </summary>
 public sealed partial class RetentionRunner(
     IEventStore store, IServiceScopeFactory scopes, TimeProvider time, ILogger<RetentionRunner> logger)
@@ -37,14 +39,20 @@ public sealed partial class RetentionRunner(
             try
             {
                 RetentionSettings settings;
+                var auditDeleted = 0;
                 using (var scope = scopes.CreateScope())
                 {
                     settings = await scope.ServiceProvider.GetRequiredService<RetentionSettingsService>().GetAsync(cancellationToken);
+                    if (settings.AuditDays is { } auditDays)
+                    {
+                        auditDeleted = await scope.ServiceProvider.GetRequiredService<AuditLogStore>()
+                            .PruneAsync(startedAt - TimeSpan.FromDays(auditDays), cancellationToken);
+                    }
                 }
 
                 var result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
                 run = new RetentionRun(
-                    startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, null);
+                    startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, auditDeleted, null);
                 if (result.SegmentsDeleted > 0)
                 {
                     LogDeleted(result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, result.EventsCutoff, result.SpansCutoff);
@@ -53,7 +61,7 @@ public sealed partial class RetentionRunner(
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 LogFailed(ex);
-                run = new RetentionRun(startedAt, time.GetUtcNow(), null, 0, 0, 0, ex.Message);
+                run = new RetentionRun(startedAt, time.GetUtcNow(), null, 0, 0, 0, 0, ex.Message);
             }
 
             _lastRun = run;

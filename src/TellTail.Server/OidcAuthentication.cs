@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using TellTail.Data;
+using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
 namespace TellTail.Server;
@@ -161,17 +162,41 @@ public static class OidcAuthentication
         SignInManager<TellTailUser> signIn,
         MetadataDbContext db,
         UserAuthentication.UserGate gate,
+        IAuditLog audit,
         Microsoft.Extensions.Options.IOptions<OidcOptions> options,
         ILogger<OidcSignIn> logger)
     {
+        /// <summary>Actor of changes the provider drives (provisioning, linking, role mapping) rather than an Admin.</summary>
+        private static readonly AuditActor Mapping = AuditActor.System("single sign-on");
+
         private OidcOptions Options => options.Value;
 
+        /// <summary>Signs in, auditing the sign-in and any user changes it made, or why it was refused.</summary>
         public async Task<bool> SignInAsync(ClaimsPrincipal principal, CancellationToken cancellationToken)
+        {
+            var (user, refusal) = await SignInCoreAsync(principal, cancellationToken);
+            if (refusal is null)
+            {
+                return true;
+            }
+
+            // Whatever a refused attempt left tracked was rolled back; don't let the audit save write it.
+            db.ChangeTracker.Clear();
+            var actor = user is not null
+                ? UserEndpoints.Actor(user)
+                : new AuditActor(AuditActorType.Anonymous, null, VerifiedEmail(principal) ?? principal.FindFirst("preferred_username")?.Value ?? principal.FindFirst("sub")?.Value);
+            await audit.RecordAsync(
+                AuditActions.Login, details: $"Single sign-on refused: {refusal}", outcome: AuditOutcome.Failure, actor: actor, cancellationToken: cancellationToken);
+            return false;
+        }
+
+        /// <summary>The signed-in user and null, or the refusal reason (and the matched user, if any).</summary>
+        private async Task<(TellTailUser? User, string? Refusal)> SignInCoreAsync(ClaimsPrincipal principal, CancellationToken cancellationToken)
         {
             if (principal.FindFirst("sub") is not { Value.Length: > 0 } sub)
             {
                 logger.LogWarning("OIDC sign-in refused: the ID token has no sub claim");
-                return false;
+                return (null, "the ID token has no sub claim");
             }
 
             // The issuer scopes sub: the same sub from another provider is another person.
@@ -184,7 +209,7 @@ public static class OidcAuthentication
                 if (!await users.Users.AnyAsync(cancellationToken))
                 {
                     logger.LogWarning("OIDC sign-in refused: finish setup (create the first admin) first");
-                    return false;
+                    return (null, "setup isn't complete");
                 }
 
                 var user = await users.FindByLoginAsync(login.LoginProvider, login.ProviderKey);
@@ -197,7 +222,7 @@ public static class OidcAuthentication
                 if (user is not null && (!await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user)))
                 {
                     logger.LogInformation("OIDC sign-in refused for {UserName}: the user is disabled or locked out", user.UserName);
-                    return false;
+                    return (user, "the user is disabled or locked out");
                 }
 
                 await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -206,36 +231,43 @@ public static class OidcAuthentication
                     if (!Options.AutoProvision)
                     {
                         logger.LogInformation("OIDC sign-in refused for {Subject}: unknown user and auto-provisioning is off", sub.Value);
-                        return false;
+                        return (null, "unknown user and auto-provisioning is off");
                     }
 
-                    user = await CreateAsync(principal, login, mappedRole ?? Options.DefaultRole);
+                    var role = mappedRole ?? Options.DefaultRole;
+                    user = await CreateAsync(principal, login, role);
                     if (user is null)
                     {
-                        return false;
+                        return (null, "couldn't create the user");
                     }
+
+                    await audit.RecordAsync(
+                        AuditActions.UserCreate, UserEndpoints.Target(user), $"Role: {role}; auto-provisioned", actor: Mapping, cancellationToken: cancellationToken);
                 }
                 else
                 {
                     if (!linked && !Succeeded(await users.AddLoginAsync(user, login), "link"))
                     {
-                        return false;
-                    }
-
-                    if (mappedRole is not null && !await ApplyRoleAsync(user, mappedRole, cancellationToken))
-                    {
-                        return false;
+                        return (user, "couldn't link the identity");
                     }
 
                     if (!linked)
                     {
                         logger.LogInformation("Linked OIDC identity {Subject} to user {UserName} by verified email", sub.Value, user.UserName);
+                        await audit.RecordAsync(
+                            AuditActions.UserLink, UserEndpoints.Target(user), "Linked by verified email", actor: Mapping, cancellationToken: cancellationToken);
+                    }
+
+                    if (mappedRole is not null && !await ApplyRoleAsync(user, mappedRole, cancellationToken))
+                    {
+                        return (user, "couldn't apply the mapped role");
                     }
                 }
 
+                await audit.RecordAsync(AuditActions.Login, details: "Single sign-on", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
                 await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: Scheme);
-                return true;
+                return (user, null);
             }
             finally
             {
@@ -319,8 +351,19 @@ public static class OidcAuthentication
                 return true;
             }
 
-            return Succeeded(await users.RemoveFromRolesAsync(user, current), "change role")
-                && Succeeded(await users.AddToRoleAsync(user, role), "change role");
+            if (!Succeeded(await users.RemoveFromRolesAsync(user, current), "change role")
+                || !Succeeded(await users.AddToRoleAsync(user, role), "change role"))
+            {
+                return false;
+            }
+
+            await audit.RecordAsync(
+                AuditActions.UserRoleChange,
+                UserEndpoints.Target(user),
+                $"Role: {currentRole ?? "none"} → {role} (role mapping)",
+                actor: Mapping,
+                cancellationToken: cancellationToken);
+            return true;
         }
 
         private bool Succeeded(IdentityResult result, string action)
