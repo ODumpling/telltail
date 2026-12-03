@@ -2,7 +2,7 @@ import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
-import type { AlertHistoryEntry, AlertRule, Role } from '@/lib/api'
+import type { AlertHistoryEntry, AlertRule, Channel, Role } from '@/lib/api'
 
 type Handler = (init: RequestInit | undefined) => Response
 
@@ -11,6 +11,7 @@ function stubApi(role: Role, routes: Record<string, Handler> = {}) {
     const url = String(input)
     const handler = routes[`${init?.method ?? 'GET'} ${url}`]
     if (handler) return handler(init)
+    if (url === '/api/alerts/channels') return Response.json(role === 'Viewer' ? channels.map(hideSecrets) : channels)
     if (url === '/api/auth/state') return signedInAs(role)
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
     return new Response(null, { status: 404 })
@@ -29,9 +30,7 @@ const rule = (overrides: Partial<AlertRule> = {}): AlertRule => ({
   interval: '10s',
   suppressFor: '5m',
   muted: false,
-  hasWebhook: true,
-  webhookUrl: 'https://hooks.example.com/a',
-  webhookSecret: null,
+  channelIds: [10],
   state: {
     status: 'firing',
     lastEvaluatedAt: '2026-12-03T12:00:00Z',
@@ -46,6 +45,33 @@ const rule = (overrides: Partial<AlertRule> = {}): AlertRule => ({
   ...overrides,
 })
 
+const channels: Channel[] = [
+  {
+    id: 10,
+    name: 'Ops mail',
+    kind: 'email',
+    url: null,
+    secret: null,
+    recipients: 'ops@example.com',
+    ruleIds: [1],
+    createdAt: '2026-12-03T10:00:00Z',
+    updatedAt: '2026-12-03T10:00:00Z',
+  },
+  {
+    id: 11,
+    name: 'Team chat',
+    kind: 'slack',
+    url: 'https://hooks.slack.com/services/T0/B0/token',
+    secret: null,
+    recipients: null,
+    ruleIds: [],
+    createdAt: '2026-12-03T10:00:00Z',
+    updatedAt: '2026-12-03T10:00:00Z',
+  },
+]
+
+const hideSecrets = (c: Channel): Channel => ({ ...c, url: null, secret: null, recipients: null })
+
 const history: AlertHistoryEntry[] = [
   { id: 2, at: '2026-12-03T11:59:00Z', kind: 'fired', value: 5, delivery: 'sent', detail: null },
   { id: 1, at: '2026-12-03T11:00:00Z', kind: 'test', value: null, delivery: 'failed', detail: 'Webhook: HTTP 500' },
@@ -58,7 +84,7 @@ describe('Alerts', () => {
   it('shows rules with their state and history to Viewers, without edit controls', async () => {
     const actor = userEvent.setup()
     stubApi('Viewer', {
-      'GET /api/alerts': () => Response.json([rule({ muted: true, webhookUrl: null })]),
+      'GET /api/alerts': () => Response.json([rule({ muted: true })]),
       'GET /api/alerts/1/history': () => Response.json(history),
     })
 
@@ -79,6 +105,14 @@ describe('Alerts', () => {
     expect(within(rows[1]).getByText('Fired')).toBeInTheDocument()
     expect(within(rows[1]).getByText('Sent')).toBeInTheDocument()
     expect(within(rows[2]).getByText('Webhook: HTTP 500')).toBeInTheDocument()
+    expect(screen.getByText('Ops mail (Email)')).toBeInTheDocument()
+
+    const channelTable = screen.getByRole('table', { name: 'Channels' })
+    expect(within(channelTable).getByText('Team chat')).toBeInTheDocument()
+    expect(within(channelTable).getByText('Slack')).toBeInTheDocument()
+    expect(within(channelTable).queryByText(/hooks\.slack\.com|ops@example\.com/)).not.toBeInTheDocument()
+    expect(within(channelTable).queryByRole('button')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'New channel' })).not.toBeInTheDocument()
   })
 
   it('lets Editors create a rule, checking fields first', async () => {
@@ -112,8 +146,7 @@ describe('Alerts', () => {
     await actor.type(within(form).getByLabelText('Window'), '1m')
     await actor.clear(within(form).getByLabelText('Check every'))
     await actor.type(within(form).getByLabelText('Check every'), '10s')
-    await actor.type(within(form).getByLabelText('Webhook URL'), 'https://hooks.example.com/x')
-    await actor.click(within(form).getByRole('button', { name: 'Generate' }))
+    await actor.click(await within(form).findByRole('checkbox', { name: /Team chat/ }))
     await actor.click(within(form).getByRole('button', { name: 'Create rule' }))
 
     expect(await screen.findByRole('button', { name: 'Errors' })).toBeInTheDocument()
@@ -127,9 +160,8 @@ describe('Alerts', () => {
       interval: '10s',
       suppressFor: '30m',
       muted: false,
-      webhookUrl: 'https://hooks.example.com/x',
+      channelIds: [11],
     })
-    expect(sent.webhookSecret).toMatch(/^[0-9a-f]{64}$/)
     expect(screen.queryByRole('form', { name: 'New alert rule' })).not.toBeInTheDocument()
   })
 
@@ -174,12 +206,13 @@ describe('Alerts', () => {
     renderApp('/alerts')
     await actor.click(await screen.findByRole('button', { name: 'Edit Error spike' }))
     const form = screen.getByRole('form', { name: 'Edit Error spike' })
-    expect(within(form).getByLabelText('Webhook URL')).toHaveValue('https://hooks.example.com/a')
+    expect(await within(form).findByRole('checkbox', { name: /Ops mail/ })).toBeChecked()
+    expect(within(form).getByRole('checkbox', { name: /Team chat/ })).not.toBeChecked()
     await actor.clear(within(form).getByLabelText('Title'))
     await actor.type(within(form).getByLabelText('Title'), 'Renamed')
     await actor.click(within(form).getByRole('button', { name: 'Save rule' }))
     expect(await screen.findByRole('button', { name: 'Renamed' })).toBeInTheDocument()
-    expect(body(fetchMock, 'PUT', '/api/alerts/1')).toMatchObject({ title: 'Renamed', threshold: 3, suppressFor: '5m' })
+    expect(body(fetchMock, 'PUT', '/api/alerts/1')).toMatchObject({ title: 'Renamed', threshold: 3, suppressFor: '5m', channelIds: [10] })
 
     await actor.click(screen.getByRole('button', { name: 'Mute Renamed' }))
     expect(await screen.findByRole('button', { name: 'Unmute Renamed' })).toBeInTheDocument()
@@ -187,5 +220,79 @@ describe('Alerts', () => {
 
     await actor.click(screen.getByRole('button', { name: 'Send test for Renamed' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Test failed: Webhook: HTTP 500')
+  })
+
+  it('lets Editors set up channels once and test or delete them', async () => {
+    const actor = userEvent.setup()
+    let list = channels
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([rule()]),
+      'GET /api/alerts/channels': () => Response.json(list),
+      'POST /api/alerts/channels': (init) => {
+        const created = { ...channels[1], ...(JSON.parse(String(init?.body)) as Partial<Channel>), id: 12, ruleIds: [] }
+        list = [...list, created]
+        return Response.json(created, { status: 201 })
+      },
+      'POST /api/alerts/channels/11/test': () => Response.json({ delivered: false, error: 'Team chat: HTTP 404: no_service' }),
+      'DELETE /api/alerts/channels/10': () =>
+        Response.json({ title: 'Rules still notify this channel: Error spike. Remove it from them first.' }, { status: 409 }),
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    renderApp('/alerts')
+    const table = await screen.findByRole('table', { name: 'Channels' })
+    expect(within(table).getByText('hooks.slack.com')).toBeInTheDocument()
+    expect(within(table).queryByText(/token/)).not.toBeInTheDocument()
+    expect(within(table).getByText('ops@example.com')).toBeInTheDocument()
+    expect(within(table).getByText('1 rule')).toBeInTheDocument()
+
+    await actor.click(screen.getByRole('button', { name: 'New channel' }))
+    const form = screen.getByRole('form', { name: 'New channel' })
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    expect(within(form).getByText('Enter a name.')).toBeInTheDocument()
+    expect(within(form).getByText('Enter at least one email address.')).toBeInTheDocument()
+
+    await actor.type(within(form).getByLabelText('Name'), 'Incidents')
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'teams')
+    expect(within(form).queryByLabelText('Recipients')).not.toBeInTheDocument()
+    expect(within(form).queryByLabelText('Signing secret')).not.toBeInTheDocument()
+    await actor.type(within(form).getByLabelText('Webhook URL'), 'https://example.webhook.office.com/x')
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    expect(await within(table).findByText('Incidents')).toBeInTheDocument()
+    expect(body(fetchMock, 'POST', '/api/alerts/channels')).toEqual({
+      name: 'Incidents',
+      kind: 'teams',
+      url: 'https://example.webhook.office.com/x',
+      secret: null,
+      recipients: null,
+    })
+
+    await actor.click(screen.getByRole('button', { name: 'Send test to Team chat' }))
+    expect(await screen.findByText('Test failed: Team chat: HTTP 404: no_service')).toBeInTheDocument()
+
+    await actor.click(screen.getByRole('button', { name: 'Delete Ops mail' }))
+    expect(await screen.findByText('Rules still notify this channel: Error spike. Remove it from them first.')).toBeInTheDocument()
+  })
+
+  it('asks for a signing secret only for webhooks', async () => {
+    const actor = userEvent.setup()
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'POST /api/alerts/channels': (init) => Response.json({ ...channels[1], ...(JSON.parse(String(init?.body)) as Partial<Channel>), id: 12 }, { status: 201 }),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New channel' }))
+    const form = screen.getByRole('form', { name: 'New channel' })
+    await actor.type(within(form).getByLabelText('Name'), 'Hook')
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'webhook')
+    await actor.type(within(form).getByLabelText('Webhook URL'), 'https://hooks.example.com/x')
+    await actor.click(within(form).getByRole('button', { name: 'Generate' }))
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+
+    await screen.findByRole('button', { name: 'New channel' })
+    const sent = body(fetchMock, 'POST', '/api/alerts/channels') as Record<string, unknown>
+    expect(sent).toMatchObject({ name: 'Hook', kind: 'webhook', url: 'https://hooks.example.com/x', recipients: null })
+    expect(sent.secret).toMatch(/^[0-9a-f]{64}$/)
   })
 })

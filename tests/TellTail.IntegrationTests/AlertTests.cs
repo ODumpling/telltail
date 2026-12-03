@@ -25,6 +25,7 @@ public sealed class AlertTests : IAsyncLifetime
     private readonly TellTailFactory _server = TellTailFactory.With(Settings());
     private WebhookReceiver _receiver = null!;
     private HttpClient _client = null!;
+    private int _hook;
 
     public static Dictionary<string, string> Settings(bool allowLoopback = true) => new()
     {
@@ -38,6 +39,16 @@ public sealed class AlertTests : IAsyncLifetime
     {
         _receiver = await WebhookReceiver.StartAsync();
         _client = _server.CreateAuthenticatedClient();
+        _hook = await CreateChannel(_client, "Hook", "webhook", _receiver.Url + "/hook");
+    }
+
+    /// <summary>Creates a channel through the API; returns its id.</summary>
+    public static async Task<int> CreateChannel(
+        HttpClient client, string name, string kind, string? url = null, string? secret = null, string? recipients = null)
+    {
+        var response = await client.PostAsJsonAsync("/api/alerts/channels", new { name, kind, url, secret, recipients }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
     }
 
     public async ValueTask DisposeAsync()
@@ -51,7 +62,7 @@ public sealed class AlertTests : IAsyncLifetime
 
     private object Rule(
         string query = "@Level = 'Error'", string op = ">", double threshold = 3, string window = "1m", string suppressFor = "5m",
-        bool webhook = true, string? secret = null, bool muted = false, string hookPath = "/hook") => new
+        int[]? channels = null, bool muted = false) => new
         {
             title = "Errors",
             query,
@@ -61,8 +72,7 @@ public sealed class AlertTests : IAsyncLifetime
             interval = "10s",
             suppressFor,
             muted,
-            webhookUrl = webhook ? _receiver.Url + hookPath : null,
-            webhookSecret = secret,
+            channelIds = channels ?? [_hook],
         };
 
     private async Task<int> Create(object rule)
@@ -95,12 +105,12 @@ public sealed class AlertTests : IAsyncLifetime
     {
         var bad = await _client.PostAsJsonAsync(
             "/api/alerts",
-            new { title = " ", query = "select count(*) group by time(5m)", @operator = "==", threshold = (double?)null, window = "5", interval = "1s", suppressFor = "-1m", webhookUrl = "ftp://x" },
+            new { title = " ", query = "select count(*) group by time(5m)", @operator = "==", threshold = (double?)null, window = "5", interval = "1s", suppressFor = "-1m", channelIds = new[] { 999 } },
             Ct);
         Assert.Equal(HttpStatusCode.BadRequest, bad.StatusCode);
         var problem = await bad.Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.Equal(
-            ["interval", "operator", "query", "suppressFor", "threshold", "title", "webhookUrl", "window"],
+            ["channelIds", "interval", "operator", "query", "suppressFor", "threshold", "title", "window"],
             problem.GetProperty("errors").EnumerateObject().Select(e => e.Name).Order());
         Assert.Equal("Alert queries return one number; remove group by.", problem.GetProperty("errors").GetProperty("query")[0].GetString());
         Assert.Equal(25, problem.GetProperty("position").GetInt32());
@@ -116,8 +126,10 @@ public sealed class AlertTests : IAsyncLifetime
             rule.GetProperty("interval").GetString(), rule.GetProperty("suppressFor").GetString()));
         Assert.Equal("ok", rule.GetProperty("state").GetProperty("status").GetString());
 
-        var updated = await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(window: "90s", webhook: false), Ct);
-        Assert.Equal("90s", (await updated.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("window").GetString());
+        Assert.Equal([_hook], rule.GetProperty("channelIds").EnumerateArray().Select(c => c.GetInt32()));
+        var updated = await (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(window: "90s", channels: []), Ct))
+            .Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(("90s", 0), (updated.GetProperty("window").GetString(), updated.GetProperty("channelIds").GetArrayLength()));
         Assert.Equal(2, (await _client.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).GetArrayLength());
 
         Assert.Equal(HttpStatusCode.NoContent, (await _client.DeleteAsync($"/api/alerts/{id}", Ct)).StatusCode);
@@ -136,7 +148,8 @@ public sealed class AlertTests : IAsyncLifetime
     [Fact]
     public async Task Fires_reminds_after_the_suppression_window_and_resolves()
     {
-        var id = await Create(Rule(suppressFor: "30s", secret: "s3cret"));
+        var signed = await CreateChannel(_client, "Signed", "webhook", _receiver.Url + "/hook", secret: "s3cret");
+        var id = await Create(Rule(suppressFor: "30s", channels: [signed]));
         await Errors(4, T0.AddSeconds(-10));
 
         await Runner.EvaluateAsync(id, T0, Ct);
@@ -208,15 +221,21 @@ public sealed class AlertTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_new_webhook_url_gets_the_current_firing()
+    public async Task A_new_channel_gets_the_current_firing()
     {
         var id = await Create(Rule());
         await Errors(4, T0.AddSeconds(-10));
         await Runner.EvaluateAsync(id, T0, Ct);
-        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(hookPath: "/other"), Ct)).EnsureSuccessStatusCode();
+        var other = await CreateChannel(_client, "Other", "webhook", _receiver.Url + "/other");
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: [other]), Ct)).EnsureSuccessStatusCode();
 
         await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
         Assert.Equal(["/hook", "/other"], _receiver.Deliveries.Select(d => d.Path));
+
+        // So does a channel pointed somewhere new.
+        (await _client.PutAsJsonAsync($"/api/alerts/channels/{other}", new { name = "Other", kind = "webhook", url = _receiver.Url + "/moved" }, Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
+        Assert.Equal(["/hook", "/other", "/moved"], _receiver.Deliveries.Select(d => d.Path));
     }
 
     [Fact]
@@ -229,7 +248,7 @@ public sealed class AlertTests : IAsyncLifetime
         await Runner.EvaluateAsync(id, T0, Ct);
         Assert.Equal(3, _receiver.Deliveries.Count);
         var state = await State(id);
-        Assert.Equal("HTTP 503: nope 503 (after 3 attempts)", state.GetProperty("notificationError").GetString()![("Webhook: ".Length)..]);
+        Assert.Equal("HTTP 503: nope 503 (after 3 attempts)", state.GetProperty("notificationError").GetString()![("Hook: ".Length)..]);
 
         await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
         Assert.Equal(4, _receiver.Deliveries.Count);
@@ -240,7 +259,7 @@ public sealed class AlertTests : IAsyncLifetime
     [Fact]
     public async Task Test_send_retries_server_errors_but_not_client_errors_or_redirects()
     {
-        var id = await Create(Rule(secret: "k"));
+        var id = await Create(Rule());
 
         _receiver.Respond(HttpStatusCode.ServiceUnavailable);
         var sent = await (await _client.PostAsync($"/api/alerts/{id}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
@@ -250,7 +269,7 @@ public sealed class AlertTests : IAsyncLifetime
         _receiver.Respond(HttpStatusCode.BadRequest);
         var rejected = await (await _client.PostAsync($"/api/alerts/{id}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.Equal("failed", rejected.GetProperty("delivery").GetString());
-        Assert.Equal("Webhook: HTTP 400: nope 400", rejected.GetProperty("detail").GetString());
+        Assert.Equal("Hook: HTTP 400: nope 400", rejected.GetProperty("detail").GetString());
 
         _receiver.Respond(HttpStatusCode.Found);
         var redirected = await (await _client.PostAsync($"/api/alerts/{id}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
@@ -258,7 +277,7 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal(4, _receiver.Deliveries.Count);
         Assert.DoesNotContain(_receiver.Deliveries, d => d.Path == "/redirected");
 
-        var noWebhook = await Create(Rule(webhook: false));
+        var noWebhook = await Create(Rule(channels: []));
         Assert.Equal(HttpStatusCode.BadRequest, (await _client.PostAsync($"/api/alerts/{noWebhook}/test", null, Ct)).StatusCode);
         Assert.Equal(3, (await History(id)).Count);
     }
@@ -282,14 +301,24 @@ public sealed class AlertTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Viewers_read_rules_without_webhook_details()
+    public async Task Viewers_read_rules_and_channels_without_their_secrets()
     {
-        var id = await Create(Rule(secret: "s3cret"));
+        var signed = await CreateChannel(_client, "Signed", "webhook", _receiver.Url + "/hook?token=url-secret", secret: "s3cret");
+        var slack = await CreateChannel(_client, "Slack", "slack", _receiver.Url + "/services/T0/B0/slack-token");
+        var id = await Create(Rule(channels: [signed]));
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
         var rule = await viewer.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct);
-        Assert.True(rule.GetProperty("hasWebhook").GetBoolean());
-        Assert.Equal(JsonValueKind.Null, rule.GetProperty("webhookUrl").ValueKind);
-        Assert.Equal(JsonValueKind.Null, rule.GetProperty("webhookSecret").ValueKind);
+        Assert.Equal([signed], rule.GetProperty("channelIds").EnumerateArray().Select(c => c.GetInt32()));
+
+        var listed = await viewer.GetStringAsync("/api/alerts/channels", Ct);
+        Assert.Contains("\"Signed\"", listed);
+        foreach (var secret in new[] { "url-secret", "s3cret", "slack-token", _receiver.Url })
+        {
+            Assert.DoesNotContain(secret, listed);
+        }
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/alerts/channels", new { name = "x", kind = "slack", url = "https://hooks.example.com/x" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsync($"/api/alerts/channels/{slack}/test", null, Ct)).StatusCode);
 
         _receiver.Respond(HttpStatusCode.BadRequest);
         await _client.PostAsync($"/api/alerts/{id}/test", null, Ct);
@@ -297,8 +326,17 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal(("failed", "Delivery failed."), (entry.GetProperty("delivery").GetString(), entry.GetProperty("detail").GetString()));
 
         var editor = _server.CreateAuthenticatedClient(Role.Editor);
-        Assert.StartsWith("Webhook: HTTP 400", (await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct))[0].GetProperty("detail").GetString());
-        Assert.Equal("s3cret", (await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("webhookSecret").GetString());
+        Assert.StartsWith("Signed: HTTP 400", (await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct))[0].GetProperty("detail").GetString());
+        var editorChannels = await editor.GetFromJsonAsync<JsonElement>("/api/alerts/channels", Ct);
+        Assert.Contains(editorChannels.EnumerateArray(), c => c.GetProperty("secret").GetString() == "s3cret");
+
+        // Some channels failed: Viewers learn that, not the error (which can echo a URL).
+        var down = await CreateChannel(_client, "Down", "webhook", "http://127.0.0.1:1/hook?token=down-secret");
+        var partial = await Create(Rule(channels: [signed, down]));
+        await _client.PostAsync($"/api/alerts/{partial}/test", null, Ct);
+        var partialEntry = (await viewer.GetFromJsonAsync<JsonElement>($"/api/alerts/{partial}/history", Ct))[0];
+        Assert.Equal(("sent", "Delivery failed for some channels."), (partialEntry.GetProperty("delivery").GetString(), partialEntry.GetProperty("detail").GetString()));
+        Assert.StartsWith("Down: ", (await editor.GetFromJsonAsync<JsonElement>($"/api/alerts/{partial}/history", Ct))[0].GetProperty("detail").GetString());
     }
 
     [Fact]
@@ -311,7 +349,8 @@ public sealed class AlertTests : IAsyncLifetime
             await using (var server = TellTailFactory.WithDataPath(dataPath, Settings()))
             {
                 var client = server.CreateAuthenticatedClient();
-                var created = await client.PostAsJsonAsync("/api/alerts", Rule(), Ct);
+                var hook = await CreateChannel(client, "Hook", "webhook", _receiver.Url + "/hook");
+                var created = await client.PostAsJsonAsync("/api/alerts", Rule(channels: [hook]), Ct);
                 id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
                 var events = Enumerable.Range(0, 4).Select(i => new { timestamp = T0.AddSeconds(-10 - i), level = "Error", message = "boom" });
                 (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
@@ -340,7 +379,8 @@ public sealed class AlertTests : IAsyncLifetime
         await using var server = TellTailFactory.With(new Dictionary<string, string>(Settings()) { ["Alerts:Enabled"] = "true", ["Alerts:TickInterval"] = "00:00:00.100" });
         var client = server.CreateAuthenticatedClient();
         await client.PostAsJsonAsync("/api/ingest/json", new[] { new { level = "Error", message = "x" } }, Ct);
-        var created = await client.PostAsJsonAsync("/api/alerts", Rule(threshold: 0), Ct);
+        var hook = await CreateChannel(client, "Hook", "webhook", _receiver.Url + "/hook");
+        var created = await client.PostAsJsonAsync("/api/alerts", Rule(threshold: 0, channels: [hook]), Ct);
         var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
 
         var deadline = DateTime.UtcNow.AddSeconds(15);

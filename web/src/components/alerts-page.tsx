@@ -7,14 +7,17 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
+import { ChannelsSection, selectClass } from '@/components/alert-channels'
 import {
-  ApiError,
   alertHistoryQuery,
   alertOperators,
   alertsQuery,
   authStateQuery,
+  channelKindLabel as kindLabel,
+  channelsQuery,
   createAlert,
   deleteAlert,
+  errorsFrom,
   setAlertMuted,
   testAlert,
   updateAlert,
@@ -22,25 +25,15 @@ import {
   type AlertOperator,
   type AlertRule,
   type AlertRuleInput,
+  type Channel,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
-
-const selectClass =
-  'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
 
 const durationPattern = /^\d{1,6}\s*[smhd]$/i
 
 const formatTime = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : '—')
 
 const formatValue = (value: number | null) => (value === null ? '—' : value.toLocaleString(undefined, { maximumFractionDigits: 3 }))
-
-/** Field errors from a failed request, or `form` with a fallback message. */
-function errorsFrom(error: Error, fallback: string): Record<string, string> {
-  const fieldErrors = error instanceof ApiError ? error.errors : {}
-  return Object.keys(fieldErrors).length > 0
-    ? Object.fromEntries(Object.entries(fieldErrors).map(([field, messages]) => [field, messages.join(' ')]))
-    : { form: (error instanceof ApiError && error.title) || fallback }
-}
 
 /** Short, human-readable condition: `> 3 in 1m`. */
 const conditionText = (rule: AlertRule) => `${rule.operator} ${rule.threshold.toLocaleString()} in ${rule.window}`
@@ -59,8 +52,8 @@ export function AlertsPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Alerts</h1>
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-            Each rule counts matching events (or computes one aggregate) over a recent window, on a schedule, and calls
-            its webhook when the condition starts and stops being met.
+            Each rule counts matching events (or computes one aggregate) over a recent window, on a schedule, and
+            notifies its channels when the condition starts and stops being met.
           </p>
         </div>
         {canEdit && editing === null && (
@@ -122,6 +115,8 @@ export function AlertsPage() {
       )}
 
       {selected && <RuleDetails rule={selected} />}
+
+      <ChannelsSection canEdit={canEdit} />
     </div>
   )
 }
@@ -137,7 +132,7 @@ function StatusBadges({ rule }: { rule: AlertRule }) {
         <Badge variant="outline">Pending</Badge>
       )}
       {rule.state.lastError && <Badge variant="outline">Query error</Badge>}
-      {rule.state.notificationError && <Badge variant="outline">Webhook failing</Badge>}
+      {rule.state.notificationError && <Badge variant="outline">Notifications failing</Badge>}
       {rule.muted && <Badge variant="outline">Muted</Badge>}
     </div>
   )
@@ -212,9 +207,9 @@ function RuleRow({
             <Button
               variant="outline"
               size="xs"
-              disabled={busy || !rule.hasWebhook}
+              disabled={busy || rule.channelIds.length === 0}
               aria-label={`Send test for ${rule.title}`}
-              title={rule.hasWebhook ? undefined : 'Add a webhook URL first'}
+              title={rule.channelIds.length > 0 ? undefined : 'Choose a channel first'}
               onClick={() => test.mutate()}
             >
               {test.isPending ? 'Sending…' : 'Test'}
@@ -267,9 +262,15 @@ const deliveryLabels: Record<AlertHistoryEntry['delivery'], string> = {
   suppressed: 'Suppressed',
 }
 
+/** The rule's channels by name, in the order of the channel list. */
+const channelNames = (rule: AlertRule, channels: Channel[] | undefined) =>
+  (channels ?? []).filter((c) => rule.channelIds.includes(c.id)).map((c) => `${c.name} (${kindLabel(c.kind)})`)
+
 function RuleDetails({ rule }: { rule: AlertRule }) {
   const { data, isPending, isError } = useQuery(alertHistoryQuery(rule.id))
+  const { data: channels } = useQuery(channelsQuery)
   const state = rule.state
+  const notifies = channelNames(rule, channels)
 
   return (
     <section aria-labelledby="alert-details-heading" className="flex flex-col gap-3 rounded-md border p-4">
@@ -285,6 +286,8 @@ function RuleDetails({ rule }: { rule: AlertRule }) {
         </dd>
         <dt className="text-muted-foreground">Suppression</dt>
         <dd>{rule.suppressFor === '0s' ? 'Notify once per firing' : `At most one firing notification per ${rule.suppressFor}`}</dd>
+        <dt className="text-muted-foreground">Notifies</dt>
+        <dd>{notifies.length > 0 ? notifies.join(', ') : 'No channels: state is tracked here only'}</dd>
         {state.firingSince && (
           <>
             <dt className="text-muted-foreground">Firing since</dt>
@@ -301,7 +304,7 @@ function RuleDetails({ rule }: { rule: AlertRule }) {
         )}
         {state.notificationError && (
           <>
-            <dt className="text-muted-foreground">Webhook error</dt>
+            <dt className="text-muted-foreground">Notification error</dt>
             <dd className="text-destructive">{state.notificationError}</dd>
           </>
         )}
@@ -355,8 +358,7 @@ type FormState = {
   interval: string
   suppressFor: string
   muted: boolean
-  webhookUrl: string
-  webhookSecret: string
+  channelIds: number[]
 }
 
 const toForm = (rule: AlertRule | null): FormState => ({
@@ -368,15 +370,8 @@ const toForm = (rule: AlertRule | null): FormState => ({
   interval: rule?.interval ?? '1m',
   suppressFor: rule?.suppressFor ?? '30m',
   muted: rule?.muted ?? false,
-  webhookUrl: rule?.webhookUrl ?? '',
-  webhookSecret: rule?.webhookSecret ?? '',
+  channelIds: rule?.channelIds ?? [],
 })
-
-/** 32 random bytes, hex: a webhook signing secret. */
-function generateSecret(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(32))
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-}
 
 function validate(form: FormState): Record<string, string> {
   const errors: Record<string, string> = {}
@@ -385,8 +380,6 @@ function validate(form: FormState): Record<string, string> {
   for (const field of ['window', 'interval', 'suppressFor'] as const) {
     if (!durationPattern.test(form[field].trim())) errors[field] = 'Enter a duration such as 30s, 5m, 1h or 1d.'
   }
-  const url = form.webhookUrl.trim()
-  if (url && !/^https?:\/\//i.test(url)) errors.webhookUrl = 'Enter an http:// or https:// URL.'
   return errors
 }
 
@@ -396,6 +389,9 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
   const [form, setForm] = useState(() => toForm(rule))
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }))
+  const { data: channels } = useQuery(channelsQuery)
+  const toggleChannel = (channelId: number, on: boolean) =>
+    setForm((f) => ({ ...f, channelIds: on ? [...f.channelIds, channelId] : f.channelIds.filter((c) => c !== channelId) }))
 
   const save = useMutation({
     mutationFn: (input: AlertRuleInput) => (rule ? updateAlert(rule.id, input) : createAlert(input)),
@@ -420,8 +416,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       interval: form.interval.trim(),
       suppressFor: form.suppressFor.trim(),
       muted: form.muted,
-      webhookUrl: form.webhookUrl.trim() || null,
-      webhookSecret: form.webhookSecret || null,
+      channelIds: form.channelIds,
     })
   }
 
@@ -549,45 +544,35 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
         )}
       </div>
 
-      {field(
-        'webhookUrl',
-        'Webhook URL',
-        <Input
-          id={`${id}-webhookUrl`}
-          type="url"
-          value={form.webhookUrl}
-          onChange={(e) => set('webhookUrl', e.target.value)}
-          placeholder="https://hooks.example.com/telltail"
-          autoComplete="off"
-          aria-invalid={!!errors.webhookUrl}
-          aria-describedby={describedBy('webhookUrl', true)}
-        />,
-        'Receives a JSON POST when the rule fires and resolves. Leave empty to only track state here.',
-      )}
-
-      {field(
-        'webhookSecret',
-        'Signing secret',
-        <div className="flex gap-2">
-          <Input
-            id={`${id}-webhookSecret`}
-            value={form.webhookSecret}
-            onChange={(e) => set('webhookSecret', e.target.value)}
-            className="font-mono"
-            autoComplete="off"
-            spellCheck={false}
-            aria-invalid={!!errors.webhookSecret}
-            aria-describedby={describedBy('webhookSecret', true)}
-          />
-          <Button type="button" variant="outline" onClick={() => set('webhookSecret', generateSecret())}>
-            Generate
-          </Button>
-        </div>,
-        <>
-          Optional. Deliveries then carry <code className="font-mono">X-TellTail-Signature: sha256=…</code>, an HMAC of
-          the <code className="font-mono">X-TellTail-Timestamp</code> header, a dot and the body.
-        </>,
-      )}
+      <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('channelIds', true)}>
+        <legend className="mb-2 text-sm font-medium">Notify</legend>
+        {channels === undefined ? (
+          <p className="text-sm text-muted-foreground">Loading channels…</p>
+        ) : channels.length === 0 ? (
+          <p id={`${id}-channelIds-hint`} className="text-sm text-muted-foreground">
+            No channels yet. Add one under Channels below; until then the rule only tracks its state here.
+          </p>
+        ) : (
+          <>
+            {channels.map((channel) => (
+              <label key={channel.id} className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={form.channelIds.includes(channel.id)}
+                  onChange={(e) => toggleChannel(channel.id, e.target.checked)}
+                  className="size-4"
+                />
+                {channel.name}
+                <span className="text-muted-foreground">{kindLabel(channel.kind)}</span>
+              </label>
+            ))}
+            <p id={`${id}-channelIds-hint`} className="text-sm text-muted-foreground">
+              Each chosen channel gets the fire and resolve notifications. None: the rule only tracks its state here.
+            </p>
+          </>
+        )}
+        {fieldError('channelIds')}
+      </fieldset>
 
       <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={form.muted} onChange={(e) => set('muted', e.target.checked)} className="size-4" />

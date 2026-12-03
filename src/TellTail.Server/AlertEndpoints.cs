@@ -9,7 +9,8 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Alert rules: <c>/api/alerts</c>. Viewers read rules, state and history; Editors create, edit, mute, delete and
-/// test-send. Webhook URL, secret and delivery errors are only shown to Editors (they often carry credentials).
+/// test-send. Rules notify shared channels (<see cref="AlertChannelEndpoints"/>); delivery errors are only shown to
+/// Editors (they can echo a channel's URL, which often carries credentials).
 /// </summary>
 public static class AlertEndpoints
 {
@@ -26,6 +27,7 @@ public static class AlertEndpoints
         manage.MapPut("/{id:int}/muted", Mute).WithName("MuteAlert");
         manage.MapDelete("/{id:int}", Delete).WithName("DeleteAlert");
         manage.MapPost("/{id:int}/test", Test).WithName("TestAlert");
+        alerts.MapAlertChannelEndpoints();
         return api;
     }
 
@@ -111,7 +113,7 @@ public static class AlertEndpoints
     private static AuditTarget Target(AlertRule rule) =>
         new(AuditTargets.Alert, rule.Id.ToString(CultureInfo.InvariantCulture), rule.Title);
 
-    /// <summary>Names of the changed settings; never the webhook URL or secret themselves (they often carry credentials).</summary>
+    /// <summary>Names of the changed settings, and channels by name (never their URLs or secrets).</summary>
     private static string Changes(AlertRule before, AlertRule after)
     {
         var changed = new (string Name, bool Changed)[]
@@ -123,24 +125,40 @@ public static class AlertEndpoints
             ("interval", before.Interval != after.Interval),
             ("suppression", before.SuppressFor != after.SuppressFor),
             ("muted", before.Muted != after.Muted),
-            ("webhook URL", before.WebhookUrl != after.WebhookUrl),
-            ("webhook secret", before.WebhookSecret != after.WebhookSecret),
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
-        return changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}";
+        var added = after.Channels.Where(c => before.Channels.All(b => b.Id != c.Id)).Select(c => c.Name).Order().ToList();
+        var removed = before.Channels.Where(c => after.Channels.All(a => a.Id != c.Id)).Select(c => c.Name).Order().ToList();
+        var parts = new List<string>();
+        if (changed.Count > 0)
+        {
+            parts.Add($"Changed {string.Join(", ", changed)}");
+        }
+
+        if (added.Count > 0)
+        {
+            parts.Add($"Added channels: {string.Join(", ", added)}");
+        }
+
+        if (removed.Count > 0)
+        {
+            parts.Add($"Removed channels: {string.Join(", ", removed)}");
+        }
+
+        return parts.Count == 0 ? "No change" : string.Join("; ", parts);
     }
 
-    /// <summary>Sends a test notification with the saved settings; 400 if the rule has no notifier set up.</summary>
+    /// <summary>Sends a test notification to the rule's channels; 400 if it has none.</summary>
     private static async Task<IResult> Test(
-        int id, AlertRuleService rules, AlertRunner runner, AlertNotifications notifications, IAuditLog audit, CancellationToken cancellationToken)
+        int id, AlertRuleService rules, AlertRunner runner, IAuditLog audit, CancellationToken cancellationToken)
     {
         if (await rules.GetAsync(id, cancellationToken) is not { } rule)
         {
             return TypedResults.NotFound();
         }
 
-        if (!notifications.AnyConfigured(rule))
+        if (!AlertNotifications.AnyConfigured(rule))
         {
-            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["webhookUrl"] = ["Add a webhook URL and save first."] });
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["channelIds"] = ["Add a channel and save first."] });
         }
 
         if (await runner.TestAsync(id, cancellationToken) is not { } entry)
@@ -148,7 +166,7 @@ public static class AlertEndpoints
             return TypedResults.NotFound();
         }
 
-        // The delivery outcome only: the detail can echo the receiver's URL.
+        // The delivery outcome only: the detail can echo a channel's URL.
         await audit.RecordAsync(
             AuditActions.AlertTest,
             Target(rule),
@@ -179,9 +197,7 @@ public static class AlertEndpoints
         AlertDuration.Format(rule.Interval),
         AlertDuration.Format(rule.SuppressFor),
         rule.Muted,
-        rule.WebhookUrl is not null,
-        editor ? rule.WebhookUrl : null,
-        editor ? rule.WebhookSecret : null,
+        [.. rule.Channels.Select(c => c.Id).Order()],
         new AlertStateDto(
             rule.Status == AlertStatus.Firing ? "firing" : "ok",
             rule.LastEvaluatedAt,
@@ -193,8 +209,11 @@ public static class AlertEndpoints
         rule.CreatedAt,
         rule.UpdatedAt);
 
-    /// <summary>What Viewers see instead of a delivery error (which can name the receiver or echo its URL).</summary>
-    private const string DeliveryFailed = "Delivery failed.";
+    /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
+    internal const string DeliveryFailed = "Delivery failed.";
+
+    /// <summary>What Viewers see when some of a rule's channels failed.</summary>
+    internal const string SomeDeliveriesFailed = "Delivery failed for some channels.";
 
     private static AlertHistoryDto ToDto(AlertHistoryEntry entry, bool editor) => new(
         entry.Id,
@@ -202,11 +221,12 @@ public static class AlertEndpoints
         entry.Kind.ToString().ToLower(CultureInfo.InvariantCulture),
         entry.Value,
         entry.Delivery.ToString().ToLower(CultureInfo.InvariantCulture),
-        editor || entry.Delivery != AlertDelivery.Failed ? entry.Detail : DeliveryFailed);
+        editor || entry.Detail is null || entry.Delivery is not (AlertDelivery.Failed or AlertDelivery.Sent) ? entry.Detail
+            : entry.Delivery == AlertDelivery.Failed ? DeliveryFailed : SomeDeliveriesFailed);
 
     public sealed record MuteRequest(bool Muted);
 
-    /// <param name="WebhookUrl">Null for Viewers (see <c>HasWebhook</c>).</param>
+    /// <param name="ChannelIds">The channels notified (see <c>GET /api/alerts/channels</c>).</param>
     public sealed record AlertRuleDto(
         int Id,
         string Title,
@@ -217,9 +237,7 @@ public static class AlertEndpoints
         string Interval,
         string SuppressFor,
         bool Muted,
-        bool HasWebhook,
-        string? WebhookUrl,
-        string? WebhookSecret,
+        int[] ChannelIds,
         AlertStateDto State,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);

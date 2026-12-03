@@ -21,14 +21,12 @@ public enum AlertStatus
 
 /// <summary>
 /// An alert rule: a TQL query reduced to one number over the last <see cref="Window"/>, compared with
-/// <see cref="Threshold"/> every <see cref="Interval"/>, plus where to notify. Also holds the rule's evaluation state
+/// <see cref="Threshold"/> every <see cref="Interval"/>, plus the channels to notify. Also holds the rule's evaluation state
 /// (written only by the scheduler), so state survives restarts.
 /// </summary>
 public sealed class AlertRule
 {
     public const int MaxTitleLength = 200;
-    public const int MaxUrlLength = 2000;
-    public const int MaxSecretLength = 200;
     public const int MaxErrorLength = 1000;
 
     public int Id { get; set; }
@@ -58,11 +56,8 @@ public sealed class AlertRule
     /// <summary>Still evaluated, but sends nothing.</summary>
     public bool Muted { get; set; }
 
-    /// <summary>http(s) URL that receives a JSON POST on fire and resolve; null: no webhook.</summary>
-    public string? WebhookUrl { get; set; }
-
-    /// <summary>When set, deliveries carry an HMAC-SHA256 signature made with it.</summary>
-    public string? WebhookSecret { get; set; }
+    /// <summary>Where fire and resolve notifications go; none: the rule only tracks state.</summary>
+    public List<NotificationChannel> Channels { get; set; } = [];
 
     public DateTimeOffset CreatedAt { get; set; }
 
@@ -89,6 +84,6 @@ public sealed class AlertRule
     /// <summary>When the last firing notification was delivered (suppression starts here).</summary>
     public DateTimeOffset? LastNotifiedAt { get; set; }
 
-    /// <summary>Why the last notification failed; null if it was delivered.</summary>
+    /// <summary>Why the last notification failed for some or all channels; null if every channel got it.</summary>
     public string? NotificationError { get; set; }
 }

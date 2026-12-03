@@ -49,6 +49,7 @@ public sealed class AuditTests : IAsyncDisposable
         var token = "";
         var alertId = 0;
         var dashboardId = 0;
+        var channelId = 0;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
         const string NewPassword = "the reset password value";
 
@@ -77,13 +78,21 @@ public sealed class AuditTests : IAsyncDisposable
             ("RevokeApiKey", AuditActions.ApiKeyRevoke, () => admin.DeleteAsync($"/api/apikeys/{keyId}", Ct)),
             ("SaveRetention", AuditActions.RetentionUpdate, () => admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)),
             ("RunRetention", AuditActions.RetentionRun, () => admin.PostAsync("/api/retention/run", null, Ct)),
+            ("CreateAlertChannel", AuditActions.ChannelCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/alerts/channels", Channel(WebhookUrl, "first-webhook-secret"), Ct);
+                channelId = (await response.Content.ReadFromJsonAsync<AlertChannelEndpoints.ChannelDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateAlertChannel", AuditActions.ChannelUpdate, () => admin.PutAsJsonAsync($"/api/alerts/channels/{channelId}", Channel(WebhookUrl + "2", "second-webhook-secret"), Ct)),
+            ("TestAlertChannel", AuditActions.ChannelTest, () => admin.PostAsync($"/api/alerts/channels/{channelId}/test", null, Ct)),
             ("CreateAlert", AuditActions.AlertCreate, async () =>
             {
-                var response = await admin.PostAsJsonAsync("/api/alerts", Alert(WebhookUrl, "first-webhook-secret"), Ct);
+                var response = await admin.PostAsJsonAsync("/api/alerts", Alert(), Ct);
                 alertId = (await response.Content.ReadFromJsonAsync<AlertEndpoints.AlertRuleDto>(Ct))!.Id;
                 return response;
             }),
-            ("UpdateAlert", AuditActions.AlertUpdate, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}", Alert(WebhookUrl + "2", "second-webhook-secret"), Ct)),
+            ("UpdateAlert", AuditActions.AlertUpdate, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}", Alert(channelId), Ct)),
             ("MuteAlert", AuditActions.AlertMute, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}/muted", new { muted = true }, Ct)),
             ("TestAlert", AuditActions.AlertTest, () => admin.PostAsync($"/api/alerts/{alertId}/test", null, Ct)),
             ("DeleteAlert", AuditActions.AlertDelete, () => admin.DeleteAsync($"/api/alerts/{alertId}", Ct)),
@@ -95,6 +104,7 @@ public sealed class AuditTests : IAsyncDisposable
             }),
             ("UpdateDashboard", AuditActions.DashboardUpdate, () => admin.PutAsJsonAsync($"/api/dashboards/{dashboardId}", Dashboard("Ops v2"), Ct)),
             ("DeleteDashboard", AuditActions.DashboardDelete, () => admin.DeleteAsync($"/api/dashboards/{dashboardId}", Ct)),
+            ("DeleteAlertChannel", AuditActions.ChannelDelete, () => admin.DeleteAsync($"/api/alerts/channels/{channelId}", Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
 
@@ -117,9 +127,10 @@ public sealed class AuditTests : IAsyncDisposable
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         var adminUser = await db.Users.AsNoTracking().SingleAsync(Ct);
         var key = await db.ApiKeys.AsNoTracking().SingleAsync(Ct);
-        Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Changed webhook URL, webhook secret" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         string[] secrets = [Password, NewPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
@@ -293,7 +304,9 @@ public sealed class AuditTests : IAsyncDisposable
             .Select(e => e.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName ?? e.RoutePattern.RawText!)
             .Distinct();
 
-    private static object Alert(string webhookUrl, string webhookSecret) => new
+    private static object Channel(string url, string secret) => new { name = "Ops hook", kind = "webhook", url, secret };
+
+    private static object Alert(params int[] channelIds) => new
     {
         title = "Errors",
         query = "@Level = 'Error'",
@@ -302,8 +315,7 @@ public sealed class AuditTests : IAsyncDisposable
         window = "1m",
         interval = "10s",
         suppressFor = "5m",
-        webhookUrl,
-        webhookSecret,
+        channelIds,
     };
 
     private static object Dashboard(string title) => new

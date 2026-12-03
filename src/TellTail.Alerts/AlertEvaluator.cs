@@ -54,7 +54,7 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
         }
         else if (met)
         {
-            if (rule.Muted || !notifications.AnyConfigured(rule))
+            if (rule.Muted || !AlertNotifications.AnyConfigured(rule))
             {
                 return entries;
             }
@@ -87,7 +87,7 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
             {
                 var (delivery, error) = await notifications.SendAsync(
                     new AlertNotification(AlertNotificationKind.Resolved, rule, value, now, firingSince), cancellationToken);
-                rule.NotificationError = delivery == AlertDelivery.Failed ? Truncate(error) : null;
+                rule.NotificationError = Truncate(error);
                 entries.Add(Entry(rule, now, AlertHistoryKind.Resolved, value, delivery, error));
             }
         }
@@ -125,7 +125,7 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
             rule.LastNotifiedAt = now;
         }
 
-        rule.NotificationError = delivery == AlertDelivery.Failed ? Truncate(error) : null;
+        rule.NotificationError = Truncate(error);
         return Entry(rule, now, reminder ? AlertHistoryKind.Reminder : AlertHistoryKind.Fired, value, delivery, error);
     }
 

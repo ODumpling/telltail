@@ -1,0 +1,165 @@
+== slack ==
+{
+  "text": "[FIRING] Checkout &lt;errors&gt; &amp; timeouts: avg(Elapsed) = 312.5 (avg(Elapsed) &gt;= 250 in 5m)",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "\uD83D\uDD34 Firing: Checkout <errors> & timeouts"
+      }
+    },
+    {
+      "type": "section",
+      "fields": [
+        {
+          "type": "mrkdwn",
+          "text": "*Value*\navg(Elapsed) = 312.5"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Condition*\navg(Elapsed) &gt;= 250 in 5m"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Time*\n2026-12-03 12:00:00 UTC"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Firing since*\n2026-12-03 12:00:00 UTC"
+        }
+      ]
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Query*\n```select avg(Elapsed) where @Service = 'checkout' and Elapsed &gt; 100```"
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Open events"
+          },
+          "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+        }
+      ]
+    }
+  ]
+}
+== teams ==
+{
+  "type": "message",
+  "summary": "[FIRING] Checkout <errors> & timeouts: avg(Elapsed) = 312.5 (avg(Elapsed) >= 250 in 5m)",
+  "attachments": [
+    {
+      "contentType": "application/vnd.microsoft.card.adaptive",
+      "content": {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "msteams": {
+          "width": "Full"
+        },
+        "body": [
+          {
+            "type": "TextBlock",
+            "text": "Firing: Checkout <errors> & timeouts",
+            "size": "Large",
+            "weight": "Bolder",
+            "color": "Attention",
+            "wrap": true
+          },
+          {
+            "type": "FactSet",
+            "facts": [
+              {
+                "title": "Value",
+                "value": "avg(Elapsed) = 312.5"
+              },
+              {
+                "title": "Condition",
+                "value": "avg(Elapsed) >= 250 in 5m"
+              },
+              {
+                "title": "Time",
+                "value": "2026-12-03 12:00:00 UTC"
+              },
+              {
+                "title": "Firing since",
+                "value": "2026-12-03 12:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "type": "TextBlock",
+            "text": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
+            "fontType": "Monospace",
+            "isSubtle": true,
+            "wrap": true
+          }
+        ],
+        "actions": [
+          {
+            "type": "Action.OpenUrl",
+            "title": "Open events",
+            "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+          }
+        ]
+      }
+    }
+  ]
+}
+== webhook ==
+{
+  "status": "firing",
+  "reminder": false,
+  "text": "[FIRING] Checkout <errors> & timeouts: avg(Elapsed) = 312.5 (avg(Elapsed) >= 250 in 5m)",
+  "rule": {
+    "id": 7,
+    "title": "Checkout <errors> & timeouts",
+    "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
+    "condition": "avg(Elapsed) >= 250 in 5m"
+  },
+  "value": 312.5,
+  "operator": ">=",
+  "threshold": 250,
+  "window": "5m",
+  "firingSince": "2026-12-03T12:00:00+00:00",
+  "at": "2026-12-03T12:00:00+00:00",
+  "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+}
+== email subject ==
+[FIRING] Checkout <errors> & timeouts: avg(Elapsed) = 312.5 (avg(Elapsed) >= 250 in 5m)
+== email text ==
+Checkout <errors> & timeouts is firing.
+
+Value: avg(Elapsed) = 312.5
+Condition: avg(Elapsed) >= 250 in 5m
+Time: 2026-12-03 12:00:00 UTC
+Firing since: 2026-12-03 12:00:00 UTC
+Query: select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100
+
+Open events: https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z
+
+-- 
+Sent by TellTail
+== email html ==
+<!DOCTYPE html>
+<html><body style="font-family: system-ui, sans-serif; font-size: 14px; color: #111;">
+<h2 style="margin: 0 0 12px; color: #b91c1c;">Firing: Checkout &lt;errors&gt; &amp; timeouts</h2>
+<table style="border-collapse: collapse;">
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Value</th><td>avg(Elapsed) = 312.5</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Condition</th><td>avg(Elapsed) &gt;= 250 in 5m</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Time</th><td>2026-12-03 12:00:00 UTC</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Firing since</th><td>2026-12-03 12:00:00 UTC</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Query</th><td style="font-family: ui-monospace, monospace;">select avg(Elapsed) where @Service = &#39;checkout&#39; and Elapsed &gt; 100</td></tr>
+</table>
+<p><a href="https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&amp;from=2026-12-03T11%3A55%3A00Z&amp;to=2026-12-03T12%3A00%3A00Z">Open events</a></p>
+<p style="color: #777; font-size: 12px;">Sent by TellTail</p>
+</body></html>

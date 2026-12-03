@@ -1,12 +1,11 @@
 using Microsoft.EntityFrameworkCore;
-using TellTail.Alerts.Webhooks;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Query;
 
 namespace TellTail.Alerts;
 
-/// <summary>A rule as submitted for create or update; every field is required except the webhook and muted.</summary>
+/// <summary>A rule as submitted for create or update; every field is required except the channels and muted.</summary>
 public sealed record AlertRuleInput(
     string? Title,
     string? Query,
@@ -16,15 +15,17 @@ public sealed record AlertRuleInput(
     string? Interval,
     string? SuppressFor,
     bool? Muted,
-    string? WebhookUrl,
-    string? WebhookSecret);
+    int[]? ChannelIds);
 
 /// <summary>Field errors for an <see cref="AlertRuleInput"/>; <c>QuerySpan</c> locates a query error.</summary>
 public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan);
 
 /// <summary>Validates, stores and lists alert rules and their history.</summary>
-public sealed class AlertRuleService(MetadataDbContext db, WebhookNotifier webhook, TimeProvider time)
+public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
 {
+    /// <summary>Most channels per rule.</summary>
+    public const int MaxChannels = 20;
+
     public static readonly TimeSpan MinWindow = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan MaxWindow = TimeSpan.FromDays(30);
     public static readonly TimeSpan MinInterval = TimeSpan.FromSeconds(10);
@@ -32,10 +33,10 @@ public sealed class AlertRuleService(MetadataDbContext db, WebhookNotifier webho
     public static readonly TimeSpan MaxSuppress = TimeSpan.FromDays(30);
 
     public async Task<IReadOnlyList<AlertRule>> ListAsync(CancellationToken cancellationToken = default) =>
-        await db.AlertRules.AsNoTracking().OrderBy(r => r.Title).ThenBy(r => r.Id).ToListAsync(cancellationToken);
+        await db.AlertRules.AsNoTracking().Include(r => r.Channels).OrderBy(r => r.Title).ThenBy(r => r.Id).ToListAsync(cancellationToken);
 
     public Task<AlertRule?> GetAsync(int id, CancellationToken cancellationToken = default) =>
-        db.AlertRules.AsNoTracking().SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
+        db.AlertRules.AsNoTracking().Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
     /// <summary>Newest first.</summary>
     public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(int id, int limit, CancellationToken cancellationToken = default) =>
@@ -47,7 +48,7 @@ public sealed class AlertRuleService(MetadataDbContext db, WebhookNotifier webho
     {
         var now = time.GetUtcNow();
         var rule = new AlertRule { Title = "", Query = "", CreatedAt = now };
-        if (Apply(input, rule) is { } errors)
+        if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
@@ -64,21 +65,21 @@ public sealed class AlertRuleService(MetadataDbContext db, WebhookNotifier webho
     /// </summary>
     public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(int id, AlertRuleInput input, CancellationToken cancellationToken = default)
     {
-        var rule = await db.AlertRules.FindAsync([id], cancellationToken);
+        var rule = await db.AlertRules.Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
         if (rule is null)
         {
             return (null, null);
         }
 
-        var previousUrl = rule.WebhookUrl;
-        if (Apply(input, rule) is { } errors)
+        var previous = rule.Channels.Select(c => c.Id).ToHashSet();
+        if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
 
-        if (rule.WebhookUrl != previousUrl)
+        if (rule.Channels.Any(c => !previous.Contains(c.Id)))
         {
-            // A new receiver hasn't seen this firing: notify it afresh (and don't send it a resolve it can't match).
+            // A new channel hasn't seen this firing: notify afresh (and don't send it a resolve it can't match).
             rule.FiringNotified = false;
             rule.LastNotifiedAt = null;
             rule.NotificationError = null;
@@ -104,7 +105,7 @@ public sealed class AlertRuleService(MetadataDbContext db, WebhookNotifier webho
         await db.AlertRules.Where(r => r.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
 
     /// <summary>Copies valid input onto <paramref name="rule"/>; returns the errors instead if any field is invalid.</summary>
-    private AlertRuleErrors? Apply(AlertRuleInput input, AlertRule rule)
+    private async Task<AlertRuleErrors?> ApplyAsync(AlertRuleInput input, AlertRule rule, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         TextSpan? querySpan = null;
@@ -141,16 +142,15 @@ public sealed class AlertRuleService(MetadataDbContext db, WebhookNotifier webho
         var interval = Duration(input.Interval, "interval", MinInterval, MaxInterval, errors);
         var suppress = Duration(input.SuppressFor, "suppressFor", TimeSpan.Zero, MaxSuppress, errors);
 
-        var url = string.IsNullOrWhiteSpace(input.WebhookUrl) ? null : input.WebhookUrl.Trim();
-        if (url is not null && webhook.Validate(url) is { } urlError)
+        var ids = (input.ChannelIds ?? []).Distinct().ToArray();
+        var channels = ids.Length == 0 ? [] : await db.NotificationChannels.Where(c => ids.Contains(c.Id)).ToListAsync(cancellationToken);
+        if (ids.Length > MaxChannels)
         {
-            errors["webhookUrl"] = [urlError];
+            errors["channelIds"] = [$"Choose at most {MaxChannels} channels."];
         }
-
-        var secret = string.IsNullOrEmpty(input.WebhookSecret) ? null : input.WebhookSecret;
-        if (secret is { Length: > AlertRule.MaxSecretLength } || secret?.Contains('\0') == true)
+        else if (channels.Count != ids.Length)
         {
-            errors["webhookSecret"] = [$"Use at most {AlertRule.MaxSecretLength} characters."];
+            errors["channelIds"] = ["A chosen channel no longer exists; reload and choose again."];
         }
 
         if (errors.Count > 0)
@@ -166,8 +166,8 @@ public sealed class AlertRuleService(MetadataDbContext db, WebhookNotifier webho
         rule.Interval = interval;
         rule.SuppressFor = suppress;
         rule.Muted = input.Muted ?? false;
-        rule.WebhookUrl = url;
-        rule.WebhookSecret = secret;
+        rule.Channels.RemoveAll(c => !ids.Contains(c.Id));
+        rule.Channels.AddRange(channels.Where(c => !rule.Channels.Any(existing => existing.Id == c.Id)));
         return null;
     }
 

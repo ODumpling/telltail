@@ -7,7 +7,10 @@ using TellTail.Alerts.Webhooks;
 
 namespace TellTail.IntegrationTests;
 
-/// <summary>Webhooks can't be pointed at the server's own host or cloud metadata (SSRF), with default settings.</summary>
+/// <summary>
+/// HTTP channels (webhook, Slack, Teams) can't be pointed at the server's own host or cloud metadata (SSRF), with
+/// default settings.
+/// </summary>
 public sealed class WebhookGuardTests : IAsyncLifetime
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -29,46 +32,39 @@ public sealed class WebhookGuardTests : IAsyncLifetime
         SqliteConnection.ClearAllPools();
     }
 
-    private static object Rule(string url) => new
-    {
-        title = "x",
-        query = "",
-        @operator = ">",
-        threshold = 0,
-        window = "1m",
-        interval = "10s",
-        suppressFor = "0s",
-        webhookUrl = url,
-    };
+    private static object Channel(string url, string kind = "webhook") => new { name = "x", kind, url };
 
     [Theory]
     [InlineData("http://127.0.0.1:9/hook", "loopback")]
-    [InlineData("http://[::1]:9/hook", "loopback")]
-    [InlineData("http://169.254.169.254/latest/meta-data", "link-local")]
+    [InlineData("http://[::1]:9/hook", "loopback", "slack")]
+    [InlineData("http://169.254.169.254/latest/meta-data", "link-local", "teams")]
     [InlineData("http://[::ffff:169.254.169.254]/", "link-local")]
     [InlineData("http://0.0.0.0/", "link-local")]
     [InlineData("file:///etc/passwd", "http://")]
-    [InlineData("gopher://example.com/", "http://")]
+    [InlineData("gopher://example.com/", "http://", "slack")]
     [InlineData("/relative", "http://")]
-    public async Task Blocked_urls_are_rejected_on_save(string url, string reason)
+    public async Task Blocked_urls_are_rejected_on_save(string url, string reason, string kind = "webhook")
     {
-        var response = await _client.PostAsJsonAsync("/api/alerts", Rule(url), Ct);
+        var response = await _client.PostAsJsonAsync("/api/alerts/channels", Channel(url, kind), Ct);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
-        Assert.Contains(reason, problem.GetProperty("errors").GetProperty("webhookUrl")[0].GetString());
+        Assert.Contains(reason, problem.GetProperty("errors").GetProperty("url")[0].GetString());
     }
 
-    [Fact]
-    public async Task Names_resolving_to_blocked_addresses_are_refused_at_connect_time()
+    [Theory]
+    [InlineData("webhook")]
+    [InlineData("slack")]
+    [InlineData("teams")]
+    public async Task Names_resolving_to_blocked_addresses_are_refused_at_connect_time(string kind)
     {
         var port = new Uri(_receiver.Url).Port;
-        var created = await _client.PostAsJsonAsync("/api/alerts", Rule($"http://localhost:{port}/hook"), Ct);
+        var created = await _client.PostAsJsonAsync("/api/alerts/channels", Channel($"http://localhost:{port}/hook", kind), Ct);
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
         var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
 
-        var result = await (await _client.PostAsync($"/api/alerts/{id}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
-        Assert.Equal("failed", result.GetProperty("delivery").GetString());
-        Assert.Contains("loopback", result.GetProperty("detail").GetString());
+        var result = await (await _client.PostAsync($"/api/alerts/channels/{id}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.False(result.GetProperty("delivered").GetBoolean());
+        Assert.Contains("loopback", result.GetProperty("error").GetString());
         Assert.Empty(_receiver.Deliveries);
     }
 

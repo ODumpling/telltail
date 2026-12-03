@@ -89,6 +89,10 @@ public static class AuditActions
     public const string DashboardCreate = "dashboard.create";
     public const string DashboardUpdate = "dashboard.update";
     public const string DashboardDelete = "dashboard.delete";
+    public const string ChannelCreate = "channel.create";
+    public const string ChannelUpdate = "channel.update";
+    public const string ChannelDelete = "channel.delete";
+    public const string ChannelTest = "channel.test";
 }
 
 public static class AuditTargets
@@ -98,4 +102,5 @@ public static class AuditTargets
     public const string Settings = "settings";
     public const string Alert = "alert";
     public const string Dashboard = "dashboard";
+    public const string Channel = "channel";
 }

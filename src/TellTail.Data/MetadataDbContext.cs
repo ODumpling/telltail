@@ -25,6 +25,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<AlertRule> AlertRules => Set<AlertRule>();
 
+    public DbSet<NotificationChannel> NotificationChannels => Set<NotificationChannel>();
+
     public DbSet<AlertHistoryEntry> AlertHistory => Set<AlertHistoryEntry>();
 
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
@@ -48,10 +50,21 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
         var rule = modelBuilder.Entity<AlertRule>();
         rule.Property(r => r.Title).HasMaxLength(AlertRule.MaxTitleLength);
-        rule.Property(r => r.WebhookUrl).HasMaxLength(AlertRule.MaxUrlLength);
-        rule.Property(r => r.WebhookSecret).HasMaxLength(AlertRule.MaxSecretLength);
         rule.Property(r => r.Operator).HasConversion<string>().HasMaxLength(32);
         rule.Property(r => r.Status).HasConversion<string>().HasMaxLength(16);
+
+        // Rule ↔ channel links: deleting a rule drops its links; a channel still linked to a rule can't be deleted.
+        rule.HasMany(r => r.Channels).WithMany(c => c.Rules).UsingEntity(
+            "AlertRuleChannels",
+            l => l.HasOne(typeof(NotificationChannel)).WithMany().HasForeignKey("ChannelId").OnDelete(DeleteBehavior.Restrict),
+            r => r.HasOne(typeof(AlertRule)).WithMany().HasForeignKey("RuleId").OnDelete(DeleteBehavior.Cascade));
+
+        var channel = modelBuilder.Entity<NotificationChannel>();
+        channel.Property(c => c.Name).HasMaxLength(NotificationChannel.MaxNameLength);
+        channel.Property(c => c.Kind).HasConversion<string>().HasMaxLength(16);
+        channel.Property(c => c.Url).HasMaxLength(NotificationChannel.MaxUrlLength);
+        channel.Property(c => c.Secret).HasMaxLength(NotificationChannel.MaxSecretLength);
+        channel.Property(c => c.Recipients).HasMaxLength(NotificationChannel.MaxRecipientsLength);
 
         var history = modelBuilder.Entity<AlertHistoryEntry>();
         history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);

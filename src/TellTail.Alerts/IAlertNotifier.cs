@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using TellTail.Data.Alerts;
 
 namespace TellTail.Alerts;
@@ -10,54 +11,56 @@ public enum AlertNotificationKind
     Test,
 }
 
-/// <summary>One notification for a rule.</summary>
+/// <summary>One notification for a rule; it goes to every channel in <c>Rule.Channels</c>.</summary>
 /// <param name="Value">The evaluated value (null for a test, or an aggregate without a value).</param>
 /// <param name="Reminder">A repeat notification for a rule that is still firing.</param>
 public sealed record AlertNotification(
     AlertNotificationKind Kind, AlertRule Rule, double? Value, DateTimeOffset At, DateTimeOffset? FiringSince, bool Reminder = false);
 
-/// <summary>The outcome of one notifier's delivery.</summary>
+/// <summary>The outcome of one delivery.</summary>
 /// <param name="Error">Why it failed; null when delivered.</param>
-public sealed record NotifierResult(string Notifier, int Attempts, string? Error)
+public sealed record DeliveryResult(int Attempts, string? Error)
 {
     public bool Delivered => Error is null;
 }
 
-/// <summary>A way to deliver alert notifications (webhook, ...). Registered as a singleton; one call per notification.</summary>
+/// <summary>Delivers to one kind of channel (webhook, email, ...). Registered as a singleton; one call per channel and notification.</summary>
 public interface IAlertNotifier
 {
-    /// <summary>Short name for history and errors, e.g. <c>Webhook</c>.</summary>
-    string Name { get; }
-
-    /// <summary>Whether the rule has this notifier set up.</summary>
-    bool IsConfigured(AlertRule rule);
+    ChannelKind Kind { get; }
 
     /// <summary>Delivers (retrying as it sees fit); failures are returned, not thrown.</summary>
-    Task<NotifierResult> SendAsync(AlertNotification notification, CancellationToken cancellationToken);
+    Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, CancellationToken cancellationToken);
 }
 
-/// <summary>Sends a notification through every notifier the rule has set up.</summary>
-public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers)
+/// <summary>Sends a notification to every channel of its rule.</summary>
+public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IOptions<AlertOptions> options)
 {
-    private readonly IAlertNotifier[] _notifiers = [.. notifiers];
+    private readonly Dictionary<ChannelKind, IAlertNotifier> _notifiers = notifiers.ToDictionary(n => n.Kind);
 
-    public bool AnyConfigured(AlertRule rule) => _notifiers.Any(n => n.IsConfigured(rule));
+    public static bool AnyConfigured(AlertRule rule) => rule.Channels.Count > 0;
 
     /// <summary>
-    /// <see cref="AlertDelivery.None"/> if nothing is set up, <see cref="AlertDelivery.Sent"/> if at least one notifier
-    /// delivered, else <see cref="AlertDelivery.Failed"/>; <c>Error</c> joins the failures.
+    /// <see cref="AlertDelivery.None"/> if the rule has no channels, <see cref="AlertDelivery.Sent"/> if at least one
+    /// channel got it, else <see cref="AlertDelivery.Failed"/>; <c>Error</c> joins the failures (<c>channel: error</c>).
     /// </summary>
     public async Task<(AlertDelivery Delivery, string? Error)> SendAsync(AlertNotification notification, CancellationToken cancellationToken)
     {
-        var configured = _notifiers.Where(n => n.IsConfigured(notification.Rule)).ToArray();
-        if (configured.Length == 0)
+        var channels = notification.Rule.Channels.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ThenBy(c => c.Id).ToArray();
+        if (channels.Length == 0)
         {
             return (AlertDelivery.None, null);
         }
 
-        var results = await Task.WhenAll(configured.Select(n => n.SendAsync(notification, cancellationToken)));
-        var errors = results.Where(r => !r.Delivered).Select(r => $"{r.Notifier}: {r.Error}").ToArray();
+        var message = AlertMessage.From(notification, options.Value.PublicUrl);
+        var results = await Task.WhenAll(channels.Select(async c => (Channel: c, Result: await SendAsync(message, c, cancellationToken))));
+        var errors = results.Where(r => !r.Result.Delivered).Select(r => $"{r.Channel.Name}: {r.Result.Error}").ToArray();
         var error = errors.Length == 0 ? null : string.Join("; ", errors);
-        return (results.Any(r => r.Delivered) ? AlertDelivery.Sent : AlertDelivery.Failed, error);
+        return (results.Any(r => r.Result.Delivered) ? AlertDelivery.Sent : AlertDelivery.Failed, error);
     }
+
+    private Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, CancellationToken cancellationToken) =>
+        _notifiers.TryGetValue(channel.Kind, out var notifier)
+            ? notifier.SendAsync(message, channel, cancellationToken)
+            : Task.FromResult(new DeliveryResult(0, $"No notifier for {channel.Kind} channels."));
 }

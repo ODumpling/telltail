@@ -14,11 +14,21 @@ public sealed class AlertOptions
     /// <summary>Most rules evaluated at once.</summary>
     public int MaxConcurrency { get; set; } = 4;
 
+    /// <summary>
+    /// The address users reach this server at (e.g. <c>https://logs.example.com</c>); notifications then link to the
+    /// Events page filtered by the rule's query. Unset: no link.
+    /// </summary>
+    public string? PublicUrl { get; set; }
+
+    /// <summary>Outgoing HTTP for webhook, Slack and Teams channels.</summary>
     public WebhookOptions Webhook { get; set; } = new();
+
+    /// <summary>SMTP for email channels.</summary>
+    public EmailOptions Email { get; set; } = new();
 }
 
 /// <summary>
-/// Webhook delivery and which addresses webhooks may reach (<c>Alerts:Webhook:*</c>). The server makes these requests,
+/// HTTP delivery (webhook, Slack, Teams) and which addresses it may reach (<c>Alerts:Webhook:*</c>). The server makes these requests,
 /// so by default they can't reach link-local addresses (cloud metadata services), loopback or other special ranges;
 /// private networks are allowed, since a self-hosted server usually notifies something on its own network.
 /// </summary>
@@ -44,4 +54,38 @@ public sealed class WebhookOptions
 
     /// <summary>CIDRs always blocked, unless also in <see cref="AllowedNetworks"/>.</summary>
     public string[]? DeniedNetworks { get; set; }
+}
+
+/// <summary>SMTP server for email channels (<c>Alerts:Email:*</c>); email channels need <see cref="Host"/> and <see cref="From"/>.</summary>
+public sealed class EmailOptions
+{
+    public string? Host { get; set; }
+
+    /// <summary>0: the default for <see cref="Security"/> (25, or 465 for <c>SslOnConnect</c>).</summary>
+    public int Port { get; set; }
+
+    /// <summary>
+    /// <c>Auto</c> (default: TLS on 465, else STARTTLS if offered), <c>None</c>, <c>StartTls</c> (required),
+    /// <c>StartTlsWhenAvailable</c> or <c>SslOnConnect</c>.
+    /// </summary>
+    public MailKit.Security.SecureSocketOptions Security { get; set; } = MailKit.Security.SecureSocketOptions.Auto;
+
+    /// <summary>Signs in when set (set the password through the environment: <c>Alerts__Email__Password</c>).</summary>
+    public string? UserName { get; set; }
+
+    public string? Password { get; set; }
+
+    /// <summary>Sender, e.g. <c>TellTail &lt;alerts@example.com&gt;</c>.</summary>
+    public string? From { get; set; }
+
+    /// <summary>Per attempt, connect to sent.</summary>
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Attempts per notification (connection errors, timeouts and 4xx replies are retried).</summary>
+    public int MaxAttempts { get; set; } = 3;
+
+    /// <summary>Wait before the 2nd attempt; doubles for each later one.</summary>
+    public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(2);
+
+    public bool IsConfigured => !string.IsNullOrWhiteSpace(Host) && !string.IsNullOrWhiteSpace(From);
 }
