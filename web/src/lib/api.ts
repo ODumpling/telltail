@@ -129,3 +129,33 @@ export async function createApiKey(request: CreateApiKeyRequest): Promise<Create
 export async function revokeApiKey(id: number): Promise<void> {
   await send('DELETE', `/api/apikeys/${id}`)
 }
+
+/** A sealed Parquet segment from the catalog. `path` is relative to the data folder. */
+export type Segment = {
+  id: string
+  path: string
+  minTimestamp: string
+  maxTimestamp: string
+  rows: number
+  bytes: number
+  services: string[]
+  levels: string[]
+  sealedAt: string
+}
+
+export type StorageUsage = {
+  totalRows: number
+  totalBytes: number
+  hotRows: number
+  hotBytes: number
+  segmentCount: number
+  segmentRows: number
+  segmentBytes: number
+  /** Newest data first. */
+  segments: Segment[]
+}
+
+export const storageQuery = queryOptions({
+  queryKey: ['admin', 'storage'],
+  queryFn: () => getJson<StorageUsage>('/api/admin/storage'),
+})

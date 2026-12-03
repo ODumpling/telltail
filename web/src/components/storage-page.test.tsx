@@ -1,0 +1,111 @@
+import { screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import { renderApp } from '@/test/render-app'
+import type { Segment, StorageUsage } from '@/lib/api'
+import { formatBytes } from '@/lib/format'
+
+function segment(overrides: Partial<Segment>): Segment {
+  return {
+    id: '0193f000-0000-7000-8000-000000000001',
+    path: 'segments/events/2026/12/03/seg-0193f000-0000-7000-8000-000000000001.parquet',
+    minTimestamp: '2026-12-03T10:00:00Z',
+    maxTimestamp: '2026-12-03T10:14:59Z',
+    rows: 1000,
+    bytes: 2048,
+    services: ['orders'],
+    levels: ['Information'],
+    sealedAt: '2026-12-03T10:15:00Z',
+    ...overrides,
+  }
+}
+
+function stubStorage(...responses: (StorageUsage | Response)[]) {
+  const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    if (String(input) === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
+    if (String(input) !== '/api/admin/storage') return new Response(null, { status: 404 })
+    const next = responses.length > 1 ? responses.shift()! : responses[0]
+    return next instanceof Response ? next : Response.json(next)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+const usage: StorageUsage = {
+  totalRows: 1_250_000,
+  totalBytes: 3 * 1024 * 1024,
+  hotRows: 250_000,
+  hotBytes: 1024 * 1024,
+  segmentCount: 2,
+  segmentRows: 1_000_000,
+  segmentBytes: 2 * 1024 * 1024,
+  segments: [
+    segment({ id: 'b', rows: 600_000, bytes: 1536 * 1024, services: ['orders', 'payments'] }),
+    segment({ id: 'a', rows: 400_000, bytes: 512 * 1024, services: [] }),
+  ],
+}
+
+function stat(label: string) {
+  return screen.getByText(label, { selector: 'dt' }).parentElement!
+}
+
+describe('Settings > Storage', () => {
+  it('shows totals, hot table, segment count and the segment list', async () => {
+    stubStorage(usage)
+
+    renderApp('/settings/storage')
+
+    const rows = await screen.findAllByRole('row')
+    expect(screen.getByRole('link', { name: 'Storage' })).toHaveAttribute('aria-current', 'page')
+    expect(stat('Total events')).toHaveTextContent((1_250_000).toLocaleString())
+    expect(stat('On disk')).toHaveTextContent('3.0 MB')
+    expect(stat('Hot table')).toHaveTextContent((250_000).toLocaleString())
+    expect(stat('Hot table')).toHaveTextContent('1.0 MB')
+    expect(stat('Segments')).toHaveTextContent(/^Segments2/)
+    expect(stat('Segments')).toHaveTextContent(`${(1_000_000).toLocaleString()} events · 2.0 MB`)
+
+    expect(rows).toHaveLength(3)
+    const newest = rows[1]
+    const [range, events, size, services] = within(newest).getAllByRole('cell')
+    expect(within(range).getByText(new Date('2026-12-03T10:00:00Z').toLocaleString())).toHaveAttribute(
+      'dateTime',
+      '2026-12-03T10:00:00Z',
+    )
+    expect(within(range).getByText(new Date('2026-12-03T10:14:59Z').toLocaleString())).toBeInTheDocument()
+    expect(events).toHaveTextContent((600_000).toLocaleString())
+    expect(size).toHaveTextContent('1.5 MB')
+    expect(services).toHaveTextContent('orders, payments')
+    expect(within(rows[2]).getAllByRole('cell')[3]).toHaveTextContent('—')
+  })
+
+  it('says when nothing is sealed yet and refreshes on demand', async () => {
+    const user = userEvent.setup()
+    const empty: StorageUsage = { ...usage, totalRows: 3, hotRows: 3, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
+    const fetchMock = stubStorage(empty, usage)
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText('No sealed segments yet.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findAllByRole('row')).toHaveLength(3)
+    expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/admin/storage')).toHaveLength(2)
+  })
+
+  it('shows an error when the API fails', async () => {
+    stubStorage(new Response(null, { status: 500 }))
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t load storage usage')
+  })
+})
+
+describe('formatBytes', () => {
+  it('uses 1024-based units with one decimal below 10', () => {
+    expect(formatBytes(0)).toBe('0 B')
+    expect(formatBytes(1023)).toBe('1023 B')
+    expect(formatBytes(1536)).toBe('1.5 KB')
+    expect(formatBytes(20 * 1024 * 1024)).toBe('20 MB')
+    expect(formatBytes(5 * 1024 ** 4)).toBe('5.0 TB')
+  })
+})

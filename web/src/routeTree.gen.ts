@@ -18,6 +18,7 @@ import { Route as SignalsRouteImport } from './routes/signals'
 import { Route as TracesRouteImport } from './routes/traces'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
+import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -64,6 +65,11 @@ const SettingsApiKeysRoute = SettingsApiKeysRouteImport.update({
   path: '/api-keys',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsStorageRoute = SettingsStorageRouteImport.update({
+  id: '/storage',
+  path: '/storage',
+  getParentRoute: () => SettingsRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -74,6 +80,7 @@ export interface FileRoutesByFullPath {
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/storage': typeof SettingsStorageRoute
   '/settings/': typeof SettingsIndexRoute
 }
 export interface FileRoutesByTo {
@@ -84,6 +91,7 @@ export interface FileRoutesByTo {
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/storage': typeof SettingsStorageRoute
   '/settings': typeof SettingsIndexRoute
 }
 export interface FileRoutesById {
@@ -96,6 +104,7 @@ export interface FileRoutesById {
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/storage': typeof SettingsStorageRoute
   '/settings/': typeof SettingsIndexRoute
 }
 export interface FileRouteTypes {
@@ -109,6 +118,7 @@ export interface FileRouteTypes {
     | '/signals'
     | '/traces'
     | '/settings/api-keys'
+    | '/settings/storage'
     | '/settings/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -119,6 +129,7 @@ export interface FileRouteTypes {
     | '/signals'
     | '/traces'
     | '/settings/api-keys'
+    | '/settings/storage'
     | '/settings'
   id:
     | '__root__'
@@ -130,6 +141,7 @@ export interface FileRouteTypes {
     | '/signals'
     | '/traces'
     | '/settings/api-keys'
+    | '/settings/storage'
     | '/settings/'
   fileRoutesById: FileRoutesById
 }
@@ -208,16 +220,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsApiKeysRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/storage': {
+      id: '/settings/storage'
+      path: '/storage'
+      fullPath: '/settings/storage'
+      preLoaderRoute: typeof SettingsStorageRouteImport
+      parentRoute: typeof SettingsRoute
+    }
   }
 }
 
 interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
+  SettingsStorageRoute: typeof SettingsStorageRoute
   SettingsIndexRoute: typeof SettingsIndexRoute
 }
 
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
+  SettingsStorageRoute: SettingsStorageRoute,
   SettingsIndexRoute: SettingsIndexRoute,
 }
 
