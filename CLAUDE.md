@@ -21,6 +21,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Lint / typecheck: `pnpm -C web lint` · `pnpm -C web typecheck` (.NET: warnings are errors)
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Web deps: `pnpm -C web install` (pnpm only)
+- Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail` (non-root, data dir via `Storage__DataPath=/data`; CI builds + smoke-tests, no push)
 
 ## Config
 

@@ -82,3 +82,36 @@ jobs:
 
       - name: Build
         run: pnpm build
+
+  docker:
+    name: Docker image build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Build only; the image is not pushed yet.
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: telltail:ci
+          build-args: SOURCE_COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          docker run -d --name telltail -p 5341:80 -v telltail:/data telltail:ci
+          for _ in $(seq 1 30); do curl -fs http://localhost:5341/health/ready && break; sleep 1; done
+          curl -fsS http://localhost:5341/health/ready
+          curl -fsS http://localhost:5341/api/version
+          curl -fsS http://localhost:5341/ | grep -q '<title>TellTail</title>'
+          test "$(docker exec telltail id -u)" != 0
+
+      - name: Container logs
+        if: failure()
+        run: docker logs telltail
