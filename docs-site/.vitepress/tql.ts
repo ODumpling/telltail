@@ -11,7 +11,7 @@ export const tql: LanguageRegistration = {
     { name: 'support.variable.builtin.tql', match: '@[A-Za-z_][A-Za-z0-9_]*' },
     {
       name: 'keyword.control.tql',
-      match: '(?i)\\b(and|or|not|like|ci_contains|has|select|where|group|by|distinct)\\b',
+      match: '(?i)\\b(and|or|not|like|ci_contains|matches|has|select|where|group|by|distinct)\\b',
     },
     { name: 'support.function.tql', match: '(?i)\\b(count|sum|avg|min|max|percentile|time)(?=\\s*\\()' },
     { name: 'constant.language.tql', match: '(?i)\\b(true|false|null)\\b' },

@@ -1,0 +1,158 @@
+namespace TellTail.Query.Tests;
+
+/// <summary>
+/// The .NET translation of TQL regular expressions matches what RE2 (the stores) matches. Expected values are RE2's;
+/// <c>StorageConformanceTests</c> checks the same on the real backends.
+/// </summary>
+public sealed class TqlRegexTests
+{
+    [Theory]
+    // Unanchored search; ^ and $ only at the ends ($ not before a final \n).
+    [InlineData("ab", "xaby", true)]
+    [InlineData("^ab$", "ab", true)]
+    [InlineData("^ab$", "ab\n", false)]
+    [InlineData(@"\Aab\z", "ab", true)]
+    [InlineData("", "anything", true)]
+    [InlineData("a|", "x", true)]
+    // . is any code point but \n unless (?s); classes and \D match \n.
+    [InlineData("a.b", "a\nb", false)]
+    [InlineData("(?s)a.b", "a\nb", true)]
+    [InlineData("(?s:a.)b|x", "a\nb", true)]
+    [InlineData("a[^x]b", "a\nb", true)]
+    [InlineData(@"a\Db", "a\nb", true)]
+    [InlineData("^.$", "😀", true)]
+    [InlineData("^..$", "😀", false)]
+    [InlineData("^[^a]$", "😀", true)]
+    [InlineData("^😀+$", "😀😀", true)]
+    [InlineData(@"^[\x{1F600}-\x{1F64F}]$", "🙂", true)]
+    [InlineData(@"^\x{1F600}$", "😀", true)]
+    // (?m): ^ and $ at line breaks.
+    [InlineData("(?m)^b$", "a\nb\nc", true)]
+    [InlineData("^b$", "a\nb\nc", false)]
+    // ASCII \d \w \s.
+    [InlineData(@"^\d+$", "123", true)]
+    [InlineData(@"\d", "٣", false)]
+    [InlineData(@"\w", "é", false)]
+    [InlineData(@"^\W$", "é", true)]
+    [InlineData(@"\s", "\v", false)]
+    [InlineData(@"\s", "\t", true)]
+    [InlineData(@"[[:alpha:]]", "é", false)]
+    [InlineData(@"^[[:^digit:]x]+$", "ab", true)]
+    [InlineData(@"\bfoo\b", "a foo.", true)]
+    [InlineData(@"\bfoo\b", "afoo", false)]
+    // Unicode general categories.
+    [InlineData(@"^\p{L}+$", "Straße", true)]
+    [InlineData(@"^\pL$", "𐐀", true)]
+    [InlineData(@"\p{Nd}", "٣", true)]
+    [InlineData(@"\PL", "abc", false)]
+    // (?i): simple case folding orbits, as RE2: Kelvin sign and k, long s and s, all three sigmas; not ß/ss or Turkic i.
+    [InlineData("(?i)ERROR", "error", true)]
+    [InlineData("(?i)k", "K", true)]
+    [InlineData("(?i)K", "K", true)]
+    [InlineData("(?i)s", "ſ", true)]
+    [InlineData("(?i)οδος", "ΟΔΟΣ", true)]
+    [InlineData("(?i)straße", "STRASSE", false)]
+    [InlineData("(?i)ß", "ẞ", true)]
+    [InlineData("(?i)i", "İ", false)]
+    [InlineData("(?i)I", "ı", false)]
+    [InlineData("(?i)ǆ", "ǅ", true)]
+    [InlineData("(?i)\U00010400", "\U00010428", true)]
+    [InlineData("(?i)[a-z]", "K", true)]
+    [InlineData("(?i)[^k]", "K", false)]
+    [InlineData(@"(?i)\w", "K", true)]
+    [InlineData(@"(?i)\W", "K", false)]
+    [InlineData(@"(?i)\p{Lu}", "a", true)]
+    [InlineData("a(?i)b|c", "aB", true)]
+    [InlineData("a(?i)b|C", "c", true)]
+    [InlineData("(?i:a)b", "AB", false)]
+    [InlineData("(?i)a(?-i)b", "AB", false)]
+    // Escapes, repeats, literal punctuation.
+    [InlineData(@"\.\*\+\?\(\)\[\]\{\}\|\^\$\\", @".*+?()[]{}|^$\", true)]
+    [InlineData(@"\x41\t", "A\t", true)]
+    [InlineData("}]", "}]", true)]
+    [InlineData("^a{2,3}$", "aaaa", false)]
+    [InlineData("^a{2,}$", "aaaa", true)]
+    [InlineData("^(?:ab){2}$", "abab", true)]
+    [InlineData("^a+?$", "aaa", true)]
+    [InlineData("[]a]", "]", true)]
+    [InlineData("[a-]", "-", true)]
+    [InlineData(@"[\d-z]", "-", true)]
+    [InlineData("(a|b)*c", "ababc", true)]
+    public void Matches_like_re2(string pattern, string value, bool expected) =>
+        Assert.Equal(expected, TqlRegex.Compile(pattern).IsMatch(value));
+
+    [Theory]
+    [InlineData(@"(a)\1", "Backreferences", 3, 2)]
+    [InlineData("(?=a)", "Lookahead", 0, 3)]
+    [InlineData("(?<!a)", "Lookbehind", 0, 4)]
+    [InlineData("(?<n>a)", "Named groups", 0, 3)]
+    [InlineData("(?P<n>a)", "Named groups", 0, 3)]
+    [InlineData("(?>a)", "Atomic groups", 0, 3)]
+    [InlineData("(?x)a", "Unsupported group", 0, 3)]
+    [InlineData("(?i-)a", "Unsupported group", 0, 5)]
+    [InlineData("(?)", "Unsupported group", 0, 3)]
+    [InlineData("*a", "Nothing to repeat", 0, 1)]
+    [InlineData("a|*", "Nothing to repeat", 2, 1)]
+    [InlineData("^*", "Nothing to repeat", 1, 1)]
+    [InlineData("(?i)+", "Nothing to repeat", 4, 1)]
+    [InlineData("a**", "can't follow another repeat", 2, 1)]
+    [InlineData("a{2}{3}", "can't follow another repeat", 4, 3)]
+    [InlineData("a{1001}", "Bad repeat count", 1, 6)]
+    [InlineData("a{3,2}", "Bad repeat count", 1, 5)]
+    [InlineData("(a{100}){11}", "Nested repeats", 8, 4)]
+    [InlineData("a{,2}", "Escape '{'", 1, 1)]
+    [InlineData("a{x", "Escape '{'", 1, 1)]
+    [InlineData("(a", "Missing ')'", 0, 1)]
+    [InlineData("a)", "Unmatched ')'", 1, 1)]
+    [InlineData("[a", "Missing ']'", 0, 1)]
+    [InlineData("[z-a]", "Bad range", 1, 3)]
+    [InlineData("[[:alfa:]]", "Unknown character class", 1, 8)]
+    [InlineData(@"\p{Greek}", "Unknown or unsupported Unicode category", 0, 9)]
+    [InlineData(@"\p{C}", "Unknown or unsupported Unicode category", 0, 5)]
+    [InlineData(@"\Qa\E", "Unsupported escape", 0, 2)]
+    [InlineData(@"\Z", "Unsupported escape", 0, 2)]
+    [InlineData(@"[\b]", "can't be used inside", 1, 2)]
+    [InlineData(@"\x{D800}", "Bad \\x escape", 0, 8)]
+    [InlineData(@"\x4", "Bad \\x escape", 0, 3)]
+    [InlineData("a\\", "Trailing backslash", 1, 1)]
+    [InlineData(@"\p{L}{200}", "too large", 0, 10)]
+    [InlineData(@"\p{L}{100}", "too large", 0, 10)]
+    public void Rejects_what_re2_or_the_translation_cannot_do_the_same(string pattern, string message, int start, int length)
+    {
+        var error = Assert.Throws<TqlException>(() => TqlRegex.Compile(pattern));
+
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        Assert.Equal(new TextSpan(start, length), error.Span);
+    }
+
+    [Theory]
+    [InlineData(@"\p{L}{10}")]
+    [InlineData(@"^[\p{L}\p{N}_-]+$")]
+    [InlineData("(a{10}){100}")]
+    [InlineData(".{1000}")]
+    [InlineData(@"(?i)[\w.-]+@[\w-]+\.[a-z]{2,}")]
+    public void Accepts_patterns_up_to_the_limits(string pattern) => Assert.NotNull(TqlRegex.Compile(pattern));
+
+    [Fact]
+    public void Size_estimate_rejects_classes_of_many_ranges_repeated_many_times()
+    {
+        // 384 one-character ranges, 300 times: small for .NET (one class node), large for RE2 (a range is an instruction).
+        var alternate = string.Concat(Enumerable.Range(0, 384).Select(i => (char)(0x100 + (2 * i))));
+
+        var error = Assert.Throws<TqlException>(() => TqlRegex.Compile($"[{alternate}]{{300}}"));
+
+        Assert.Contains("too large", error.Message, StringComparison.Ordinal);
+        Assert.NotNull(TqlRegex.Compile($"[{alternate}]{{200}}"));
+    }
+
+    [Fact]
+    public void Catastrophic_backtracking_patterns_run_in_linear_time()
+    {
+        var regex = TqlRegex.Compile("^(a+)+$");
+        var value = new string('a', 100_000) + "!";
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.DoesNotMatch(regex, value);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+    }
+}

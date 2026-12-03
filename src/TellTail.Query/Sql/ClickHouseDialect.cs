@@ -6,7 +6,8 @@ namespace TellTail.Query.Sql;
 /// ClickHouse: <c>{name:Type}</c> server-side parameters; attributes are JSON text, so a JSON path is a JSON array of
 /// keys (bound as one string) walked with <c>JSONExtractRaw</c>; <c>LIKE</c> escapes with a backslash;
 /// case-insensitive contains as a substring test on <c>lowerUTF8</c> of both sides; the resource map yields NULL for a
-/// missing key; UUIDs order by their text.
+/// missing key; UUIDs order by their text; regular expressions with <c>match</c> (RE2, but <c>.</c> matches <c>\n</c>
+/// unless the pattern starts with <c>(?-s)</c>).
 /// </summary>
 public sealed class ClickHouseDialect : ISqlDialect
 {
@@ -41,6 +42,11 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string Like(string expression, string pattern) => $"{expression} LIKE {pattern}";
 
     public string ContainsIgnoreCase(string expression, string text) => $"position({Lower(expression)}, {Lower(text)}) > 0";
+
+    // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on).
+    public string RegexPattern(string pattern) => "(?-s)" + pattern;
+
+    public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 
     // JSONExtractRaw re-serializes compactly, so equal values give equal text.
     public string JsonText(string column, string path)

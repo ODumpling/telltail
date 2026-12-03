@@ -5,9 +5,9 @@ namespace TellTail.Query;
 
 /// <summary>
 /// Parses TQL filters into a typed <see cref="Predicate"/> tree (Pratt parser). Precedence, loosest first:
-/// <c>or</c>, <c>and</c>, prefix <c>not</c>, comparisons (<c>= != &lt;&gt; &lt; &lt;= &gt; &gt;= like ci_contains</c>,
-/// not chainable). Strings are single- or double-quoted. A string standing alone as a condition is a message search
-/// (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
+/// <c>or</c>, <c>and</c>, prefix <c>not</c>, comparisons (<c>= != &lt;&gt; &lt; &lt;= &gt; &gt;= like ci_contains
+/// matches</c>, not chainable). Strings are single- or double-quoted. A string standing alone as a condition is a
+/// message search (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
 /// <see cref="ParseAggregate"/> parses <c>select aggregate, ... [where filter] [group by key, ...]</c>.
 /// </summary>
 public static partial class TqlParser
@@ -41,7 +41,7 @@ public static partial class TqlParser
 
     /// <summary>
     /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
-    /// other than <c>like</c>/<c>ci_contains</c> (so <c>select = 1</c> is still a filter on an attribute called select).
+    /// other than <c>like</c>/<c>ci_contains</c>/<c>matches</c> (so <c>select = 1</c> is still a filter on an attribute called select).
     /// </summary>
     public static bool IsAggregate(string text)
     {
@@ -49,9 +49,9 @@ public static partial class TqlParser
         try
         {
             var lexer = new TqlLexer(text);
-            // select like 'x' / select ci_contains 'x' are filters on an attribute called select.
+            // select like 'x' / select ci_contains 'x' / select matches 'x' are filters on an attribute called select.
             return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next
-                && !IsWord(next, "like") && !IsWord(next, "ci_contains");
+                && !IsWord(next, "like") && !IsWord(next, "ci_contains") && !IsWord(next, "matches");
         }
         catch (TqlException)
         {
@@ -366,7 +366,7 @@ public static partial class TqlParser
 
                     var operand = ParseExpression(precedence);
                     left = TextOperator(op) is { } textOperator
-                        ? BindTextMatch(left, op, textOperator, operand)
+                        ? BindTextMatch(left, op, textOperator, operand, text)
                         : BindComparison(left, op, operand);
                     continue;
                 }
@@ -457,9 +457,9 @@ public static partial class TqlParser
             return new HasPredicate(property, TextSpan.Between(has.Span, close.Span));
         }
 
-        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right)
+        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string source)
         {
-            var name = op == TextMatchOperator.Like ? "like" : "ci_contains";
+            var name = op.Keyword();
             if (right is Predicate)
             {
                 throw new TqlException("Expected a property or value here.", right.Span);
@@ -468,7 +468,13 @@ public static partial class TqlParser
             var span = TextSpan.Between(left.Span, right.Span);
             if (left is not Property property || right is not StringLiteral pattern)
             {
-                throw new TqlException($"Put a property before {name} and a quoted string after it, such as Path {name} '/api/%'.", span);
+                var example = op switch
+                {
+                    TextMatchOperator.Like => "'/api/%'",
+                    TextMatchOperator.Matches => @"'^/api/v\d+/'",
+                    _ => "'api'",
+                };
+                throw new TqlException($"Put a property before {name} and a quoted string after it, such as Path {name} {example}.", span);
             }
 
             if (property is BuiltInProperty builtIn && !builtIn.Field.IsText())
@@ -476,7 +482,35 @@ public static partial class TqlParser
                 throw new TqlException($"{builtIn} isn't text, so it can't be used with {name}.", opToken.Span);
             }
 
+            if (op == TextMatchOperator.Matches)
+            {
+                try
+                {
+                    TqlRegex.Compile(pattern.Value);
+                }
+                catch (TqlException e)
+                {
+                    // The error's span is within the pattern's value; point at the same characters in the query.
+                    var start = SourceOffset(source, pattern.Span, e.Span.Start);
+                    var end = SourceOffset(source, pattern.Span, Math.Min(e.Span.End, pattern.Value.Length));
+                    throw new TqlException(e.Message, new TextSpan(start, Math.Max(end - start, 1)));
+                }
+            }
+
             return new TextMatch(property, op, pattern, span);
+        }
+
+        // Where character `index` of a string literal's value is in the query text (a doubled quote is one character).
+        private static int SourceOffset(string source, TextSpan literal, int index)
+        {
+            var quote = source[literal.Start];
+            var position = literal.Start + 1;
+            for (var i = 0; i < index && position < literal.End - 1; i++)
+            {
+                position += source[position] == quote ? 2 : 1;
+            }
+
+            return position;
         }
 
         // @Name, or @Resource.key (the key is the rest of the path, dots included: resource keys are flat).
@@ -604,10 +638,11 @@ public static partial class TqlParser
             _ => 0,
         };
 
-        // like / ci_contains are operators only after an operand, so attributes may still be named Like.
+        // like / ci_contains / matches are operators only after an operand, so attributes may still be named Like.
         private static TextMatchOperator? TextOperator(Token token) => token.Kind != TokenKind.Identifier ? null
             : token.Text.Equals("like", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Like
             : token.Text.Equals("ci_contains", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.CiContains
+            : token.Text.Equals("matches", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Matches
             : null;
 
         // A string on its own is a message search.

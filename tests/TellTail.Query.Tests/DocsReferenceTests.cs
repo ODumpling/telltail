@@ -61,10 +61,11 @@ public sealed class DocsReferenceTests
         Assert.Contains("<>", operators);
         Assert.Contains("p like 'pattern'", operators);
         Assert.Contains("p ci_contains 'text'", operators);
+        Assert.Contains("p matches 'regex'", operators);
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        foreach (var keyword in keywords.Concat(["like", "ci_contains", "has", "select", "where", "group", "by", "time", "distinct"]))
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "has", "select", "where", "group", "by", "time", "distinct"]))
         {
             Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
         }

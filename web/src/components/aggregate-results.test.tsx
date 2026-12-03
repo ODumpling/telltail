@@ -144,6 +144,7 @@ describe('Aggregate queries', () => {
     ['select = 1', false],
     ["select like 'ok'", false],
     ["select CI_CONTAINS 'ok'", false],
+    ["select matches 'ok'", false],
     ['select likes(x)', true],
     ['select.x = 1', false],
     ['selected = 1', false],

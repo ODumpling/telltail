@@ -2,7 +2,8 @@ namespace TellTail.Query.Sql;
 
 /// <summary>
 /// DuckDB: <c>$name</c> parameters, JSON paths as JSON Pointers (RFC 6901), <c>LIKE</c> with a backslash escape,
-/// case-insensitive contains as a substring test on <c>lower()</c> of both sides (a columnar scan; no index yet).
+/// case-insensitive contains as a substring test on <c>lower()</c> of both sides (a columnar scan; no index yet),
+/// regular expressions with <c>regexp_matches</c> (RE2 with its default options).
 /// </summary>
 public sealed class DuckDbDialect : ISqlDialect
 {
@@ -35,6 +36,10 @@ public sealed class DuckDbDialect : ISqlDialect
     public string Like(string expression, string pattern) => $"{expression} LIKE {pattern} ESCAPE '\\'";
 
     public string ContainsIgnoreCase(string expression, string text) => $"contains(lower({expression}), lower({text}))";
+
+    public string RegexPattern(string pattern) => pattern;
+
+    public string Matches(string expression, string pattern) => $"regexp_matches({expression}, {pattern})";
 
     public string JsonText(string column, string path) => $"nullif(CAST(json_extract({column}, {path}) AS VARCHAR), 'null')";
 

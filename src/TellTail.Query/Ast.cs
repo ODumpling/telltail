@@ -52,24 +52,39 @@ public sealed record Comparison(Property Property, ComparisonOperator Operator, 
 }
 
 /// <summary>
-/// <c>property like 'pattern'</c> or <c>property ci_contains 'text'</c>: text matching on a text built-in or a
-/// string attribute (false for a missing or non-string value, like <see cref="Comparison"/>).
-/// Bare quoted text (<c>'timeout'</c>) is parsed as <c>@Message ci_contains 'timeout'</c>.
+/// <c>property like 'pattern'</c>, <c>property ci_contains 'text'</c> or <c>property matches 'regex'</c>: text
+/// matching on a text built-in or a string attribute (false for a missing or non-string value, like
+/// <see cref="Comparison"/>). Bare quoted text (<c>'timeout'</c>) is parsed as <c>@Message ci_contains 'timeout'</c>.
 /// </summary>
 /// <remarks>
 /// <c>like</c> is case-sensitive and matches the whole value; in its pattern <c>%</c> matches any run of
 /// characters (including none) and every other character, <c>_</c> and <c>\</c> included, matches itself.
 /// <c>ci_contains</c> is a case-insensitive substring match with no wildcards.
+/// <c>matches</c> is true when the regular expression matches anywhere in the value (anchor it with <c>^</c> and
+/// <c>$</c>); the parser only accepts patterns <see cref="TqlRegex"/> supports.
 /// </remarks>
 public sealed record TextMatch(Property Property, TextMatchOperator Operator, StringLiteral Pattern, TextSpan Span) : Predicate(Span)
 {
-    public override string ToString() => $"({Property} {(Operator == TextMatchOperator.Like ? "like" : "ci_contains")} {Pattern})";
+    public override string ToString() => $"({Property} {Operator.Keyword()} {Pattern})";
 }
 
 public enum TextMatchOperator
 {
     Like,
     CiContains,
+    Matches,
+}
+
+public static class TextMatchOperatorExtensions
+{
+    /// <summary>The operator as written in TQL.</summary>
+    public static string Keyword(this TextMatchOperator op) => op switch
+    {
+        TextMatchOperator.Like => "like",
+        TextMatchOperator.CiContains => "ci_contains",
+        TextMatchOperator.Matches => "matches",
+        _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
+    };
 }
 
 /// <summary><c>has(property)</c>: the property is present and not null; exactly <c>property != null</c>.</summary>
@@ -231,7 +246,7 @@ public static class BuiltInExtensions
     /// <summary>Position of a canonical level name in <see cref="LevelsBySeverity"/> (Verbose = 0); -1 for any other value.</summary>
     public static int Severity(string level) => Array.IndexOf(Levels, level);
 
-    /// <summary>Whether the built-in holds text, so <c>like</c> and <c>ci_contains</c> apply to it.</summary>
+    /// <summary>Whether the built-in holds text, so <c>like</c>, <c>ci_contains</c> and <c>matches</c> apply to it.</summary>
     public static bool IsText(this BuiltIn field) => field is not (BuiltIn.Timestamp or BuiltIn.EventType or BuiltIn.Id or BuiltIn.Duration);
 
     /// <summary>

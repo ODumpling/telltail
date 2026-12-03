@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using TellTail.Query;
 
 namespace TellTail.Core.Events;
@@ -11,9 +12,10 @@ namespace TellTail.Core.Events;
 /// <remarks>
 /// What the store does, and so this does: timestamps compare at microsecond precision; text orders by code point
 /// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time with the store's own table
-/// (<see cref="CaseMapping"/>: simple case mapping, U+0130 to <c>i</c>); attribute paths follow JSON Pointer rules (the
-/// first of duplicate keys; array elements by a canonical index); numbers compare as doubles, so a JSON number too
-/// large for one is ±infinity.
+/// (<see cref="CaseMapping"/>: simple case mapping, U+0130 to <c>i</c>); <c>matches</c> runs <see cref="TqlRegex"/>'s
+/// .NET translation of the RE2 pattern (time-limited per value, see <see cref="TqlRegex.Matcher"/>); attribute paths
+/// follow JSON Pointer rules (the first of duplicate keys; array elements by a canonical index); numbers compare as
+/// doubles, so a JSON number too large for one is ±infinity.
 /// </remarks>
 public static class EventPredicate
 {
@@ -155,6 +157,12 @@ public static class EventPredicate
             _ => throw Unsupported(m.Property),
         };
 
+        if (m.Operator == TextMatchOperator.Matches)
+        {
+            var regex = TqlRegex.Compile(m.Pattern.Value);
+            return e => value(e) is { } s && IsMatch(regex, s);
+        }
+
         if (m.Operator == TextMatchOperator.CiContains)
         {
             var needle = Lower(m.Pattern.Value);
@@ -163,6 +171,18 @@ public static class EventPredicate
 
         var like = Like(m.Pattern.Value);
         return e => value(e) is { } s && like(s);
+    }
+
+    private static bool IsMatch(Regex regex, string text)
+    {
+        try
+        {
+            return regex.IsMatch(text);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return false;
+        }
     }
 
     // Missing or null: a nullable built-in without a value, a missing resource key, an attribute that is absent or JSON null.
