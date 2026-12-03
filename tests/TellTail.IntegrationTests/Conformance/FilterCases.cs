@@ -361,6 +361,8 @@ public static class FilterCases
         { "@Message matches 'newline$'", [] },
         { @"@Message matches 'newline\n$'", ["r5"] },
         { "@Message matches '(?m)newline$'", ["r5"] },
+        { @"@Message matches '\p{L}\n$'", ["r5"] },
+        { @"@Message matches '[^\p{L}]$'", ["r1", "r5"] },
         { "@Exception matches 'Timeout.*Foo'", [] },
         { "@Exception matches '(?s)Timeout.*Foo'", ["r2"] },
 

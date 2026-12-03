@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using TellTail.Query;
 
 namespace TellTail.Core.Events;
@@ -160,7 +159,7 @@ public static class EventPredicate
         if (m.Operator == TextMatchOperator.Matches)
         {
             var regex = TqlRegex.Compile(m.Pattern.Value);
-            return e => value(e) is { } s && IsMatch(regex, s);
+            return e => value(e) is { } s && regex.IsMatch(s);
         }
 
         if (m.Operator == TextMatchOperator.CiContains)
@@ -171,18 +170,6 @@ public static class EventPredicate
 
         var like = Like(m.Pattern.Value);
         return e => value(e) is { } s && like(s);
-    }
-
-    private static bool IsMatch(Regex regex, string text)
-    {
-        try
-        {
-            return regex.IsMatch(text);
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            return false;
-        }
     }
 
     // Missing or null: a nullable built-in without a value, a missing resource key, an attribute that is absent or JSON null.

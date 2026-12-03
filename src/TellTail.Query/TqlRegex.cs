@@ -23,7 +23,8 @@ namespace TellTail.Query;
 /// <c>\p{Lu}</c> work), a quantifier with nothing to repeat or on another quantifier, repeat counts over
 /// <see cref="MaxRepeat"/> (also multiplied through nesting, as RE2 counts them), and patterns too large for either
 /// engine: over <see cref="MaxSize"/> (an estimate kept under RE2's program size limit) or over the .NET
-/// NonBacktracking engine's limit (which a Unicode category such as <c>\p{L}</c> reaches at about 15 repeats).
+/// NonBacktracking engine's limit. A Unicode category such as <c>\p{L}</c> reaches them at about 100 repeats. Empty
+/// groups and two start or end anchors in a row are rejected too: never needed, and the embedded store misreads them.
 /// </para>
 /// <para>
 /// Known differences: live tail's <c>\b</c>/<c>\B</c> also count non-ASCII letters and digits as word characters,
@@ -49,14 +50,14 @@ public static class TqlRegex
 
     private const RegexOptions Options = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
 
-    /// <summary>Checks <paramref name="pattern"/> and builds the equivalent .NET regex.</summary>
+    /// <summary>Checks <paramref name="pattern"/> and builds the equivalent .NET matcher.</summary>
     /// <exception cref="TqlException">The pattern is invalid or unsupported; the span is an offset range in <paramref name="pattern"/>.</exception>
     /// <remarks>
     /// Building a NonBacktracking regex for a large class such as <c>\p{L}</c> takes a fraction of a second, so recent
-    /// patterns are cached: the parser's check and live tail's compile of the same filter share one regex (a
-    /// <see cref="Regex"/> is safe to use from several threads).
+    /// patterns are cached: the parser's check and live tail's compile of the same filter share one matcher (it is
+    /// safe to use from several threads).
     /// </remarks>
-    public static Regex Compile(string pattern)
+    public static Matcher Compile(string pattern)
     {
         ArgumentNullException.ThrowIfNull(pattern);
         if (Cache.TryGetValue(pattern, out var cached))
@@ -81,12 +82,39 @@ public static class TqlRegex
             Cache.Clear();
         }
 
-        return Cache.GetOrAdd(pattern, regex);
+        return Cache.GetOrAdd(pattern, new Matcher(regex));
     }
 
     private const int CacheSize = 256;
 
-    private static readonly ConcurrentDictionary<string, Regex> Cache = new(StringComparer.Ordinal);
+    // A lone low surrogate: no translated atom matches it, and end anchors (\z, $) accept it as the end.
+    private const char End = '\uDFFF';
+
+    private static readonly ConcurrentDictionary<string, Matcher> Cache = new(StringComparer.Ordinal);
+
+    /// <summary>A compiled TQL regular expression.</summary>
+    public sealed class Matcher
+    {
+        private readonly Regex _regex;
+
+        internal Matcher(Regex regex) => _regex = regex;
+
+        /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>; false past <see cref="MatchTimeout"/>.</summary>
+        public bool IsMatch(string value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            try
+            {
+                // The NonBacktracking engine misses matches that end at a final \n when the pattern has many character
+                // classes (\p{L}\n on "done\n"); a sentinel after that \n avoids the case.
+                return _regex.IsMatch(value.EndsWith('\n') ? value + End : value);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
+        }
+    }
 
     /// <summary>The .NET pattern <see cref="Compile"/> uses (for tests and diagnostics).</summary>
     /// <exception cref="TqlException">The pattern is invalid or unsupported.</exception>
@@ -177,6 +205,7 @@ public static class TqlRegex
             var count = 0;
             Node? last = null;
             (int Start, int End)? wide = null;
+            var lastAnchor = 0;
             while (_position < pattern.Length && Peek() is not ('|' or ')'))
             {
                 if (TryQuantifier(out var quantifier, out var count1, out var length))
@@ -221,6 +250,15 @@ public static class TqlRegex
                 }
 
                 var atomStart = _position;
+                // 1: ^ or \A, 2: $ or \z.
+                var anchor = Peek() is '^' || (Peek() == '\\' && Peek(1) == 'A') ? 1 : Peek() is '$' || (Peek() == '\\' && Peek(1) == 'z') ? 2 : 0;
+                if (anchor != 0 && anchor == lastAnchor)
+                {
+                    // Never needed, and the embedded store's regex optimizer reads some pairs (\A\A, $\z) as never matching.
+                    throw Error("Two anchors in a row; one is enough.", atomStart, Peek() == '\\' ? 2 : 1);
+                }
+
+                lastAnchor = anchor;
                 var node = Atom(ref flags);
                 wide = pattern[atomStart] >= 0x80 ? (atomStart, _position) : null;
                 text.Append(node.Text);
@@ -301,12 +339,12 @@ public static class TqlRegex
                     return Anchor((flags & Flags.Multiline) != 0 ? "(?m:^)" : @"\A");
                 case '$':
                     _position++;
-                    return Anchor((flags & Flags.Multiline) != 0 ? "(?m:$)" : @"\z");
+                    return Anchor((flags & Flags.Multiline) != 0 ? EndOrSentinel("(?m:$)") : EndOrSentinel(@"\z"));
                 case '\\':
                     if (Peek(1) is 'A' or 'z' or 'b' or 'B')
                     {
                         _position += 2;
-                        return Anchor("\\" + pattern[start + 1]);
+                        return Anchor(pattern[start + 1] == 'z' ? EndOrSentinel(@"\z") : "\\" + pattern[start + 1]);
                     }
 
                     if (Peek(1) is 'd' or 'D' or 'w' or 'W' or 's' or 'S' or 'p' or 'P')
@@ -325,6 +363,10 @@ public static class TqlRegex
         }
 
         private static Node Anchor(string text) => new(text, 1, 1, Atomic: true, CannotRepeat: true);
+
+        // The end of the value: the anchor itself, or the sentinel Matcher appends after a final \n (consumed, so a
+        // following \z still holds).
+        private static string EndOrSentinel(string anchor) => $"(?:\\u{(int)End:X4}|{anchor})";
 
         // (...), (?:...), (?flags), (?flags:...).
         private Node Group(ref Flags flags)
@@ -363,6 +405,12 @@ public static class TqlRegex
 
                         break;
                 }
+            }
+
+            if (Peek() == ')')
+            {
+                // The embedded store's regex optimizer reads (?:)abc as a whole-value match.
+                throw Error("Empty group; remove it.", start, _position + 1 - start);
             }
 
             var node = Alternation(inner, out _);
@@ -818,7 +866,7 @@ public static class TqlRegex
         public Node ToNode()
         {
             var bmp = new StringBuilder();
-            var pairs = new List<string>();
+            var segments = new List<(int HighLo, int HighHi, int LowLo, int LowHi)>();
             foreach (var (lo, hi) in Ranges)
             {
                 if (lo <= 0xFFFF)
@@ -833,8 +881,17 @@ public static class TqlRegex
 
                 if (hi > 0xFFFF)
                 {
-                    Pairs(Math.Max(lo, 0x10000), hi, pairs);
+                    Pairs(Math.Max(lo, 0x10000), hi, segments);
                 }
+            }
+
+            // One alternative per high surrogate (its low ranges in one class), plus one per run of whole ones.
+            var pairs = new List<string>();
+            foreach (var group in segments.GroupBy(s => (s.HighLo, s.HighHi)))
+            {
+                var lows = group.Select(s => s.LowLo == s.LowHi ? Escape(s.LowLo) : $"{Escape(s.LowLo)}-{Escape(s.LowHi)}").ToList();
+                var high = group.Key.HighLo == group.Key.HighHi ? Escape(group.Key.HighLo) : $"[{Escape(group.Key.HighLo)}-{Escape(group.Key.HighHi)}]";
+                pairs.Add(high + (lows is [var one] && !one.Contains('-', StringComparison.Ordinal) ? one : $"[{string.Concat(lows)}]"));
             }
 
             var parts = new List<string>();
@@ -878,37 +935,35 @@ public static class TqlRegex
             _sorted = false;
         }
 
-        // Code points lo..hi (all ≥ U+10000) as UTF-16 surrogate pair alternatives.
-        private static void Pairs(int lo, int hi, List<string> pairs)
+        // Code points lo..hi (all ≥ U+10000) as UTF-16 surrogate pairs: (high range, low range) segments.
+        private static void Pairs(int lo, int hi, List<(int HighLo, int HighHi, int LowLo, int LowHi)> segments)
         {
             var (loHigh, loLow) = Split(lo);
             var (hiHigh, hiLow) = Split(hi);
             if (loHigh == hiHigh)
             {
-                pairs.Add(Escape(loHigh) + Class(loLow, hiLow));
+                segments.Add((loHigh, loHigh, loLow, hiLow));
                 return;
             }
 
-            // A partial first and last high surrogate, and one branch for every whole one between.
+            // A partial first and last high surrogate, and one segment for every whole one between.
             var (first, last) = (loLow == 0xDC00 ? loHigh : loHigh + 1, hiLow == 0xDFFF ? hiHigh : hiHigh - 1);
             if (loLow != 0xDC00)
             {
-                pairs.Add(Escape(loHigh) + Class(loLow, 0xDFFF));
+                segments.Add((loHigh, loHigh, loLow, 0xDFFF));
             }
 
             if (first <= last)
             {
-                pairs.Add(Class(first, last) + Class(0xDC00, 0xDFFF));
+                segments.Add((first, last, 0xDC00, 0xDFFF));
             }
 
             if (hiLow != 0xDFFF)
             {
-                pairs.Add(Escape(hiHigh) + Class(0xDC00, hiLow));
+                segments.Add((hiHigh, hiHigh, 0xDC00, hiLow));
             }
 
             static (int High, int Low) Split(int code) => (0xD800 + ((code - 0x10000) >> 10), 0xDC00 + ((code - 0x10000) & 0x3FF));
-
-            static string Class(int lo, int hi) => lo == hi ? Escape(lo) : $"[{Escape(lo)}-{Escape(hi)}]";
         }
 
         private static string Escape(int code) => code < 0x80 && char.IsAsciiLetterOrDigit((char)code) ? ((char)code).ToString() : $"\\u{code:X4}";

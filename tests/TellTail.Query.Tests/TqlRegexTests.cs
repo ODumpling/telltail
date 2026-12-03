@@ -79,6 +79,19 @@ public sealed class TqlRegexTests
     [InlineData(@"[\d-z]", "-", true)]
     [InlineData("(a|b)*c", "ababc", true)]
     [InlineData("(?m)^$", "a\n", true)]
+    // A final \n with large classes (a .NET NonBacktracking bug the matcher works around), and end anchors around it.
+    [InlineData(@"\p{L}\n", "done\n", true)]
+    [InlineData(@"[^\p{L}]$", "done\n", true)]
+    [InlineData(@"\PL", "a\n", true)]
+    [InlineData(@"\p{L}|\n", "\n", true)]
+    [InlineData(@"\pL\p{^Ll}", "a\n", true)]
+    [InlineData(@"a\n\z", "a\n", true)]
+    [InlineData(@"a\z", "a\n", false)]
+    [InlineData("a$", "a\n", false)]
+    [InlineData("(?m)a$", "a\n", true)]
+    [InlineData("(?m)^$", "\n", true)]
+    [InlineData(@"\n$", "a\n", true)]
+    [InlineData(@"\n(?:$|x)\z", "a\n", true)]
     [InlineData("^[^\n]$", "\U0010FFFF", true)]
     [InlineData("^.$", "\U00010000", true)]
     public void Matches_like_re2(string pattern, string value, bool expected) =>
@@ -108,6 +121,12 @@ public sealed class TqlRegexTests
     [InlineData("a{02}", "Escape '{'", 1, 1)]
     [InlineData("a{1,02}", "Escape '{'", 1, 1)]
     [InlineData("(a", "Missing ')'", 0, 1)]
+    [InlineData("(?:)abc", "Empty group", 0, 4)]
+    [InlineData("a()", "Empty group", 1, 2)]
+    [InlineData("(?i:)a", "Empty group", 0, 5)]
+    [InlineData(@"\A\A", "Two anchors in a row", 2, 2)]
+    [InlineData(@"$\z", "Two anchors in a row", 1, 2)]
+    [InlineData("^^a", "Two anchors in a row", 1, 1)]
     [InlineData("a)", "Unmatched ')'", 1, 1)]
     [InlineData("[a", "Missing ']'", 0, 1)]
     [InlineData("[z-a]", "Bad range", 1, 3)]
@@ -123,7 +142,6 @@ public sealed class TqlRegexTests
     [InlineData(@"[a-\d]", "A range can't end in a class", 1, 4)]
     [InlineData("\\\uD800", "Unsupported escape", 0, 2)]
     [InlineData(@"\p{L}{200}", "too large", 0, 10)]
-    [InlineData(@"\p{L}{100}", "too large", 0, 10)]
     public void Rejects_what_re2_or_the_translation_cannot_do_the_same(string pattern, string message, int start, int length)
     {
         var error = Assert.Throws<TqlException>(() => TqlRegex.Compile(pattern));
@@ -133,7 +151,7 @@ public sealed class TqlRegexTests
     }
 
     [Theory]
-    [InlineData(@"\p{L}{10}")]
+    [InlineData(@"\p{L}{100}")]
     [InlineData(@"^[\p{L}\p{N}_-]+$")]
     [InlineData("(a{10}){100}")]
     [InlineData(".{1000}")]
@@ -147,6 +165,27 @@ public sealed class TqlRegexTests
     [InlineData("😀", "😀")]
     public void Groups_repeated_non_ascii_characters_for_stores(string pattern, string expected) =>
         Assert.Equal(expected, TqlRegex.GroupRepeatedCharacters(pattern));
+
+    // The matcher (NonBacktracking, with its end sentinel) agrees with .NET's backtracking engine on the same translation.
+    [Fact]
+    public void Matcher_agrees_with_the_backtracking_engine()
+    {
+        string[] patterns =
+        [
+            @"\p{L}", @"\PL", @"[^\p{L}]", @"\p{Lo}", @"\p{L}+\n", @"\n", ".", "(?s).", @"\p{L}$", @"\n$", @"(?m)\p{L}$", @"\p{L}\z",
+            @"\p{L}\n\z", @"[\p{L}\n]+$", @"(?i)\p{Lu}\n", @"\b\p{L}", @"\p{L}\b", @"\B$", @"\p{N}|\n", "^$", "(?m)^$", @"(?s)\p{L}.$",
+        ];
+        string[] values = ["", "\n", "a", "a\n", "done\n", "a\nb", "1\n", "😀\n", "\n\n", "é\n", "ab\n\n", " \n"];
+        foreach (var pattern in patterns)
+        {
+            var reference = new System.Text.RegularExpressions.Regex(TqlRegex.Translate(pattern), System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            var matcher = TqlRegex.Compile(pattern);
+            foreach (var value in values)
+            {
+                Assert.True(reference.IsMatch(value) == matcher.IsMatch(value), $"{pattern} on {value.Replace("\n", "\\n", StringComparison.Ordinal)}");
+            }
+        }
+    }
 
     [Fact]
     public void Rejects_deep_nesting()
@@ -163,7 +202,7 @@ public sealed class TqlRegexTests
         var pattern = "[" + string.Concat(Enumerable.Repeat(@"\p{L}", 800)) + "]";
 
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        Assert.Matches(TqlRegex.Compile(pattern), "é");
+        Assert.True(TqlRegex.Compile(pattern).IsMatch("é"));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"took {watch.Elapsed}");
     }
 
@@ -186,7 +225,7 @@ public sealed class TqlRegexTests
         var value = new string('a', 100_000) + "!";
 
         var watch = System.Diagnostics.Stopwatch.StartNew();
-        Assert.DoesNotMatch(regex, value);
+        Assert.False(regex.IsMatch(value));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
     }
 }
