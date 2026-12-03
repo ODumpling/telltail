@@ -4,11 +4,14 @@ import { RefreshCw } from 'lucide-react'
 import { RetentionRunSummary } from '@/components/retention-run'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { storageQuery, type Segment, type StorageUsage } from '@/lib/api'
+import { authStateQuery, storageQuery, type Segment, type StorageUsage } from '@/lib/api'
+import { hasRole } from '@/lib/auth'
 import { formatBytes, formatCount } from '@/lib/format'
 
 export function StoragePage() {
   const { data, isPending, isError, isFetching, refetch } = useQuery(storageQuery)
+  const { data: auth } = useQuery(authStateQuery)
+  const canChangeRetention = hasRole(auth, 'Admin')
 
   return (
     <section aria-labelledby="storage-heading" className="flex flex-col gap-4">
@@ -39,11 +42,13 @@ export function StoragePage() {
           <div className="flex flex-col gap-1">
             <h3 className="text-base font-semibold tracking-tight">Retention</h3>
             <RetentionRunSummary run={data.lastRetentionRun} />
-            <p className="text-sm">
-              <Link to="/settings/retention" className="underline underline-offset-4 hover:text-foreground">
-                Retention settings
-              </Link>
-            </p>
+            {canChangeRetention && (
+              <p className="text-sm">
+                <Link to="/settings/retention" className="underline underline-offset-4 hover:text-foreground">
+                  Retention settings
+                </Link>
+              </p>
+            )}
           </div>
           <h3 className="mt-2 text-base font-semibold tracking-tight">Segments</h3>
           {data.segments.length === 0 ? (

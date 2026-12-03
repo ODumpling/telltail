@@ -1,11 +1,13 @@
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Data;
+using TellTail.Data.Users;
 
 namespace TellTail.Server;
 
 /// <summary>
-/// First-run setup and cookie sign-in: <c>/api/auth</c>. Setup creates the admin and works only while no user exists.
+/// First-run setup and cookie sign-in: <c>/api/auth</c>. Setup creates the first Admin and works only while no user exists.
 /// </summary>
 public static class AuthEndpoints
 {
@@ -22,23 +24,24 @@ public static class AuthEndpoints
     }
 
     private static async Task<IResult> GetState(
-        HttpContext http, UserManager<IdentityUser> users, IOptions<AuthOptions> options, CancellationToken cancellationToken)
+        HttpContext http, UserManager<TellTailUser> users, IOptions<AuthOptions> options, CancellationToken cancellationToken)
     {
         if (!options.Value.Enabled)
         {
             return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null));
         }
 
-        var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name) : null;
+        var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name, http.User.GetRole()) : null;
         var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
         return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn));
     }
 
     private static async Task<IResult> Setup(
         Credentials request,
-        UserManager<IdentityUser> users,
-        SignInManager<IdentityUser> signIn,
-        UserAuthentication.SetupGate gate,
+        UserManager<TellTailUser> users,
+        SignInManager<TellTailUser> signIn,
+        MetadataDbContext db,
+        UserAuthentication.UserGate gate,
         CancellationToken cancellationToken)
     {
         await gate.Lock.WaitAsync(cancellationToken);
@@ -49,19 +52,14 @@ public static class AuthEndpoints
                 return TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "Setup is already complete");
             }
 
-            var user = new IdentityUser(request.UserName?.Trim() ?? "");
-            var created = string.IsNullOrEmpty(user.UserName)
-                ? IdentityResult.Failed(new IdentityError { Code = "InvalidUserName", Description = "A user name is required." })
-                : await users.CreateAsync(user, request.Password ?? "");
-            if (!created.Succeeded)
+            var (user, errors) = await UserEndpoints.CreateUserAsync(users, db, request.UserName, request.Password, Role.Admin, cancellationToken);
+            if (user is null)
             {
-                return TypedResults.ValidationProblem(created.Errors
-                    .GroupBy(e => e.Code.StartsWith("Password", StringComparison.Ordinal) ? "password" : "userName")
-                    .ToDictionary(g => g.Key, g => g.Select(e => e.Description).ToArray()));
+                return errors!;
             }
 
             await signIn.SignInAsync(user, isPersistent: false);
-            return TypedResults.Ok(new UserDto(user.UserName!));
+            return TypedResults.Ok(new UserDto(user.UserName!, Role.Admin));
         }
         finally
         {
@@ -69,24 +67,25 @@ public static class AuthEndpoints
         }
     }
 
-    private static async Task<IResult> Login(Credentials request, SignInManager<IdentityUser> signIn)
+    private static async Task<IResult> Login(Credentials request, SignInManager<TellTailUser> signIn)
     {
         var userName = request.UserName?.Trim() ?? "";
         var result = userName.Length == 0 || string.IsNullOrEmpty(request.Password)
             ? Microsoft.AspNetCore.Identity.SignInResult.Failed
             : await signIn.PasswordSignInAsync(userName, request.Password, isPersistent: false, lockoutOnFailure: true);
-        if (result.Succeeded)
+        if (result.Succeeded && await signIn.UserManager.FindByNameAsync(userName) is { } user)
         {
-            var user = await signIn.UserManager.FindByNameAsync(userName);
-            return TypedResults.Ok(new UserDto(user?.UserName ?? userName));
+            var role = Role.All.FirstOrDefault((await signIn.UserManager.GetRolesAsync(user)).Contains);
+            return TypedResults.Ok(new UserDto(user.UserName!, role));
         }
 
+        // A disabled account (NotAllowed) gets the same answer as a wrong password, so it can't be probed.
         return TypedResults.Problem(
             statusCode: StatusCodes.Status401Unauthorized,
             title: result.IsLockedOut ? "Too many failed sign-in attempts. Try again in a few minutes." : "Invalid user name or password.");
     }
 
-    private static async Task<IResult> Logout(SignInManager<IdentityUser> signIn)
+    private static async Task<IResult> Logout(SignInManager<TellTailUser> signIn)
     {
         await signIn.SignOutAsync();
         return TypedResults.NoContent();
@@ -94,7 +93,8 @@ public static class AuthEndpoints
 
     public sealed record Credentials(string? UserName, string? Password);
 
-    public sealed record UserDto(string UserName);
+    /// <summary>The signed-in user; <see cref="Role"/> is one of <see cref="Data.Users.Role.All"/>.</summary>
+    public sealed record UserDto(string UserName, string? Role);
 
     public sealed record AuthState(bool Enabled, bool SetupRequired, UserDto? User);
 }

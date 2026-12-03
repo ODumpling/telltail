@@ -5,15 +5,16 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Retention;
+using TellTail.Data.Users;
 
 namespace TellTail.Data;
 
 /// <summary>
 /// Metadata store (users, API keys, later signals, alerts, ...). Provider-neutral model;
 /// each database provider has a derived context that owns its own migration set.
-/// Users and roles are the standard ASP.NET Core Identity tables.
+/// Users and roles are the standard ASP.NET Core Identity tables; the roles in <see cref="Role.All"/> are seeded.
 /// </summary>
-public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbContext<IdentityUser>(options)
+public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbContext<TellTailUser>(options)
 {
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
 
@@ -26,6 +27,13 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         var retention = modelBuilder.Entity<RetentionSettings>();
         retention.Property(r => r.Id).ValueGeneratedNever();
         retention.HasData(new RetentionSettings());
+
+        modelBuilder.Entity<IdentityRole>().HasData(Role.All.Select(role => new IdentityRole(role)
+        {
+            Id = Role.Id(role),
+            NormalizedName = role.ToUpperInvariant(),
+            ConcurrencyStamp = Role.Id(role),
+        }));
 
         var apiKey = modelBuilder.Entity<ApiKey>();
         apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);

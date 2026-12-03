@@ -22,6 +22,7 @@ import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
+import { Route as SettingsUsersRouteImport } from './routes/settings.users'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -88,6 +89,11 @@ const SettingsStorageRoute = SettingsStorageRouteImport.update({
   path: '/storage',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsUsersRoute = SettingsUsersRouteImport.update({
+  id: '/users',
+  path: '/users',
+  getParentRoute: () => SettingsRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -102,6 +108,7 @@ export interface FileRoutesByFullPath {
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
+  '/settings/users': typeof SettingsUsersRoute
   '/settings/': typeof SettingsIndexRoute
 }
 export interface FileRoutesByTo {
@@ -116,6 +123,7 @@ export interface FileRoutesByTo {
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
+  '/settings/users': typeof SettingsUsersRoute
   '/settings': typeof SettingsIndexRoute
 }
 export interface FileRoutesById {
@@ -132,6 +140,7 @@ export interface FileRoutesById {
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
+  '/settings/users': typeof SettingsUsersRoute
   '/settings/': typeof SettingsIndexRoute
 }
 export interface FileRouteTypes {
@@ -149,6 +158,7 @@ export interface FileRouteTypes {
     | '/settings/api-keys'
     | '/settings/retention'
     | '/settings/storage'
+    | '/settings/users'
     | '/settings/'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -163,6 +173,7 @@ export interface FileRouteTypes {
     | '/settings/api-keys'
     | '/settings/retention'
     | '/settings/storage'
+    | '/settings/users'
     | '/settings'
   id:
     | '__root__'
@@ -178,6 +189,7 @@ export interface FileRouteTypes {
     | '/settings/api-keys'
     | '/settings/retention'
     | '/settings/storage'
+    | '/settings/users'
     | '/settings/'
   fileRoutesById: FileRoutesById
 }
@@ -286,6 +298,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsStorageRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/users': {
+      id: '/settings/users'
+      path: '/users'
+      fullPath: '/settings/users'
+      preLoaderRoute: typeof SettingsUsersRouteImport
+      parentRoute: typeof SettingsRoute
+    }
   }
 }
 
@@ -293,6 +312,7 @@ interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
   SettingsStorageRoute: typeof SettingsStorageRoute
+  SettingsUsersRoute: typeof SettingsUsersRoute
   SettingsIndexRoute: typeof SettingsIndexRoute
 }
 
@@ -300,6 +320,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
   SettingsStorageRoute: SettingsStorageRoute,
+  SettingsUsersRoute: SettingsUsersRoute,
   SettingsIndexRoute: SettingsIndexRoute,
 }
 

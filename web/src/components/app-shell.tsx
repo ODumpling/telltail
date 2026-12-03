@@ -70,8 +70,9 @@ function SignedInUser() {
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-sm" title={`Signed in as ${data.user.userName}`}>
-          {data.user.userName}
+        <span className="flex min-w-0 flex-col" title={`Signed in as ${data.user.userName}`}>
+          <span className="truncate text-sm">{data.user.userName}</span>
+          {data.user.role && <span className="text-xs text-muted-foreground">{data.user.role}</span>}
         </span>
         <Button variant="ghost" size="sm" onClick={() => void signOut()}>
           <LogOut aria-hidden />

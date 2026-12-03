@@ -1,4 +1,6 @@
+using System.Security.Claims;
 using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
@@ -8,6 +10,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
 using TellTail.Data.ApiKeys;
+using TellTail.Data.Users;
 
 namespace TellTail.Server;
 
@@ -24,8 +27,10 @@ public sealed class AuthOptions
 }
 
 /// <summary>
-/// Cookie sign-in for local users (ASP.NET Core Identity in the metadata store). Every endpoint without its own
-/// authorization metadata requires a signed-in user; ingest keeps its API key policy and stays cookie-free.
+/// Cookie sign-in for local users (ASP.NET Core Identity in the metadata store) and role policies. Every endpoint
+/// without its own authorization metadata requires <see cref="ViewerPolicy"/>; ingest keeps its API key policy and
+/// stays cookie-free. Each request reloads the user, so role changes apply at once and disabled or deleted users'
+/// sessions stop working.
 /// </summary>
 public static class UserAuthentication
 {
@@ -37,8 +42,17 @@ public static class UserAuthentication
     /// </summary>
     public const string CsrfHeader = "X-TellTail-Csrf";
 
-    /// <summary>Policy for read APIs: a signed-in user or an API key with read permission.</summary>
+    /// <summary>Policy for event read APIs: a signed-in user (any role) or an API key with read permission.</summary>
     public const string ReadPolicy = "Read";
+
+    /// <summary>Signed-in user with any role: read events and storage stats. The fallback policy.</summary>
+    public const string ViewerPolicy = Role.Viewer;
+
+    /// <summary>Editor or Admin: manage signals, dashboards and alerts.</summary>
+    public const string EditorPolicy = Role.Editor;
+
+    /// <summary>Admin only: users, API keys and settings.</summary>
+    public const string AdminPolicy = Role.Admin;
 
     internal const string LoginRateLimit = "Login";
 
@@ -47,7 +61,7 @@ public static class UserAuthentication
         var options = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
         builder.Services.AddSingleton(Options.Create(options));
 
-        builder.Services.AddIdentityCore<IdentityUser>(identity =>
+        builder.Services.AddIdentityCore<TellTailUser>(identity =>
             {
                 identity.Password.RequiredLength = 12;
                 identity.Password.RequireDigit = false;
@@ -58,8 +72,12 @@ public static class UserAuthentication
                 identity.Lockout.MaxFailedAccessAttempts = 5;
                 identity.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(5);
             })
+            .AddRoles<IdentityRole>()
             .AddEntityFrameworkStores<MetadataDbContext>()
-            .AddSignInManager();
+            .AddSignInManager<TellTailSignInManager>();
+
+        // Re-check the security stamp (and reload roles) on every request.
+        builder.Services.Configure<SecurityStampValidatorOptions>(stamp => stamp.ValidationInterval = TimeSpan.Zero);
 
         builder.Services.AddAuthentication(IdentityConstants.ApplicationScheme).AddIdentityCookies();
         builder.Services.ConfigureApplicationCookie(cookie =>
@@ -72,6 +90,7 @@ public static class UserAuthentication
             cookie.SlidingExpiration = true;
             cookie.Events = new CookieAuthenticationEvents
             {
+                OnValidatePrincipal = SecurityStampValidator.ValidatePrincipalAsync,
                 OnRedirectToLogin = context => SetStatus(context, StatusCodes.Status401Unauthorized),
                 OnRedirectToAccessDenied = context => SetStatus(context, StatusCodes.Status403Forbidden),
             };
@@ -85,15 +104,18 @@ public static class UserAuthentication
                 sp.GetRequiredService<ILoggerFactory>()));
 
         builder.Services.AddSingleton<IAuthorizationHandler, ReadAuthorizationHandler>();
+        builder.Services.AddSingleton<IAuthorizationHandler, RoleAuthorizationHandler>();
+        var viewer = RolePolicy(Role.Viewer);
         var authorization = builder.Services.AddAuthorizationBuilder()
             .AddPolicy(ReadPolicy, policy => policy
                 .AddAuthenticationSchemes(IdentityConstants.ApplicationScheme, ApiKeyAuthentication.Scheme)
-                .AddRequirements(new ReadRequirement()));
+                .AddRequirements(new ReadRequirement()))
+            .AddPolicy(ViewerPolicy, viewer)
+            .AddPolicy(EditorPolicy, RolePolicy(Role.Editor))
+            .AddPolicy(AdminPolicy, RolePolicy(Role.Admin));
         if (options.Enabled)
         {
-            authorization.SetFallbackPolicy(new AuthorizationPolicyBuilder(IdentityConstants.ApplicationScheme)
-                .RequireAuthenticatedUser()
-                .Build());
+            authorization.SetFallbackPolicy(viewer);
         }
 
         builder.Services.AddRateLimiter(limiter =>
@@ -108,7 +130,7 @@ public static class UserAuthentication
                 }));
         });
 
-        builder.Services.AddSingleton<SetupGate>();
+        builder.Services.AddSingleton<UserGate>();
         return builder;
     }
 
@@ -146,10 +168,58 @@ public static class UserAuthentication
         return Task.CompletedTask;
     }
 
-    /// <summary>Serializes first-run setup so only one admin can ever be created by it.</summary>
-    internal sealed class SetupGate
+    /// <summary>The signed-in user's role (from the cookie identity), or null.</summary>
+    public static string? GetRole(this ClaimsPrincipal user) =>
+        user.Identities.FirstOrDefault(i => i.IsAuthenticated && i.AuthenticationType == IdentityConstants.ApplicationScheme) is { } identity
+            ? Role.All.FirstOrDefault(role => identity.HasClaim(identity.RoleClaimType, role))
+            : null;
+
+    private static bool HasRole(ClaimsPrincipal user, string minimum) => user.GetRole() is { } role && Role.AtLeast(minimum).Contains(role);
+
+    private static AuthorizationPolicy RolePolicy(string minimum) =>
+        new AuthorizationPolicyBuilder(IdentityConstants.ApplicationScheme)
+            .AddRequirements(new RoleRequirement(minimum))
+            .Build();
+
+    /// <summary>
+    /// Serializes user changes (setup, user management) so "no user yet" and "another active admin is left" checks
+    /// can't race.
+    /// </summary>
+    public sealed class UserGate
     {
         public SemaphoreSlim Lock { get; } = new(1, 1);
+    }
+
+    /// <summary>Rejects disabled users at sign-in and on every request (their cookie stops working).</summary>
+    internal sealed class TellTailSignInManager(
+        UserManager<TellTailUser> userManager,
+        IHttpContextAccessor contextAccessor,
+        IUserClaimsPrincipalFactory<TellTailUser> claimsFactory,
+        IOptions<IdentityOptions> optionsAccessor,
+        ILogger<SignInManager<TellTailUser>> logger,
+        IAuthenticationSchemeProvider schemes,
+        IUserConfirmation<TellTailUser> confirmation)
+        : SignInManager<TellTailUser>(userManager, contextAccessor, claimsFactory, optionsAccessor, logger, schemes, confirmation)
+    {
+        public override async Task<bool> CanSignInAsync(TellTailUser user) => !user.Disabled && await base.CanSignInAsync(user);
+
+        public override async Task<bool> ValidateSecurityStampAsync(TellTailUser? user, string? securityStamp) =>
+            user is { Disabled: false } && await base.ValidateSecurityStampAsync(user, securityStamp);
+    }
+
+    private sealed record RoleRequirement(string Minimum) : IAuthorizationRequirement;
+
+    private sealed class RoleAuthorizationHandler(IOptions<AuthOptions> options) : AuthorizationHandler<RoleRequirement>
+    {
+        protected override Task HandleRequirementAsync(AuthorizationHandlerContext context, RoleRequirement requirement)
+        {
+            if (!options.Value.Enabled || HasRole(context.User, requirement.Minimum))
+            {
+                context.Succeed(requirement);
+            }
+
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class ReadRequirement : IAuthorizationRequirement;
@@ -158,7 +228,7 @@ public static class UserAuthentication
     {
         protected override Task HandleRequirementAsync(AuthorizationHandlerContext context, ReadRequirement requirement)
         {
-            var signedIn = context.User.Identities.Any(i => i.IsAuthenticated && i.AuthenticationType == IdentityConstants.ApplicationScheme);
+            var signedIn = HasRole(context.User, Role.Viewer);
             var readKey = context.Resource is HttpContext http && http.GetApiKey() is { } key && key.Permissions.HasFlag(ApiKeyPermissions.Read);
             if (!options.Value.Enabled || signedIn || readKey)
             {

@@ -22,7 +22,7 @@ function stubApi(auth: () => AuthState, routes: Record<string, Handler> = {}) {
 }
 
 const signedOut: AuthState = { enabled: true, setupRequired: false, user: null }
-const admin = { userName: 'admin' }
+const admin = { userName: 'admin', role: 'Admin' as const }
 
 describe('Setup wizard', () => {
   it('redirects a fresh install to setup, creates the admin and opens Events', async () => {
