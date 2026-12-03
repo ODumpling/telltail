@@ -4,13 +4,13 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Default retention policy: <c>/api/retention</c> (get, save) and <c>/api/retention/run</c> (apply now).
-/// Signed-in users only (fallback policy).
+/// Admins only (a setting).
 /// </summary>
 public static class RetentionEndpoints
 {
     public static RouteGroupBuilder MapRetentionEndpoints(this RouteGroupBuilder api)
     {
-        var retention = api.MapGroup("/retention");
+        var retention = api.MapGroup("/retention").RequireAuthorization(UserAuthentication.AdminPolicy);
         retention.MapGet("", Get).WithName("GetRetention");
         retention.MapPut("", Save).WithName("SaveRetention");
         retention.MapPost("/run", Run).WithName("RunRetention");

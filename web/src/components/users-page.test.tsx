@@ -26,6 +26,7 @@ function stubApi(role: Role, routes: Record<string, Handler> = {}) {
         segmentRows: 0,
         segmentBytes: 0,
         segments: [],
+        lastRetentionRun: null,
       })
     return new Response(null, { status: 404 })
   })
@@ -169,13 +170,18 @@ describe('Role-based UI', () => {
     const nav = await screen.findByRole('navigation', { name: 'Settings' })
     expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Storage'])
     expect(screen.getByText(role)).toBeInTheDocument()
+    expect(await screen.findByText('Retention hasn’t run since the server started.')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Retention settings' })).not.toBeInTheDocument()
 
     await router.navigate({ to: '/settings/users' })
     expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
     await router.navigate({ to: '/settings/api-keys' })
     expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
+    await router.navigate({ to: '/settings/retention' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/users')
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/apikeys')
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/retention')
   })
 
   it('re-reads the role after a 403, so a demoted Admin loses the admin pages', async () => {
@@ -202,6 +208,6 @@ describe('Role-based UI', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings/api-keys'))
     const nav = await screen.findByRole('navigation', { name: 'Settings' })
-    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Storage'])
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Retention', 'Storage'])
   })
 })

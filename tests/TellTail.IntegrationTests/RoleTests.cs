@@ -45,6 +45,9 @@ public sealed class RoleTests : IAsyncDisposable
         { "PATCH", "/api/users/missing", 401, 403, 403, 404 },
         { "POST", "/api/users/missing/password", 401, 403, 403, 404 },
         { "DELETE", "/api/users/missing", 401, 403, 403, 404 },
+        { "GET", "/api/retention", 401, 403, 403, 200 },
+        { "PUT", "/api/retention", 401, 403, 403, 200 },
+        { "POST", "/api/retention/run", 401, 403, 403, 200 },
     };
 
     [Theory]
@@ -62,13 +65,15 @@ public sealed class RoleTests : IAsyncDisposable
         foreach (var (client, expected) in clients)
         {
             var request = new HttpRequestMessage(new HttpMethod(method), path);
-            if (method is "POST" or "PATCH")
+            if (method is "POST" or "PATCH" or "PUT")
             {
                 request.Content = JsonContent.Create(path switch
                 {
                     "/api/apikeys" => new { title = "matrix" },
                     "/api/users" => (object)new { userName = $"new{Guid.NewGuid():N}", password = Password, role = "Viewer" },
                     "/api/users/missing/password" => new { password = Password },
+                    "/api/retention" => new { eventsDays = 30 },
+                    "/api/retention/run" => new { },
                     _ => new { role = "Viewer" },
                 });
             }
