@@ -19,11 +19,9 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0 AS server
 ARG SOURCE_COMMIT=
 WORKDIR /src
 COPY global.json Directory.Build.props ./
-COPY src/TellTail.Core/TellTail.Core.csproj src/TellTail.Core/
-COPY src/TellTail.ServiceDefaults/TellTail.ServiceDefaults.csproj src/TellTail.ServiceDefaults/
-COPY src/TellTail.Server/TellTail.Server.csproj src/TellTail.Server/
-RUN dotnet restore src/TellTail.Server
+# Whole src/ before restore so new projects never need listing here.
 COPY src/ src/
+RUN dotnet restore src/TellTail.Server
 COPY --from=web /src/src/TellTail.Server/wwwroot src/TellTail.Server/wwwroot
 RUN dotnet publish src/TellTail.Server -c Release --no-restore -o /app \
       -p:SkipWebBuild=true -p:SourceRevisionId=${SOURCE_COMMIT}
