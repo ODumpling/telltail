@@ -1,5 +1,6 @@
 using System.Globalization;
 using DuckDB.NET.Data;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.Embedded;
 
@@ -241,13 +242,26 @@ public sealed partial class DuckDbEventStore
         return paths;
     }
 
-    private static string TimeFilter(DateTimeOffset? from, DateTimeOffset? to) => (from, to) switch
+    private static string Where(DateTimeOffset? from, DateTimeOffset? to, SqlFilter? filter)
     {
-        (null, null) => "",
-        (not null, null) => " WHERE timestamp >= $from",
-        (null, not null) => " WHERE timestamp < $to",
-        _ => " WHERE timestamp >= $from AND timestamp < $to",
-    };
+        var conditions = new List<string>(3);
+        if (from is not null)
+        {
+            conditions.Add("timestamp >= $from");
+        }
+
+        if (to is not null)
+        {
+            conditions.Add("timestamp < $to");
+        }
+
+        if (filter is not null)
+        {
+            conditions.Add(filter.Sql);
+        }
+
+        return conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions);
+    }
 
     private static void AddTimeParameters(DuckDBCommand command, DateTimeOffset? from, DateTimeOffset? to)
     {

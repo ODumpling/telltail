@@ -1,3 +1,5 @@
+using TellTail.Query;
+
 namespace TellTail.Core.Events;
 
 /// <summary>Read side of an event storage backend.</summary>
@@ -25,4 +27,7 @@ public sealed record EventSearch
 
     /// <summary>Only events before this time.</summary>
     public DateTimeOffset? To { get; init; }
+
+    /// <summary>Only events matching this parsed TQL filter.</summary>
+    public Predicate? Filter { get; init; }
 }

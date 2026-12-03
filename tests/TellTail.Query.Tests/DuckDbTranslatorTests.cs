@@ -1,0 +1,82 @@
+using TellTail.Query.Sql;
+
+namespace TellTail.Query.Tests;
+
+/// <summary>Golden tests: TQL → DuckDB SQL + parameters.</summary>
+public sealed class DuckDbTranslatorTests
+{
+    private const string Num = "CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN CAST(json_extract_string(attributes, $tql0) AS DOUBLE) END";
+    private const string Str = "CASE WHEN json_type(attributes, $tql0) = 'VARCHAR' THEN json_extract_string(attributes, $tql0) END";
+    private const string Bool = "CASE WHEN json_type(attributes, $tql0) = 'BOOLEAN' THEN CAST(json_extract_string(attributes, $tql0) AS BOOLEAN) END";
+
+    public static TheoryData<string, string, object[]> Golden => new()
+    {
+        { "@Level = 'Error'", "(level = $tql0)", ["Error"] },
+        { "@Level != 'Error'", "(level <> $tql0)", ["Error"] },
+        { "@Message >= 'm'", "(message >= $tql0)", ["m"] },
+        { "@Exception = 'boom'", "coalesce(exception = $tql0, false)", ["boom"] },
+        { "@TraceId != 'abc'", "(NOT coalesce(trace_id = $tql0, false))", ["abc"] },
+        { "@Exception = null", "(exception IS NULL)", [] },
+        { "@Exception != null", "(NOT (exception IS NULL))", [] },
+        { "@Level = null", "(level IS NULL)", [] },
+        {
+            "@Timestamp >= '2026-12-03T10:00:00Z'", "(timestamp >= $tql0)",
+            [DateTimeOffset.Parse("2026-12-03T10:00:00Z")]
+        },
+        { "Elapsed > 500", $"coalesce({Num} > $tql1, false)", ["/Elapsed", 500.0] },
+        { "500 >= Elapsed", $"coalesce({Num} <= $tql1, false)", ["/Elapsed", 500.0] },
+        { "Elapsed = -1.5", $"coalesce({Num} = $tql1, false)", ["/Elapsed", -1.5] },
+        { "Elapsed != 500", $"(NOT coalesce({Num} = $tql1, false))", ["/Elapsed", 500.0] },
+        { "Service = 'api'", $"coalesce({Str} = $tql1, false)", ["/Service", "api"] },
+        { "Service < 'm'", $"coalesce({Str} < $tql1, false)", ["/Service", "m"] },
+        { "Enabled = true", $"coalesce({Bool} = $tql1, false)", ["/Enabled", true] },
+        { "Enabled != false", $"(NOT coalesce({Bool} = $tql1, false))", ["/Enabled", false] },
+        { "Missing = null", "(coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL')", ["/Missing"] },
+        { "Missing != null", "(NOT (coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL'))", ["/Missing"] },
+        { "Http.Request.Path = '/x'", $"coalesce({Str} = $tql1, false)", ["/Http/Request/Path", "/x"] },
+        {
+            "@Level = 'Error' and Elapsed > 500",
+            $"((level = $tql0) AND coalesce({Num.Replace("tql0", "tql1")} > $tql2, false))",
+            ["Error", "/Elapsed", 500.0]
+        },
+        {
+            "not (@Level = 'Error' or @Level = 'Fatal')",
+            "(NOT ((level = $tql0) OR (level = $tql1)))",
+            ["Error", "Fatal"]
+        },
+        {
+            "a = 1 or b = 2 and not c = 3",
+            "(coalesce(N0 = $tql1, false) OR (coalesce(N2 = $tql3, false) AND (NOT coalesce(N4 = $tql5, false))))"
+                .Replace("N0", Num).Replace("N2", Num.Replace("tql0", "tql2")).Replace("N4", Num.Replace("tql0", "tql4")),
+            ["/a", 1.0, "/b", 2.0, "/c", 3.0]
+        },
+    };
+
+    [Theory]
+    [MemberData(nameof(Golden))]
+    public void Translates_to_the_expected_sql(string tql, string sql, object[] values)
+    {
+        var result = SqlTranslator.Translate(TqlParser.Parse(tql), DuckDbDialect.Instance);
+
+        Assert.Equal(sql, result.Sql);
+        Assert.Equal(values, result.Parameters.Select(p => p.Value));
+        Assert.Equal(Enumerable.Range(0, values.Length).Select(i => $"tql{i}"), result.Parameters.Select(p => p.Name));
+    }
+
+    [Fact]
+    public void Parameter_prefix_is_configurable()
+    {
+        var result = SqlTranslator.Translate(TqlParser.Parse("@Level = 'Error'"), DuckDbDialect.Instance, "f");
+
+        Assert.Equal("(level = $f0)", result.Sql);
+        Assert.Equal("f0", Assert.Single(result.Parameters).Name);
+    }
+
+    [Theory]
+    [InlineData("a/b", "/a~1b")]
+    [InlineData("a~b", "/a~0b")]
+    [InlineData("~/", "/~0~1")]
+    [InlineData("it's", "/it's")]
+    public void Json_paths_are_escaped_json_pointers(string key, string pointer) =>
+        Assert.Equal(pointer, DuckDbDialect.Instance.JsonPath([key]));
+}
