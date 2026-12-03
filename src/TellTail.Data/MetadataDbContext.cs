@@ -13,12 +13,13 @@ using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
+using TellTail.Data.Signals;
 using TellTail.Data.Users;
 
 namespace TellTail.Data;
 
 /// <summary>
-/// Metadata store (users, API keys, later signals, alerts, ...). Provider-neutral model;
+/// Metadata store (users, API keys, signals, alerts, ...). Provider-neutral model;
 /// each database provider has a derived context that owns its own migration set.
 /// Users and roles are the standard ASP.NET Core Identity tables; the roles in <see cref="Role.All"/> are seeded.
 /// </summary>
@@ -39,6 +40,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
     public DbSet<Dashboard> Dashboards => Set<Dashboard>();
+
+    public DbSet<Signal> Signals => Set<Signal>();
 
     /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
@@ -96,6 +99,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             panel.ToJson();
             panel.Property(p => p.Visualization).HasConversion<string>();
         });
+
+        var signal = modelBuilder.Entity<Signal>();
+        signal.Property(s => s.Title).HasMaxLength(Signal.MaxTitleLength);
+        signal.Property(s => s.Filter).HasMaxLength(Signal.MaxFilterLength);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

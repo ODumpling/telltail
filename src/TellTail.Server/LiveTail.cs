@@ -250,9 +250,10 @@ public sealed class LiveTailSubscription : IDisposable
 }
 
 /// <summary>
-/// SignalR hub at <see cref="Path"/>: <c>Tail(filter)</c> streams <see cref="LiveTailBatch"/>es of newly committed
-/// events matching the TQL filter (all if empty; first an empty batch once subscribed) until the client cancels the
-/// stream or disconnects. An invalid filter or a <c>select</c> query fails the stream before it starts. Viewer cookie only.
+/// SignalR hub at <see cref="Path"/>: <c>Tail(filter, signals)</c> streams <see cref="LiveTailBatch"/>es of newly
+/// committed events matching the TQL filter AND the selected signals' filters (ids; unknown ones ignored; all events if
+/// neither; first an empty batch once subscribed) until the client cancels the stream or disconnects. An invalid filter
+/// or a <c>select</c> query fails the stream before it starts. Viewer cookie only.
 /// </summary>
 [Authorize(Policy = UserAuthentication.ViewerPolicy)]
 public sealed class TailHub(
@@ -264,9 +265,10 @@ public sealed class TailHub(
 {
     public const string Path = "/hubs/tail";
 
-    public async IAsyncEnumerable<LiveTailBatch> Tail(string? filter, [EnumeratorCancellation] CancellationToken cancellationToken)
+    public async IAsyncEnumerable<LiveTailBatch> Tail(
+        string? filter, int[]? signals, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var predicate = CompileFilter(filter);
+        var predicate = await CompileFilterAsync(filter, signals ?? [], cancellationToken);
         LiveTailSubscription subscription;
         try
         {
@@ -304,26 +306,41 @@ public sealed class TailHub(
     }
 
     // Compiled once per subscription; it then runs on every committed event, so it must be cheap.
-    private static Func<LogEvent, bool>? CompileFilter(string? filter)
+    private async Task<Func<LogEvent, bool>?> CompileFilterAsync(string? filter, int[] signals, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(filter))
+        Predicate? predicate = null;
+        if (!string.IsNullOrWhiteSpace(filter))
         {
-            return null;
+            if (TqlParser.IsAggregate(filter))
+            {
+                throw new HubException("Live mode shows events, so it takes a filter, not a select query.");
+            }
+
+            try
+            {
+                predicate = TqlParser.Parse(filter);
+            }
+            catch (TqlException ex)
+            {
+                throw new HubException($"Invalid filter: {ex.Message}");
+            }
         }
 
-        if (TqlParser.IsAggregate(filter))
+        var ids = signals.Distinct().ToArray();
+        if (ids.Length > SignalService.MaxSelected)
         {
-            throw new HubException("Live mode shows events, so it takes a filter, not a select query.");
+            throw new HubException(SignalService.InvalidIdsMessage);
         }
 
-        try
+        if (ids.Length > 0)
         {
-            return EventPredicate.Compile(TqlParser.Parse(filter));
+            // Read now, from the shared store: the same filter the search endpoints combine.
+            await using var scope = scopes.CreateAsyncScope();
+            var (combined, error) = await scope.ServiceProvider.GetRequiredService<SignalService>().CombineAsync(ids, predicate, cancellationToken);
+            predicate = error is null ? combined : throw new HubException(error);
         }
-        catch (TqlException ex)
-        {
-            throw new HubException($"Invalid filter: {ex.Message}");
-        }
+
+        return predicate is null ? null : EventPredicate.Compile(predicate);
     }
 
     private async Task<bool> IsStillViewerAsync(ClaimsPrincipal? user)

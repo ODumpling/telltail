@@ -90,6 +90,29 @@ public sealed class LiveTailTests
         Assert.False(batches.TryRead(out _));
     }
 
+    [Fact]
+    public async Task Tail_with_signals_receives_events_matching_all_of_them_and_the_filter()
+    {
+        await using var factory = new TellTailFactory();
+        var editor = factory.CreateAuthenticatedClient(Role.Editor);
+        var errors = await SignalTests.CreateAsync(editor, "Errors", "@Level = 'Error'");
+        var api = await SignalTests.CreateAsync(editor, "Api", "@Service = 'api'");
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct, "'keep'", [errors.Id, api.Id, 999_999]);
+
+        var body = new StringContent(
+            """
+            [{"message":"keep 1","level":"Error","service":"api"},{"message":"keep 2","level":"Error","service":"web"},
+             {"message":"keep 3","level":"Information","service":"api"},{"message":"drop","level":"Error","service":"api"},
+             {"message":"keep 4","level":"Error","service":"api"}]
+            """, Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync("/api/ingest/json", body, Ct)).StatusCode);
+
+        var batch = await batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+        Assert.Equal(["keep 1", "keep 4"], batch.Events.Select(e => e.Message));
+    }
+
     [Theory]
     [InlineData("@Level = ", "Invalid filter: ")]
     [InlineData("@Nope = 1", "Invalid filter: Unknown built-in property @Nope")]
@@ -101,7 +124,7 @@ public sealed class LiveTailTests
         await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
         await hub.StartAsync(Ct);
 
-        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", filter, Ct);
+        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", filter, null, Ct);
         var closed = await Assert.ThrowsAsync<ChannelClosedException>(() => batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct));
 
         Assert.Contains(message, Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
@@ -299,10 +322,11 @@ public sealed class LiveTailTests
             })
             .Build();
 
-    /// <summary>Starts a tail (with an optional TQL filter) and waits until it is subscribed (the first, empty batch).</summary>
-    internal static async Task<ChannelReader<LiveTailBatch>> TailAsync(HubConnection hub, CancellationToken cancellationToken, string? filter = null)
+    /// <summary>Starts a tail (with an optional TQL filter and signal ids) and waits until it is subscribed (the first, empty batch).</summary>
+    internal static async Task<ChannelReader<LiveTailBatch>> TailAsync(
+        HubConnection hub, CancellationToken cancellationToken, string? filter = null, int[]? signals = null)
     {
-        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", filter, cancellationToken);
+        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", filter, signals, cancellationToken);
         var first = await batches.ReadAsync(cancellationToken).AsTask().WaitAsync(Timeout, cancellationToken);
         Assert.Empty(first.Events);
         return batches;

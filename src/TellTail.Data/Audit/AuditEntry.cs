@@ -91,6 +91,9 @@ public static class AuditActions
     public const string DashboardCreate = "dashboard.create";
     public const string DashboardUpdate = "dashboard.update";
     public const string DashboardDelete = "dashboard.delete";
+    public const string SignalCreate = "signal.create";
+    public const string SignalUpdate = "signal.update";
+    public const string SignalDelete = "signal.delete";
     public const string ChannelCreate = "channel.create";
     public const string ChannelUpdate = "channel.update";
     public const string ChannelDelete = "channel.delete";
@@ -109,6 +112,7 @@ public static class AuditTargets
     public const string Settings = "settings";
     public const string Alert = "alert";
     public const string Dashboard = "dashboard";
+    public const string Signal = "signal";
     public const string Channel = "channel";
     public const string Storage = "storage";
 }

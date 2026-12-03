@@ -77,6 +77,10 @@ function stubEvents(events: (filter: string) => LogEvent[] | Response) {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
     if (url.startsWith('/api/version')) return Response.json({ name: 'TellTail', version: '1', commit: null })
+    if (url === '/api/signals')
+      return Response.json(
+        [1, 4].map((id) => ({ id, title: `Signal ${id}`, filter: `n = ${id}`, createdAt: '2026-12-03T10:00:00Z', updatedAt: '2026-12-03T10:00:00Z' })),
+      )
     if (url.startsWith('/api/events')) {
       const result = events(new URL(url, 'http://localhost').searchParams.get('filter') ?? '')
       return result instanceof Response ? result : Response.json({ events: result })
@@ -125,7 +129,7 @@ describe('Events live mode', () => {
     expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/events'))).toHaveLength(2)
     expect(screen.getByRole('button', { name: 'Live' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText(/new events appear at the top/)).toBeInTheDocument()
-    expect(hub.state.streams).toEqual([['Tail', null]])
+    expect(hub.state.streams).toEqual([['Tail', null, null]])
 
     await push({ events: [event('first'), event('second')], dropped: 0 })
     await waitFor(() => expect(messages()).toEqual(['second', 'first', 'stored while connecting', 'old']))
@@ -198,7 +202,7 @@ describe('Events live mode', () => {
     await screen.findByText('old boom')
     await goLive()
 
-    expect(hub.state.streams).toEqual([['Tail', 'boom']])
+    expect(hub.state.streams).toEqual([['Tail', 'boom', null]])
     expect(await screen.findByText(/new matching events appear at the top/)).toBeInTheDocument()
     await push({ events: [event('boom 1')], dropped: 0 })
     await waitFor(() => expect(messages()).toEqual(['boom 1', 'old boom']))
@@ -206,7 +210,7 @@ describe('Events live mode', () => {
     await act(() => router.navigate({ to: '/events', search: { filter: '@Level = "Error"' } }))
     await waitFor(() => expect(hub.state.stopped).toBe(1))
     await waitFor(() => expect(hub.state.streams).toHaveLength(2))
-    expect(hub.state.streams[1]).toEqual(['Tail', '@Level = "Error"'])
+    expect(hub.state.streams[1]).toEqual(['Tail', '@Level = "Error"', null])
     await push({ events: [], dropped: 0 })
     await push({ events: [event('error 1')], dropped: 3 })
 
@@ -214,6 +218,20 @@ describe('Events live mode', () => {
     await waitFor(() => expect(messages()).toEqual(['error 1', 'old @Level = "Error"']))
     expect(screen.getByText(/Up to 3 matching events were skipped/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Live' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('streams with the selected signals and restarts when the selection changes', async () => {
+    stubEvents(() => [event('old')])
+    const user = userEvent.setup()
+    renderApp('/events?filter=boom&signals=4,99')
+    await screen.findByText('old')
+    await goLive()
+
+    // Unknown ids are left out; the server ANDs the rest with the filter, as for the history.
+    expect(hub.state.streams).toEqual([['Tail', 'boom', [4]]])
+    await user.click(screen.getByRole('checkbox', { name: 'Signal 1' }))
+    await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    expect(hub.state.streams[1]).toEqual(['Tail', 'boom', [1, 4]])
   })
 
   it('is unavailable with a time range that ends before now', async () => {

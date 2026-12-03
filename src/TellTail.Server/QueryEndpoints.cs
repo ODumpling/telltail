@@ -17,10 +17,12 @@ public static class QueryEndpoints
     /// <c>from</c> (inclusive) / <c>to</c> (exclusive) range. Returns <c>columns</c> (name + type), <c>rows</c> (arrays
     /// in column order) and <c>truncated</c> when more than <c>limit</c> rows matched. An invalid query is a 400 whose
     /// <c>errors.query</c> says what is wrong and whose <c>position</c>/<c>length</c> say where. <c>Query:*</c> limits
-    /// apply (<see cref="QueryLimits"/>).
+    /// apply (<see cref="QueryLimits"/>). <c>signals</c> (ids) ANDs those saved filters with the query's <c>where</c>;
+    /// unknown ids are ignored.
     /// </summary>
     private static async Task<IResult> Run(
-        QueryRequest request, IEventQuery events, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+        QueryRequest request, IEventQuery events, SignalService signals, IOptions<QueryLimitOptions> limits, TimeProvider time,
+        CancellationToken cancellationToken)
     {
         AggregateQuery query;
         try
@@ -40,10 +42,22 @@ public static class QueryEndpoints
             return tooWide;
         }
 
+        var signalIds = request.Signals?.Distinct().ToArray() ?? [];
+        if (signalIds.Length > SignalService.MaxSelected)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] });
+        }
+
+        var (where, signalError) = await signals.CombineAsync(signalIds, query.Where, cancellationToken);
+        if (signalError is not null)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
+        }
+
         var result = await events.AggregateAsync(
             new EventAggregation
             {
-                Query = query,
+                Query = query with { Where = where },
                 From = request.From,
                 To = request.To,
                 Limit = limits.Value.CapRows(request.Limit ?? EventAggregation.DefaultLimit),
@@ -53,5 +67,6 @@ public static class QueryEndpoints
     }
 
     /// <param name="Limit">Most rows, default <see cref="EventAggregation.DefaultLimit"/>, at most <see cref="EventAggregation.MaxLimit"/> and <c>Query:MaxRows</c>.</param>
-    public sealed record QueryRequest(string? Query, DateTimeOffset? From, DateTimeOffset? To, int? Limit);
+    /// <param name="Signals">Saved signal ids whose filters narrow the query (AND).</param>
+    public sealed record QueryRequest(string? Query, DateTimeOffset? From, DateTimeOffset? To, int? Limit, IReadOnlyList<int>? Signals = null);
 }
