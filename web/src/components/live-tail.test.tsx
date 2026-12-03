@@ -5,11 +5,12 @@ import { renderApp, signedIn } from '@/test/render-app'
 import type { LogEvent } from '@/lib/api'
 import { liveRowCap, mergeNewestFirst, type LiveBatch } from '@/lib/live-tail'
 
-/** The fake `/hubs/tail` connection the page builds; `push` sends a batch to the open stream. */
+/** The fake `/hubs/tail` connection the page builds; `push` sends a batch to the open stream, `streams` logs the stream calls. */
 const hub = vi.hoisted(() => {
   type Observer = { next: (batch: unknown) => void; error: (e: unknown) => void; complete: () => void }
   const state = {
     observer: undefined as Observer | undefined,
+    streams: [] as unknown[][],
     started: 0,
     stopped: 0,
     push: (batch: unknown) => state.observer?.next(batch),
@@ -18,8 +19,9 @@ const hub = vi.hoisted(() => {
     state: 'Connected',
     start: async () => void state.started++,
     stop: async () => void state.stopped++,
-    stream: () => ({
+    stream: (...args: unknown[]) => ({
       subscribe: (observer: Observer) => {
+        state.streams.push(args)
         state.observer = observer
         return { dispose: () => (state.observer = undefined) }
       },
@@ -70,12 +72,15 @@ function event(message: string): LogEvent {
   }
 }
 
-function stubEvents(events: () => LogEvent[]) {
+function stubEvents(events: (filter: string) => LogEvent[] | Response) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
     if (url.startsWith('/api/version')) return Response.json({ name: 'TellTail', version: '1', commit: null })
-    if (url.startsWith('/api/events')) return Response.json({ events: events() })
+    if (url.startsWith('/api/events')) {
+      const result = events(new URL(url, 'http://localhost').searchParams.get('filter') ?? '')
+      return result instanceof Response ? result : Response.json({ events: result })
+    }
     return new Response(null, { status: 404 })
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -101,6 +106,7 @@ async function goLive() {
 
 beforeEach(() => {
   hub.state.observer = undefined
+  hub.state.streams = []
   hub.state.started = 0
   hub.state.stopped = 0
 })
@@ -119,6 +125,7 @@ describe('Events live mode', () => {
     expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/events'))).toHaveLength(2)
     expect(screen.getByRole('button', { name: 'Live' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByText(/new events appear at the top/)).toBeInTheDocument()
+    expect(hub.state.streams).toEqual([['Tail', null]])
 
     await push({ events: [event('first'), event('second')], dropped: 0 })
     await waitFor(() => expect(messages()).toEqual(['second', 'first', 'stored while connecting', 'old']))
@@ -185,11 +192,49 @@ describe('Events live mode', () => {
     expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument()
   })
 
-  it('is unavailable with a filter, since it would show unfiltered events', async () => {
+  it('streams with the filter and starts a new stream when the filter changes', async () => {
+    stubEvents((filter) => [event(`old ${filter}`)])
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    expect(hub.state.streams).toEqual([['Tail', 'boom']])
+    expect(await screen.findByText(/new matching events appear at the top/)).toBeInTheDocument()
+    await push({ events: [event('boom 1')], dropped: 0 })
+    await waitFor(() => expect(messages()).toEqual(['boom 1', 'old boom']))
+
+    await act(() => router.navigate({ to: '/events', search: { filter: '@Level = "Error"' } }))
+    await waitFor(() => expect(hub.state.stopped).toBe(1))
+    await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    expect(hub.state.streams[1]).toEqual(['Tail', '@Level = "Error"'])
+    await push({ events: [], dropped: 0 })
+    await push({ events: [event('error 1')], dropped: 3 })
+
+    // Rows streamed for the old filter are gone; skipped events are counted before filtering.
+    await waitFor(() => expect(messages()).toEqual(['error 1', 'old @Level = "Error"']))
+    expect(screen.getByText(/Up to 3 matching events were skipped/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Live' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('is unavailable with a time range that ends before now', async () => {
     stubEvents(() => [event('old')])
-    renderApp('/events?filter=boom')
+    renderApp('/events?from=2026-12-01T00:00:00.000Z&to=2026-12-02T00:00:00.000Z')
 
     expect(await screen.findByRole('button', { name: 'Live' })).toBeDisabled()
+    expect(hub.state.started).toBe(0)
+  })
+
+  it('is unavailable while the filter is invalid', async () => {
+    stubEvents(() =>
+      Response.json(
+        { errors: { filter: ['Query ends too early.'] }, position: 9, length: 0 },
+        { status: 400, headers: { 'Content-Type': 'application/problem+json' } },
+      ),
+    )
+    renderApp('/events?filter=@Level%20%3D')
+
+    expect(await screen.findByText(/Query ends too early/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Live' })).toBeDisabled()
     expect(hub.state.started).toBe(0)
   })
 })
