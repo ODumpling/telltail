@@ -151,7 +151,7 @@ public sealed class PagingTests : IDisposable
     public async Task Api_pages_with_an_opaque_next_cursor()
     {
         await using var server = TellTailFactory.WithDataPath(_dataPath);
-        var client = server.CreateClient();
+        var client = server.CreateAuthenticatedClient();
         var events = Enumerable.Range(0, 25).Select(i => new { timestamp = T0.AddSeconds(i / 3), message = $"m{i}" }).ToArray();
         (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
 
@@ -194,7 +194,7 @@ public sealed class PagingTests : IDisposable
             _ => kind,
         };
 
-        var response = await server.CreateClient().GetAsync($"/api/events?after={Uri.EscapeDataString(after)}", Ct);
+        var response = await server.CreateAuthenticatedClient().GetAsync($"/api/events?after={Uri.EscapeDataString(after)}", Ct);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
