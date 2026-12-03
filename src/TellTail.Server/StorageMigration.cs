@@ -404,6 +404,10 @@ public sealed partial class StorageMigration(
 
     public async Task<MigrationStatus> GetStatusAsync(CancellationToken cancellationToken)
     {
+        // Before the state file: a copy that ends after it is read would otherwise show its new phase with the old progress.
+        var copying = Copying;
+        var cuttingOver = _cuttingOver;
+        var stopRequested = _stopRequested;
         EventMigrationState? state;
         try
         {
@@ -425,15 +429,15 @@ public sealed partial class StorageMigration(
         var rowsDone = done.Sum(s => s.Rows);
         double? rate = null;
         double? eta = null;
-        if ((Copying || _cuttingOver) && time.GetUtcNow() - _runStartedAt is { TotalSeconds: > 0 } elapsed && _runRows > 0)
+        if ((copying || cuttingOver) && time.GetUtcNow() - _runStartedAt is { TotalSeconds: > 0 } elapsed && _runRows > 0)
         {
             rate = _runRows / elapsed.TotalSeconds;
             eta = Math.Max(0, rowsTotal - rowsDone) / rate;
         }
 
         var phase = state.Phase == EventMigrationPhase.CutOver ? MigrationPhases.CutOver
-            : _cuttingOver ? MigrationPhases.CuttingOver
-            : Copying ? (_stopRequested ? MigrationPhases.Pausing : MigrationPhases.Copying)
+            : cuttingOver ? MigrationPhases.CuttingOver
+            : copying ? (stopRequested ? MigrationPhases.Pausing : MigrationPhases.Copying)
             : File.Exists(PausedPath) ? MigrationPhases.Paused
             : _error is not null ? MigrationPhases.Failed
             : state.Snapshot.All(p => state.Copied.ContainsKey(p) || !File.Exists(Path.Combine(dataPath, p))) ? MigrationPhases.Ready
