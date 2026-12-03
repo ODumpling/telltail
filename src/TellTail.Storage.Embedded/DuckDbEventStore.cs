@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Text.Json;
 using DuckDB.NET.Data;
 using TellTail.Core.Events;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.Embedded;
 
@@ -176,7 +177,9 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
 
         var segments = await ListSegmentPathsAsync(connection, search.From, search.To, cancellationToken);
 
-        var filter = TimeFilter(search.From, search.To);
+        // Same conditions on hot and on the Parquet scan, so DuckDB can push them into each.
+        var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance);
+        var filter = Where(search.From, search.To, tql);
         var sql = $"SELECT {Columns} FROM events{filter}";
         if (segments.Count > 0)
         {
@@ -188,6 +191,10 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         command.CommandText = $"SELECT * FROM ({sql}) ORDER BY timestamp DESC, id DESC LIMIT $limit";
         command.Parameters.Add(new DuckDBParameter("limit", search.Limit));
         AddTimeParameters(command, search.From, search.To);
+        foreach (var parameter in tql?.Parameters ?? [])
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
 
         var results = new List<LogEvent>(search.Limit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

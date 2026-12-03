@@ -5,13 +5,15 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 ## Layout
 
 - `src/TellTail.Server` — ASP.NET Core host: minimal APIs (`/api/*`), health (`/health/live`, `/health/ready`), serves SPA from `wwwroot` with client-route fallback
-- `src/TellTail.Core` — domain types and abstractions (no ASP.NET deps): `LogEvent`, `IEventStore`, `IEventQuery`, `StorageOptions`
+- `src/TellTail.Core` — domain types and abstractions (no ASP.NET deps): `LogEvent`, `IEventStore`, `IEventQuery` (`EventSearch.Filter` = parsed TQL), `StorageOptions`
+- `src/TellTail.Query` — TQL, zero deps: `TqlLexer` → Pratt `TqlParser` → typed AST (`Predicate`, `Comparison`, ...; errors are `TqlException` with a `TextSpan`) → `SqlTranslator` + `ISqlDialect` (`DuckDbDialect`). Literals and attribute paths are always bound parameters. Semantics: a comparison on a missing or differently typed value is false, `!=` is `not =`, `= null` matches missing/null
 - `src/TellTail.Ingest` — format parsers/normalizers → `LogEvent` (one shared `EventNormalizer`; generic JSON: `POST /api/ingest/json`; CLEF compat: `POST /ingest/clef` and `/api/events/raw`, newline-delimited, any content type, bad lines counted and skipped, 400 only if none valid). Unit tests in `tests/TellTail.Ingest.Tests`
 - `src/TellTail.Storage.Embedded` — DuckDB hot table `<data>/hot.duckdb` (`DuckDB.NET.Data.Full`); sealed into zstd Parquet `<data>/segments/events/yyyy/MM/dd/seg-<uuidv7>.parquet`, cataloged in hot.duckdb `segments` table (catalog insert + hot delete = one transaction; uncataloged files deleted on open). Background seal: `SegmentSealer` in Server
 - `src/TellTail.Data` — EF Core metadata store (API keys, ...). Provider-neutral `MetadataDbContext`; each provider derives its own context with its own migration set (`SqliteMetadataDbContext` → `<data>/telltail.db`, `Migrations/Sqlite`). Migrated on startup
 - `src/TellTail.ServiceDefaults` — OpenTelemetry, health checks, resilience
 - `src/TellTail.AppHost` — Aspire dev orchestration (server + Vite dev server)
 - `packaging/` — self-contained service packages: `publish.sh`, systemd unit + install scripts (`linux/`), Windows service scripts (`windows/`), end-user `README.md`
+- `tests/TellTail.Query.Tests` — golden TQL → tree / SQL tests
 - `tests/TellTail.IntegrationTests` — xUnit v3 + `WebApplicationFactory<Program>`
 - `web/` — Vite + React 19 + TS, TanStack Router (file routes in `web/src/routes`) + Query, Tailwind v4 + shadcn/ui (`web/src/components/ui`), dark by default
 

@@ -34,10 +34,41 @@ export type LogEvent = {
 
 export type EventPage = { events: LogEvent[] }
 
-export const newestEventsQuery = (limit = 100) =>
+/** A TQL filter the server rejected; `position`/`length` locate the problem in the filter text. */
+export class InvalidFilterError extends Error {
+  readonly position: number
+  readonly length: number
+
+  constructor(message: string, position: number, length: number) {
+    super(message)
+    this.position = position
+    this.length = length
+  }
+}
+
+/** App-wide query retry rule: up to 3 retries, none for a rejected filter (re-sending it can't help). */
+export const shouldRetry = (failures: number, error: Error) => !(error instanceof InvalidFilterError) && failures < 3
+
+type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number; length?: number }
+
+async function searchEvents(limit: number, filter: string): Promise<EventPage> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (filter) params.set('filter', filter)
+  const response = await fetch(`/api/events?${params}`, { headers: { Accept: 'application/json' } })
+  if (response.status === 400) {
+    const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
+    const message = problem?.errors?.filter?.[0]
+    if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+  }
+  if (!response.ok) throw new Error(`/api/events failed: ${response.status}`)
+  return (await response.json()) as EventPage
+}
+
+/** Newest events, optionally narrowed by a TQL `filter`. */
+export const eventsQuery = ({ limit = 100, filter = '' }: { limit?: number; filter?: string } = {}) =>
   queryOptions({
-    queryKey: ['events', { limit }],
-    queryFn: () => getJson<EventPage>(`/api/events?limit=${limit}`),
+    queryKey: ['events', { limit, filter }],
+    queryFn: () => searchEvents(limit, filter),
   })
 
 export const logLevels = ['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal'] as const
