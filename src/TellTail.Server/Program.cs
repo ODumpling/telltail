@@ -4,10 +4,16 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
 builder.AddEventStorage();
+builder.AddMetadataStorage();
+builder.AddApiKeyAuthentication();
 
 var app = builder.Build();
 
+app.MigrateMetadataStorage();
+
 app.MapDefaultEndpoints();
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapApi();
 app.MapSpa();
 

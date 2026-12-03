@@ -17,7 +17,8 @@ web/dist/
 src/TellTail.Server/wwwroot/
 
 # Local data
-data/
+/data/
+src/TellTail.Server/data/
 .data/
 
 # OS / editors

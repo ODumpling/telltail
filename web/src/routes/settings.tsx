@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { PlaceholderPage } from '@/components/placeholder-page'
+import { SettingsLayout } from '@/components/settings-layout'
 
 export const Route = createFileRoute('/settings')({
-  component: () => <PlaceholderPage title="Settings" description="API keys, retention, users and storage." />,
+  component: SettingsLayout,
 })

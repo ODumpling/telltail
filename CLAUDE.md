@@ -8,6 +8,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - `src/TellTail.Core` — domain types and abstractions (no ASP.NET deps): `LogEvent`, `IEventStore`, `IEventQuery`, `StorageOptions`
 - `src/TellTail.Ingest` — format parsers/normalizers → `LogEvent` (generic JSON: `POST /api/ingest/json`)
 - `src/TellTail.Storage.Embedded` — DuckDB hot table `<data>/hot.duckdb` (`DuckDB.NET.Data.Full`)
+- `src/TellTail.Data` — EF Core metadata store (API keys, ...). Provider-neutral `MetadataDbContext`; each provider derives its own context with its own migration set (`SqliteMetadataDbContext` → `<data>/telltail.db`, `Migrations/Sqlite`). Migrated on startup
 - `src/TellTail.ServiceDefaults` — OpenTelemetry, health checks, resilience
 - `src/TellTail.AppHost` — Aspire dev orchestration (server + Vite dev server)
 - `tests/TellTail.IntegrationTests` — xUnit v3 + `WebApplicationFactory<Program>`
@@ -22,10 +23,12 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Web deps: `pnpm -C web install` (pnpm only)
 - Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail` (non-root, data dir via `Storage__DataPath=/data`; CI builds + smoke-tests, no push)
+- New SQLite migration: `dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context SqliteMetadataDbContext --output-dir Migrations/Sqlite`
 
 ## Config
 
 - `Storage:DataPath` — data folder (default `data`, relative to content root). Tests use a temp dir via `TellTailFactory`.
+- `Ingest:RequireApiKey` — default `true`: ingest needs a key with ingest permission (`Authorization: Bearer <key>` or the compat header, `ApiKeyAuthentication.CompatHeader`) else 401. `false` in `appsettings.Development.json` and `TellTailFactory`; a key that is sent is always checked. Keys: `/api/apikeys` (create returns the token once; only its SHA-256 is stored). Key management is unauthenticated until UI login lands.
 
 ## Conventions
 

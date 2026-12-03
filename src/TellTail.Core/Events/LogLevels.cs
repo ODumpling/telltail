@@ -10,6 +10,18 @@ public static class LogLevels
     public const string Error = "Error";
     public const string Fatal = "Fatal";
 
+    private static readonly string[] Ordered = [Verbose, Debug, Information, Warning, Error, Fatal];
+
+    /// <summary>Canonical names, lowest to highest severity.</summary>
+    public static IReadOnlyList<string> All => Ordered;
+
+    /// <summary>Severity rank of a canonical level name (Verbose = 0); null for unrecognized levels.</summary>
+    public static int? Rank(string level)
+    {
+        var index = Array.IndexOf(Ordered, level);
+        return index < 0 ? null : index;
+    }
+
     /// <summary>
     /// Maps common spellings ("info", "WARN", "err", "critical", ...) to a canonical name.
     /// Unrecognized values are kept as given so nothing is lost.
