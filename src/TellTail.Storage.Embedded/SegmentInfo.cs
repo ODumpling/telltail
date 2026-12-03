@@ -1,0 +1,14 @@
+namespace TellTail.Storage.Embedded;
+
+/// <summary>A sealed Parquet segment as recorded in the catalog.</summary>
+/// <param name="Path">File path relative to the data folder, with forward slashes.</param>
+public sealed record SegmentInfo(
+    Guid Id,
+    string Path,
+    DateTimeOffset MinTimestamp,
+    DateTimeOffset MaxTimestamp,
+    long Rows,
+    long Bytes,
+    IReadOnlyList<string> Services,
+    IReadOnlyList<string> Levels,
+    DateTimeOffset SealedAt);

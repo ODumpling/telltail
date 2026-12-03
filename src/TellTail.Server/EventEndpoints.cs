@@ -47,9 +47,12 @@ public static class EventEndpoints
         return TypedResults.Ok(new IngestResult(accepted.Count));
     }
 
-    private static async Task<IResult> Search(IEventQuery query, int? limit, CancellationToken cancellationToken)
+    /// <summary>Newest-first events; optional <c>from</c> (inclusive) / <c>to</c> (exclusive) time range.</summary>
+    private static async Task<IResult> Search(
+        IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken)
     {
-        var events = await query.SearchAsync(new EventSearch { Limit = limit ?? EventSearch.DefaultLimit }, cancellationToken);
+        var search = new EventSearch { Limit = limit ?? EventSearch.DefaultLimit, From = from, To = to };
+        var events = await query.SearchAsync(search, cancellationToken);
         return TypedResults.Ok(new EventPage(events));
     }
 

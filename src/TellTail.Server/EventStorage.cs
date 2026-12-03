@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
@@ -7,7 +8,10 @@ namespace TellTail.Server;
 
 public static class EventStorage
 {
-    /// <summary>Registers the embedded DuckDB store as <see cref="IEventStore"/> and <see cref="IEventQuery"/>.</summary>
+    /// <summary>
+    /// Registers the embedded DuckDB store as <see cref="IEventStore"/> and <see cref="IEventQuery"/>,
+    /// plus the background job that seals hot events into Parquet segments.
+    /// </summary>
     public static IHostApplicationBuilder AddEventStorage(this IHostApplicationBuilder builder)
     {
         builder.AddStorageOptions();
@@ -15,6 +19,8 @@ public static class EventStorage
         builder.Services.AddSingleton(sp => DuckDbEventStore.Open(ResolveDataPath(sp)));
         builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<DuckDbEventStore>());
         builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
+        builder.Services.TryAddSingleton(TimeProvider.System);
+        builder.Services.AddHostedService<SegmentSealer>();
 
         return builder;
     }
