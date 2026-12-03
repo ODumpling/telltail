@@ -43,6 +43,9 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Percentile(string expression, string fraction) => $"quantile_cont({expression}, {fraction})";
 
+    // DuckDB compares UUIDs by their bytes.
+    public string UuidOrder(string expression) => expression;
+
     // Makes every character literal in a LIKE ... ESCAPE '\' pattern.
     private static string EscapeLike(string text) => text
         .Replace("\\", "\\\\", StringComparison.Ordinal)

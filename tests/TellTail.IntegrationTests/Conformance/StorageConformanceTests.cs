@@ -1,0 +1,45 @@
+using TellTail.Core.Events;
+using TellTail.Query;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// The storage conformance suite: every filter, aggregate, paging and lookup case runs against each event store and
+/// must give the same results there; every filter is also checked against the live-tail predicate
+/// (<see cref="EventPredicate"/>). Store-specific behavior (segment pruning, schema, retention) is tested elsewhere.
+/// Add new query tests here, not per backend.
+/// </summary>
+public abstract partial class StorageConformanceTests<TBackend> : IClassFixture<TBackend>
+    where TBackend : StorageBackend
+{
+    protected StorageConformanceTests(TBackend backend) => Backend = backend;
+
+    protected TBackend Backend { get; }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <summary>
+    /// Runs <paramref name="filter"/> on the store and, as the live tail does, in memory over the committed events;
+    /// both must match the same events. Returns the stored matches, newest first.
+    /// </summary>
+    private static async Task<IReadOnlyList<LogEvent>> FilterAsync(Dataset data, string filter)
+    {
+        var parsed = TqlParser.Parse(filter);
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+        var live = data.Committed.ToArray().Where(EventPredicate.Compile(parsed)).Select(e => e.Id);
+        Assert.Equal(live.Order(), stored.Select(e => e.Id).Order());
+        return stored;
+    }
+
+    private static async Task<string[]> MessagesAsync(Dataset data, string filter) =>
+        [.. (await FilterAsync(data, filter)).Select(e => e.Message)];
+}
+
+/// <summary>Embedded DuckDB, segments plus the hot table.</summary>
+public sealed class EmbeddedConformanceTests(EmbeddedBackend backend) : StorageConformanceTests<EmbeddedBackend>(backend);
+
+/// <summary>Embedded DuckDB, everything sealed into Parquet segments.</summary>
+public sealed class SealedEmbeddedConformanceTests(SealedEmbeddedBackend backend) : StorageConformanceTests<SealedEmbeddedBackend>(backend);
+
+/// <summary>ClickHouse (Testcontainers).</summary>
+public sealed class ClickHouseConformanceTests(ClickHouseBackend backend) : StorageConformanceTests<ClickHouseBackend>(backend);

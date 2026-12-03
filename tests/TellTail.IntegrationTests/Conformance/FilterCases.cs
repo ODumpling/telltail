@@ -1,0 +1,344 @@
+using System.Text.Json;
+using TellTail.Core.Events;
+using TellTail.Query;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>Filter cases and their data sets.</summary>
+public static class FilterCases
+{
+    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-01-01T10:00:00Z");
+
+    public static readonly LogEvent[] LiveEvents =
+    [
+        Event("10000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "Request finished in 12 ms", 1,
+            """{"Elapsed":12,"RequestPath":"/api/orders/1","StatusCode":200,"http.method":"GET","Http":{"Request":{"Path":"/x"}},"ok":true,"arr":[10,20],"a/b~c":"slash","obj":{"0":"zero"}}""",
+            template: "Request finished in {Elapsed} ms", service: "orders-api", environment: "prod", traceId: "abc123", spanId: "s1",
+            resource: new() { ["service.version"] = "1.2.0", ["host.name"] = "web-1" }),
+        Event("f0000000-0000-0000-0000-000000000002", T0.AddSeconds(1), LogLevels.Error, "Connection refused: STRASSE", 2,
+            """{"Elapsed":"500","StatusCode":500,"nullish":null,"a-b":1,"weird`name":"x","nested":{"k":{"deep":3.5}},"dup":{"d":1,"d":2},"arr":["x"]}""",
+            exception: "System.Net.Sockets.SocketException: refused", service: "orders-api", environment: "staging",
+            resource: new() { ["service.version"] = "1.10.0" }),
+        // Half a microsecond past the second: the store keeps microseconds.
+        Event("80000000-0000-0000-0000-000000000003", T0.AddSeconds(2).AddTicks(5), LogLevels.Warning, "Straße gesperrt İstanbul ΟΔΟΣ", 3,
+            """{"Elapsed":500.0,"big":123456789012345678901234567890,"inf":1e400,"ok":false}""", service: "billing"),
+        Event("7fffffff-0000-0000-0000-000000000004", T0.AddSeconds(3), "Custom", "ǅemo KELVIN K", 3735928559,
+            """{"Elapsed":-3,"StatusCode":"200"}"""),
+        Event("00000000-ffff-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Fatal, "emoji 😀 and ～", 5,
+            """{"s":"😀","Elapsed":true}""", exception: "boom"),
+        Event("00000000-0000-ffff-0000-000000000006", T0.AddSeconds(5), LogLevels.Debug, "", 0, "{}", template: "", exception: "",
+            service: "", environment: "", traceId: "", spanId: ""),
+        Event("00000000-0000-0000-ff00-000000000007", T0.AddSeconds(6), LogLevels.Verbose, @"percent 100% _under_ back\slash", 7,
+            """{"path":"/api/orders/%","s":"～"}"""),
+    ];
+
+    private static readonly string[] All = ["e1", "e2", "e3", "e4", "e5", "e6", "e7"];
+
+    /// <summary>Over <see cref="LiveEvents"/>: the labels (e1 = the first event, ...) of the matches.</summary>
+    public static TheoryData<string, string[]> Live => new()
+    {
+        // Levels: equality is exact text, ordering is severity (a level outside the scale never orders).
+        { "@Level = 'Error'", ["e2"] },
+        { "@Level = 'error'", [] },
+        { "@Level >= 'Warning'", ["e2", "e3", "e5"] },
+        { "@Level < 'information'", ["e6", "e7"] },
+        { "@Level != 'Error'", ["e1", "e3", "e4", "e5", "e6", "e7"] },
+        { "not @Level > 'Verbose'", ["e4", "e7"] },
+
+        // ci_contains: code point lower-casing, ß stays ß, İ → i, Kelvin sign → k, titlecase ǅ → ǆ, final Σ → σ.
+        { "\"connection\"", ["e2"] },
+        { "@Message ci_contains 'strasse'", ["e2"] },
+        { "@Message ci_contains 'STRAßE'", ["e3"] },
+        { "@Message ci_contains 'istanbul'", ["e3"] },
+        { "@Message ci_contains 'οδοσ'", ["e3"] },
+        { "@Message ci_contains 'οδος'", [] },
+        { "@Message ci_contains 'kelvin k'", ["e4"] },
+        { "@Message ci_contains 'ǆ'", ["e4"] },
+        { "@Message ci_contains ''", All },
+        { "@Message = ''", ["e6"] },
+        { "Elapsed ci_contains '50'", ["e2"] },
+
+        // like: case-sensitive, whole value, % the only wildcard (_ and \ are literal).
+        { "@Message like 'Request%'", ["e1"] },
+        { "@Message like 'request%'", [] },
+        { "@Message like '%100%'", ["e7"] },
+        { "@Message like '%_under_%'", ["e7"] },
+        { @"@Message like '%back\slash'", ["e7"] },
+        { "@Message like '%'", All },
+        { "@Message like 'Re%t%ms'", ["e1"] },
+        { "@Message like '%ms%ms'", [] },
+        { "@Message like 'Request finished in 12 ms%Request finished in 12 ms'", [] },
+        { "@MessageTemplate like '%{Elapsed}%'", ["e1"] },
+        { "RequestPath like '/api/orders/%'", ["e1"] },
+        { "path like '/api/orders/%'", ["e7"] },
+
+        // JSON types: numbers vs strings vs booleans; huge numbers compare as doubles (too large = infinity).
+        { "Elapsed > 100", ["e3"] },
+        { "Elapsed = 500", ["e3"] },
+        { "Elapsed = '500'", ["e2"] },
+        { "Elapsed != 500", ["e1", "e2", "e4", "e5", "e6", "e7"] },
+        { "Elapsed < 0", ["e4"] },
+        { "Elapsed = true", ["e5"] },
+        { "ok = false", ["e3"] },
+        { "ok != true", ["e2", "e3", "e4", "e5", "e6", "e7"] },
+        { "StatusCode = 200", ["e1"] },
+        { "StatusCode = '200'", ["e4"] },
+        { "StatusCode >= 200 and StatusCode < 300", ["e1"] },
+        { "big > 100000000000000000000000000000", ["e3"] },
+        { "inf > 1000000", ["e3"] },
+
+        // Paths: nested objects, quoted names, first of duplicate keys, array indexes.
+        { "`http.method` = 'GET'", ["e1"] },
+        { "http.method = 'GET'", [] },
+        { "Http.Request.Path = '/x'", ["e1"] },
+        { "nested.k.deep >= 3.5", ["e2"] },
+        { "`a-b` = 1", ["e2"] },
+        { "`weird``name` = 'x'", ["e2"] },
+        { "dup.d = 1", ["e2"] },
+        { "dup.d = 2", [] },
+        { "arr.`1` = 20", ["e1"] },
+        { "arr.`0` = 'x'", ["e2"] },
+        { "arr.`01` = 20", [] },
+        { "has(arr.`1`)", ["e1"] },
+        { "has(arr)", ["e1", "e2"] },
+        { "RequestPath.x = null", All },
+        { "`a/b~c` = 'slash'", ["e1"] },
+        { "obj.`0` = 'zero'", ["e1"] },
+        { "obj.`00` = null", All },
+
+        // Nulls: = null is missing or null; != null and has() are its negation.
+        { "nullish = null", All },
+        { "has(nullish)", [] },
+        { "nullish != null", [] },
+        { "Elapsed = null", ["e6", "e7"] },
+        { "has(Elapsed)", ["e1", "e2", "e3", "e4", "e5"] },
+        { "has(@Exception)", ["e2", "e5", "e6"] },
+        { "@Exception = null", ["e1", "e3", "e4", "e7"] },
+        { "@Exception = ''", ["e6"] },
+        { "@Level = null", [] },
+        { "@Timestamp != null", All },
+
+        // Text built-ins and resource attributes; text orders by code point (😀 sorts after ～).
+        { "@Service = 'orders-api' and @Environment != 'prod'", ["e2"] },
+        { "@Service != 'orders-api'", ["e3", "e4", "e5", "e6", "e7"] },
+        { "@Service = ''", ["e6"] },
+        { "has(@Service)", ["e1", "e2", "e3", "e6"] },
+        { "@Environment = null or @TraceId = '' or @SpanId like ''", ["e3", "e4", "e5", "e6", "e7"] },
+        { "@Service > 'b'", ["e1", "e2", "e3"] },
+        { "@TraceId = 'abc123' or @SpanId = 's1'", ["e1"] },
+        { "not (@Level = 'Error' or has(@Exception))", ["e1", "e3", "e4", "e7"] },
+        { "s > '～'", ["e5"] },
+        { "s < '😀'", ["e7"] },
+        { "s = '😀'", ["e5"] },
+        { "@Resource.service.version = '1.2.0'", ["e1"] },
+        { "@Resource.service.version > '1.2'", ["e1"] },
+        { "@Resource.host.name ci_contains 'WEB'", ["e1"] },
+        { "@Resource.host.name like 'web-%'", ["e1"] },
+        { "@Resource.service.version = 1", [] },
+        { "@Resource.service.version != 1", All },
+        { "has(@Resource.host.name)", ["e1"] },
+        { "@Resource.nope = null", All },
+
+        // Timestamps (microseconds, offsets), event types, ids (ordered as their text).
+        { "@Timestamp >= '2026-01-01T10:00:02Z'", ["e3", "e4", "e5", "e6", "e7"] },
+        { "@Timestamp > '2026-01-01T10:00:02Z'", ["e4", "e5", "e6", "e7"] },
+        { "@Timestamp = '2026-01-01T10:00:02.0000005Z'", ["e3"] },
+        { "@Timestamp < '2026-01-01T11:00:01+01:00'", ["e1"] },
+        { "@EventType = 3735928559", ["e4"] },
+        { "@EventType > 4", ["e4", "e5", "e7"] },
+        { "@EventType = 3.5", [] },
+        { "@Id = '80000000-0000-0000-0000-000000000003'", ["e3"] },
+        { "@Id >= '80000000-0000-0000-0000-000000000000'", ["e2", "e3"] },
+        { "@Id < '00000000-0001-0000-0000-000000000000'", ["e6", "e7"] },
+        { "@Id < '00000000-0000-0001-0000-000000000000'", ["e7"] },
+    };
+
+    // Text search data set: messages.
+    public const string Cache = "Cache warmed";
+    public const string Discount = "Discount 50%_OFF applied";
+    public const string Refused = "Connection REFUSED by db";
+    public const string Timeout = "Timeout after 30s";
+    public const string Quoted = "it's \"quoted\" text";
+    public const string Notice = "custom level connection";
+    public const string Off = "Discount 50 off";
+
+
+    /// <summary>Text search, like, ci_contains, has() and built-ins: the matching messages, newest first.</summary>
+    public static TheoryData<string, string[]> Text => new()
+    {
+        // Bare text: case-insensitive substring of the message only, no wildcards.
+        { "'connection'", [Notice, Refused] },
+        { "\"REFUSED\"", [Refused] },
+        { "'socketexception'", [] },
+        { "'50%'", [Discount] },
+        { "'50%_off'", [Discount] },
+        { "'%'", [Discount] },
+        { "'_'", [Discount] },
+        { "\"it's \"\"quoted\"\"\"", [Quoted] },
+        { "'it''s \"quoted\"'", [Quoted] },
+        { "'discount' and @Level = 'Debug'", [Discount] },
+        { "'discount' and not '%'", [Off] },
+
+        // ci_contains on built-ins and attributes.
+        { "@Exception ci_contains 'SOCKETEXCEPTION'", [Refused] },
+        { "@Service ci_contains 'ORDERS'", [Quoted, Refused, Cache] },
+        { "Path ci_contains '\\LOGS\\A_B'", [Timeout] },
+        { "Path ci_contains '_'", [Timeout] },
+        { "Code ci_contains '%_o'", [Discount] },
+
+        // like: case-sensitive, whole value, % is the only wildcard; _ and \ are literal.
+        { "@Message like 'Discount 50%'", [Off, Discount] },
+        { "@Message like 'discount%'", [] },
+        { "@Message like 'Cache'", [] },
+        { "@Message like 'Cache warmed'", [Cache] },
+        { "Path like '/api/orders/%'", [Quoted, Cache] },
+        { "Path like '/api/%'", [Quoted, Refused, Cache] },
+        { @"Path like 'C:\logs\a_b.txt'", [Timeout] },
+        { @"Path like 'C:\logs\a%'", [Off, Timeout] },
+        { "Path like '%_%'", [Timeout] },
+        { "Code like '50\\%%'", [] },
+        { "Code like '50%\\_OFF'", [] },
+        { "@MessageTemplate like 'Discount {%}%'", [Discount] },
+
+        // has()
+        { "has(@Level)", [Off, Notice, Quoted, Timeout, Refused, Discount, Cache] },
+        { "has(@Exception)", [Refused] },
+        { "has(Path)", [Off, Quoted, Timeout, Refused, Cache] },
+        { "not has(@Service)", [Off, Notice, Timeout] },
+        { "has(@SpanId) or has(Code)", [Refused, Discount] },
+
+        // @Level orders by severity; a level outside the scale (Notice) never satisfies an ordering.
+        { "@Level >= 'Warning'", [Quoted, Timeout, Refused] },
+        { "@Level < 'information'", [Discount, Cache] },
+        { "@Level > 'Verbose' and @Level <= 'Error'", [Off, Timeout, Refused, Discount] },
+        { "not @Level >= 'Debug'", [Notice, Cache] },
+        { "@Level = 'Notice'", [Notice] },
+
+        // Remaining built-ins.
+        { "@Service = 'orders-api'", [Quoted, Refused, Cache] },
+        { "@Service != 'orders-api'", [Off, Notice, Timeout, Discount] },
+        { "@Environment = 'prod'", [Timeout, Cache] },
+        { "@Environment = null", [Off, Notice, Quoted, Refused] },
+        { "@SpanId = 's-1' and @TraceId = 't-1'", [Refused] },
+        { "@MessageTemplate = 'Discount {Code} applied'", [Discount] },
+        { "@MessageTemplate = 'Timeout after 30s'", [Timeout] },
+
+        // User text never escapes its parameter.
+        { "'%'' OR 1=1 --'", [] },
+        { "Path like '%''; DROP TABLE events; --'", [] },
+    };
+
+    /// <summary>Attribute types, nulls and built-ins: the matching messages, newest first, joined by |.</summary>
+    public static TheoryData<string, string> Attributes => new()
+    {
+        { "Elapsed > 500", "hot slow|slow order" }, // numeric only: "900" (a string) is not > 500
+        { "Elapsed >= 20 and Elapsed <= 501.5", "hot slow|fast order" },
+        { "Elapsed = '900'", "string elapsed" },
+        { "Elapsed = 900", "slow order" },
+        { "Elapsed != 900", "quote's|null prop|no props|hot slow|string elapsed|fast order" },
+        { "not (Elapsed > 500)", "quote's|null prop|no props|string elapsed|fast order" },
+        { "Elapsed = null", "quote's|null prop|no props" },
+        { "Elapsed != null", "hot slow|string elapsed|fast order|slow order" },
+        { "Customer.Tier = 'gold'", "slow order" },
+        { "Customer.Tier > 'a' and Customer.Tier < 'h'", "slow order" },
+        { "Customer = 'gold'", "" },
+        { "Retry = true", "slow order" },
+        { "Retry != true", "quote's|null prop|no props|hot slow|string elapsed|fast order" },
+        { "@Level = 'Error' or @Level = 'Warning'", "hot slow|slow order" },
+        { "@level != 'Information'", "hot slow|slow order" },
+        { "@Message = 'no props'", "no props" },
+        { "@Exception != null", "hot slow" },
+        { "@Exception = 'System.TimeoutException'", "hot slow" },
+        { "@TraceId = 't-1'", "hot slow" },
+        { "@TraceId != 't-1' and @Timestamp > '2026-12-03T10:00:05Z'", "quote's|null prop" },
+        { "@Timestamp >= '2026-12-03T10:00:03Z' and @Timestamp < '2026-12-03T12:00:05+02:00'", "hot slow|string elapsed" },
+        { "Name = 'O''Brien'", "quote's" },
+        { "Name = 'x'' OR ''1''=''1'", "" },
+        { "(Elapsed > 500 or Retry = false) and not @Level = 'Warning'", "fast order|slow order" },
+        { "`http.method` = 'GET' and @Resource.host.name = 'h1'", "hot slow" },
+        { "@Resource.host.name = null", "quote's|null prop|no props|string elapsed|fast order|slow order" },
+    };
+
+    // Three events, then four (embedded: a segment, then hot), with text that needs escaping in LIKE patterns.
+    public static readonly Batch[] TextData =
+    [
+        """
+        [
+          { "timestamp": "2026-12-03T10:00:01Z", "level": "Verbose", "message": "Cache warmed",
+            "Path": "/api/orders/1", "service": "orders-api", "environment": "prod" },
+          { "timestamp": "2026-12-03T10:00:02Z", "level": "Debug", "messageTemplate": "Discount {Code} applied",
+            "message": "Discount 50%_OFF applied", "Code": "50%_OFF", "service": "billing", "environment": "staging" },
+          { "timestamp": "2026-12-03T10:00:03Z", "level": "Error", "message": "Connection REFUSED by db",
+            "exception": "System.Net.Sockets.SocketException: refused", "Path": "/api/users",
+            "service": "orders-api", "traceId": "t-1", "spanId": "s-1" }
+        ]
+        """,
+        """
+        [
+          { "timestamp": "2026-12-03T10:00:04Z", "level": "Warning", "message": "Timeout after 30s",
+            "Path": "C:\\logs\\a_b.txt", "environment": "prod" },
+          { "timestamp": "2026-12-03T10:00:05Z", "level": "Fatal", "message": "it's \"quoted\" text",
+            "Path": "/api/orders/2", "service": "orders-api" },
+          { "timestamp": "2026-12-03T10:00:06Z", "level": "Notice", "message": "custom level connection" },
+          { "timestamp": "2026-12-03T10:00:07Z", "level": "Information", "message": "Discount 50 off",
+            "Path": "C:\\logs\\aXb.txt" }
+        ]
+        """,
+    ];
+
+    public static readonly Batch[] AttributeData =
+    [
+        """
+        [
+          { "timestamp": "2026-12-03T10:00:01Z", "level": "Error", "message": "slow order",
+            "Elapsed": 900, "Customer": { "Tier": "gold" }, "Retry": true },
+          { "timestamp": "2026-12-03T10:00:02Z", "level": "info", "message": "fast order",
+            "Elapsed": 20, "Customer": { "Tier": "silver" }, "Retry": false },
+          { "timestamp": "2026-12-03T10:00:03Z", "message": "string elapsed", "Elapsed": "900" }
+        ]
+        """,
+        """
+        [
+          { "timestamp": "2026-12-03T10:00:04Z", "level": "warn", "message": "hot slow", "Elapsed": 501.5,
+            "exception": "System.TimeoutException", "traceId": "t-1", "http.method": "GET", "resource": { "host.name": "h1" } },
+          { "timestamp": "2026-12-03T10:00:05Z", "message": "no props" },
+          { "timestamp": "2026-12-03T10:00:06Z", "message": "null prop", "Elapsed": null },
+          { "timestamp": "2026-12-03T10:00:07Z", "message": "quote's", "Name": "O'Brien" }
+        ]
+        """,
+    ];
+
+    /// <summary><c>web/src/lib/property-filter.cases.json</c>, shared with the web tests.</summary>
+    public static JsonElement PropertyFilters { get; } =
+        JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "property-filters.json"))).RootElement;
+
+    /// <summary>The include clauses of the filterable <see cref="PropertyFilters"/> cases.</summary>
+    public static TheoryData<string> PropertyFilterIncludes() => new(PropertyFilters.GetProperty("cases").EnumerateArray()
+        .Where(c => c.GetProperty("include").ValueKind == JsonValueKind.String)
+        .Select(c => c.GetProperty("include").GetString()!));
+
+    private static LogEvent Event(
+        string id, DateTimeOffset timestamp, string level, string message, uint templateHash, string attributes,
+        string? template = null, string? exception = null, string? service = null, string? environment = null,
+        string? traceId = null, string? spanId = null, Dictionary<string, string>? resource = null)
+    {
+        using var json = JsonDocument.Parse(attributes);
+        return new LogEvent
+        {
+            Id = Guid.Parse(id),
+            Timestamp = timestamp,
+            IngestedAt = T0,
+            Level = level,
+            Message = message,
+            MessageTemplate = template ?? message,
+            TemplateHash = templateHash,
+            Exception = exception,
+            Service = service,
+            Environment = environment,
+            TraceId = traceId,
+            SpanId = spanId,
+            Attributes = json.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone(), StringComparer.Ordinal),
+            Resource = resource ?? new Dictionary<string, string>(),
+        };
+    }
+}

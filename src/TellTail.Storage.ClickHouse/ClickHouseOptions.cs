@@ -13,7 +13,7 @@ public sealed class ClickHouseOptions
 
     /// <summary>
     /// Table TTL in days for the <c>events</c> table, set when the table is created: ClickHouse drops older rows on
-    /// merges regardless of the retention policy. 0 = no TTL (the retention policy alone decides).
+    /// merges regardless of the retention policy. 0 (default) = no TTL: the retention policy alone decides.
     /// </summary>
-    public int TtlDays { get; set; } = 30;
+    public int TtlDays { get; set; }
 }

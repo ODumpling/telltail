@@ -71,4 +71,10 @@ public interface ISqlDialect
     /// quantile of numeric <paramref name="expression"/>, interpolated linearly between values; NULLs are skipped.
     /// </summary>
     string Percentile(string expression, string fraction);
+
+    /// <summary>
+    /// SQL expression that orders like the UUID <paramref name="expression"/>'s bytes (its canonical text), for
+    /// <c>@Id</c> ranges and keyset paging; the expression itself where the backend's UUID order already is that.
+    /// </summary>
+    string UuidOrder(string expression);
 }
