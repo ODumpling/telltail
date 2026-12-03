@@ -10,10 +10,4 @@ public sealed class ClickHouseOptions
     /// The database is created if missing.
     /// </summary>
     public string ConnectionString { get; set; } = "";
-
-    /// <summary>
-    /// Table TTL in days for the <c>events</c> table, set when the table is created: ClickHouse drops older rows on
-    /// merges regardless of the retention policy. 0 (default) = no TTL: the retention policy alone decides.
-    /// </summary>
-    public int TtlDays { get; set; }
 }

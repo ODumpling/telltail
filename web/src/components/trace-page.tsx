@@ -8,7 +8,6 @@ import {
   eventsPageQuery,
   isTraceId,
   NotFoundError,
-  NotImplementedError,
   traceQuery,
   type LogEvent,
   type Span,
@@ -47,15 +46,6 @@ export function TracePage({ traceId }: { traceId: string }) {
       <Message
         title="Trace not found"
         text="No spans of this trace are stored. It may not have been sent yet, or retention removed it."
-        traceId={traceId}
-        logsLink
-      />
-    )
-  if (error instanceof NotImplementedError)
-    return (
-      <Message
-        title="Traces aren’t available"
-        text="This server’s storage doesn’t keep traces. Logs that carry this trace id can still be searched."
         traceId={traceId}
         logsLink
       />

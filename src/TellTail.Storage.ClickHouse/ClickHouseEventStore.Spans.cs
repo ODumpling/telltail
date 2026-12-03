@@ -1,0 +1,161 @@
+using System.Globalization;
+using System.Text.Json;
+using ClickHouse.Driver;
+using ClickHouse.Driver.ADO.Parameters;
+using ClickHouse.Driver.Utility;
+using TellTail.Core.Traces;
+using TellTail.Query;
+using TellTail.Query.Sql;
+
+namespace TellTail.Storage.ClickHouse;
+
+// Spans: the `spans` table (daily partitions, bloom filter on trace_id; see ClickHouseSchema).
+public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
+{
+    private const string SpanColumns =
+        "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, " +
+        "attributes, events, links, service, environment, resource, ingested_at, api_key_id";
+
+    private static readonly string[] SpanColumnNames = SpanColumns.Split(", ");
+
+    // Span events and links are stored as JSON arrays with camelCase keys, like the embedded store.
+    private static readonly JsonSerializerOptions SpanJson = new(JsonSerializerDefaults.Web);
+
+    public async Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
+    {
+        if (spans.Count == 0)
+        {
+            return;
+        }
+
+        var rows = spans.Select(s => new object?[]
+        {
+            s.TraceId,
+            s.SpanId,
+            s.ParentSpanId,
+            s.Name,
+            s.Kind,
+            Microseconds(s.Start),
+            s.DurationNs,
+            s.Status,
+            s.StatusMessage,
+            AttributesJson(s.Attributes),
+            JsonSerializer.Serialize(s.Events, SpanJson),
+            JsonSerializer.Serialize(s.Links, SpanJson),
+            s.Service,
+            s.Environment,
+            new Dictionary<string, string>(s.Resource),
+            Microseconds(s.IngestedAt),
+            s.ApiKeyId,
+        });
+
+        await _client.InsertBinaryAsync("spans", SpanColumnNames, rows!, InsertOptionsFor(spans.Count), cancellationToken);
+    }
+
+    /// <summary>
+    /// The trace's spans through the trace id bloom filter. A span stored twice (e.g. a client retry after a lost
+    /// response) is returned once, the first ingested.
+    /// </summary>
+    public async Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("trace_id", traceId);
+        parameters.AddParameter("limit", limit);
+        var sql =
+            $$"""
+            SELECT {{SpanColumns}} FROM (
+                SELECT {{SpanColumns}} FROM spans WHERE trace_id = {trace_id:String}
+                ORDER BY span_id, ingested_at LIMIT 1 BY span_id
+            )
+            ORDER BY start, span_id
+            LIMIT {limit:UInt32}
+            """;
+
+        var spans = new List<Span>();
+        using var reader = await _client.ExecuteReaderAsync(sql, parameters, null, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            spans.Add(new Span
+            {
+                TraceId = reader.GetString(0),
+                SpanId = reader.GetString(1),
+                ParentSpanId = NullableString(reader, 2),
+                Name = reader.GetString(3),
+                Kind = reader.GetString(4),
+                Start = Utc(reader.GetValue(5)),
+                DurationNs = Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture),
+                Status = reader.GetString(7),
+                StatusMessage = NullableString(reader, 8),
+                Attributes = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(reader.GetString(9))!,
+                Events = JsonSerializer.Deserialize<List<SpanEvent>>(reader.GetString(10), SpanJson)!,
+                Links = JsonSerializer.Deserialize<List<SpanLink>>(reader.GetString(11), SpanJson)!,
+                Service = NullableString(reader, 12),
+                Environment = NullableString(reader, 13),
+                Resource = (Dictionary<string, string>)reader.GetValue(14),
+                IngestedAt = Utc(reader.GetValue(15)),
+                ApiKeyId = reader.IsDBNull(16) ? null : Convert.ToUInt32(reader.GetValue(16), CultureInfo.InvariantCulture),
+            });
+        }
+
+        return spans;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// The ids of traces with a matching span in range, then every span of those traces (any start), so a trace that
+    /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once.
+    /// </remarks>
+    public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        var conditions = TimeConditions(search.From, search.To, parameters, "start");
+        if (search.Filter is not null)
+        {
+            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans);
+            conditions.Add(tql.Sql);
+            AddParameters(parameters, tql.Parameters);
+        }
+
+        parameters.AddParameter("limit", search.Limit);
+        var order = search.Sort == TraceSort.Duration ? "trace_duration DESC, trace_id" : "trace_start DESC, trace_id DESC";
+        // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
+        // The root is the parentless span, else the earliest: argMin over (has parent, start); a tuple value, so a
+        // root without a service doesn't take a child's.
+        var sql =
+            $$"""
+            SELECT trace_id,
+                   min(start) AS trace_start,
+                   max(toUnixTimestamp64Nano(start) + duration_ns) - toUnixTimestamp64Nano(min(start)) AS trace_duration,
+                   argMin(tuple(name, service), tuple(parent_span_id IS NOT NULL, start)) AS root,
+                   uniqExact(span_id) AS span_count,
+                   uniqExactIf(span_id, status = 'Error') AS error_count,
+                   max(parent_span_id IS NULL) AS has_root
+            FROM spans
+            WHERE trace_id IN (
+                SELECT DISTINCT trace_id FROM spans
+                {{(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}}
+            )
+            GROUP BY trace_id
+            ORDER BY {{order}}
+            LIMIT {limit:UInt32}
+            """;
+
+        var traces = new List<TraceSummary>();
+        using var reader = await _client.ExecuteReaderAsync(sql, parameters, null, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);
+            traces.Add(new TraceSummary(
+                reader.GetString(0),
+                Utc(reader.GetValue(1)),
+                Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
+                (string)root[0]!,
+                root[1] as string,
+                Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
+                Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
+                Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture)));
+        }
+
+        return traces;
+    }
+}

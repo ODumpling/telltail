@@ -197,19 +197,6 @@ describe('Trace page', () => {
     expect(screen.getByRole('link', { name: 'Find this trace’s logs' })).toBeInTheDocument()
   })
 
-  it('offers the trace’s logs when the storage keeps no traces (501)', async () => {
-    stubApi(() => new Response(null, { status: 501 }))
-    const user = userEvent.setup()
-    const { router } = renderApp(`/traces/${traceId}`)
-
-    expect(await screen.findByRole('heading', { name: 'Traces aren’t available' })).toBeInTheDocument()
-    await user.click(screen.getByRole('link', { name: 'Find this trace’s logs' }))
-
-    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
-    expect(router.state.location.search).toMatchObject({ filter: `@TraceId = '${traceId}'` })
-    expect(router.state.location.search).not.toHaveProperty('from')
-  })
-
   it('rejects a malformed id without asking the server', async () => {
     const fetchMock = stubApi(() => Response.json({}))
 

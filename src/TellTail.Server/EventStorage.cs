@@ -13,9 +13,9 @@ public static class EventStorage
 {
     /// <summary>
     /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/> and <see cref="IEventQuery"/>
-    /// (plus the autocomplete <see cref="PropertyCatalogCache"/> and the retention job). Embedded (default): DuckDB, also
-    /// <see cref="ISpanStore"/> / <see cref="ITraceQuery"/>, with the background job that seals hot events and spans into
-    /// Parquet segments. ClickHouse: events only; spans are refused (see <see cref="UnsupportedSpanStore"/>).
+    /// and <see cref="ISpanStore"/> / <see cref="ITraceQuery"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>
+    /// and the retention job). Embedded (default): DuckDB, with the background job that seals hot events and spans into
+    /// Parquet segments. ClickHouse: one database, no sealing.
     /// </summary>
     public static IHostApplicationBuilder AddEventStorage(this IHostApplicationBuilder builder)
     {
@@ -61,9 +61,8 @@ public static class EventStorage
         builder.Services.AddSingleton(_ => ClickHouseEventStore.OpenAsync(options).GetAwaiter().GetResult());
         builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
-        builder.Services.AddSingleton<UnsupportedSpanStore>();
-        builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<UnsupportedSpanStore>());
-        builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<UnsupportedSpanStore>());
+        builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
+        builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
     }
 
     internal static void AddStorageOptions(this IHostApplicationBuilder builder) =>
@@ -76,19 +75,4 @@ public static class EventStorage
         var contentRoot = services.GetRequiredService<IHostEnvironment>().ContentRootPath;
         return Path.GetFullPath(options.DataPath, contentRoot);
     }
-}
-
-/// <summary>Span storage for backends that don't store traces yet: every call fails with a clear message.</summary>
-public sealed class UnsupportedSpanStore : ISpanStore, ITraceQuery
-{
-    public const string Message = "Traces are not supported on the ClickHouse storage backend yet.";
-
-    public Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException(Message);
-
-    public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException(Message);
-
-    public Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException(Message);
 }

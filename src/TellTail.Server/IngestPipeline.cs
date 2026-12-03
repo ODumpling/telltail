@@ -32,7 +32,7 @@ public static class IngestPipeline
     /// <summary>
     /// Queues <paramref name="events"/> and waits until they are durably stored. Returns <c>null</c> once stored
     /// (or when there is nothing to store), else the error response: 429 + <c>Retry-After</c> when the queue is full,
-    /// 413 when the request alone exceeds the queue, 503 when shutting down, 501 when the backend can't store them, 500 when storing failed.
+    /// 413 when the request alone exceeds the queue, 503 when shutting down, 500 when storing failed.
     /// </summary>
     public static async Task<IResult?> StoreAsync(
         this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken) =>
@@ -97,10 +97,6 @@ public static class IngestPipeline
             // The records are stored even if the client goes away; only the wait is cancelled.
             await committed.WaitAsync(cancellationToken);
             return null;
-        }
-        catch (NotSupportedException ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            return new(StatusCodes.Status501NotImplemented, ex.Message); // e.g. spans on a backend without them
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {

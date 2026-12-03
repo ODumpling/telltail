@@ -6,16 +6,19 @@ using DotNet.Testcontainers.Builders;
 using Microsoft.Extensions.DependencyInjection;
 using Testcontainers.ClickHouse;
 using TellTail.Core.Events;
+using TellTail.Core.Traces;
 using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
-/// <summary>One batch of a data set: JSON posted to the ingest API, or events appended to the store as they are.</summary>
-public sealed record Batch(string? Json, IReadOnlyList<LogEvent>? Events)
+/// <summary>One batch of a data set: JSON posted to the ingest API, or events or spans appended to the store as they are.</summary>
+public sealed record Batch(string? Json, IReadOnlyList<LogEvent>? Events, IReadOnlyList<Span>? Spans = null)
 {
     public static implicit operator Batch(string json) => new(json, null);
 
     public static implicit operator Batch(LogEvent[] events) => new(null, events);
+
+    public static implicit operator Batch(Span[] spans) => new(null, null, spans);
 }
 
 /// <summary>The events the ingest writer commits, as the live tail receives them.</summary>
@@ -61,6 +64,8 @@ public sealed class Dataset(TellTailFactory server, CommittedEvents committed)
     public IEventStore Store => server.Services.GetRequiredService<IEventStore>();
 
     public IEventQuery Query => server.Services.GetRequiredService<IEventQuery>();
+
+    public ITraceQuery Traces => server.Services.GetRequiredService<ITraceQuery>();
 
     /// <summary>Every event written so far, as committed (before the store saw it).</summary>
     public CommittedEvents Committed => committed;
@@ -111,7 +116,7 @@ public abstract class StorageBackend : IAsyncLifetime
     }
 
     /// <summary>
-    /// Called between batches. Embedded seals what is hot into a segment, so reads merge segments and the hot table;
+    /// Called between batches. Embedded seals what is hot (events and spans) into segments, so reads merge segments and the hot table;
     /// ClickHouse has one table, so nothing.
     /// </summary>
     public abstract Task CheckpointAsync(TellTailFactory server);
@@ -151,6 +156,10 @@ public abstract class StorageBackend : IAsyncLifetime
             {
                 await dataset.PostAsync(json);
             }
+            else if (batches[i].Spans is { } spans)
+            {
+                await dataset.Server.Services.GetRequiredService<ISpanStore>().AppendAsync(spans, TestContext.Current.CancellationToken);
+            }
             else
             {
                 await dataset.Store.AppendAsync(batches[i].Events!, TestContext.Current.CancellationToken);
@@ -177,8 +186,12 @@ public abstract class StorageBackend : IAsyncLifetime
 /// <summary>Embedded DuckDB: every batch but the last sealed into its own Parquet segment, the last one hot.</summary>
 public class EmbeddedBackend : StorageBackend
 {
-    public override async Task CheckpointAsync(TellTailFactory server) =>
-        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(TestContext.Current.CancellationToken);
+    public override async Task CheckpointAsync(TellTailFactory server)
+    {
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        await store.SealAsync(TestContext.Current.CancellationToken);
+        await store.SealSpansAsync(TestContext.Current.CancellationToken);
+    }
 
     protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
         TellTailFactory.With(settings, services);
