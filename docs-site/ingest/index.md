@@ -1,0 +1,67 @@
+# Sending data
+
+TellTail accepts structured log events and trace spans over these endpoints:
+
+| Format | Endpoint | Signals |
+| --- | --- | --- |
+| [CLEF](/ingest/http#clef) (newline-delimited compact JSON) | `POST /ingest/clef`, `POST /api/events/raw` | Logs |
+| [Generic JSON](/ingest/http#generic-json) | `POST /api/ingest/json` | Logs |
+| [OTLP over HTTP](/ingest/otlp#otlp-http) (protobuf or JSON) | `POST /v1/logs`, `POST /v1/traces` | Logs, traces |
+| [OTLP over gRPC](/ingest/otlp#otlp-grpc) | port `4317` | Logs, traces |
+
+Every format ends up as the same event model, so queries, alerts and dashboards don't care how an event arrived.
+
+## The event model
+
+| Field | Query as | Notes |
+| --- | --- | --- |
+| Timestamp | `@Timestamp` | When the event happened (UTC). Defaults to the time it was received when the format allows it to be missing |
+| Level | `@Level` | One of `Verbose`, `Debug`, `Information`, `Warning`, `Error`, `Fatal`. Common spellings are normalized (`info`, `WARN`, `err`, `critical`, `trc`, ...); unknown values are kept as sent. A missing level is `Information` |
+| Message | `@Message` | The rendered message |
+| Message template | `@MessageTemplate` | The template before rendering (`User {UserId} signed in`); the message itself when none is sent |
+| Event type | `@EventType` | A 32-bit hash of the template, so all events from one log statement share it |
+| Exception | `@Exception` | Exception text, if any |
+| Service, environment | `@Service`, `@Environment` | Which service emitted it, and where |
+| Trace and span ids | `@TraceId`, `@SpanId` | Link the event to a [trace](/features/traces) |
+| Id | `@Id` | A UUID assigned on arrival |
+| Properties | `Name`, `A.B` | Any other fields: strings, numbers, booleans, objects and arrays, kept as JSON |
+| Resource | `@Resource.<key>` | Text attributes of the emitting process (OTLP resource attributes, or JSON `resource`) |
+
+## API keys
+
+By default every ingest request needs an API key (`Ingest:RequireApiKey=true`). Admins manage keys under **Settings › API keys**. The token (`tt_...`) is shown once when the key is created; only its SHA-256 hash is stored.
+
+Send it in either header:
+
+```http
+Authorization: Bearer tt_...
+```
+
+```http
+X-Seq-ApiKey: tt_...
+```
+
+The second one is the compat API key header that existing CLEF logging clients send. OTLP exporters send the same headers (as gRPC metadata over gRPC).
+
+Each key has:
+
+- **Permissions**: `Ingest events` (send to the ingest endpoints) and/or `Read events` (call `GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces` and `/api/properties` without signing in).
+- **Minimum level** (optional): events below it are dropped on arrival. CLEF responses report it as `MinimumLevelAccepted` so clients that support it raise their own level. Doesn't apply to spans.
+- **Applied properties** (optional): name/value pairs added to every event and span sent with the key, overriding properties of the same name.
+- **Redaction rules** (optional): see [Redaction](/ingest/redaction).
+
+A missing, unknown or revoked key gets `401`; a key without ingest permission gets `403`. A key that is sent is always checked, even when `Ingest:RequireApiKey` is `false`.
+
+## Delivery and back-pressure
+
+A request gets its response only after its events are durably stored. Requests are queued and written in batches:
+
+| Response | Meaning |
+| --- | --- |
+| `200` / `201` | Stored |
+| `400` | Invalid request. CLEF: lines were rejected and none was valid (otherwise valid lines are stored and the rest counted; an empty body is `201`). JSON: any invalid event (none stored). OTLP: undecodable body (records rejected while converting are counted in a `200`'s `partial_success`) |
+| `413` | The request is larger than the server accepts (by default 30 MB of body, or more events than `Ingest:QueueCapacity`) |
+| `429` + `Retry-After` | The ingest queue is full; retry after the given seconds |
+| `503` | The server is shutting down |
+
+Tune the queue with the `Ingest:*` [settings](/reference/configuration#ingest).

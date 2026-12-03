@@ -1,0 +1,59 @@
+# Migration
+
+Grow a single-node install into [scaled mode](/operations/scaling) without losing data: move metadata to PostgreSQL and events to ClickHouse. Both moves can be done separately, and both keep the original data untouched.
+
+The server binary has a `migrate` command:
+
+```text
+TellTail.Server migrate metadata --to postgres [--connection <connection string>] [--overwrite]
+TellTail.Server migrate events --to clickhouse [--connection <connection string>] [--cutover]
+```
+
+It reads the same configuration as the server (environment variables, `appsettings.json`), so `Storage__DataPath` must point at the data folder. `--connection` works but puts the password in your shell history; prefer the environment variable. Exit code: 0 success, 1 failed or refused, 2 bad arguments. In Docker, run it with the server's image and volume (`docker run --rm -v telltail:/data -e ... telltail migrate ...`).
+
+## Metadata to PostgreSQL
+
+Users, API keys, settings, alerts, dashboards, signals and the audit log live in `telltail.db` (SQLite) in the data folder by default. To move them, **stop the server** and copy them (ids are kept):
+
+```sh
+sudo -u telltail env Storage__DataPath=/var/lib/telltail \
+  Metadata__ConnectionString='Host=db;Database=telltail;Username=telltail;Password=...' \
+  /opt/telltail/TellTail.Server migrate metadata --to postgres
+```
+
+It refuses a database that already has metadata unless you pass `--overwrite`. Then set `Metadata__Provider=Postgres` and `Metadata__ConnectionString` for the server and start it; the schema is kept up to date on every start.
+
+To start fresh on PostgreSQL instead, just set those two settings on a new install.
+
+## Events to ClickHouse
+
+Copies events and spans from the data folder into an empty ClickHouse database, then switches the server to it. Progress is recorded in `migration/clickhouse.json` in the data folder, so every step can be interrupted and rerun, and nothing is copied twice.
+
+### From the UI
+
+Admins: **Settings › Storage › Move to ClickHouse**.
+
+1. Enter the ClickHouse server and database, and **test the connection**.
+2. Start the copy. It runs in the background with progress; **pause** and **resume** work, also across restarts. From the start of the copy, the server writes new events and spans to both stores.
+3. **Cut over** when the copy has caught up. The server doesn't stop: ingest waits (requests queue) while the rest is copied and the counts are verified, then new data goes to ClickHouse.
+4. **Restart** the server to read from ClickHouse.
+
+The wizard is only offered while the server runs on the embedded store (not once it uses ClickHouse, and not in scaled mode).
+
+### From the command line
+
+While the server runs, start the copy of the sealed segments; from then on the server dual-writes new data:
+
+```sh
+sudo -u telltail env Storage__DataPath=/var/lib/telltail \
+  Storage__ClickHouse__ConnectionString='Host=ch;Port=8123;Database=telltail;Username=...;Password=...' \
+  /opt/telltail/TellTail.Server migrate events --to clickhouse
+```
+
+Then **stop the server** and run the same command with `--cutover`. It seals and copies the rest, compares row counts per segment and per day, and only if they match records the switch. Start the server: it now uses ClickHouse (an explicit `Storage__Provider` still wins). With the server already stopped, `--cutover` alone does everything in one go.
+
+The UI and the command line share the same state file, so you can start in one and finish in the other.
+
+### Afterwards
+
+The embedded data (`hot.duckdb` and `segments/` in the data folder) stays untouched. Delete it once you no longer need it. Retention on ClickHouse uses table TTLs and drops whole daily partitions; see [Retention](/operations/retention).

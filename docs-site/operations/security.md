@@ -1,0 +1,91 @@
+# Security
+
+## Sign-in and first-run setup
+
+The UI and API need a signed-in user. On a new server, the first visit creates the first **Admin** account; it needs the one-time **setup token** that the server logs at startup while no user exists (see [Install](/guide/install#after-installing) for where to find it), or the value of `Auth:SetupToken` if you set one. The token is deleted once setup succeeds, and setup is refused as soon as any user exists.
+
+- Passwords need at least 12 characters.
+- Five wrong passwords lock the account for 5 minutes. Setup and sign-in are also rate limited per client IP (`Auth:LoginAttemptsPerMinute`, default 10).
+- Sessions use the `TellTail.Auth` cookie (HttpOnly, SameSite=Strict), valid for 7 days and renewed while in use.
+- Every request reloads the user: role changes apply immediately, and disabling, deleting or resetting a user's password ends their sessions.
+- `Auth:Enabled=false` turns sign-in off entirely: every API is open and the UI skips setup and sign-in. Only for local development; ingest API keys are unaffected.
+
+## Roles
+
+Each user has exactly one role. Admins manage users under **Settings › Users**.
+
+| | Viewer | Editor | Admin |
+| --- | :---: | :---: | :---: |
+| Search events and traces, run queries, live tail | ✓ | ✓ | ✓ |
+| View signals, dashboards, alert rules and channel names; storage usage | ✓ | ✓ | ✓ |
+| Create, edit and delete signals, dashboards, alert rules and channels |  | ✓ | ✓ |
+| Users, API keys, redaction, retention, storage migration, audit log |  |  | ✓ |
+
+The UI hides what a role can't do, and the server enforces it. Admins can't change their own role or disable or delete themselves, and at least one enabled Admin always remains.
+
+## API access
+
+- **Ingest** uses [API keys](/ingest/#api-keys), never the sign-in cookie.
+- **Reading** (`GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces`, `/api/traces/{id}`, `/api/properties`) accepts a signed-in user or an API key with the **Read events** permission. Use a read key for scripts.
+- Everything else needs a signed-in user with the right role.
+
+### CSRF header
+
+Requests that use the sign-in cookie and change something (anything but `GET`/`HEAD`), and every `POST` to `/api/auth/*`, must send the header `X-TellTail-Csrf` (any value). Browsers can't add it to cross-site requests without a CORS preflight, which the server never grants. Requests without it get `400`. Ingest is exempt.
+
+```sh
+curl -c jar -b jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+  -d '{"userName":"admin","password":"..."}' http://localhost:5341/api/auth/login
+```
+
+## HTTPS
+
+Over plain HTTP, passwords and the sign-in cookie cross the network unencrypted, and the sign-in page says so. Use HTTPS for anything beyond `localhost`, either:
+
+- **A TLS-terminating reverse proxy** (or Kubernetes ingress): set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` so TellTail takes the scheme and client IP from `X-Forwarded-Proto` / `X-Forwarded-For`; the sign-in cookie is then `Secure`. Only do this when clients can't reach TellTail except through the proxy, because it trusts those headers from anyone.
+- **TellTail itself**: `ASPNETCORE_HTTPS_PORTS=5342`, `Kestrel__Certificates__Default__Path=/etc/telltail/tls.pfx` and `Kestrel__Certificates__Default__Password=...` (or `__Path` = a PEM certificate and `__KeyPath` = its PEM key). Keep or drop the HTTP port with `ASPNETCORE_HTTP_PORTS`.
+
+## Cookie keys
+
+The keys that protect sign-in cookies live in `keys/` in the data folder (in PostgreSQL in [scaled mode](/operations/scaling)). Without a configured certificate, a single Windows server encrypts them with DPAPI; elsewhere (and in scaled mode) they aren't encrypted at rest and a startup warning says so. Outside Windows the `keys/` folder is readable only by the service user. To encrypt new keys (on any platform, instead of DPAPI), point `DataProtection:CertificatePath` at a PFX file with a private key (`DataProtection:CertificatePassword` for its password; the same file on every node):
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=telltail-keys -keyout k.pem -out c.pem
+openssl pkcs12 -export -inkey k.pem -in c.pem -out keys.pfx
+```
+
+Keep the certificate: keys it encrypted can't be read without it, and users would have to sign in again. Existing keys stay readable after you add it.
+
+## Single sign-on (OIDC)
+
+Optional, alongside passwords. Register TellTail with your identity provider as a confidential web client using the authorization code flow, with the redirect URI `https://<your-host>/api/auth/oidc/callback`, then set:
+
+| Setting | Meaning |
+| --- | --- |
+| `Auth:Oidc:Authority` | Issuer URL, for example `https://login.example.com/realms/acme`. Setting it turns OIDC on |
+| `Auth:Oidc:ClientId`, `Auth:Oidc:ClientSecret` | Client credentials (a public client can omit the secret and rely on PKCE) |
+| `Auth:Oidc:DisplayName` | Sign-in button text: "Sign in with …" |
+| `Auth:Oidc:AutoProvision` | `true` creates unknown users on their first sign-in; default `false` (only existing or linked users) |
+| `Auth:Oidc:DefaultRole` | Role for new users, and for mapped users whose claim matches nothing: `Viewer` (default), `Editor` or `Admin` |
+| `Auth:Oidc:RoleClaim` | ID token claim holding groups or roles (default `groups`) |
+| `Auth:Oidc:Roles:Admin:0` (`Editor`, `Viewer`; `:1`, ...) | Claim values granting that role. When any are set, the provider owns the roles of users who sign in with it: each sign-in applies the highest match, else `DefaultRole` (the last enabled Admin is never demoted) |
+| `Auth:Oidc:Scope` | Default `openid profile email` |
+
+As environment variables, replace `:` with `__` (`Auth__Oidc__Authority`). Keep the client secret out of files you share.
+
+- Sign-in uses the authorization code flow with PKCE. Each provider identity (issuer + subject) is linked to one TellTail user.
+- A first sign-in whose **verified** email equals a local user's email or user name signs in as that user, so you can create `alice@example.com` under Settings › Users to pre-assign a role.
+- OIDC is refused until setup has created the first Admin.
+- Behind a TLS proxy, set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` (see [HTTPS](#https)) so the redirect URI uses `https`.
+
+## Audit log
+
+Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
+
+- Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user), `auth.logout`
+- Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity linked to a user)
+- API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `retention.update`, `retention.run`
+- Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`
+- Storage migration: `storage.migration_test`, `storage.migration_start`, `storage.migration_pause`, `storage.migration_resume`, `storage.cutover`
+
+Admins browse it under **Settings › Audit log**, filtering by action, actor, target, outcome and time, or via `GET /api/audit`. Entries are kept 365 days by default ([Retention](/operations/retention)).

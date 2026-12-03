@@ -1,0 +1,82 @@
+# Scaling
+
+TellTail runs in one of two modes.
+
+| | Single node (default) | Scaled |
+| --- | --- | --- |
+| Events and spans | Embedded: DuckDB + Parquet in the data folder | ClickHouse |
+| Users, keys, settings | SQLite in the data folder | PostgreSQL |
+| Live tail between nodes | In-process | Redis |
+| Nodes | One | Any number behind a load balancer |
+
+A single node can also use ClickHouse (`Storage:Provider=ClickHouse`) or PostgreSQL (`Metadata:Provider=Postgres`) on their own; see [Migration](/operations/migration) to move existing data.
+
+## Scaled mode
+
+Every node needs:
+
+```sh
+Cluster__Enabled=true
+Cluster__Redis=redis:6379
+Storage__Provider=ClickHouse
+Storage__ClickHouse__ConnectionString='Host=clickhouse;Port=8123;Database=telltail;Username=...;Password=...'
+Metadata__Provider=Postgres
+Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Password=...'
+```
+
+- A node with `Cluster:Enabled=true` refuses to start with the embedded store or SQLite.
+- Nodes are stateless. Alerts and retention run on one node at a time (the leader, chosen with a PostgreSQL lock); if it stops, another takes over within seconds (`Cluster:LeaderCheckInterval`, default 5 s).
+- Sign-in cookie keys are kept in PostgreSQL, so any node accepts any session.
+- Live tail fans out through Redis pub/sub. Give each deployment its own Redis: nodes talk over a fixed channel.
+- The load balancer must keep a browser on one node (a sticky cookie) and allow WebSockets on `/hubs/`.
+- Connect to PostgreSQL directly, not through a transaction-pooling proxy.
+- `Cluster:NodeName` names the node in logs (default: the machine name).
+- The ClickHouse database is created if it doesn't exist, and its schema is created on startup.
+
+## Docker Compose
+
+`packaging/scaled/compose.yaml` runs the whole stack: TellTail nodes, a Caddy load balancer with a sticky cookie, ClickHouse, PostgreSQL and Redis.
+
+```sh
+POSTGRES_PASSWORD=... CLICKHOUSE_PASSWORD=... docker compose -f packaging/scaled/compose.yaml up -d --build
+```
+
+| Variable | Default |
+| --- | --- |
+| `TELLTAIL_NODES` | `3` |
+| `TELLTAIL_PORT` | `5341` (UI, API, HTTP ingest) |
+| `TELLTAIL_OTLP_GRPC_PORT` | `4317` |
+| `POSTGRES_PASSWORD`, `CLICKHOUSE_PASSWORD` | `telltail`: set your own before exposing it |
+| `TELLTAIL_IMAGE` | `telltail:local` |
+
+The setup token is in the log of any node: `docker compose -f packaging/scaled/compose.yaml logs telltail | grep "Setup token"`.
+
+## Kubernetes (Helm)
+
+The chart in `packaging/helm/telltail` runs either mode. Build the image and push it where the cluster can pull it (`docker build -t <registry>/telltail:<tag> .`), then:
+
+```sh
+# Single node: embedded store on a persistent volume.
+helm install telltail packaging/helm/telltail \
+  --set image.repository=<registry>/telltail --set image.tag=<tag>
+
+# Scaled: N pods sharing external stores; the Secret holds their connection strings.
+kubectl create secret generic telltail-stores \
+  --from-literal=clickhouse-connection-string='Host=...' \
+  --from-literal=postgres-connection-string='Host=...' \
+  --from-literal=redis-connection-string='redis:6379,password=...'
+helm install telltail packaging/helm/telltail --set mode=scaled --set replicaCount=3 \
+  --set image.repository=<registry>/telltail --set image.tag=<tag> --set existingSecret=telltail-stores
+```
+
+- Instead of `existingSecret`, set `<store>.connectionString`, or `<store>.bundled.enabled=true` to run that store as a single in-cluster pod (small installs; its password is generated unless set). Stores: `clickhouse`, `postgres`, `redis`.
+- `ingress.enabled=true` adds an Ingress with cookie affinity for live tail (`ingress.stickySessions`; preset for ingress-nginx and Traefik, other controllers need their own annotations).
+- OTLP gRPC is on the Service's port 4317; use `service.type: LoadBalancer` to expose it.
+- Other configuration goes in `env`. Every value is listed in the chart's `values.yaml`.
+- `helm status telltail` shows how to find the setup token.
+
+## Sizing hints
+
+- Ingest is batched: requests queue (`Ingest:QueueCapacity`, default 50000 events) and a single writer commits batches (`Ingest:BatchSize`, `Ingest:BatchDelay`). A full queue answers `429` with `Retry-After`, which OTLP exporters and most clients honor.
+- Queries can be bounded with `Query:Timeout`, `Query:MaxRange` and `Query:MaxRows` so one heavy search can't starve others.
+- Benchmarks and how to rerun them are in `bench/BASELINE.md` in the repository.

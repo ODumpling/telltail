@@ -1,0 +1,108 @@
+# Dashboards and alerts
+
+## Dashboards
+
+A dashboard is a grid of panels, each running one [aggregate query](/query/reference#aggregate-queries) over the dashboard's time range.
+
+- **Panels** show a **chart** (best for `group by time(...)`), a **table** or a **single value**. Each has a title, a width of 1 to 12 grid columns and a height of 1 to 4 rows; in edit mode, move panels earlier or later and change their size. Every panel runs its own query and shows its own error.
+- **Default time range**: `5m`, `15m`, `1h`, `4h`, `24h`, `7d`, `30d` or all time. The range picker overrides it for the current view (in the URL).
+- **Auto-refresh**: off, `10s`, `30s`, `1m`, `5m`, `15m`, `30m` or `1h`.
+- Up to 50 panels per dashboard; panel queries up to 4000 characters.
+
+Everyone can view dashboards; Editors and Admins create, edit and delete them.
+
+```tql
+select count(*) group by time(5m), @Level
+select percentile(Elapsed, 95) where @Service = 'checkout' group by time(1m)
+select count(*) where @Level >= 'Error' group by @Service
+```
+
+## Alerts
+
+An alert rule turns a query into one number, compares it with a threshold on a schedule, and notifies channels when the condition starts and stops holding.
+
+### Rules
+
+| Field | Meaning |
+| --- | --- |
+| Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one aggregate and no `group by` |
+| Condition | `>`, `>=`, `<` or `<=` a threshold |
+| Window | How far back each evaluation looks: 10s to 30d |
+| Interval | How often the rule is evaluated: 10s to 1d |
+| Suppress for | Least time between firing notifications: reminders while still firing, and a new fire soon after the last notification waits until it passes. 0 (no reminders) to 30d |
+| Channels | Where notifications go (none: the rule only tracks state) |
+| Muted | Still evaluated and recorded, nothing sent |
+
+Durations are a whole number and a unit: `30s`, `5m`, `2h`, `1d`.
+
+```tql
+@Level >= 'Error' and @Service = 'checkout'
+select avg(Elapsed) where @Service = 'checkout'
+select count(distinct UserId) where 'login failed'
+```
+
+The first counts matching events in the window; the others compare one aggregate with the threshold.
+
+### States and notifications
+
+A rule is **OK** or **Firing**. **Suppress for** is measured from the last delivered firing notification or reminder.
+
+- When the condition becomes true the rule fires and notifies, unless that last notification was less than **Suppress for** ago; then it notifies once that has passed, if still firing.
+- While it keeps firing it reminds after each **Suppress for** period (never when it is 0).
+- A firing notification that was muted, suppressed or failed is retried on a later evaluation while the rule still fires, is unmuted, has channels and is outside **Suppress for**.
+- When the condition becomes false the rule resolves; a resolve notification is sent only if the firing one was delivered, and never while muted.
+- A query that fails or times out (`Query:AlertTimeout`, default 10 s) records an error instead.
+
+Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, error and test, with the value and delivery result. State survives restarts. With several nodes, only one node evaluates rules at a time.
+
+**Test** sends a test notification to a rule's channels, or to one channel.
+
+Everyone can see rules, their state and history; Editors and Admins create, edit, mute, delete and test them. Delivery error details (which can echo a channel URL) are shown to Editors and Admins only.
+
+Set `Alerts:PublicUrl` to the address users reach TellTail at, and notifications link to the Events page filtered by the rule's query and window.
+
+## Channels
+
+Channels are set up once and shared by rules. A channel in use can't be deleted.
+
+| Kind | Settings | Delivery |
+| --- | --- | --- |
+| Email | Recipients (comma-separated) | SMTP; the server needs `Alerts:Email:Host` and `Alerts:Email:From` |
+| Slack | Incoming webhook URL | A message with blocks |
+| Microsoft Teams | Incoming webhook URL | An Adaptive Card |
+| Webhook | URL, optional secret | A JSON `POST` |
+
+Viewers see channel names and kinds only; URLs, secrets and recipients are visible to Editors and Admins.
+
+### Webhook payload
+
+```json
+{
+  "status": "firing",
+  "reminder": false,
+  "text": "[FIRING] Checkout errors: count(*) = 12 (count(*) > 10 in 5m)",
+  "rule": { "id": 7, "title": "Checkout errors", "query": "@Level >= 'Error'", "condition": "count(*) > 10 in 5m" },
+  "value": 12,
+  "operator": ">",
+  "threshold": 10,
+  "window": "5m",
+  "firingSince": "2026-12-03T12:00:00+00:00",
+  "at": "2026-12-03T12:00:00+00:00",
+  "url": "https://logs.example.com/events?filter=..."
+}
+```
+
+`status` is `firing`, `resolved` or `test`; `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
+
+```python
+import hmac, hashlib, time
+
+def verify(secret: str, headers, body: bytes) -> bool:
+    ts = headers["X-TellTail-Timestamp"]
+    expected = "sha256=" + hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, headers["X-TellTail-Signature"]) and abs(time.time() - int(ts)) < 300
+```
+
+### Delivery and network policy
+
+HTTP channels (webhook, Slack, Teams) retry network errors, timeouts, `5xx` and `429` (`Alerts:Webhook:MaxAttempts`, default 3, with doubling delays), don't follow redirects and don't use a proxy. Because the server makes these requests, the destination address is checked when connecting: loopback is blocked unless `Alerts:Webhook:AllowLoopback=true`; private networks are allowed unless `Alerts:Webhook:AllowPrivateNetworks=false`; link-local (cloud metadata), and other reserved ranges are always blocked unless listed in `Alerts:Webhook:AllowedNetworks`. `Alerts:Webhook:DeniedNetworks` blocks more. Email retries connection errors, timeouts and `4xx` replies the same way. See [Configuration](/reference/configuration#alerts).

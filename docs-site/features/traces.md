@@ -1,0 +1,49 @@
+# Traces
+
+TellTail stores OpenTelemetry spans next to log events. Send them with any OTLP exporter to `/v1/traces` or gRPC port 4317 (see [OTLP](/ingest/otlp)); log events that carry the same trace id are linked to the trace.
+
+## Trace list
+
+**Traces** lists traces that have at least one span starting in the time range and matching the filter, newest first or, sorted by duration, longest first. Each row shows the root span's name and service, the trace's start and duration, its span count and how many spans failed.
+
+The filter is TQL over **spans**: the shared built-ins (`@Timestamp` is the span's start, `@TraceId`, `@SpanId`, `@Service`, `@Environment`, `@Resource.<key>`), span attributes, and four span built-ins:
+
+| Built-in | Meaning |
+| --- | --- |
+| `@Name` | Span name |
+| `@Kind` | `Unspecified`, `Internal`, `Server`, `Client`, `Producer` or `Consumer` |
+| `@Status` | `Unset`, `Ok` or `Error` |
+| `@Duration` | Duration in milliseconds |
+
+```tql
+@Status = 'Error' and @Service = 'checkout'
+@Kind = 'Server' and @Duration > 500
+`http.route` = '/pay' and @Resource.service.version = '1.4.2'
+'checkout'
+```
+
+Bare text searches span names (`@Name ci_contains`). Event-only built-ins such as `@Level` and `@Message` are errors here. See the [query reference](/query/reference) for operators.
+
+## Waterfall
+
+Click a trace to open its waterfall (`/traces/<trace id>`): every span on a shared timeline, nested under its parent and colored by service, with the trace's error count. Selecting a span shows its service, start, duration, span and parent ids, status message, attributes, span events and links, plus the **logs** of that span (events with its span id), which link to the Events page.
+
+A trace with more than 10000 spans shows the earliest 10000.
+
+## How spans are stored
+
+| OTLP | Stored as |
+| --- | --- |
+| Trace id, span id, parent span id | Lowercase hex. A trace id must be 16 bytes and a span id 8, not all zero; an empty or all-zero parent means a root span |
+| Start and end time | Start and duration (0 when end precedes start; a missing start falls back to the time received) |
+| Kind, status code | Canonical names above, plus the status message |
+| Attributes, events, links | Kept with their attributes as JSON |
+| Resource attributes | `@Resource.<key>`, with `service.name` → `@Service` and `deployment.environment.name` (or `deployment.environment`) → `@Environment` |
+| Scope name and version | Attributes `otel.scope.name`, `otel.scope.version` |
+
+An API key's applied properties are added to span attributes too; its minimum level doesn't apply to spans. Spans have their own [retention](/operations/retention) setting.
+
+## API
+
+- `GET /api/traces?filter=&from=&to=&sort=start|duration&limit=` → `{ traces, truncated }`
+- `GET /api/traces/{traceId}` → `{ traceId, spans, truncated }` (400 unless 32 hex digits, 404 if unknown)

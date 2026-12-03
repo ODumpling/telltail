@@ -30,6 +30,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Lint / typecheck: `pnpm -C web lint` · `pnpm -C web typecheck` (.NET: warnings are errors)
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Web deps: `pnpm -C web install` (pnpm only)
+- Docs site (`docs-site/`, VitePress): `pnpm -C docs-site dev` · `pnpm -C docs-site build && pnpm -C docs-site check-links`; `DocsReferenceTests` (TQL) and `DocsTests` (API routes, config keys + defaults) fail until new code is documented there; `docs.yml` deploys to Pages
 - Service packages: `packaging/publish.sh <linux-x64|linux-arm64|win-x64>` → `artifacts/telltail-<ver>-<rid>.{tar.gz,zip}`. `release.yml` builds all, install-tests on systemd + Windows runners, attaches to a GitHub release on `v*` tags
 - Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail` (non-root, data dir via `Storage__DataPath=/data`; CI builds + smoke-tests, no push)
 - Helm: `packaging/helm/telltail` (`mode: single|scaled`, stores external or `<store>.bundled`; `values.schema.json` must list new values). CI `helm` job: lint, kubeconform, kind install of both modes (`ci/scaled-values.yaml`)
