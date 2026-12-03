@@ -165,7 +165,6 @@ public static class OtlpEndpoints
         StatusCodes.Status400BadRequest or StatusCodes.Status415UnsupportedMediaType => 3, // INVALID_ARGUMENT
         StatusCodes.Status413PayloadTooLarge or StatusCodes.Status429TooManyRequests => 8, // RESOURCE_EXHAUSTED
         StatusCodes.Status503ServiceUnavailable => 14, // UNAVAILABLE
-        StatusCodes.Status501NotImplemented => 12, // UNIMPLEMENTED
         _ => 13, // INTERNAL
     };
 

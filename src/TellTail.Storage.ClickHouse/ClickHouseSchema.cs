@@ -42,7 +42,7 @@ public static class ClickHouseSchema
         }
 
         var ran = new List<int>();
-        foreach (var (version, sql) in Steps(options))
+        foreach (var (version, sql) in Steps())
         {
             if (applied.Contains(version))
             {
@@ -57,13 +57,13 @@ public static class ClickHouseSchema
         return ran;
     }
 
-    private static IEnumerable<(int Version, string Sql)> Steps(ClickHouseOptions options)
+    // Tables start without a TTL: each retention pass sets it from the retention policy (see ClickHouseEventStore).
+    private static IEnumerable<(int Version, string Sql)> Steps()
     {
         // Events: newest-first reads sort by (timestamp, id); the key groups rows by service and level for filters.
         // Attributes are JSON text, so TQL can address any path with a bound parameter and values round-trip exactly.
-        var ttl = options.TtlDays > 0 ? $"TTL toDateTime(timestamp) + INTERVAL {options.TtlDays} DAY" : "";
         yield return (1,
-            $"""
+            """
             CREATE TABLE IF NOT EXISTS events (
                 timestamp        DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
                 ingested_at      DateTime64(3, 'UTC') DEFAULT now64(3),
@@ -85,9 +85,40 @@ public static class ClickHouseSchema
             ) ENGINE = MergeTree
             PARTITION BY toDate(timestamp)
             ORDER BY (service, level, timestamp)
-            {ttl}
             SETTINGS allow_nullable_key = 1
             """);
+
+        // Spans: the logical spans schema of the embedded store. Trace lists filter by start and service; a trace is
+        // read by id through the bloom filter. Attributes, span events and links are JSON text.
+        yield return (2,
+            """
+            CREATE TABLE IF NOT EXISTS spans (
+                trace_id       String,
+                span_id        String,
+                parent_span_id Nullable(String),
+                name           String CODEC(ZSTD),
+                kind           LowCardinality(String),
+                start          DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
+                duration_ns    Int64,
+                status         LowCardinality(String),
+                status_message Nullable(String) CODEC(ZSTD),
+                attributes     String CODEC(ZSTD),
+                events         String CODEC(ZSTD),
+                links          String CODEC(ZSTD),
+                service        LowCardinality(Nullable(String)),
+                environment    LowCardinality(Nullable(String)),
+                resource       Map(LowCardinality(String), String),
+                ingested_at    DateTime64(6, 'UTC'),
+                api_key_id     Nullable(UInt32),
+                INDEX idx_trace trace_id TYPE bloom_filter(0.001) GRANULARITY 1
+            ) ENGINE = MergeTree
+            PARTITION BY toDate(start)
+            ORDER BY (service, start)
+            SETTINGS allow_nullable_key = 1, materialize_ttl_recalculate_only = 1
+            """);
+
+        // Materializing a new TTL (on a retention change) only recalculates part expiries; merges remove the rows.
+        yield return (3, "ALTER TABLE events MODIFY SETTING materialize_ttl_recalculate_only = 1");
     }
 
     private static string Identifier(string name) => "`" + name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("`", "\\`", StringComparison.Ordinal) + "`";

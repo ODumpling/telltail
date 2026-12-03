@@ -25,9 +25,7 @@ public interface ITraceQuery
     /// Traces with at least one span that starts in the range and matches the filter, summarized over all their spans,
     /// in <see cref="TraceSearch.Sort"/> order; at most <see cref="TraceSearch.Limit"/>.
     /// </summary>
-    /// <exception cref="NotSupportedException">The backend can't list traces.</exception>
-    Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
-        throw new NotSupportedException("This storage backend can't list traces.");
+    Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Trace list order.</summary>

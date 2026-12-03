@@ -15,10 +15,11 @@ using TellTail.Query.Sql;
 namespace TellTail.Storage.ClickHouse;
 
 /// <summary>
-/// Event store on ClickHouse: one <c>events</c> table (MergeTree, daily partitions; see <see cref="ClickHouseSchema"/>).
-/// Each batch is one bulk RowBinary insert; searches are newest-first keyset queries; retention drops whole days.
+/// Event and span store on ClickHouse: <c>events</c> and <c>spans</c> tables (MergeTree, daily partitions; see
+/// <see cref="ClickHouseSchema"/>). Each batch is one bulk RowBinary insert per table; searches are newest-first keyset
+/// queries; retention sets each table's TTL and drops whole expired days.
 /// </summary>
-public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
+public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
 {
     private const string Columns =
         "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, " +
@@ -66,19 +67,13 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
             e.ApiKeyId,
         });
 
-        // One INSERT for the whole batch. A batch may span any number of days (e.g. a backfill), so no partition cap.
-        var options = new InsertOptions
-        {
-            BatchSize = events.Count,
-            CustomSettings = new Dictionary<string, object> { ["max_partitions_per_insert_block"] = 0 },
-        };
-        await _client.InsertBinaryAsync("events", ColumnNames, rows!, options, cancellationToken);
+        await _client.InsertBinaryAsync("events", ColumnNames, rows!, InsertOptionsFor(events.Count), cancellationToken);
     }
 
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        var conditions = TimeConditions(search.From, search.To, parameters);
+        var conditions = TimeConditions(search.From, search.To, parameters, "timestamp");
         if (search.After is { } after)
         {
             // The plain `<=` lets the timestamp minmax indexes prune.
@@ -130,7 +125,7 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
     public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        var conditions = TimeConditions(aggregation.From, aggregation.To, parameters);
+        var conditions = TimeConditions(aggregation.From, aggregation.To, parameters, "timestamp");
         var statement = SqlTranslator.TranslateAggregate(aggregation.Query, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}");
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.Limit + 1);
@@ -169,24 +164,79 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
         PropertyCatalog.FromEvents(await SearchAsync(new EventSearch { Limit = sampleSize }, cancellationToken));
 
     /// <summary>
-    /// Drops every daily partition that ends at or before <c>now - policy.Events</c> (whole days only, so no newer
-    /// event goes). Spans aren't stored on this backend.
+    /// Drops every daily partition that ends at or before its cutoff (whole days only, so no newer row goes), so a
+    /// shorter limit takes effect at once, then maps the policy to each table's TTL (<c>events</c> by timestamp,
+    /// <c>spans</c> by start; none when kept forever), so ClickHouse also removes expired rows on merges.
     /// </summary>
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        if (policy.Events is not { } age)
+        var events = await DropExpiredPartitionsAsync("events", now - policy.Events, cancellationToken);
+        var spans = await DropExpiredPartitionsAsync("spans", now - policy.Spans, cancellationToken);
+        await SetTtlAsync("events", "timestamp", policy.Events, cancellationToken);
+        await SetTtlAsync("spans", "start", policy.Spans, cancellationToken);
+        return new RetentionResult(
+            now - policy.Events, events.Partitions + spans.Partitions, events.Rows + spans.Rows, events.Bytes + spans.Bytes, now - policy.Spans);
+    }
+
+    // Only when it differs (ClickHouse prints the TTL as written here). A new TTL is materialized before TTL merges
+    // resume: parts keep the expiry computed under the old TTL until then, and a TTL merge would drop a part whose old
+    // expiry has passed even if the new limit keeps it. The tables only recalculate expiries on materialize (schema).
+    private async Task SetTtlAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
+    {
+        var ttl = age switch
         {
-            return RetentionResult.Nothing;
+            null => null,
+            { } a when a.Ticks % TimeSpan.TicksPerDay == 0 => $"TTL toDateTime({column}) + toIntervalDay({(long)a.TotalDays})",
+            { } a => $"TTL toDateTime({column}) + toIntervalSecond({(long)a.TotalSeconds})",
+        };
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("table", table);
+        string current;
+        using (var reader = await _client.ExecuteReaderAsync(
+            "SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = {table:String}",
+            parameters, null, cancellationToken))
+        {
+            await reader.ReadAsync(cancellationToken);
+            current = reader.GetString(0);
         }
 
-        var cutoff = now - age;
+        var alter = ttl is null
+            ? current.Contains(" TTL ", StringComparison.Ordinal) ? "REMOVE TTL" : null
+            : current.Contains(ttl + " ", StringComparison.Ordinal) || current.EndsWith(ttl, StringComparison.Ordinal) ? null : "MODIFY " + ttl;
+        if (alter is null)
+        {
+            return;
+        }
+
+        // Not cancelled midway: merges must neither stay paused nor resume before the expiries are recalculated.
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            await _client.ExecuteNonQueryAsync($"SYSTEM STOP TTL MERGES {table}", null, null, CancellationToken.None);
+            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS mutations_sync = 1", null, null, CancellationToken.None);
+        }
+        finally
+        {
+            await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, CancellationToken.None);
+        }
+    }
+
+    private async Task<(int Partitions, long Rows, long Bytes)> DropExpiredPartitionsAsync(
+        string table, DateTimeOffset? cutoff, CancellationToken cancellationToken)
+    {
+        if (cutoff is null)
+        {
+            return (0, 0, 0);
+        }
+
         var parameters = new ClickHouseParameterCollection();
-        parameters.AddParameter("cutoff", cutoff.UtcDateTime);
+        parameters.AddParameter("table", table);
+        parameters.AddParameter("cutoff", cutoff.Value.UtcDateTime);
         var expired = new List<(string Id, long Rows, long Bytes)>();
         using (var reader = await _client.ExecuteReaderAsync(
             """
             SELECT partition_id, sum(rows), sum(bytes_on_disk) FROM system.parts
-            WHERE database = currentDatabase() AND table = 'events' AND active
+            WHERE database = currentDatabase() AND table = {table:String} AND active
               AND toDate(partition) < toDate({cutoff:DateTime64(9, 'UTC')})
             GROUP BY partition_id
             """,
@@ -204,13 +254,13 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
             // Partition ids come from the server; a daily partition's is its date as digits.
             if (!id.All(char.IsAsciiDigit))
             {
-                throw new InvalidOperationException($"Unexpected partition id '{id}' in the events table.");
+                throw new InvalidOperationException($"Unexpected partition id '{id}' in the {table} table.");
             }
 
-            await _client.ExecuteNonQueryAsync($"ALTER TABLE events DROP PARTITION ID '{id}'", null, null, cancellationToken);
+            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} DROP PARTITION ID '{id}'", null, null, cancellationToken);
         }
 
-        return new RetentionResult(cutoff, expired.Count, expired.Sum(p => p.Rows), expired.Sum(p => p.Bytes));
+        return (expired.Count, expired.Sum(p => p.Rows), expired.Sum(p => p.Bytes));
     }
 
     /// <summary>Rows and bytes on disk of the events table (active parts).</summary>
@@ -225,18 +275,25 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
 
     public void Dispose() => _client.Dispose();
 
-    private static List<string> TimeConditions(DateTimeOffset? from, DateTimeOffset? to, ClickHouseParameterCollection parameters)
+    // One INSERT for the whole batch. A batch may span any number of days (e.g. a backfill), so no partition cap.
+    private static InsertOptions InsertOptionsFor(int rows) => new()
+    {
+        BatchSize = rows,
+        CustomSettings = new Dictionary<string, object> { ["max_partitions_per_insert_block"] = 0 },
+    };
+
+    private static List<string> TimeConditions(DateTimeOffset? from, DateTimeOffset? to, ClickHouseParameterCollection parameters, string column)
     {
         var conditions = new List<string>(4);
         if (from is not null)
         {
-            conditions.Add("timestamp >= {from:DateTime64(9, 'UTC')}");
+            conditions.Add($"{column} >= {{from:DateTime64(9, 'UTC')}}");
             parameters.AddParameter("from", Microseconds(from.Value));
         }
 
         if (to is not null)
         {
-            conditions.Add("timestamp < {to:DateTime64(9, 'UTC')}");
+            conditions.Add($"{column} < {{to:DateTime64(9, 'UTC')}}");
             parameters.AddParameter("to", Microseconds(to.Value));
         }
 

@@ -1,0 +1,237 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Alerts;
+using TellTail.Core.Traces;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>Traces (OTLP ingest, the waterfall, the trace list) and alert rules, which run on the stored data.</summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-03T12:00:00Z");
+    private const string TraceA = "4bf92f3577b34da6a3ce929d0e0e4736";
+    private const string TraceB = "0af7651916cd43dd8448eb211c80319c";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Otlp_traces_over_http_and_grpc_are_stored_with_every_field(bool grpc)
+    {
+        var data = Backend.New();
+        var traceId = OtlpTraceTests.NewTraceId();
+        if (grpc)
+        {
+            var response = await OtlpGrpcTests.Invoker(data.Server).AsyncUnaryCall(OtlpGrpc.ExportTraces, null, new(cancellationToken: Ct), OtlpTraceTests.Request(traceId));
+            Assert.Null(response.PartialSuccess);
+        }
+        else
+        {
+            var response = await data.Server.CreateClient().PostAsync("/v1/traces", OtlpTraceTests.Protobuf(OtlpTraceTests.Request(traceId)), Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        var trace = (await data.Client.GetFromJsonAsync<TraceDto>($"/api/traces/{traceId.ToUpperInvariant()}", Ct))!;
+
+        Assert.Equal((traceId, false), (trace.TraceId, trace.Truncated));
+        Assert.Equal(["GET /orders/{id}", "SELECT orders"], trace.Spans.Select(s => s.Name));
+        var (root, child) = (trace.Spans[0], trace.Spans[1]);
+        Assert.Equal((null, root.SpanId), (root.ParentSpanId, child.ParentSpanId));
+        Assert.Equal(("Server", "Error", "boom", "Client"), (root.Kind, root.Status, root.StatusMessage, child.Kind));
+        Assert.Equal(("checkout", "prod"), (root.Service, root.Environment));
+        Assert.Equal((T0, 250_000_000L), (root.Start, root.DurationNs));
+        Assert.Equal("/orders/{id}", root.Attributes["http.route"].GetString());
+        var exception = Assert.Single(root.Events);
+        Assert.Equal(("exception", T0.AddMilliseconds(200), "boom"), (exception.Name, exception.Timestamp, exception.Attributes["exception.message"].GetString()));
+        Assert.Equal(HttpStatusCode.NotFound, (await data.Client.GetAsync($"/api/traces/{OtlpTraceTests.NewTraceId()}", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Stores_every_span_field()
+    {
+        var data = Backend.New();
+        var span = Span(TraceA, "00f067aa0ba902b7", T0.AddTicks(1234567), 2, parent: "53995c3f42cd8ad8", status: SpanStatuses.Error) with
+        {
+            StatusMessage = "boom",
+            Environment = "prod",
+            IngestedAt = T0.AddTicks(7654321),
+            Events = [new SpanEvent("exception", T0.AddTicks(5), new Dictionary<string, JsonElement> { ["exception.type"] = JsonSerializer.SerializeToElement("Boom") })],
+            Links = [new SpanLink(TraceB, "b7ad6b7169203331", new Dictionary<string, JsonElement> { ["n"] = JsonSerializer.SerializeToElement(1) })],
+            ApiKeyId = 7,
+        };
+        await Backend.SeedAsync(data, new[] { span });
+
+        var stored = Assert.Single(await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct));
+
+        // Times are kept to the microsecond.
+        var expected = span with { Start = T0.AddTicks(1234560), IngestedAt = T0.AddTicks(7654320) };
+        Assert.Equal(SpanKey(expected), SpanKey(stored));
+        Assert.Empty(await data.Traces.GetTraceAsync(TraceB, cancellationToken: Ct));
+    }
+
+    [Fact]
+    public async Task A_trace_across_batches_is_ordered_by_start_with_duplicates_once()
+    {
+        var data = Backend.New();
+        var root = Span(TraceA, "0000000000000001", T0, 10);
+        var child = Span(TraceA, "0000000000000002", T0.AddMilliseconds(5), 1, parent: root.SpanId);
+        var late = Span(TraceA, "0000000000000003", T0.AddMilliseconds(1), 1, parent: root.SpanId);
+
+        // A span stored twice (a retried export) is returned once: the first ingested.
+        await Backend.SeedAsync(data,
+            new[] { child, Span(TraceB, "0000000000000009", T0, 1) },
+            new[] { root },
+            new[] { late, child with { IngestedAt = T0.AddMinutes(1), Name = "retried" } });
+
+        Assert.Equal(["0000000000000001", "0000000000000003", "0000000000000002"], (await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct)).Select(s => s.SpanId));
+        Assert.Equal(child.Name, (await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct))[2].Name);
+        Assert.Equal([root.SpanId, late.SpanId], (await data.Traces.GetTraceAsync(TraceA, limit: 2, Ct)).Select(s => s.SpanId));
+    }
+
+    [Fact]
+    public async Task Traces_are_summarized_newest_first()
+    {
+        var data = Backend.New();
+        // Child first: the root is the parentless span, not the earliest stored.
+        await Backend.SeedAsync(data,
+            new[] { Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 100, parent: "0000000000000001", name: "SELECT orders", service: "db", status: SpanStatuses.Error) },
+            new[] { Span(TraceA, "0000000000000001", T0, 400, service: "api"), Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, service: "api") });
+
+        var list = await ListTracesAsync(data, "");
+
+        Assert.False(list.Truncated);
+        Assert.Equal([TraceB, TraceA], list.Traces.Select(t => t.TraceId));
+        var summary = list.Traces[1];
+        Assert.Equal(("GET /orders", "api", 2, 1, true), (summary.RootName, summary.RootService, summary.SpanCount, summary.ErrorCount, summary.HasRoot));
+        Assert.Equal((T0, 400_000_000L), (summary.Start, summary.DurationNs));
+        Assert.Equal(("GET /orders", 1, 0), (list.Traces[0].RootName, list.Traces[0].SpanCount, list.Traces[0].ErrorCount));
+    }
+
+    [Theory]
+    [InlineData("@Service = 'db'", "slow")]
+    [InlineData("@Status = 'error'", "slow")]
+    [InlineData("@Duration > 50", "slow")]
+    [InlineData("@Duration <= 5", "fast")]
+    [InlineData("@Kind = 'client'", "slow")]
+    [InlineData("`http.route` = '/health'", "fast")]
+    [InlineData("'health'", "fast")]
+    [InlineData("@Name like 'GET%'", "fast,slow")]
+    [InlineData("@Resource.host = 'b'", "fast")]
+    [InlineData("@TraceId = '0af7651916cd43dd8448eb211c80319c'", "fast")]
+    [InlineData("@SpanId = '0000000000000002' and @Timestamp > '2026-12-03T12:00:00Z'", "slow")]
+    [InlineData("not has(@Environment) and @Duration < 3", "fast")]
+    public async Task Trace_filters_match_traces_with_any_matching_span(string filter, string expected)
+    {
+        var data = await Backend.DatasetAsync("trace-filters",
+            new[] { Span(TraceA, "0000000000000001", T0, 400, name: "GET /orders", service: "api") },
+            new[]
+            {
+                Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 100, parent: "0000000000000001", name: "SELECT orders", service: "db", status: SpanStatuses.Error, kind: SpanKinds.Client),
+                Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, name: "GET /health", service: "api", route: "/health", host: "b"),
+            });
+        var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
+
+        var list = await ListTracesAsync(data, filter);
+
+        Assert.Equal(expected.Split(',').Select(k => ids[k]), list.Traces.Select(t => t.TraceId));
+    }
+
+    [Fact]
+    public async Task Trace_list_sorts_by_duration_and_honors_the_time_range_and_limit()
+    {
+        var data = Backend.New();
+        var ids = Enumerable.Range(0, 3).Select(_ => OtlpTraceTests.NewTraceId()).ToList();
+        await Backend.SeedAsync(data,
+            new[] { Span(ids[0], "0000000000000001", T0, 10) },
+            new[] { Span(ids[1], "0000000000000002", T0.AddMinutes(1), 30), Span(ids[2], "0000000000000003", T0.AddMinutes(2), 20) });
+
+        Assert.Equal([ids[1], ids[2], ids[0]], (await ListTracesAsync(data, "", "&sort=duration")).Traces.Select(t => t.TraceId));
+        var range = $"&from={Uri.EscapeDataString(T0.AddSeconds(30).ToString("O"))}&to={Uri.EscapeDataString(T0.AddMinutes(2).ToString("O"))}";
+        Assert.Equal([ids[1]], (await ListTracesAsync(data, "", range)).Traces.Select(t => t.TraceId));
+        var limited = await ListTracesAsync(data, "", "&limit=2");
+        Assert.Equal([ids[2], ids[1]], limited.Traces.Select(t => t.TraceId));
+        Assert.True(limited.Truncated);
+    }
+
+    [Fact]
+    public async Task A_trace_is_summarized_whole_when_only_a_later_span_matches_the_range()
+    {
+        var data = Backend.New();
+        // The root has no service: the summary must not take the child's.
+        await Backend.SeedAsync(data,
+            new[] { Span(TraceA, "0000000000000001", T0, 3000, name: "root", service: null) },
+            new[] { Span(TraceA, "0000000000000002", T0.AddSeconds(2), 500, parent: "0000000000000001", name: "child", service: "db", status: SpanStatuses.Error) });
+
+        var range = $"&from={Uri.EscapeDataString(T0.AddSeconds(1).ToString("O"))}";
+        var summary = Assert.Single((await ListTracesAsync(data, "@Status = 'Error'", range)).Traces);
+
+        Assert.Equal(("root", null, 2, 1, true), (summary.RootName, summary.RootService, summary.SpanCount, summary.ErrorCount, summary.HasRoot));
+        Assert.Equal((T0, 3_000_000_000L), (summary.Start, summary.DurationNs));
+    }
+
+    [Theory]
+    [InlineData("@Level = 'Error'", "firing", 3.0)]
+    [InlineData("select avg(Elapsed) where @Service = 'api'", "firing", 150.0)]
+    [InlineData("select max(Elapsed) where @Service = 'web'", "ok", null)]
+    public async Task Alert_rules_evaluate_on_the_stored_events(string query, string status, double? value)
+    {
+        var data = Backend.New(new Dictionary<string, string> { ["Alerts:Enabled"] = "false" });
+        await Backend.SeedAsync(data,
+            $$"""[{ "timestamp": "{{T0.AddMinutes(-30):O}}", "level": "Error", "message": "old", "service": "api", "Elapsed": 900 }]""",
+            $$"""
+            [
+              { "timestamp": "{{T0.AddSeconds(-50):O}}", "level": "Error", "message": "a", "service": "api", "Elapsed": 100 },
+              { "timestamp": "{{T0.AddSeconds(-40):O}}", "level": "Error", "message": "b", "service": "api", "Elapsed": 200 },
+              { "timestamp": "{{T0.AddSeconds(-30):O}}", "level": "Error", "message": "c", "service": "web" },
+              { "timestamp": "{{T0.AddSeconds(-20):O}}", "message": "d", "service": "web" }
+            ]
+            """);
+        var created = await data.Client.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "Rule", query, @operator = ">", threshold = 2, window = "1m", interval = "10s", suppressFor = "5m", muted = false, channelIds = Array.Empty<int>() },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+
+        await data.Server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(id, T0, Ct);
+
+        var state = (await data.Client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.Equal(status, state.GetProperty("status").GetString());
+        var last = state.GetProperty("lastValue");
+        Assert.Equal(value, last.ValueKind == JsonValueKind.Null ? null : last.GetDouble());
+    }
+
+    private static async Task<TraceEndpoints.TraceListDto> ListTracesAsync(Dataset data, string filter, string extra = "")
+    {
+        var response = await data.Client.GetAsync($"/api/traces?filter={Uri.EscapeDataString(filter)}{extra}", Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<TraceEndpoints.TraceListDto>(Ct))!;
+    }
+
+    private static Span Span(
+        string traceId, string spanId, DateTimeOffset start, int durationMs, string? parent = null, string name = "GET /orders",
+        string? service = "api", string status = SpanStatuses.Unset, string kind = SpanKinds.Server, string route = "/orders",
+        string host = "a") => new()
+        {
+            TraceId = traceId,
+            SpanId = spanId,
+            ParentSpanId = parent,
+            Name = name,
+            Kind = kind,
+            Start = start,
+            DurationNs = durationMs * 1_000_000L,
+            Status = status,
+            IngestedAt = T0,
+            Service = service,
+            Attributes = new Dictionary<string, JsonElement> { ["http.route"] = JsonSerializer.SerializeToElement(route) },
+            Resource = new Dictionary<string, string> { ["host"] = host },
+        };
+
+    private static string SpanKey(Span s) => string.Join('|',
+        s.TraceId, s.SpanId, s.ParentSpanId, s.Name, s.Kind, s.Start.UtcTicks, s.DurationNs, s.Status, s.StatusMessage,
+        s.IngestedAt.UtcTicks, s.Service, s.Environment, JsonSerializer.Serialize(s.Attributes),
+        JsonSerializer.Serialize(s.Events), JsonSerializer.Serialize(s.Links),
+        string.Join(',', s.Resource.Select(kv => $"{kv.Key}={kv.Value}")), s.ApiKeyId);
+}

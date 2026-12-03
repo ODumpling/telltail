@@ -98,12 +98,4 @@ describe('Traces page', () => {
     await user.click(screen.getByRole('button', { name: 'Apply' }))
     await waitFor(() => expect(router.state.location.pathname).toBe(`/traces/${fast.traceId}`))
   })
-
-  it('says when the storage backend has no traces', async () => {
-    stubApi(() => new Response(null, { status: 501 }))
-
-    renderApp('/traces')
-
-    expect(await screen.findByText(/aren’t available on this server’s storage backend/)).toBeInTheDocument()
-  })
 })

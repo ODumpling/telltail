@@ -12,9 +12,6 @@ export class ForbiddenError extends Error {}
 /** The resource doesn't exist (404). */
 export class NotFoundError extends Error {}
 
-/** The storage backend doesn't support this (501), e.g. traces on a backend without spans. */
-export class NotImplementedError extends Error {}
-
 /** Sent with every state-changing request; the server rejects cookie requests without it (CSRF). */
 const csrfHeaders = { 'X-TellTail-Csrf': '1' }
 
@@ -24,7 +21,6 @@ async function getText(path: string): Promise<string> {
   if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
   if (response.status === 404) throw new NotFoundError(`${path} failed: 404`)
-  if (response.status === 501) throw new NotImplementedError(`${path} failed: 501`)
   if (!response.ok) throw new Error(`${path} failed: ${response.status}`)
   return await response.text()
 }
@@ -140,7 +136,6 @@ export const shouldRetry = (failures: number, error: Error) =>
   !(error instanceof UnauthorizedError) &&
   !(error instanceof ForbiddenError) &&
   !(error instanceof NotFoundError) &&
-  !(error instanceof NotImplementedError) &&
   failures < 3
 
 type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number; length?: number }
@@ -550,9 +545,6 @@ export type TraceSort = 'start' | 'duration'
 /** `truncated` when more traces matched than the server returned. */
 export type TraceList = { traces: TraceSummary[]; truncated: boolean; from?: string; to?: string }
 
-/** The storage backend can't list traces (501). */
-export class TracesUnsupportedError extends NotImplementedError {}
-
 /** Server default page size (`TraceSearch.DefaultLimit`). */
 export const traceListLimit = 100
 
@@ -572,7 +564,6 @@ export const tracesQuery = ({ filter = '', range = {}, sort = 'start' }: { filte
       const response = await fetch(`/api/traces?${params}`, { headers: { Accept: 'application/json' } })
       if (response.status === 401) throw new UnauthorizedError('/api/traces failed: 401')
       if (response.status === 403) throw new ForbiddenError('/api/traces failed: 403')
-      if (response.status === 501) throw new TracesUnsupportedError('/api/traces failed: 501')
       if (response.status === 400) {
         const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
         const message = problem?.errors?.filter?.[0]
@@ -588,8 +579,7 @@ export const tracesQuery = ({ filter = '', range = {}, sort = 'start' }: { filte
 export const isTraceId = (value: string) => /^[0-9a-f]{32}$/i.test(value)
 
 /**
- * A trace's spans; fails with {@link NotFoundError} when no span of it is stored, {@link NotImplementedError} when
- * the storage backend has no traces.
+ * A trace's spans; fails with {@link NotFoundError} when no span of it is stored.
  */
 export const traceQuery = (traceId: string) =>
   queryOptions({

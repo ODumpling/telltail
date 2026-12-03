@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { FilterForm } from '@/components/events-page'
 import { TimeRangePicker } from '@/components/time-range-picker'
-import { InvalidFilterError, isTraceId, TracesUnsupportedError, tracesQuery, type TraceSort } from '@/lib/api'
+import { InvalidFilterError, isTraceId, tracesQuery, type TraceSort } from '@/lib/api'
 import type { TimeRange } from '@/lib/time-range'
 import { formatDuration, formatTime } from '@/lib/trace'
 
@@ -36,14 +36,6 @@ export function TracesPage() {
     void navigate({ search: (prev) => ({ filter: prev.filter, sort: prev.sort, range: next.range, from: next.from, to: next.to }) })
   const applySort = (next: TraceSort) =>
     void navigate({ search: (prev) => ({ ...prev, sort: next === 'start' ? undefined : next }) })
-
-  if (error instanceof TracesUnsupportedError)
-    return (
-      <div className="p-6">
-        <h1 className="text-xl font-semibold tracking-tight">Traces</h1>
-        <p className="mt-2 text-sm text-muted-foreground">Traces aren’t available on this server’s storage backend yet.</p>
-      </div>
-    )
 
   return (
     <div className="flex h-svh flex-col gap-4 p-6">

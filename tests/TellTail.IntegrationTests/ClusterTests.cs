@@ -71,7 +71,6 @@ public sealed class ClusterFixture : IAsyncLifetime
         ["Storage:Provider"] = "ClickHouse",
         ["Storage:ClickHouse:ConnectionString"] =
             $"Host={_clickHouse!.Hostname};Port={_clickHouse.GetMappedPublicPort(8123)};Protocol=http;Database=t{Guid.NewGuid():N};Username={ClickHouseUser};Password={ClickHousePassword}",
-        ["Storage:ClickHouse:TtlDays"] = "0",
         ["Metadata:Provider"] = "Postgres",
         ["Metadata:ConnectionString"] = NewPostgresDatabase(),
         ["Alerts:Enabled"] = "false",

@@ -244,7 +244,6 @@ public sealed class OtlpGrpcService
             StatusCodes.Status413PayloadTooLarge => StatusCode.ResourceExhausted,
             // Not RESOURCE_EXHAUSTED: without RetryInfo, exporters treat that as permanent and drop the data.
             StatusCodes.Status429TooManyRequests or StatusCodes.Status503ServiceUnavailable => StatusCode.Unavailable,
-            StatusCodes.Status501NotImplemented => StatusCode.Unimplemented,
             _ => StatusCode.Internal,
         },
         failure.Title));
