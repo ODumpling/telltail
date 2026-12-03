@@ -1,10 +1,29 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { CircleAlert } from 'lucide-react'
+import { CircleAlert, ScrollText } from 'lucide-react'
+import { LevelBadge } from '@/components/level-badge'
 import { Badge } from '@/components/ui/badge'
-import { isTraceId, NotFoundError, traceQuery, type Span } from '@/lib/api'
-import { buildWaterfall, epochMicros, formatDuration, formatTime, type Waterfall, type WaterfallRow } from '@/lib/trace'
+import {
+  eventsPageQuery,
+  isTraceId,
+  NotFoundError,
+  NotImplementedError,
+  traceQuery,
+  type LogEvent,
+  type Span,
+} from '@/lib/api'
+import {
+  buildWaterfall,
+  epochMicros,
+  formatDuration,
+  formatTime,
+  logsBySpan,
+  logsFilter,
+  logsWindow,
+  type Waterfall,
+  type WaterfallRow,
+} from '@/lib/trace'
 
 // Distinct hues for up to eight services; more wrap around.
 const serviceColors = [
@@ -29,6 +48,16 @@ export function TracePage({ traceId }: { traceId: string }) {
         title="Trace not found"
         text="No spans of this trace are stored. It may not have been sent yet, or retention removed it."
         traceId={traceId}
+        logsLink
+      />
+    )
+  if (error instanceof NotImplementedError)
+    return (
+      <Message
+        title="Traces aren’t available"
+        text="This server’s storage doesn’t keep traces. Logs that carry this trace id can still be searched."
+        traceId={traceId}
+        logsLink
       />
     )
   if (error) return <Message title="Couldn’t load the trace" text="Check that the server is running, then reload." alert />
@@ -37,7 +66,20 @@ export function TracePage({ traceId }: { traceId: string }) {
   return <TraceView spans={data.spans} traceId={data.traceId} truncated={data.truncated} />
 }
 
-function Message({ title, text, traceId, alert }: { title: string; text: string; traceId?: string; alert?: boolean }) {
+/** `logsLink`: link to the trace's logs in Events (all time: without spans the trace's time is unknown). */
+function Message({
+  title,
+  text,
+  traceId,
+  alert,
+  logsLink,
+}: {
+  title: string
+  text: string
+  traceId?: string
+  alert?: boolean
+  logsLink?: boolean
+}) {
   return (
     <div className="p-6">
       <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
@@ -45,7 +87,41 @@ function Message({ title, text, traceId, alert }: { title: string; text: string;
       <p role={alert ? 'alert' : undefined} className={`mt-2 text-sm ${alert ? 'text-destructive' : 'text-muted-foreground'}`}>
         {text}
       </p>
+      {traceId && logsLink && (
+        <Link to="/events" search={{ filter: logsFilter(traceId) }} className={`mt-3 inline-block text-sm ${linkClass}`}>
+          Find this trace’s logs
+        </Link>
+      )}
     </div>
+  )
+}
+
+const linkClass = 'underline underline-offset-2'
+
+/** A trace's logs, loaded once (first page) and grouped by span; `window` bounds the search and the Events links. */
+type TraceLogs = {
+  traceId: string
+  window: { from: string; to: string }
+  status: 'pending' | 'error' | 'success'
+  bySpan: Map<string, LogEvent[]>
+  total: number
+  /** More logs matched than were loaded. */
+  truncated: boolean
+}
+
+function useTraceLogs(traceId: string, waterfall: Waterfall): TraceLogs {
+  const window = useMemo(() => logsWindow(waterfall), [waterfall])
+  const { data, status } = useQuery(eventsPageQuery({ filter: logsFilter(traceId), ...window }))
+  const bySpan = useMemo(() => logsBySpan(data?.events ?? []), [data])
+  return { traceId, window, status, bySpan, total: data?.events.length ?? 0, truncated: !!data?.next }
+}
+
+/** Events, filtered to the trace's (or one span's) logs over the trace's time window; `event` opens one. */
+function LogsLink({ logs, spanId, event, className, children }: { logs: TraceLogs; spanId?: string; event?: string; className?: string; children: ReactNode }) {
+  return (
+    <Link to="/events" search={{ filter: logsFilter(logs.traceId, spanId), ...logs.window, event }} className={className ?? linkClass}>
+      {children}
+    </Link>
   )
 }
 
@@ -57,6 +133,7 @@ function TraceView({ spans, traceId, truncated }: { spans: Span[]; traceId: stri
   const errors = spans.filter((span) => span.status === 'Error').length
   const colorOf = (service: string | null) =>
     serviceColors[waterfall.services.indexOf(service ?? 'unknown') % serviceColors.length]
+  const logs = useTraceLogs(traceId, waterfall)
 
   return (
     <div className="flex h-svh flex-col gap-4 p-6">
@@ -74,7 +151,22 @@ function TraceView({ spans, traceId, truncated }: { spans: Span[]; traceId: stri
           <Stat label="Errors">
             <span className={errors ? 'text-destructive' : undefined}>{errors}</span>
           </Stat>
+          <Stat label="Logs">
+            {logs.status === 'pending' ? '…' : logs.status === 'error' ? '—' : `${logs.total.toLocaleString()}${logs.truncated ? '+' : ''}`}
+            {' · '}
+            <LogsLink logs={logs}>View in Events</LogsLink>
+          </Stat>
         </dl>
+        {logs.status === 'error' && (
+          <p role="alert" className="mt-2 text-sm text-destructive">
+            Couldn’t load this trace’s logs.
+          </p>
+        )}
+        {logs.truncated && (
+          <p role="status" className="mt-2 text-sm text-amber-700 dark:text-amber-400">
+            Only the newest {logs.total.toLocaleString()} logs of this trace are counted below; Events has them all.
+          </p>
+        )}
         {truncated && (
           <p role="status" className="mt-2 text-sm text-amber-700 dark:text-amber-400">
             This trace is too large to show in full; only its first {spans.length.toLocaleString()} spans are shown.
@@ -90,8 +182,8 @@ function TraceView({ spans, traceId, truncated }: { spans: Span[]; traceId: stri
         </ul>
       </header>
       <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(0,1fr)_26rem]">
-        <WaterfallChart waterfall={waterfall} selectedId={selectedId} onSelect={setSelectedId} colorOf={colorOf} />
-        {selected && <SpanDetails span={selected.span} />}
+        <WaterfallChart waterfall={waterfall} selectedId={selectedId} onSelect={setSelectedId} colorOf={colorOf} logs={logs} />
+        {selected && <SpanDetails span={selected.span} logs={logs} />}
       </div>
     </div>
   )
@@ -113,11 +205,13 @@ function WaterfallChart({
   selectedId,
   onSelect,
   colorOf,
+  logs,
 }: {
   waterfall: Waterfall
   selectedId: string | undefined
   onSelect: (spanId: string) => void
   colorOf: (service: string | null) => string
+  logs: TraceLogs
 }) {
   const ticks = [0, 0.25, 0.5, 0.75, 1]
   return (
@@ -145,6 +239,7 @@ function WaterfallChart({
               selected={row.span.spanId === selectedId}
               onSelect={() => onSelect(row.span.spanId)}
               color={colorOf(row.span.service)}
+              logCount={logs.bySpan.get(row.span.spanId)?.length ?? 0}
             />
           </li>
         ))}
@@ -159,12 +254,14 @@ function WaterfallRowButton({
   selected,
   onSelect,
   color,
+  logCount,
 }: {
   row: WaterfallRow
   totalUs: number
   selected: boolean
   onSelect: () => void
   color: string
+  logCount: number
 }) {
   const left = (offsetUs / totalUs) * 100
   const width = (durationUs / totalUs) * 100
@@ -174,7 +271,7 @@ function WaterfallRowButton({
     <button
       type="button"
       aria-pressed={selected}
-      aria-label={`${span.name}, ${span.service ?? 'unknown service'}, ${duration}${error ? ', error' : ''}`}
+      aria-label={`${span.name}, ${span.service ?? 'unknown service'}, ${duration}${error ? ', error' : ''}${logCount ? `, ${logCount} ${logCount === 1 ? 'log' : 'logs'}` : ''}`}
       onClick={onSelect}
       className={`${rowColumns} h-8 w-full border-b text-left hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring ${selected ? 'bg-muted' : ''}`}
     >
@@ -184,6 +281,12 @@ function WaterfallRowButton({
         <span className={`truncate ${error ? 'text-destructive' : ''}`} title={span.name}>
           {span.name}
         </span>
+        {logCount > 0 && (
+          <span aria-hidden className="ml-auto flex shrink-0 items-center gap-0.5 text-xs text-muted-foreground tabular-nums">
+            <ScrollText className="size-3" />
+            {logCount}
+          </span>
+        )}
       </span>
       <span aria-hidden className="relative h-full">
         <span
@@ -208,8 +311,13 @@ function WaterfallRowButton({
   )
 }
 
-function SpanDetails({ span }: { span: Span }) {
+function SpanDetails({ span, logs }: { span: Span; logs: TraceLogs }) {
   const startUs = epochMicros(span.start)
+  const offset = (iso: string) => {
+    const us = epochMicros(iso) - startUs
+    return `${us < 0 ? '−' : '+'}${formatDuration(Math.abs(us) * 1000)}`
+  }
+  const spanLogs = logs.bySpan.get(span.spanId) ?? []
   return (
     <aside aria-label="Span details" className="min-h-0 overflow-y-auto rounded-md border p-4 text-sm">
       <h2 className="font-semibold break-words">{span.name}</h2>
@@ -233,6 +341,45 @@ function SpanDetails({ span }: { span: Span }) {
           {span.parentSpanId ?? '—'}
         </Field>
       </dl>
+      <section aria-label="Span logs" className="mt-4">
+        <div className="mb-1.5 flex items-baseline justify-between gap-2">
+          <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Logs</h3>
+          <LogsLink logs={logs} spanId={span.spanId} className={`text-xs ${linkClass}`}>
+            View in Events
+          </LogsLink>
+        </div>
+        {logs.status === 'pending' ? (
+          <p className="text-muted-foreground">Loading logs…</p>
+        ) : logs.status === 'error' ? (
+          <p className="text-muted-foreground">Logs couldn’t be loaded.</p>
+        ) : spanLogs.length === 0 ? (
+          <p className="text-muted-foreground">No logs.</p>
+        ) : (
+          <ol className="flex flex-col">
+            {spanLogs.slice(0, inlineLogLimit).map((event) => (
+              <li key={event.id}>
+                <LogsLink
+                  logs={logs}
+                  spanId={span.spanId}
+                  event={event.id}
+                  className="-mx-1.5 flex items-baseline gap-2 rounded px-1.5 py-0.5 hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring"
+                >
+                  <span className="w-16 shrink-0 text-xs text-muted-foreground tabular-nums">{offset(event.timestamp)}</span>
+                  <LevelBadge level={event.level} />
+                  <span className="min-w-0 truncate" title={event.message}>
+                    {event.message}
+                  </span>
+                </LogsLink>
+              </li>
+            ))}
+            {spanLogs.length > inlineLogLimit && (
+              <li className="mt-1 text-muted-foreground">
+                {(spanLogs.length - inlineLogLimit).toLocaleString()} more in Events.
+              </li>
+            )}
+          </ol>
+        )}
+      </section>
       <Section title="Attributes" empty="No attributes.">
         {Object.keys(span.attributes).length > 0 && <Properties values={span.attributes} />}
       </Section>
@@ -273,6 +420,9 @@ function SpanDetails({ span }: { span: Span }) {
     </aside>
   )
 }
+
+/** Logs listed inline per span; the rest are a click away in Events. */
+const inlineLogLimit = 50
 
 function Field({ label, mono, children }: { label: string; mono?: boolean; children: ReactNode }) {
   return (

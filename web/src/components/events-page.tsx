@@ -3,10 +3,10 @@ import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-quer
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
 import { EventDetails } from '@/components/event-details'
+import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, type LogEvent } from '@/lib/api'
@@ -438,13 +438,6 @@ function EventRow({
 function firstLine(message: string) {
   const end = message.search(/[\n\r\u2028\u2029]/)
   return end < 0 ? message : `${message.slice(0, end)} …`
-}
-
-function LevelBadge({ level }: { level: string }) {
-  if (level === 'Error' || level === 'Fatal') return <Badge variant="destructive">{level}</Badge>
-  if (level === 'Warning')
-    return <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400">{level}</Badge>
-  return <Badge variant="outline">{level}</Badge>
 }
 
 const pad = (n: number, width = 2) => String(n).padStart(width, '0')
