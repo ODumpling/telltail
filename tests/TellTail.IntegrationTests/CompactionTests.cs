@@ -346,12 +346,15 @@ public sealed class CompactionTests : IDisposable
     {
         var files = Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*", SearchOption.AllDirectories)
             .Select(f => Path.GetRelativePath(_dataPath, f).Replace('\\', '/'));
-        Assert.Equal(segments.Select(s => s.Path).Order(), files.Order());
+        // Each segment's file and its bloom sidecar, nothing else.
+        Assert.All(segments, s => Assert.Equal(Path.ChangeExtension(s.Path, DuckDbEventStore.BloomExtension), s.Bloom));
+        Assert.Equal(segments.SelectMany(s => new[] { s.Path, s.Bloom! }).Order(), files.Order());
         Assert.All(segments, s => Assert.Equal(new FileInfo(Path.Combine(_dataPath, s.Path)).Length, s.Bytes));
     }
 
+    // Segment files only (cataloged bytes); sidecars aside.
     private long SegmentFolderBytes() =>
-        Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
+        Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*.parquet", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
 
     private static async Task<List<Guid>> Ids(DuckDbEventStore store) =>
         [.. (await store.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, Ct)).Select(e => e.Id).Order()];

@@ -44,6 +44,9 @@ public sealed class SealedEmbeddedConformanceTests(SealedEmbeddedBackend backend
 /// <summary>Embedded DuckDB, everything sealed, some segments with shredded properties (typed columns), some without.</summary>
 public sealed class ShreddedEmbeddedConformanceTests(ShreddedEmbeddedBackend backend) : StorageConformanceTests<ShreddedEmbeddedBackend>(backend);
 
+/// <summary>Embedded DuckDB, everything sealed, text searches skipping segments by bloom sidecars (some missing or corrupt).</summary>
+public sealed class BloomEmbeddedConformanceTests(BloomEmbeddedBackend backend) : StorageConformanceTests<BloomEmbeddedBackend>(backend);
+
 /// <summary>Embedded DuckDB, sealed then compacted into merged segments.</summary>
 public sealed class CompactedEmbeddedConformanceTests(CompactedEmbeddedBackend backend) : StorageConformanceTests<CompactedEmbeddedBackend>(backend);
 

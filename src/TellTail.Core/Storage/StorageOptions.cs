@@ -30,6 +30,9 @@ public sealed class StorageOptions
     /// attributes, up to this many, as typed columns that filters on them read instead of the JSON; 0 = off.
     /// </summary>
     public int ShreddedProperties { get; set; } = DefaultShreddedProperties;
+
+    /// <summary>Token bloom sidecars that let text searches skip segments (embedded store).</summary>
+    public BloomOptions Bloom { get; set; } = new();
 }
 
 /// <summary>Seal triggers: whichever fires first seals the whole hot table.</summary>
@@ -62,4 +65,20 @@ public sealed class CompactionOptions
 
     /// <summary>A merged segment holds at most this many rows; segments with half as many are left as they are.</summary>
     public long MaxRows { get; set; } = 10_000_000;
+}
+
+/// <summary>
+/// Token bloom sidecars (embedded store): each event segment written gets a bloom filter of its messages' 4-grams, so a
+/// search for message text (<c>'text'</c>, <c>@Message ci_contains</c>) skips segments that cannot contain it.
+/// </summary>
+public sealed class BloomOptions
+{
+    /// <summary>Writes sidecars for new segments and uses them in searches; off = every segment is scanned.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>
+    /// Chance that a segment without a 4-gram of the term is still scanned. Lower = bigger sidecars (about 1.2 bytes per
+    /// distinct 4-gram at 0.01, 1.8 at 0.001).
+    /// </summary>
+    public double FalsePositiveRate { get; set; } = 0.01;
 }

@@ -79,6 +79,27 @@ after. Queries: concurrency 1, 20 s each, p50 ms; second of two rounds (the firs
 Cost: segments 91 → 117 bytes per event (+28%: the JSON column is kept whole next to the typed columns); ingest
 115,100 → 111,600 events/s (within run-to-run noise).
 
+### Token bloom sidecars (before / after)
+
+Recorded 2026-12-03, `main` (`4c3a6f3`) vs this change, same machine, back to back (load average 7–15 from other
+work). Each server ingested CLEF for 2 × 55 s (32 × 1000) into a fresh data folder with `Storage__Seal__Interval=00:00:10`
+and `Storage__Compaction__Enabled=false`; between the two runs, 3 events "Payment declined for order …" were posted, so
+that term is in one segment only. Everything sealed (14 segments, no hot rows): 14.50M events before, 13.87M after.
+Queries: concurrency 1, 20 s each, p50 ms; second of two rounds (the first agreed within a few ms).
+
+| Query | Before | After |
+|---|--:|--:|
+| search `'no such text'` (in no segment) | 236 | **1.1** |
+| search `'declined for order'` (selective: 3 events, one segment) | 240 | **45** |
+| search `'responded 500'` (common: page of 100 from the newest segment) | 39 | 44 |
+| `select count(*) where 'declined for order'` | 204 | **25** |
+| `select count(*) where 'responded 500'` (common: every segment scanned) | 209 | 244 |
+
+The common-term rows can't skip anything; their difference is within this machine's run-to-run noise (other work).
+Cost: sidecars 81 KB next to 1.61 GB of segments (the generator's messages have a small vocabulary; messages with a
+random 32-hex id each: 90 KB per 1M-event, 41 MB segment, 0.2%); a seal of 1M generator events 0.12 → 0.5 s (building
+the sidecar re-reads the messages); ingest 131,200 → 125,500 events/s (within noise).
+
 ### Against the plan's targets
 
 - Ingest ≥ 30k events/s on 4 cores: 105,700 events/s sustained here, but unconstrained on 12 cores; the 4-core

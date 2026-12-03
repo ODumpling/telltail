@@ -1,0 +1,242 @@
+using System.Buffers.Binary;
+using System.Numerics;
+using TellTail.Query;
+
+namespace TellTail.Storage.Embedded;
+
+/// <summary>
+/// A bloom filter over the 4-grams (runs of <see cref="GramLength"/> UTF-16 code units) of a segment's lower-cased
+/// messages, stored as a sidecar file next to the segment.
+/// </summary>
+/// <remarks>
+/// <c>@Message ci_contains 'x'</c> is <c>contains(lower(message), lower('x'))</c> in DuckDB. When that holds for a row,
+/// every 4-gram of <c>lower('x')</c> is a 4-gram of that row's <c>lower(message)</c> (a UTF-8 substring of valid UTF-8 is
+/// a code point substring, so also a UTF-16 one). Both sides are lower-cased by DuckDB itself, so a gram the filter has
+/// never seen proves no row matches: no false negatives, whatever the Unicode case rules are. A needle shorter than a
+/// gram proves nothing.
+/// </remarks>
+internal sealed class TokenBloom
+{
+    public const int GramLength = 4;
+
+    private const uint Magic = 0x31425454; // "TTB1"
+    private const int Version = 1;
+    private const int HeaderBytes = 4 + 4 + 4 + 4 + 8 + 8;
+
+    private readonly ulong[] _words;
+    private readonly int _hashes;
+
+    private TokenBloom(ulong[] words, int hashes)
+    {
+        _words = words;
+        _hashes = hashes;
+    }
+
+    /// <summary>Size in memory.</summary>
+    public long Bytes => _words.Length * 8L;
+
+    /// <summary>
+    /// Adds the hashes of the 4-grams of <paramref name="lowered"/> (already lower-cased by DuckDB) to <paramref name="grams"/>.
+    /// Hashed first: <see cref="ulong.GetHashCode"/> of packed grams collides badly.
+    /// </summary>
+    public static void AddGrams(HashSet<ulong> grams, string lowered)
+    {
+        ulong gram = 0;
+        for (var i = 0; i < lowered.Length; i++)
+        {
+            gram = (gram << 16) | lowered[i];
+            if (i >= GramLength - 1)
+            {
+                grams.Add(Hash(gram));
+            }
+        }
+    }
+
+    /// <summary>
+    /// A filter holding <paramref name="grams"/> (from <see cref="AddGrams(HashSet{ulong}, string)"/>), sized for
+    /// <paramref name="falsePositiveRate"/> at <paramref name="capacity"/> grams (default: just these).
+    /// </summary>
+    public static TokenBloom Create(IReadOnlyCollection<ulong> grams, double falsePositiveRate, long capacity = 0)
+    {
+        var n = Math.Max(Math.Max(grams.Count, capacity), 1);
+        var bits = Math.Ceiling(-n * Math.Log(falsePositiveRate) / (Math.Log(2) * Math.Log(2)));
+        var words = (long)Math.Max(1, Math.Ceiling(bits / 64));
+        var hashes = (int)Math.Clamp(Math.Round(words * 64.0 / n * Math.Log(2)), 1, 30);
+        var bloom = new TokenBloom(new ulong[words], hashes);
+        foreach (var gram in grams)
+        {
+            bloom.Add(gram);
+        }
+
+        return bloom;
+    }
+
+    /// <summary>Adds the 4-grams of <paramref name="lowered"/> (already lower-cased by DuckDB) to the filter.</summary>
+    public void AddGrams(string lowered)
+    {
+        ulong gram = 0;
+        for (var i = 0; i < lowered.Length; i++)
+        {
+            gram = (gram << 16) | lowered[i];
+            if (i >= GramLength - 1)
+            {
+                Add(Hash(gram));
+            }
+        }
+    }
+
+    /// <summary>
+    /// <c>false</c> when no message in the segment can contain <paramref name="lowered"/> (a needle lower-cased by DuckDB);
+    /// <c>true</c> when one may.
+    /// </summary>
+    public bool MayContain(string lowered)
+    {
+        ulong gram = 0;
+        for (var i = 0; i < lowered.Length; i++)
+        {
+            gram = (gram << 16) | lowered[i];
+            if (i >= GramLength - 1 && !MayContainHash(Hash(gram)))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// <c>false</c> only when no event the filter matches can be in the segment, judged by its <c>@Message ci_contains</c>
+    /// terms; <paramref name="lowered"/> maps each term to its DuckDB lower-case.
+    /// </summary>
+    public bool MayMatch(Predicate filter, IReadOnlyDictionary<string, string> lowered) => filter switch
+    {
+        AndPredicate and => MayMatch(and.Left, lowered) && MayMatch(and.Right, lowered),
+        OrPredicate or => MayMatch(or.Left, lowered) || MayMatch(or.Right, lowered),
+        TextMatch m when IsMessageSearch(m) => MayContain(lowered[m.Pattern.Value]),
+
+        // `not`, other properties, like, comparisons: the filter says nothing about the grams.
+        _ => true,
+    };
+
+    /// <summary>The <c>@Message ci_contains</c> terms of <paramref name="filter"/> outside any <c>not</c>.</summary>
+    public static IEnumerable<string> Terms(Predicate filter) => filter switch
+    {
+        AndPredicate and => Terms(and.Left).Concat(Terms(and.Right)),
+        OrPredicate or => Terms(or.Left).Concat(Terms(or.Right)),
+        TextMatch m when IsMessageSearch(m) => [m.Pattern.Value],
+        _ => [],
+    };
+
+    public void Write(Stream stream)
+    {
+        var header = new byte[HeaderBytes];
+        BinaryPrimitives.WriteUInt32LittleEndian(header, Magic);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4), Version);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(8), GramLength);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(12), _hashes);
+        BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(16), _words.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(24), Checksum(_words, _hashes));
+        stream.Write(header);
+        var buffer = new byte[8 * 1024];
+        for (var i = 0; i < _words.Length;)
+        {
+            var count = Math.Min(buffer.Length / 8, _words.Length - i);
+            for (var j = 0; j < count; j++)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(j * 8), _words[i + j]);
+            }
+
+            stream.Write(buffer, 0, count * 8);
+            i += count;
+        }
+    }
+
+    /// <summary>The filter in <paramref name="path"/>; <c>null</c> when missing, unreadable, of another version or corrupt.</summary>
+    public static TokenBloom? TryRead(string path)
+    {
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length < HeaderBytes
+                || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != Magic
+                || BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4)) != Version
+                || BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8)) != GramLength)
+            {
+                return null;
+            }
+
+            var hashes = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(12));
+            var count = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(16));
+            if (hashes is < 1 or > 30 || count < 1 || count != (bytes.Length - HeaderBytes) / 8 || (bytes.Length - HeaderBytes) % 8 != 0)
+            {
+                return null;
+            }
+
+            var words = new ulong[count];
+            for (var i = 0; i < words.Length; i++)
+            {
+                words[i] = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(HeaderBytes + (i * 8)));
+            }
+
+            return Checksum(words, hashes) == BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(24)) ? new TokenBloom(words, hashes) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsMessageSearch(TextMatch m) =>
+        m is { Operator: TextMatchOperator.CiContains, Property: BuiltInProperty { Field: BuiltIn.Message } };
+
+    private void Add(ulong hash)
+    {
+        var (h1, h2, bits) = Probe(hash);
+        for (var i = 0UL; i < (ulong)_hashes; i++)
+        {
+            var bit = (h1 + (i * h2)) % bits;
+            _words[bit >> 6] |= 1UL << (int)(bit & 63);
+        }
+    }
+
+    private bool MayContainHash(ulong hash)
+    {
+        var (h1, h2, bits) = Probe(hash);
+        for (var i = 0UL; i < (ulong)_hashes; i++)
+        {
+            var bit = (h1 + (i * h2)) % bits;
+            if ((_words[bit >> 6] & (1UL << (int)(bit & 63))) == 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // A gram (4 UTF-16 units packed into 64 bits) mixed by the MurmurHash3 finalizer, a bijection.
+    private static ulong Hash(ulong gram)
+    {
+        var h = gram;
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdUL;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53UL;
+        h ^= h >> 33;
+        return h;
+    }
+
+    // Double hashing: bit i is h1 + i * h2.
+    private (ulong H1, ulong H2, ulong Bits) Probe(ulong hash) => (hash & 0xffffffffUL, (hash >> 32) | 1, (ulong)_words.Length * 64);
+
+    private static ulong Checksum(ulong[] words, int hashes)
+    {
+        var sum = 0x9e3779b97f4a7c15UL ^ (ulong)hashes ^ ((ulong)words.Length << 8);
+        foreach (var word in words)
+        {
+            sum = BitOperations.RotateLeft((sum ^ word) * 0x100000001b3UL, 29);
+        }
+
+        return sum;
+    }
+}

@@ -178,7 +178,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     /// Reads hot first, then segments in descending <c>max_ts</c> order, in batches of 1, 2, 4, ... files.
     /// Once the page is full, a segment whose newest event is older than the page's oldest can't contribute,
     /// and neither can any after it, so the scan stops: a tail query touches a few segments however much
-    /// history there is. Each batch only returns rows at or after the page's oldest timestamp so far.
+    /// history there is. Each batch only returns rows at or after the page's oldest timestamp so far. A segment whose bloom
+    /// sidecar rules out the filter's message terms is dropped from its batch unread (sidecars load only as batches reach them).
     /// </remarks>
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
@@ -190,6 +191,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         var segments = await ListSegmentsToSearchAsync(connection, search, cancellationToken);
+        var mayMatch = await BloomCheckAsync(connection, search.Filter, cancellationToken);
         var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance);
         var read = search.Filter is not { } filter ? [] : AttributesRead(columns => SqlTranslator.Translate(filter, DuckDbDialect.Instance, columns: columns));
 
@@ -203,9 +205,23 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
                 break;
             }
 
-            // Sorted by max_ts: the batch ends at the first segment that can't reach the page.
-            var take = segments.Skip(next).Take(batch).TakeWhile(s => floor is null || s.MaxTimestamp >= floor).ToList();
-            next += take.Count;
+            // Sorted by max_ts: the batch ends at the first segment that can't reach the page. Segments the sidecars
+            // rule out don't count towards it.
+            var take = new List<SegmentFile>(batch);
+            while (take.Count < batch && next < segments.Count && (floor is null || segments[next].MaxTimestamp >= floor))
+            {
+                var segment = segments[next++];
+                if (mayMatch?.Invoke(segment.Path) != false)
+                {
+                    take.Add(segment);
+                }
+            }
+
+            if (take.Count == 0)
+            {
+                break;
+            }
+
             var source = new QuerySource(read, take);
             var (relation, parameters) = source.Relation(this, hot: false, take);
             var batchTql = source.IsEmpty ? tql : SqlTranslator.Translate(search.Filter!, DuckDbDialect.Instance, columns: source.Column);

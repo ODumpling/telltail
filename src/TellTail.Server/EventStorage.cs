@@ -33,7 +33,9 @@ public static class EventStorage
         else if (provider.Equals(StorageOptions.EmbeddedProvider, StringComparison.OrdinalIgnoreCase))
         {
             builder.Services.AddSingleton(sp => OpenEmbedded(
-                ResolveDataPath(sp), sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties));
+                ResolveDataPath(sp),
+                sp.GetRequiredService<IOptions<StorageOptions>>().Value.ShreddedProperties,
+                sp.GetRequiredService<IOptions<StorageOptions>>().Value.Bloom));
             builder.Services.AddSingleton(sp => new DualWriteStore(
                 sp.GetRequiredService<DuckDbEventStore>(), ResolveDataPath(sp), TimeProvider.System, sp.GetRequiredService<ILogger<DualWriteStore>>()));
             builder.Services.AddSingleton<IEventStore>(sp => sp.GetRequiredService<DualWriteStore>());
@@ -69,10 +71,12 @@ public static class EventStorage
     /// (whole-segment retention, which it tolerates). Checked again right before each rewrite commits. An unreadable
     /// state file refuses them too.
     /// </summary>
-    public static DuckDbEventStore OpenEmbedded(string dataPath, int shreddedProperties = StorageOptions.DefaultShreddedProperties)
+    public static DuckDbEventStore OpenEmbedded(
+        string dataPath, int shreddedProperties = StorageOptions.DefaultShreddedProperties, BloomOptions? bloom = null)
     {
         var store = DuckDbEventStore.Open(dataPath);
         store.ShreddedProperties = shreddedProperties;
+        store.Bloom = bloom ?? new BloomOptions();
         store.RewritesAllowed = () =>
             !File.Exists(EventMigrationState.PathIn(dataPath)) || ReadMigration(dataPath) is { Phase: EventMigrationPhase.CutOver };
         return store;

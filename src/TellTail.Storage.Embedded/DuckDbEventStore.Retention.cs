@@ -69,6 +69,7 @@ public sealed partial class DuckDbEventStore
         DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff, CancellationToken cancellationToken)
     {
         var expired = new List<(string Path, long Rows, long Bytes)>();
+        var files = new List<string>();
 
         // Serialized with seals so the catalog has one writer at a time.
         await _sealLock.WaitAsync(cancellationToken);
@@ -84,12 +85,17 @@ public sealed partial class DuckDbEventStore
                 }
 
                 await using var delete = connection.CreateCommand();
-                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes";
+                delete.CommandText = $"DELETE FROM {signal.Catalog} WHERE max_ts < $cutoff RETURNING path, rows, bytes, bloom";
                 delete.Parameters.Add(new DuckDBParameter("cutoff", cutoff.Value));
                 await using var reader = await delete.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     expired.Add((reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
+                    files.Add(reader.GetString(0));
+                    if (!reader.IsDBNull(3))
+                    {
+                        files.Add(reader.GetString(3));
+                    }
                 }
             }
 
@@ -105,7 +111,7 @@ public sealed partial class DuckDbEventStore
             _sealLock.Release();
         }
 
-        _reaper.Retire(expired.Select(s => s.Path));
+        _reaper.Retire(files);
         return expired;
     }
 
