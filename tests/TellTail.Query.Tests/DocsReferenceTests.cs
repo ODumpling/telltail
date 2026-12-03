@@ -1,0 +1,139 @@
+using System.Reflection;
+using TellTail.Docs;
+
+namespace TellTail.Query.Tests;
+
+/// <summary>
+/// The query language reference (<c>docs-site/query/reference.md</c>) covers everything the parser accepts, and every
+/// TQL example in the docs parses. A new built-in, aggregate, operator or keyword fails here until it is documented.
+/// </summary>
+public sealed class DocsReferenceTests
+{
+    private const string Page = "query/reference.md";
+
+    private static readonly string Reference = DocsSite.Read(Page);
+
+    private static readonly string[][] Rows = [.. DocsSite.TableRows(Reference)];
+
+    [Fact]
+    public void Every_built_in_has_a_row_with_its_type_and_target()
+    {
+        var rows = Rows.Where(r => r[0].StartsWith("`@", StringComparison.Ordinal)).ToDictionary(r => DocsSite.CodeSpans(r[0])[0]);
+        foreach (var field in Enum.GetValues<BuiltIn>())
+        {
+            var name = "@" + field;
+            Assert.True(rows.TryGetValue(name, out var row), $"{Page}: no row for {name} in the built-ins table.");
+            var target = (field.AppliesTo(TqlTarget.Events), field.AppliesTo(TqlTarget.Spans)) switch
+            {
+                (true, true) => "both",
+                (true, false) => "events",
+                _ => "spans",
+            };
+            Assert.True(row[2] == target, $"{Page}: {name} applies to '{target}', the table says '{row[2]}'.");
+            Assert.True(field.IsText() == (row[1] == "text"), $"{Page}: {name} is {(field.IsText() ? "" : "not ")}text, the table says '{row[1]}'.");
+        }
+
+        Assert.Contains("@Resource.<key>", rows.Keys);
+        var unknown = rows.Keys.Where(k => k != "@Resource.<key>" && !Enum.TryParse<BuiltIn>(k[1..], out _)).ToList();
+        Assert.True(unknown.Count == 0, $"{Page}: rows for built-ins that don't exist: {string.Join(", ", unknown)}.");
+    }
+
+    [Fact]
+    public void Every_aggregate_function_has_a_row()
+    {
+        var documented = Rows.Select(r => r[0]).Where(c => c.StartsWith('`')).Select(c => DocsSite.CodeSpans(c)[0]).ToList();
+        foreach (var function in Enum.GetValues<AggregateFunction>())
+        {
+            var prefix = function == AggregateFunction.CountDistinct ? "count(distinct " : function.ToString().ToLowerInvariant() + "(";
+            Assert.True(documented.Any(d => d.StartsWith(prefix, StringComparison.Ordinal)), $"{Page}: no aggregates row for {prefix}...).");
+        }
+    }
+
+    [Fact]
+    public void Every_operator_and_keyword_is_documented()
+    {
+        var operators = Rows.SelectMany(r => DocsSite.CodeSpans(r[0])).ToHashSet();
+        foreach (var op in Enum.GetValues<ComparisonOperator>())
+        {
+            Assert.True(operators.Contains(op.Symbol()), $"{Page}: no comparisons row for {op.Symbol()}.");
+        }
+
+        Assert.Contains("<>", operators);
+        Assert.Contains("p like 'pattern'", operators);
+        Assert.Contains("p ci_contains 'text'", operators);
+
+        // TqlNames.Keywords is what the lexer treats as reserved words.
+        var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "has", "select", "where", "group", "by", "time", "distinct"]))
+        {
+            Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
+        }
+    }
+
+    [Fact]
+    public void Value_names_are_listed()
+    {
+        foreach (var name in BuiltInExtensions.LevelsBySeverity.Concat(BuiltInExtensions.SpanKinds).Concat(BuiltInExtensions.SpanStatuses))
+        {
+            Assert.True(Reference.Contains($"`{name}`", StringComparison.Ordinal), $"{Page}: `{name}` isn't listed.");
+        }
+    }
+
+    [Fact]
+    public void Limits_match_the_parser()
+    {
+        var limits = Rows.Where(r => r.Length == 2).ToDictionary(r => r[0], r => r[1]);
+        Assert.Equal($"{TqlParser.MaxLength} characters", limits["Query length"]);
+        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses and `not`"]);
+        Assert.Equal($"{TqlParser.MaxAggregates}", limits["Aggregates in one `select`"]);
+        Assert.Equal($"{TqlParser.MaxGroupKeys}", limits["`group by` keys"]);
+        Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);
+    }
+
+    /// <summary>Every line of every <c>```tql</c> block on every page is a valid filter (events or spans) or aggregate query.</summary>
+    [Fact]
+    public void Every_tql_example_in_the_docs_parses()
+    {
+        var failures = new List<string>();
+        var count = 0;
+        foreach (var page in DocsSite.Pages())
+        {
+            foreach (var line in DocsSite.CodeBlocks(DocsSite.Read(page), "tql").SelectMany(b => b).Where(l => l.Trim().Length > 0))
+            {
+                count++;
+                if (Parses(line) is { } error)
+                {
+                    failures.Add($"{page}: {line}\n    {error}");
+                }
+            }
+        }
+
+        Assert.True(failures.Count == 0, "TQL examples that don't parse:\n" + string.Join('\n', failures));
+        Assert.True(count > 20, $"Only {count} TQL examples found; is docs-site copied to the test output?");
+    }
+
+    private static string? Parses(string query)
+    {
+        if (TqlParser.IsAggregate(query))
+        {
+            return Try(() => TqlParser.ParseAggregate(query));
+        }
+
+        return Try(() => TqlParser.Parse(query)) is { } eventsError && Try(() => TqlParser.Parse(query, TqlTarget.Spans)) is not null
+            ? eventsError
+            : null;
+    }
+
+    private static string? Try(Action parse)
+    {
+        try
+        {
+            parse();
+            return null;
+        }
+        catch (TqlException ex)
+        {
+            return ex.Message;
+        }
+    }
+}

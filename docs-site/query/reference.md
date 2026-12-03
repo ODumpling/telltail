@@ -1,0 +1,222 @@
+# Query language reference
+
+TQL (TellTail query language) has two forms:
+
+- A **filter** is a condition. It selects events on the Events page, in `GET /api/events`, live tail, signals and alert rules, and spans on the Traces page.
+- An **aggregate query** starts with `select` and returns a table of numbers: charts on the Events page, dashboard panels and alert rules.
+
+```tql
+@Level >= 'Warning' and @Service = 'checkout' and Elapsed > 500
+select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by time(5m)
+```
+
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `has`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+
+## Properties
+
+### Built-in properties
+
+Built-ins start with `@` and map to fixed fields of every event or span.
+
+| Built-in | Type | Applies to | Meaning |
+| --- | --- | --- | --- |
+| `@Timestamp` | date/time | both | When the event happened; a span's start. Compare with an ISO 8601 string |
+| `@Level` | text | events | `Verbose`, `Debug`, `Information`, `Warning`, `Error` or `Fatal`. Ordering compares severity |
+| `@Message` | text | events | The rendered message |
+| `@MessageTemplate` | text | events | The message template |
+| `@Exception` | text | events | Exception text; may be missing |
+| `@EventType` | number | events | 32-bit hash of the message template |
+| `@Id` | UUID | events | The event's id. Compare with a UUID string |
+| `@TraceId` | text | both | Trace id (lowercase hex); may be missing |
+| `@SpanId` | text | both | Span id (lowercase hex); may be missing |
+| `@Service` | text | both | Emitting service; may be missing |
+| `@Environment` | text | both | Deployment environment; may be missing |
+| `@Name` | text | spans | Span name |
+| `@Kind` | text | spans | `Unspecified`, `Internal`, `Server`, `Client`, `Producer` or `Consumer` |
+| `@Status` | text | spans | `Unset`, `Ok` or `Error` |
+| `@Duration` | number | spans | Span duration in **milliseconds** |
+| `@Resource.<key>` | text | both | A resource attribute, see below |
+
+"Events" built-ins are for filters and aggregates over log events; "spans" built-ins only work in the [Traces](/features/traces) filter. Using one in the wrong place is an error that lists the valid names.
+
+### Attributes
+
+Any other name is an event (or span) attribute:
+
+```tql
+Elapsed > 500
+Http.Request.Path = '/api/orders'
+```
+
+A dotted path walks into objects: `Http.Request.Path` is key `Path` of object `Request` of attribute `Http`. A bare name segment is letters, digits and `_`, not starting with a digit. Quote any other name with backticks, one segment at a time:
+
+```tql
+`http.method` = 'GET'
+Customer.`billing-address`.City = 'Oslo'
+`a``b` = 1
+`not` = 1
+```
+
+These name one attribute called `http.method`; key `City` of key `billing-address` of `Customer`; an attribute called ``a`b`` (double a backtick inside quotes); and an attribute called `not`, which unquoted would be the keyword. A quoted name is never a keyword.
+
+The query editor quotes names this way when you click include/exclude in event details.
+
+### Resource attributes
+
+`@Resource.<key>` reads a resource attribute (OTLP resource attributes, or the `resource` object of JSON ingest). Everything after `@Resource.` is the key, dots included, so no backticks are needed:
+
+```tql
+@Resource.service.version = '1.4.2'
+@Resource.host.name = 'box-1'
+@Resource.`k8s pod` = 'api-0'
+```
+
+The key's dot-separated segments follow the attribute name rules: a segment that isn't a bare name (letters, digits and `_`, not starting with a digit) is quoted with backticks.
+
+Resource values are always text and follow the usual rules: comparing with a number or boolean is false (so `!=` with one is true), and `= null` / `has()` test whether the key is present.
+
+## Values
+
+| Literal | Examples |
+| --- | --- |
+| String | `'text'` or `"text"`; double the quote to include it: `'it''s'` |
+| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point |
+| Boolean | `true`, `false` |
+| Null | `null` |
+
+`@Timestamp` takes an ISO 8601 date or date/time string that starts with the date (`'2026-12-03'`, `'2026-12-03T10:00:00Z'`, `'2026-12-03 10:00:00+02:00'`); no offset means UTC. `@Id` takes a UUID string. `@EventType` and `@Duration` take numbers. Other text built-ins take strings.
+
+## Comparisons
+
+| Operator | Meaning |
+| --- | --- |
+| `=` | Equal |
+| `!=`, `<>` | Not equal: exactly `not (... = ...)` |
+| `<`, `<=`, `>`, `>=` | Ordering (numbers, text, dates; `@Level` by severity) |
+
+The property can be on either side (`500 < Elapsed` is `Elapsed > 500`). Comparing two properties, or chaining comparisons (`1 < a < 5`), is an error.
+
+Rules shared by every storage backend:
+
+- A comparison on a **missing** property, or a value of **another type** than the literal, is false. `Elapsed > 500` only matches numeric `Elapsed`; `UserId = '42'` doesn't match the number `42`.
+- `!=` is the negation of `=`, so it also matches events without the property.
+- `= null` matches a missing or null property; `!= null` matches a present, non-null one. `null` and booleans only work with `=` and `!=`.
+- `@Level = 'Error'` is an exact, case-sensitive match on the stored level. `@Level >= 'Warning'` compares severity (Verbose < Debug < Information < Warning < Error < Fatal); its value must be one of those six names (any case), and a stored level outside that scale never satisfies an ordering.
+- With `=` and `!=`, known `@Status` and `@Kind` names match in any case (`@Status = 'error'` works). Ordering compares the stored names as text, and text operators keep their usual case rules.
+
+## Text matching
+
+| Operator | Meaning |
+| --- | --- |
+| `p like 'pattern'` | Case-sensitive match of the **whole** value. `%` matches any run of characters (including none); every other character, `_` and `\` included, matches itself |
+| `p ci_contains 'text'` | Case-insensitive substring match; no wildcards |
+| `'text'` on its own | Message search: `@Message ci_contains 'text'` (on spans: `@Name ci_contains 'text'`) |
+
+```tql
+Path like '/api/%'
+@Exception ci_contains 'timeout'
+'payment failed'
+```
+
+Text operators work on text built-ins and string attributes; non-text built-ins (`@Timestamp`, `@EventType`, `@Id`, `@Duration`) are an error, and a non-string attribute value never matches.
+
+## has()
+
+`has(p)` is true when the property is present and not null; exactly `p != null`.
+
+```tql
+has(@Exception)
+not has(UserId)
+```
+
+## Combining conditions
+
+`and`, `or`, `not` and parentheses. Precedence, loosest first: `or`, `and`, `not`, comparisons.
+
+```tql
+@Level = 'Fatal' or @Level = 'Error' and @Service = 'api'
+(@Level = 'Error' or @Level = 'Fatal') and @Service = 'api'
+not (@Service = 'api' or has(@Exception))
+```
+
+The first query is every `Fatal` event plus `api`'s `Error` events, because `and` binds tighter than `or`. TQL has no comments.
+
+## Aggregate queries
+
+```text
+select <aggregate>, ... [where <filter>] [group by <key>, ...]
+```
+
+### Aggregates
+
+| Aggregate | Result |
+| --- | --- |
+| `count(*)` | Matching events |
+| `count(p)` | Events where `p` is present and not null |
+| `count(distinct p)` | Distinct non-null values of `p` |
+| `sum(p)` | Sum of numeric values of `p` |
+| `avg(p)` | Average of numeric values of `p` |
+| `min(p)` | Smallest numeric value of `p` |
+| `max(p)` | Largest numeric value of `p` |
+| `percentile(p, n)` | The n-th percentile (0 to 100) of numeric values of `p`, interpolated between values |
+
+`count` takes any property, built-ins included. `sum`, `avg`, `min`, `max` and `percentile` take an attribute (not a built-in) and only see its numeric values (strings and other types are skipped); they are null when there are none.
+
+### where
+
+An ordinary [filter](#comparisons) that selects the events to aggregate. Without it, every event in the time range counts.
+
+### group by
+
+| Key | Groups by |
+| --- | --- |
+| `time(<width>)` | Fixed-width buckets of `@Timestamp`. Width is a whole number with a unit: `s`, `m`, `h` or `d` (`30s`, `5m`, `1h`, `7d`), from 1 second to 366 days. One `time()` per query |
+| a property | Its value. Events without it form one group whose key is null |
+
+`@Timestamp` (use `time()`) and `@Id` can't be grouped by. Without `group by`, the result is exactly one row.
+
+### Results
+
+One column per group key (in order), then one per aggregate (in order), named by their TQL text (`time(5m)`, `@Service`, `count(*)`, `percentile(Elapsed, 95)`). A name may not appear twice. Column types:
+
+| Type | Holds |
+| --- | --- |
+| `time` | A bucket's start (UTC) |
+| `string` | A text built-in or resource attribute; null when missing |
+| `number` | An aggregate, or `@EventType`; null when there is nothing to aggregate |
+| `json` | An attribute's JSON value; null when missing or null |
+
+Rows are ordered by time bucket (oldest first), then by the first aggregate (largest first), then by the other keys. Results are capped (see [limits](#limits)); `truncated` says when more rows matched.
+
+```tql
+select count(*) group by time(1h), @Level
+select count(distinct UserId) where @Service = 'web'
+select avg(Elapsed), max(Elapsed) where has(Elapsed) group by `http.route`
+select percentile(Elapsed, 99) group by time(5m), @Resource.service.version
+```
+
+A word like `select`, `where`, `group`, `by` or `time` is only a keyword where the aggregate syntax expects it, so filters can still name attributes called `select` or `time` (and `select = 1` is a filter on an attribute named `select`).
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Query length | 4096 characters |
+| Nesting of parentheses and `not` | 64 levels |
+| Aggregates in one `select` | 16 |
+| `group by` keys | 8 |
+| `time()` bucket width | 1s to 366d |
+| Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
+| Aggregate rows (`POST /api/query` `limit`) | default 1000, max 10000 |
+| Traces per list (`GET /api/traces` `limit`) | default 100, max 1000 |
+| Spans per trace | 10000 |
+
+The server can lower these and add a timeout and a maximum time range with the `Query:*` [settings](/reference/configuration#query).
+
+## Errors
+
+An invalid query is a `400` whose message says what is wrong and whose `position` and `length` (offsets into the query text, as in JavaScript strings) say where; the editor underlines that range. For `1 < Elapsed < 5`:
+
+```json
+{"title":"Invalid filter","status":400,"errors":{"filter":["Comparisons can't be chained; join them with and/or."]},"position":12,"length":1}
+```

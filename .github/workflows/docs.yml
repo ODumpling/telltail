@@ -1,0 +1,68 @@
+name: Docs
+
+# Publishes docs-site/ to GitHub Pages. Pages must be enabled for the repository (Settings › Pages › Source: GitHub
+# Actions); on a private repository that needs a plan with private Pages. Until then the deploy job fails without
+# failing the workflow. Pull requests build the site in ci.yml.
+on:
+  push:
+    branches: [main]
+    paths: [docs-site/**, .github/workflows/docs.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: docs-site
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: docs-site/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: docs-site/package.json
+          cache: pnpm
+          cache-dependency-path: docs-site/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # Pages serves a project site under /<repository>/.
+      - name: Build
+        run: pnpm build && pnpm check-links
+        env:
+          DOCS_BASE: /${{ github.event.repository.name }}/
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: docs-site/.vitepress/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Non-fatal: fails while Pages isn't enabled (or not available for a private repository on this plan).
+    continue-on-error: true
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -27,7 +27,10 @@ public static class PropertyEndpoints
 public sealed class PropertyCatalogCache(IEventQuery events, TimeProvider time, IConfiguration configuration, IOptions<QueryLimitOptions> limits)
 {
     private readonly int _sampleSize = Math.Clamp(configuration.GetValue("Query:Properties:SampleSize", EventSearch.MaxLimit), 1, EventSearch.MaxLimit);
-    private readonly TimeSpan _duration = configuration.GetValue("Query:Properties:CacheDuration", TimeSpan.FromMinutes(1));
+    /// <summary>Default <c>Query:Properties:CacheDuration</c>.</summary>
+    public static readonly TimeSpan DefaultCacheDuration = TimeSpan.FromMinutes(1);
+
+    private readonly TimeSpan _duration = configuration.GetValue("Query:Properties:CacheDuration", DefaultCacheDuration);
     private readonly Lock _lock = new();
     private (Task<PropertyCatalog> Catalog, DateTimeOffset Expires)? _entry;
 

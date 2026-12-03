@@ -1,0 +1,157 @@
+# HTTP API reference
+
+Everything the UI does goes through this JSON API, so scripts can do the same. A test checks that this page lists every endpoint the server maps, and nothing else.
+
+## Conventions
+
+- **Base URL**: the server's address, e.g. `http://localhost:5341`. Unknown paths under `/api`, `/health`, `/hubs`, `/ingest` and `/v1` are `404`.
+- **Who can call it** (the Access column):
+
+| Access | Meaning |
+| --- | --- |
+| Public | No sign-in |
+| Ingest | An API key with ingest permission (`Authorization: Bearer <key>` or the compat header), or none when `Ingest:RequireApiKey=false` |
+| Read | A signed-in user, or an API key with read permission |
+| Viewer, Editor, Admin | A signed-in user with at least that role |
+
+- **Sign-in** is the `TellTail.Auth` cookie from `POST /api/auth/login`. Cookie requests with any method but `GET`, `HEAD` and `OPTIONS` (`POST /api/query` included), and every `POST /api/auth/*`, need the `X-TellTail-Csrf` header; ingest is exempt ([Security](/operations/security#csrf-header)).
+- **Errors** with a body are RFC 9457 problem details (`401`, `403` and `404` may have none), except on ingest: CLEF returns its ingest result and OTLP a `google.rpc.Status`. Validation errors are `400` with `errors: { field: [message] }`; an invalid TQL query adds `position` and `length`. Query timeouts are `503` with `code: query_timeout`, and a range wider than `Query:MaxRange` (or no `from` while it is set) is `400` with `code: range_too_large`.
+- **Times** are ISO 8601. `from` is inclusive and `to` exclusive; no `from` means all time.
+
+## Health and version
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/health/live` | Public | The process is up |
+| `GET` | `/health/ready` | Public | Ready to serve |
+| `GET` | `/api/version` | Public | `{ name, version, commit }` |
+
+## Ingest
+
+See [Sending data](/ingest/).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `POST` | `/ingest/clef` | Ingest | Newline-delimited CLEF events → `201 { MinimumLevelAccepted, ingested, rejected, errors }` |
+| `POST` | `/api/events/raw` | Ingest | Same as `/ingest/clef` |
+| `POST` | `/api/ingest/json` | Ingest | JSON array of events → `200 { ingested }` |
+| `POST` | `/v1/logs` | Ingest | OTLP/HTTP logs (protobuf or JSON) |
+| `POST` | `/v1/traces` | Ingest | OTLP/HTTP traces (protobuf or JSON) |
+| `POST` | `/opentelemetry.proto.collector.logs.v1.LogsService/Export` | Ingest | OTLP/gRPC logs (on the gRPC port only) |
+| `POST` | `/opentelemetry.proto.collector.trace.v1.TraceService/Export` | Ingest | OTLP/gRPC traces (on the gRPC port only) |
+
+## Events and queries
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/events` | Read | Search: `filter` (TQL), `from`, `to`, `limit` (default 100, max 1000), `after` (cursor), `signals` (`1,4`) → `{ events, next }` |
+| `GET` | `/api/events/{id}` | Read | One event by UUID (`404` if not stored) |
+| `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default 1000, max 10000) → `{ columns, rows, truncated }` |
+| `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
+| `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |
+| `GET` | `/api/traces/{traceId}` | Read | One trace's spans → `{ traceId, spans, truncated }` |
+
+## Live tail
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET`, `POST` | `/hubs/tail` | Viewer | SignalR hub (WebSockets): stream `Tail(filter, signals)` yields `{ events, dropped }` batches |
+| `POST` | `/hubs/tail/negotiate` | Viewer | SignalR connection negotiation |
+
+## Sign-in
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc }` |
+| `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password, setupToken }` creates the first Admin and signs in |
+| `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie |
+| `POST` | `/api/auth/logout` | Public | Clears the cookie |
+| `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
+
+## Users and API keys
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/users` | Admin | List users |
+| `POST` | `/api/users` | Admin | `{ userName, password, role }` |
+| `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }` |
+| `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions |
+| `DELETE` | `/api/users/{id}` | Admin | Delete a user |
+| `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
+| `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties? }` → `201 { apiKey, token }` (the only time the token is returned) |
+| `DELETE` | `/api/apikeys/{id}` | Admin | Revoke |
+| `PUT` | `/api/apikeys/{id}/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop`, `keep` |
+
+## Settings
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/redaction` | Admin | `{ rules, defaults }` |
+| `PUT` | `/api/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop` |
+| `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays, lastRun }` |
+| `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays }` (null = forever) |
+| `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |
+| `GET` | `/api/audit` | Admin | `action`, `actor`, `target`, `outcome`, `from`, `to`, `before`, `limit` (default 100, max 500) → `{ entries, next }` |
+| `GET` | `/api/admin/storage` | Viewer | Storage usage and the last retention run |
+
+## Storage migration
+
+See [Migration](/operations/migration#from-the-ui). Only while the server runs on the embedded store.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/admin/storage/migration` | Admin | Status and progress |
+| `POST` | `/api/admin/storage/migration/test` | Admin | Test a ClickHouse connection |
+| `POST` | `/api/admin/storage/migration` | Admin | Start copying |
+| `POST` | `/api/admin/storage/migration/pause` | Admin | Pause |
+| `POST` | `/api/admin/storage/migration/resume` | Admin | Resume |
+| `POST` | `/api/admin/storage/migration/cutover` | Admin | Copy the rest, verify and switch |
+
+## Signals
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/signals` | Viewer | List signals |
+| `GET` | `/api/signals/{id}` | Viewer | One signal |
+| `POST` | `/api/signals` | Editor | `{ title, filter }` |
+| `PUT` | `/api/signals/{id}` | Editor | `{ title, filter }` |
+| `DELETE` | `/api/signals/{id}` | Editor | Delete |
+
+## Dashboards
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/dashboards` | Viewer | List dashboards |
+| `GET` | `/api/dashboards/{id}` | Viewer | One dashboard with its panels |
+| `POST` | `/api/dashboards` | Editor | `{ title, timeRange, refreshInterval, panels: [{ title, query, visualization, width, height }] }` |
+| `PUT` | `/api/dashboards/{id}` | Editor | Replace a dashboard (same body) |
+| `DELETE` | `/api/dashboards/{id}` | Editor | Delete |
+
+## Alerts
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/alerts` | Viewer | Rules with their state |
+| `GET` | `/api/alerts/{id}` | Viewer | One rule |
+| `GET` | `/api/alerts/{id}/history` | Viewer | The rule's newest history entries |
+| `POST` | `/api/alerts` | Editor | `{ title, query, operator, threshold, window, interval, suppressFor, muted?, channelIds? }` |
+| `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body) |
+| `PUT` | `/api/alerts/{id}/muted` | Editor | `{ muted }` |
+| `DELETE` | `/api/alerts/{id}` | Editor | Delete |
+| `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |
+| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret and recipients only for Editors) |
+| `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients? }`; kinds `email`, `slack`, `teams`, `webhook` |
+| `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel |
+| `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
+| `POST` | `/api/alerts/channels/{id}/test` | Editor | Send a test notification → `{ delivered, error }` |
+
+## Example: script a search
+
+```sh
+KEY=tt_...   # an API key with the Read events permission
+curl -sG http://localhost:5341/api/events -H "Authorization: Bearer $KEY" \
+  --data-urlencode "filter=@Level >= 'Error'" -d limit=50
+
+curl -s http://localhost:5341/api/query -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"query":"select count(*) group by time(1h), @Service","from":"2026-12-02T00:00:00Z"}'
+```

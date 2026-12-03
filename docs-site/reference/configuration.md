@@ -1,0 +1,143 @@
+# Configuration reference
+
+TellTail reads standard ASP.NET Core configuration: `appsettings.json` next to the server binary, environment variables and command-line arguments (later sources win). Keys are written `Section:Key` here; as environment variables, replace `:` with a double underscore (`Storage:DataPath` → `Storage__DataPath`). Lists and maps use index or name segments (`Alerts:Webhook:AllowedNetworks:0`, `Auth:Oidc:Roles:Admin:0`).
+
+Where to put settings:
+
+| Install | Settings |
+| --- | --- |
+| Docker | `docker run -e Name=value` |
+| Linux service | `/etc/telltail/telltail.env`, then `sudo systemctl restart telltail` |
+| Windows service | `HKLM\SYSTEM\CurrentControlSet\Services\TellTail\Environment`, then `Restart-Service TellTail` |
+| Helm | `env` in the chart values |
+
+Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one hour, `1.00:00:00` one day. A dash means the setting is unset by default. This page lists every TellTail setting; a test fails if a setting exists in the code but not here, or its default differs.
+
+## Storage
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Storage:Provider` | `Embedded` | Event and span store: `Embedded` (DuckDB + Parquet in the data folder) or `ClickHouse`. Unset after a completed [migration](/operations/migration) means ClickHouse |
+| `Storage:DataPath` | `data` | Data folder; relative paths resolve against the content root (the app folder for services). The Docker image sets `/data`, the Linux service `/var/lib/telltail`, the Windows service `C:\ProgramData\TellTail` |
+| `Storage:Seal:Interval` | `00:15:00` | Seal the hot table into a Parquet segment once its oldest unsealed row has waited this long (embedded store) |
+| `Storage:Seal:MaxRows` | `1000000` | ... or once the hot table holds this many rows |
+| `Storage:Retention:Interval` | `01:00:00` | Time between [retention](/operations/retention) passes (one also runs at startup) |
+| `Storage:Compaction:Enabled` | `true` | Merge small segments of a finished UTC hour, then of a finished UTC day, in the background (embedded store; leader node only in scaled mode) |
+| `Storage:Compaction:Interval` | `00:10:00` | Time between compaction passes (one also runs at startup) |
+| `Storage:Compaction:MaxRows` | `10000000` | A merged segment holds at most this many rows; segments with half as many are left as they are |
+| `Storage:ShreddedProperties` | `16` | Each segment written also stores up to this many of its most frequent top-level properties as typed columns, so filters on them skip the JSON (embedded store); `0` turns it off |
+| `Storage:Bloom:Enabled` | `true` | Write a token filter next to each new segment so text searches on the message skip segments that can't contain the term (embedded store) |
+| `Storage:Bloom:FalsePositiveRate` | `0.01` | Chance a segment without the term is still scanned; lower means bigger filter files |
+| `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection, e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
+
+## Metadata
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Metadata:Provider` | `Sqlite` | Where users, keys, settings, alerts and dashboards live: `Sqlite` (`telltail.db` in the data folder) or `Postgres` |
+| `Metadata:ConnectionString` | — | PostgreSQL connection string, for `Postgres`. Never logged |
+
+## Ingest
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Ingest:RequireApiKey` | `true` | Ingest needs an API key with ingest permission. `false` accepts requests without a key (a key that is sent is still checked) |
+| `Ingest:OtlpGrpcUrl` | `http://*:4317` | OTLP/gRPC listener (HTTP/2 only, beside the HTTP URLs; read at startup). Empty turns gRPC ingest off. Its port must differ from the HTTP ports. Ignored when `Kestrel:Endpoints` is configured |
+| `Ingest:QueueCapacity` | `50000` | Most events and spans waiting to be stored. A request that would exceed it gets `429` + `Retry-After`; one with more records than this gets `413` |
+| `Ingest:BatchSize` | `5000` | The writer commits once it holds this many records (requests are never split) |
+| `Ingest:BatchDelay` | `00:00:00.05` | Longest the writer waits for more records before committing a smaller batch (at most 1 minute) |
+| `Ingest:RetryAfter` | `00:00:01` | `Retry-After` sent when the queue is full (whole seconds, at least 1) |
+
+## Query
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Query:Timeout` | `00:00:30` | Longest a search, aggregate, trace or autocomplete query may run before it is stopped (`503`, `code: query_timeout`). Zero or less: no limit |
+| `Query:AlertTimeout` | `00:00:10` | Longest an alert rule's query may run; a timeout is recorded as a rule error. Zero or less: no limit |
+| `Query:MaxRange` | — | Widest `from`/`to` range a search, aggregate or trace list may cover (`400`, `range_too_large`). When set, requests must give `from` (no `from` is all time, so it is refused). Unset: any range |
+| `Query:MaxRows` | `10000` | Most rows one query returns; lowers the built-in caps (1000 events per page, 10000 aggregate rows, 1000 traces, 10000 spans per trace) |
+| `Query:Properties:SampleSize` | `1000` | Autocomplete learns attribute names and values from this many newest events (1 to 1000) |
+| `Query:Properties:CacheDuration` | `00:01:00` | How long that sample is reused |
+
+## Auth
+
+Read at startup; changes need a restart. See [Security](/operations/security).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Auth:Enabled` | `true` | `false` opens every API and skips setup and sign-in (local development only; ingest keys unaffected) |
+| `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client IP per minute |
+| `Auth:SetupToken` | — | The token first-run setup needs. Unset: generated and logged at startup while no user exists |
+| `Auth:Oidc:Authority` | — | OIDC issuer URL. Setting it turns single sign-on on |
+| `Auth:Oidc:ClientId` | — | Client id at the provider |
+| `Auth:Oidc:ClientSecret` | — | Client secret (optional for public clients, which rely on PKCE) |
+| `Auth:Oidc:Scope` | `openid profile email` | Space-separated scopes requested |
+| `Auth:Oidc:CallbackPath` | `/api/auth/oidc/callback` | Redirect URI path registered at the provider |
+| `Auth:Oidc:DisplayName` | `single sign-on` | Sign-in button text: "Sign in with …" |
+| `Auth:Oidc:RequireHttpsMetadata` | `true` | `false` only for a provider on plain HTTP in local testing |
+| `Auth:Oidc:AutoProvision` | `false` | Create unknown users on their first sign-in |
+| `Auth:Oidc:DefaultRole` | `Viewer` | Role for new users and for mapped users whose claim matches nothing |
+| `Auth:Oidc:RoleClaim` | `groups` | ID token claim holding groups or roles |
+| `Auth:Oidc:Roles:<Role>` | — | List of claim values granting `Admin`, `Editor` or `Viewer` (`Auth:Oidc:Roles:Admin:0=telltail-admins`). When set, the provider owns the roles of its users |
+| `DataProtection:CertificatePath` | — | PFX file (relative to the content root) whose certificate encrypts new sign-in cookie keys; it must hold the private key |
+| `DataProtection:CertificatePassword` | — | Password of that PFX file |
+
+## LiveTail
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `LiveTail:BufferSize` | `1000` | Events held per viewer waiting to be sent; when full the oldest are dropped (and counted) for that viewer only |
+| `LiveTail:MaxBatch` | `500` | Most events in one message to a viewer |
+| `LiveTail:RecheckInterval` | `00:00:10` | How long a viewer's sign-in is trusted before it is checked again |
+| `LiveTail:MaxSubscriptions` | `100` | Most live tails on the server |
+
+## Cluster
+
+See [Scaling](/operations/scaling).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Cluster:Enabled` | `false` | Scaled mode: needs ClickHouse, PostgreSQL and Redis |
+| `Cluster:Redis` | — | Redis connection string, e.g. `redis:6379`; carries live tail between nodes |
+| `Cluster:NodeName` | — | This node's name in logs (default: the machine name) |
+| `Cluster:LeaderCheckInterval` | `00:00:05` | How often a node tries to take the leader lock, and the leader checks it still holds it |
+
+## Alerts
+
+See [Dashboards and alerts](/features/dashboards-alerts).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Alerts:Enabled` | `true` | Run the alert scheduler. `false`: rules are kept but never evaluated |
+| `Alerts:TickInterval` | `00:00:05` | How often the scheduler looks for rules that are due |
+| `Alerts:MaxConcurrency` | `4` | Most rules evaluated at once |
+| `Alerts:PublicUrl` | — | The address users reach TellTail at (`https://logs.example.com`); notifications then link to the matching events |
+| `Alerts:Webhook:Timeout` | `00:00:10` | Per attempt, for webhook, Slack and Teams channels |
+| `Alerts:Webhook:MaxAttempts` | `3` | Attempts per notification (network errors, timeouts, `5xx` and `429` are retried) |
+| `Alerts:Webhook:RetryDelay` | `00:00:02` | Wait before the second attempt; doubles for each later one |
+| `Alerts:Webhook:AllowLoopback` | `false` | Allow `127.0.0.0/8` and `::1` |
+| `Alerts:Webhook:AllowPrivateNetworks` | `true` | Allow `10/8`, `172.16/12`, `192.168/16`, `100.64/10` and `fc00::/7` |
+| `Alerts:Webhook:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |
+| `Alerts:Webhook:DeniedNetworks` | — | List of CIDRs always blocked, unless also allowed |
+| `Alerts:Email:Host` | — | SMTP server; email channels need it and `From` |
+| `Alerts:Email:Port` | `0` | `0`: 25, or 465 with `SslOnConnect` |
+| `Alerts:Email:Security` | `Auto` | `Auto` (TLS on 465, else STARTTLS if offered), `None`, `StartTls`, `StartTlsWhenAvailable` or `SslOnConnect` |
+| `Alerts:Email:UserName` | — | Signs in when set |
+| `Alerts:Email:Password` | — | Set it through the environment (`Alerts__Email__Password`) |
+| `Alerts:Email:From` | — | Sender, e.g. `TellTail <alerts@example.com>` |
+| `Alerts:Email:Timeout` | `00:00:30` | Per attempt |
+| `Alerts:Email:MaxAttempts` | `3` | Attempts per notification (connection errors, timeouts and `4xx` replies are retried) |
+| `Alerts:Email:RetryDelay` | `00:00:02` | Wait before the second attempt; doubles for each later one |
+
+## Hosting settings
+
+Standard ASP.NET Core settings that matter for TellTail:
+
+| Setting | Meaning |
+| --- | --- |
+| `ASPNETCORE_HTTP_PORTS` | HTTP ports (the Docker image uses `80`; services use `5341`) |
+| `ASPNETCORE_HTTPS_PORTS` | HTTPS ports, with `Kestrel__Certificates__Default__Path` (+ `__Password`, or `__KeyPath` for PEM) |
+| `ASPNETCORE_URLS`, `--urls` | Listen URLs, instead of the two above |
+| `ASPNETCORE_FORWARDEDHEADERS_ENABLED` | `true` behind a TLS-terminating proxy: trust `X-Forwarded-Proto` / `X-Forwarded-For` |
+| `Logging__LogLevel__Default` | Server log level (`Information`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Export the server's own traces, metrics and logs over OTLP |

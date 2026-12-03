@@ -1,0 +1,80 @@
+import { defineConfig } from 'vitepress'
+import { tql } from './tql'
+
+// GitHub Pages serves the site under /<repo>/; set DOCS_BASE=/ for a root deployment or local preview.
+const base = process.env.DOCS_BASE ?? '/telltail/'
+
+export default defineConfig({
+  title: 'TellTail',
+  description: 'Self-hosted structured logging and tracing server',
+  base,
+  lang: 'en-US',
+  cleanUrls: true,
+  lastUpdated: false,
+  // Broken internal links fail the build; only links to a local server (examples) are allowed.
+  ignoreDeadLinks: 'localhostLinks',
+  markdown: { languages: [tql] },
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}icon.svg` }]],
+  themeConfig: {
+    logo: '/icon.svg',
+    search: { provider: 'local' },
+    nav: [
+      { text: 'Guide', link: '/guide/getting-started' },
+      { text: 'Query language', link: '/query/reference' },
+      { text: 'Configuration', link: '/reference/configuration' },
+      { text: 'API', link: '/reference/api' },
+    ],
+    sidebar: [
+      {
+        text: 'Getting started',
+        items: [
+          { text: 'Quick start', link: '/guide/getting-started' },
+          { text: 'Install', link: '/guide/install' },
+        ],
+      },
+      {
+        text: 'Sending data',
+        items: [
+          { text: 'Overview and API keys', link: '/ingest/' },
+          { text: 'CLEF and JSON over HTTP', link: '/ingest/http' },
+          { text: 'OpenTelemetry (OTLP)', link: '/ingest/otlp' },
+          { text: 'Logging library setups', link: '/ingest/examples' },
+          { text: 'Redaction', link: '/ingest/redaction' },
+        ],
+      },
+      {
+        text: 'Querying',
+        items: [
+          { text: 'Searching events', link: '/query/' },
+          { text: 'Query language reference', link: '/query/reference' },
+        ],
+      },
+      {
+        text: 'Features',
+        items: [
+          { text: 'Traces', link: '/features/traces' },
+          { text: 'Live tail and signals', link: '/features/live-tail-signals' },
+          { text: 'Dashboards and alerts', link: '/features/dashboards-alerts' },
+        ],
+      },
+      {
+        text: 'Operations',
+        items: [
+          { text: 'Retention', link: '/operations/retention' },
+          { text: 'Security', link: '/operations/security' },
+          { text: 'Scaling', link: '/operations/scaling' },
+          { text: 'Migration', link: '/operations/migration' },
+        ],
+      },
+      {
+        text: 'Reference',
+        items: [
+          { text: 'Configuration', link: '/reference/configuration' },
+          { text: 'HTTP API', link: '/reference/api' },
+        ],
+      },
+    ],
+    outline: { level: [2, 3] },
+    footer: { message: 'Released under the MIT License.' },
+  },
+})
