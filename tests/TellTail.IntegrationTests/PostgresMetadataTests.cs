@@ -161,6 +161,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(HttpStatusCode.Created, alert.StatusCode);
             var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
             dashboardId = await CreateDashboard(admin, "Ops");
+            (await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
 
             // Rows nothing above creates (external logins, claims, tokens, alert history), so every table has some.
             using var scope = server.Services.CreateScope();
@@ -216,6 +217,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal("Ops", (await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{dashboardId}", Ct)).GetProperty("title").GetString());
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
             Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+            Assert.Equal("Errors", (await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct))[0].GetProperty("title").GetString());
             var retention = await admin.GetFromJsonAsync<JsonElement>("/api/retention", Ct);
             Assert.Equal(30, retention.GetProperty("eventsDays").GetInt32());
             var audit = await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=apikey&limit=500", Ct);

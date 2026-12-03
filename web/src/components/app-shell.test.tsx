@@ -3,11 +3,12 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 
-/** Signed in; `/api/version` answers with a copy of `response`, events are empty. */
+/** Signed in; `/api/version` answers with a copy of `response`, events and signals are empty. */
 function stubFetch(response: Response) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
+    if (url === '/api/signals') return Response.json([])
     return url === '/api/version' ? response.clone() : Response.json({ events: [] })
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -39,7 +40,7 @@ describe('AppShell', () => {
 
     expect(await screen.findByRole('heading', { name: 'Events' })).toBeInTheDocument()
     const nav = screen.getByRole('navigation', { name: 'Main' })
-    for (const label of ['Events', 'Traces', 'Signals', 'Dashboards', 'Alerts', 'Settings']) {
+    for (const label of ['Events', 'Traces', 'Dashboards', 'Alerts', 'Settings']) {
       expect(nav).toHaveTextContent(label)
     }
     expect(screen.getByRole('link', { name: 'Events' })).toHaveAttribute('aria-current', 'page')

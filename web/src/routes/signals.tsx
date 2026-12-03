@@ -1,6 +1,8 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { PlaceholderPage } from '@/components/placeholder-page'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 
+/** Signals live in the Events sidebar; old links land there. */
 export const Route = createFileRoute('/signals')({
-  component: () => <PlaceholderPage title="Signals" description="Saved filters for common views." />,
+  beforeLoad: () => {
+    throw redirect({ to: '/events' })
+  },
 })

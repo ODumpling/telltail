@@ -170,11 +170,13 @@ type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number;
 
 export const eventsPageSize = 500
 
-type EventsRequest = { filter: string; from?: string; to?: string; after?: string }
+/** `signals`: saved signal ids whose filters the server ANDs with `filter`. */
+type EventsRequest = { filter: string; signals?: number[]; from?: string; to?: string; after?: string }
 
-async function searchEvents({ filter, from, to, after }: EventsRequest): Promise<EventPage> {
+async function searchEvents({ filter, signals, from, to, after }: EventsRequest): Promise<EventPage> {
   const params = new URLSearchParams({ limit: String(eventsPageSize) })
   if (filter) params.set('filter', filter)
+  if (signals?.length) params.set('signals', signals.join(','))
   if (from) params.set('from', from)
   if (to) params.set('to', to)
   if (after) params.set('after', after)
@@ -199,16 +201,20 @@ type EventsPageResult = EventPage & { from?: string; to?: string }
  * A relative range is resolved once, by the first page, and later pages reuse those bounds, so scrolling
  * never shifts. Not refetched in place (a refetch would re-run every page): reset it to reload.
  */
-export const eventsInfiniteQuery = ({ filter = '', range = {} }: { filter?: string; range?: TimeRange } = {}) =>
+export const eventsInfiniteQuery = ({
+  filter = '',
+  range = {},
+  signals = noSignals,
+}: { filter?: string; range?: TimeRange; signals?: SelectedSignals } = {}) =>
   infiniteQueryOptions({
-    queryKey: ['events', { filter, ...range }],
+    queryKey: ['events', { filter, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
     initialPageParam: null as EventsRequest | null,
     queryFn: async ({ pageParam }): Promise<EventsPageResult> => {
-      const request = pageParam ?? { filter, ...resolveTimeRange(range) }
+      const request = pageParam ?? { filter, signals: signals.ids, ...resolveTimeRange(range) }
       return { ...(await searchEvents(request)), from: request.from, to: request.to }
     },
     getNextPageParam: (last): EventsRequest | undefined =>
-      last.next ? { filter, from: last.from, to: last.to, after: last.next } : undefined,
+      last.next ? { filter, signals: signals.ids, from: last.from, to: last.to, after: last.next } : undefined,
     staleTime: Infinity,
     gcTime: 0,
   })
@@ -261,16 +267,24 @@ export type AggregateQueryResult = AggregateResult & { from?: string; to?: strin
 type InvalidQueryProblem = { errors?: { query?: string[] }; position?: number; length?: number }
 
 /** Runs a TQL `select` over the time range (a relative range is resolved when it runs). Reset it to rerun. */
-export const aggregateQuery = ({ query, range = {} }: { query: string; range?: TimeRange }) =>
+export const aggregateQuery = ({
+  query,
+  range = {},
+  signals = noSignals,
+}: {
+  query: string
+  range?: TimeRange
+  signals?: SelectedSignals
+}) =>
   queryOptions({
-    queryKey: ['query', { query, ...range }],
+    queryKey: ['query', { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
     queryFn: async (): Promise<AggregateQueryResult> => {
       const bounds = resolveTimeRange(range)
       const response = await fetch('/api/query', {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
         // The most the server returns: charts need every bucket.
-        body: JSON.stringify({ query, ...bounds, limit: aggregateRowLimit }),
+        body: JSON.stringify({ query, ...bounds, limit: aggregateRowLimit, ...(signals.ids.length > 0 && { signals: signals.ids }) }),
       })
       if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
       if (response.status === 403) throw new ForbiddenError('/api/query failed: 403')
@@ -795,6 +809,36 @@ export const panelMaxHeight = 4
 
 /** Auto-refresh choices the server accepts. */
 export const refreshIntervals = ['10s', '30s', '1m', '5m', '15m', '30m', '1h'] as const
+
+export type SignalInput = { title: string; filter: string }
+
+/** A saved, shared TQL filter; selected signals narrow the Events page (AND). */
+export type Signal = SignalInput & { id: number; createdAt: string; updatedAt: string }
+
+export const signalsQuery = queryOptions({
+  queryKey: ['signals'],
+  queryFn: () => getJson<Signal[]>('/api/signals'),
+})
+
+export async function createSignal(signal: SignalInput): Promise<Signal> {
+  return (await (await send('POST', '/api/signals', signal)).json()) as Signal
+}
+
+export async function updateSignal(id: number, signal: SignalInput): Promise<Signal> {
+  return (await (await send('PUT', `/api/signals/${id}`, signal)).json()) as Signal
+}
+
+export async function deleteSignal(id: number): Promise<void> {
+  await send('DELETE', `/api/signals/${id}`)
+}
+
+/**
+ * Signals applied to a search: `ids` go to the server, which combines their filters; `key` changes whenever one of
+ * their filters does, so cached results and live streams restart.
+ */
+export type SelectedSignals = { ids: number[]; key: string }
+
+export const noSignals: SelectedSignals = { ids: [], key: '' }
 
 export const dashboardsQuery = queryOptions({
   queryKey: ['dashboards'],

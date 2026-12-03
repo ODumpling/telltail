@@ -540,6 +540,33 @@ namespace TellTail.Data.Migrations.Sqlite
                         });
                 });
 
+            modelBuilder.Entity("TellTail.Data.Signals.Signal", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Filter")
+                        .IsRequired()
+                        .HasMaxLength(4000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("Signals");
+                });
+
             modelBuilder.Entity("TellTail.Data.Users.TellTailUser", b =>
                 {
                     b.Property<string>("Id")

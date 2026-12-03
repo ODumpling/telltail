@@ -49,6 +49,7 @@ public sealed class AuditTests : IAsyncDisposable
         var token = "";
         var alertId = 0;
         var dashboardId = 0;
+        var signalId = 0;
         var channelId = 0;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
         const string NewPassword = "the reset password value";
@@ -114,6 +115,14 @@ public sealed class AuditTests : IAsyncDisposable
             ("PauseStorageMigration", AuditActions.StorageMigrationPause, () => Expect(HttpStatusCode.Conflict, admin.PostAsync("/api/admin/storage/migration/pause", null, Ct))),
             ("ResumeStorageMigration", AuditActions.StorageMigrationResume, () => Expect(HttpStatusCode.Conflict, admin.PostAsync("/api/admin/storage/migration/resume", null, Ct))),
             ("CutOverStorage", AuditActions.StorageCutOver, () => Expect(HttpStatusCode.Conflict, admin.PostAsync("/api/admin/storage/migration/cutover", null, Ct))),
+            ("CreateSignal", AuditActions.SignalCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
+                signalId = (await response.Content.ReadFromJsonAsync<SignalEndpoints.SignalDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateSignal", AuditActions.SignalUpdate, () => admin.PutAsJsonAsync($"/api/signals/{signalId}", new { title = "Errors", filter = "@Level >= 'Error'" }, Ct)),
+            ("DeleteSignal", AuditActions.SignalDelete, () => admin.DeleteAsync($"/api/signals/{signalId}", Ct)),
             ("DeleteAlertChannel", AuditActions.ChannelDelete, () => admin.DeleteAsync($"/api/alerts/channels/{channelId}", Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
@@ -139,6 +148,7 @@ public sealed class AuditTests : IAsyncDisposable
         var key = await db.ApiKeys.AsNoTracking().SingleAsync(Ct);
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });

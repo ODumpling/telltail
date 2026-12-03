@@ -50,11 +50,12 @@ public static class EventEndpoints
     /// Keyset paging: a full page carries <c>next</c>, an opaque cursor; pass it back as <c>after</c> (with the same
     /// filter and range) for the following page. Events ingested meanwhile never shift later pages.
     /// A malformed cursor is a 400 on <c>errors.after</c>. An invalid filter is a 400 whose <c>errors.filter</c> says what is wrong and whose <c>position</c>/<c>length</c>
-    /// (UTF-16 offsets into the filter) say where. <c>Query:*</c> limits apply (<see cref="QueryLimits"/>).
+    /// (UTF-16 offsets into the filter) say where. <c>signals</c> (ids, <c>1,4</c>) ANDs those saved filters with
+    /// <c>filter</c>; unknown ids are ignored. <c>Query:*</c> limits apply (<see cref="QueryLimits"/>).
     /// </summary>
     private static async Task<IResult> Search(
-        IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after,
-        IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+        IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after, string? signals,
+        SignalService signalService, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         if (limits.Value.CheckRange(from, to, time) is { } tooWide)
         {
@@ -66,6 +67,11 @@ public static class EventEndpoints
         {
             return TypedResults.ValidationProblem(
                 new Dictionary<string, string[]> { ["after"] = ["Invalid cursor; use the next value from a previous page."] });
+        }
+
+        if (!SignalService.TryParseIds(signals, out var signalIds))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] });
         }
 
         Predicate? predicate = null;
@@ -84,13 +90,19 @@ public static class EventEndpoints
             }
         }
 
+        var (combined, signalError) = await signalService.CombineAsync(signalIds, predicate, cancellationToken);
+        if (signalError is not null)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
+        }
+
         var search = new EventSearch
         {
             Limit = limits.Value.CapRows(limit ?? EventSearch.DefaultLimit),
             From = from,
             To = to,
             After = cursor,
-            Filter = predicate,
+            Filter = combined,
         };
         var events = await query.SearchAsync(search, cancellationToken);
         var next = events.Count == search.Limit ? EventCursor.From(events[^1]).ToString() : null;

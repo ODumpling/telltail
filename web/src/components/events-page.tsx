@@ -8,27 +8,56 @@ import { AggregateResults } from '@/components/aggregate-results'
 import { EventDetails } from '@/components/event-details'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
+import { SignalsSidebar } from '@/components/signals-sidebar'
 import { TimeRangePicker } from '@/components/time-range-picker'
-import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, queryErrorMessage, type LogEvent } from '@/lib/api'
+import {
+  aggregateQuery,
+  eventsInfiniteQuery,
+  InvalidFilterError,
+  isAggregateQuery,
+  queryErrorMessage,
+  signalsQuery,
+  type LogEvent,
+} from '@/lib/api'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { appendFilter } from '@/lib/property-filter'
+import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import type { TimeRange } from '@/lib/time-range'
 
 export function EventsPage() {
-  const { filter = '', event: openId, range: preset, from, to } = useSearch({ from: '/events' })
+  const { filter = '', signals: signalsParam, event: openId, range: preset, from, to } = useSearch({ from: '/events' })
   const range = useMemo<TimeRange>(
     () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
   )
   const navigate = useNavigate({ from: '/events' })
   const queryClient = useQueryClient()
+  // Selected signals (shared saved filters) AND with the filter, on the server, for searches, aggregates and live.
+  const [liveWanted, setLiveWanted] = useState(false)
+  // While live, re-read the shared signals now and then, so someone else's edit restarts the stream.
+  const signalList = useQuery({ ...signalsQuery, refetchInterval: liveWanted ? 30_000 : false })
+  const selectedIds = useMemo(() => signalIds(signalsParam), [signalsParam])
+  // A list that lacks a selected id may just be old (a link to a new signal): trust it only once refetched for these ids.
+  const unknownIds = Boolean(signalList.data) && selectedIds.some((id) => !signalList.data?.some((s) => s.id === id))
+  // A failed refetch keeps the ids as they are (the server skips unknown ones).
+  const [checked, setChecked] = useState<{ ids: string | undefined; ok: boolean }>()
+  const checkedNow = checked !== undefined && checked.ids === signalsParam
+  const { refetch: refetchSignals } = signalList
+  useEffect(() => {
+    if (unknownIds && !checkedNow)
+      void refetchSignals().then((result) => setChecked({ ids: signalsParam, ok: !result.isError }))
+  }, [unknownIds, checkedNow, signalsParam, refetchSignals])
+  const trustedList = unknownIds && !(checkedNow && checked.ok) ? undefined : signalList.data
+  const signals = useMemo(() => selectSignals(selectedIds, trustedList), [selectedIds, trustedList])
+  // Wait for the list so the first search already knows which ids still exist.
+  const signalsReady = selectedIds.length === 0 || (!signalList.isPending && (!unknownIds || checkedNow))
   // A `select ...` runs as an aggregate query (chart/table) instead of an event search.
   const aggregate = isAggregateQuery(filter)
-  const query = eventsInfiniteQuery({ filter, range })
+  const query = eventsInfiniteQuery({ filter, range, signals })
   const { data, error, isPending, isError, isFetching, hasNextPage, isFetchingNextPage, fetchNextPage } =
-    useInfiniteQuery({ ...query, enabled: !aggregate })
-  const selectQuery = aggregateQuery({ query: filter, range })
-  const results = useQuery({ ...selectQuery, enabled: aggregate })
+    useInfiniteQuery({ ...query, enabled: !aggregate && signalsReady })
+  const selectQuery = aggregateQuery({ query: filter, range, signals })
+  const results = useQuery({ ...selectQuery, enabled: aggregate && signalsReady })
   const history = useMemo(() => data?.pages.flatMap((page) => page.events) ?? [], [data])
   const activeError = aggregate ? results.error : error
   const filterError = activeError instanceof InvalidFilterError ? activeError : null
@@ -36,20 +65,27 @@ export function EventsPage() {
   // that runs to now. Changing the filter starts a new stream.
   const liveBlocked = aggregate ? 'aggregate' : filterError ? 'invalid' : to ? 'range' : null
   const liveFilter = filter.trim()
-  const [liveWanted, setLiveWanted] = useState(false)
   const [paused, setPaused] = useState(false)
-  const live = liveWanted && !liveBlocked
-  const feed = useLiveEvents(live, liveFilter, paused, () =>
-    // Subscribed: reload history now so nothing stored before the stream started is missed.
-    void queryClient.resetQueries({ queryKey: query.queryKey, exact: true }),
+  const live = liveWanted && !liveBlocked && signalsReady
+  const feed = useLiveEvents(
+    live,
+    liveFilter,
+    paused,
+    () =>
+      // Subscribed: reload history now so nothing stored before the stream started is missed.
+      void queryClient.resetQueries({ queryKey: query.queryKey, exact: true }),
+    signals,
   )
   const events = useMemo(() => (live ? mergeNewestFirst(feed.rows, history) : history), [live, feed.rows, history])
-  const narrowed = Boolean(filter || preset || from || to)
+  const filtered = Boolean(filter) || signals.ids.length > 0
+  const narrowed = Boolean(filtered || preset || from || to)
   const refreshing = aggregate ? results.isFetching : isFetching && !isFetchingNextPage
 
   // Back to the first page: refetching in place would re-run every loaded page.
-  const reload = () =>
+  const reload = () => {
+    void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
     void queryClient.resetQueries({ queryKey: aggregate ? selectQuery.queryKey : query.queryKey, exact: true })
+  }
 
   const applyFilter = (next: string) => {
     if (next.trim() === filter.trim()) reload()
@@ -58,8 +94,24 @@ export function EventsPage() {
 
   const applyRange = (next: TimeRange) =>
     void navigate({
-      search: (prev) => ({ filter: prev.filter, event: prev.event, range: next.range, from: next.from, to: next.to }),
+      search: (prev) => ({
+        filter: prev.filter,
+        signals: prev.signals,
+        event: prev.event,
+        range: next.range,
+        from: next.from,
+        to: next.to,
+      }),
     })
+
+  const toggleSignal = (id: number) =>
+    void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(toggleSignalId(signalIds(prev.signals), id)) }) })
+
+  // Drop ids with no signal (deleted, maybe by someone else) from the URL once the list says so.
+  const knownIds = trustedList ? formatSignalIds(signals.ids) : signalsParam
+  useEffect(() => {
+    if (knownIds !== signalsParam) void navigate({ search: (prev) => ({ ...prev, signals: knownIds }), replace: true })
+  }, [knownIds, signalsParam, navigate])
 
   const openEvent = (id: string | undefined) => void navigate({ search: (prev) => ({ ...prev, event: id }) })
 
@@ -84,7 +136,7 @@ export function EventsPage() {
           {live && (
             <LiveStatusLine
               status={feed.status}
-              filtered={Boolean(liveFilter)}
+              filtered={Boolean(liveFilter) || signals.ids.length > 0}
               paused={paused}
               waiting={feed.waiting}
               dropped={feed.dropped}
@@ -134,6 +186,13 @@ export function EventsPage() {
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
       <FilterForm key={filter} filter={filter} error={filterError} onApply={applyFilter} />
       <div className="flex min-h-0 flex-1 gap-4">
+        <SignalsSidebar
+          // Room for the list beside the details panel on narrower screens.
+          className={!aggregate && openId ? 'max-2xl:hidden' : undefined}
+          selected={selectedIds}
+          onToggle={toggleSignal}
+          currentFilter={aggregate ? '' : filter}
+        />
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {aggregate ? (
             results.isPending ? (
@@ -153,10 +212,8 @@ export function EventsPage() {
             </p>
           ) : events.length === 0 ? (
             <p className="text-sm text-muted-foreground">
-              {filter && (preset || from || to) ? (
-                'No events match this filter in this time range.'
-              ) : filter ? (
-                'No events match this filter.'
+              {filtered ? (
+                `No events match ${filter ? 'this filter' : 'the selected signals'}${filter && signals.ids.length > 0 ? ' and the selected signals' : ''}${preset || from || to ? ' in this time range' : ''}.`
               ) : narrowed ? (
                 'No events in this time range.'
               ) : (
