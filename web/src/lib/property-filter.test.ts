@@ -1,0 +1,41 @@
+import { describe, expect, it } from 'vitest'
+// Shared with the integration tests, which check that this TQL parses on the server and matches the event.
+import fixture from '../../../tests/fixtures/property-filters.json'
+import { appendFilter, propertyFilter, type FilterTarget } from '@/lib/property-filter'
+
+describe('propertyFilter', () => {
+  it.each(fixture.cases.map((c) => [JSON.stringify(c.target), c] as const))('%s', (_, c) => {
+    const target = c.target as FilterTarget
+    expect(propertyFilter(target, c.value, 'include')).toBe(c.include)
+    expect(propertyFilter(target, c.value, 'exclude')).toBe(c.exclude)
+  })
+
+  it('compares @EventType as a number', () => {
+    expect(propertyFilter({ builtIn: 'EventType' }, 3735928559, 'include')).toBe('@EventType = 3735928559')
+  })
+
+  it('skips keyword paths case-insensitively, but only in the first segment', () => {
+    expect(propertyFilter({ path: ['True'] }, 1, 'include')).toBeNull()
+    expect(propertyFilter({ path: ['Null'] }, 1, 'include')).toBeNull()
+    expect(propertyFilter({ path: ['Request', 'and'] }, 1, 'include')).toBe('Request.and = 1')
+  })
+
+  it('skips text TQL strings cannot hold', () => {
+    expect(propertyFilter({ path: ['Raw'] }, 'a\0b', 'include')).toBeNull()
+  })
+})
+
+describe('appendFilter', () => {
+  it.each(fixture.combined.map((c) => [c.filter, c.clause, c.expected] as const))(
+    '%j and %j',
+    (filter, clause, expected) => {
+      expect(appendFilter(filter, clause)).toBe(expected)
+    },
+  )
+
+  it('ignores or inside double-quoted strings and parentheses', () => {
+    expect(appendFilter(`"x or y"`, 'A = 1')).toBe(`"x or y" and A = 1`)
+    expect(appendFilter('(A = 1 or B = 2) and C = 3', 'D = 4')).toBe('(A = 1 or B = 2) and C = 3 and D = 4')
+    expect(appendFilter('@or = 1', 'D = 4')).toBe('@or = 1 and D = 4')
+  })
+})

@@ -15,6 +15,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Shared with the web tests: click-to-filter TQL generated there must parse and match here. -->
+    <None Include="..\fixtures\property-filters.json" Link="fixtures\property-filters.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\TellTail.Server\TellTail.Server.csproj" />
   </ItemGroup>
 

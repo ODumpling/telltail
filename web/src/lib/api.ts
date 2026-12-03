@@ -167,6 +167,14 @@ export const eventsInfiniteQuery = ({ filter = '', range = {} }: { filter?: stri
     gcTime: 0,
   })
 
+/** One event by id (hot or sealed); fails with {@link NotFoundError} when it isn't stored (or was deleted). */
+export const eventQuery = (id: string) =>
+  queryOptions({
+    queryKey: ['event', id],
+    queryFn: () => getJson<LogEvent>(`/api/events/${encodeURIComponent(id)}`),
+    staleTime: Infinity,
+  })
+
 export type ColumnType = 'time' | 'string' | 'number' | 'json'
 
 /** A result column: a `group by` key or an aggregate, named by its TQL text (`time(5m)`, `count(*)`). */
