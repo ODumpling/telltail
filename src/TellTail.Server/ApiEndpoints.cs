@@ -1,0 +1,20 @@
+using TellTail.Core;
+
+namespace TellTail.Server;
+
+public static class ApiEndpoints
+{
+    public const string Prefix = "/api";
+
+    private static readonly BuildInfo Build = BuildInfo.FromAssembly(typeof(ApiEndpoints).Assembly);
+
+    public static WebApplication MapApi(this WebApplication app)
+    {
+        var api = app.MapGroup(Prefix);
+
+        api.MapGet("/version", () => TypedResults.Ok(Build))
+            .WithName("GetVersion");
+
+        return app;
+    }
+}
