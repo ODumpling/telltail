@@ -78,30 +78,39 @@ export function ApiKeysPage() {
 }
 
 function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismiss: () => void }) {
-  const [copied, setCopied] = useState(false)
+  const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
   return (
     <div role="status" className="flex flex-col gap-3 rounded-md border border-primary/40 bg-primary/5 p-4">
       <p className="text-sm">
         Key <span className="font-medium">{created.apiKey.title}</span> created. Copy it now; it won’t be shown again.
       </p>
-      <div className="flex items-center gap-2">
-        <code data-testid="new-api-key" className="min-w-0 flex-1 truncate rounded bg-muted px-2 py-1.5 font-mono text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <code
+          data-testid="new-api-key"
+          className="min-w-0 flex-1 rounded bg-muted px-2 py-1.5 font-mono text-sm break-all select-all"
+        >
           {created.token}
         </code>
         <Button
           variant="outline"
           size="sm"
           onClick={() => {
-            void navigator.clipboard.writeText(created.token).then(() => setCopied(true))
+            // The clipboard API is missing on plain-HTTP origins other than localhost.
+            if (!navigator.clipboard) return setCopy('failed')
+            navigator.clipboard.writeText(created.token).then(
+              () => setCopy('copied'),
+              () => setCopy('failed'),
+            )
           }}
         >
-          {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-          {copied ? 'Copied' : 'Copy'}
+          {copy === 'copied' ? <Check aria-hidden /> : <Copy aria-hidden />}
+          {copy === 'copied' ? 'Copied' : 'Copy'}
         </Button>
         <Button variant="ghost" size="sm" onClick={onDismiss}>
           Done
         </Button>
       </div>
+      {copy === 'failed' && <p className="text-sm text-destructive">Couldn’t copy. Select the key and copy it manually.</p>}
     </div>
   )
 }
@@ -255,7 +264,7 @@ function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
         <Button type="submit" disabled={create.isPending}>
           {create.isPending ? 'Creating…' : 'Create key'}
         </Button>
-        <Button type="button" variant="ghost" onClick={onCancel}>
+        <Button type="button" variant="ghost" onClick={onCancel} disabled={create.isPending}>
           Cancel
         </Button>
       </div>

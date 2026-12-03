@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Design;
 
@@ -8,7 +9,8 @@ public sealed class SqliteMetadataDbContext(DbContextOptions<SqliteMetadataDbCon
 {
     public const string FileName = "telltail.db";
 
-    public static string ConnectionString(string dataPath) => $"Data Source={Path.Combine(dataPath, FileName)}";
+    public static string ConnectionString(string dataPath) =>
+        new SqliteConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ToString();
 }
 
 /// <summary>Lets <c>dotnet ef migrations add</c> build the SQLite context without the server.</summary>

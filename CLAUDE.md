@@ -23,7 +23,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Web deps: `pnpm -C web install` (pnpm only)
 - Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail` (non-root, data dir via `Storage__DataPath=/data`; CI builds + smoke-tests, no push)
-- New SQLite migration: `dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context SqliteMetadataDbContext --output-dir Migrations/Sqlite --namespace TellTail.Data.Migrations.Sqlite`
+- New SQLite migration: `dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context SqliteMetadataDbContext --output-dir Migrations/Sqlite`
 
 ## Config
 

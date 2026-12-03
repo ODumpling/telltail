@@ -99,6 +99,25 @@ describe('Settings > API keys', () => {
     expect(screen.queryByTestId('new-api-key')).not.toBeInTheDocument()
   })
 
+  it('asks to copy manually when the clipboard is unavailable', async () => {
+    const user = userEvent.setup()
+    stubApi({
+      'GET /api/apikeys': () => Response.json([]),
+      'POST /api/apikeys': () => Response.json({ apiKey: apiKey({}), token: 'tt_plain-http' }, { status: 201 }),
+    })
+    vi.stubGlobal('navigator', { ...navigator, clipboard: undefined })
+
+    renderApp('/settings/api-keys')
+    await user.click(await screen.findByRole('button', { name: 'Create key' }))
+    const form = screen.getByRole('form', { name: 'Create API key' })
+    await user.type(within(form).getByLabelText('Title'), 'x')
+    await user.click(within(form).getByRole('button', { name: 'Create key' }))
+    await user.click(await screen.findByRole('button', { name: 'Copy' }))
+
+    expect(screen.getByText(/Select the key and copy it manually/)).toBeInTheDocument()
+    expect(screen.getByTestId('new-api-key')).toHaveTextContent('tt_plain-http')
+  })
+
   it('validates the form and shows server field errors', async () => {
     const user = userEvent.setup()
     const fetchMock = stubApi({
@@ -154,6 +173,10 @@ describe('Settings > API keys', () => {
 describe('parseProperties', () => {
   it('parses name=value lines, keeping = in values and skipping blank lines', () => {
     expect(parseProperties('a=1\n\n b = x=y \n')).toEqual({ a: '1', b: 'x=y' })
+  })
+
+  it('keeps a property named __proto__', () => {
+    expect(Object.keys(parseProperties('__proto__=x') as object)).toEqual(['__proto__'])
   })
 
   it('rejects a line without a name', () => {
