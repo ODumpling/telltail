@@ -265,9 +265,23 @@ public sealed class TailHub(
 {
     public const string Path = "/hubs/tail";
 
+    public override Task OnConnectedAsync()
+    {
+        Context.Items[typeof(SignInCheck)] = new SignInCheck { At = time.GetTimestamp() };
+        return base.OnConnectedAsync();
+    }
+
     public async IAsyncEnumerable<LiveTailBatch> Tail(
         string? filter, int[]? signals, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        // A new stream on an open connection (a new filter) keeps the connection's re-check clock.
+        var check = (SignInCheck)Context.Items[typeof(SignInCheck)]!;
+        if (!await SignInHoldsAsync(check))
+        {
+            Context.Abort();
+            yield break;
+        }
+
         var predicate = await CompileFilterAsync(filter, signals ?? [], cancellationToken);
         LiveTailSubscription subscription;
         try
@@ -282,26 +296,15 @@ public sealed class TailHub(
         using (subscription)
         {
             yield return LiveTailBatch.Empty;
-            var interval = options.Value.RecheckInterval;
-            var checkedAt = time.GetTimestamp();
             while (true)
             {
                 // Wait no longer than the next re-check is due, so it runs even while nothing matches (nothing to send).
-                var due = interval - time.GetElapsedTime(checkedAt);
+                var due = options.Value.RecheckInterval - time.GetElapsedTime(Volatile.Read(ref check.At));
                 var batch = await ReadAsync(subscription, Math.Clamp(due.Ticks, MinRecheckWait.Ticks, MaxRecheckWait.Ticks), cancellationToken);
-
-                // The cookie was checked when the connection opened; re-check now and then so a disabled or deleted
-                // user, one whose sessions were ended, or one who lost the Viewer role, stops receiving events.
-                // (Expiry: CloseOnAuthenticationExpiration.)
-                if (time.GetElapsedTime(checkedAt) >= interval)
+                if (!await SignInHoldsAsync(check))
                 {
-                    if (!await IsStillViewerAsync(Context.User))
-                    {
-                        Context.Abort();
-                        yield break;
-                    }
-
-                    checkedAt = time.GetTimestamp();
+                    Context.Abort();
+                    yield break;
                 }
 
                 if (batch is not null)
@@ -310,6 +313,31 @@ public sealed class TailHub(
                 }
             }
         }
+    }
+
+    // When this connection's sign-in was last checked; shared by its streams.
+    private sealed class SignInCheck
+    {
+        public long At;
+    }
+
+    // The cookie was checked when the connection opened; re-check once RecheckInterval has passed so a disabled or
+    // deleted user, one whose sessions were ended, or one who lost the Viewer role, stops receiving events. (Expiry:
+    // CloseOnAuthenticationExpiration.)
+    private async Task<bool> SignInHoldsAsync(SignInCheck check)
+    {
+        if (time.GetElapsedTime(Volatile.Read(ref check.At)) < options.Value.RecheckInterval)
+        {
+            return true;
+        }
+
+        if (!await IsStillViewerAsync(Context.User))
+        {
+            return false;
+        }
+
+        Volatile.Write(ref check.At, time.GetTimestamp());
+        return true;
     }
 
     // Shortest wait between re-checks while nothing is sent (with RecheckInterval zero, which re-checks before every
