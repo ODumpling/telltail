@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { PlaceholderPage } from '@/components/placeholder-page'
+import { AlertsPage } from '@/components/alerts-page'
 
 export const Route = createFileRoute('/alerts')({
-  component: () => <PlaceholderPage title="Alerts" description="Rules that notify when conditions are met." />,
+  component: AlertsPage,
 })

@@ -460,3 +460,90 @@ export const traceQuery = (traceId: string) =>
     queryKey: ['traces', traceId.toLowerCase()],
     queryFn: () => getJson<Trace>(`/api/traces/${encodeURIComponent(traceId)}`),
   })
+
+export type AlertOperator = '>' | '>=' | '<' | '<='
+
+export const alertOperators: readonly AlertOperator[] = ['>', '>=', '<', '<=']
+
+/**
+ * A rule as saved. `query` is a TQL filter (matching events are counted) or a `select` with one aggregate and no
+ * `group by`. Durations are a number and a unit: `30s`, `5m`, `2h`, `1d`.
+ */
+export type AlertRuleInput = {
+  title: string
+  query: string
+  operator: AlertOperator
+  threshold: number
+  window: string
+  interval: string
+  suppressFor: string
+  muted: boolean
+  webhookUrl: string | null
+  webhookSecret: string | null
+}
+
+export type AlertState = {
+  status: 'ok' | 'firing'
+  lastEvaluatedAt: string | null
+  lastValue: number | null
+  /** Why the last evaluation failed. */
+  lastError: string | null
+  firingSince: string | null
+  lastNotifiedAt: string | null
+  /** Why the last notification failed. */
+  notificationError: string | null
+}
+
+/** `webhookUrl` and `webhookSecret` are null for Viewers; `hasWebhook` says whether one is set. */
+export type AlertRule = AlertRuleInput & {
+  id: number
+  hasWebhook: boolean
+  state: AlertState
+  createdAt: string
+  updatedAt: string
+}
+
+export type AlertHistoryEntry = {
+  id: number
+  at: string
+  kind: 'fired' | 'reminder' | 'resolved' | 'error' | 'test'
+  value: number | null
+  delivery: 'none' | 'sent' | 'failed' | 'muted' | 'suppressed'
+  detail: string | null
+}
+
+/** Rules with their state; refreshed often so status changes show up. */
+export const alertsQuery = queryOptions({
+  queryKey: ['alerts'],
+  queryFn: () => getJson<AlertRule[]>('/api/alerts'),
+  refetchInterval: 10_000,
+})
+
+/** Newest first. */
+export const alertHistoryQuery = (id: number) =>
+  queryOptions({
+    queryKey: ['alerts', id, 'history'],
+    queryFn: () => getJson<AlertHistoryEntry[]>(`/api/alerts/${id}/history`),
+    refetchInterval: 10_000,
+  })
+
+export async function createAlert(rule: AlertRuleInput): Promise<AlertRule> {
+  return (await (await send('POST', '/api/alerts', rule)).json()) as AlertRule
+}
+
+export async function updateAlert(id: number, rule: AlertRuleInput): Promise<AlertRule> {
+  return (await (await send('PUT', `/api/alerts/${id}`, rule)).json()) as AlertRule
+}
+
+export async function setAlertMuted(id: number, muted: boolean): Promise<AlertRule> {
+  return (await (await send('PUT', `/api/alerts/${id}/muted`, { muted })).json()) as AlertRule
+}
+
+export async function deleteAlert(id: number): Promise<void> {
+  await send('DELETE', `/api/alerts/${id}`)
+}
+
+/** Sends a test notification with the saved settings; resolves to the history entry (check `delivery`). */
+export async function testAlert(id: number): Promise<AlertHistoryEntry> {
+  return (await (await send('POST', `/api/alerts/${id}/test`)).json()) as AlertHistoryEntry
+}

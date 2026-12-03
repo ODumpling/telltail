@@ -50,6 +50,14 @@ public sealed class RoleTests : IAsyncDisposable
         { "GET", "/api/retention", 401, 403, 403, 200 },
         { "PUT", "/api/retention", 401, 403, 403, 200 },
         { "POST", "/api/retention/run", 401, 403, 403, 200 },
+        { "GET", "/api/alerts", 401, 200, 200, 200 },
+        { "GET", "/api/alerts/999", 401, 404, 404, 404 },
+        { "GET", "/api/alerts/999/history", 401, 404, 404, 404 },
+        { "POST", "/api/alerts", 401, 403, 201, 201 },
+        { "PUT", "/api/alerts/999", 401, 403, 404, 404 },
+        { "PUT", "/api/alerts/999/muted", 401, 403, 404, 404 },
+        { "POST", "/api/alerts/999/test", 401, 403, 404, 404 },
+        { "DELETE", "/api/alerts/999", 401, 403, 404, 404 },
     };
 
     [Theory]
@@ -77,6 +85,9 @@ public sealed class RoleTests : IAsyncDisposable
                     "/api/retention" => new { eventsDays = 30 },
                     "/api/retention/run" => new { },
                     "/api/query" => new { query = "select count(*)" },
+                    "/api/alerts" or "/api/alerts/999" => new { title = "t", query = "", @operator = ">", threshold = 1, window = "5m", interval = "1m", suppressFor = "0s" },
+                    "/api/alerts/999/muted" => new { muted = true },
+                    "/api/alerts/999/test" => new { },
                     _ => new { role = "Viewer" },
                 });
             }
