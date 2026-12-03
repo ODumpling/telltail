@@ -122,10 +122,11 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     expect(within(form).getByLabelText('Host')).toHaveAttribute('aria-invalid', 'true')
   })
 
-  it('shows live progress with rate and time left, and pauses and resumes', async () => {
+  it('shows live progress with rate and time left, and pauses (after the segment in progress) and resumes', async () => {
     const progress = { segmentsDone: 3, segmentsTotal: 8, rowsDone: 30_000, rowsTotal: 80_000, rowsPerSecond: 2_500, etaSeconds: 20, current: 'segments/events/x.parquet' }
     const calls = stub([
       migration({ phase: 'copying', target, progress }),
+      migration({ phase: 'pausing', target, progress }),
       migration({ phase: 'paused', target, progress: { ...progress, rowsPerSecond: null, etaSeconds: null } }),
     ])
     const user = userEvent.setup()
@@ -143,7 +144,9 @@ describe('Settings > Storage > Move to ClickHouse', () => {
 
     await user.click(screen.getByRole('button', { name: 'Pause' }))
     expect(posted(calls, '/api/admin/storage/migration/pause')).toHaveLength(1)
-    expect(await screen.findByText('Paused')).toBeInTheDocument()
+    expect(await screen.findByText('Pausing after the segment being copied…')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Pause|Resume/ })).not.toBeInTheDocument()
+    expect(await screen.findByText('Paused', undefined, { timeout: 3000 })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Resume' }))
     expect(posted(calls, '/api/admin/storage/migration/resume')).toHaveLength(1)

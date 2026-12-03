@@ -19,7 +19,12 @@ public enum EventMigrationPhase
 /// <param name="Path">Relative to the data folder, as in the segment catalog.</param>
 /// <param name="Rows">Rows in the segment file.</param>
 /// <param name="Inserted">Rows the copy added (the others were already there: dual-written or copied before a crash).</param>
-public sealed record SegmentCheckpoint(string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt);
+/// <param name="Days">The file's rows per UTC day, so the cutover's per-day check needn't read it again (<c>null</c> in older checkpoints).</param>
+public sealed record SegmentCheckpoint(
+    string Signal, string Path, long Rows, long Inserted, DateTimeOffset CopiedAt, IReadOnlyList<SegmentDay>? Days = null);
+
+/// <summary>Rows of one segment file on one UTC day; <paramref name="Unique"/> counts distinct row keys.</summary>
+public sealed record SegmentDay(DateOnly Day, long Rows, long Unique);
 
 /// <summary>
 /// The migration's persisted state, <c>&lt;data&gt;/migration/clickhouse.json</c>: target, phase and per-segment

@@ -37,7 +37,7 @@ public static partial class StorageMigrationEndpoints
         return TypedResults.Ok(new MigrationStatusDto(true, null, provider, await migration.GetStatusAsync(cancellationToken)));
     }
 
-    // The message (shown to the admin) quotes the server's error; the audit log gets no text from the target.
+    // The message (shown to the admin) is worded by StorageMigration.ProbeAsync, never quoted from the target; the audit log gets the outcome only.
     private static async Task<IResult> Test(
         ConnectionRequest request, [FromServices] StorageMigration? migration, IAuditLog audit, CancellationToken cancellationToken)
     {
@@ -81,16 +81,36 @@ public static partial class StorageMigrationEndpoints
     private static Task<IResult> CutOver([FromServices] StorageMigration? migration, IAuditLog audit) =>
         RunAsync(AuditActions.StorageCutOver, null, migration, audit, "Verified and switched to ClickHouse; reads move at the next restart", m => m.CutOverAsync());
 
-    private static async Task<IResult> RunAsync(
+    // Shutdown waits for the change and its audit entry.
+    private static Task<IResult> RunAsync(
+        string action, string? targetName, StorageMigration? migration, IAuditLog audit, string success, Func<StorageMigration, Task<MigrationRefusal?>> operation) =>
+        migration is null
+            ? ReportAsync(action, targetName, migration, audit, success, operation)
+            : migration.RequestAsync(() => ReportAsync(action, targetName, migration, audit, success, operation));
+
+    private static async Task<IResult> ReportAsync(
         string action, string? targetName, StorageMigration? migration, IAuditLog audit, string success, Func<StorageMigration, Task<MigrationRefusal?>> operation)
     {
         targetName ??= migration?.TargetName;
-        var refusal = migration is null
-            ? new MigrationRefusal(StatusCodes.Status409Conflict, "Events are already stored in ClickHouse; there is nothing to migrate.")
-            : await operation(migration);
-        // Connection and copy errors quote ClickHouse; the audit log keeps only refusals worded here.
+        MigrationRefusal? refusal;
+        try
+        {
+            refusal = migration is null
+                ? new MigrationRefusal(StatusCodes.Status409Conflict, "Events are already stored in ClickHouse; there is nothing to migrate.")
+                : await operation(migration);
+        }
+        catch (Exception e)
+        {
+            // Unexpected, or the admin went away: audited, then the usual 500 (logged by the host).
+            await audit.RecordAsync(
+                action, Target(targetName), e is OperationCanceledException ? "Interrupted: the request was cancelled" : "Failed unexpectedly; see the server log",
+                AuditOutcome.Failure, cancellationToken: CancellationToken.None);
+            throw;
+        }
+
+        // Conflicts and shutdown are the migration's own refusals; other messages describe connection and copy errors, kept out of the audit log.
         var details = refusal is null ? success
-            : refusal.Status == StatusCodes.Status409Conflict ? refusal.Message
+            : refusal.Status is StatusCodes.Status409Conflict or StatusCodes.Status503ServiceUnavailable ? refusal.Message
             : "Couldn't reach ClickHouse, or the copy failed; see the server log";
         await audit.RecordAsync(
             action, Target(targetName), details, refusal is null ? AuditOutcome.Success : AuditOutcome.Failure, cancellationToken: CancellationToken.None);

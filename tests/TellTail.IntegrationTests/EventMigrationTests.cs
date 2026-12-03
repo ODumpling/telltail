@@ -198,6 +198,74 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
     }
 
     [Fact]
+    public async Task A_copy_cut_off_mid_segment_is_stopped_in_ClickHouse_before_the_segment_is_redone()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            await PostAsync(server, $$"""[{ "timestamp": "{{T0:O}}", "message": "a" }, { "timestamp": "{{T0:O}}", "message": "b" }]""");
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        }
+
+        // The first attempt's inserts (tagged by their log comment) take 3 s per block before writing it.
+        await ClickHouseSchema.MigrateAsync(new ClickHouseOptions { ConnectionString = connection }, Ct);
+        await ch.ExecuteNonQueryAsync(
+            "ALTER TABLE events ADD COLUMN slow UInt8 DEFAULT if(getSetting('log_comment') = 'first attempt', sleepEachRow(1.5), 0)", null, null, Ct);
+
+        // Shutdown (or a client timeout) cuts the copy off while it moves the staged rows; ClickHouse goes on with it.
+        using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        using (var first = await ClickHouseMigration.OpenAsync(_dataPath, connection + ";set_log_comment=first attempt", Ct))
+        {
+            var copy = first.BackfillAsync(cancellationToken: cancel.Token);
+            await WaitUntilAsync(ch, "SELECT count() FROM system.processes WHERE startsWith(query, 'INSERT INTO events') AND Settings['log_comment'] = 'first attempt'", 1);
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => copy);
+        }
+
+        // Resumed at once (the restart): the redo stops that insert first, else both would store the rows.
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            Assert.Equal(1, await migration.BackfillAsync(cancellationToken: Ct));
+            await WaitUntilAsync(ch, "SELECT count() FROM system.processes WHERE Settings['log_comment'] = 'first attempt'", 0);
+            Assert.Equal((2L, 2L), await Counts(ch, "SELECT count(), uniqExact(id) FROM events") is [var rows, var ids] ? (rows, ids) : default);
+
+            using var store = DuckDbEventStore.Open(_dataPath);
+            var day = Assert.Single(await migration.CutOverAsync(store, cancellationToken: Ct));
+            Assert.Equal((2L, 2L, 0L), (day.Embedded, day.ClickHouse, day.Duplicates));
+        }
+    }
+
+    [Fact]
+    public async Task Checkpoints_from_before_per_day_counts_get_them_before_the_cutover_holds_ingest()
+    {
+        var connection = clickHouse.ConnectionString("m" + Guid.NewGuid().ToString("N"));
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            await PostAsync(server, $$"""[{ "timestamp": "{{T0:O}}", "message": "a" }, { "timestamp": "{{T0.AddDays(1):O}}", "message": "b" }]""");
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        {
+            await migration.BackfillAsync(cancellationToken: Ct);
+        }
+
+        var old = EventMigrationState.Read(_dataPath)!;
+        (old with { Copied = old.Copied.ToDictionary(c => c.Key, c => c.Value with { Days = null }) }).Write(_dataPath);
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var baseline = await migration.PrepareCutOverAsync([.. old.Copied.Keys], cancellationToken: Ct);
+            var days = Assert.Single(EventMigrationState.Read(_dataPath)!.Copied.Values).Days!;
+            Assert.Equal([(DateOnly.FromDateTime(T0.UtcDateTime), 1L), (DateOnly.FromDateTime(T0.UtcDateTime).AddDays(1), 1L)], days.Select(d => (d.Day, d.Rows)));
+            Assert.All(await migration.CutOverAsync(store, cancellationToken: Ct, baseline: baseline), d => Assert.Equal((1L, 1L), (d.Embedded, d.ClickHouse)));
+        }
+    }
+
+    [Fact]
     public async Task Refuses_a_target_with_data_and_bad_arguments()
     {
         var database = "m" + Guid.NewGuid().ToString("N");
@@ -261,6 +329,14 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
         using var reader = await client.ExecuteReaderAsync(sql, null, null, Ct);
         Assert.True(await reader.ReadAsync(Ct));
         return [.. Enumerable.Range(0, reader.FieldCount).Select(i => Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture))];
+    }
+
+    private static async Task WaitUntilAsync(ClickHouseClient client, string count, long expected)
+    {
+        for (var deadline = DateTime.UtcNow.AddSeconds(30); await Count(client, count) != expected; await Task.Delay(50, Ct))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"Still not {expected}: {count}");
+        }
     }
 
     private sealed class CancelOnReport(CancellationTokenSource cancel) : IProgress<EventMigrationProgress>

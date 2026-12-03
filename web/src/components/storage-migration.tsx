@@ -16,7 +16,7 @@ import {
 } from '@/lib/api'
 import { formatCount, formatDuration } from '@/lib/format'
 
-const busyPhases = new Set(['copying', 'cuttingOver'])
+const busyPhases = new Set(['copying', 'pausing', 'cuttingOver'])
 
 /** Settings › Storage: move events and spans from the embedded store to ClickHouse (Admins). */
 export function StorageMigrationSection() {
@@ -254,6 +254,7 @@ function ConnectForm() {
 const phaseLabels: Record<MigrationStatus['phase'], string> = {
   none: '',
   copying: 'Copying segments',
+  pausing: 'Pausing after the segment being copied…',
   paused: 'Paused',
   stopped: 'Stopped',
   failed: 'Copying failed',
