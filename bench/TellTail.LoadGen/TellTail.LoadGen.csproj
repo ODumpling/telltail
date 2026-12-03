@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\TellTail.Ingest\TellTail.Ingest.csproj" />
+    <Compile Include="..\Shared\SampleData.cs" Link="SampleData.cs" />
+  </ItemGroup>
+
+</Project>

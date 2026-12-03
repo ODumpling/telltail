@@ -25,6 +25,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Dev (server + web): `dotnet run --project src/TellTail.AppHost`
 - Build: `dotnet build` · `pnpm -C web build` (outputs to `src/TellTail.Server/wwwroot`, gitignored). `-c Release` builds the web app too (skip: `-p:SkipWebBuild=true`)
 - Test: `dotnet test` · `pnpm -C web test`
+- Bench (outside `dotnet test` and release builds): `dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job short`; load generator `bench/TellTail.LoadGen`; manual workflow `bench.yml`; numbers + how to rerun in `bench/BASELINE.md`
 - Lint / typecheck: `pnpm -C web lint` · `pnpm -C web typecheck` (.NET: warnings are errors)
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Web deps: `pnpm -C web install` (pnpm only)
