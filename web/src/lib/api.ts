@@ -136,6 +136,7 @@ export const shouldRetry = (failures: number, error: Error) =>
   !(error instanceof UnauthorizedError) &&
   !(error instanceof ForbiddenError) &&
   !(error instanceof NotFoundError) &&
+  !(error instanceof TracesUnsupportedError) &&
   failures < 3
 
 type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number; length?: number }
@@ -496,6 +497,58 @@ export type Span = {
 
 /** Spans ordered by start; `truncated` when the trace has more spans than the server returns. */
 export type Trace = { traceId: string; spans: Span[]; truncated: boolean }
+
+/** One trace in the list: root = the parentless span (else the earliest); duration = earliest start to latest end. */
+export type TraceSummary = {
+  traceId: string
+  start: string
+  durationNs: number
+  rootName: string
+  rootService: string | null
+  spanCount: number
+  errorCount: number
+  hasRoot: boolean
+}
+
+export type TraceSort = 'start' | 'duration'
+
+/** `truncated` when more traces matched than the server returned. */
+export type TraceList = { traces: TraceSummary[]; truncated: boolean; from?: string; to?: string }
+
+/** The storage backend can't list traces (501). */
+export class TracesUnsupportedError extends Error {}
+
+/** Server default page size (`TraceSearch.DefaultLimit`). */
+export const traceListLimit = 100
+
+/**
+ * Traces with a span matching the TQL `filter` (span built-ins) in the time range, newest or longest first.
+ * A relative range is resolved when it runs; reset it to rerun.
+ */
+export const tracesQuery = ({ filter = '', range = {}, sort = 'start' }: { filter?: string; range?: TimeRange; sort?: TraceSort }) =>
+  queryOptions({
+    queryKey: ['traces', 'list', { filter, sort, ...range }],
+    queryFn: async (): Promise<TraceList> => {
+      const bounds = resolveTimeRange(range)
+      const params = new URLSearchParams({ limit: String(traceListLimit), sort })
+      if (filter) params.set('filter', filter)
+      if (bounds.from) params.set('from', bounds.from)
+      if (bounds.to) params.set('to', bounds.to)
+      const response = await fetch(`/api/traces?${params}`, { headers: { Accept: 'application/json' } })
+      if (response.status === 401) throw new UnauthorizedError('/api/traces failed: 401')
+      if (response.status === 403) throw new ForbiddenError('/api/traces failed: 403')
+      if (response.status === 501) throw new TracesUnsupportedError('/api/traces failed: 501')
+      if (response.status === 400) {
+        const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
+        const message = problem?.errors?.filter?.[0]
+        if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+      }
+      if (!response.ok) throw new Error(`/api/traces failed: ${response.status}`)
+      return { ...((await response.json()) as TraceList), ...bounds }
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
 
 export const isTraceId = (value: string) => /^[0-9a-f]{32}$/i.test(value)
 

@@ -6,7 +6,7 @@ import { EditorState, StateEffect, StateField, type ChangeSpec } from '@codemirr
 import { Decoration, EditorView, keymap, placeholder as placeholderText, type DecorationSet } from '@codemirror/view'
 import { useQuery } from '@tanstack/react-query'
 import { propertiesQuery } from '@/lib/api'
-import { tqlCompletions, tqlHighlightStyle, tqlLanguage } from '@/lib/tql'
+import { builtIns, spanBuiltIns, tqlCompletions, tqlHighlightStyle, tqlLanguage } from '@/lib/tql'
 
 /** Where a parse error is, in UTF-16 offsets (the server's `position`/`length`). */
 export type QueryError = { position: number; length: number }
@@ -75,6 +75,7 @@ export function QueryEditor({
   label,
   placeholder,
   describedBy,
+  target = 'events',
 }: {
   value: string
   onChange: (text: string) => void
@@ -83,10 +84,13 @@ export function QueryEditor({
   label: string
   placeholder?: string
   describedBy?: string
+  /** `spans`: span built-ins, no event property catalog (it samples events). */
+  target?: 'events' | 'spans'
 }) {
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
-  const { data: catalog } = useQuery(propertiesQuery)
+  const { data: eventCatalog } = useQuery({ ...propertiesQuery, enabled: target === 'events' })
+  const catalog = target === 'events' ? eventCatalog : undefined
   // Read by the long-lived editor extensions, so they always see the latest values.
   const latest = useRef({ catalog, onChange, onSubmit })
   useEffect(() => {
@@ -108,7 +112,7 @@ export function QueryEditor({
           syntaxHighlighting(tqlHighlightStyle),
           // Nothing is preselected, so Enter runs the text as typed; after arrowing to a suggestion, Enter accepts it
           // (the completion keymap takes precedence over Enter-to-run below).
-          autocompletion({ override: [tqlCompletions(() => latest.current.catalog)], icons: false, selectOnOpen: false }),
+          autocompletion({ override: [tqlCompletions(() => latest.current.catalog, target === 'spans' ? spanBuiltIns : builtIns)], icons: false, selectOnOpen: false }),
           keymap.of([
             ...closeBracketsKeymap,
             { key: 'Enter', run: (v) => (latest.current.onSubmit(v.state.doc.toString()), true) },

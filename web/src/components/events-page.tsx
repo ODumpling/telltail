@@ -231,14 +231,19 @@ function LiveStatusLine({
   )
 }
 
-function FilterForm({
+/** TQL filter box + Apply; the server's error shows below and is underlined in the editor. */
+export function FilterForm({
   filter,
   error,
   onApply,
+  placeholder = "@Level >= 'Warning' and 'timeout', or select count(*) group by time(5m)",
+  target,
 }: {
   filter: string
   error: InvalidFilterError | null
   onApply: (filter: string) => void
+  placeholder?: string
+  target?: 'events' | 'spans'
 }) {
   const [draft, setDraft] = useState(filter)
   const errorId = useId()
@@ -255,7 +260,8 @@ function FilterForm({
       <div className="flex gap-2">
         <QueryEditor
           label="Filter"
-          placeholder="@Level >= 'Warning' and 'timeout', or select count(*) group by time(5m)"
+          placeholder={placeholder}
+          target={target}
           value={filter}
           onChange={setDraft}
           onSubmit={onApply}

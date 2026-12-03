@@ -1,6 +1,9 @@
 using System.Text.Json;
 using DuckDB.NET.Data;
+using TellTail.Core.Events;
 using TellTail.Core.Traces;
+using TellTail.Query;
+using TellTail.Query.Sql;
 
 namespace TellTail.Storage.Embedded;
 
@@ -194,5 +197,93 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         }
 
         return spans;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// First the ids of traces with a matching span in range (hot spans plus the span segments that overlap the range),
+    /// then those traces' spans from hot and every span segment (row-group stats prune by trace id), so a trace that
+    /// straddles the range or a seal is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once.
+    /// </remarks>
+    public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
+    {
+        using var lease = _reaper.Enter();
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        var segments = await ListSegmentsToSearchAsync(
+            connection, new EventSearch { From = search.From, To = search.To }, cancellationToken, SpanSignal.Catalog);
+        var allSegments = search.From is null && search.To is null
+            ? segments
+            : await ListSegmentsToSearchAsync(connection, new EventSearch(), cancellationToken, SpanSignal.Catalog);
+        string Source(string columns, List<(string Path, DateTimeOffset MaxTimestamp)> files) => files.Count == 0
+            ? $"SELECT {columns} FROM spans"
+            : $"SELECT {columns} FROM spans UNION ALL SELECT {columns} FROM read_parquet([{string.Join(", ", files.Select(f => Literal(FullPath(f.Path))))}])";
+
+        var conditions = new List<string>(3);
+        if (search.From is not null)
+        {
+            conditions.Add("start >= $from");
+        }
+
+        if (search.To is not null)
+        {
+            conditions.Add("start < $to");
+        }
+
+        var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance, target: TqlTarget.Spans);
+        if (tql is not null)
+        {
+            conditions.Add(tql.Sql);
+        }
+
+        var order = search.Sort == TraceSort.Duration ? "duration_ns DESC, trace_id" : "start DESC, trace_id DESC";
+        await using var command = connection.CreateCommand();
+        // The root is the parentless span, else the earliest: arg_min over (has parent, start). One struct so a root
+        // without a service doesn't take a child's (arg_min skips null args).
+        command.CommandText =
+            $"""
+            WITH matched AS (
+                SELECT DISTINCT trace_id FROM ({Source(SpanColumns, segments)})
+                {(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}
+            )
+            SELECT trace_id, start, duration_ns, root.name, root.service, spans, errors, has_root FROM (
+                SELECT trace_id,
+                       min(start) AS start,
+                       max(epoch_us(start) * 1000 + duration_ns) - min(epoch_us(start)) * 1000 AS duration_ns,
+                       arg_min(struct_pack(name := name, service := service), (parent_span_id IS NOT NULL, start)) AS root,
+                       count(DISTINCT span_id) AS spans,
+                       count(DISTINCT span_id) FILTER (WHERE status = 'Error') AS errors,
+                       bool_or(parent_span_id IS NULL) AS has_root
+                FROM ({Source("trace_id, span_id, parent_span_id, name, service, start, duration_ns, status", allSegments)})
+                WHERE trace_id IN (SELECT trace_id FROM matched)
+                GROUP BY trace_id
+            )
+            ORDER BY {order}
+            LIMIT $limit
+            """;
+        command.Parameters.Add(new DuckDBParameter("limit", search.Limit));
+        AddTimeParameters(command, search.From, search.To);
+        foreach (var parameter in tql?.Parameters ?? [])
+        {
+            command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
+        var traces = new List<TraceSummary>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            traces.Add(new TraceSummary(
+                reader.GetString(0),
+                reader.GetFieldValue<DateTimeOffset>(1),
+                reader.GetInt64(2),
+                reader.GetString(3),
+                GetNullableString(reader, 4),
+                (int)reader.GetInt64(5),
+                (int)reader.GetInt64(6),
+                reader.GetBoolean(7)));
+        }
+
+        return traces;
     }
 }

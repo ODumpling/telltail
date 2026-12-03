@@ -304,7 +304,7 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>Segments that may hold matches for <paramref name="search"/>, newest data first.</summary>
     private static async Task<List<(string Path, DateTimeOffset MaxTimestamp)>> ListSegmentsToSearchAsync(
-        DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken)
+        DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken, string catalog = "segments")
     {
         var where = new List<string>(3);
         if (search.From is not null)
@@ -324,7 +324,7 @@ public sealed partial class DuckDbEventStore
             command.Parameters.Add(new DuckDBParameter("after_ts", after.Timestamp));
         }
 
-        command.CommandText = "SELECT path, max_ts FROM segments"
+        command.CommandText = $"SELECT path, max_ts FROM {catalog}"
             + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
             + " ORDER BY max_ts DESC, id DESC";
         AddTimeParameters(command, search.From, search.To);

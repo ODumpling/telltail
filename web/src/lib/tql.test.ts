@@ -2,7 +2,7 @@ import { CompletionContext } from '@codemirror/autocomplete'
 import { EditorState } from '@codemirror/state'
 import { describe, expect, it } from 'vitest'
 import type { PropertyCatalog } from '@/lib/api'
-import { pathKeys, tokenize, tqlCompletions } from '@/lib/tql'
+import { pathKeys, spanBuiltIns, tokenize, tqlCompletions } from '@/lib/tql'
 
 const catalog: PropertyCatalog = {
   sampled: 3,
@@ -115,5 +115,21 @@ describe('tqlCompletions', () => {
   it('works before the catalog loads', () => {
     const result = tqlCompletions(() => undefined)(new CompletionContext(EditorState.create({ doc: '@L' }), 2, false))
     expect(result?.options.map((o) => o.label)).toContain('@Level')
+  })
+})
+
+describe('tqlCompletions for spans', () => {
+  it('offers span built-ins and status/kind values', () => {
+    const complete = (text: string) => {
+      const pos = text.indexOf('|')
+      const result = tqlCompletions(() => undefined, spanBuiltIns)(
+        new CompletionContext(EditorState.create({ doc: text.replace('|', '') }), pos, true),
+      )
+      return result?.options.map((o) => o.label) ?? []
+    }
+    expect(complete('|')).toEqual(expect.arrayContaining(['@Duration', '@Status', '@Name', '@Kind', '@Service']))
+    expect(complete('|')).not.toContain('@Level')
+    expect(complete('@Status = |')).toEqual(["'Unset'", "'Ok'", "'Error'"])
+    expect(complete('@kind = |')).toContain("'Client'")
   })
 })

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
@@ -117,21 +117,6 @@ describe('Trace page', () => {
 
     expect(await screen.findByRole('heading', { name: 'Not a trace id' })).toBeInTheDocument()
     expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/traces/'), expect.anything())
-  })
-
-  it('opens a trace by id from the Traces page', async () => {
-    stubApi(() => Response.json({ traceId, spans, truncated: false }))
-    const user = userEvent.setup()
-    const { router } = renderApp('/traces')
-
-    await user.type(await screen.findByRole('textbox', { name: 'Trace ID' }), 'nope{Enter}')
-    expect(screen.getByRole('alert')).toHaveTextContent('32 hexadecimal digits')
-
-    await user.clear(screen.getByRole('textbox', { name: 'Trace ID' }))
-    await user.type(screen.getByRole('textbox', { name: 'Trace ID' }), `${traceId.toUpperCase()}{Enter}`)
-
-    await waitFor(() => expect(router.state.location.pathname).toBe(`/traces/${traceId}`))
-    expect(await screen.findByRole('list', { name: 'Spans' })).toBeInTheDocument()
   })
 })
 

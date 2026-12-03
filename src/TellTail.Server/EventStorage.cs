@@ -86,4 +86,7 @@ public sealed class UnsupportedSpanStore : ISpanStore, ITraceQuery
 
     public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException(Message);
+
+    public Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException(Message);
 }

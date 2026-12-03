@@ -1,3 +1,5 @@
+using TellTail.Query;
+
 namespace TellTail.Core.Traces;
 
 /// <summary>Write side of a span storage backend.</summary>
@@ -18,4 +20,57 @@ public interface ITraceQuery
     /// <paramref name="limit"/> (the earliest). Empty when the trace is unknown.
     /// </summary>
     Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = MaxSpans, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Traces with at least one span that starts in the range and matches the filter, summarized over all their spans,
+    /// in <see cref="TraceSearch.Sort"/> order; at most <see cref="TraceSearch.Limit"/>.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The backend can't list traces.</exception>
+    Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This storage backend can't list traces.");
 }
+
+/// <summary>Trace list order.</summary>
+public enum TraceSort
+{
+    /// <summary>Newest first (by the trace's earliest span start).</summary>
+    Start,
+
+    /// <summary>Longest first.</summary>
+    Duration,
+}
+
+/// <summary>Parameters for <see cref="ITraceQuery.ListTracesAsync"/>.</summary>
+public sealed record TraceSearch
+{
+    public const int DefaultLimit = 100;
+    public const int MaxLimit = 1000;
+
+    /// <summary>Most traces to return (the API takes 1 to <see cref="MaxLimit"/>).</summary>
+    public int Limit { get; init; } = DefaultLimit;
+
+    /// <summary>Only traces with a matching span starting at or after this time.</summary>
+    public DateTimeOffset? From { get; init; }
+
+    /// <summary>Only traces with a matching span starting before this time.</summary>
+    public DateTimeOffset? To { get; init; }
+
+    /// <summary>A TQL filter parsed for <see cref="TqlTarget.Spans"/>; a trace matches if any of its spans does.</summary>
+    public Predicate? Filter { get; init; }
+
+    public TraceSort Sort { get; init; } = TraceSort.Start;
+}
+
+/// <summary>
+/// One trace in the list. The root is the span without a parent (the earliest span when none is stored yet).
+/// <paramref name="DurationNs"/> runs from the earliest span start to the latest span end.
+/// </summary>
+public sealed record TraceSummary(
+    string TraceId,
+    DateTimeOffset Start,
+    long DurationNs,
+    string RootName,
+    string? RootService,
+    int SpanCount,
+    int ErrorCount,
+    bool HasRoot);

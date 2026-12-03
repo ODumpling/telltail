@@ -190,7 +190,7 @@ export const tqlHighlightStyle = HighlightStyle.define([
   { tag: tags.invalid, class: 'tql-invalid text-destructive' },
 ])
 
-/** Built-ins, as TQL names. */
+/** Event built-ins, as TQL names. */
 export const builtIns = [
   'Level',
   'Message',
@@ -205,6 +205,12 @@ export const builtIns = [
   'Id',
 ] as const
 
+/** Span built-ins (trace list filters), as TQL names. */
+export const spanBuiltIns = ['Timestamp', 'TraceId', 'SpanId', 'Service', 'Environment', 'Name', 'Kind', 'Status', 'Duration'] as const
+
+export const spanStatuses = ['Unset', 'Ok', 'Error'] as const
+export const spanKinds = ['Unspecified', 'Internal', 'Server', 'Client', 'Producer', 'Consumer'] as const
+
 const comparison = new Set(['=', '!=', '<>', '<', '<=', '>', '>='])
 const aggregates = ['count(*)', 'count(', 'sum(', 'avg(', 'min(', 'max(', 'percentile(']
 
@@ -213,7 +219,7 @@ const aggregates = ['count(*)', 'count(', 'sum(', 'avg(', 'min(', 'max(', 'perce
  * their common values after a comparison, and keywords/operators after an operand. `catalog` is read on each call,
  * so it can arrive after the editor is created.
  */
-export function tqlCompletions(catalog: () => PropertyCatalog | undefined) {
+export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names: readonly string[] = builtIns) {
   return (context: CompletionContext): CompletionResult | null => {
     const text = context.state.sliceDoc(0, context.pos)
     const tokens = tokenize(text)
@@ -258,7 +264,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined) {
     const quoted = word.includes('`')
     const atAggregate = select && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
     const options: Completion[] = [
-      ...builtIns.map((name) => ({ label: `@${name}`, type: 'constant' })),
+      ...names.map((name) => ({ label: `@${name}`, type: 'constant' })),
       ...(data?.attributes ?? []).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
@@ -287,6 +293,8 @@ function valuesFor(property: Token, data: PropertyCatalog | undefined): Completi
     const name = property.text.slice(1)
     const resource = /^resource\./i.exec(name)
     if (/^level$/i.test(name)) values = logLevels
+    else if (/^status$/i.test(name)) values = spanStatuses
+    else if (/^kind$/i.test(name)) values = spanKinds
     else if (resource) values = data?.resource.find((r) => r.key === pathKeys(name.slice(resource[0].length)).join('.'))?.values ?? []
   } else {
     const keys = pathKeys(property.text)

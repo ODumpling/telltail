@@ -4,7 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { CircleAlert } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { isTraceId, NotFoundError, traceQuery, type Span } from '@/lib/api'
-import { buildWaterfall, epochMicros, formatDuration, type Waterfall, type WaterfallRow } from '@/lib/trace'
+import { buildWaterfall, epochMicros, formatDuration, formatTime, type Waterfall, type WaterfallRow } from '@/lib/trace'
 
 // Distinct hues for up to eight services; more wrap around.
 const serviceColors = [
@@ -306,10 +306,3 @@ function Properties({ values }: { values: Record<string, unknown> }) {
   )
 }
 
-const pad = (n: number, width = 2) => String(n).padStart(width, '0')
-
-/** Local time as `YYYY-MM-DD HH:mm:ss.SSS`. */
-function formatTime(iso: string) {
-  const d = new Date(epochMicros(iso) / 1000)
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
-}
