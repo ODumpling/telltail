@@ -3,6 +3,8 @@ using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization.Policy;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -239,21 +241,28 @@ public sealed class RoleTests : IAsyncDisposable
     [Fact]
     public async Task A_change_queued_behind_the_callers_disabling_is_refused()
     {
-        var admin = _server.CreateAuthenticatedClient();
-        var second = _server.CreateAuthenticatedClient(Role.Admin, "admin2");
+        var authorized = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>(),
+            services => services.AddSingleton<IAuthorizationMiddlewareResultHandler>(new SignalOnDelete(authorized)));
+        var admin = server.CreateAuthenticatedClient();
+        var second = server.CreateAuthenticatedClient(Role.Admin, "admin2");
         var victimId = await IdOf(admin, "admin");
         var secondId = await IdOf(admin, "admin2");
-        var gate = _server.Services.GetRequiredService<UserAuthentication.UserGate>();
+        var gate = server.Services.GetRequiredService<UserAuthentication.UserGate>();
 
-        // admin2's delete passes authorization, then waits for the gate while admin2 is disabled. (Arriving after the
-        // disabling would get 401 from cookie validation, not this 403.)
+        // admin2's delete passes authorization, then waits for the gate while admin2 is disabled.
         await gate.Lock.WaitAsync(Ct);
         Task<HttpResponseMessage> queued;
         try
         {
             queued = second.DeleteAsync($"/api/users/{victimId}", Ct);
-            await Task.Delay(500, Ct);
-            await Scalar($"UPDATE AspNetUsers SET Disabled = 1 WHERE Id = '{secondId}'");
+            await authorized.Task.WaitAsync(Ct);
+            await using var connection = new SqliteConnection(SqliteMetadataDbContext.ConnectionString(server.DataPath));
+            await connection.OpenAsync(Ct);
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"UPDATE AspNetUsers SET Disabled = 1 WHERE Id = '{secondId}'";
+            await command.ExecuteNonQueryAsync(Ct);
         }
         finally
         {
@@ -261,7 +270,7 @@ public sealed class RoleTests : IAsyncDisposable
         }
 
         Assert.Equal(HttpStatusCode.Forbidden, (await queued).StatusCode);
-        Assert.Equal(2L, await Scalar("SELECT COUNT(*) FROM AspNetUsers"));
+        Assert.Equal(2, (await admin.GetFromJsonAsync<List<UserSummary>>("/api/users", Ct))!.Count);
     }
 
     [Fact]
@@ -352,4 +361,20 @@ public sealed class RoleTests : IAsyncDisposable
     }
 
     private sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled);
+
+    /// <summary>Signals once a user DELETE has passed authorization (it then runs the endpoint).</summary>
+    private sealed class SignalOnDelete(TaskCompletionSource authorized) : IAuthorizationMiddlewareResultHandler
+    {
+        private readonly AuthorizationMiddlewareResultHandler _default = new();
+
+        public Task HandleAsync(RequestDelegate next, HttpContext context, AuthorizationPolicy policy, PolicyAuthorizationResult authorizeResult)
+        {
+            if (authorizeResult.Succeeded && HttpMethods.IsDelete(context.Request.Method))
+            {
+                authorized.TrySetResult();
+            }
+
+            return _default.HandleAsync(next, context, policy, authorizeResult);
+        }
+    }
 }
