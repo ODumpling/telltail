@@ -23,8 +23,9 @@ public sealed class AlertRuleChannel
     public string? NotificationError { get; set; }
 
     /// <summary>
-    /// Bumped when the channel's receiver changes (or its state is reset otherwise): a delivery that started before
-    /// stops retrying, and its outcome is not saved over the reset (concurrency token).
+    /// Bumped when the channel's receiver changes, and random for a new link (so a link removed and added back doesn't
+    /// reuse it): a delivery that started before stops retrying, and its outcome is not saved over the change
+    /// (concurrency token).
     /// </summary>
     [ConcurrencyCheck]
     public int Revision { get; set; }

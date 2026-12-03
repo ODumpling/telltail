@@ -19,7 +19,7 @@ public sealed record AlertRuleInput(
 
 /// <summary>
 /// Field errors for an <see cref="AlertRuleInput"/>; <c>QuerySpan</c> locates a query error. <c>Conflict</c>: the input
-/// was valid, but a chosen channel was deleted while the rule was being saved.
+/// was valid, but a chosen channel was deleted, or the rule or its channels changed, while the rule was being saved.
 /// </summary>
 public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan, bool Conflict = false);
 
@@ -90,10 +90,21 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         return await SaveAsync(rule, cancellationToken);
     }
 
-    /// <summary>Saves a created or updated rule; a conflict if a chosen channel was deleted after it was checked.</summary>
+    /// <summary>
+    /// Saves a created or updated rule; a conflict if a chosen channel was deleted after it was checked, or the rule or
+    /// its channels changed meanwhile.
+    /// </summary>
     private async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> SaveAsync(AlertRule rule, CancellationToken cancellationToken)
     {
         var channelIds = rule.Channels.Select(c => c.Id).ToArray();
+
+        // A new link never reuses the revision of one removed before (a delivery to it may still be in flight).
+        db.ChangeTracker.DetectChanges();
+        foreach (var link in db.ChangeTracker.Entries<AlertRuleChannel>().Where(e => e.State == EntityState.Added))
+        {
+            link.Entity.Revision = Random.Shared.Next(1, 1 << 30);
+        }
+
         try
         {
             await db.SaveChangesAsync(cancellationToken);

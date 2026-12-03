@@ -176,7 +176,7 @@ public static class AlertEndpoints
         return TypedResults.Ok(ToDto(entry, editor: true));
     }
 
-    /// <summary>400 with the field errors; 409 if a chosen channel was deleted while the rule was being saved.</summary>
+    /// <summary>400 with the field errors; 409 if a chosen channel was deleted, or the rule or its channels changed, while the rule was being saved.</summary>
     private static IResult Invalid(AlertRuleErrors errors) => errors.Conflict
         ? TypedResults.Problem(new HttpValidationProblemDetails(errors.Errors)
         {

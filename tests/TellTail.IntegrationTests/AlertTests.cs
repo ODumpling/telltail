@@ -388,8 +388,10 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal(["/old", "/new"], _receiver.Deliveries.Select(d => d.Path));
     }
 
-    [Fact]
-    public async Task A_channel_taken_off_moved_and_put_back_during_a_retry_gets_the_firing_at_its_new_address()
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.OK)]
+    public async Task A_channel_taken_off_moved_and_put_back_during_a_delivery_gets_the_firing_at_its_new_address(HttpStatusCode oldAnswer)
     {
         var moving = await CreateChannel(_client, "Moving", "webhook", _receiver.Url + "/old");
         var id = await Create(Rule(channels: [moving]));
@@ -405,7 +407,7 @@ public sealed class AlertTests : IAsyncLifetime
             (await _client.PutAsJsonAsync(
                 $"/api/alerts/channels/{moving}", new { name = "Moving", kind = "webhook", url = _receiver.Url + "/new" }, Ct)).EnsureSuccessStatusCode();
             (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: [moving]), Ct)).EnsureSuccessStatusCode();
-            return HttpStatusCode.ServiceUnavailable;
+            return oldAnswer;
         };
 
         await Runner.EvaluateAsync(id, T0, Ct);

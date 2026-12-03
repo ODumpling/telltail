@@ -53,6 +53,13 @@ public static class DeliveryRetry
                 return new DeliveryResult(n, null);
             }
 
+            if (cancellationToken.IsCancellationRequested)
+            {
+                // Failed after the stop (or cut off by the grace): not tried out, so it says nothing about the channel.
+                onFailure(n, error);
+                return new DeliveryResult(n, error, Stopped: true);
+            }
+
             onFailure(n, error);
             if (!retry)
             {
