@@ -1,0 +1,37 @@
+{
+  "realm": "telltail",
+  "enabled": true,
+  "clients": [
+    {
+      "clientId": "telltail",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "keycloak-test-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost/api/auth/oidc/callback"],
+      "attributes": { "pkce.code.challenge.method": "S256" },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": { "full.path": "false", "claim.name": "groups", "id.token.claim": "true", "access.token.claim": "true" }
+        }
+      ]
+    }
+  ],
+  "groups": [{ "name": "telltail-editors" }],
+  "users": [
+    {
+      "username": "dana",
+      "email": "dana@example.test",
+      "emailVerified": true,
+      "firstName": "Dana",
+      "lastName": "Lee",
+      "enabled": true,
+      "groups": ["/telltail-editors"],
+      "credentials": [{ "type": "password", "value": "dana-password-1", "temporary": false }]
+    }
+  ]
+}

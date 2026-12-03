@@ -79,7 +79,17 @@ public static class UserAuthentication
         // Re-check the security stamp (and reload roles) on every request.
         builder.Services.Configure<SecurityStampValidatorOptions>(stamp => stamp.ValidationInterval = TimeSpan.Zero);
 
-        builder.Services.AddAuthentication(IdentityConstants.ApplicationScheme).AddIdentityCookies();
+        var authentication = builder.Services.AddAuthentication(IdentityConstants.ApplicationScheme);
+        authentication.AddIdentityCookies();
+        if (options.Enabled)
+        {
+            authentication.AddOidc(builder.Configuration, builder.Services);
+        }
+        else
+        {
+            builder.Services.AddSingleton(Options.Create(new OidcOptions()));
+        }
+
         builder.Services.ConfigureApplicationCookie(cookie =>
         {
             cookie.Cookie.Name = CookieName;

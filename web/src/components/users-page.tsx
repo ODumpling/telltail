@@ -321,6 +321,11 @@ function UserRow({ user, self, onResetPassword }: { user: User; self: boolean; o
       <TableCell className="font-medium">
         {user.userName}
         {self && <span className="ml-1 font-normal text-muted-foreground">(you)</span>}
+        {user.sso && (
+          <Badge variant="secondary" className="ml-2" title="Signs in with single sign-on">
+            SSO
+          </Badge>
+        )}
       </TableCell>
       <TableCell>
         {self ? (
