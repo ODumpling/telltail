@@ -21,9 +21,9 @@ public sealed partial class DuckDbEventStore
 
         var segments = await ListSegmentsToSearchAsync(
             connection, new EventSearch { From = aggregation.From, To = aggregation.To }, cancellationToken);
-        var source = segments.Count == 0
-            ? "events"
-            : $"(SELECT {Columns} FROM events UNION ALL SELECT {Columns} FROM read_parquet([{string.Join(", ", segments.Select(s => Literal(FullPath(s.Path))))}])) AS e";
+        var read = AttributesRead(columns => SqlTranslator.TranslateAggregate(aggregation.Query, DuckDbDialect.Instance, "events", [], "0", columns: columns));
+        var source = new QuerySource(read, segments);
+        var (relation, relationParameters) = source.Relation(this, hot: true, segments);
 
         var conditions = new List<string>(2);
         if (aggregation.From is not null)
@@ -36,7 +36,8 @@ public sealed partial class DuckDbEventStore
             conditions.Add("timestamp < $to");
         }
 
-        var statement = SqlTranslator.TranslateAggregate(aggregation.Query, DuckDbDialect.Instance, source, conditions, "$limit");
+        var statement = SqlTranslator.TranslateAggregate(
+            aggregation.Query, DuckDbDialect.Instance, relation, conditions, "$limit", columns: source.IsEmpty ? null : source.Column);
 
         await using var command = connection.CreateCommand();
         command.CommandText = statement.Sql;
@@ -45,6 +46,11 @@ public sealed partial class DuckDbEventStore
         foreach (var parameter in statement.Parameters)
         {
             command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
+        foreach (var parameter in relationParameters)
+        {
+            command.Parameters.Add(parameter);
         }
 
         var columns = aggregation.Query.Columns;

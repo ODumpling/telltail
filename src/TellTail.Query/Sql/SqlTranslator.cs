@@ -12,6 +12,12 @@ public sealed record SqlFilter(string Sql, IReadOnlyList<SqlParameter> Parameter
 public sealed record SqlStatement(string Sql, IReadOnlyList<SqlParameter> Parameters);
 
 /// <summary>
+/// A column already holding top-level attribute <paramref name="key"/> exactly as <see cref="ISqlDialect.JsonValue"/>
+/// extracts it as <paramref name="type"/> (NULL when missing or of another type), or <c>null</c> to extract it from the JSON.
+/// </summary>
+public delegate string? AttributeColumns(string key, SqlType type);
+
+/// <summary>
 /// Translates a TQL <see cref="Predicate"/> into a SQL condition over the logical event schema
 /// (columns <c>id</c>, <c>timestamp</c>, <c>level</c>, <c>message</c>, <c>message_template</c>, <c>template_hash</c>,
 /// <c>exception</c>, <c>service</c>, <c>environment</c>, <c>trace_id</c>, <c>span_id</c>, JSON <c>attributes</c>,
@@ -29,11 +35,13 @@ public static class SqlTranslator
     /// The schema the filter runs against (parse it for the same target). <see cref="TqlTarget.Spans"/>: the logical
     /// spans schema (<c>start</c>, <c>name</c>, <c>kind</c>, <c>status</c>, <c>duration_ns</c>, ... plus the shared columns).
     /// </param>
-    public static SqlFilter Translate(Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql", TqlTarget target = TqlTarget.Events)
+    /// <param name="columns">Typed columns to read attribute values from instead of the JSON (e.g. shredded segment columns).</param>
+    public static SqlFilter Translate(
+        Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql", TqlTarget target = TqlTarget.Events, AttributeColumns? columns = null)
     {
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(dialect);
-        var context = new Context(dialect, parameterPrefix, target);
+        var context = new Context(dialect, parameterPrefix, target, columns);
         var sql = new StringBuilder();
         context.Write(filter, sql);
         return new SqlFilter(sql.ToString(), context.Parameters);
@@ -48,13 +56,14 @@ public static class SqlTranslator
     /// <param name="conditions">Extra SQL conditions, ANDed with the query's <c>where</c> (e.g. the time range); their parameters are the caller's.</param>
     /// <param name="limit">Placeholder (or number) for the row limit.</param>
     /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
+    /// <param name="columns">Typed columns <paramref name="source"/> has for attribute values (see <see cref="Translate"/>).</param>
     public static SqlStatement TranslateAggregate(
         AggregateQuery query, ISqlDialect dialect, string source, IReadOnlyList<string> conditions, string limit,
-        string parameterPrefix = "tql")
+        string parameterPrefix = "tql", AttributeColumns? columns = null)
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(dialect);
-        var context = new Context(dialect, parameterPrefix, TqlTarget.Events);
+        var context = new Context(dialect, parameterPrefix, TqlTarget.Events, columns);
 
         // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
         // parameters) appears once.
@@ -130,7 +139,7 @@ public static class SqlTranslator
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 
-    private sealed class Context(ISqlDialect dialect, string prefix, TqlTarget target)
+    private sealed class Context(ISqlDialect dialect, string prefix, TqlTarget target, AttributeColumns? columns)
     {
         public List<SqlParameter> Parameters { get; } = [];
 
@@ -189,7 +198,7 @@ public static class SqlTranslator
 
             // The parser only lets attributes through to numeric aggregates.
             var attribute = (AttributeProperty)aggregate.Argument;
-            var number = dialect.JsonValue(AttributesColumn, Path(attribute), SqlType.Number);
+            var number = Attribute(attribute, SqlType.Number);
             return aggregate.Function switch
             {
                 AggregateFunction.Sum => $"sum({number})",
@@ -254,7 +263,7 @@ public static class SqlTranslator
             var (expression, nullable) = c.Property switch
             {
                 BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
-                AttributeProperty a => (dialect.JsonValue(AttributesColumn, Path(a), type), true),
+                AttributeProperty a => (Attribute(a, type), true),
                 ResourceProperty r => (Resource(r), true),
                 _ => throw Unsupported(c.Property),
             };
@@ -274,7 +283,7 @@ public static class SqlTranslator
             var (expression, nullable) = m.Property switch
             {
                 BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
-                AttributeProperty a => (dialect.JsonValue(AttributesColumn, Path(a), SqlType.String), true),
+                AttributeProperty a => (Attribute(a, SqlType.String), true),
                 ResourceProperty r => (Resource(r), true),
                 _ => throw Unsupported(m.Property),
             };
@@ -298,6 +307,11 @@ public static class SqlTranslator
         }
 
         private bool IsNullable(Property property) => property is not BuiltInProperty b || Column(b.Field).Nullable;
+
+        // The attribute as `type` (NULL when missing or of another type): a typed column if the source has one, else from the JSON.
+        private string Attribute(AttributeProperty attribute, SqlType type) =>
+            (attribute.Path.Count == 1 ? columns?.Invoke(attribute.Path[0], type) : null)
+            ?? dialect.JsonValue(AttributesColumn, Path(attribute), type);
 
         private string Path(AttributeProperty attribute) => Bind(dialect.JsonPath(attribute.Path), SqlType.String);
 

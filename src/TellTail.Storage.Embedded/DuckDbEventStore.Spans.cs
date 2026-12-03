@@ -216,7 +216,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         var allSegments = search.From is null && search.To is null
             ? segments
             : await ListSegmentsToSearchAsync(connection, new EventSearch(), cancellationToken, SpanSignal.Catalog);
-        string Source(string columns, List<(string Path, DateTimeOffset MaxTimestamp)> files) => files.Count == 0
+        string Source(string columns, List<SegmentFile> files) => files.Count == 0
             ? $"SELECT {columns} FROM spans"
             : $"SELECT {columns} FROM spans UNION ALL SELECT {columns} FROM read_parquet([{string.Join(", ", files.Select(f => Literal(FullPath(f.Path))))}])";
 
