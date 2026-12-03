@@ -9,17 +9,6 @@ using TellTail.Data.ApiKeys;
 
 namespace TellTail.Server;
 
-/// <summary>Ingest settings, bound from the <c>Ingest</c> configuration section.</summary>
-public sealed class IngestOptions
-{
-    public const string SectionName = "Ingest";
-
-    /// <summary>
-    /// When false, ingest without a key is accepted (local dev). A key that is sent is always checked.
-    /// </summary>
-    public bool RequireApiKey { get; set; } = true;
-}
-
 /// <summary>
 /// API key authentication for ingest: <c>Authorization: Bearer &lt;token&gt;</c> or the compat header.
 /// </summary>
@@ -35,7 +24,6 @@ public static class ApiKeyAuthentication
 
     public static IHostApplicationBuilder AddApiKeyAuthentication(this IHostApplicationBuilder builder)
     {
-        builder.Services.AddOptions<IngestOptions>().BindConfiguration(IngestOptions.SectionName);
         builder.Services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(Scheme, null);
         builder.Services.AddSingleton<IAuthorizationHandler, IngestAuthorizationHandler>();
         builder.Services.AddAuthorizationBuilder()

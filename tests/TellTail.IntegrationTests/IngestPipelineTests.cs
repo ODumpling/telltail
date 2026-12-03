@@ -1,0 +1,260 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+using System.Net;
+using System.Text;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting.Internal;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>Ingest → bounded queue → batch writer → store, against a controllable fake store.</summary>
+public sealed class IngestPipelineTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Full_queue_returns_429_with_retry_after_until_the_queue_drains()
+    {
+        var store = new FakeStore { Blocked = true };
+        await using var server = Server(store, new() { ["Ingest:QueueCapacity"] = "2", ["Ingest:RetryAfter"] = "00:00:03" });
+        var client = server.CreateClient();
+
+        var first = PostJson(client, "a", "b");
+        await store.AppendStarted.Task.WaitAsync(Ct);
+
+        var json = await PostJson(client, "c");
+        var clef = await client.PostAsync("/ingest/clef", new StringContent("""{"@t":"2026-12-03T10:00:00Z","@m":"d"}"""), Ct);
+
+        foreach (var rejected in new[] { json, clef })
+        {
+            Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(3), rejected.Headers.RetryAfter?.Delta);
+        }
+
+        store.Release();
+        Assert.Equal(HttpStatusCode.OK, (await first).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostJson(client, "c")).StatusCode);
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await PostJson(client, "x", "y", "z")).StatusCode);
+        Assert.Equal(["a", "b", "c"], store.Committed.Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Response_is_sent_only_after_commit_then_listeners_are_notified()
+    {
+        var store = new FakeStore { Blocked = true };
+        var listener = new Listener();
+        await using var server = Server(store, [], services => services.AddSingleton<ICommittedEventsListener>(listener));
+        var client = server.CreateClient();
+
+        var response = PostJson(client, "acked");
+        await store.AppendStarted.Task.WaitAsync(Ct);
+        await Task.Delay(100, Ct);
+
+        Assert.False(response.IsCompleted);
+        Assert.Empty(listener.Events);
+
+        store.Release();
+        Assert.Equal(HttpStatusCode.OK, (await response).StatusCode);
+        Assert.Equal(["acked"], store.Committed.Select(e => e.Message));
+        await listener.Notified.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        Assert.Equal(["acked"], listener.Events.Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Batch_is_committed_once_it_reaches_the_batch_size()
+    {
+        var store = new FakeStore();
+        await using var server = Server(store, new() { ["Ingest:BatchSize"] = "3", ["Ingest:BatchDelay"] = "00:01:00" });
+        var client = server.CreateClient();
+
+        var responses = await Task.WhenAll(PostJson(client, "1"), PostJson(client, "2"), PostJson(client, "3")).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.All(responses, r => Assert.Equal(HttpStatusCode.OK, r.StatusCode));
+        Assert.Equal([3], store.Batches.Select(b => b.Count));
+    }
+
+    [Fact]
+    public async Task Smaller_batch_is_committed_after_the_batch_delay()
+    {
+        var store = new FakeStore();
+        await using var server = Server(store, new() { ["Ingest:BatchSize"] = "1000", ["Ingest:BatchDelay"] = "00:00:00.300" });
+        var client = server.CreateClient();
+
+        var stopwatch = Stopwatch.StartNew();
+        var response = await PostJson(client, "1", "2");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.InRange(stopwatch.Elapsed, TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(10));
+        Assert.Equal([2], store.Batches.Select(b => b.Count));
+    }
+
+    [Fact]
+    public async Task Failed_commit_returns_500_without_failing_other_requests_in_the_batch()
+    {
+        var store = new FakeStore { FailOn = "poison" };
+        await using var server = Server(store, new() { ["Ingest:BatchSize"] = "4", ["Ingest:BatchDelay"] = "00:01:00" });
+        var client = server.CreateClient();
+
+        var responses = await Task.WhenAll(
+            PostJson(client, "ok 1"),
+            PostJson(client, "fine", "poison"),
+            client.PostAsync("/ingest/clef", new StringContent("""{"@t":"2026-12-03T10:00:00Z","@m":"ok 2"}"""), Ct));
+
+        Assert.Equal(
+            [HttpStatusCode.OK, HttpStatusCode.InternalServerError, HttpStatusCode.Created],
+            responses.Select(r => r.StatusCode));
+        Assert.Equal(["ok 1", "ok 2"], store.Committed.Select(e => e.Message).Order());
+    }
+
+    [Fact]
+    public async Task App_stopping_flushes_the_queue_at_once_then_refuses_new_events()
+    {
+        var store = new FakeStore();
+        var options = Options.Create(new IngestOptions { BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
+        using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var metrics = new IngestMetrics(meters.GetRequiredService<IMeterFactory>());
+        var queue = new IngestQueue(options, metrics);
+        var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
+        using var writer = new BatchWriter(
+            queue, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+        await writer.StartAsync(Ct);
+
+        var committed = Enumerable.Range(0, 5).Select(i =>
+        {
+            Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event($"e{i}")], out var task));
+            return task;
+        }).ToList();
+
+        // In-flight requests are waited for before hosted services stop: the partial batch must not wait out its delay.
+        lifetime.StopApplication();
+        await Task.WhenAll(committed).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        Assert.Equal(EnqueueResult.Closed, queue.TryEnqueue([Event("late")], out _));
+        await writer.StopAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Equal(["e0", "e1", "e2", "e3", "e4"], store.Committed.Select(e => e.Message));
+        Assert.Equal(0, queue.Depth);
+    }
+
+    [Fact]
+    public async Task Throughput_and_queue_depth_are_published_as_metrics()
+    {
+        var store = new FakeStore { Blocked = true };
+        await using var server = Server(store, []);
+        var client = server.CreateClient();
+        var scope = server.Services.GetRequiredService<IMeterFactory>();
+
+        var values = new ConcurrentDictionary<string, long>();
+        var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Name == IngestMetrics.MeterName && instrument.Meter.Scope == scope)
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
+        {
+            values.AddOrUpdate(instrument.Name, value, (_, total) => instrument is ObservableGauge<long> ? value : total + value);
+            if (instrument.Name == "telltail.ingest.events.committed")
+            {
+                committed.TrySetResult();
+            }
+        });
+        listener.Start();
+
+        var response = PostJson(client, "a", "b", "c");
+        await store.AppendStarted.Task.WaitAsync(Ct);
+        listener.RecordObservableInstruments();
+        Assert.Equal(3, values["telltail.ingest.queue.depth"]);
+
+        store.Release();
+        await response;
+        await committed.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        listener.RecordObservableInstruments();
+        Assert.Equal(0, values["telltail.ingest.queue.depth"]);
+        Assert.Equal(3, values["telltail.ingest.events.committed"]);
+    }
+
+    private static TellTailFactory Server(
+        FakeStore store, Dictionary<string, string> settings, Action<IServiceCollection>? services = null) =>
+        TellTailFactory.With(settings, s =>
+        {
+            s.AddSingleton<IEventStore>(store);
+            services?.Invoke(s);
+        });
+
+    private static Task<HttpResponseMessage> PostJson(HttpClient client, params string[] messages) =>
+        client.PostAsync(
+            "/api/ingest/json",
+            new StringContent($"[{string.Join(",", messages.Select(m => $$"""{"message":"{{m}}"}"""))}]", Encoding.UTF8, "application/json"),
+            Ct);
+
+    private static LogEvent Event(string message) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        IngestedAt = DateTimeOffset.UtcNow,
+        Id = Guid.CreateVersion7(),
+        Level = "Information",
+        MessageTemplate = message,
+        Message = message,
+        TemplateHash = 0,
+    };
+
+    private sealed class FakeStore : IEventStore
+    {
+        private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Blocked { get; init; }
+
+        public string? FailOn { get; init; }
+
+        public TaskCompletionSource AppendStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ConcurrentQueue<IReadOnlyList<LogEvent>> Batches { get; } = new();
+
+        public IEnumerable<LogEvent> Committed => Batches.SelectMany(b => b);
+
+        public void Release() => _gate.TrySetResult();
+
+        public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
+        {
+            AppendStarted.TrySetResult();
+            if (Blocked)
+            {
+                await _gate.Task;
+            }
+
+            if (FailOn is not null && events.Any(e => e.Message == FailOn))
+            {
+                throw new IOException("disk on fire");
+            }
+
+            Batches.Enqueue([.. events]);
+        }
+    }
+
+    private sealed class Listener : ICommittedEventsListener
+    {
+        public ConcurrentQueue<LogEvent> Events { get; } = new();
+
+        public TaskCompletionSource Notified { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void OnCommitted(IReadOnlyList<LogEvent> events)
+        {
+            foreach (var e in events)
+            {
+                Events.Enqueue(e);
+            }
+
+            Notified.TrySetResult();
+        }
+    }
+}
