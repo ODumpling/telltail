@@ -28,13 +28,16 @@ public static partial class TqlParser
 
     public static readonly TimeSpan MaxBucket = TimeSpan.FromDays(366);
 
-    /// <summary>Parses a filter (a condition on events).</summary>
+    /// <summary>
+    /// Parses a filter: a condition on events, or on spans when <paramref name="target"/> is
+    /// <see cref="TqlTarget.Spans"/> (span built-ins; a string on its own then searches <c>@Name</c>).
+    /// </summary>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static Predicate Parse(string text) => new Parser(CheckLength(text)).ParseFilter();
+    public static Predicate Parse(string text, TqlTarget target = TqlTarget.Events) => new Parser(CheckLength(text), target).ParseFilter();
 
     /// <summary>Parses an aggregate query: <c>select ... [where ...] [group by ...]</c>.</summary>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static AggregateQuery ParseAggregate(string text) => new Parser(CheckLength(text)).ParseSelect();
+    public static AggregateQuery ParseAggregate(string text) => new Parser(CheckLength(text), TqlTarget.Events).ParseSelect();
 
     /// <summary>
     /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
@@ -72,7 +75,7 @@ public static partial class TqlParser
     [GeneratedRegex(@"^\s*\d{4}-\d{2}-\d{2}")]
     private static partial Regex IsoDate();
 
-    private sealed class Parser(string text)
+    private sealed class Parser(string text, TqlTarget target)
     {
         private const int OrPrecedence = 1;
         private const int AndPrecedence = 2;
@@ -88,12 +91,14 @@ public static partial class TqlParser
             Advance();
             if (_current.Kind == TokenKind.End)
             {
-                throw new TqlException("Enter a condition, such as @Level = 'Error'.", _current.Span);
+                throw new TqlException(
+                    target == TqlTarget.Spans ? "Enter a condition, such as @Status = 'Error'." : "Enter a condition, such as @Level = 'Error'.",
+                    _current.Span);
             }
 
             if (IsAggregate(text))
             {
-                throw new TqlException("select queries return aggregates, not events; run them as a query, not a filter.", _current.Span);
+                throw new TqlException($"select queries return aggregates, not {(target == TqlTarget.Spans ? "spans" : "events")}; run them as a query, not a filter.", _current.Span);
             }
 
             var filter = RequirePredicate(ParseExpression(0));
@@ -314,7 +319,7 @@ public static partial class TqlParser
             return new PropertyGroup(property, token.Span);
         }
 
-        private static Property? PropertyOf(Token token) => token.Kind switch
+        private Property? PropertyOf(Token token) => token.Kind switch
         {
             TokenKind.Identifier => new AttributeProperty(token.Path!, token.Span),
             TokenKind.BuiltIn => BuiltIn(token),
@@ -475,7 +480,7 @@ public static partial class TqlParser
         }
 
         // @Name, or @Resource.key (the key is the rest of the path, dots included: resource keys are flat).
-        private static Property BuiltIn(Token token)
+        private Property BuiltIn(Token token)
         {
             if (token.Text.Equals("Resource", StringComparison.OrdinalIgnoreCase))
             {
@@ -484,11 +489,12 @@ public static partial class TqlParser
                     : throw new TqlException("Name a resource attribute, such as @Resource.service.version.", token.Span);
             }
 
-            if (!Enum.TryParse<BuiltIn>(token.Text, ignoreCase: true, out var field) || !Enum.IsDefined(field))
+            if (!Enum.TryParse<BuiltIn>(token.Text, ignoreCase: true, out var field) || !Enum.IsDefined(field) || !field.AppliesTo(target))
             {
+                var names = Enum.GetValues<BuiltIn>().Where(f => f.AppliesTo(target)).Select(f => "@" + f);
+                var what = target == TqlTarget.Spans ? "span" : "built-in";
                 throw new TqlException(
-                    $"Unknown built-in property @{token.Text}; use one of {string.Join(", ", Enum.GetNames<BuiltIn>().Select(n => "@" + n))} or @Resource.<key>.",
-                    token.Span);
+                    $"Unknown {what} property @{token.Text}; use one of {string.Join(", ", names)} or @Resource.<key>.", token.Span);
             }
 
             return token.Path is { Count: > 0 }
@@ -551,6 +557,15 @@ public static partial class TqlParser
                     return literal is NumberLiteral
                         ? literal
                         : throw new TqlException("@EventType is a number; compare it with one, such as @EventType = 3735928559.", literal.Span);
+                case Query.BuiltIn.Duration:
+                    return literal is NumberLiteral
+                        ? literal
+                        : throw new TqlException("@Duration is in milliseconds; compare it with a number, such as @Duration > 500.", literal.Span);
+                case Query.BuiltIn.Status or Query.BuiltIn.Kind when literal is StringLiteral named:
+                    // Stored names are canonical; accept any case.
+                    var names = builtIn.Field == Query.BuiltIn.Status ? BuiltInExtensions.SpanStatuses : BuiltInExtensions.SpanKinds;
+                    var canonical = names.FirstOrDefault(n => n.Equals(named.Value, StringComparison.OrdinalIgnoreCase));
+                    return canonical is null || op.IsOrdering() ? literal : new StringLiteral(canonical, named.Span);
                 case Query.BuiltIn.Level when op.IsOrdering():
                     // Ordering compares severity, so the value must be a level that has one.
                     var level = literal is StringLiteral l
@@ -596,10 +611,12 @@ public static partial class TqlParser
             : null;
 
         // A string on its own is a message search.
-        private static Predicate RequirePredicate(TqlNode node) => node switch
+        private Predicate RequirePredicate(TqlNode node) => node switch
         {
             Predicate predicate => predicate,
-            StringLiteral text => new TextMatch(new BuiltInProperty(Query.BuiltIn.Message, text.Span), TextMatchOperator.CiContains, text, text.Span),
+            StringLiteral text => new TextMatch(
+                new BuiltInProperty(target == TqlTarget.Spans ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
+                TextMatchOperator.CiContains, text, text.Span),
             _ => throw new TqlException(
                 node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'." : "Expected a condition, such as Elapsed > 500.",
                 node.Span),

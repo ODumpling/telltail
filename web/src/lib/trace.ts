@@ -66,3 +66,11 @@ export function formatDuration(ns: number): string {
 }
 
 const trim = (value: number) => (value < 10 ? value.toFixed(2) : value < 100 ? value.toFixed(1) : value.toFixed(0))
+
+const pad = (n: number, width = 2) => String(n).padStart(width, '0')
+
+/** Local time as `YYYY-MM-DD HH:mm:ss.SSS`. */
+export function formatTime(iso: string) {
+  const d = new Date(epochMicros(iso) / 1000)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
+}

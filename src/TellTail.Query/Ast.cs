@@ -200,6 +200,25 @@ public enum BuiltIn
 
     /// <summary>Event id: a UUID, compared with a UUID string.</summary>
     Id,
+
+    /// <summary>Span name (text; spans only).</summary>
+    Name,
+
+    /// <summary>Span kind, a <c>SpanKinds</c> name (text; spans only).</summary>
+    Kind,
+
+    /// <summary>Span status: Unset, Ok or Error (text; spans only).</summary>
+    Status,
+
+    /// <summary>Span duration in milliseconds, compared with a number (spans only).</summary>
+    Duration,
+}
+
+/// <summary>What a filter runs against: each target has its own built-ins (see <see cref="BuiltInExtensions.AppliesTo"/>).</summary>
+public enum TqlTarget
+{
+    Events,
+    Spans,
 }
 
 public static class BuiltInExtensions
@@ -213,7 +232,24 @@ public static class BuiltInExtensions
     public static int Severity(string level) => Array.IndexOf(Levels, level);
 
     /// <summary>Whether the built-in holds text, so <c>like</c> and <c>ci_contains</c> apply to it.</summary>
-    public static bool IsText(this BuiltIn field) => field is not (BuiltIn.Timestamp or BuiltIn.EventType or BuiltIn.Id);
+    public static bool IsText(this BuiltIn field) => field is not (BuiltIn.Timestamp or BuiltIn.EventType or BuiltIn.Id or BuiltIn.Duration);
+
+    /// <summary>
+    /// Whether a filter on <paramref name="target"/> can name the built-in. Both: <c>@Timestamp</c> (a span's start),
+    /// <c>@TraceId</c>, <c>@SpanId</c>, <c>@Service</c>, <c>@Environment</c>.
+    /// </summary>
+    public static bool AppliesTo(this BuiltIn field, TqlTarget target) => field switch
+    {
+        BuiltIn.Timestamp or BuiltIn.TraceId or BuiltIn.SpanId or BuiltIn.Service or BuiltIn.Environment => true,
+        BuiltIn.Name or BuiltIn.Kind or BuiltIn.Status or BuiltIn.Duration => target == TqlTarget.Spans,
+        _ => target == TqlTarget.Events,
+    };
+
+    /// <summary>Canonical span status names, for <c>@Status</c> comparisons and autocomplete.</summary>
+    public static IReadOnlyList<string> SpanStatuses { get; } = ["Unset", "Ok", "Error"];
+
+    /// <summary>Canonical span kind names, for <c>@Kind</c> comparisons and autocomplete.</summary>
+    public static IReadOnlyList<string> SpanKinds { get; } = ["Unspecified", "Internal", "Server", "Client", "Producer", "Consumer"];
 }
 
 public abstract record Literal(TextSpan Span) : Operand(Span);

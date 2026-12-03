@@ -206,12 +206,12 @@ public sealed class OtlpTraceKeyTests(KeyRequiredFactory factory) : IClassFixtur
         var trace = await admin.GetFromJsonAsync<TraceDto>($"/api/traces/{traceId}", Ct);
         Assert.Equal(2, trace!.Spans.Count);
 
-        // Reading traces needs a signed-in user; a key (even one with read permission) is not enough.
+        // Reading traces works like reading events: a signed-in user or a key with read permission.
         var reader = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "r", permissions = new[] { "read" } }, Ct))
             .Content.ReadFromJsonAsync<CreatedApiKeyDto>(Ct))!.Token;
         var read = new HttpRequestMessage(HttpMethod.Get, $"/api/traces/{traceId}");
         read.Headers.Authorization = new AuthenticationHeaderValue("Bearer", reader);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await factory.CreateClient().SendAsync(read, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().SendAsync(read, Ct)).StatusCode);
         Assert.All(trace.Spans, s => Assert.Equal("prod", s.Attributes["env"].GetString()));
         Assert.All(trace.Spans, s => Assert.NotNull(s.ApiKeyId));
     }

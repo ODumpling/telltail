@@ -25,11 +25,15 @@ public static class SqlTranslator
     public const string ResourceColumn = "resource";
 
     /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
-    public static SqlFilter Translate(Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql")
+    /// <param name="target">
+    /// The schema the filter runs against (parse it for the same target). <see cref="TqlTarget.Spans"/>: the logical
+    /// spans schema (<c>start</c>, <c>name</c>, <c>kind</c>, <c>status</c>, <c>duration_ns</c>, ... plus the shared columns).
+    /// </param>
+    public static SqlFilter Translate(Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql", TqlTarget target = TqlTarget.Events)
     {
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(dialect);
-        var context = new Context(dialect, parameterPrefix);
+        var context = new Context(dialect, parameterPrefix, target);
         var sql = new StringBuilder();
         context.Write(filter, sql);
         return new SqlFilter(sql.ToString(), context.Parameters);
@@ -50,7 +54,7 @@ public static class SqlTranslator
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(dialect);
-        var context = new Context(dialect, parameterPrefix);
+        var context = new Context(dialect, parameterPrefix, TqlTarget.Events);
 
         // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
         // parameters) appears once.
@@ -94,8 +98,13 @@ public static class SqlTranslator
         return new SqlStatement(sql.ToString(), context.Parameters);
     }
 
-    private static (string Column, SqlType Type, bool Nullable) Column(BuiltIn field) => field switch
+    private static (string Column, SqlType Type, bool Nullable) Column(BuiltIn field, TqlTarget target) => field switch
     {
+        BuiltIn.Timestamp when target == TqlTarget.Spans => ("start", SqlType.Timestamp, false),
+        BuiltIn.Name => ("name", SqlType.String, false),
+        BuiltIn.Kind => ("kind", SqlType.String, false),
+        BuiltIn.Status => ("status", SqlType.String, false),
+        BuiltIn.Duration => ("(duration_ns / 1000000.0)", SqlType.Number, false),
         BuiltIn.Level => ("level", SqlType.String, false),
         BuiltIn.Message => ("message", SqlType.String, false),
         BuiltIn.MessageTemplate => ("message_template", SqlType.String, false),
@@ -121,9 +130,11 @@ public static class SqlTranslator
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 
-    private sealed class Context(ISqlDialect dialect, string prefix)
+    private sealed class Context(ISqlDialect dialect, string prefix, TqlTarget target)
     {
         public List<SqlParameter> Parameters { get; } = [];
+
+        private (string Column, SqlType Type, bool Nullable) Column(BuiltIn field) => SqlTranslator.Column(field, target);
 
         public void Write(Predicate predicate, StringBuilder sql)
         {
@@ -280,7 +291,7 @@ public static class SqlTranslator
             return rank.Append(" END").ToString();
         }
 
-        private static bool IsNullable(Property property) => property is not BuiltInProperty b || Column(b.Field).Nullable;
+        private bool IsNullable(Property property) => property is not BuiltInProperty b || Column(b.Field).Nullable;
 
         private string Path(AttributeProperty attribute) => Bind(dialect.JsonPath(attribute.Path), SqlType.String);
 

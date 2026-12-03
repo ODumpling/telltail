@@ -350,6 +350,9 @@ public sealed class ClickHouseStorageTests(ClickHouseFixture fixture) : IClassFi
         Assert.Equal(HttpStatusCode.NotImplemented, ingest.StatusCode);
         Assert.Contains("not supported on the ClickHouse", await ingest.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.NotImplemented, read.StatusCode);
+        var list = await server.CreateAuthenticatedClient().GetAsync("/api/traces", Ct);
+        Assert.Equal(HttpStatusCode.NotImplemented, list.StatusCode);
+        Assert.Contains("not supported on the ClickHouse", await list.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
     }
 
     internal static async Task PostAsync(HttpClient client, string json)
