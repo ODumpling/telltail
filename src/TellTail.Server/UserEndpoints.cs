@@ -26,17 +26,15 @@ public static class UserEndpoints
     }
 
     /// <summary>
-    /// Creates a user with <paramref name="role"/> and records <paramref name="audit"/> in one transaction; on failure
-    /// returns a validation problem.
+    /// Creates a user with <paramref name="role"/> and records <paramref name="audit"/>, in the transaction of the
+    /// <see cref="UserAuthentication.UserGate"/> the caller holds (and commits); on failure returns a validation problem.
     /// </summary>
     internal static async Task<(TellTailUser? User, IResult? Errors)> CreateUserAsync(
         UserManager<TellTailUser> users,
-        MetadataDbContext db,
         string? userName,
         string? password,
         string role,
-        Func<TellTailUser, Task> audit,
-        CancellationToken cancellationToken)
+        Func<TellTailUser, Task> audit)
     {
         var user = new TellTailUser(userName?.Trim() ?? "");
         if (string.IsNullOrEmpty(user.UserName))
@@ -44,7 +42,6 @@ public static class UserEndpoints
             return (null, ValidationProblem(IdentityResult.Failed(new IdentityError { Code = "InvalidUserName", Description = "A user name is required." })));
         }
 
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var created = await users.CreateAsync(user, password ?? "");
         if (created.Succeeded)
         {
@@ -57,7 +54,6 @@ public static class UserEndpoints
         }
 
         await audit(user);
-        await transaction.CommitAsync(cancellationToken);
         return (user, null);
     }
 
@@ -85,33 +81,26 @@ public static class UserEndpoints
             return InvalidRole();
         }
 
-        await gate.Lock.WaitAsync(cancellationToken);
-        try
-        {
-            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
-            {
-                return TypedResults.Forbid();
-            }
+        await using var held = await gate.EnterAsync(db, cancellationToken);
 
-            var (user, errors) = await CreateUserAsync(
-                users,
-                db,
-                request.UserName,
-                request.Password,
-                role,
-                created => audit.RecordAsync(AuditActions.UserCreate, Target(created), $"Role: {role}", cancellationToken: cancellationToken),
-                cancellationToken);
-            if (user is null)
-            {
-                return errors!;
-            }
-
-            return TypedResults.Created((string?)null, ToDto(user, role));
-        }
-        finally
+        if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
         {
-            gate.Lock.Release();
+            return TypedResults.Forbid();
         }
+
+        var (user, errors) = await CreateUserAsync(
+            users,
+            request.UserName,
+            request.Password,
+            role,
+            created => audit.RecordAsync(AuditActions.UserCreate, Target(created), $"Role: {role}", cancellationToken: cancellationToken));
+        if (user is null)
+        {
+            return errors!;
+        }
+
+        await held.CommitAsync(cancellationToken);
+        return TypedResults.Created((string?)null, ToDto(user, role));
     }
 
     private static async Task<IResult> Update(
@@ -132,78 +121,71 @@ public static class UserEndpoints
             return InvalidRole();
         }
 
-        await gate.Lock.WaitAsync(cancellationToken);
-        try
+        await using var held = await gate.EnterAsync(db, cancellationToken);
+
+        if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
         {
-            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
-            {
-                return TypedResults.Forbid();
-            }
-
-            if (await users.FindByIdAsync(id) is not { } user)
-            {
-                return TypedResults.NotFound();
-            }
-
-            var sso = await db.UserLogins.AnyAsync(l => l.UserId == user.Id, cancellationToken);
-            var currentRoles = await users.GetRolesAsync(user);
-            var currentRole = Role.All.FirstOrDefault(currentRoles.Contains);
-            newRole ??= currentRole;
-            var disabled = request.Disabled ?? user.Disabled;
-            if (newRole == currentRole && disabled == user.Disabled)
-            {
-                return TypedResults.Ok(ToDto(user, currentRole, sso));
-            }
-
-            if (id == users.GetUserId(http.User))
-            {
-                return Conflict("You can't change your own role or disable yourself.");
-            }
-
-            if (await RemovesLastAdminAsync(db, user, currentRole, cancellationToken) && (newRole != Role.Admin || disabled))
-            {
-                return Conflict("At least one enabled Admin must remain.");
-            }
-
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            if (newRole != currentRole)
-            {
-                var changed = await users.RemoveFromRolesAsync(user, currentRoles);
-                if (changed.Succeeded)
-                {
-                    changed = await users.AddToRoleAsync(user, newRole!);
-                }
-
-                if (!changed.Succeeded)
-                {
-                    return ValidationProblem(changed);
-                }
-
-                await audit.RecordAsync(
-                    AuditActions.UserRoleChange, Target(user), $"Role: {currentRole ?? "none"} → {newRole}", cancellationToken: cancellationToken);
-            }
-
-            if (disabled != user.Disabled)
-            {
-                user.Disabled = disabled;
-
-                // A new stamp also ends the user's existing sessions.
-                var changed = await users.UpdateSecurityStampAsync(user);
-                if (!changed.Succeeded)
-                {
-                    return ValidationProblem(changed);
-                }
-
-                await audit.RecordAsync(disabled ? AuditActions.UserDisable : AuditActions.UserEnable, Target(user), cancellationToken: cancellationToken);
-            }
-
-            await transaction.CommitAsync(cancellationToken);
-            return TypedResults.Ok(ToDto(user, newRole, sso));
+            return TypedResults.Forbid();
         }
-        finally
+
+        if (await users.FindByIdAsync(id) is not { } user)
         {
-            gate.Lock.Release();
+            return TypedResults.NotFound();
         }
+
+        var sso = await db.UserLogins.AnyAsync(l => l.UserId == user.Id, cancellationToken);
+        var currentRoles = await users.GetRolesAsync(user);
+        var currentRole = Role.All.FirstOrDefault(currentRoles.Contains);
+        newRole ??= currentRole;
+        var disabled = request.Disabled ?? user.Disabled;
+        if (newRole == currentRole && disabled == user.Disabled)
+        {
+            return TypedResults.Ok(ToDto(user, currentRole, sso));
+        }
+
+        if (id == users.GetUserId(http.User))
+        {
+            return Conflict("You can't change your own role or disable yourself.");
+        }
+
+        if (await RemovesLastAdminAsync(db, user, currentRole, cancellationToken) && (newRole != Role.Admin || disabled))
+        {
+            return Conflict("At least one enabled Admin must remain.");
+        }
+
+        if (newRole != currentRole)
+        {
+            var changed = await users.RemoveFromRolesAsync(user, currentRoles);
+            if (changed.Succeeded)
+            {
+                changed = await users.AddToRoleAsync(user, newRole!);
+            }
+
+            if (!changed.Succeeded)
+            {
+                return ValidationProblem(changed);
+            }
+
+            await audit.RecordAsync(
+                AuditActions.UserRoleChange, Target(user), $"Role: {currentRole ?? "none"} → {newRole}", cancellationToken: cancellationToken);
+        }
+
+        if (disabled != user.Disabled)
+        {
+            user.Disabled = disabled;
+
+            // A new stamp also ends the user's existing sessions.
+            var changed = await users.UpdateSecurityStampAsync(user);
+            if (!changed.Succeeded)
+            {
+                return ValidationProblem(changed);
+            }
+
+            await audit.RecordAsync(disabled ? AuditActions.UserDisable : AuditActions.UserEnable, Target(user), cancellationToken: cancellationToken);
+        }
+
+        await held.CommitAsync(cancellationToken);
+        return TypedResults.Ok(ToDto(user, newRole, sso));
     }
 
     private static async Task<IResult> ResetPassword(
@@ -218,55 +200,50 @@ public static class UserEndpoints
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
-        await gate.Lock.WaitAsync(cancellationToken);
-        try
+        await using var held = await gate.EnterAsync(db, cancellationToken);
+
+        if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
         {
-            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
-            {
-                return TypedResults.Forbid();
-            }
-
-            if (await users.FindByIdAsync(id) is not { } user)
-            {
-                return TypedResults.NotFound();
-            }
-
-            var password = request.Password ?? "";
-            var errors = new List<IdentityError>();
-            foreach (var validator in users.PasswordValidators)
-            {
-                errors.AddRange((await validator.ValidateAsync(users, user, password)).Errors);
-            }
-
-            if (errors.Count > 0)
-            {
-                return ValidationProblem(IdentityResult.Failed([.. errors]));
-            }
-
-            // New hash, lockout cleared, new security stamp (ends the user's sessions) in one save.
-            user.PasswordHash = users.PasswordHasher.HashPassword(user, password);
-            user.AccessFailedCount = 0;
-            user.LockoutEnd = null;
-            var updated = await users.UpdateSecurityStampAsync(user);
-            if (!updated.Succeeded)
-            {
-                return ValidationProblem(updated);
-            }
-
-            await audit.RecordAsync(AuditActions.UserPasswordReset, Target(user), "Sessions ended, lockout cleared", cancellationToken: cancellationToken);
-
-            if (id == users.GetUserId(http.User))
-            {
-                // Keep the Admin who reset their own password signed in.
-                await signIn.SignInAsync(user, isPersistent: false);
-            }
-
-            return TypedResults.NoContent();
+            return TypedResults.Forbid();
         }
-        finally
+
+        if (await users.FindByIdAsync(id) is not { } user)
         {
-            gate.Lock.Release();
+            return TypedResults.NotFound();
         }
+
+        var password = request.Password ?? "";
+        var errors = new List<IdentityError>();
+        foreach (var validator in users.PasswordValidators)
+        {
+            errors.AddRange((await validator.ValidateAsync(users, user, password)).Errors);
+        }
+
+        if (errors.Count > 0)
+        {
+            return ValidationProblem(IdentityResult.Failed([.. errors]));
+        }
+
+        // New hash, lockout cleared, new security stamp (ends the user's sessions) in one save.
+        user.PasswordHash = users.PasswordHasher.HashPassword(user, password);
+        user.AccessFailedCount = 0;
+        user.LockoutEnd = null;
+        var updated = await users.UpdateSecurityStampAsync(user);
+        if (!updated.Succeeded)
+        {
+            return ValidationProblem(updated);
+        }
+
+        await audit.RecordAsync(AuditActions.UserPasswordReset, Target(user), "Sessions ended, lockout cleared", cancellationToken: cancellationToken);
+        await held.CommitAsync(cancellationToken);
+
+        if (id == users.GetUserId(http.User))
+        {
+            // Keep the Admin who reset their own password signed in.
+            await signIn.SignInAsync(user, isPersistent: false);
+        }
+
+        return TypedResults.NoContent();
     }
 
     private static async Task<IResult> Delete(
@@ -280,45 +257,38 @@ public static class UserEndpoints
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
-        await gate.Lock.WaitAsync(cancellationToken);
-        try
+        await using var held = await gate.EnterAsync(db, cancellationToken);
+
+        if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
         {
-            if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
-            {
-                return TypedResults.Forbid();
-            }
-
-            if (await users.FindByIdAsync(id) is not { } user)
-            {
-                return TypedResults.NotFound();
-            }
-
-            if (id == users.GetUserId(http.User))
-            {
-                return Conflict("You can't delete yourself.");
-            }
-
-            var role = Role.All.FirstOrDefault((await users.GetRolesAsync(user)).Contains);
-            if (await RemovesLastAdminAsync(db, user, role, cancellationToken))
-            {
-                return Conflict("At least one enabled Admin must remain.");
-            }
-
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-            var deleted = await users.DeleteAsync(user);
-            if (!deleted.Succeeded)
-            {
-                return ValidationProblem(deleted);
-            }
-
-            await audit.RecordAsync(AuditActions.UserDelete, Target(user), role is null ? null : $"Role: {role}", cancellationToken: cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            return TypedResults.NoContent();
+            return TypedResults.Forbid();
         }
-        finally
+
+        if (await users.FindByIdAsync(id) is not { } user)
         {
-            gate.Lock.Release();
+            return TypedResults.NotFound();
         }
+
+        if (id == users.GetUserId(http.User))
+        {
+            return Conflict("You can't delete yourself.");
+        }
+
+        var role = Role.All.FirstOrDefault((await users.GetRolesAsync(user)).Contains);
+        if (await RemovesLastAdminAsync(db, user, role, cancellationToken))
+        {
+            return Conflict("At least one enabled Admin must remain.");
+        }
+
+        var deleted = await users.DeleteAsync(user);
+        if (!deleted.Succeeded)
+        {
+            return ValidationProblem(deleted);
+        }
+
+        await audit.RecordAsync(AuditActions.UserDelete, Target(user), role is null ? null : $"Role: {role}", cancellationToken: cancellationToken);
+        await held.CommitAsync(cancellationToken);
+        return TypedResults.NoContent();
     }
 
     /// <summary>

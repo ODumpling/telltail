@@ -3,7 +3,11 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TellTail.Data;
 using TellTail.Server;
 
@@ -15,6 +19,13 @@ public sealed class AuthTests : IAsyncDisposable
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private static readonly object Admin = new { userName = TellTailFactory.AdminUserName, password = TellTailFactory.AdminPassword };
+
+    private static readonly object AdminSetup = new
+    {
+        userName = TellTailFactory.AdminUserName,
+        password = TellTailFactory.AdminPassword,
+        setupToken = TellTailFactory.SetupToken,
+    };
 
     private readonly TellTailFactory _server = TellTailFactory.With(new Dictionary<string, string> { ["Ingest:RequireApiKey"] = "true" });
 
@@ -52,7 +63,7 @@ public sealed class AuthTests : IAsyncDisposable
     {
         var client = Browser();
 
-        var setup = await client.PostAsJsonAsync("/api/auth/setup", Admin, Ct);
+        var setup = await client.PostAsJsonAsync("/api/auth/setup", AdminSetup, Ct);
         Assert.Equal(HttpStatusCode.OK, setup.StatusCode);
         Assert.Equal(TellTailFactory.AdminUserName, (await setup.Content.ReadFromJsonAsync<UserDto>(Ct))!.UserName);
         AssertAuthCookie(setup);
@@ -60,19 +71,19 @@ public sealed class AuthTests : IAsyncDisposable
         Assert.Equal(new AuthStateDto(true, false, new UserDto("admin", "Admin")), await client.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct));
         Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/apikeys", Ct)).StatusCode);
 
-        var again = await client.PostAsJsonAsync("/api/auth/setup", new { userName = "intruder", password = "another long password" }, Ct);
+        var again = await client.PostAsJsonAsync("/api/auth/setup", new { userName = "intruder", password = "another long password", setupToken = TellTailFactory.SetupToken }, Ct);
         Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
         var stranger = Browser();
-        Assert.Equal(HttpStatusCode.Conflict, (await stranger.PostAsJsonAsync("/api/auth/setup", new { userName = "intruder", password = "another long password" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await stranger.PostAsJsonAsync("/api/auth/setup", new { userName = "intruder", password = "another long password", setupToken = TellTailFactory.SetupToken }, Ct)).StatusCode);
         Assert.Equal(new AuthStateDto(true, false, null), await stranger.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct));
-        Assert.Equal(HttpStatusCode.Unauthorized, (await stranger.PostAsJsonAsync("/api/auth/login", new { userName = "intruder", password = "another long password" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await stranger.PostAsJsonAsync("/api/auth/login", new { userName = "intruder", password = "another long password", setupToken = TellTailFactory.SetupToken }, Ct)).StatusCode);
     }
 
     [Fact]
     public async Task Concurrent_setups_create_exactly_one_user()
     {
         var results = await Task.WhenAll(Enumerable.Range(0, 5).Select(i =>
-            Browser().PostAsJsonAsync("/api/auth/setup", new { userName = $"admin{i}", password = TellTailFactory.AdminPassword }, Ct)));
+            Browser().PostAsJsonAsync("/api/auth/setup", new { userName = $"admin{i}", password = TellTailFactory.AdminPassword, setupToken = TellTailFactory.SetupToken }, Ct)));
 
         Assert.Single(results, r => r.StatusCode == HttpStatusCode.OK);
         Assert.Equal(4, results.Count(r => r.StatusCode == HttpStatusCode.Conflict));
@@ -84,11 +95,94 @@ public sealed class AuthTests : IAsyncDisposable
     [InlineData("admin", "short", "password")]
     public async Task Setup_rejects_invalid_credentials(string userName, string password, string field)
     {
-        var response = await Browser().PostAsJsonAsync("/api/auth/setup", new { userName, password }, Ct);
+        var response = await Browser().PostAsJsonAsync("/api/auth/setup", new { userName, password, setupToken = TellTailFactory.SetupToken }, Ct);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty(field, out _));
         Assert.True((await Browser().GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.SetupRequired);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("not-the-token")]
+    public async Task Setup_needs_the_setup_token(string? setupToken)
+    {
+        var response = await Browser().PostAsJsonAsync(
+            "/api/auth/setup", new { userName = "admin", password = TellTailFactory.AdminPassword, setupToken }, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("setupToken", out _));
+        Assert.Equal(0L, await Scalar("SELECT COUNT(*) FROM AspNetUsers"));
+        Assert.Equal(1L, await Scalar("SELECT COUNT(*) FROM AuditEntries WHERE Action = 'auth.setup' AND Outcome = 'Failure' AND ActorName = 'admin'"));
+
+        // Surrounding spaces and letter case don't matter.
+        var setup = await Browser().PostAsJsonAsync(
+            "/api/auth/setup", new { userName = "admin", password = TellTailFactory.AdminPassword, setupToken = $" {TellTailFactory.SetupToken.ToUpperInvariant()} " }, Ct);
+        Assert.Equal(HttpStatusCode.OK, setup.StatusCode);
+    }
+
+    [Fact]
+    public async Task Without_a_configured_token_one_is_generated_logged_and_used_once()
+    {
+        var log = new LogCapture();
+        var dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
+        try
+        {
+            var settings = new Dictionary<string, string> { ["Auth:SetupToken"] = "" };
+            string token;
+            await using (var server = TellTailFactory.WithDataPath(dataPath, settings, services: s => s.AddSingleton<ILoggerProvider>(log)))
+            {
+                var client = server.CreateClient();
+                client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+                token = Assert.Single(log.Messages.Select(m => Regex.Match(m, "Setup token: ([A-Z0-9]{24})$")), m => m.Success).Groups[1].Value;
+
+                var wrong = await client.PostAsJsonAsync("/api/auth/setup", new { userName = "admin", password = TellTailFactory.AdminPassword, setupToken = TellTailFactory.SetupToken }, Ct);
+                Assert.Equal(HttpStatusCode.BadRequest, wrong.StatusCode);
+                var setup = await client.PostAsJsonAsync("/api/auth/setup", new { userName = "admin", password = TellTailFactory.AdminPassword, setupToken = token }, Ct);
+                Assert.Equal(HttpStatusCode.OK, setup.StatusCode);
+            }
+
+            SqliteConnection.ClearAllPools();
+            log.Messages.Clear();
+            await using (var server = TellTailFactory.WithDataPath(dataPath, settings, services: s => s.AddSingleton<ILoggerProvider>(log)))
+            {
+                server.CreateClient();
+                Assert.DoesNotContain(log.Messages, m => m.Contains("Setup token", StringComparison.Ordinal) || m.Contains(token, StringComparison.Ordinal));
+                await using var scope = server.Services.CreateAsyncScope();
+                Assert.False(await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().SetupTokens.AnyAsync(Ct));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Sign_in_cookie_is_secure_behind_a_tls_proxy()
+    {
+        // ASPNETCORE_FORWARDEDHEADERS_ENABLED=true: the proxy's X-Forwarded-Proto says the browser used HTTPS.
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["FORWARDEDHEADERS_ENABLED"] = "true" });
+        server.CreateAuthenticatedClient();
+
+        async Task<string> LoginCookie(string? forwardedProto)
+        {
+            var client = server.CreateClient();
+            client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+            if (forwardedProto is not null)
+            {
+                client.DefaultRequestHeaders.Add("X-Forwarded-Proto", forwardedProto);
+            }
+
+            var login = await client.PostAsJsonAsync("/api/auth/login", Admin, Ct);
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+            return Assert.Single(login.Headers.GetValues("Set-Cookie"), c => c.StartsWith(UserAuthentication.CookieName + "=", StringComparison.Ordinal));
+        }
+
+        Assert.Contains("secure", await LoginCookie("https"), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("secure", await LoginCookie(null), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -169,7 +263,7 @@ public sealed class AuthTests : IAsyncDisposable
 
         var noHeader = _server.CreateClient();
         Assert.Equal(HttpStatusCode.BadRequest, (await noHeader.PostAsJsonAsync("/api/auth/login", Admin, Ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.BadRequest, (await noHeader.PostAsJsonAsync("/api/auth/setup", Admin, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await noHeader.PostAsJsonAsync("/api/auth/setup", AdminSetup, Ct)).StatusCode);
     }
 
     [Fact]
@@ -250,6 +344,25 @@ public sealed class AuthTests : IAsyncDisposable
     private static StringContent Json(string json) => new(json, Encoding.UTF8, "application/json");
 
     private sealed record UserDto(string UserName, string? Role = null);
+
+    private sealed class LogCapture : ILoggerProvider, ILogger
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<string> Messages { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Messages.Enqueue(formatter(state, exception));
+
+        public void Dispose()
+        {
+        }
+    }
 
     private sealed record AuthStateDto(bool Enabled, bool SetupRequired, UserDto? User);
 }

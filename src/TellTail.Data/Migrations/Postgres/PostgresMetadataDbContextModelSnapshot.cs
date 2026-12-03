@@ -592,6 +592,24 @@ namespace TellTail.Data.Migrations.Postgres
                     b.ToTable("Signals");
                 });
 
+            modelBuilder.Entity("TellTail.Data.Users.SetupToken", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Token")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("SetupTokens");
+                });
+
             modelBuilder.Entity("TellTail.Data.Users.TellTailUser", b =>
                 {
                     b.Property<string>("Id")

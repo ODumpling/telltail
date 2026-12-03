@@ -40,6 +40,7 @@ describe('Setup wizard', () => {
     expect(await screen.findByRole('heading', { name: 'Welcome to TellTail' })).toBeInTheDocument()
     expect(router.state.location.pathname).toBe('/setup')
     const form = screen.getByRole('form', { name: 'Create admin account' })
+    await user.type(within(form).getByLabelText('Setup token'), ' ABCD2345 ')
     await user.type(within(form).getByLabelText('User name'), 'admin')
     await user.type(within(form).getByLabelText('Password'), 'correct horse battery')
     await user.type(within(form).getByLabelText('Confirm password'), 'correct horse batterx')
@@ -53,7 +54,11 @@ describe('Setup wizard', () => {
 
     expect(await screen.findByRole('heading', { name: 'Events' })).toBeInTheDocument()
     const [, init] = fetchMock.mock.calls.find(([input]) => input === '/api/auth/setup')!
-    expect(JSON.parse(String(init?.body))).toEqual({ userName: 'admin', password: 'correct horse battery' })
+    expect(JSON.parse(String(init?.body))).toEqual({
+      userName: 'admin',
+      password: 'correct horse battery',
+      setupToken: 'ABCD2345',
+    })
     expect(init?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
     expect(screen.getByText('admin')).toBeInTheDocument()
   })
@@ -68,12 +73,45 @@ describe('Setup wizard', () => {
     renderApp('/setup')
 
     const form = await screen.findByRole('form', { name: 'Create admin account' })
+    await user.type(within(form).getByLabelText('Setup token'), 'token')
     await user.type(within(form).getByLabelText('User name'), 'bad name')
     await user.type(within(form).getByLabelText('Password'), 'correct horse battery')
     await user.type(within(form).getByLabelText('Confirm password'), 'correct horse battery')
     await user.click(within(form).getByRole('button', { name: 'Create admin' }))
 
     expect(await within(form).findByRole('alert')).toHaveTextContent('User name is invalid.')
+  })
+
+  it('moves to sign-in when setup was completed elsewhere (e.g. another tab)', async () => {
+    const user = userEvent.setup()
+    let state: AuthState = { enabled: true, setupRequired: true, user: null }
+    stubApi(() => state, {
+      'POST /api/auth/setup': () => {
+        state = signedOut
+        return Response.json({ title: 'Setup is already complete' }, { status: 409 })
+      },
+    })
+
+    const { router } = renderApp('/setup')
+
+    const form = await screen.findByRole('form', { name: 'Create admin account' })
+    await user.type(within(form).getByLabelText('Setup token'), 'token')
+    await user.type(within(form).getByLabelText('User name'), 'admin')
+    await user.type(within(form).getByLabelText('Password'), 'correct horse battery')
+    await user.type(within(form).getByLabelText('Confirm password'), 'correct horse battery')
+    await user.click(within(form).getByRole('button', { name: 'Create admin' }))
+
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/login')
+  })
+
+  it('warns that the password travels unencrypted over plain HTTP', async () => {
+    vi.stubGlobal('isSecureContext', false)
+    stubApi(() => ({ enabled: true, setupRequired: true, user: null }))
+
+    renderApp('/setup')
+
+    expect(await screen.findByRole('note')).toHaveTextContent('This connection isn’t encrypted')
   })
 
   it('is not reachable once setup is done', async () => {

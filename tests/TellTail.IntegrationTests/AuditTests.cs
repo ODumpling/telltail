@@ -57,7 +57,7 @@ public sealed class AuditTests : IAsyncDisposable
         // Endpoint name → a request that should succeed, and the action it must record. Runs in this order.
         var recipes = new List<(string Endpoint, string Action, Func<Task<HttpResponseMessage>> Send)>
         {
-            ("Setup", AuditActions.Setup, () => admin.PostAsJsonAsync("/api/auth/setup", new { userName = "admin", password = Password }, Ct)),
+            ("Setup", AuditActions.Setup, () => admin.PostAsJsonAsync("/api/auth/setup", new { userName = "admin", password = Password, setupToken = TellTailFactory.SetupToken }, Ct)),
             ("Login", AuditActions.Login, () => anonymous.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = Password }, Ct)),
             ("CreateUser", AuditActions.UserCreate, async () =>
             {

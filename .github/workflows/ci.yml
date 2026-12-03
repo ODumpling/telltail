@@ -111,6 +111,7 @@ jobs:
           curl -fsS http://localhost:5341/api/version
           curl -fsS http://localhost:5341/ | grep -q '<title>TellTail</title>'
           test "$(docker exec telltail id -u)" != 0
+          docker logs telltail 2>&1 | grep 'Setup token: ' > /dev/null
 
       # A startup failure (here: metadata store unreachable) must exit 1 promptly, not crash or hang.
       - name: Startup failure exits

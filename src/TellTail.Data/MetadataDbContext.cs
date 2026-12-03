@@ -43,6 +43,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<Signal> Signals => Set<Signal>();
 
+    public DbSet<SetupToken> SetupTokens => Set<SetupToken>();
+
     /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
@@ -58,6 +60,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         redaction.Property(r => r.Id).ValueGeneratedNever();
         redaction.Property(r => r.Rules).HasConversion(RulesConverter, RulesComparer);
         redaction.HasData(new RedactionSettings { Rules = [.. RedactionRule.Defaults] });
+
+        var setupToken = modelBuilder.Entity<SetupToken>();
+        setupToken.Property(t => t.Id).ValueGeneratedNever();
+        setupToken.Property(t => t.Token).HasMaxLength(SetupToken.MaxLength);
 
         modelBuilder.Entity<IdentityRole>().HasData(Role.All.Select(role => new IdentityRole(role)
         {

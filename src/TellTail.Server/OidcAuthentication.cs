@@ -203,76 +203,69 @@ public static class OidcAuthentication
             var login = new UserLoginInfo(sub.Issuer, sub.Value, Options.DisplayName);
             var mappedRole = Options.Roles.Count == 0 ? null : MapRole(principal) ?? Options.DefaultRole;
 
-            await gate.Lock.WaitAsync(cancellationToken);
-            try
+            await using var held = await gate.EnterAsync(db, cancellationToken);
+
+            if (!await users.Users.AnyAsync(cancellationToken))
             {
-                if (!await users.Users.AnyAsync(cancellationToken))
+                logger.LogWarning("OIDC sign-in refused: finish setup (create the first admin) first");
+                return (null, "setup isn't complete");
+            }
+
+            var user = await users.FindByLoginAsync(login.LoginProvider, login.ProviderKey);
+            var linked = user is not null;
+            if (user is null && VerifiedEmail(principal) is { } email && await FindLinkableAsync(email, cancellationToken) is { } local)
+            {
+                user = local;
+            }
+
+            if (user is not null && (!await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user)))
+            {
+                logger.LogInformation("OIDC sign-in refused for {UserName}: the user is disabled or locked out", user.UserName);
+                return (user, "the user is disabled or locked out");
+            }
+
+            if (user is null)
+            {
+                if (!Options.AutoProvision)
                 {
-                    logger.LogWarning("OIDC sign-in refused: finish setup (create the first admin) first");
-                    return (null, "setup isn't complete");
+                    logger.LogInformation("OIDC sign-in refused for {Subject}: unknown user and auto-provisioning is off", sub.Value);
+                    return (null, "unknown user and auto-provisioning is off");
                 }
 
-                var user = await users.FindByLoginAsync(login.LoginProvider, login.ProviderKey);
-                var linked = user is not null;
-                if (user is null && VerifiedEmail(principal) is { } email && await FindLinkableAsync(email, cancellationToken) is { } local)
-                {
-                    user = local;
-                }
-
-                if (user is not null && (!await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user)))
-                {
-                    logger.LogInformation("OIDC sign-in refused for {UserName}: the user is disabled or locked out", user.UserName);
-                    return (user, "the user is disabled or locked out");
-                }
-
-                await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+                var role = mappedRole ?? Options.DefaultRole;
+                user = await CreateAsync(principal, login, role);
                 if (user is null)
                 {
-                    if (!Options.AutoProvision)
-                    {
-                        logger.LogInformation("OIDC sign-in refused for {Subject}: unknown user and auto-provisioning is off", sub.Value);
-                        return (null, "unknown user and auto-provisioning is off");
-                    }
-
-                    var role = mappedRole ?? Options.DefaultRole;
-                    user = await CreateAsync(principal, login, role);
-                    if (user is null)
-                    {
-                        return (null, "couldn't create the user");
-                    }
-
-                    await audit.RecordAsync(
-                        AuditActions.UserCreate, UserEndpoints.Target(user), $"Role: {role}; auto-provisioned", actor: Mapping, cancellationToken: cancellationToken);
-                }
-                else
-                {
-                    if (!linked && !Succeeded(await users.AddLoginAsync(user, login), "link"))
-                    {
-                        return (user, "couldn't link the identity");
-                    }
-
-                    if (!linked)
-                    {
-                        logger.LogInformation("Linked OIDC identity {Subject} to user {UserName} by verified email", sub.Value, user.UserName);
-                        await audit.RecordAsync(
-                            AuditActions.UserLink, UserEndpoints.Target(user), "Linked by verified email", actor: Mapping, cancellationToken: cancellationToken);
-                    }
-
-                    if (mappedRole is not null && !await ApplyRoleAsync(user, mappedRole, cancellationToken))
-                    {
-                        return (user, "couldn't apply the mapped role");
-                    }
+                    return (null, "couldn't create the user");
                 }
 
-                await audit.RecordAsync(AuditActions.Login, details: "Single sign-on", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
-                await transaction.CommitAsync(cancellationToken);
-                await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: Scheme);
-                return (user, null);
+                await audit.RecordAsync(
+                    AuditActions.UserCreate, UserEndpoints.Target(user), $"Role: {role}; auto-provisioned", actor: Mapping, cancellationToken: cancellationToken);
             }
-            finally
+            else
             {
-                gate.Lock.Release();
+                if (!linked && !Succeeded(await users.AddLoginAsync(user, login), "link"))
+                {
+                    return (user, "couldn't link the identity");
+                }
+
+                if (!linked)
+                {
+                    logger.LogInformation("Linked OIDC identity {Subject} to user {UserName} by verified email", sub.Value, user.UserName);
+                    await audit.RecordAsync(
+                        AuditActions.UserLink, UserEndpoints.Target(user), "Linked by verified email", actor: Mapping, cancellationToken: cancellationToken);
+                }
+
+                if (mappedRole is not null && !await ApplyRoleAsync(user, mappedRole, cancellationToken))
+                {
+                    return (user, "couldn't apply the mapped role");
+                }
             }
+
+            await audit.RecordAsync(AuditActions.Login, details: "Single sign-on", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
+            await held.CommitAsync(cancellationToken);
+            await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: Scheme);
+            return (user, null);
         }
 
         /// <summary>The highest role whose configured claim values the principal carries, or null.</summary>
