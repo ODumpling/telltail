@@ -580,12 +580,23 @@ export type RetentionRun = {
   bytesDeleted: number
   auditEntriesDeleted: number
   error: string | null
+  /** Segments rewritten without the events a rule expired. */
+  segmentsRewritten?: number
 }
 
-/** Days to keep each signal and the audit log; `null` keeps it forever. */
-export type RetentionSettings = { eventsDays: number | null; spansDays: number | null; auditDays: number | null }
+/** Events matching `filter` (TQL) are kept `days` days; the first matching rule wins. */
+export type EventRetentionRule = { filter: string; days: number }
 
-export type Retention = RetentionSettings & { lastRun: RetentionRun | null }
+/** Days to keep each signal and the audit log; `null` keeps it forever. `eventRules` omitted keeps the saved ones. */
+export type RetentionSettings = {
+  eventsDays: number | null
+  spansDays: number | null
+  auditDays: number | null
+  eventRules?: EventRetentionRule[]
+}
+
+/** `eventRulesSupported` is false on ClickHouse storage, where only the per-signal limits apply. */
+export type Retention = RetentionSettings & { lastRun: RetentionRun | null; eventRulesSupported?: boolean }
 
 export const retentionQuery = queryOptions({
   queryKey: ['retention'],

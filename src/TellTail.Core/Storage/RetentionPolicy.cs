@@ -1,3 +1,5 @@
+using TellTail.Query;
+
 namespace TellTail.Core.Storage;
 
 /// <summary>
@@ -5,16 +7,33 @@ namespace TellTail.Core.Storage;
 /// <c>null</c> keeps that signal forever. Backend-neutral: the embedded store deletes whole expired
 /// segments, a column store would map it to a TTL.
 /// </summary>
+/// <remarks>
+/// <see cref="EventRules"/> refine <see cref="Events"/>: an event matching a rule's filter is kept for that rule's age
+/// (the first matching rule wins, so a rule can keep errors longer or debug events shorter); events matching none use
+/// <see cref="Events"/>. Applied by the embedded store only, by rewriting segments.
+/// </remarks>
 public sealed record RetentionPolicy(TimeSpan? Events, TimeSpan? Spans)
 {
     public static readonly RetentionPolicy KeepForever = new(null, null);
+
+    /// <summary>Per-filter event ages, in priority order.</summary>
+    public IReadOnlyList<RetentionRule> EventRules { get; init; } = [];
+
+    /// <summary>The longest any event is kept, or <c>null</c> when some events are kept forever.</summary>
+    public TimeSpan? LongestEventAge =>
+        Events is { } age ? EventRules.Select(r => r.Age).Append(age).Max() : null;
 }
+
+/// <summary>Events matching <paramref name="Filter"/> (a TQL filter) are kept for <paramref name="Age"/>.</summary>
+public sealed record RetentionRule(Predicate Filter, TimeSpan Age);
 
 /// <summary>What one retention pass removed (event and span segments together).</summary>
 /// <param name="EventsCutoff">Events older than this were eligible; <c>null</c> when events are kept forever.</param>
 /// <param name="SpansCutoff">Spans older than this were eligible; <c>null</c> when spans are kept forever.</param>
+/// <param name="SegmentsRewritten">Segments rewritten without their expired rows (per-filter rules).</param>
 public sealed record RetentionResult(
-    DateTimeOffset? EventsCutoff, int SegmentsDeleted, long RowsDeleted, long BytesDeleted, DateTimeOffset? SpansCutoff = null)
+    DateTimeOffset? EventsCutoff, int SegmentsDeleted, long RowsDeleted, long BytesDeleted, DateTimeOffset? SpansCutoff = null,
+    int SegmentsRewritten = 0)
 {
     public static readonly RetentionResult Nothing = new(null, 0, 0, 0);
 }

@@ -4,6 +4,7 @@ using TellTail.Core.Events;
 using TellTail.Core.Storage;
 using TellTail.Data.Audit;
 using TellTail.Data.Retention;
+using TellTail.Query;
 
 namespace TellTail.Server;
 
@@ -16,7 +17,8 @@ public sealed record RetentionRun(
     long RowsDeleted,
     long BytesDeleted,
     int AuditEntriesDeleted,
-    string? Error);
+    string? Error,
+    int SegmentsRewritten = 0);
 
 /// <summary>
 /// Applies the saved retention policy to the event store and the audit log, one pass at a time, and remembers the
@@ -53,10 +55,12 @@ public sealed partial class RetentionRunner(
 
                 var result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
                 run = new RetentionRun(
-                    startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, auditDeleted, null);
-                if (result.SegmentsDeleted > 0)
+                    startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, auditDeleted,
+                    null, result.SegmentsRewritten);
+                if (result.SegmentsDeleted > 0 || result.SegmentsRewritten > 0)
                 {
-                    LogDeleted(result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, result.EventsCutoff, result.SpansCutoff);
+                    LogDeleted(
+                        result.SegmentsDeleted, result.SegmentsRewritten, result.RowsDeleted, result.BytesDeleted, result.EventsCutoff, result.SpansCutoff);
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -74,13 +78,17 @@ public sealed partial class RetentionRunner(
         }
     }
 
+    /// <summary>The policy the settings describe; event rules are TQL filters, validated when saved.</summary>
     public static RetentionPolicy ToPolicy(RetentionSettings settings) =>
-        new(Days(settings.EventsDays), Days(settings.SpansDays));
+        new(Days(settings.EventsDays), Days(settings.SpansDays))
+        {
+            EventRules = [.. settings.EventRules.Select(r => new RetentionRule(TqlParser.Parse(r.Filter), TimeSpan.FromDays(r.Days)))],
+        };
 
     private static TimeSpan? Days(int? days) => days is { } d ? TimeSpan.FromDays(d) : null;
 
-    [LoggerMessage(LogLevel.Information, "Retention deleted {Segments} segments ({Rows} rows, {Bytes} bytes); events cutoff {EventsCutoff}, spans cutoff {SpansCutoff}")]
-    private partial void LogDeleted(int segments, long rows, long bytes, DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff);
+    [LoggerMessage(LogLevel.Information, "Retention deleted {Segments} segments and rewrote {Rewritten} ({Rows} rows, {Bytes} bytes); events cutoff {EventsCutoff}, spans cutoff {SpansCutoff}")]
+    private partial void LogDeleted(int segments, int rewritten, long rows, long bytes, DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff);
 
     [LoggerMessage(LogLevel.Error, "Retention pass failed")]
     private partial void LogFailed(Exception exception);

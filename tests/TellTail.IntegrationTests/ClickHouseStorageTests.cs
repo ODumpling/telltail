@@ -81,6 +81,18 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
+    public async Task Event_rules_are_embedded_only()
+    {
+        var client = fixture.Server(out _).CreateAuthenticatedClient();
+
+        Assert.False((await client.GetFromJsonAsync<TellTail.Server.RetentionEndpoints.RetentionDto>("/api/retention", Ct))!.EventRulesSupported);
+        var response = await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30, eventRules = new[] { new { filter = "@Level = 'Debug'", days = 3 } } }, Ct);
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("eventRules", await response.Content.ReadAsStringAsync(Ct));
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30, eventRules = Array.Empty<object>() }, Ct)).EnsureSuccessStatusCode();
+    }
+
+    [Fact]
     public async Task A_longer_retention_keeps_rows_the_old_ttl_had_expired()
     {
         var server = fixture.Server(out var database);

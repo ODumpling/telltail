@@ -4,7 +4,8 @@ using TellTail.Core.Storage;
 namespace TellTail.Storage.Embedded;
 
 // Retention: drop whole segments whose newest row is older than their signal's cutoff (events and spans
-// each have their own catalog and cutoff; both are deleted in one transaction).
+// each have their own catalog and cutoff; both are deleted in one transaction). Per-filter event rules rewrite the
+// segments holding expired events instead (DuckDbEventStore.Rewrite.cs).
 //
 // Catalog first, file second. Deleting the catalog rows is the switch point: queries that start after
 // it never list the files; queries that already listed them keep reading them, because the files are
@@ -17,21 +18,56 @@ public sealed partial class DuckDbEventStore
     internal int PendingSegmentDeletes => _reaper.PendingCount;
 
     /// <summary>
-    /// Deletes every event segment whose newest event is older than <c>now - policy.Events</c>, and every
-    /// span segment whose newest span started before <c>now - policy.Spans</c>, catalog row and file.
-    /// A segment holding any newer row is kept whole.
+    /// Deletes every event segment whose newest event is older than every age the policy could keep it for (the events
+    /// age and each rule's), and every span segment whose newest span started before <c>now - policy.Spans</c>,
+    /// catalog row and file. A segment holding any newer row is kept whole, unless the policy has event rules: then each
+    /// segment holding events a rule (or the events age) has expired is rewritten without them.
     /// </summary>
     public async Task<RetentionResult> ApplyRetentionAsync(
         RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
         _reaper.DeleteUnreferenced();
         DateTimeOffset? eventsCutoff = policy.Events is { } eventsAge ? now - eventsAge : null;
+        DateTimeOffset? eventsDropBefore = policy.LongestEventAge is { } longest ? now - longest : null;
         DateTimeOffset? spansCutoff = policy.Spans is { } spansAge ? now - spansAge : null;
-        if (eventsCutoff is null && spansCutoff is null)
+        if (eventsDropBefore is null && spansCutoff is null && policy.EventRules.Count == 0)
         {
             return RetentionResult.Nothing;
         }
 
+        await _maintenanceLock.WaitAsync(cancellationToken);
+        try
+        {
+            var expired = await DeleteExpiredSegmentsAsync(eventsDropBefore, spansCutoff, cancellationToken);
+            var result = new RetentionResult(
+                eventsCutoff, expired.Count, expired.Sum(s => s.Rows), expired.Sum(s => s.Bytes), spansCutoff);
+            if (policy.EventRules.Count == 0)
+            {
+                return result;
+            }
+
+            foreach (var rewrite in await RemoveExpiredEventsAsync(policy, now, cancellationToken))
+            {
+                result = result with
+                {
+                    SegmentsDeleted = result.SegmentsDeleted + (rewrite.Output is null ? 1 : 0),
+                    SegmentsRewritten = result.SegmentsRewritten + (rewrite.Output is null ? 0 : 1),
+                    RowsDeleted = result.RowsDeleted + rewrite.RowsDropped,
+                    BytesDeleted = result.BytesDeleted + rewrite.BytesFreed,
+                };
+            }
+
+            return result;
+        }
+        finally
+        {
+            _maintenanceLock.Release();
+        }
+    }
+
+    private async Task<List<(string Path, long Rows, long Bytes)>> DeleteExpiredSegmentsAsync(
+        DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff, CancellationToken cancellationToken)
+    {
         var expired = new List<(string Path, long Rows, long Bytes)>();
 
         // Serialized with seals so the catalog has one writer at a time.
@@ -59,7 +95,7 @@ public sealed partial class DuckDbEventStore
 
             if (expired.Count == 0)
             {
-                return new RetentionResult(eventsCutoff, 0, 0, 0, spansCutoff);
+                return expired;
             }
 
             await transaction.CommitAsync(CancellationToken.None);
@@ -70,6 +106,59 @@ public sealed partial class DuckDbEventStore
         }
 
         _reaper.Retire(expired.Select(s => s.Path));
-        return new RetentionResult(eventsCutoff, expired.Count, expired.Sum(s => s.Rows), expired.Sum(s => s.Bytes), spansCutoff);
+        return expired;
+    }
+
+    /// <summary>
+    /// Rewrites each event segment holding expired events (by the rules, else the events age) without them. Only
+    /// segments older than the shortest age are read; one scan counts the expired rows of all of them.
+    /// </summary>
+    private async Task<List<Rewrite>> RemoveExpiredEventsAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var rewrites = new List<Rewrite>();
+        if (!RewritesAllowed())
+        {
+            return rewrites;
+        }
+
+        var shortest = policy.EventRules.Select(r => r.Age).Concat(policy.Events is { } age ? [age] : []).Min();
+        var expiry = Expiry.For(EventSignal, policy, now)!;
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var candidates = (await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken))
+            .Where(s => s.MinTimestamp < now - shortest)
+            .ToDictionary(s => FullPath(s.Path));
+        if (candidates.Count == 0)
+        {
+            return rewrites;
+        }
+
+        var holdingExpired = new List<SegmentInfo>();
+        await using (var count = connection.CreateCommand())
+        {
+            count.CommandText =
+                $"SELECT DISTINCT filename FROM read_parquet([{string.Join(", ", candidates.Keys.Select(Literal))}], filename = true) WHERE {expiry.Sql}";
+            foreach (var parameter in expiry.Parameters)
+            {
+                count.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+            }
+
+            await using var reader = await count.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                holdingExpired.Add(candidates[reader.GetString(0)]);
+            }
+        }
+
+        foreach (var segment in holdingExpired.OrderBy(s => s.MaxTimestamp))
+        {
+            if (await RewriteAsync(EventSignal, [segment], expiry, cancellationToken) is not { } rewrite)
+            {
+                break;
+            }
+
+            rewrites.Add(rewrite);
+        }
+
+        return rewrites;
     }
 }

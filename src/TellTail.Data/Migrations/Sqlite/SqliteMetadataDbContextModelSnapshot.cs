@@ -522,6 +522,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<int?>("AuditDays")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("EventRules")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[]");
+
                     b.Property<int?>("EventsDays")
                         .HasColumnType("INTEGER");
 
@@ -536,7 +542,8 @@ namespace TellTail.Data.Migrations.Sqlite
                         new
                         {
                             Id = 1,
-                            AuditDays = 365
+                            AuditDays = 365,
+                            EventRules = "[]"
                         });
                 });
 

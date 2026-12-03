@@ -156,6 +156,48 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
     }
 
     [Fact]
+    public async Task Compaction_and_rule_rewrites_pause_while_segments_are_copied_so_the_cutover_verifies()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var store = server.Services.GetRequiredService<DuckDbEventStore>();
+            var client = server.CreateAuthenticatedClient();
+            for (var i = 0; i < 3; i++)
+            {
+                var at = T0.AddMinutes(i);
+                await PostAsync(server, $$"""[{ "timestamp": "{{at:O}}", "message": "info {{i}}" }, { "timestamp": "{{at:O}}", "level": "Debug", "message": "debug {{i}}" }]""");
+                await store.SealAsync(Ct);
+            }
+
+            var segments = (await store.ListSegmentsAsync(Ct)).Select(s => s.Id).Order().ToList();
+            (await client.PutAsJsonAsync("/api/retention", new { eventRules = new[] { new { filter = "@Level = 'Debug'", days = 1 } } }, Ct)).EnsureSuccessStatusCode();
+
+            using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+
+            // Copying: neither compaction nor the Debug rule may replace a snapshotted segment.
+            Assert.True((await server.Services.GetRequiredService<SegmentCompactor>().RunAsync(Ct)).Paused);
+            var run = (await (await client.PostAsync("/api/retention/run", null, Ct)).Content.ReadFromJsonAsync<RetentionRun>(Ct))!;
+            Assert.Equal((0, 0), (run.SegmentsDeleted, run.SegmentsRewritten));
+            Assert.Equal(segments, (await store.ListSegmentsAsync(Ct)).Select(s => s.Id).Order());
+
+            await migration.BackfillAsync(cancellationToken: Ct);
+        }
+
+        using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            var days = await migration.CutOverAsync(store, cancellationToken: Ct);
+            Assert.All(days, d => Assert.Equal(d.Embedded, d.ClickHouse));
+        }
+
+        // Cut over: the embedded data is no longer migrated, so rewrites may run again.
+        using var after = EventStorage.OpenEmbedded(_dataPath);
+        Assert.True(after.RewritesAllowed());
+    }
+
+    [Fact]
     public async Task Refuses_a_target_with_data_and_bad_arguments()
     {
         var database = "m" + Guid.NewGuid().ToString("N");

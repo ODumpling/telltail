@@ -66,6 +66,9 @@ public class TellTailFactory : WebApplicationFactory<Program>
         builder.UseSetting("Ingest:RequireApiKey", RequireApiKey ? "true" : "false");
         builder.UseSetting("Auth:LoginAttemptsPerMinute", "1000");
         builder.UseSetting("Auth:SetupToken", SetupToken);
+
+        // Tests that count segments seal on their own schedule; compaction tests turn it on.
+        builder.UseSetting("Storage:Compaction:Enabled", "false");
         foreach (var (key, value) in _settings)
         {
             builder.UseSetting(key, value);
