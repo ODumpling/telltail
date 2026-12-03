@@ -273,8 +273,8 @@ public sealed class SegmentTests : IDisposable
         public static readonly SegmentComparer Instance = new();
 
         public bool Equals(SegmentInfo? x, SegmentInfo? y) =>
-            x is not null && y is not null && x with { Services = [], Levels = [] } == y with { Services = [], Levels = [] }
-            && x.Services.SequenceEqual(y.Services) && x.Levels.SequenceEqual(y.Levels);
+            x is not null && y is not null && x with { Services = [], Levels = [], Shredded = [] } == y with { Services = [], Levels = [], Shredded = [] }
+            && x.Services.SequenceEqual(y.Services) && x.Levels.SequenceEqual(y.Levels) && x.Shredded.SequenceEqual(y.Shredded);
 
         public int GetHashCode(SegmentInfo obj) => obj.Id.GetHashCode();
     }

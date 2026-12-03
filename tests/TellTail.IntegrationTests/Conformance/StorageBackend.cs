@@ -224,6 +224,24 @@ public sealed class SealedEmbeddedBackend : EmbeddedBackend
 }
 
 /// <summary>
+/// Embedded DuckDB with every batch sealed, the seals shredding all, none, one, then two properties in turn: queries read
+/// segments with typed columns, without, and with different ones at once.
+/// </summary>
+public sealed class ShreddedEmbeddedBackend : EmbeddedBackend
+{
+    private static readonly int[] Shredded = [int.MaxValue, 0, 1, 2];
+    private int _seals;
+
+    public override Task CheckpointAsync(TellTailFactory server)
+    {
+        server.Services.GetRequiredService<DuckDbEventStore>().ShreddedProperties = Shredded[Interlocked.Increment(ref _seals) % Shredded.Length];
+        return base.CheckpointAsync(server);
+    }
+
+    protected override Task FinishAsync(Dataset dataset) => CheckpointAsync(dataset.Server);
+}
+
+/// <summary>
 /// Embedded DuckDB with every batch sealed, then compacted as if days had passed: reads come from merged segments (the
 /// data sets span days, so several), each written through the same rewrite path compaction uses.
 /// </summary>

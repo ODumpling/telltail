@@ -105,6 +105,32 @@ public sealed class DuckDbTranslatorTests
         Assert.Equal("f0", Assert.Single(result.Parameters).Name);
     }
 
+    [Fact]
+    public void Typed_attribute_columns_replace_the_json_value_of_top_level_attributes_as_their_type()
+    {
+        static string? Columns(string key, SqlType type) => (key, type) switch
+        {
+            ("Path", SqlType.String) => "p_str",
+            ("Elapsed", SqlType.Number) => "e_num",
+            _ => null,
+        };
+
+        var filter = SqlTranslator.Translate(
+            TqlParser.Parse("Path like '/a%' and Elapsed > 5 and Path = 1 and has(Path) and Http.Path = 'x'"), DuckDbDialect.Instance, columns: Columns);
+        var aggregate = SqlTranslator.TranslateAggregate(
+            TqlParser.ParseAggregate("select percentile(Elapsed, 95), count(Path)"), DuckDbDialect.Instance, "events", [], "10", columns: Columns);
+
+        Assert.Equal(
+            "((((coalesce(p_str LIKE $tql0 ESCAPE '\\', false) AND coalesce(e_num > $tql1, false)) AND " +
+            $"coalesce({Num.Replace("$tql0", "$tql2", StringComparison.Ordinal)} = $tql3, false)) AND " +
+            "(NOT (coalesce(json_type(attributes, $tql4), 'NULL') = 'NULL'))) AND " +
+            $"coalesce({Str.Replace("$tql0", "$tql5", StringComparison.Ordinal)} = $tql6, false))",
+            filter.Sql);
+        Assert.Equal(
+            "SELECT quantile_cont(e_num, $tql0) AS a0, count(nullif(CAST(json_extract(attributes, $tql1) AS VARCHAR), 'null')) AS a1 FROM events LIMIT 10",
+            aggregate.Sql);
+    }
+
     [Theory]
     [InlineData("a/b", "/a~1b")]
     [InlineData("a~b", "/a~0b")]

@@ -32,6 +32,7 @@ public sealed partial class DuckDbEventStore
             levels    VARCHAR[] NOT NULL,
             sealed_at TIMESTAMPTZ NOT NULL
         );
+        ALTER TABLE segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR) DEFAULT MAP {};
         CREATE TABLE IF NOT EXISTS span_segments (
             id        UUID PRIMARY KEY,
             path      VARCHAR NOT NULL,
@@ -43,6 +44,7 @@ public sealed partial class DuckDbEventStore
             levels    VARCHAR[] NOT NULL,
             sealed_at TIMESTAMPTZ NOT NULL
         );
+        ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR) DEFAULT MAP {};
         """;
 
     /// <summary>
@@ -59,7 +61,7 @@ public sealed partial class DuckDbEventStore
 
     private static readonly Signal[] Signals = [EventSignal, SpanSignal];
 
-    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at";
+    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded";
 
     private readonly SemaphoreSlim _sealLock = new(1, 1);
 
@@ -174,7 +176,8 @@ public sealed partial class DuckDbEventStore
                 reader.GetInt64(5),
                 reader.GetFieldValue<List<string>>(6),
                 reader.GetFieldValue<List<string>>(7),
-                reader.GetFieldValue<DateTimeOffset>(8)));
+                reader.GetFieldValue<DateTimeOffset>(8),
+                ReadShredded(reader.IsDBNull(9) ? null : reader.GetFieldValue<Dictionary<string, string>>(9))));
         }
 
         return segments;
@@ -206,13 +209,13 @@ public sealed partial class DuckDbEventStore
         var commitStarted = false;
         try
         {
-            (relativePath, var bytes) = await WriteSegmentFileAsync(
+            (relativePath, var bytes, var shredded) = await WriteSegmentFileAsync(
                 connection, signal, signal.Table, where: null, [], id, sealedAt, cancellationToken);
 
             await using (var register = connection.CreateCommand())
             {
                 register.CommandText = RegisterSegmentSql(signal, signal.Table) + $"; DELETE FROM {signal.Table};";
-                AddRegisterParameters(register, id, relativePath, bytes, sealedAt);
+                AddRegisterParameters(register, id, relativePath, bytes, sealedAt, shredded);
                 await register.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -275,7 +278,7 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>Segments that may hold matches for <paramref name="search"/>, newest data first.</summary>
-    private static async Task<List<(string Path, DateTimeOffset MaxTimestamp)>> ListSegmentsToSearchAsync(
+    private static async Task<List<SegmentFile>> ListSegmentsToSearchAsync(
         DuckDBConnection connection, EventSearch search, CancellationToken cancellationToken, string catalog = "segments")
     {
         var where = new List<string>(3);
@@ -296,20 +299,26 @@ public sealed partial class DuckDbEventStore
             command.Parameters.Add(new DuckDBParameter("after_ts", after.Timestamp));
         }
 
-        command.CommandText = $"SELECT path, max_ts FROM {catalog}"
+        command.CommandText = $"SELECT path, max_ts, shredded FROM {catalog}"
             + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
             + " ORDER BY max_ts DESC, id DESC";
         AddTimeParameters(command, search.From, search.To);
 
-        var segments = new List<(string, DateTimeOffset)>();
+        var segments = new List<SegmentFile>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            segments.Add((reader.GetString(0), reader.GetFieldValue<DateTimeOffset>(1)));
+            segments.Add(new SegmentFile(
+                reader.GetString(0),
+                reader.GetFieldValue<DateTimeOffset>(1),
+                ReadShredded(reader.IsDBNull(2) ? null : reader.GetFieldValue<Dictionary<string, string>>(2))));
         }
 
         return segments;
     }
+
+    /// <summary>A segment file a query reads, and the attributes it shreds.</summary>
+    private sealed record SegmentFile(string Path, DateTimeOffset MaxTimestamp, IReadOnlyList<ShreddedProperty> Shredded);
 
     private static void AddTimeParameters(DuckDBCommand command, DateTimeOffset? from, DateTimeOffset? to)
     {

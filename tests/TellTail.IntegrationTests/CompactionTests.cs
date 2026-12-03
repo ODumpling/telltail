@@ -100,7 +100,7 @@ public sealed class CompactionTests : IDisposable
     {
         var day = Now.AddDays(-1);
         SegmentInfo Segment(long rows, int minute) =>
-            new(Guid.CreateVersion7(), $"s{minute}", day.AddMinutes(minute), day.AddMinutes(minute + 1), rows, 1, [], [], day);
+            new(Guid.CreateVersion7(), $"s{minute}", day.AddMinutes(minute), day.AddMinutes(minute + 1), rows, 1, [], [], day, []);
 
         var segments = new[] { Segment(30, 0), Segment(40, 1), Segment(30, 2), Segment(50, 3), Segment(10, 4), Segment(5, 5), Segment(5, Now.Minute + 2000) };
 

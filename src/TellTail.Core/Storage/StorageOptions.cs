@@ -22,6 +22,14 @@ public sealed class StorageOptions
 
     /// <summary>When small segments are merged (embedded store).</summary>
     public CompactionOptions Compaction { get; set; } = new();
+
+    public const int DefaultShreddedProperties = 16;
+
+    /// <summary>
+    /// Embedded store: each segment written (seal, compaction, retention rewrite) also stores its most frequent top-level
+    /// attributes, up to this many, as typed columns that filters on them read instead of the JSON; 0 = off.
+    /// </summary>
+    public int ShreddedProperties { get; set; } = DefaultShreddedProperties;
 }
 
 /// <summary>Seal triggers: whichever fires first seals the whole hot table.</summary>

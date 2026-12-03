@@ -59,13 +59,33 @@ after its batch commits. 429s are the ingest queue being full (`Ingest:QueueCapa
 
 20 s runs; requests still in flight when a run ends are not counted, hence the tiny counts for slow queries.
 
+### Property shredding (before / after)
+
+Recorded 2026-12-03, `main` (`origin/main`) vs this change, same machine, back to back (load average 15–28 from other
+work). Each server ingested CLEF for 110 s (32 × 1000) into a fresh data folder with `Storage__Seal__Interval=00:00:10`
+and `Storage__Compaction__Enabled=false`, so everything was sealed (13 segments, no hot rows): 12.70M events before, 12.31M
+after. Queries: concurrency 1, 20 s each, p50 ms; second of two rounds (the first, in the other order, agreed).
+
+| Query | Before | After |
+|---|--:|--:|
+| search `RequestId = 'no-such-id'` (no match: full scan) | 953 | **83** |
+| search `StatusCode = 999` (no match) | 977 | **24** |
+| search `Path like '/nothing/%'` (no match) | 990 | **23** |
+| search `StatusCode >= 500` (page of 100) | 78 | **17** |
+| search `'no such text'` (message, not shredded: control) | 239 | 216 |
+| `select count(*), percentile(Elapsed, 95) where StatusCode >= 400 group by Application` | 1310 | **287** |
+| `select count(*) where StatusCode >= 500` | 1291 | **16** |
+
+Cost: segments 91 → 117 bytes per event (+28%: the JSON column is kept whole next to the typed columns); ingest
+115,100 → 111,600 events/s (within run-to-run noise).
+
 ### Against the plan's targets
 
 - Ingest ≥ 30k events/s on 4 cores: 105,700 events/s sustained here, but unconstrained on 12 cores; the 4-core
   figure is unverified until a run with the server limited to 4 cores.
-- Property filter over 10M events < 1 s: **not met yet** for the worst case. A no-match property filter scans
-  ~7.5M events/s (6.1 s over 45.9M, roughly 1.3 s per 10M); filters that fill a page early return in ~40 ms.
-  Property shredding and bloom sidecars (M10) target this.
+- Property filter over 10M events < 1 s: **met** for shredded properties (the top 16 per segment by default): a no-match
+  filter took 83 ms over 12.3M sealed events (above). Before shredding it scanned ~7.5M events/s (6.1 s over 45.9M);
+  filters on properties outside a segment's top N still take that path.
 
 ## Reproduce
 

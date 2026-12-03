@@ -191,8 +191,9 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
 
         var segments = await ListSegmentsToSearchAsync(connection, search, cancellationToken);
         var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance);
+        var read = search.Filter is not { } filter ? [] : AttributesRead(columns => SqlTranslator.Translate(filter, DuckDbDialect.Instance, columns: columns));
 
-        var page = await ReadPageAsync(connection, "events", search, tql, floor: null, cancellationToken);
+        var page = await ReadPageAsync(connection, "events", [], search, tql, floor: null, cancellationToken);
         var next = 0;
         for (var batch = 1; next < segments.Count; batch *= 2)
         {
@@ -204,9 +205,11 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
 
             // Sorted by max_ts: the batch ends at the first segment that can't reach the page.
             var take = segments.Skip(next).Take(batch).TakeWhile(s => floor is null || s.MaxTimestamp >= floor).ToList();
-            var paths = take.Select(s => Literal(FullPath(s.Path)));
             next += take.Count;
-            var rows = await ReadPageAsync(connection, $"read_parquet([{string.Join(", ", paths)}])", search, tql, floor, cancellationToken);
+            var source = new QuerySource(read, take);
+            var (relation, parameters) = source.Relation(this, hot: false, take);
+            var batchTql = source.IsEmpty ? tql : SqlTranslator.Translate(search.Filter!, DuckDbDialect.Instance, columns: source.Column);
+            var rows = await ReadPageAsync(connection, relation, parameters, search, batchTql, floor, cancellationToken);
             page = Merge(page, rows, search.Limit);
         }
 
@@ -219,8 +222,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         PropertyCatalog.FromEvents(await SearchAsync(new EventSearch { Limit = sampleSize }, cancellationToken));
 
     private static async Task<List<LogEvent>> ReadPageAsync(
-        DuckDBConnection connection, string source, EventSearch search, SqlFilter? tql, DateTimeOffset? floor,
-        CancellationToken cancellationToken)
+        DuckDBConnection connection, string source, IReadOnlyList<DuckDBParameter> sourceParameters, EventSearch search, SqlFilter? tql,
+        DateTimeOffset? floor, CancellationToken cancellationToken)
     {
         var conditions = new List<string>(5);
         if (search.From is not null)
@@ -269,6 +272,11 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         foreach (var parameter in tql?.Parameters ?? [])
         {
             command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));
+        }
+
+        foreach (var parameter in sourceParameters)
+        {
+            command.Parameters.Add(parameter);
         }
 
         var results = new List<LogEvent>();

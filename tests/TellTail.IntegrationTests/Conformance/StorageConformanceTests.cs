@@ -41,6 +41,9 @@ public sealed class EmbeddedConformanceTests(EmbeddedBackend backend) : StorageC
 /// <summary>Embedded DuckDB, everything sealed into Parquet segments.</summary>
 public sealed class SealedEmbeddedConformanceTests(SealedEmbeddedBackend backend) : StorageConformanceTests<SealedEmbeddedBackend>(backend);
 
+/// <summary>Embedded DuckDB, everything sealed, some segments with shredded properties (typed columns), some without.</summary>
+public sealed class ShreddedEmbeddedConformanceTests(ShreddedEmbeddedBackend backend) : StorageConformanceTests<ShreddedEmbeddedBackend>(backend);
+
 /// <summary>Embedded DuckDB, sealed then compacted into merged segments.</summary>
 public sealed class CompactedEmbeddedConformanceTests(CompactedEmbeddedBackend backend) : StorageConformanceTests<CompactedEmbeddedBackend>(backend);
 
