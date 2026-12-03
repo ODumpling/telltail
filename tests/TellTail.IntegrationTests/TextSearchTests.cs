@@ -15,7 +15,7 @@ public sealed class TextSearchFixture : IAsyncLifetime
 
     public async ValueTask InitializeAsync()
     {
-        Client = Server.CreateClient();
+        Client = Server.CreateAuthenticatedClient();
         await Post(
             """
             [

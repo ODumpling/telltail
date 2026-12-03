@@ -1,4 +1,6 @@
 using System.Text.Json;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using TellTail.Data.ApiKeys;
@@ -6,15 +8,18 @@ using TellTail.Data.ApiKeys;
 namespace TellTail.Data;
 
 /// <summary>
-/// Metadata store (API keys, later users, signals, alerts, ...). Provider-neutral model;
+/// Metadata store (users, API keys, later signals, alerts, ...). Provider-neutral model;
 /// each database provider has a derived context that owns its own migration set.
+/// Users and roles are the standard ASP.NET Core Identity tables.
 /// </summary>
-public abstract class MetadataDbContext(DbContextOptions options) : DbContext(options)
+public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbContext<IdentityUser>(options)
 {
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        base.OnModelCreating(modelBuilder);
+
         var apiKey = modelBuilder.Entity<ApiKey>();
         apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);
         apiKey.Property(k => k.TokenHash).HasMaxLength(64);

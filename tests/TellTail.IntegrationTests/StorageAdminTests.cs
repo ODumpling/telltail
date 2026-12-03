@@ -19,7 +19,7 @@ public sealed class StorageAdminTests : IDisposable
     {
         await using var server = TellTailFactory.WithDataPath(_dataPath);
 
-        var storage = await Get(server.CreateClient());
+        var storage = await Get(server.CreateAuthenticatedClient());
 
         Assert.Equal(0, storage.TotalRows);
         Assert.Equal(0, storage.HotRows);
@@ -33,7 +33,7 @@ public sealed class StorageAdminTests : IDisposable
     public async Task Reports_sealed_segments_and_hot_rows_matching_the_files_on_disk()
     {
         await using var server = TellTailFactory.WithDataPath(_dataPath);
-        var client = server.CreateClient();
+        var client = server.CreateAuthenticatedClient();
         var store = server.Services.GetRequiredService<DuckDbEventStore>();
 
         await Ingest(client, "2026-12-03T10:00:00Z", 3);

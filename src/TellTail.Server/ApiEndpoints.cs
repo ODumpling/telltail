@@ -13,8 +13,10 @@ public static class ApiEndpoints
         var api = app.MapGroup(Prefix);
 
         api.MapGet("/version", () => TypedResults.Ok(Build))
-            .WithName("GetVersion");
+            .WithName("GetVersion")
+            .AllowAnonymous();
 
+        app.MapAuthEndpoints();
         api.MapEventEndpoints();
         api.MapApiKeyEndpoints();
         api.MapStorageAdminEndpoints();

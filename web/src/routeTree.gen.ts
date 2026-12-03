@@ -13,7 +13,9 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as AlertsRouteImport } from './routes/alerts'
 import { Route as DashboardsRouteImport } from './routes/dashboards'
 import { Route as EventsRouteImport } from './routes/events'
+import { Route as LoginRouteImport } from './routes/login'
 import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as SetupRouteImport } from './routes/setup'
 import { Route as SignalsRouteImport } from './routes/signals'
 import { Route as TracesRouteImport } from './routes/traces'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
@@ -40,9 +42,19 @@ const EventsRoute = EventsRouteImport.update({
   path: '/events',
   getParentRoute: () => rootRouteImport,
 } as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SetupRoute = SetupRouteImport.update({
+  id: '/setup',
+  path: '/setup',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SignalsRoute = SignalsRouteImport.update({
@@ -76,7 +88,9 @@ export interface FileRoutesByFullPath {
   '/alerts': typeof AlertsRoute
   '/dashboards': typeof DashboardsRoute
   '/events': typeof EventsRoute
+  '/login': typeof LoginRoute
   '/settings': typeof SettingsRouteWithChildren
+  '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
@@ -88,6 +102,8 @@ export interface FileRoutesByTo {
   '/alerts': typeof AlertsRoute
   '/dashboards': typeof DashboardsRoute
   '/events': typeof EventsRoute
+  '/login': typeof LoginRoute
+  '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
@@ -100,7 +116,9 @@ export interface FileRoutesById {
   '/alerts': typeof AlertsRoute
   '/dashboards': typeof DashboardsRoute
   '/events': typeof EventsRoute
+  '/login': typeof LoginRoute
   '/settings': typeof SettingsRouteWithChildren
+  '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
@@ -114,7 +132,9 @@ export interface FileRouteTypes {
     | '/alerts'
     | '/dashboards'
     | '/events'
+    | '/login'
     | '/settings'
+    | '/setup'
     | '/signals'
     | '/traces'
     | '/settings/api-keys'
@@ -126,6 +146,8 @@ export interface FileRouteTypes {
     | '/alerts'
     | '/dashboards'
     | '/events'
+    | '/login'
+    | '/setup'
     | '/signals'
     | '/traces'
     | '/settings/api-keys'
@@ -137,7 +159,9 @@ export interface FileRouteTypes {
     | '/alerts'
     | '/dashboards'
     | '/events'
+    | '/login'
     | '/settings'
+    | '/setup'
     | '/signals'
     | '/traces'
     | '/settings/api-keys'
@@ -150,7 +174,9 @@ export interface RootRouteChildren {
   AlertsRoute: typeof AlertsRoute
   DashboardsRoute: typeof DashboardsRoute
   EventsRoute: typeof EventsRoute
+  LoginRoute: typeof LoginRoute
   SettingsRoute: typeof SettingsRouteWithChildren
+  SetupRoute: typeof SetupRoute
   SignalsRoute: typeof SignalsRoute
   TracesRoute: typeof TracesRoute
 }
@@ -185,11 +211,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof EventsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings': {
       id: '/settings'
       path: '/settings'
       fullPath: '/settings'
       preLoaderRoute: typeof SettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/setup': {
+      id: '/setup'
+      path: '/setup'
+      fullPath: '/setup'
+      preLoaderRoute: typeof SetupRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/signals': {
@@ -251,7 +291,9 @@ const rootRouteChildren: RootRouteChildren = {
   AlertsRoute: AlertsRoute,
   DashboardsRoute: DashboardsRoute,
   EventsRoute: EventsRoute,
+  LoginRoute: LoginRoute,
   SettingsRoute: SettingsRouteWithChildren,
+  SetupRoute: SetupRoute,
   SignalsRoute: SignalsRoute,
   TracesRoute: TracesRoute,
 }

@@ -1,18 +1,24 @@
+using System.Net;
+using System.Net.Http.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// Hosts the server in-memory with a throwaway web root holding a stub index.html,
 /// so SPA hosting is testable without building web/, and a data folder in a temp dir.
-/// Ingest API keys are optional unless <see cref="RequireApiKey"/> is set.
+/// Ingest API keys are optional unless <see cref="RequireApiKey"/> is set. Sign-in is required as in production:
+/// use <see cref="CreateAuthenticatedClient"/> for everything but ingest, health and version.
 /// </summary>
 public class TellTailFactory : WebApplicationFactory<Program>
 {
     public const string IndexMarker = "<!-- telltail-test-index -->";
+    public const string AdminUserName = "admin";
+    public const string AdminPassword = "correct horse battery";
 
     private readonly string _webRoot = Directory.CreateTempSubdirectory("telltail-wwwroot-").FullName;
     private readonly bool _ownsDataPath;
@@ -55,6 +61,7 @@ public class TellTailFactory : WebApplicationFactory<Program>
         builder.UseWebRoot(_webRoot);
         builder.UseSetting("Storage:DataPath", DataPath);
         builder.UseSetting("Ingest:RequireApiKey", RequireApiKey ? "true" : "false");
+        builder.UseSetting("Auth:LoginAttemptsPerMinute", "1000");
         foreach (var (key, value) in _settings)
         {
             builder.UseSetting(key, value);
@@ -64,6 +71,30 @@ public class TellTailFactory : WebApplicationFactory<Program>
         {
             builder.ConfigureTestServices(TestServices);
         }
+    }
+
+    /// <summary>
+    /// A client signed in as the admin (completing first-run setup if no user exists yet) that sends the CSRF header.
+    /// Synchronous so test classes can create it in a field initializer (the in-memory server has no sync context).
+    /// </summary>
+    public HttpClient CreateAuthenticatedClient() => SignIn().GetAwaiter().GetResult();
+
+    private async Task<HttpClient> SignIn()
+    {
+        var client = CreateClient();
+        client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        var credentials = new { userName = AdminUserName, password = AdminPassword };
+        var setup = await client.PostAsJsonAsync("/api/auth/setup", credentials);
+        if (setup.StatusCode == HttpStatusCode.Conflict)
+        {
+            (await client.PostAsJsonAsync("/api/auth/login", credentials)).EnsureSuccessStatusCode();
+        }
+        else
+        {
+            setup.EnsureSuccessStatusCode();
+        }
+
+        return client;
     }
 
     protected override void Dispose(bool disposing)

@@ -11,7 +11,7 @@ public sealed class ClefIngestTests(TellTailFactory factory) : IClassFixture<Tel
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private readonly HttpClient _client = factory.CreateClient();
+    private readonly HttpClient _client = factory.CreateAuthenticatedClient();
 
     [Theory]
     [InlineData("/api/events/raw")]
@@ -118,7 +118,7 @@ public sealed class ClefIngestKeyTests(KeyRequiredFactory factory) : IClassFixtu
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private readonly HttpClient _client = factory.CreateClient();
+    private readonly HttpClient _client = factory.CreateAuthenticatedClient();
 
     [Fact]
     public async Task Ingest_without_a_key_is_401()

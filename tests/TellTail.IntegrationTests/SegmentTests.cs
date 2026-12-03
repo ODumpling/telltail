@@ -297,7 +297,7 @@ public sealed class SegmentSealerTests : IDisposable
 
         await using (var server = TellTailFactory.WithDataPath(_dataPath, settings))
         {
-            var client = server.CreateClient();
+            var client = server.CreateAuthenticatedClient();
             (await client.PostAsJsonAsync("/api/ingest/json", batch, Ct)).EnsureSuccessStatusCode();
 
             await WaitForSegment(server);
@@ -306,8 +306,8 @@ public sealed class SegmentSealerTests : IDisposable
 
         await using var restarted = TellTailFactory.WithDataPath(_dataPath, settings);
         Assert.Equal(5, Assert.Single(await Store(restarted).ListSegmentsAsync(Ct)).Rows);
-        Assert.Equal(["row 4", "row 3", "row 2", "row 1", "row 0"], await Messages(restarted.CreateClient()));
-        Assert.Equal(["row 1"], await Messages(restarted.CreateClient(), "&from=2026-12-03T10:00:01Z&to=2026-12-03T10:00:02Z"));
+        Assert.Equal(["row 4", "row 3", "row 2", "row 1", "row 0"], await Messages(restarted.CreateAuthenticatedClient()));
+        Assert.Equal(["row 1"], await Messages(restarted.CreateAuthenticatedClient(), "&from=2026-12-03T10:00:01Z&to=2026-12-03T10:00:02Z"));
     }
 
     [Fact]
@@ -315,7 +315,7 @@ public sealed class SegmentSealerTests : IDisposable
     {
         var settings = new Dictionary<string, string> { ["Storage:Seal:Interval"] = "00:00:00.200" };
         await using var server = TellTailFactory.WithDataPath(_dataPath, settings);
-        var client = server.CreateClient();
+        var client = server.CreateAuthenticatedClient();
 
         (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { message = "aged out" } }, Ct)).EnsureSuccessStatusCode();
 
@@ -348,7 +348,7 @@ public sealed class SegmentSealerTests : IDisposable
         await using var server = TellTailFactory.WithDataPath(_dataPath, settings);
 
         await WaitForSegment(server);
-        Assert.Equal(["overdue"], await Messages(server.CreateClient()));
+        Assert.Equal(["overdue"], await Messages(server.CreateAuthenticatedClient()));
     }
 
     private static DuckDbEventStore Store(TellTailFactory server) => server.Services.GetRequiredService<DuckDbEventStore>();

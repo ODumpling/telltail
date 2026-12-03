@@ -94,8 +94,12 @@ jobs:
           curl -fsS http://localhost:5341/health/ready
           curl -fsS http://localhost:5341/api/version
           curl -fsS http://localhost:5341/ | grep -q '<title>TellTail</title>'
+          # Read APIs need a sign-in; first-run setup creates the admin and signs in.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5341/api/events)" = 401
+          curl -fsS -c cookies -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+            -d '{"userName":"admin","password":"smoke test password"}' http://localhost:5341/api/auth/setup
           # The event store opens on first use; it must land in the service's data folder.
-          curl -fsS http://localhost:5341/api/events
+          curl -fsS -b cookies http://localhost:5341/api/events
           sudo test -f /var/lib/telltail/hot.duckdb
 
       - name: Uninstall
@@ -142,8 +146,11 @@ jobs:
           Invoke-RestMethod http://localhost:5399/health/ready
           Invoke-RestMethod http://localhost:5399/api/version
           if ((Invoke-WebRequest http://localhost:5399/ -UseBasicParsing).Content -notmatch '<title>TellTail</title>') { throw 'SPA not served' }
+          # Read APIs need a sign-in; first-run setup creates the admin and signs in.
+          Invoke-RestMethod -Method Post http://localhost:5399/api/auth/setup -Headers @{ 'X-TellTail-Csrf' = '1' } `
+            -ContentType 'application/json' -Body '{"userName":"admin","password":"smoke test password"}' -SessionVariable session
           # The event store opens on first use; it must land in the service's data folder.
-          Invoke-RestMethod http://localhost:5399/api/events
+          Invoke-RestMethod http://localhost:5399/api/events -WebSession $session
           if (-not (Test-Path "$env:ProgramData\TellTail\hot.duckdb")) { throw 'no data in ProgramData' }
 
       - name: Uninstall

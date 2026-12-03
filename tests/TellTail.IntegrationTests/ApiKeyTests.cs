@@ -21,6 +21,8 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    /// <summary>Signed in, for key management and reads; ingest goes through the cookie-free <see cref="_client"/>.</summary>
+    private readonly HttpClient _admin = factory.CreateAuthenticatedClient();
     private readonly HttpClient _client = factory.CreateClient();
 
     [Fact]
@@ -50,7 +52,7 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
         Assert.Equal(created.Token[..created.ApiKey.TokenPrefix.Length], created.ApiKey.TokenPrefix);
         Assert.Null(created.ApiKey.RevokedAt);
 
-        var listJson = await _client.GetStringAsync("/api/apikeys", Ct);
+        var listJson = await _admin.GetStringAsync("/api/apikeys", Ct);
         Assert.DoesNotContain(created.Token, listJson);
         var listed = Assert.Single(JsonSerializer.Deserialize<List<ApiKeyDto>>(listJson, JsonSerializerOptions.Web)!, k => k.Id == created.ApiKey.Id);
         Assert.Equal(created.ApiKey.TokenPrefix, listed.TokenPrefix);
@@ -75,7 +77,7 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
     [InlineData("""{"title":"x","appliedProperties":{"a":null}}""")]
     public async Task Invalid_key_requests_are_rejected(string body)
     {
-        var response = await _client.PostAsync("/api/apikeys", new StringContent(body, System.Text.Encoding.UTF8, "application/json"), Ct);
+        var response = await _admin.PostAsync("/api/apikeys", new StringContent(body, System.Text.Encoding.UTF8, "application/json"), Ct);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
@@ -83,7 +85,7 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
     [Fact]
     public async Task Revoking_an_unknown_key_is_404()
     {
-        Assert.Equal(HttpStatusCode.NotFound, (await _client.DeleteAsync("/api/apikeys/999999", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _admin.DeleteAsync("/api/apikeys/999999", Ct)).StatusCode);
     }
 
     [Fact]
@@ -112,11 +114,11 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
         var created = await CreateKey(new { title = "to revoke" });
         Assert.Equal(HttpStatusCode.OK, (await Ingest(created.Token, Batch("before revoke"))).StatusCode);
 
-        Assert.Equal(HttpStatusCode.NoContent, (await _client.DeleteAsync($"/api/apikeys/{created.ApiKey.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await _admin.DeleteAsync($"/api/apikeys/{created.ApiKey.Id}", Ct)).StatusCode);
 
         Assert.Equal(HttpStatusCode.Unauthorized, (await Ingest(created.Token, Batch("after revoke"))).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await Ingest(created.Token, Batch("after revoke"), compatHeader: true)).StatusCode);
-        var listed = (await _client.GetFromJsonAsync<List<ApiKeyDto>>("/api/apikeys", Ct))!.Single(k => k.Id == created.ApiKey.Id);
+        var listed = (await _admin.GetFromJsonAsync<List<ApiKeyDto>>("/api/apikeys", Ct))!.Single(k => k.Id == created.ApiKey.Id);
         Assert.NotNull(listed.RevokedAt);
     }
 
@@ -147,7 +149,7 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(3, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("ingested").GetInt32());
 
-        var page = await _client.GetFromJsonAsync<EventPageDto>("/api/events?limit=1000", Ct);
+        var page = await _admin.GetFromJsonAsync<EventPageDto>("/api/events?limit=1000", Ct);
         var events = page!.Events.Where(e => e.Attributes.TryGetValue("run", out var r) && r.GetString() == run).ToList();
         Assert.Equal(["kept error", "kept unknown level", "kept warning"], events.Select(e => e.Message).Order());
         Assert.All(events, e =>
@@ -167,13 +169,13 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
             CreatedApiKeyDto created;
             await using (var first = TellTailFactory.WithDataPath(dataPath, requireApiKey: true))
             {
-                var response = await first.CreateClient().PostAsJsonAsync("/api/apikeys", new { title = "durable" }, Ct);
+                var response = await first.CreateAuthenticatedClient().PostAsJsonAsync("/api/apikeys", new { title = "durable" }, Ct);
                 created = (await response.Content.ReadFromJsonAsync<CreatedApiKeyDto>(Ct))!;
             }
 
             SqliteConnection.ClearAllPools();
             await using var second = TellTailFactory.WithDataPath(dataPath, requireApiKey: true);
-            var client = second.CreateClient();
+            var client = second.CreateAuthenticatedClient();
             Assert.Contains(await client.GetFromJsonAsync<List<ApiKeyDto>>("/api/apikeys", Ct) ?? [], k => k.Id == created.ApiKey.Id);
             var ingest = new HttpRequestMessage(HttpMethod.Post, "/api/ingest/json") { Content = new StringContent(Batch("after restart"), System.Text.Encoding.UTF8, "application/json") };
             ingest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", created.Token);
@@ -188,7 +190,7 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
 
     private async Task<CreatedApiKeyDto> CreateKey(object request)
     {
-        var response = await _client.PostAsJsonAsync("/api/apikeys", request, Ct);
+        var response = await _admin.PostAsJsonAsync("/api/apikeys", request, Ct);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<CreatedApiKeyDto>(Ct))!;
     }

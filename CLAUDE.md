@@ -5,6 +5,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 ## Layout
 
 - `src/TellTail.Server` — ASP.NET Core host: minimal APIs (`/api/*`), health (`/health/live`, `/health/ready`), serves SPA from `wwwroot` with client-route fallback
+- Auth (`UserAuthentication`, `AuthEndpoints`): ASP.NET Core Identity users in the metadata store, cookie `TellTail.Auth` (HttpOnly, SameSite=Strict). Fallback policy: every endpoint without its own auth metadata needs a signed-in user; public ones say `AllowAnonymous()` (health, `/api/version`, `/api/auth/*`, SPA shell/assets). Ingest uses `ApiKeyAuthentication.IngestPolicy` (key, never cookie); `GET /api/events` uses `ReadPolicy` (user or key with read permission). CSRF: state-changing requests carrying the cookie, and all `/api/auth/*` POSTs, need header `X-TellTail-Csrf` (ingest exempt). `/api/auth/setup` creates the first user only while none exists; login has lockout (5 tries → 5 min) and a per-IP rate limit. Cookie keys persist in `<data>/keys`
 - `src/TellTail.Core` — domain types and abstractions (no ASP.NET deps): `LogEvent`, `IEventStore`, `IEventQuery` (`EventSearch.Filter` = parsed TQL), `StorageOptions`
 - `src/TellTail.Query` — TQL, zero deps: `TqlLexer` → Pratt `TqlParser` → typed AST (`Predicate`, `Comparison`, ...; errors are `TqlException` with a `TextSpan`) → `SqlTranslator` + `ISqlDialect` (`DuckDbDialect`). Literals, `like` patterns and attribute paths are always bound parameters. Semantics: a comparison on a missing or differently typed value is false, `!=` is `not =`, `= null` matches missing/null, `has(x)` = `x != null`; bare `'text'`/`"text"` = `@Message ci_contains`; `like` is case-sensitive with `%` the only wildcard; `@Level` `<`/`>` compare severity. Built-ins (`BuiltIn` enum) map to columns in `SqlTranslator.Column`
 - `src/TellTail.Ingest` — format parsers/normalizers → `LogEvent` (one shared `EventNormalizer`; generic JSON: `POST /api/ingest/json`; CLEF compat: `POST /ingest/clef` and `/api/events/raw`, newline-delimited, any content type, bad lines counted and skipped, 400 only if none valid). Unit tests in `tests/TellTail.Ingest.Tests`
@@ -14,7 +15,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - `src/TellTail.AppHost` — Aspire dev orchestration (server + Vite dev server)
 - `packaging/` — self-contained service packages: `publish.sh`, systemd unit + install scripts (`linux/`), Windows service scripts (`windows/`), end-user `README.md`
 - `tests/TellTail.Query.Tests` — golden TQL → tree / SQL tests
-- `tests/TellTail.IntegrationTests` — xUnit v3 + `WebApplicationFactory<Program>`
+- `tests/TellTail.IntegrationTests` — xUnit v3 + `WebApplicationFactory<Program>`; `factory.CreateAuthenticatedClient()` = signed-in admin client (runs setup or logs in) with the CSRF header; plain `CreateClient()` for ingest/public endpoints
 - `web/` — Vite + React 19 + TS, TanStack Router (file routes in `web/src/routes`) + Query, Tailwind v4 + shadcn/ui (`web/src/components/ui`), dark by default
 
 ## Commands (from repo root)
@@ -33,8 +34,9 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 
 - `Storage:DataPath` — data folder (default `data`, relative to content root; content root is the app folder when running as a Windows service / systemd unit). Services set it: `/var/lib/telltail`, `C:\ProgramData\TellTail`. Tests use a temp dir via `TellTailFactory` (`WithDataPath(path, settings, requireApiKey)` for restarts/overrides).
 - `Storage:Seal:Interval` (default `00:15:00`) / `Storage:Seal:MaxRows` (default `1000000`) — seal triggers; set low to force seals.
-- `Ingest:RequireApiKey` — default `true`: ingest needs a key with ingest permission (`Authorization: Bearer <key>` or the compat header, `ApiKeyAuthentication.CompatHeader`) else 401. `false` in `appsettings.Development.json` and `TellTailFactory`; a key that is sent is always checked. Keys: `/api/apikeys` (create returns the token once; only its SHA-256 is stored). Key management and `/api/admin/*` are unauthenticated until UI login lands.
+- `Ingest:RequireApiKey` — default `true`: ingest needs a key with ingest permission (`Authorization: Bearer <key>` or the compat header, `ApiKeyAuthentication.CompatHeader`) else 401. `false` in `appsettings.Development.json` and `TellTailFactory`; a key that is sent is always checked. Keys: `/api/apikeys` (create returns the token once; only its SHA-256 is stored).
 - Ingest write path: endpoints → bounded `IngestQueue` (`Ingest:QueueCapacity` events, default 50000; full ⇒ 429 + `Retry-After` = `Ingest:RetryAfter`) → single `BatchWriter` (commits on `Ingest:BatchSize` events or `Ingest:BatchDelay`, defaults 5000 / 50 ms; requests never split) → `IEventStore`. Response only after its batch commits (500 if it failed); shutdown drains. Hook for committed batches: `ICommittedEventsListener`. Metrics: meter `TellTail.Ingest`. Tests swap the store via `TellTailFactory.With(settings, services)`.
+- `Auth:*` (read at startup) — `Auth:Enabled` default `true`; `false` opens every API and the UI skips setup/login (local dev only; ingest keys unaffected). `Auth:LoginAttemptsPerMinute` (default 10, per IP, setup + login).
 
 ## Conventions
 
