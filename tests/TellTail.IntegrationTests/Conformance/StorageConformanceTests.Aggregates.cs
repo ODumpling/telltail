@@ -141,6 +141,59 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("[[null,1E+308]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
 
+    // The Events histogram's query (web `lib/histogram.ts`): per level and bucket, it must add up to exactly the events
+    // the list pages through for the same filter, signals and bounds (from inclusive, to exclusive; boundaries on event
+    // times).
+    [Theory]
+    [InlineData("", null, null, "5m", null)]
+    [InlineData("@Level = 'Error' or @Service = 'web'", null, null, "1d", null)]
+    [InlineData("Status >= 404 or 'a'", "2026-12-03T10:02:00Z", "2026-12-03T12:10:00Z", "1m", null)]
+    [InlineData("", "2026-12-03T10:02:00Z", "2026-12-03T12:10:00Z", "2h", null)]
+    [InlineData("has(UserId)", "2026-12-03T11:05:00Z", null, "30s", null)]
+    [InlineData("not @Level = 'Error'", null, "2026-12-03T10:40:00Z", "15m", null)]
+    [InlineData("", null, null, "1h", "@Service = 'api'")]
+    [InlineData("@Level = 'Error' or Status = 404", "2026-12-03T10:00:00Z", "2026-12-03T12:20:00Z", "5m", "@Service = 'api' or @Service = 'web'")]
+    public async Task Histogram_counts_match_the_event_list(string filter, string? from, string? to, string bucket, string? signal)
+    {
+        var data = await Backend.DatasetAsync("aggregate", AggregateData);
+        int[]? signals = null;
+        if (signal is not null)
+        {
+            var created = await data.Client.PostAsJsonAsync("/api/signals", new { title = Guid.NewGuid().ToString(), filter = signal }, Ct);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            signals = [(await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32()];
+        }
+
+        var listed = new Dictionary<string, int>();
+        string? after = null;
+        do
+        {
+            var url = $"/api/events?limit=2&filter={Uri.EscapeDataString(filter)}"
+                + (from is null ? "" : $"&from={Uri.EscapeDataString(from)}")
+                + (to is null ? "" : $"&to={Uri.EscapeDataString(to)}")
+                + (after is null ? "" : $"&after={Uri.EscapeDataString(after)}")
+                + (signals is null ? "" : $"&signals={signals[0]}");
+            var page = await data.Client.GetFromJsonAsync<JsonElement>(url, Ct);
+            foreach (var e in page.GetProperty("events").EnumerateArray())
+            {
+                var level = e.GetProperty("level").GetString()!;
+                listed[level] = listed.GetValueOrDefault(level) + 1;
+            }
+
+            after = page.GetProperty("next").GetString();
+        }
+        while (after is not null);
+
+        var where = filter == "" ? "" : $" where ({filter})";
+        var result = await QueryAsync(new { query = $"select count(*){where} group by time({bucket}), @Level", from, to, signals });
+        var counted = result.GetProperty("rows").EnumerateArray()
+            .GroupBy(row => row[1].GetString()!)
+            .ToDictionary(g => g.Key, g => g.Sum(row => row[2].GetInt32()));
+
+        Assert.NotEmpty(listed);
+        Assert.Equal(listed.OrderBy(p => p.Key), counted.OrderBy(p => p.Key));
+    }
+
     private async Task<JsonElement> QueryAsync(object body)
     {
         var data = await Backend.DatasetAsync("aggregate", AggregateData);

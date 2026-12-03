@@ -1,0 +1,73 @@
+import { describe, expect, it } from 'vitest'
+import { bucketFor, histogramQuery, maxBuckets, stack, toHistogram, zoomRange } from '@/lib/histogram'
+
+const minute = 60_000
+const hour = 60 * minute
+const day = 24 * hour
+
+describe('histogram', () => {
+  it.each([
+    [5 * minute, '5s'],
+    [15 * minute, '10s'],
+    [hour, '30s'],
+    [4 * hour, '2m'],
+    [day, '15m'],
+    [7 * day, '2h'],
+    [30 * day, '6h'],
+    [400 * day, '7d'],
+    [1e6 * day, '366d'],
+  ])('picks a nice bucket for a %d ms range: %s', (span, bucket) => {
+    expect(bucketFor(span).tql).toBe(bucket)
+    // The widest bucket is the fallback for ranges too long to fit.
+    expect(bucket === '366d' || span / bucketFor(span).ms <= maxBuckets).toBe(true)
+  })
+
+  it('wraps the filter so its or-clauses stay together, and groups by level', () => {
+    expect(histogramQuery('', '5m')).toBe('select count(*) group by time(5m), @Level')
+    expect(histogramQuery("  a = 1 or 'x'  ", '1h')).toBe("select count(*) where (a = 1 or 'x') group by time(1h), @Level")
+    expect(histogramQuery('a = 1', '1d', false)).toBe('select count(*) where (a = 1) group by time(1d)')
+  })
+
+  it('fills every bucket in the range, levels in severity order, and widens to data outside it', () => {
+    const start = Date.parse('2026-12-03T10:00:30Z')
+    const end = Date.parse('2026-12-03T10:03:00Z')
+    const result = {
+      columns: [],
+      truncated: false,
+      rows: [
+        ['2026-12-03T10:01:00Z', 'Error', 2],
+        ['2026-12-03T10:00:00Z', 'Information', 3],
+        ['2026-12-03T10:01:00Z', 'Custom', 1],
+        ['2026-12-03T10:03:00Z', 'Information', 1],
+      ],
+    }
+
+    const h = toHistogram(result, minute, start, end)
+
+    expect(h.times.map((t) => new Date(t).toISOString().slice(11, 16))).toEqual(['10:00', '10:01', '10:02', '10:03'])
+    expect(h.total).toBe(7)
+    expect(h.levels).toEqual([
+      { level: 'Information', counts: [3, 0, 0, 1] },
+      { level: 'Error', counts: [0, 2, 0, 0] },
+      { level: 'Custom', counts: [0, 1, 0, 0] },
+    ])
+    expect(stack(h.levels)).toEqual([
+      [3, 0, 0, 1],
+      [3, 2, 0, 1],
+      [3, 3, 0, 1],
+    ])
+  })
+
+  it('turns a drag into whole-second absolute bounds, whichever way it went', () => {
+    expect(zoomRange(Date.parse('2026-12-03T10:05:00.700Z'), Date.parse('2026-12-03T10:01:00.200Z'))).toEqual({
+      from: '2026-12-03T10:01:00.000Z',
+      to: '2026-12-03T10:05:01.000Z',
+    })
+  })
+
+  it('keeps a drag over the edge buckets inside the current bounds', () => {
+    const bounds = { from: '2026-12-03T10:00:30.250Z', to: '2026-12-03T11:00:30.250Z' }
+    expect(zoomRange(Date.parse('2026-12-03T10:00:00Z'), Date.parse('2026-12-03T11:01:00Z'), bounds)).toEqual(bounds)
+    expect(zoomRange(Date.parse('2026-12-03T09:00:00Z'), Date.parse('2026-12-03T10:00:00Z'), bounds)).toBeNull()
+  })
+})

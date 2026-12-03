@@ -1,4 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
+import { bucketFor, extentBucket, histogramQuery, toHistogram, type Histogram } from '@/lib/histogram'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
@@ -280,23 +281,66 @@ export const aggregateQuery = ({
     queryKey: ['query', { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
     queryFn: async (): Promise<AggregateQueryResult> => {
       const bounds = resolveTimeRange(range)
-      const response = await fetch('/api/query', {
-        method: 'POST',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
-        // The most the server returns: charts need every bucket.
-        body: JSON.stringify({ query, ...bounds, limit: aggregateRowLimit, ...(signals.ids.length > 0 && { signals: signals.ids }) }),
-      })
-      if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
-      if (response.status === 403) throw new ForbiddenError('/api/query failed: 403')
-      const limited = await queryLimitError(response)
-      if (limited) throw limited
-      if (response.status === 400) {
-        const problem = (await response.json().catch(() => null)) as InvalidQueryProblem | null
-        const message = problem?.errors?.query?.[0]
-        if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+      return { ...(await runAggregate(query, bounds, signals.ids)), ...bounds }
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+
+/** `POST /api/query` over concrete bounds; `signals` ids are ANDed with the query's `where` by the server. */
+async function runAggregate(query: string, bounds: { from?: string; to?: string }, signals: number[]): Promise<AggregateResult> {
+  const response = await fetch('/api/query', {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
+    // The most the server returns: charts need every bucket.
+    body: JSON.stringify({ query, ...bounds, limit: aggregateRowLimit, ...(signals.length > 0 && { signals }) }),
+  })
+  if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
+  if (response.status === 403) throw new ForbiddenError('/api/query failed: 403')
+  const limited = await queryLimitError(response)
+  if (limited) throw limited
+  if (response.status === 400) {
+    const problem = (await response.json().catch(() => null)) as InvalidQueryProblem | null
+    const message = problem?.errors?.query?.[0]
+    if (message) throw new InvalidFilterError(message, problem?.position ?? 0, problem?.length ?? 0)
+  }
+  if (!response.ok) throw new Error(`/api/query failed: ${response.status}`)
+  return (await response.json()) as AggregateResult
+}
+
+/**
+ * Event counts per level over time for the list's filter and the bounds its first page was searched with, so the
+ * bars add up to exactly the events the list pages through (selected `signals` included). With no `from` (all time) a coarse pass finds where
+ * the data starts first. Reset `['histogram']` to rerun.
+ */
+export const eventHistogramQuery = ({
+  filter,
+  signals = noSignals,
+  from,
+  to,
+}: {
+  filter: string
+  signals?: SelectedSignals
+  from?: string
+  to?: string
+}) =>
+  queryOptions({
+    queryKey: ['histogram', { filter, from, to, ...(signals.ids.length > 0 && { signals: signals.key }) }],
+    queryFn: async (): Promise<Histogram & { bucket: string; truncated: boolean }> => {
+      let start = from ? Date.parse(from) : undefined
+      let end = to ? Date.parse(to) : Date.now()
+      if (start === undefined) {
+        const days = await runAggregate(histogramQuery(filter, extentBucket.tql, false), { to }, signals.ids)
+        const times = days.rows.map((row) => Date.parse(String(row[0])))
+        if (times.length === 0) return { times: [], width: 0, levels: [], total: 0, bucket: extentBucket.tql, truncated: false }
+        // Sized to the days with data (the query keeps the list's bounds), not stretched to now; rows come oldest
+        // first, so a cut-short result only tells where the data starts.
+        start = Math.min(...times)
+        if (!days.truncated) end = Math.min(Math.max(...times) + extentBucket.ms, end)
       }
-      if (!response.ok) throw new Error(`/api/query failed: ${response.status}`)
-      return { ...((await response.json()) as AggregateResult), ...bounds }
+      const bucket = bucketFor(end - start)
+      const result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
+      return { ...toHistogram(result, bucket.ms, start, end), bucket: bucket.tql, truncated: result.truncated }
     },
     staleTime: Infinity,
     gcTime: 0,
