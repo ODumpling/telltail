@@ -24,6 +24,15 @@ if (bool.TryParse(builder.Configuration["ClickHouse"], out var useClickHouse) &&
         .WaitFor(clickHouse);
 }
 
+// Opt in with `dotnet run --project src/TellTail.AppHost -- --Metadata:Provider=Postgres`: metadata in a Postgres container.
+if (string.Equals(builder.Configuration["Metadata:Provider"], "Postgres", StringComparison.OrdinalIgnoreCase))
+{
+    var metadata = builder.AddPostgres("postgres").AddDatabase("metadata", "telltail");
+    server.WithEnvironment("Metadata__Provider", "Postgres")
+        .WithEnvironment("Metadata__ConnectionString", metadata)
+        .WaitFor(metadata);
+}
+
 builder.AddViteApp("web", "../../web")
     .WithPnpm()
     .WithReference(server)

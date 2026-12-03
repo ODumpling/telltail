@@ -1,0 +1,327 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using DotNet.Testcontainers.Builders;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Testcontainers.PostgreSql;
+using TellTail.Data;
+using TellTail.Data.Alerts;
+using TellTail.Data.Users;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>One Postgres container per test class; each test gets its own database. Unavailable without Docker.</summary>
+public sealed class PostgresFixture : IAsyncLifetime
+{
+    private PostgreSqlContainer? _container;
+
+    public bool Available => _container is not null;
+
+    public async ValueTask InitializeAsync()
+    {
+        try
+        {
+            var container = new PostgreSqlBuilder("postgres:17-alpine").Build();
+            await container.StartAsync();
+            _container = container;
+        }
+        catch (DockerUnavailableException)
+        {
+        }
+    }
+
+    /// <summary>A connection string for a new, not yet created database (EF migrations create it).</summary>
+    public string NewDatabase() =>
+        new NpgsqlConnectionStringBuilder(_container!.GetConnectionString()) { Database = $"telltail_{Guid.NewGuid():N}" }.ToString();
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_container is not null)
+        {
+            await _container.DisposeAsync();
+        }
+    }
+}
+
+/// <summary><c>Metadata:Provider=Postgres</c> and <c>telltail migrate metadata --to postgres</c>.</summary>
+public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixture<PostgresFixture>, IDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static readonly JsonSerializerOptions DumpOptions = new() { Converters = { new UtcConverter() } };
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        NpgsqlConnection.ClearAllPools();
+        Directory.Delete(_dataPath, recursive: true);
+    }
+
+    [Fact]
+    public void Both_migration_sets_match_the_model()
+    {
+        using var sqlite = Sqlite(":memory:");
+        using var pg = Postgres("Host=localhost;Database=unused");
+
+        const string hint = "migrations are behind the model: add a migration for both providers (CLAUDE.md, 'New metadata migration')";
+        Assert.False(sqlite.Database.HasPendingModelChanges(), $"SQLite {hint}");
+        Assert.False(pg.Database.HasPendingModelChanges(), $"Postgres {hint}");
+    }
+
+    [Theory]
+    [InlineData("migrate")]
+    [InlineData("migrate Host=x;Password=hunter2")]
+    [InlineData("migrate metadata --to postgres --connection Host=x --hunter2")]
+    [InlineData("migrate events --to postgres --connection Host=x")]
+    [InlineData("migrate metadata --connection Host=x")]
+    [InlineData("migrate metadata --to mysql --connection Host=x")]
+    [InlineData("migrate metadata --to postgres")]
+    [InlineData("migrate metadata --to postgres --connection Host=x --bogus hunter2")]
+    [InlineData("migrate metadata --to postgres --connection Host=x;Password=hunter2;Nonsense=1")]
+    public async Task Migrate_rejects_bad_arguments_without_echoing_secrets(string commandLine)
+    {
+        var (code, output) = await RunMigrate(commandLine.Split(' '));
+
+        Assert.Equal(2, code);
+        Assert.DoesNotContain("hunter2", output);
+    }
+
+    [Fact]
+    public async Task Migrate_refuses_a_data_folder_without_metadata()
+    {
+        var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", "Host=localhost;Database=x"]);
+
+        Assert.Equal(1, code);
+        Assert.Contains("No metadata database", output);
+    }
+
+    [Fact]
+    public async Task Server_keeps_its_metadata_in_postgres()
+    {
+        var settings = PostgresSettings(NewDatabase());
+        string token;
+        int dashboardId;
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, settings, requireApiKey: true))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            using (var scope = server.Services.CreateScope())
+            {
+                Assert.IsType<PostgresMetadataDbContext>(scope.ServiceProvider.GetRequiredService<MetadataDbContext>());
+            }
+
+            Assert.False(File.Exists(Path.Combine(_dataPath, SqliteMetadataDbContext.FileName)));
+            token = await CreateApiKey(admin);
+            await Ingest(server.CreateClient(), token);
+            Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/alerts", Alert(), Ct)).StatusCode);
+            dashboardId = await CreateDashboard(admin, "Ops");
+
+            // timestamptz takes only UTC: a range with another offset must still work.
+            var audit = await admin.GetAsync($"/api/audit?from={Uri.EscapeDataString(DateTimeOffset.UtcNow.AddHours(-1).ToOffset(TimeSpan.FromHours(10)).ToString("O"))}", Ct);
+            Assert.Equal(HttpStatusCode.OK, audit.StatusCode);
+            Assert.NotEmpty((await audit.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("entries").EnumerateArray());
+        }
+
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, settings, requireApiKey: true))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            await Ingest(server.CreateClient(), token);
+            Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync($"/api/dashboards/{dashboardId}", Ct)).StatusCode);
+            Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+        }
+    }
+
+    [Fact]
+    public async Task Migrate_copies_every_metadata_table_into_postgres()
+    {
+        string token;
+        int dashboardId;
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, requireApiKey: true))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            server.CreateAuthenticatedClient(Role.Viewer);
+            token = await CreateApiKey(admin);
+            (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)).EnsureSuccessStatusCode();
+            var channel = await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Hook", kind = "webhook", url = "https://example.com/hook", secret = "s3cret" }, Ct);
+            Assert.Equal(HttpStatusCode.Created, channel.StatusCode);
+            var channelId = (await channel.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            var alert = await admin.PostAsJsonAsync("/api/alerts", Alert(channelId), Ct);
+            Assert.Equal(HttpStatusCode.Created, alert.StatusCode);
+            var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            dashboardId = await CreateDashboard(admin, "Ops");
+
+            // Rows nothing above creates (external logins, claims, tokens, alert history), so every table has some.
+            using var scope = server.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var user = await db.Users.SingleAsync(u => u.UserName == TellTailFactory.AdminUserName, Ct);
+            db.UserLogins.Add(new IdentityUserLogin<string> { LoginProvider = "oidc", ProviderKey = "sub-1", ProviderDisplayName = "SSO", UserId = user.Id });
+            db.UserClaims.Add(new IdentityUserClaim<string> { UserId = user.Id, ClaimType = "team", ClaimValue = "ops" });
+            db.UserTokens.Add(new IdentityUserToken<string> { UserId = user.Id, LoginProvider = "oidc", Name = "refresh", Value = "token" });
+            db.RoleClaims.Add(new IdentityRoleClaim<string> { RoleId = Role.Id(Role.Admin), ClaimType = "scope", ClaimValue = "all" });
+            db.AlertHistory.Add(new AlertHistoryEntry
+            {
+                RuleId = alertId,
+                At = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(2)),
+                Kind = AlertHistoryKind.Fired,
+                Value = 5,
+                Delivery = AlertDelivery.Sent,
+            });
+            await db.SaveChangesAsync(Ct);
+        }
+
+        SqliteConnection.ClearAllPools();
+        var connection = NewDatabase();
+        var password = new NpgsqlConnectionStringBuilder(connection).Password!;
+
+        // Safe on a new (empty) target.
+        var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", connection]);
+        Assert.True(code == 0, output);
+        Assert.DoesNotContain(password, output);
+
+        var source = await DumpAsync(Sqlite(SqliteMetadataDbContext.ConnectionString(_dataPath)));
+        Assert.All(source, table => Assert.True(table.Value.Count > 0, $"{table.Key} has no rows; add one to this test"));
+        Assert.Equal(source, await DumpAsync(Postgres(connection)));
+
+        // A target with metadata is refused, unless overwriting.
+        (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", connection]);
+        Assert.Equal(1, code);
+        Assert.Contains("--overwrite", output);
+        (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", connection, "--overwrite"]);
+        Assert.True(code == 0, output);
+        Assert.Equal(source, await DumpAsync(Postgres(connection)));
+
+        // The server on Postgres sees the copied users, keys, dashboards and audit log, and new ids follow the copied ones.
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, PostgresSettings(connection), requireApiKey: true))
+        {
+            var admin = server.CreateAuthenticatedClient();
+            server.CreateAuthenticatedClient(Role.Viewer, "viewer2");
+            var viewer = server.CreateClient();
+            viewer.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+            (await viewer.PostAsJsonAsync("/api/auth/login", new { userName = "viewer", password = TellTailFactory.AdminPassword }, Ct)).EnsureSuccessStatusCode();
+            await Ingest(server.CreateClient(), token);
+
+            Assert.Equal("Ops", (await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{dashboardId}", Ct)).GetProperty("title").GetString());
+            Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
+            Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+            var retention = await admin.GetFromJsonAsync<JsonElement>("/api/retention", Ct);
+            Assert.Equal(30, retention.GetProperty("eventsDays").GetInt32());
+            var audit = await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=apikey&limit=500", Ct);
+            Assert.NotEmpty(audit.GetProperty("entries").EnumerateArray());
+        }
+    }
+
+    private string NewDatabase()
+    {
+        if (!postgres.Available)
+        {
+            Assert.Skip("Docker is not available.");
+        }
+
+        return postgres.NewDatabase();
+    }
+
+    private static Dictionary<string, string> PostgresSettings(string connection) => new()
+    {
+        ["Metadata:Provider"] = "Postgres",
+        ["Metadata:ConnectionString"] = connection,
+    };
+
+    private async Task<(int Code, string Output)> RunMigrate(string[] args)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Storage:DataPath"] = _dataPath })
+            .Build();
+        using var output = new StringWriter();
+        var code = await MigrateCommand.RunAsync(args, configuration, _dataPath, output, output, Ct);
+        return (code, output.ToString());
+    }
+
+    private static async Task<string> CreateApiKey(HttpClient admin)
+    {
+        var response = await admin.PostAsJsonAsync("/api/apikeys", new { title = "app" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("token").GetString()!;
+    }
+
+    private static async Task Ingest(HttpClient client, string token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/ingest/json") { Content = JsonContent.Create(new[] { new { message = "hello" } }) };
+        request.Headers.Authorization = new("Bearer", token);
+        var response = await client.SendAsync(request, Ct);
+        Assert.True(response.IsSuccessStatusCode, $"ingest: {response.StatusCode}");
+    }
+
+    private static async Task<int> CreateDashboard(HttpClient admin, string title)
+    {
+        var response = await admin.PostAsJsonAsync("/api/dashboards", new
+        {
+            title,
+            timeRange = "1h",
+            panels = new[] { new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 } },
+        }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+    }
+
+    private static object Alert(params int[] channelIds) => new
+    {
+        channelIds,
+        title = "Errors",
+        query = "@Level = 'Error'",
+        @operator = ">",
+        threshold = 3,
+        window = "1m",
+        interval = "10s",
+        suppressFor = "5m",
+    };
+
+    private static SqliteMetadataDbContext Sqlite(string connection) =>
+        new(new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(connection).Options);
+
+    private static PostgresMetadataDbContext Postgres(string connection) =>
+        new(new DbContextOptionsBuilder<PostgresMetadataDbContext>().UseNpgsql(connection).Options);
+
+    /// <summary>Every table in the model (owned types inside their owner) as sorted JSON rows, times in UTC to the microsecond.</summary>
+    private static async Task<Dictionary<string, List<string>>> DumpAsync(MetadataDbContext db)
+    {
+        await using (db)
+        {
+            var dump = new Dictionary<string, List<string>>();
+            var load = typeof(PostgresMetadataTests).GetMethod(nameof(RowsAsync), BindingFlags.NonPublic | BindingFlags.Static)!;
+            foreach (var type in db.GetService<IDesignTimeModel>().Model.GetEntityTypes().Where(t => t.BaseType is null && !t.IsOwned()))
+            {
+                dump[type.GetTableName()!] = await (Task<List<string>>)load.MakeGenericMethod(type.ClrType).Invoke(null, [db, type])!;
+            }
+
+            return dump;
+        }
+    }
+
+    private static async Task<List<string>> RowsAsync<T>(DbContext db, IEntityType type)
+        where T : class
+    {
+        var rows = await (type.HasSharedClrType ? db.Set<T>(type.Name) : db.Set<T>()).AsNoTracking().ToListAsync(Ct);
+        return [.. rows.Select(r => JsonSerializer.Serialize(r, DumpOptions)).Order(StringComparer.Ordinal)];
+    }
+
+    private sealed class UtcConverter : JsonConverter<DateTimeOffset>
+    {
+        public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
+            // Postgres keeps microseconds.
+            writer.WriteStringValue(value.UtcDateTime.AddTicks(-(value.Ticks % 10)).ToString("O"));
+    }
+}

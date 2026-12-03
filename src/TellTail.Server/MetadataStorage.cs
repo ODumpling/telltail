@@ -9,12 +9,31 @@ namespace TellTail.Server;
 
 public static class MetadataStorage
 {
-    /// <summary>Registers the SQLite metadata store (<c>&lt;data&gt;/telltail.db</c>) API key, retention settings and audit log services.</summary>
+    /// <summary>
+    /// Registers the metadata store (<c>Metadata:Provider</c>: SQLite at <c>&lt;data&gt;/telltail.db</c> by default, or
+    /// Postgres at <c>Metadata:ConnectionString</c>) and the API key, retention settings and audit log services.
+    /// </summary>
     public static IHostApplicationBuilder AddMetadataStorage(this IHostApplicationBuilder builder)
     {
         builder.AddStorageOptions();
-        builder.Services.AddDbContext<MetadataDbContext, SqliteMetadataDbContext>((sp, options) =>
-            options.UseSqlite(SqliteMetadataDbContext.ConnectionString(EventStorage.ResolveDataPath(sp))));
+        var metadata = builder.Configuration.GetSection(MetadataOptions.SectionName).Get<MetadataOptions>() ?? new();
+        if (metadata.IsPostgres)
+        {
+            var connectionString = metadata.ConnectionString is { Length: > 0 } cs
+                ? cs
+                : throw new InvalidOperationException("Metadata:Provider is Postgres but Metadata:ConnectionString is not set.");
+            builder.Services.AddDbContext<MetadataDbContext, PostgresMetadataDbContext>(options => options.UseNpgsql(connectionString));
+        }
+        else if (metadata.IsSqlite)
+        {
+            builder.Services.AddDbContext<MetadataDbContext, SqliteMetadataDbContext>((sp, options) =>
+                options.UseSqlite(SqliteMetadataDbContext.ConnectionString(EventStorage.ResolveDataPath(sp))));
+        }
+        else
+        {
+            throw new InvalidOperationException($"Unknown Metadata:Provider '{metadata.Provider}'; use Sqlite or Postgres.");
+        }
+
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddScoped<ApiKeyService>();
         builder.Services.AddScoped<RetentionSettingsService>();
@@ -33,4 +52,21 @@ public static class MetadataStorage
         scope.ServiceProvider.GetRequiredService<MetadataDbContext>().Database.Migrate();
         return app;
     }
+}
+
+/// <summary><c>Metadata:*</c>: where users, keys, alerts, dashboards, ... are stored.</summary>
+public sealed class MetadataOptions
+{
+    public const string SectionName = "Metadata";
+
+    /// <summary><c>Sqlite</c> (default, <c>&lt;data&gt;/telltail.db</c>) or <c>Postgres</c>.</summary>
+    public string Provider { get; set; } = "Sqlite";
+
+    /// <summary>Npgsql connection string, for <c>Postgres</c>. Never logged.</summary>
+    public string? ConnectionString { get; set; }
+
+    internal bool IsSqlite => Provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase);
+
+    internal bool IsPostgres => Provider.Equals("Postgres", StringComparison.OrdinalIgnoreCase)
+        || Provider.Equals("PostgreSQL", StringComparison.OrdinalIgnoreCase);
 }

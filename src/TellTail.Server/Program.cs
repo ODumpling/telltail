@@ -14,6 +14,17 @@ var builder = WebApplication.CreateBuilder(new WebApplicationOptions
 builder.Services.AddWindowsService();
 builder.Services.AddSystemd();
 
+if (MigrateCommand.Matches(args))
+{
+    using var cancel = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        cancel.Cancel();
+    };
+    return await MigrateCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token);
+}
+
 builder.AddServiceDefaults();
 builder.AddEventStorage();
 builder.AddIngestPipeline();
@@ -38,6 +49,7 @@ app.MapLiveTail();
 app.MapSpa();
 
 app.Run();
+return 0;
 
 /// <summary>Entry point; public so integration tests can host it via WebApplicationFactory.</summary>
 public partial class Program;
