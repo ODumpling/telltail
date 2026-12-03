@@ -5,7 +5,8 @@ namespace TellTail.Query.Sql;
 /// <summary>
 /// ClickHouse: <c>{name:Type}</c> server-side parameters; attributes are JSON text, so a JSON path is a JSON array of
 /// keys (bound as one string) walked with <c>JSONExtractRaw</c>; <c>LIKE</c> escapes with a backslash;
-/// case-insensitive contains via <c>positionCaseInsensitiveUTF8</c>; the resource map yields NULL for a missing key.
+/// case-insensitive contains as a substring test on <c>lowerUTF8</c> of both sides; the resource map yields NULL for a
+/// missing key; UUIDs order by their text.
 /// </summary>
 public sealed class ClickHouseDialect : ISqlDialect
 {
@@ -39,7 +40,7 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Like(string expression, string pattern) => $"{expression} LIKE {pattern}";
 
-    public string ContainsIgnoreCase(string expression, string text) => $"positionCaseInsensitiveUTF8({expression}, {text}) > 0";
+    public string ContainsIgnoreCase(string expression, string text) => $"position({Lower(expression)}, {Lower(text)}) > 0";
 
     // JSONExtractRaw re-serializes compactly, so equal values give equal text.
     public string JsonText(string column, string path)
@@ -52,8 +53,18 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string TimeBucket(string timestamp, string widthMilliseconds) =>
         $"toStartOfInterval({timestamp}, toIntervalMillisecond({widthMilliseconds}))";
 
-    // Linear interpolation between the closest ranks, like the SQL standard's percentile_cont.
-    public string Percentile(string expression, string fraction) => $"quantileExactInclusive({fraction})({expression})";
+    // Linear interpolation between the closest ranks, like the SQL standard's percentile_cont, as lo + d * (hi - lo)
+    // over the sorted values (bound to s), which rounds like the embedded store. groupArray skips NULLs.
+    public string Percentile(string expression, string fraction)
+    {
+        var rank = $"(length(s) - 1) * {fraction}";
+        var lo = $"s[toUInt64(floor({rank})) + 1]";
+        var hi = $"s[toUInt64(ceil({rank})) + 1]";
+        return $"arrayMap(s -> if(empty(s), NULL, {lo} + ({rank} - floor({rank})) * ({hi} - {lo})), [arraySort(groupArray({expression}))])[1]";
+    }
+
+    // ClickHouse compares UUIDs by their two 64-bit halves in its internal byte order; the text orders by the bytes.
+    public string UuidOrder(string expression) => $"toString({expression})";
 
     private static string ParameterType(SqlType type) => type switch
     {
@@ -66,9 +77,16 @@ public sealed class ClickHouseDialect : ISqlDialect
         _ => throw new ArgumentOutOfRangeException(nameof(type), type, null),
     };
 
-    // The raw JSON text at the path (a placeholder holding a JSON array of keys); empty when missing.
+    // The raw JSON text at the path (a placeholder holding a JSON array of keys); empty when missing. Like a JSON
+    // Pointer, a key steps into an array when it is a canonical index (0, 1, ... without leading zeros);
+    // JSONExtractRaw counts array elements from 1.
     private static string Raw(string column, string path) =>
-        $"arrayFold((acc, k) -> JSONExtractRaw(acc, k), JSONExtract({path}, 'Array(String)'), {column})";
+        $"arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{{0,17}})$'), "
+        + $"JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({path}, 'Array(String)'), {column})";
+
+    // Lower-cases one code point at a time (simple case mapping), like the embedded store: lowerUTF8 applies the full
+    // mapping, which differs only for U+0130 (to i plus a combining dot) and a word-final capital sigma (to ς).
+    private static string Lower(string expression) => $"lowerUTF8(replaceAll(replaceAll({expression}, 'İ', 'I'), 'Σ', 'σ'))";
 
     // Makes every character literal in a LIKE pattern (backslash is the escape character).
     private static string EscapeLike(string text) => text

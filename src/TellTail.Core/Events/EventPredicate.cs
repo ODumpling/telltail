@@ -6,7 +6,7 @@ namespace TellTail.Core.Events;
 
 /// <summary>
 /// Compiles a TQL filter into an in-memory test on <see cref="LogEvent"/>s (live tail). It matches exactly the events
-/// the stored query (<c>SqlTranslator</c>) matches; <c>LiveFilterConformanceTests</c> runs both on the same events.
+/// the stored query (<c>SqlTranslator</c>) matches; <c>StorageConformanceTests</c> runs both on the same events.
 /// </summary>
 /// <remarks>
 /// What the store does, and so this does: timestamps compare at microsecond precision; text orders by code point

@@ -5,10 +5,15 @@ namespace TellTail.Query.Tests;
 /// <summary>Golden tests: TQL → ClickHouse SQL + parameters (run for real by the ClickHouse integration tests).</summary>
 public sealed class ClickHouseTranslatorTests
 {
-    private const string Raw = "arrayFold((acc, k) -> JSONExtractRaw(acc, k), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
+    private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,17})$'), "
+        + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
     private const string Num = $"if(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), NULL)";
     private const string Str = $"if(JSONType({Raw}) = 'String', JSONExtractString({Raw}), NULL)";
     private const string Bool = $"if(JSONType({Raw}) = 'Bool', JSONExtractBool({Raw}) = 1, NULL)";
+
+    private const string Rank = "(length(s) - 1) * {tql2:Float64}";
+    private const string Lo = $"s[toUInt64(floor({Rank})) + 1]";
+    private const string Hi = $"s[toUInt64(ceil({Rank})) + 1]";
 
     public static TheoryData<string, string, object[]> Golden => new()
     {
@@ -29,8 +34,27 @@ public sealed class ClickHouseTranslatorTests
             ["service.version", "1.2"]
         },
         { "@Message like 'a_b%'", "(message LIKE {tql0:String})", ["a\\_b%"] },
-        { "'Boom'", "(positionCaseInsensitiveUTF8(message, {tql0:String}) > 0)", ["Boom"] },
+        {
+            "'Boom'",
+            "(position(lowerUTF8(replaceAll(replaceAll(message, 'İ', 'I'), 'Σ', 'σ')), lowerUTF8(replaceAll(replaceAll({tql0:String}, 'İ', 'I'), 'Σ', 'σ'))) > 0)",
+            ["Boom"]
+        },
+        {
+            "Path ci_contains 'api'",
+            $"coalesce(position(lowerUTF8(replaceAll(replaceAll({Str}, 'İ', 'I'), 'Σ', 'σ')), lowerUTF8(replaceAll(replaceAll({{tql1:String}}, 'İ', 'I'), 'Σ', 'σ'))) > 0, false)",
+            ["[\"Path\"]", "api"]
+        },
+        { "Path like '%/x'", $"coalesce({Str} LIKE {{tql1:String}}, false)", ["[\"Path\"]", "%/x"] },
+        { "has(@Service)", "(NOT (service IS NULL))", [] },
+        { "@Service != 'api'", "(NOT coalesce(service = {tql0:String}, false))", ["api"] },
+        { "@Level >= 'Warning'", "coalesce(CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END >= {tql0:Float64}, false)", [3] },
+        { "@EventType = 42", "(template_hash = {tql0:Float64})", [42.0] },
         { "@Id = '0193a1b2-0000-7000-8000-000000000001'", "(id = {tql0:UUID})", [Guid.Parse("0193a1b2-0000-7000-8000-000000000001")] },
+        // Ranges order ids by their bytes (their text), like the embedded store, not by ClickHouse's UUID order.
+        {
+            "@Id < '0193a1b2-0000-7000-8000-000000000001'", "(toString(id) < toString({tql0:UUID}))",
+            [Guid.Parse("0193a1b2-0000-7000-8000-000000000001")]
+        },
     };
 
     [Theory]
@@ -44,13 +68,31 @@ public sealed class ClickHouseTranslatorTests
     }
 
     [Fact]
+    public void Aggregates_group_by_json_text_and_count_distinct()
+    {
+        var statement = SqlTranslator.TranslateAggregate(
+            TqlParser.ParseAggregate("select count(distinct UserId) where @Level = 'Error' group by Status, @Resource.host.name"),
+            ClickHouseDialect.Instance, "events", ["timestamp >= {from:DateTime64(9, 'UTC')}"], "{limit:UInt32}");
+
+        var status = $"if(JSONType({Raw}) = 'Null', NULL, {Raw})";
+        Assert.Equal(
+            $"SELECT {status} AS g0, if(mapContains(resource, {{tql1:String}}), resource[{{tql1:String}}], NULL) AS g1, "
+            + $"count(DISTINCT {status.Replace("tql0", "tql2", StringComparison.Ordinal)}) AS a0 FROM events "
+            + "WHERE timestamp >= {from:DateTime64(9, 'UTC')} AND (level = {tql3:String}) "
+            + "GROUP BY g0, g1 ORDER BY a0 DESC NULLS LAST, g0 ASC NULLS LAST, g1 ASC NULLS LAST LIMIT {limit:UInt32}",
+            statement.Sql);
+        Assert.Equal(["[\"Status\"]", "host.name", "[\"UserId\"]", "Error"], statement.Parameters.Select(p => p.Value));
+    }
+
+    [Fact]
     public void Aggregates_bucket_time_and_interpolate_percentiles()
     {
         var statement = SqlTranslator.TranslateAggregate(
             TqlParser.ParseAggregate("select percentile(Elapsed, 95) group by time(5m)"), ClickHouseDialect.Instance, "events", [], "{limit:UInt32}");
 
         Assert.Equal(
-            $"SELECT toStartOfInterval(timestamp, toIntervalMillisecond({{tql0:Int64}})) AS g0, quantileExactInclusive({{tql2:Float64}})({Num.Replace("tql0", "tql1", StringComparison.Ordinal)}) AS a0 "
+            $"SELECT toStartOfInterval(timestamp, toIntervalMillisecond({{tql0:Int64}})) AS g0, arrayMap(s -> if(empty(s), NULL, {Lo} + ({Rank} - floor({Rank})) * ({Hi} - {Lo})), "
+            + $"[arraySort(groupArray({Num.Replace("tql0", "tql1", StringComparison.Ordinal)}))])[1] AS a0 "
             + "FROM events GROUP BY g0 ORDER BY g0 ASC, a0 DESC NULLS LAST LIMIT {limit:UInt32}",
             statement.Sql);
         Assert.Equal([300_000L, "[\"Elapsed\"]", 0.95], statement.Parameters.Select(p => p.Value));

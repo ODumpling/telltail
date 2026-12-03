@@ -1,0 +1,265 @@
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using ClickHouse.Driver;
+using DotNet.Testcontainers.Builders;
+using Microsoft.Extensions.DependencyInjection;
+using Testcontainers.ClickHouse;
+using TellTail.Core.Events;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>One batch of a data set: JSON posted to the ingest API, or events appended to the store as they are.</summary>
+public sealed record Batch(string? Json, IReadOnlyList<LogEvent>? Events)
+{
+    public static implicit operator Batch(string json) => new(json, null);
+
+    public static implicit operator Batch(LogEvent[] events) => new(null, events);
+}
+
+/// <summary>The events the ingest writer commits, as the live tail receives them.</summary>
+public sealed class CommittedEvents : ICommittedEventsListener
+{
+    private readonly List<LogEvent> _events = [];
+
+    public int Count
+    {
+        get
+        {
+            lock (_events)
+            {
+                return _events.Count;
+            }
+        }
+    }
+
+    public void OnCommitted(IReadOnlyList<LogEvent> events)
+    {
+        lock (_events)
+        {
+            _events.AddRange(events);
+        }
+    }
+
+    public LogEvent[] ToArray()
+    {
+        lock (_events)
+        {
+            return [.. _events];
+        }
+    }
+}
+
+/// <summary>A server on its own store, with a signed-in admin client and the events committed to it.</summary>
+public sealed class Dataset(TellTailFactory server, CommittedEvents committed)
+{
+    public TellTailFactory Server => server;
+
+    public HttpClient Client { get; } = server.CreateAuthenticatedClient();
+
+    public IEventStore Store => server.Services.GetRequiredService<IEventStore>();
+
+    public IEventQuery Query => server.Services.GetRequiredService<IEventQuery>();
+
+    /// <summary>Every event written so far, as committed (before the store saw it).</summary>
+    public CommittedEvents Committed => committed;
+
+    /// <summary>Posts to the ingest API and waits until the listeners have seen the events (they run after the response).</summary>
+    public async Task PostAsync(string json)
+    {
+        var before = committed.Count;
+        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        var response = await Client.PostAsync("/api/ingest/json", content, TestContext.Current.CancellationToken);
+        response.EnsureSuccessStatusCode();
+        var ingested = (await response.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken)).GetProperty("ingested").GetInt32();
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (committed.Count < before + ingested)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Committed events were not reported.");
+            await Task.Delay(5, TestContext.Current.CancellationToken);
+        }
+    }
+
+    /// <summary>Every stored event, newest first.</summary>
+    public Task<IReadOnlyList<LogEvent>> AllAsync() =>
+        Query.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, TestContext.Current.CancellationToken);
+
+    internal async Task<EventPageDto> PageAsync(string query) =>
+        (await Client.GetFromJsonAsync<EventPageDto>("/api/events" + query, TestContext.Current.CancellationToken))!;
+}
+
+/// <summary>
+/// The event store a <see cref="StorageConformanceTests{TBackend}"/> class runs against. A named data set is one server
+/// on a fresh store, seeded once in batches and shared by the class's tests; every server is disposed with the backend.
+/// </summary>
+public abstract class StorageBackend : IAsyncLifetime
+{
+    private readonly Dictionary<string, Dataset> _datasets = [];
+    private readonly List<TellTailFactory> _servers = [];
+
+    public virtual ValueTask InitializeAsync() => ValueTask.CompletedTask;
+
+    public virtual async ValueTask DisposeAsync()
+    {
+        foreach (var server in _servers)
+        {
+            await server.DisposeAsync();
+        }
+
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Called between batches. Embedded seals what is hot into a segment, so reads merge segments and the hot table;
+    /// ClickHouse has one table, so nothing.
+    /// </summary>
+    public abstract Task CheckpointAsync(TellTailFactory server);
+
+    /// <summary>A server on a new, empty store.</summary>
+    public Dataset New(IReadOnlyDictionary<string, string>? settings = null)
+    {
+        var committed = new CommittedEvents();
+        var server = CreateServer(settings ?? new Dictionary<string, string>(), s => s.AddSingleton<ICommittedEventsListener>(committed));
+        return new Dataset(Track(server), committed);
+    }
+
+    /// <summary>The data set <paramref name="name"/>, seeded with <paramref name="batches"/> on first use.</summary>
+    public async Task<Dataset> DatasetAsync(string name, params Batch[] batches)
+    {
+        if (!_datasets.TryGetValue(name, out var dataset))
+        {
+            dataset = New();
+            await SeedAsync(dataset, batches);
+            _datasets[name] = dataset;
+        }
+
+        return dataset;
+    }
+
+    /// <summary>Writes the batches in order with a <see cref="CheckpointAsync"/> between each two.</summary>
+    public async Task SeedAsync(Dataset dataset, params Batch[] batches)
+    {
+        for (var i = 0; i < batches.Length; i++)
+        {
+            if (i > 0)
+            {
+                await CheckpointAsync(dataset.Server);
+            }
+
+            if (batches[i].Json is { } json)
+            {
+                await dataset.PostAsync(json);
+            }
+            else
+            {
+                await dataset.Store.AppendAsync(batches[i].Events!, TestContext.Current.CancellationToken);
+                dataset.Committed.OnCommitted(batches[i].Events!);
+            }
+        }
+
+        await FinishAsync(dataset.Server);
+    }
+
+    protected abstract TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services);
+
+    /// <summary>Disposes <paramref name="server"/> with the backend.</summary>
+    protected TellTailFactory Track(TellTailFactory server)
+    {
+        _servers.Add(server);
+        return server;
+    }
+
+    /// <summary>Called after the last batch.</summary>
+    protected virtual Task FinishAsync(TellTailFactory server) => Task.CompletedTask;
+}
+
+/// <summary>Embedded DuckDB: every batch but the last sealed into its own Parquet segment, the last one hot.</summary>
+public class EmbeddedBackend : StorageBackend
+{
+    public override async Task CheckpointAsync(TellTailFactory server) =>
+        await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(TestContext.Current.CancellationToken);
+
+    protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
+        TellTailFactory.With(settings, services);
+}
+
+/// <summary>Embedded DuckDB with every batch sealed: reads come from segments only.</summary>
+public sealed class SealedEmbeddedBackend : EmbeddedBackend
+{
+    protected override Task FinishAsync(TellTailFactory server) => CheckpointAsync(server);
+}
+
+/// <summary>
+/// ClickHouse in one container per test class (Testcontainers, random host port); each server gets its own database.
+/// Without Docker the tests are skipped, except in CI (<c>CI</c> set), where they fail.
+/// </summary>
+public sealed class ClickHouseBackend : StorageBackend
+{
+    private const string Username = "telltail";
+    private const string Password = "telltail-test";
+
+    private ClickHouseContainer? _container;
+
+    public override async ValueTask InitializeAsync()
+    {
+        try
+        {
+            _container = new ClickHouseBuilder("clickhouse/clickhouse-server:25.8")
+                .WithUsername(Username)
+                .WithPassword(Password)
+                .Build();
+            await _container.StartAsync(TestContext.Current.CancellationToken);
+        }
+        catch (DockerUnavailableException) when (Environment.GetEnvironmentVariable("CI") is null)
+        {
+            _container = null;
+        }
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+        if (_container is not null)
+        {
+            await _container.DisposeAsync();
+        }
+    }
+
+    public override Task CheckpointAsync(TellTailFactory server) => Task.CompletedTask;
+
+    public string ConnectionString(string database)
+    {
+        if (_container is null)
+        {
+            Assert.Skip("Docker is not available.");
+        }
+
+        return $"Host={_container.Hostname};Port={_container.GetMappedPublicPort(8123)};Protocol=http;Database={database};Username={Username};Password={Password}";
+    }
+
+    /// <summary>A server on a new database; disposed with the backend.</summary>
+    public TellTailFactory Server(out string database, IReadOnlyDictionary<string, string>? settings = null) =>
+        Track(Create(out database, settings, null));
+
+    public ClickHouseClient Client(string database) => new(ConnectionString(database));
+
+    protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
+        Create(out _, settings, services);
+
+    private TellTailFactory Create(out string database, IReadOnlyDictionary<string, string>? settings, Action<IServiceCollection>? services)
+    {
+        database = "t" + Guid.NewGuid().ToString("N");
+        var all = new Dictionary<string, string>
+        {
+            ["Storage:Provider"] = "ClickHouse",
+            ["Storage:ClickHouse:ConnectionString"] = ConnectionString(database),
+        };
+        foreach (var (key, value) in settings ?? new Dictionary<string, string>())
+        {
+            all[key] = value;
+        }
+
+        return TellTailFactory.With(all, services);
+    }
+}

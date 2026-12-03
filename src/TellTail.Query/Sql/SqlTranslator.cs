@@ -259,7 +259,13 @@ public static class SqlTranslator
                 _ => throw Unsupported(c.Property),
             };
 
-            var comparison = $"{expression} {Symbol(c.Operator)} {Bind(value, type)}";
+            var bound = Bind(value, type);
+            if (type == SqlType.Uuid && c.Operator.IsOrdering())
+            {
+                (expression, bound) = (dialect.UuidOrder(expression), dialect.UuidOrder(bound));
+            }
+
+            var comparison = $"{expression} {Symbol(c.Operator)} {bound}";
             return nullable ? $"coalesce({comparison}, false)" : $"({comparison})";
         }
 

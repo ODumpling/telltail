@@ -1,0 +1,87 @@
+using TellTail.Core.Events;
+using TellTail.Query;
+using static TellTail.IntegrationTests.FilterCases;
+
+namespace TellTail.IntegrationTests;
+
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    /// <summary>Edge cases (Unicode case folding, JSON types and paths, nulls, microseconds, id order) on fixed events.</summary>
+    [Theory]
+    [MemberData(nameof(Live), MemberType = typeof(FilterCases))]
+    public async Task Filter_matches_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("live", LiveEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, Labels(stored));
+        Assert.Equal(expected, Labels(LiveEvents.Where(EventPredicate.Compile(parsed))));
+    }
+
+    [Theory]
+    [MemberData(nameof(Text), MemberType = typeof(FilterCases))]
+    public async Task Searches_text(string filter, string[] expected) =>
+        Assert.Equal(expected, await MessagesAsync(await TextAsync(), filter));
+
+    [Theory]
+    [MemberData(nameof(Attributes), MemberType = typeof(FilterCases))]
+    public async Task Filters_attributes_and_built_ins(string filter, string expected) =>
+        Assert.Equal(expected, string.Join('|', await MessagesAsync(await AttributesAsync(), filter)));
+
+    [Fact]
+    public async Task EventType_and_Id_match_the_returned_values()
+    {
+        var data = await TextAsync();
+        var first = Assert.Single(await FilterAsync(data, $"'{Discount}'"));
+        var last = Assert.Single(await FilterAsync(data, $"'{FilterCases.Timeout}'"));
+
+        foreach (var e in new[] { first, last })
+        {
+            Assert.Equal([e.Id], (await FilterAsync(data, $"@EventType = {e.TemplateHash}")).Select(x => x.Id));
+            Assert.Equal([e.Id], (await FilterAsync(data, $"@Id = '{e.Id}'")).Select(x => x.Id));
+            Assert.Equal([e.Id], (await FilterAsync(data, $"@Id = '{e.Id.ToString().ToUpperInvariant()}'")).Select(x => x.Id));
+        }
+
+        Assert.Equal(6, (await FilterAsync(data, $"@Id != '{last.Id}'")).Count);
+    }
+
+    [Fact]
+    public async Task Filter_combines_with_time_range_and_limit()
+    {
+        var data = await AttributesAsync();
+        var query = "?filter=" + Uri.EscapeDataString("Elapsed != null") + "&from=2026-12-03T10:00:02Z&to=2026-12-03T10:00:04Z";
+
+        Assert.Equal(["string elapsed", "fast order"], (await data.PageAsync(query)).Events.Select(e => e.Message));
+        Assert.Equal(["string elapsed"], (await data.PageAsync(query + "&limit=1")).Events.Select(e => e.Message));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task Blank_filter_means_no_filter(string filter) =>
+        Assert.Equal(7, (await (await AttributesAsync()).PageAsync($"?filter={Uri.EscapeDataString(filter)}")).Events.Count);
+
+    [Fact]
+    public async Task Injection_attempts_leave_the_store_intact()
+    {
+        var data = await AttributesAsync();
+        foreach (var filter in new[]
+        {
+            "Name = ''') OR 1=1; DROP TABLE events; --'", "@Message = '\\''; DELETE FROM events; --'", "'x''); DELETE FROM events; --'",
+        })
+        {
+            Assert.Empty(await FilterAsync(data, filter));
+        }
+
+        Assert.Equal(7, (await data.AllAsync()).Count);
+    }
+
+    private Task<Dataset> TextAsync() => Backend.DatasetAsync("text", TextData);
+
+    private Task<Dataset> AttributesAsync() => Backend.DatasetAsync("attributes", AttributeData);
+
+    private static string[] Labels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(LiveEvents, x => x.Id == e.Id)).Order().Select(i => $"e{i + 1}")];
+}

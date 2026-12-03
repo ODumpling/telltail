@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Data.Common;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
@@ -24,9 +26,8 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
 
     private static readonly string[] ColumnNames = Columns.Split(", ");
 
-    // ClickHouse orders UUIDs by their halves in an internal byte order; the text form orders like Guid.CompareTo
-    // and the embedded store, so ties on timestamp page the same way on both backends.
-    private const string IdOrder = "toString(id)";
+    // Ties on timestamp page in the same id order as the embedded store and `@Id` ranges.
+    private static readonly string IdOrder = ClickHouseDialect.Instance.UuidOrder("id");
 
     private readonly ClickHouseClient _client;
 
@@ -48,7 +49,7 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
 
         var rows = events.Select(e => new object?[]
         {
-            e.Timestamp.UtcDateTime,
+            Microseconds(e.Timestamp),
             e.IngestedAt.UtcDateTime,
             e.Id,
             e.Level,
@@ -60,7 +61,7 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
             e.Environment,
             e.TraceId,
             e.SpanId,
-            JsonSerializer.Serialize(e.Attributes),
+            AttributesJson(e.Attributes),
             new Dictionary<string, string>(e.Resource),
             e.ApiKeyId,
         });
@@ -82,6 +83,7 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
         {
             // The plain `<=` lets the timestamp minmax indexes prune.
             conditions.Add($"timestamp <= {{after_ts:DateTime64(9, 'UTC')}} AND (timestamp < {{after_ts:DateTime64(9, 'UTC')}} OR {IdOrder} < {{after_id:String}})");
+            // Exact, not truncated: rows stored before timestamps were truncated keep 100 ns precision.
             parameters.AddParameter("after_ts", after.Timestamp.UtcDateTime);
             parameters.AddParameter("after_id", after.Id.ToString());
         }
@@ -229,13 +231,13 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
         if (from is not null)
         {
             conditions.Add("timestamp >= {from:DateTime64(9, 'UTC')}");
-            parameters.AddParameter("from", from.Value.UtcDateTime);
+            parameters.AddParameter("from", Microseconds(from.Value));
         }
 
         if (to is not null)
         {
             conditions.Add("timestamp < {to:DateTime64(9, 'UTC')}");
-            parameters.AddParameter("to", to.Value.UtcDateTime);
+            parameters.AddParameter("to", Microseconds(to.Value));
         }
 
         return conditions;
@@ -245,9 +247,81 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
     {
         foreach (var parameter in parameters)
         {
-            target.AddParameter(parameter.Name, parameter.Value is DateTimeOffset t ? t.UtcDateTime : parameter.Value);
+            target.AddParameter(parameter.Name, parameter.Value is DateTimeOffset t ? Microseconds(t) : parameter.Value);
         }
     }
+
+    /// <summary>
+    /// The attributes as JSON text, exactly as sent except numbers ClickHouse's JSON functions can't parse (one such
+    /// number would hide every attribute of the event): an integer beyond 64 bits becomes its double, a number beyond
+    /// the double range the largest finite double of its sign. Numbers compare as doubles anyway.
+    /// </summary>
+    internal static string AttributesJson(IReadOnlyDictionary<string, JsonElement> attributes)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var (name, value) in attributes)
+            {
+                writer.WritePropertyName(name);
+                WriteJson(writer, value);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    private static void WriteJson(Utf8JsonWriter writer, JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var property in element.EnumerateObject())
+                {
+                    writer.WritePropertyName(property.Name);
+                    WriteJson(writer, property.Value);
+                }
+
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                {
+                    WriteJson(writer, item);
+                }
+
+                writer.WriteEndArray();
+                break;
+            case JsonValueKind.Number when !element.TryGetInt64(out _) && !element.TryGetUInt64(out _):
+                var raw = element.GetRawText();
+                var number = double.Parse(raw, NumberStyles.Float, CultureInfo.InvariantCulture);
+                if (double.IsInfinity(number))
+                {
+                    writer.WriteNumberValue(double.IsPositive(number) ? double.MaxValue : double.MinValue);
+                }
+                else if (raw.AsSpan().IndexOfAny('.', 'e', 'E') < 0)
+                {
+                    writer.WriteNumberValue(number);
+                }
+                else
+                {
+                    element.WriteTo(writer);
+                }
+
+                break;
+            default:
+                element.WriteTo(writer);
+                break;
+        }
+    }
+
+    // Timestamps are stored and compared to the microsecond, like the embedded store (and the live-tail predicate).
+    private static DateTime Microseconds(DateTimeOffset time) => new(time.UtcTicks - time.UtcTicks % 10, DateTimeKind.Utc);
 
     private static DateTimeOffset Utc(object value) => value switch
     {
