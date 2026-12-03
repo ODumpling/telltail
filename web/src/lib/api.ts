@@ -2,10 +2,63 @@ import { queryOptions } from '@tanstack/react-query'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
 
+/** The session is missing or expired (401); the app sends the user back to sign in. */
+export class UnauthorizedError extends Error {}
+
+/** Sent with every state-changing request; the server rejects cookie requests without it (CSRF). */
+const csrfHeaders = { 'X-TellTail-Csrf': '1' }
+
 async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, { headers: { Accept: 'application/json' } })
+  if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
   if (!response.ok) throw new Error(`${path} failed: ${response.status}`)
   return (await response.json()) as T
+}
+
+export type AuthUser = { userName: string }
+
+/** `enabled: false` means sign-in is turned off (local dev): no setup, no login. */
+export type AuthState = { enabled: boolean; setupRequired: boolean; user: AuthUser | null }
+
+export const authStateQuery = queryOptions({
+  queryKey: ['auth'],
+  queryFn: () => getJson<AuthState>('/api/auth/state'),
+  staleTime: Infinity,
+})
+
+export type Credentials = { userName: string; password: string }
+
+/** A rejected setup or login; `errors` holds field messages (setup validation). */
+export class AuthError extends Error {
+  readonly errors: Record<string, string[]>
+
+  constructor(message: string, errors: Record<string, string[]> = {}) {
+    super(message)
+    this.errors = errors
+  }
+}
+
+async function postAuth(path: string, credentials: Credentials): Promise<AuthUser> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
+    body: JSON.stringify(credentials),
+  })
+  if (response.ok) return (await response.json()) as AuthUser
+  const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
+  const message =
+    response.status === 429 ? 'Too many attempts. Wait a minute and try again.' : (problem?.title ?? `Request failed (${response.status}).`)
+  throw new AuthError(message, problem?.errors)
+}
+
+/** First-run setup: creates the admin and signs them in. */
+export const setup = (credentials: Credentials) => postAuth('/api/auth/setup', credentials)
+
+export const login = (credentials: Credentials) => postAuth('/api/auth/login', credentials)
+
+export async function logout(): Promise<void> {
+  const response = await fetch('/api/auth/logout', { method: 'POST', headers: csrfHeaders })
+  if (!response.ok) throw new Error(`Sign out failed (${response.status}).`)
 }
 
 export const versionQuery = queryOptions({
@@ -46,8 +99,9 @@ export class InvalidFilterError extends Error {
   }
 }
 
-/** App-wide query retry rule: up to 3 retries, none for a rejected filter (re-sending it can't help). */
-export const shouldRetry = (failures: number, error: Error) => !(error instanceof InvalidFilterError) && failures < 3
+/** App-wide query retry rule: up to 3 retries, none for a rejected filter or a lost session (re-sending can't help). */
+export const shouldRetry = (failures: number, error: Error) =>
+  !(error instanceof InvalidFilterError) && !(error instanceof UnauthorizedError) && failures < 3
 
 type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number; length?: number }
 
@@ -55,6 +109,7 @@ async function searchEvents(limit: number, filter: string): Promise<EventPage> {
   const params = new URLSearchParams({ limit: String(limit) })
   if (filter) params.set('filter', filter)
   const response = await fetch(`/api/events?${params}`, { headers: { Accept: 'application/json' } })
+  if (response.status === 401) throw new UnauthorizedError('/api/events failed: 401')
   if (response.status === 400) {
     const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
     const message = problem?.errors?.filter?.[0]
@@ -109,10 +164,15 @@ export class ApiError extends Error {
 async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const response = await fetch(path, {
     method,
-    headers: { Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+    headers: {
+      Accept: 'application/json',
+      ...csrfHeaders,
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (response.ok) return response
+  if (response.status === 401) throw new UnauthorizedError(`${method} ${path} failed: 401`)
   const problem = (await response.json().catch(() => null)) as { errors?: Record<string, string[]> } | null
   throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors)
 }

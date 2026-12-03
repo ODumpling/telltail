@@ -10,7 +10,7 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private readonly HttpClient _client = factory.CreateClient();
+    private readonly HttpClient _client = factory.CreateAuthenticatedClient();
 
     [Fact]
     public async Task Ingested_events_are_listed_newest_first_with_normalized_fields()
@@ -148,7 +148,7 @@ public sealed class EventPersistenceTests
             }
 
             await using var second = TellTailFactory.WithDataPath(dataPath);
-            var page = await second.CreateClient().GetFromJsonAsync<EventPageDto>("/api/events", ct);
+            var page = await second.CreateAuthenticatedClient().GetFromJsonAsync<EventPageDto>("/api/events", ct);
 
             Assert.Equal("before restart", Assert.Single(page!.Events).Message);
         }

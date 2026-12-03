@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { renderApp } from '@/test/render-app'
+import { renderApp, signedIn } from '@/test/render-app'
 import type { ApiKey } from '@/lib/api'
 import { parseProperties } from '@/lib/properties'
 
@@ -24,7 +24,9 @@ type Handler = (init: RequestInit | undefined) => Response
 function stubApi(routes: Record<string, Handler>) {
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const key = `${init?.method ?? 'GET'} ${String(input)}`
-    const handler = routes[key] ?? (String(input) === '/api/version' ? version : undefined)
+    const handler =
+      routes[key] ??
+      (String(input) === '/api/version' ? version : String(input) === '/api/auth/state' ? signedIn : undefined)
     return handler ? handler(init) : new Response(null, { status: 404 })
   })
   vi.stubGlobal('fetch', fetchMock)

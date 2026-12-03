@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { renderApp } from '@/test/render-app'
+import { renderApp, signedIn } from '@/test/render-app'
 import { InvalidFilterError, shouldRetry, type LogEvent } from '@/lib/api'
 
 function event(overrides: Partial<LogEvent>): LogEvent {
@@ -28,6 +28,7 @@ function event(overrides: Partial<LogEvent>): LogEvent {
 function stubApi(routes: Record<string, () => Response>) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
+    if (url === '/api/auth/state') return signedIn()
     const match = Object.keys(routes).find((path) => url.startsWith(path))
     return match ? routes[match]() : new Response(null, { status: 404 })
   })

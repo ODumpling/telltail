@@ -18,14 +18,18 @@ builder.AddEventStorage();
 builder.AddIngestPipeline();
 builder.AddMetadataStorage();
 builder.AddApiKeyAuthentication();
+builder.AddUserAuthentication();
 
 var app = builder.Build();
 
 app.MigrateMetadataStorage();
 
 app.MapDefaultEndpoints();
+app.UseSpaFiles();
+app.UseCsrfProtection();
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 app.MapApi();
 app.MapSpa();
 

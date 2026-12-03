@@ -1,7 +1,7 @@
 import { screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { renderApp } from '@/test/render-app'
+import { renderApp, signedIn } from '@/test/render-app'
 import type { Segment, StorageUsage } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
 
@@ -22,6 +22,7 @@ function segment(overrides: Partial<Segment>): Segment {
 
 function stubStorage(...responses: (StorageUsage | Response)[]) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    if (String(input) === '/api/auth/state') return signedIn()
     if (String(input) === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
     if (String(input) !== '/api/admin/storage') return new Response(null, { status: 404 })
     const next = responses.length > 1 ? responses.shift()! : responses[0]

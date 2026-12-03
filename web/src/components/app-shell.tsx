@@ -1,9 +1,10 @@
-import type { ReactNode } from 'react'
-import { Link } from '@tanstack/react-router'
-import { useQuery } from '@tanstack/react-query'
-import { Bell, LayoutDashboard, ListTree, Radio, ScrollText, Settings, type LucideIcon } from 'lucide-react'
+import { useState, type ReactNode } from 'react'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Bell, LayoutDashboard, ListTree, LogOut, Radio, ScrollText, Settings, type LucideIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
-import { versionQuery } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import { authStateQuery, logout, versionQuery } from '@/lib/api'
 
 type NavItem = { to: string; label: string; icon: LucideIcon }
 
@@ -37,11 +38,51 @@ export function AppShell({ children }: { children: ReactNode }) {
             </Link>
           ))}
         </nav>
-        <div className="border-t px-4 py-3">
+        <div className="flex flex-col gap-2 border-t px-4 py-3">
+          <SignedInUser />
           <ServerVersionBadge />
         </div>
       </aside>
       <main className="min-w-0 flex-1">{children}</main>
+    </div>
+  )
+}
+
+function SignedInUser() {
+  const { data } = useQuery(authStateQuery)
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const [failed, setFailed] = useState(false)
+  if (!data?.user) return null
+
+  const signOut = async () => {
+    try {
+      await logout()
+    } catch {
+      setFailed(true)
+      return
+    }
+    // Cached data is dropped at the next sign-in; clearing it now would make the page refetch (and 401) before it unmounts.
+    queryClient.setQueryData(authStateQuery.queryKey, { ...data, user: null })
+    await navigate({ to: '/login' })
+  }
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate text-sm" title={`Signed in as ${data.user.userName}`}>
+          {data.user.userName}
+        </span>
+        <Button variant="ghost" size="sm" onClick={() => void signOut()}>
+          <LogOut aria-hidden />
+          Sign out
+        </Button>
+      </div>
+      {failed && (
+        <p role="alert" className="text-xs text-destructive">
+          Sign out failed. Try again.
+        </p>
+      )}
     </div>
   )
 }

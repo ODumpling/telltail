@@ -41,3 +41,5 @@ If PowerShell blocks scripts, run them with `powershell -ExecutionPolicy Bypass 
 ```sh
 curl http://localhost:5341/health/ready
 ```
+
+Then open http://localhost:5341 and create the admin account. Setup runs only once, on first visit.
