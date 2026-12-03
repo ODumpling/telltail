@@ -143,6 +143,45 @@ public sealed class AlertDeliveryTests
     }
 
     [Fact]
+    public async Task A_resolve_rejected_as_the_stop_comes_is_a_failure_not_a_reason_to_resend()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await using var server = TellTailFactory.With(Settings());
+        var client = server.CreateAuthenticatedClient();
+        var a = await AlertTests.CreateChannel(client, "A", "webhook", receiver.Url + "/a");
+        var b = await AlertTests.CreateChannel(client, "B", "webhook", receiver.Url + "/b");
+        var response = await client.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m", channelIds = new[] { a, b } },
+            Ct);
+        var id = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        await Errors(client, 4, T0.AddSeconds(-10));
+        var runner = server.Services.GetRequiredService<AlertRunner>();
+        await runner.EvaluateAsync(id, T0, Ct);
+
+        // Resolving: A gets it; B rejects it for good (no retry) just as the stop comes.
+        using var stop = new CancellationTokenSource();
+        receiver.OnDelivery = async d =>
+        {
+            if (d.Path != "/b")
+            {
+                return null;
+            }
+
+            await stop.CancelAsync();
+            return HttpStatusCode.BadRequest;
+        };
+        Assert.True(await runner.EvaluateAsync(id, T0.AddMinutes(2), stop.Token));
+        receiver.OnDelivery = null;
+
+        await runner.EvaluateAsync(id, T0.AddMinutes(2).AddSeconds(10), Ct);
+        var resolves = receiver.Deliveries.Where(d => d.Json.GetProperty("status").GetString() == "resolved").Select(d => d.Path).Order();
+        Assert.Equal(["/a", "/b"], resolves);
+        var entry = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct))[0];
+        Assert.Equal(("resolved", "sent", "B: HTTP 400: nope 400"), (entry.GetProperty("kind").GetString(), entry.GetProperty("delivery").GetString(), entry.GetProperty("detail").GetString()));
+    }
+
+    [Fact]
     public async Task A_delivery_still_waiting_for_its_answer_holds_up_a_stop_only_briefly()
     {
         await using var receiver = await WebhookReceiver.StartAsync();
@@ -175,6 +214,10 @@ public sealed class AlertDeliveryTests
             var started = TimeProvider.System.GetTimestamp();
             Assert.True(await server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(id, T0, stop.Token));
             Assert.InRange(TimeProvider.System.GetElapsedTime(started), TimeSpan.Zero, DeliveryRetry.StopGrace + TimeSpan.FromSeconds(5));
+
+            // Cut off, not failed: nothing is held against the slow channel.
+            var state = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+            Assert.Equal(JsonValueKind.Null, state.GetProperty("notificationError").ValueKind);
         }
         finally
         {
