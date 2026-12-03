@@ -344,6 +344,35 @@ describe('Events live mode', () => {
     await waitFor(() => expect(hub.state.stopped).toBe(1))
   })
 
+  it('checks the filter again when switching back to an earlier one', async () => {
+    // Searches for 'slow' never answer; the next 'boom' search waits for `release`.
+    let release = () => {}
+    let held = false
+    stubEvents((filter) => [event(`old ${filter}`)])
+    const answer = globalThis.fetch
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input)
+        if (url.includes('filter=slow')) return new Promise<Response>(() => {})
+        if (held && url.includes('filter=boom')) await new Promise<void>((resolve) => (release = resolve))
+        return answer(input, init)
+      }),
+    )
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    held = true
+    await act(() => router.navigate({ to: '/events', search: { filter: 'slow' } }))
+    await act(() => router.navigate({ to: '/events', search: { filter: 'boom' } }))
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+    expect(hub.state.streams).toHaveLength(1)
+
+    act(() => release())
+    await waitFor(() => expect(hub.state.streams).toEqual([['Tail', 'boom', null], ['Tail', 'boom', null]]))
+  })
+
   it('holds one stream while the search fails for another reason', async () => {
     const fetchMock = stubEvents((filter) => (filter === 'down' ? new Response(null, { status: 503 }) : [event(`old ${filter}`)]))
     const searches = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('filter=down')).length

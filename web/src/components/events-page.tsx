@@ -71,9 +71,12 @@ export function EventsPage() {
   // Start a stream only for a filter the history search accepted, so an invalid one turns live mode off (above)
   // instead of failing the stream first. Kept across the reload below; any other search error doesn't hold it back.
   const streamKey = `${liveFilter}\n${signals.key}`
-  const [acceptedKey, setAcceptedKey] = useState<string>()
-  if ((data || (isError && !filterError)) && acceptedKey !== streamKey) setAcceptedKey(streamKey)
-  const filterChecked = acceptedKey === streamKey
+  // Checked afresh on every change (even back to an earlier filter), so the search's round trip always separates the
+  // old stream's end from the new one's start.
+  const [check, setCheck] = useState({ key: streamKey, ok: false })
+  if (check.key !== streamKey) setCheck({ key: streamKey, ok: false })
+  else if (!check.ok && (data || (isError && !filterError))) setCheck({ key: streamKey, ok: true })
+  const filterChecked = check.key === streamKey && check.ok
   const feed = useLiveEvents(
     live,
     liveFilter,
