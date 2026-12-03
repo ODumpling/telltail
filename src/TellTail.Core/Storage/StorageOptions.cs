@@ -10,6 +10,9 @@ public sealed class StorageOptions
 
     /// <summary>When hot events are sealed into Parquet segments.</summary>
     public SealOptions Seal { get; set; } = new();
+
+    /// <summary>When the retention policy is applied.</summary>
+    public RetentionOptions Retention { get; set; } = new();
 }
 
 /// <summary>Seal triggers: whichever fires first seals the whole hot table.</summary>
@@ -20,4 +23,11 @@ public sealed class SealOptions
 
     /// <summary>Seal once the hot table holds at least this many events.</summary>
     public long MaxRows { get; set; } = 1_000_000;
+}
+
+/// <summary>Retention schedule; the policy itself is edited in Settings › Retention.</summary>
+public sealed class RetentionOptions
+{
+    /// <summary>Time between retention passes (one also runs at startup).</summary>
+    public TimeSpan Interval { get; set; } = TimeSpan.FromHours(1);
 }

@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using TellTail.Data.ApiKeys;
+using TellTail.Data.Retention;
 
 namespace TellTail.Data;
 
@@ -16,9 +17,15 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 {
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
 
+    public DbSet<RetentionSettings> RetentionSettings => Set<RetentionSettings>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+
+        var retention = modelBuilder.Entity<RetentionSettings>();
+        retention.Property(r => r.Id).ValueGeneratedNever();
+        retention.HasData(new RetentionSettings());
 
         var apiKey = modelBuilder.Entity<ApiKey>();
         apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);

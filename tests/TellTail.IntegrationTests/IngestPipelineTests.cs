@@ -8,6 +8,7 @@ using Microsoft.Extensions.Hosting.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Storage;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -241,6 +242,10 @@ public sealed class IngestPipelineTests
 
             Batches.Enqueue([.. events]);
         }
+
+        public Task<RetentionResult> ApplyRetentionAsync(
+            RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default) =>
+            Task.FromResult(RetentionResult.Nothing);
     }
 
     private sealed class Listener : ICommittedEventsListener

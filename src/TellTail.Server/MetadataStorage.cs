@@ -2,12 +2,13 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using TellTail.Data;
 using TellTail.Data.ApiKeys;
+using TellTail.Data.Retention;
 
 namespace TellTail.Server;
 
 public static class MetadataStorage
 {
-    /// <summary>Registers the SQLite metadata store (<c>&lt;data&gt;/telltail.db</c>) and API key services.</summary>
+    /// <summary>Registers the SQLite metadata store (<c>&lt;data&gt;/telltail.db</c>) API key and retention settings services.</summary>
     public static IHostApplicationBuilder AddMetadataStorage(this IHostApplicationBuilder builder)
     {
         builder.AddStorageOptions();
@@ -15,6 +16,7 @@ public static class MetadataStorage
             options.UseSqlite(SqliteMetadataDbContext.ConnectionString(EventStorage.ResolveDataPath(sp))));
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddScoped<ApiKeyService>();
+        builder.Services.AddScoped<RetentionSettingsService>();
         return builder;
     }
 

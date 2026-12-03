@@ -237,9 +237,40 @@ export type StorageUsage = {
   segmentBytes: number
   /** Newest data first. */
   segments: Segment[]
+  /** Since the server started; `null` until the first pass. */
+  lastRetentionRun: RetentionRun | null
 }
 
 export const storageQuery = queryOptions({
   queryKey: ['admin', 'storage'],
   queryFn: () => getJson<StorageUsage>('/api/admin/storage'),
 })
+
+/** One retention pass. `eventsCutoff` is `null` when events are kept forever; `error` is set if it failed. */
+export type RetentionRun = {
+  startedAt: string
+  finishedAt: string
+  eventsCutoff: string | null
+  segmentsDeleted: number
+  rowsDeleted: number
+  bytesDeleted: number
+  error: string | null
+}
+
+/** Days to keep each signal; `null` keeps it forever. */
+export type RetentionSettings = { eventsDays: number | null; spansDays: number | null }
+
+export type Retention = RetentionSettings & { lastRun: RetentionRun | null }
+
+export const retentionQuery = queryOptions({
+  queryKey: ['retention'],
+  queryFn: () => getJson<Retention>('/api/retention'),
+})
+
+export async function saveRetention(settings: RetentionSettings): Promise<Retention> {
+  return (await (await send('PUT', '/api/retention', settings)).json()) as Retention
+}
+
+export async function runRetention(): Promise<RetentionRun> {
+  return (await (await send('POST', '/api/retention/run')).json()) as RetentionRun
+}

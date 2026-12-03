@@ -20,6 +20,7 @@ public static class ApiEndpoints
         api.MapEventEndpoints();
         api.MapApiKeyEndpoints();
         api.MapStorageAdminEndpoints();
+        api.MapRetentionEndpoints();
         app.MapClefIngest();
         app.MapOtlpHttp();
 

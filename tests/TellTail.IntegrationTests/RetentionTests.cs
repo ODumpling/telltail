@@ -1,0 +1,290 @@
+using System.Net;
+using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
+using TellTail.Core.Storage;
+using TellTail.Server;
+using TellTail.Storage.Embedded;
+using static TellTail.Server.RetentionEndpoints;
+using static TellTail.Server.StorageAdminEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>Retention in the embedded store: which segments go, files and catalog, concurrent queries.</summary>
+public sealed class RetentionStoreTests : IDisposable
+{
+    private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-03T12:00:00Z");
+    private static readonly RetentionPolicy SevenDays = new(TimeSpan.FromDays(7), null);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-retention-").FullName;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task Deletes_only_segments_whose_newest_event_is_older_than_the_cutoff()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var expired = await Seal(store, Now.AddDays(-30), Now.AddDays(-8), "expired");
+        var straddling = await Seal(store, Now.AddDays(-9), Now.AddDays(-6));
+        var recent = await Seal(store, Now.AddHours(-2), Now.AddHours(-1));
+        await store.AppendAsync([Event(Now.AddDays(-20))], Ct);
+
+        var result = await store.ApplyRetentionAsync(SevenDays, Now, Ct);
+
+        Assert.Equal(new RetentionResult(Now.AddDays(-7), 1, expired.Rows, expired.Bytes), result);
+        Assert.False(File.Exists(SegmentFile(expired)));
+        Assert.True(File.Exists(SegmentFile(straddling)));
+        Assert.True(File.Exists(SegmentFile(recent)));
+        Assert.Equal([recent.Id, straddling.Id], (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
+        Assert.Equal([recent.Id, straddling.Id], (await store.GetUsageAsync(Ct)).Segments.Select(s => s.Id));
+
+        // Older events in a kept segment, and in hot, wait for a later pass; nothing newer than the cutoff is gone.
+        var remaining = await SearchAll(store);
+        Assert.Equal(1 + straddling.Rows + recent.Rows, remaining.Count);
+        Assert.DoesNotContain(remaining, e => e.Service == "expired");
+        Assert.Equal(0, store.PendingSegmentDeletes);
+
+        // Once the old hot row is sealed, the next pass removes its segment.
+        var sealedLater = (await store.SealAsync(Ct))!;
+        Assert.Equal(1, (await store.ApplyRetentionAsync(SevenDays, Now, Ct)).SegmentsDeleted);
+        Assert.False(File.Exists(SegmentFile(sealedLater)));
+        Assert.Equal([recent.Id, straddling.Id], (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
+    }
+
+    [Fact]
+    public async Task Keep_forever_and_nothing_expired_delete_nothing()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var segment = await Seal(store, Now.AddYears(-5), Now.AddYears(-4));
+
+        Assert.Equal(RetentionResult.Nothing, await store.ApplyRetentionAsync(RetentionPolicy.KeepForever, Now, Ct));
+        Assert.Equal(
+            new RetentionResult(Now - TimeSpan.FromDays(3653), 0, 0, 0),
+            await store.ApplyRetentionAsync(new(TimeSpan.FromDays(3653), null), Now, Ct));
+        Assert.True(File.Exists(SegmentFile(segment)));
+        Assert.Single(await store.ListSegmentsAsync(Ct));
+    }
+
+    [Fact]
+    public async Task A_query_that_listed_a_segment_keeps_its_file_until_it_finishes()
+    {
+        var file = Path.Combine(_dataPath, "seg.parquet");
+        await File.WriteAllTextAsync(file, "x", Ct);
+        var reaper = new SegmentFileReaper(_dataPath);
+
+        var before = reaper.Enter();
+        reaper.Retire(["seg.parquet"]);
+        var after = reaper.Enter();
+
+        Assert.True(File.Exists(file));
+        Assert.Equal(1, reaper.PendingCount);
+        before.Dispose();
+        Assert.False(File.Exists(file));
+        Assert.Equal(0, reaper.PendingCount);
+        after.Dispose();
+    }
+
+    [Fact]
+    public void A_failed_delete_is_retried_later()
+    {
+        // A directory can't be deleted as a file: stands in for a file another process holds open on Windows.
+        var path = Path.Combine(_dataPath, "seg.parquet");
+        Directory.CreateDirectory(path);
+        var reaper = new SegmentFileReaper(_dataPath);
+
+        reaper.Retire(["seg.parquet"]);
+        Assert.Equal(1, reaper.PendingCount);
+
+        Directory.Delete(path);
+        reaper.DeleteUnreferenced();
+        Assert.Equal(0, reaper.PendingCount);
+    }
+
+    [Fact]
+    public async Task Queries_and_seals_running_during_retention_never_fail_or_see_partial_segments()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        const int Groups = 40;
+        const int PerGroup = 25;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        // Group g is sealed as one segment whose events are all g + 2 days old; retention eats them oldest first.
+        var writer = Task.Run(async () =>
+        {
+            for (var g = Groups - 1; g >= 0; g--)
+            {
+                var day = Now.AddDays(-g - 2);
+                await store.AppendAsync([.. Enumerable.Range(0, PerGroup).Select(i => Event(day.AddSeconds(i), $"g{g}"))], Ct);
+                await store.SealAsync(Ct);
+            }
+        }, Ct);
+
+        var retention = Task.Run(async () =>
+        {
+            for (var keepDays = Groups; keepDays >= 1 && !stop.IsCancellationRequested; keepDays--)
+            {
+                await store.ApplyRetentionAsync(new(TimeSpan.FromDays(keepDays), null), Now, Ct);
+                await Task.Delay(5, Ct);
+            }
+        }, Ct);
+
+        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            var searches = 0;
+            while (!retention.IsCompleted || !writer.IsCompleted)
+            {
+                var events = await SearchAll(store);
+                foreach (var group in events.GroupBy(e => e.Service))
+                {
+                    Assert.Equal(PerGroup, group.Count());
+                }
+
+                searches++;
+            }
+
+            return searches;
+        }, Ct)).ToList();
+
+        await Task.WhenAll([writer, retention, .. readers]);
+        Assert.All(readers, r => Assert.True(r.Result > 0));
+
+        await store.ApplyRetentionAsync(new(TimeSpan.FromDays(1), null), Now, Ct);
+        Assert.Empty(await store.ListSegmentsAsync(Ct));
+        Assert.Equal(0, store.PendingSegmentDeletes);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*", SearchOption.AllDirectories));
+    }
+
+    private static async Task<SegmentInfo> Seal(DuckDbEventStore store, DateTimeOffset oldest, DateTimeOffset newest, string service = "svc")
+    {
+        await store.AppendAsync([Event(oldest, service), Event(oldest + (newest - oldest) / 2, service), Event(newest, service)], Ct);
+        return (await store.SealAsync(Ct))!;
+    }
+
+    private string SegmentFile(SegmentInfo segment) => Path.Combine(_dataPath, segment.Path);
+
+    private static async Task<IReadOnlyList<LogEvent>> SearchAll(DuckDbEventStore store) =>
+        await store.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, Ct);
+
+    private static LogEvent Event(DateTimeOffset timestamp, string service = "svc") => new()
+    {
+        Id = Guid.CreateVersion7(timestamp),
+        Timestamp = timestamp,
+        IngestedAt = Now,
+        Level = LogLevels.Information,
+        MessageTemplate = "Hello",
+        Message = "Hello",
+        TemplateHash = 1,
+        Service = service,
+    };
+}
+
+/// <summary><c>/api/retention</c>: settings persistence, validation, auth, and a run through the HTTP API.</summary>
+public sealed class RetentionApiTests : IDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-retention-api-").FullName;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task Keeps_everything_until_set_and_the_setting_survives_a_restart()
+    {
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var client = server.CreateAuthenticatedClient();
+            var initial = await client.GetFromJsonAsync<RetentionDto>("/api/retention", Ct);
+            Assert.Null(initial!.EventsDays);
+            Assert.Null(initial.SpansDays);
+
+            var saved = await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30, spansDays = 7 }, Ct);
+            saved.EnsureSuccessStatusCode();
+            Assert.Equal((30, 7), Days((await saved.Content.ReadFromJsonAsync<RetentionDto>(Ct))!));
+        }
+
+        await using var restarted = TellTailFactory.WithDataPath(_dataPath);
+        var restartedClient = restarted.CreateAuthenticatedClient();
+        Assert.Equal((30, 7), Days((await restartedClient.GetFromJsonAsync<RetentionDto>("/api/retention", Ct))!));
+
+        (await restartedClient.PutAsJsonAsync("/api/retention", new { eventsDays = (int?)null, spansDays = 14 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal((null, 14), Days((await restartedClient.GetFromJsonAsync<RetentionDto>("/api/retention", Ct))!));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(36_501)]
+    public async Task Rejects_out_of_range_days(int days)
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+
+        var response = await client.PutAsJsonAsync("/api/retention", new { eventsDays = 1, spansDays = days }, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("spansDays", await response.Content.ReadAsStringAsync(Ct));
+        Assert.Null((await client.GetFromJsonAsync<RetentionDto>("/api/retention", Ct))!.EventsDays);
+    }
+
+    [Fact]
+    public async Task Requires_a_signed_in_user_and_the_csrf_header()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var anonymous = server.CreateClient();
+        anonymous.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/retention", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PutAsJsonAsync("/api/retention", new { eventsDays = 1 }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsync("/api/retention/run", null, Ct)).StatusCode);
+
+        var signedIn = server.CreateAuthenticatedClient();
+        signedIn.DefaultRequestHeaders.Remove(UserAuthentication.CsrfHeader);
+        Assert.Equal(HttpStatusCode.BadRequest, (await signedIn.PutAsJsonAsync("/api/retention", new { eventsDays = 1 }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await signedIn.PostAsync("/api/retention/run", null, Ct)).StatusCode);
+        Assert.Null((await server.CreateAuthenticatedClient().GetFromJsonAsync<RetentionDto>("/api/retention", Ct))!.EventsDays);
+    }
+
+    [Fact]
+    public async Task A_run_deletes_expired_segments_and_shows_on_the_storage_page()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var now = DateTimeOffset.UtcNow;
+
+        await Ingest(client, now.AddDays(-40), "old");
+        var old = (await store.SealAsync(Ct))!;
+        await Ingest(client, now.AddMinutes(-5), "recent");
+        var recent = (await store.SealAsync(Ct))!;
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30 }, Ct)).EnsureSuccessStatusCode();
+
+        var response = await client.PostAsync("/api/retention/run", null, Ct);
+
+        response.EnsureSuccessStatusCode();
+        var run = (await response.Content.ReadFromJsonAsync<RetentionRun>(Ct))!;
+        Assert.Null(run.Error);
+        Assert.Equal((1, old.Rows, old.Bytes), (run.SegmentsDeleted, run.RowsDeleted, run.BytesDeleted));
+        Assert.InRange(run.EventsCutoff!.Value, now.AddDays(-30), DateTimeOffset.UtcNow.AddDays(-30));
+        Assert.False(File.Exists(Path.Combine(_dataPath, old.Path)));
+        Assert.True(File.Exists(Path.Combine(_dataPath, recent.Path)));
+
+        var storage = (await client.GetFromJsonAsync<StorageDto>("/api/admin/storage", Ct))!;
+        Assert.Equal([recent.Id], storage.Segments.Select(s => s.Id));
+        Assert.Equal(run, storage.LastRetentionRun);
+        Assert.Equal(run, (await client.GetFromJsonAsync<RetentionDto>("/api/retention", Ct))!.LastRun);
+
+        var page = await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct);
+        Assert.All(page!.Events, e => Assert.Equal("recent", e.Message));
+        Assert.Equal(recent.Rows, page.Events.Count);
+    }
+
+    private static (int?, int?) Days(RetentionDto dto) => (dto.EventsDays, dto.SpansDays);
+
+    private static async Task Ingest(HttpClient client, DateTimeOffset start, string message)
+    {
+        var batch = Enumerable.Range(0, 3).Select(i => new { message, timestamp = start.AddSeconds(i) });
+        (await client.PostAsJsonAsync("/api/ingest/json", batch, Ct)).EnsureSuccessStatusCode();
+    }
+}
