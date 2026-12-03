@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -46,6 +47,50 @@ public sealed class LiveTailTests
         Assert.Equal(["hello", "live"], batch.Events.Select(e => e.Message));
         Assert.Equal(0, batch.Dropped);
         Assert.NotEqual(Guid.Empty, batch.Events[0].Id);
+    }
+
+    [Fact]
+    public async Task Filtered_tail_receives_only_matching_events()
+    {
+        await using var factory = new TellTailFactory();
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct, "@Message like 'keep%' or code = 7");
+
+        var ingest = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, (await PostJson(ingest, "skip 1", "keep 1", "Keep 2", "skip 2")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostJson(ingest, "skip 3")).StatusCode);
+        var coded = new StringContent("""[{"message":"coded","code":7},{"message":"text code","code":"7"}]""", Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await ingest.PostAsync("/api/ingest/json", coded, Ct)).StatusCode);
+
+        var received = new List<string>();
+        while (received.Count < 2)
+        {
+            var batch = await batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+            received.AddRange(batch.Events.Select(e => e.Message));
+        }
+
+        Assert.Equal(["keep 1", "coded"], received);
+        Assert.False(batches.TryRead(out _));
+    }
+
+    [Theory]
+    [InlineData("@Level = ", "Invalid filter: ")]
+    [InlineData("@Nope = 1", "Invalid filter: Unknown built-in property @Nope")]
+    [InlineData("select count(*) group by time(1m)", "not a select query")]
+    public async Task Invalid_filter_fails_the_tail_before_it_subscribes(string filter, string message)
+    {
+        await using var factory = new TellTailFactory();
+        var broadcaster = factory.Services.GetRequiredService<LiveTailBroadcaster>();
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+
+        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", filter, Ct);
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(() => batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct));
+
+        Assert.Contains(message, Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
+        Assert.Equal(0, broadcaster.Count);
+        Assert.Equal(HubConnectionState.Connected, hub.State);
     }
 
     [Fact]
@@ -174,6 +219,26 @@ public sealed class LiveTailTests
     }
 
     [Fact]
+    public async Task Filter_runs_on_read_and_drops_count_committed_events()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { BufferSize = 4 }));
+        using var filtered = broadcaster.Subscribe("s", e => e.Message.StartsWith("keep", StringComparison.Ordinal));
+
+        broadcaster.OnCommitted([Event("keep0"), Event("skip1"), Event("keep2"), Event("skip3"), Event("keep4"), Event("skip5")]);
+        var batch = await filtered.ReadAsync(100, Ct);
+        Assert.Equal(["keep2", "keep4"], batch.Events.Select(e => e.Message));
+        Assert.Equal(2, batch.Dropped);
+
+        // A read waits past commits with no match.
+        var next = filtered.ReadAsync(100, Ct);
+        broadcaster.OnCommitted([Event("skip6"), Event("skip7")]);
+        await Task.Delay(50, Ct);
+        Assert.False(next.IsCompleted);
+        broadcaster.OnCommitted([Event("keep8")]);
+        Assert.Equal(["keep8"], (await next.WaitAsync(Timeout, Ct)).Events.Select(e => e.Message));
+    }
+
+    [Fact]
     public async Task Reads_split_and_join_committed_batches_in_order()
     {
         var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { BufferSize = 100 }));
@@ -218,10 +283,10 @@ public sealed class LiveTailTests
             })
             .Build();
 
-    /// <summary>Starts a tail and waits until it is subscribed (the first, empty batch).</summary>
-    private static async Task<ChannelReader<LiveTailBatch>> TailAsync(HubConnection hub, CancellationToken cancellationToken)
+    /// <summary>Starts a tail (with an optional TQL filter) and waits until it is subscribed (the first, empty batch).</summary>
+    private static async Task<ChannelReader<LiveTailBatch>> TailAsync(HubConnection hub, CancellationToken cancellationToken, string? filter = null)
     {
-        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", cancellationToken);
+        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", filter, cancellationToken);
         var first = await batches.ReadAsync(cancellationToken).AsTask().WaitAsync(Timeout, cancellationToken);
         Assert.Empty(first.Events);
         return batches;

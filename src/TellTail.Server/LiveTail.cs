@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Data.Users;
+using TellTail.Query;
 
 namespace TellTail.Server;
 
@@ -29,8 +30,9 @@ public sealed class LiveTailOptions
 }
 
 /// <summary>
-/// One message to a live tail subscriber: newly committed events, and how many were dropped for it since the previous
-/// message because it fell behind.
+/// One message to a live tail subscriber: newly committed events (those matching its filter), and how many committed
+/// events were dropped for it since the previous message because it fell behind. Drops happen before filtering, so
+/// with a filter they are an upper bound on the matching events missed.
 /// </summary>
 public sealed record LiveTailBatch(IReadOnlyList<LogEvent> Events, long Dropped)
 {
@@ -54,13 +56,16 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
 
     public int Count => Volatile.Read(ref _subscriptions).Length;
 
-    /// <summary>Starts buffering committed events for <paramref name="owner"/> (a connection); dispose to stop.</summary>
+    /// <summary>
+    /// Starts buffering committed events for <paramref name="owner"/> (a connection); dispose to stop. Reads return
+    /// only the events <paramref name="filter"/> accepts (all if null).
+    /// </summary>
     /// <exception cref="InvalidOperationException">
     /// The owner already has <see cref="MaxPerConnection"/> subscriptions, or the server has <see cref="LiveTailOptions.MaxSubscriptions"/>.
     /// </exception>
-    public LiveTailSubscription Subscribe(string owner)
+    public LiveTailSubscription Subscribe(string owner, Func<LogEvent, bool>? filter = null)
     {
-        var subscription = new LiveTailSubscription(this, owner, options.Value.BufferSize);
+        var subscription = new LiveTailSubscription(this, owner, options.Value.BufferSize, filter);
         lock (_gate)
         {
             if (_subscriptions.Count(s => s.Owner == owner) >= MaxPerConnection)
@@ -99,12 +104,14 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
 /// <summary>
 /// A subscriber's bounded buffer of committed events. Offering a commit is O(1) (the batch is queued by reference),
 /// so subscribers add almost nothing to the ingest loop; once more than <c>capacity</c> events are held, the oldest
-/// are dropped (and counted). The place to apply a per-subscriber filter.
+/// are dropped (and counted). The filter runs on the reader's side, outside the lock, so it never slows ingest; the
+/// buffer and the drop count are in committed events, before filtering.
 /// </summary>
 public sealed class LiveTailSubscription : IDisposable
 {
     private readonly LiveTailBroadcaster _broadcaster;
     private readonly int _capacity;
+    private readonly Func<LogEvent, bool>? _filter;
     private readonly Lock _gate = new();
     private readonly Queue<IReadOnlyList<LogEvent>> _batches = new();
     private readonly Channel<bool> _signal = Channel.CreateBounded<bool>(
@@ -115,10 +122,11 @@ public sealed class LiveTailSubscription : IDisposable
     private int _count;
     private long _dropped;
 
-    internal LiveTailSubscription(LiveTailBroadcaster broadcaster, string owner, int capacity)
+    internal LiveTailSubscription(LiveTailBroadcaster broadcaster, string owner, int capacity, Func<LogEvent, bool>? filter)
     {
         _broadcaster = broadcaster;
         _capacity = capacity;
+        _filter = filter;
         Owner = owner;
     }
 
@@ -160,42 +168,30 @@ public sealed class LiveTailSubscription : IDisposable
         _signal.Writer.TryWrite(true);
     }
 
-    /// <summary>Waits for events, then returns up to <paramref name="max"/> of them with the drop count since the last call.</summary>
+    /// <summary>
+    /// Waits for matching events (or drops), then returns up to <paramref name="max"/> of them with the drop count
+    /// since the last call. Reads at most <paramref name="max"/> buffered events per message, so a message may hold
+    /// fewer matches than that.
+    /// </summary>
     public async Task<LiveTailBatch> ReadAsync(int max, CancellationToken cancellationToken)
     {
         while (true)
         {
-            lock (_gate)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Take(max) is { } taken)
             {
-                if (_count > 0 || _dropped > 0)
+                if (_filter is not null)
                 {
-                    var events = new List<LogEvent>(Math.Min(max, _count));
-                    while (events.Count < max && _batches.TryPeek(out var head))
-                    {
-                        var take = Math.Min(max - events.Count, head.Count - _headOffset);
-                        for (var i = 0; i < take; i++)
-                        {
-                            events.Add(head[_headOffset + i]);
-                        }
-
-                        _headOffset += take;
-                        _count -= take;
-                        if (_headOffset == head.Count)
-                        {
-                            _batches.Dequeue();
-                            _headOffset = 0;
-                        }
-                    }
-
-                    if (_count > 0)
-                    {
-                        _signal.Writer.TryWrite(true);
-                    }
-
-                    var dropped = _dropped;
-                    _dropped = 0;
-                    return new(events, dropped);
+                    taken.Events.RemoveAll(e => !_filter(e));
                 }
+
+                if (taken.Events.Count > 0 || taken.Dropped > 0)
+                {
+                    return new(taken.Events, taken.Dropped);
+                }
+
+                // Nothing matched: read on.
+                continue;
             }
 
             if (!await _signal.Reader.WaitToReadAsync(cancellationToken))
@@ -207,6 +203,45 @@ public sealed class LiveTailSubscription : IDisposable
         }
     }
 
+    // Takes up to max buffered events and the drop count; null if there are neither.
+    private (List<LogEvent> Events, long Dropped)? Take(int max)
+    {
+        lock (_gate)
+        {
+            if (_count == 0 && _dropped == 0)
+            {
+                return null;
+            }
+
+            var events = new List<LogEvent>(Math.Min(max, _count));
+            while (events.Count < max && _batches.TryPeek(out var head))
+            {
+                var take = Math.Min(max - events.Count, head.Count - _headOffset);
+                for (var i = 0; i < take; i++)
+                {
+                    events.Add(head[_headOffset + i]);
+                }
+
+                _headOffset += take;
+                _count -= take;
+                if (_headOffset == head.Count)
+                {
+                    _batches.Dequeue();
+                    _headOffset = 0;
+                }
+            }
+
+            if (_count > 0)
+            {
+                _signal.Writer.TryWrite(true);
+            }
+
+            var dropped = _dropped;
+            _dropped = 0;
+            return (events, dropped);
+        }
+    }
+
     public void Dispose()
     {
         _broadcaster.Remove(this);
@@ -215,8 +250,9 @@ public sealed class LiveTailSubscription : IDisposable
 }
 
 /// <summary>
-/// SignalR hub at <see cref="Path"/>: <c>Tail</c> streams <see cref="LiveTailBatch"/>es of newly committed events
-/// (first an empty one once subscribed) until the client cancels the stream or disconnects. Viewer cookie only.
+/// SignalR hub at <see cref="Path"/>: <c>Tail(filter)</c> streams <see cref="LiveTailBatch"/>es of newly committed
+/// events matching the TQL filter (all if empty; first an empty batch once subscribed) until the client cancels the
+/// stream or disconnects. An invalid filter or a <c>select</c> query fails the stream before it starts. Viewer cookie only.
 /// </summary>
 [Authorize(Policy = UserAuthentication.ViewerPolicy)]
 public sealed class TailHub(
@@ -228,12 +264,13 @@ public sealed class TailHub(
 {
     public const string Path = "/hubs/tail";
 
-    public async IAsyncEnumerable<LiveTailBatch> Tail([EnumeratorCancellation] CancellationToken cancellationToken)
+    public async IAsyncEnumerable<LiveTailBatch> Tail(string? filter, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        var predicate = CompileFilter(filter);
         LiveTailSubscription subscription;
         try
         {
-            subscription = broadcaster.Subscribe(Context.ConnectionId);
+            subscription = broadcaster.Subscribe(Context.ConnectionId, predicate);
         }
         catch (InvalidOperationException ex)
         {
@@ -263,6 +300,29 @@ public sealed class TailHub(
 
                 yield return batch;
             }
+        }
+    }
+
+    // Compiled once per subscription; it then runs on every committed event, so it must be cheap.
+    private static Func<LogEvent, bool>? CompileFilter(string? filter)
+    {
+        if (string.IsNullOrWhiteSpace(filter))
+        {
+            return null;
+        }
+
+        if (TqlParser.IsAggregate(filter))
+        {
+            throw new HubException("Live mode shows events, so it takes a filter, not a select query.");
+        }
+
+        try
+        {
+            return EventPredicate.Compile(TqlParser.Parse(filter));
+        }
+        catch (TqlException ex)
+        {
+            throw new HubException($"Invalid filter: {ex.Message}");
         }
     }
 

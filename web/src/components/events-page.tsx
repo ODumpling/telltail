@@ -30,19 +30,20 @@ export function EventsPage() {
   const selectQuery = aggregateQuery({ query: filter, range })
   const results = useQuery({ ...selectQuery, enabled: aggregate })
   const history = useMemo(() => data?.pages.flatMap((page) => page.events) ?? [], [data])
-  // Live mode streams every new event (no filter yet) on top of the history, so it needs no filter and a range
-  // that runs to now.
-  const liveBlocked = aggregate ? 'aggregate' : filter ? 'filter' : to ? 'range' : null
+  const activeError = aggregate ? results.error : error
+  const filterError = activeError instanceof InvalidFilterError ? activeError : null
+  // Live mode streams new events matching the filter on top of the history, so it needs a valid filter and a range
+  // that runs to now. Changing the filter starts a new stream.
+  const liveBlocked = aggregate ? 'aggregate' : filterError ? 'invalid' : to ? 'range' : null
+  const liveFilter = filter.trim()
   const [liveWanted, setLiveWanted] = useState(false)
   const [paused, setPaused] = useState(false)
   const live = liveWanted && !liveBlocked
-  const feed = useLiveEvents(live, paused, () =>
+  const feed = useLiveEvents(live, liveFilter, paused, () =>
     // Subscribed: reload history now so nothing stored before the stream started is missed.
     void queryClient.resetQueries({ queryKey: query.queryKey, exact: true }),
   )
   const events = useMemo(() => (live ? mergeNewestFirst(feed.rows, history) : history), [live, feed.rows, history])
-  const activeError = aggregate ? results.error : error
-  const filterError = activeError instanceof InvalidFilterError ? activeError : null
   const narrowed = Boolean(filter || preset || from || to)
   const refreshing = aggregate ? results.isFetching : isFetching && !isFetchingNextPage
 
@@ -80,7 +81,15 @@ export function EventsPage() {
               </span>
             )}
           </p>
-          {live && <LiveStatusLine status={feed.status} paused={paused} waiting={feed.waiting} dropped={feed.dropped} />}
+          {live && (
+            <LiveStatusLine
+              status={feed.status}
+              filtered={Boolean(liveFilter)}
+              paused={paused}
+              waiting={feed.waiting}
+              dropped={feed.dropped}
+            />
+          )}
         </div>
         <div className="flex shrink-0 gap-2">
           <TimeRangePicker value={range} onChange={applyRange} />
@@ -91,11 +100,13 @@ export function EventsPage() {
               aria-pressed={live}
               disabled={Boolean(liveBlocked)}
               title={
-                liveBlocked === 'filter'
-                  ? 'Live mode shows every new event. Clear the filter to use it.'
+                liveBlocked === 'invalid'
+                  ? 'Fix the filter to use live mode.'
                   : liveBlocked === 'range'
                     ? 'Live mode needs a time range that runs to now.'
-                    : 'Show new events as they arrive'
+                    : liveFilter
+                      ? 'Show new matching events as they arrive'
+                      : 'Show new events as they arrive'
               }
               onClick={() => {
                 setLiveWanted(!live)
@@ -182,11 +193,13 @@ export function EventsPage() {
 
 function LiveStatusLine({
   status,
+  filtered,
   paused,
   waiting,
   dropped,
 }: {
   status: LiveStatus
+  filtered: boolean
   paused: boolean
   waiting: number
   dropped: number
@@ -200,15 +213,18 @@ function LiveStatusLine({
           ? 'Connecting…'
           : paused
             ? `Paused. ${waiting ? `${waiting.toLocaleString()} new ${waiting === 1 ? 'event' : 'events'} waiting.` : 'No new events yet.'}`
-            : `Live: new events appear at the top (the newest ${liveRowCap.toLocaleString()} are kept).`
+            : `Live: new ${filtered ? 'matching ' : ''}events appear at the top (the newest ${liveRowCap.toLocaleString()} are kept).`
   return (
     <p className={`mt-1 text-sm ${status === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
       <span className="tabular-nums">{text}</span>
       {dropped > 0 && (
         <span className="tabular-nums text-amber-700 dark:text-amber-400">
           {' '}
-          {dropped.toLocaleString()} {dropped === 1 ? 'event was' : 'events were'} skipped because they arrived faster
-          than this page could receive them.
+          {/* The server counts skipped events before filtering, so with a filter only some of them matched. */}
+          {filtered && 'Up to '}
+          {dropped.toLocaleString()} {filtered && 'matching '}
+          {dropped === 1 ? 'event was' : 'events were'} skipped because they arrived faster than this page could
+          receive them.
         </span>
       )}
     </p>

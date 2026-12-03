@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from 'react'
 import type { HubConnection, ISubscription } from '@microsoft/signalr'
 import type { LogEvent } from '@/lib/api'
 
-/** One push from the server: newly stored events, and how many it skipped since the last push because we fell behind. */
+/**
+ * One push from the server: newly stored events matching the filter, and how many stored events it skipped since the
+ * last push because we fell behind (counted before filtering, so not all of them would have matched).
+ */
 export type LiveBatch = { events: LogEvent[]; dropped: number }
 
 export type LiveStatus = 'off' | 'connecting' | 'live' | 'reconnecting' | 'error'
@@ -24,11 +27,13 @@ export async function createTailConnection(): Promise<HubConnection> {
 }
 
 /**
- * Streams newly stored events while `enabled`. `onSubscribed` runs once the server is sending (again, after a
- * reconnect), so the caller can reload history without a gap; `onBatch` gets every push after that.
+ * Streams newly stored events matching the TQL `filter` (all when empty) while `enabled`; a new filter starts a new
+ * stream. `onSubscribed` runs once the server is sending (again, after a reconnect), so the caller can reload history
+ * without a gap; `onBatch` gets every push after that.
  */
 export function useLiveTail(
   enabled: boolean,
+  filter: string,
   handlers: { onSubscribed: () => void; onBatch: (batch: LiveBatch) => void },
 ): LiveStatus {
   const [status, setStatus] = useState<Exclude<LiveStatus, 'off'>>('connecting')
@@ -49,7 +54,7 @@ export function useLiveTail(
     const subscribe = (connection: HubConnection) => {
       subscription?.dispose()
       let subscribed = false
-      subscription = connection.stream<LiveBatch>('Tail').subscribe({
+      subscription = connection.stream<LiveBatch>('Tail', filter || null).subscribe({
         next: (batch) => {
           if (disposed) return
           if (subscribed) return handlersRef.current.onBatch(batch)
@@ -82,7 +87,7 @@ export function useLiveTail(
       subscription?.dispose()
       void connection?.stop()
     }
-  }, [enabled])
+  }, [enabled, filter])
 
   return enabled ? status : 'off'
 }
@@ -106,9 +111,10 @@ export const liveFlushMs = 250
 /**
  * Live tail state for the Events list: `rows` (newest first, capped) grows every {@link liveFlushMs} while not
  * `paused`; while paused, arrivals wait (the newest {@link liveRowCap}) and `waiting` counts them. `dropped` counts
- * events the server skipped because we fell behind. Everything resets when live mode is turned off.
+ * events the server skipped because we fell behind. Everything resets when live mode is turned off or the filter
+ * changes.
  */
-export function useLiveEvents(enabled: boolean, paused: boolean, onSubscribed: () => void) {
+export function useLiveEvents(enabled: boolean, filter: string, paused: boolean, onSubscribed: () => void) {
   const [rows, setRows] = useState<LogEvent[]>([])
   const [waiting, setWaiting] = useState(0)
   const [dropped, setDropped] = useState(0)
@@ -116,7 +122,7 @@ export function useLiveEvents(enabled: boolean, paused: boolean, onSubscribed: (
   const arrived = useRef(0)
   const droppedTotal = useRef(0)
 
-  const status = useLiveTail(enabled, {
+  const status = useLiveTail(enabled, filter, {
     // History is reloaded from here on, so earlier streamed rows would only duplicate it.
     onSubscribed: () => {
       pending.current = []
@@ -161,7 +167,7 @@ export function useLiveEvents(enabled: boolean, paused: boolean, onSubscribed: (
       setWaiting(0)
       setDropped(0)
     },
-    [enabled],
+    [enabled, filter],
   )
 
   return { status, rows, waiting, dropped }
