@@ -21,10 +21,14 @@ namespace TellTail.Query;
 /// Rejected, because RE2 lacks them or the two engines would disagree: backreferences, lookaround, atomic and named
 /// groups, <c>\Q...\E</c>, octal escapes, Unicode scripts (<c>\p{Greek}</c>; general categories such as
 /// <c>\p{Lu}</c> work), a quantifier with nothing to repeat or on another quantifier, repeat counts over
-/// <see cref="MaxRepeat"/> (also multiplied through nesting, as RE2 counts them), and patterns too large for either
-/// engine: over <see cref="MaxSize"/> (an estimate kept under RE2's program size limit) or over the .NET
-/// NonBacktracking engine's limit. A Unicode category such as <c>\p{L}</c> reaches them at about 100 repeats. Empty
-/// groups and two start or end anchors in a row are rejected too: never needed, and the embedded store misreads them.
+/// <see cref="MaxRepeat"/> (also multiplied through nesting, as RE2 counts them), and patterns too large for RE2
+/// (over <see cref="MaxSize"/>, an estimate kept under its program size limit; a Unicode category such as
+/// <c>\p{L}</c> reaches it at about 100 repeats).
+/// </para>
+/// <para>
+/// Live tail runs .NET's backtracking engine for <see cref="BacktrackingTimeout"/>, then finishes the value with the
+/// linear-time NonBacktracking engine (so a pattern like <c>(a+)+$</c> can't hang it); past <see cref="MatchTimeout"/>
+/// there, or when the pattern is too large for that engine, the value doesn't match.
 /// </para>
 /// <para>
 /// Known differences: live tail's <c>\b</c>/<c>\B</c> also count non-ASCII letters and digits as word characters,
@@ -43,19 +47,19 @@ public static class TqlRegex
     /// <summary>Largest estimated program size (about one unit per character, plus one per range of each class, times repeats).</summary>
     public const int MaxSize = 100_000;
 
-    /// <summary>How long live tail spends on one value before treating it as not matching (the regex runs in linear time, so only huge values get near it).</summary>
+    /// <summary>How long the backtracking engine gets on one value before the linear-time engine takes over.</summary>
+    public static readonly TimeSpan BacktrackingTimeout = TimeSpan.FromMilliseconds(20);
+
+    /// <summary>How long the linear-time engine gets on one value before it counts as not matching (only huge values get near it).</summary>
     public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(250);
 
     private const string TooLarge = "Regular expression is too large; use fewer or smaller repeats, or smaller classes.";
 
-    private const RegexOptions Options = RegexOptions.NonBacktracking | RegexOptions.CultureInvariant;
-
     /// <summary>Checks <paramref name="pattern"/> and builds the equivalent .NET matcher.</summary>
     /// <exception cref="TqlException">The pattern is invalid or unsupported; the span is an offset range in <paramref name="pattern"/>.</exception>
     /// <remarks>
-    /// Building a NonBacktracking regex for a large class such as <c>\p{L}</c> takes a fraction of a second, so recent
-    /// patterns are cached: the parser's check and live tail's compile of the same filter share one matcher (it is
-    /// safe to use from several threads).
+    /// Recent patterns are cached, so the parser's check and live tail's compile of the same filter share one matcher
+    /// (safe to use from several threads) and its lazily built linear-time regex.
     /// </remarks>
     public static Matcher Compile(string pattern)
     {
@@ -65,53 +69,84 @@ public static class TqlRegex
             return cached;
         }
 
-        var translated = new Parser(pattern).Run();
-        Regex regex;
-        try
-        {
-            regex = new Regex(translated, Options, MatchTimeout);
-        }
-        catch (Exception e) when (e is ArgumentException or NotSupportedException)
-        {
-            // Past the NonBacktracking engine's size limit (large Unicode classes repeated many times hit it first).
-            throw new TqlException(TooLarge, new TextSpan(0, pattern.Length));
-        }
-
+        var matcher = new Matcher(new Parser(pattern).Run());
         if (Cache.Count >= CacheSize)
         {
             Cache.Clear();
         }
 
-        return Cache.GetOrAdd(pattern, new Matcher(regex));
+        return Cache.GetOrAdd(pattern, matcher);
     }
 
     private const int CacheSize = 256;
-
-    // A lone low surrogate: no translated atom matches it, and end anchors (\z, $) accept it as the end.
-    private const char End = '\uDFFF';
 
     private static readonly ConcurrentDictionary<string, Matcher> Cache = new(StringComparer.Ordinal);
 
     /// <summary>A compiled TQL regular expression.</summary>
     public sealed class Matcher
     {
-        private readonly Regex _regex;
+        private readonly Regex _backtracking;
 
-        internal Matcher(Regex regex) => _regex = regex;
+        private readonly Lazy<Regex?> _linear;
 
-        /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>; false past <see cref="MatchTimeout"/>.</summary>
+        internal Matcher(string translated)
+        {
+            _backtracking = new Regex(translated, RegexOptions.CultureInvariant, BacktrackingTimeout);
+
+            // The never-matching \Z[a] branch steers NonBacktracking around a bug that misses matches ending at a final
+            // \n when the pattern has many classes (\p{L}\n on "done\n"), but it raises the engine's size estimate about
+            // fivefold: large patterns go without it. Null when even that is past the engine's limit.
+            _linear = new(() => Linear($"(?:{translated})|\\Z[a]") ?? Linear(translated));
+        }
+
+        private static Regex? Linear(string pattern)
+        {
+            try
+            {
+                return new Regex(pattern, RegexOptions.NonBacktracking | RegexOptions.CultureInvariant, MatchTimeout);
+            }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>Whether the pattern matches somewhere in <paramref name="value"/>.</summary>
         public bool IsMatch(string value)
         {
             ArgumentNullException.ThrowIfNull(value);
             try
             {
-                // The NonBacktracking engine misses matches that end at a final \n when the pattern has many character
-                // classes (\p{L}\n on "done\n"); a sentinel after that \n avoids the case.
-                return _regex.IsMatch(value.EndsWith('\n') ? value + End : value);
+                return _backtracking.IsMatch(value);
             }
             catch (RegexMatchTimeoutException)
             {
+                return LinearIsMatch(value);
+            }
+        }
+
+        // The linear-time engine alone (what IsMatch falls back to), for tests.
+        internal bool LinearIsMatch(string value)
+        {
+            if (_linear.Value is not { } linear)
+            {
                 return false;
+            }
+
+            // The engine builds its automaton as it goes, so a first run can time out where a second (warm) one doesn't.
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return linear.IsMatch(value);
+                }
+                catch (RegexMatchTimeoutException) when (attempt == 0)
+                {
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    return false;
+                }
             }
         }
     }
@@ -122,25 +157,6 @@ public static class TqlRegex
     {
         ArgumentNullException.ThrowIfNull(pattern);
         return new Parser(pattern).Run();
-    }
-
-    /// <summary>
-    /// <paramref name="pattern"/> (already checked) with each repeated non-ASCII character grouped: <c>😀?</c> becomes
-    /// <c>(?:😀)?</c>. Same matches; for ClickHouse, whose required-substring prefilter drops only the last byte of a
-    /// multi-byte character before <c>?</c>, <c>*</c> or <c>{</c>, and so misses values without it.
-    /// </summary>
-    public static string GroupRepeatedCharacters(string pattern)
-    {
-        ArgumentNullException.ThrowIfNull(pattern);
-        var parser = new Parser(pattern);
-        parser.Run();
-        var grouped = new StringBuilder(pattern);
-        foreach (var (start, end) in parser.WideRepeats.OrderByDescending(s => s.Start))
-        {
-            grouped.Insert(end, ')').Insert(start, "(?:");
-        }
-
-        return grouped.ToString();
     }
 
     [Flags]
@@ -162,11 +178,14 @@ public static class TqlRegex
 
         private int _depth;
 
-        /// <summary>Source spans of repeated non-ASCII literal characters (<c>😀?</c>), filled by <see cref="Run"/>.</summary>
-        public List<(int Start, int End)> WideRepeats { get; } = [];
-
         public string Run()
         {
+            if (pattern.IndexOf('\0', StringComparison.Ordinal) is var nul and >= 0)
+            {
+                // The embedded store's driver cuts a bound string at NUL.
+                throw Error("Write a NUL character as \\x00.", nul, 1);
+            }
+
             var node = Alternation(Flags.None, out _);
             if (_position < pattern.Length)
             {
@@ -204,8 +223,7 @@ public static class TqlRegex
             long size = 0, repeats = 1;
             var count = 0;
             Node? last = null;
-            (int Start, int End)? wide = null;
-            var lastAnchor = 0;
+
             while (_position < pattern.Length && Peek() is not ('|' or ')'))
             {
                 if (TryQuantifier(out var quantifier, out var count1, out var length))
@@ -227,11 +245,6 @@ public static class TqlRegex
                         throw Error("A repeat can't follow another repeat; wrap the first in (?:...).", _position, again);
                     }
 
-                    if (wide is { } span)
-                    {
-                        WideRepeats.Add(span);
-                    }
-
                     var nested = target.Repeats * Math.Max(count1, 1);
                     if (nested > MaxRepeat)
                     {
@@ -249,18 +262,7 @@ public static class TqlRegex
                     continue;
                 }
 
-                var atomStart = _position;
-                // 1: ^ or \A, 2: $ or \z.
-                var anchor = Peek() is '^' || (Peek() == '\\' && Peek(1) == 'A') ? 1 : Peek() is '$' || (Peek() == '\\' && Peek(1) == 'z') ? 2 : 0;
-                if (anchor != 0 && anchor == lastAnchor)
-                {
-                    // Never needed, and the embedded store's regex optimizer reads some pairs (\A\A, $\z) as never matching.
-                    throw Error("Two anchors in a row; one is enough.", atomStart, Peek() == '\\' ? 2 : 1);
-                }
-
-                lastAnchor = anchor;
                 var node = Atom(ref flags);
-                wide = pattern[atomStart] >= 0x80 ? (atomStart, _position) : null;
                 text.Append(node.Text);
                 size += node.Size;
                 repeats = Math.Max(repeats, node.Repeats);
@@ -339,12 +341,12 @@ public static class TqlRegex
                     return Anchor((flags & Flags.Multiline) != 0 ? "(?m:^)" : @"\A");
                 case '$':
                     _position++;
-                    return Anchor((flags & Flags.Multiline) != 0 ? EndOrSentinel("(?m:$)") : EndOrSentinel(@"\z"));
+                    return Anchor((flags & Flags.Multiline) != 0 ? "(?m:$)" : @"\z");
                 case '\\':
                     if (Peek(1) is 'A' or 'z' or 'b' or 'B')
                     {
                         _position += 2;
-                        return Anchor(pattern[start + 1] == 'z' ? EndOrSentinel(@"\z") : "\\" + pattern[start + 1]);
+                        return Anchor("\\" + pattern[start + 1]);
                     }
 
                     if (Peek(1) is 'd' or 'D' or 'w' or 'W' or 's' or 'S' or 'p' or 'P')
@@ -363,10 +365,6 @@ public static class TqlRegex
         }
 
         private static Node Anchor(string text) => new(text, 1, 1, Atomic: true, CannotRepeat: true);
-
-        // The end of the value: the anchor itself, or the sentinel Matcher appends after a final \n (consumed, so a
-        // following \z still holds).
-        private static string EndOrSentinel(string anchor) => $"(?:\\u{(int)End:X4}|{anchor})";
 
         // (...), (?:...), (?flags), (?flags:...).
         private Node Group(ref Flags flags)
@@ -405,12 +403,6 @@ public static class TqlRegex
 
                         break;
                 }
-            }
-
-            if (Peek() == ')')
-            {
-                // The embedded store's regex optimizer reads (?:)abc as a whole-value match.
-                throw Error("Empty group; remove it.", start, _position + 1 - start);
             }
 
             var node = Alternation(inner, out _);

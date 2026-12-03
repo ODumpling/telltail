@@ -6,8 +6,8 @@ namespace TellTail.Query.Sql;
 /// ClickHouse: <c>{name:Type}</c> server-side parameters; attributes are JSON text, so a JSON path is a JSON array of
 /// keys (bound as one string) walked with <c>JSONExtractRaw</c>; <c>LIKE</c> escapes with a backslash;
 /// case-insensitive contains as a substring test on <c>lowerUTF8</c> of both sides; the resource map yields NULL for a
-/// missing key; UUIDs order by their text; regular expressions with <c>match</c> (RE2, but <c>.</c> matches <c>\n</c>
-/// unless the pattern starts with <c>(?-s)</c>).
+/// missing key; UUIDs order by their text; regular expressions with <c>match</c> (RE2 behind a substring prefilter, see
+/// <see cref="RegexPattern"/>).
 /// </summary>
 public sealed class ClickHouseDialect : ISqlDialect
 {
@@ -43,9 +43,11 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string ContainsIgnoreCase(string expression, string text) => $"position({Lower(expression)}, {Lower(text)}) > 0";
 
-    // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on). Repeated
-    // multi-byte characters are grouped to keep its substring prefilter from cutting them in half.
-    public string RegexPattern(string pattern) => "(?-s)" + TqlRegex.GroupRepeatedCharacters(pattern);
+    // ClickHouse turns RE2's dot_nl on; (?-s) puts it back (a later (?s) in the pattern still turns it on). Its
+    // required-substring analysis (the match prefilter and the message skip index) misreads some patterns ([^]a]a,
+    // \x41, \pLé, a multi-byte character before ?) and skips values that match; a never-matching alternative with no
+    // text (\b\B) leaves it no required substring, so it is off.
+    public string RegexPattern(string pattern) => $"(?-s)(?:{pattern})|\\b\\B";
 
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 

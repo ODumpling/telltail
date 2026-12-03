@@ -39,6 +39,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData(@"\p{L}{100}")]
     [InlineData("(a{10}){100}")]
     [InlineData(".{1000}")]
+    [InlineData("^.{1000}")]
+    [InlineData("[^a]{1000}$")]
     public async Task Regex_at_the_limits_runs_on_the_store(string pattern)
     {
         var data = await Backend.DatasetAsync("regex", RegexEvents);

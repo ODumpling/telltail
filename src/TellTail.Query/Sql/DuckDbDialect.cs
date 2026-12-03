@@ -37,7 +37,9 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string ContainsIgnoreCase(string expression, string text) => $"contains(lower({expression}), lower({text}))";
 
-    public string RegexPattern(string pattern) => pattern;
+    // In a capturing group, so the optimizer doesn't turn it into LIKE or contains(): that rewrite mishandles anchors
+    // and empty groups ((?:)abc, a^, \A\A).
+    public string RegexPattern(string pattern) => $"({pattern})";
 
     public string Matches(string expression, string pattern) => $"regexp_matches({expression}, {pattern})";
 

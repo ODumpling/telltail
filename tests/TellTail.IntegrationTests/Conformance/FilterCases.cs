@@ -389,6 +389,21 @@ public static class FilterCases
         // Escaped metacharacters.
         { @"@Message matches 'a\.b\*c \(paren\) \[x\] \{y\} back\\slash \$5 \^caret\|pipe'", ["r6"] },
         { @"@Message matches 'a.b\*c'", ["r6"] },
+        { @"@Message matches '[]a]\.b'", ["r6"] },
+        { "@Message matches '[^]a]a'", ["r1", "r3", "r6", "r7"] },
+        { @"@Message matches '\x47ET'", ["r1"] },
+        { @"@Message matches '\pL\.b'", ["r6"] },
+        { @"@Message matches '\PN😀'", ["r4"] },
+
+        // Empty groups and anchors in odd places (store regex optimizers misread these unless guarded).
+        { "@Message matches '(?:)GET'", ["r1"] },
+        { "@Message matches 'GET(?:)'", ["r1"] },
+        { "@Message matches 'a^'", [] },
+        { "@Message matches 'x$a'", [] },
+        { @"@Message matches 'a\zb'", [] },
+        { @"@Message matches '\A(?:\A)'", ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"] },
+        { @"@Message matches '$\z'", ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"] },
+        { "@Message matches '(?m)$^'", ["r5", "r8"] },
     };
 
     private static LogEvent Event(
