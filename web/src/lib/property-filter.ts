@@ -26,13 +26,14 @@ export function propertyName(target: FilterTarget): string | null {
   return path.join('.')
 }
 
-/** A TQL literal for a JSON value, or null for objects, arrays and text TQL can't hold (NUL). */
+/** A TQL literal for a JSON value, or null for objects, arrays and text the filter box can't hold (NUL, line breaks). */
 export function literal(value: unknown): string | null {
   if (value === null) return 'null'
   if (typeof value === 'boolean') return String(value)
   // String(n) is plain or e-notation (1e+21, 5e-7), both valid TQL; JSON numbers are always finite.
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null
-  if (typeof value === 'string') return value.includes('\0') ? null : `'${value.replaceAll("'", "''")}'`
+  // NUL is rejected by TQL; line breaks would vanish in the single-line filter box.
+  if (typeof value === 'string') return /[\0\n\r]/.test(value) ? null : `'${value.replaceAll("'", "''")}'`
   return null
 }
 

@@ -25,7 +25,15 @@ export function EventDetails({
   onFilter: OnFilter
   onClose: () => void
 }) {
-  const { data: event, error } = useQuery({ ...eventQuery(id), placeholderData: placeholder })
+  const { data, error } = useQuery({ ...eventQuery(id), placeholderData: placeholder && { event: placeholder } })
+  const event = data?.event
+  const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle')
+
+  useEffect(() => {
+    if (copy !== 'copied') return
+    const timer = setTimeout(() => setCopy('idle'), 2000)
+    return () => clearTimeout(timer)
+  }, [copy])
   const panelRef = useRef<HTMLElement>(null)
 
   // Move focus into the panel when another event opens, so keyboard users land on its details.
@@ -42,12 +50,40 @@ export function EventDetails({
       <div className="flex items-start justify-between gap-2">
         <h2 className="font-semibold">Event</h2>
         <div className="flex shrink-0 gap-1">
-          {event && <CopyJsonButton event={event} />}
+          {data?.json !== undefined && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                // The clipboard API is missing on plain-HTTP origins other than localhost.
+                if (!navigator.clipboard) return setCopy('failed')
+                navigator.clipboard.writeText(data.json!).then(
+                  () => setCopy('copied'),
+                  () => setCopy('failed'),
+                )
+              }}
+            >
+              {copy === 'copied' ? <Check aria-hidden /> : <Copy aria-hidden />}
+              {copy === 'copied' ? 'Copied' : 'Copy JSON'}
+            </Button>
+          )}
           <Button variant="ghost" size="icon-sm" aria-label="Close event details" onClick={onClose}>
             <X aria-hidden />
           </Button>
         </div>
       </div>
+      {copy === 'failed' && data?.json !== undefined && (
+        <div className="mt-2">
+          <p className="text-destructive">Couldn’t copy. Select the JSON and copy it manually.</p>
+          <textarea
+            readOnly
+            aria-label="Event JSON"
+            value={data.json}
+            onFocus={(e) => e.currentTarget.select()}
+            className="mt-1 h-32 w-full resize-y rounded-md border bg-muted/50 p-2 font-mono text-xs"
+          />
+        </div>
+      )}
       {event ? (
         <EventBody event={event} onFilter={onFilter} />
       ) : error instanceof NotFoundError ? (
@@ -60,27 +96,6 @@ export function EventDetails({
         <p className="mt-2 text-muted-foreground">Loading event…</p>
       )}
     </aside>
-  )
-}
-
-function CopyJsonButton({ event }: { event: LogEvent }) {
-  const [copied, setCopied] = useState(false)
-
-  useEffect(() => {
-    if (!copied) return
-    const timer = setTimeout(() => setCopied(false), 2000)
-    return () => clearTimeout(timer)
-  }, [copied])
-
-  return (
-    <Button
-      variant="outline"
-      size="sm"
-      onClick={() => void navigator.clipboard.writeText(JSON.stringify(event, null, 2)).then(() => setCopied(true))}
-    >
-      {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-      {copied ? 'Copied' : 'Copy JSON'}
-    </Button>
   )
 }
 

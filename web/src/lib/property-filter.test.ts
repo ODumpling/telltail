@@ -20,8 +20,8 @@ describe('propertyFilter', () => {
     expect(propertyFilter({ path: ['Request', 'and'] }, 1, 'include')).toBe('Request.and = 1')
   })
 
-  it('skips text TQL strings cannot hold', () => {
-    expect(propertyFilter({ path: ['Raw'] }, 'a\0b', 'include')).toBeNull()
+  it.each(['a\0b', 'a\nb', 'a\r\nb'])('skips text the filter box cannot hold (%j)', (text) => {
+    expect(propertyFilter({ path: ['Raw'] }, text, 'include')).toBeNull()
   })
 })
 

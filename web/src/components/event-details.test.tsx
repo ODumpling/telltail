@@ -161,6 +161,29 @@ describe('Event details', () => {
     expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument()
   })
 
+  it('copies the server’s JSON as is, so large integers keep every digit', async () => {
+    const json = JSON.stringify(stored).replace('"Elapsed":501.5', '"Elapsed":12345678901234567890')
+    stubApi(() => new Response(json, { headers: { 'Content-Type': 'application/json' } }))
+    const user = userEvent.setup()
+    renderApp(`/events?event=${id}`)
+
+    await user.click(await within(await panel()).findByRole('button', { name: 'Copy JSON' }))
+
+    expect(await navigator.clipboard.readText()).toBe(json)
+  })
+
+  it('shows the JSON to copy by hand when the clipboard is unavailable', async () => {
+    stubApi()
+    const user = userEvent.setup()
+    vi.stubGlobal('navigator', { ...navigator, clipboard: undefined })
+    renderApp(`/events?event=${id}`)
+
+    await user.click(await within(await panel()).findByRole('button', { name: 'Copy JSON' }))
+
+    expect(await screen.findByText(/Couldn’t copy/)).toBeInTheDocument()
+    expect(JSON.parse((screen.getByRole('textbox', { name: 'Event JSON' }) as HTMLTextAreaElement).value)).toEqual(stored)
+  })
+
   it('links to the trace waterfall', async () => {
     stubApi()
     renderApp(`/events?event=${id}`)
