@@ -22,11 +22,13 @@ public static class OtlpPayload
     // Unknown fields are ignored so newer clients keep working.
     private static readonly JsonParser Parser = new(JsonParser.Settings.Default.WithIgnoreUnknownFields(true));
 
-    // OTLP/JSON encodes trace and span ids as hex, where proto3 JSON expects base64.
+    // OTLP/JSON encodes trace and span ids as hex, where proto3 JSON expects base64; base64 ids are not accepted.
     private static readonly HashSet<string> HexIdFields = new(StringComparer.Ordinal)
     {
         "traceId", "spanId", "parentSpanId", "trace_id", "span_id", "parent_span_id",
     };
+
+    private const string NotHex = "(id is not hex)";
 
     /// <summary>The encoding for a request <c>Content-Type</c> (parameters such as charset ignored); null if unsupported.</summary>
     public static OtlpEncoding? FromContentType(string? contentType)
@@ -89,11 +91,11 @@ public static class OtlpPayload
             case JsonObject obj:
                 foreach (var (name, value) in obj.ToList())
                 {
-                    // Not hex: left as is, so an unknown field is still ignored and a known one fails to parse.
-                    if (HexIdFields.Contains(name) && value is JsonValue id && id.GetValueKind() == JsonValueKind.String
-                        && TryFromHex(id.GetValue<string>(), out var bytes))
+                    // Not hex (base64 included): replaced by text that isn't base64 either, so a known field fails to
+                    // parse while an unknown one is still ignored.
+                    if (HexIdFields.Contains(name) && value is JsonValue id && id.GetValueKind() == JsonValueKind.String)
                     {
-                        obj[name] = Convert.ToBase64String(bytes);
+                        obj[name] = TryFromHex(id.GetValue<string>(), out var bytes) ? Convert.ToBase64String(bytes) : NotHex;
                     }
                     else
                     {

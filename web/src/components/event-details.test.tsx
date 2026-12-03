@@ -175,6 +175,19 @@ describe('Event details', () => {
     expect(await navigator.clipboard.readText()).toBe(json)
   })
 
+  it('shows integers beyond 2^53 with every digit and filters on them exactly', async () => {
+    const json = JSON.stringify(stored).replace('"Elapsed":501.5', '"Elapsed":9007199254740993')
+    stubApi(() => new Response(json, { headers: { 'Content-Type': 'application/json' } }))
+    const user = userEvent.setup()
+    renderApp(`/events?event=${id}`)
+    const details = within(await panel())
+
+    expect(await details.findByText('9007199254740993')).toBeInTheDocument()
+    await user.click(details.getByRole('button', { name: 'Include Elapsed = 9007199254740993' }))
+
+    await waitFor(() => expect(editorText()).toBe('Elapsed = 9007199254740993'))
+  })
+
   it('shows the JSON to copy by hand when the clipboard is unavailable', async () => {
     stubApi()
     const user = userEvent.setup()

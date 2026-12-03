@@ -65,7 +65,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             $$"""
             SELECT {{SpanColumns}} FROM (
                 SELECT {{SpanColumns}} FROM spans WHERE trace_id = {trace_id:String}
-                ORDER BY span_id, ingested_at LIMIT 1 BY span_id
+                ORDER BY span_id, {{FirstCopyOrder}} LIMIT 1 BY span_id
             )
             ORDER BY start, span_id
             LIMIT {limit:UInt32}
@@ -101,10 +101,16 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         return spans;
     }
 
+    // Which copy of a span stored more than once counts (the waterfall and the trace list agree): the first ingested;
+    // the rest only breaks ties, and copies equal in all of these summarize the same. As the embedded store's.
+    private const string FirstCopyOrder =
+        "ingested_at, start, duration_ns, status, parent_span_id NULLS LAST, name, service NULLS LAST";
+
     /// <inheritdoc />
     /// <remarks>
     /// The ids of traces with a matching span in range, then every span of those traces (any start), so a trace that
-    /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once.
+    /// straddles the range is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once, as the
+    /// copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
@@ -120,23 +126,33 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         parameters.AddParameter("limit", search.Limit);
         var order = search.Sort == TraceSort.Duration ? "trace_duration DESC, trace_id" : "trace_start DESC, trace_id DESC";
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
-        // The root is the parentless span, else the earliest: argMin over (has parent, start); a tuple value, so a
-        // root without a service doesn't take a child's.
+        // Candidates: traces with a matching span in range (any copy). Then their spans, each once (the copy the
+        // waterfall shows), and the traces where one of those still matches. The root is the parentless span, else the
+        // earliest: argMin over (has parent, start); a tuple value, so a root without a service doesn't take a child's.
+        // Durations are summed in 128 bits, then capped to 64.
         var sql =
             $$"""
             SELECT trace_id,
                    min(start) AS trace_start,
-                   max(toUnixTimestamp64Nano(start) + duration_ns) - toUnixTimestamp64Nano(min(start)) AS trace_duration,
+                   toInt64(least(max(toInt128(toUnixTimestamp64Nano(start)) + duration_ns) - toInt128(toUnixTimestamp64Nano(min(start))),
+                                 toInt128(9223372036854775807))) AS trace_duration,
                    argMin(tuple(name, service), tuple(parent_span_id IS NOT NULL, start)) AS root,
-                   uniqExact(span_id) AS span_count,
-                   uniqExactIf(span_id, status = 'Error') AS error_count,
+                   count() AS span_count,
+                   countIf(status = 'Error') AS error_count,
                    max(parent_span_id IS NULL) AS has_root
-            FROM spans
-            WHERE trace_id IN (
-                SELECT DISTINCT trace_id FROM spans
-                {{(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}}
+            FROM (
+                SELECT trace_id, span_id, parent_span_id, name, service, start, duration_ns, status,
+                       {{(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")}} AS is_match
+                FROM spans
+                WHERE trace_id IN (
+                    SELECT DISTINCT trace_id FROM spans
+                    {{(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}}
+                )
+                ORDER BY trace_id, span_id, {{FirstCopyOrder}}
+                LIMIT 1 BY trace_id, span_id
             )
             GROUP BY trace_id
+            HAVING max(is_match)
             ORDER BY {{order}}
             LIMIT {limit:UInt32}
             """;

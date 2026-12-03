@@ -84,6 +84,18 @@ public sealed class OtlpTraceTests(TellTailFactory factory) : IClassFixture<Tell
     }
 
     [Theory]
+    [InlineData("S/kvNXezTaajzpKdDg5HNg==", "00f067aa0ba902b7")] // base64 of 16 bytes
+    [InlineData("4bf92f3577b34da6a3ce929d0e0e4736", "APBnqgupArc=")] // base64 of 8 bytes
+    public async Task Json_ids_must_be_hex(string traceId, string spanId)
+    {
+        var json = $$"""{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"{{traceId}}","spanId":"{{spanId}}","name":"work"}]}]}]}""";
+
+        var response = await factory.CreateClient().PostAsync("/v1/traces", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Theory]
     [InlineData("application/x-protobuf", "\u000aÿ", null, HttpStatusCode.BadRequest)]
     [InlineData("application/x-protobuf", "", "br", HttpStatusCode.UnsupportedMediaType)]
     [InlineData("text/plain", "", null, HttpStatusCode.UnsupportedMediaType)]

@@ -116,11 +116,16 @@ public sealed class OtlpSpanNormalizerTests
         badParent.ParentSpanId = Id("01");
         var nul = Valid();
         nul.Name = "a\0b";
+        var late = Valid();
+        late.StartTimeUnixNano = ulong.MaxValue - 1;
+        late.EndTimeUnixNano = ulong.MaxValue;
+        var badLink = Valid();
+        badLink.Links.Add(new OtlpSpan.Types.Link { TraceId = Id("0af76519"), SpanId = Id("b7ad6b7169203331") });
 
-        var batch = OtlpSpanNormalizer.Normalize(Request(noTrace, zeroSpan, shortTrace, badParent, nul, Valid()), IngestedAt);
+        var batch = OtlpSpanNormalizer.Normalize(Request(noTrace, zeroSpan, shortTrace, badParent, nul, badLink, late, Valid()), IngestedAt);
 
         Assert.Single(batch.Spans);
-        Assert.Equal(5, batch.Rejected);
+        Assert.Equal(7, batch.Rejected);
         Assert.Equal("'trace_id' is required.", batch.Error);
     }
 
@@ -129,12 +134,25 @@ public sealed class OtlpSpanNormalizerTests
     {
         var request = Request(Valid());
         request.ResourceSpans[0].Resource.Attributes.Add(Kv("bad\0key", Str("x")));
-        request.ResourceSpans.Add(Request(Valid(), Valid()).ResourceSpans[0]);
+        var other = Valid();
+        other.SpanId = Id("00f067aa0ba902b8");
+        request.ResourceSpans.Add(Request(Valid(), other).ResourceSpans[0]);
 
         var batch = OtlpSpanNormalizer.Normalize(request, IngestedAt);
 
         Assert.Equal((2, 1), (batch.Spans.Count, batch.Rejected));
         Assert.Contains("NUL", batch.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_span_repeated_in_one_request_keeps_its_first_copy()
+    {
+        var resent = Valid();
+        resent.Name = "resent";
+
+        var s = Single(Request(Valid(), resent));
+
+        Assert.Equal("work", s.Name);
     }
 
     private static Core.Traces.Span Single(ExportTraceServiceRequest request)

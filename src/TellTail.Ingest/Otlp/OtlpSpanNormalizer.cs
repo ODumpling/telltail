@@ -17,13 +17,15 @@ public sealed record OtlpSpanBatch(IReadOnlyList<Span> Spans, int Rejected, stri
 /// start/end → start + duration (0 when end precedes start; a missing start falls back to ingest time); kind and status
 /// code → canonical names; attributes, events and links keep their attributes as JSON; resource attributes → resource,
 /// with <c>service.name</c> → service and <c>deployment.environment(.name)</c> → environment. Scope name/version are kept
-/// as <c>otel.scope.name</c>/<c>otel.scope.version</c> attributes. Spans that can't be stored are rejected and counted.
+/// as <c>otel.scope.name</c>/<c>otel.scope.version</c> attributes. Spans that can't be stored are rejected and counted;
+/// a span repeated within the request (same trace and span id) keeps its first copy only.
 /// </remarks>
 public static class OtlpSpanNormalizer
 {
     public static OtlpSpanBatch Normalize(ExportTraceServiceRequest request, DateTimeOffset ingestedAt)
     {
         var spans = new List<Span>();
+        var seen = new HashSet<(string TraceId, string SpanId)>();
         var rejected = 0;
         string? error = null;
 
@@ -53,7 +55,11 @@ public static class OtlpSpanNormalizer
                             throw new InvalidEventException(resourceError);
                         }
 
-                        spans.Add(Normalize(span, scopeSpans.Scope, resource, service, environment, ingestedAt));
+                        var normalized = Normalize(span, scopeSpans.Scope, resource, service, environment, ingestedAt);
+                        if (seen.Add((normalized.TraceId, normalized.SpanId)))
+                        {
+                            spans.Add(normalized); // a span sent twice in one request is stored once, as first sent
+                        }
                     }
                     catch (Exception ex) when (ex is InvalidEventException or ArgumentException)
                     {
@@ -79,16 +85,16 @@ public static class OtlpSpanNormalizer
         OtlpValues.AddIfAbsent(attributes, "otel.scope.name", scope?.Name);
         OtlpValues.AddIfAbsent(attributes, "otel.scope.version", scope?.Version);
 
-        var start = span.StartTimeUnixNano != 0 ? OtlpValues.FromUnixNanos(span.StartTimeUnixNano) : ingestedAt.ToUniversalTime();
+        var start = span.StartTimeUnixNano != 0 ? OtlpValues.RecordTime(span.StartTimeUnixNano, "start_time_unix_nano") : ingestedAt.ToUniversalTime();
         var duration = span.StartTimeUnixNano != 0 && span.EndTimeUnixNano > span.StartTimeUnixNano
             ? (long)Math.Min(span.EndTimeUnixNano - span.StartTimeUnixNano, long.MaxValue)
             : 0;
 
         return new Span
         {
-            TraceId = Id(span.TraceId, 16, "trace_id") ?? throw new InvalidEventException("'trace_id' is required."),
-            SpanId = Id(span.SpanId, 8, "span_id") ?? throw new InvalidEventException("'span_id' is required."),
-            ParentSpanId = Id(span.ParentSpanId, 8, "parent_span_id"),
+            TraceId = OtlpValues.Id(span.TraceId, OtlpValues.TraceIdBytes, "trace_id") ?? throw new InvalidEventException("'trace_id' is required."),
+            SpanId = OtlpValues.Id(span.SpanId, OtlpValues.SpanIdBytes, "span_id") ?? throw new InvalidEventException("'span_id' is required."),
+            ParentSpanId = OtlpValues.Id(span.ParentSpanId, OtlpValues.SpanIdBytes, "parent_span_id"),
             Name = OtlpValues.NoNul(span.Name, "name"),
             Kind = Kind(span.Kind),
             Start = start,
@@ -104,18 +110,12 @@ public static class OtlpSpanNormalizer
                 e.TimeUnixNano != 0 ? OtlpValues.FromUnixNanos(e.TimeUnixNano) : start,
                 OtlpValues.ToDictionary(e.Attributes)))],
             Links = [.. span.Links.Select(l => new SpanLink(
-                OtlpValues.Hex(l.TraceId) ?? "",
-                OtlpValues.Hex(l.SpanId) ?? "",
+                OtlpValues.Id(l.TraceId, OtlpValues.TraceIdBytes, "links.trace_id") ?? "",
+                OtlpValues.Id(l.SpanId, OtlpValues.SpanIdBytes, "links.span_id") ?? "",
                 OtlpValues.ToDictionary(l.Attributes)))],
             Resource = resource,
         };
     }
-
-    /// <summary>Lowercase hex, or null when empty or all zero; any other length than <paramref name="bytes"/> is rejected.</summary>
-    private static string? Id(ByteString id, int bytes, string field) =>
-        OtlpValues.Hex(id) is not { } hex ? null
-        : id.Length == bytes ? hex
-        : throw new InvalidEventException($"'{field}' must be {bytes} bytes.");
 
     public static string Kind(SpanKind kind) => kind switch
     {

@@ -69,6 +69,7 @@ public sealed class EventNormalizerTests
     [InlineData("""{"@m":"no timestamp"}""")]
     [InlineData("""{"@m":"x","@t":"10:30"}""")]
     [InlineData("""{"@m":"x","@t":"yesterday"}""")]
+    [InlineData("""{"@m":"x","@t":"2026-12-03 Thursday"}""")]
     [InlineData("""{"@m":"x","@t":1764756000}""")]
     [InlineData("""{"@t":"2026-12-03T10:00:00Z","@m":"x","@l":3}""")]
     [InlineData("""{"@t":"2026-12-03T10:00:00Z","@m":"x","@r":"12.35"}""")]
@@ -84,11 +85,44 @@ public sealed class EventNormalizerTests
         Assert.Throws<InvalidEventException>(() => Clef(json));
     }
 
+    [Fact]
+    public void Numbers_beyond_the_double_range_are_clamped_and_large_whole_doubles_become_integers()
+    {
+        using var json = JsonDocument.Parse("""
+            {"message":"x","big":1e400,"neg":-1E+999,"nested":{"a":[1,2e308,1.2345678901234567e17],"t":"Zürich <a&b>"},
+             "ok":123456789012345678901234567890,"tiny":1e-400,"top":9223372036854775808.0,"low":-9.223372036854775808e18,
+             "small":1e15,"huge":1e20,"half":1.5,"exact":9007199254740993,"under":-9223372036854775809}
+            """);
+
+        var e = EventNormalizer.NormalizeJson(json.RootElement, IngestedAt);
+
+        Assert.Equal(
+            [
+                "1.7976931348623157E+308", "-1.7976931348623157E+308", """{"a":[1,1.7976931348623157E+308,123456789012345664],"t":"Zürich <a&b>"}""",
+                "123456789012345678901234567890", "1e-400", "9223372036854775808", "-9223372036854775808", "1e15", "1e20", "1.5", "9007199254740993", "-9223372036854775809",
+            ],
+            new[] { "big", "neg", "nested", "ok", "tiny", "top", "low", "small", "huge", "half", "exact", "under" }.Select(name => e.Attributes[name].GetRawText()));
+    }
+
     [Theory]
     [InlineData("10:30")]
     [InlineData("10:30:00Z")]
     [InlineData("12/03/2026")]
     [InlineData("2026-12-03X10:00")]
+    [InlineData("2026-12-03 Thursday")]
+    [InlineData("2026-12-03T10:00:00Z trailing")]
+    [InlineData("2026-12-03T10:00 PM")]
+    [InlineData("2026-12-03T10")]
+    [InlineData("2026-12-03Z")]
+    [InlineData(" 2026-12-03T10:00:00Z")]
+    [InlineData("2026-12-03T10:00:00+1")]
+    [InlineData("2026-12-03T10:00:00 GMT")]
+    [InlineData("2026-12-03T10:00:00.Z")]
+    [InlineData("２０２６-12-03")]
+    [InlineData("1969-12-31T23:59:59Z")]
+    [InlineData("2149-06-07")]
+    [InlineData("2149-06-06T23:00:00-01:00")]
+    [InlineData("2300-01-01T00:00:00Z")]
     public void Json_rejects_timestamps_without_an_iso_date(string timestamp)
     {
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(new { message = "x", timestamp }));
@@ -100,6 +134,12 @@ public sealed class EventNormalizerTests
     [InlineData("2026-12-03", "2026-12-03T00:00:00Z")]
     [InlineData("2026-12-03T10:30:00", "2026-12-03T10:30:00Z")]
     [InlineData("2026-12-03 10:30:00+01:00", "2026-12-03T09:30:00Z")]
+    [InlineData("2026-12-03T10:30", "2026-12-03T10:30:00Z")]
+    [InlineData("2026-12-03t10:30:00z", "2026-12-03T10:30:00Z")]
+    [InlineData("2026-12-03T10:30:00.123456789Z", "2026-12-03T10:30:00.1234568Z")]
+    [InlineData("2026-12-03T10:30:00-05", "2026-12-03T15:30:00Z")]
+    [InlineData("2026-12-03T10:30:00+0530", "2026-12-03T05:00:00Z")]
+    [InlineData("2149-06-06T23:59:59.9999999Z", "2149-06-06T23:59:59.9999999Z")]
     public void Json_accepts_iso_dates_and_date_times(string timestamp, string expected)
     {
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(new { message = "x", timestamp }));

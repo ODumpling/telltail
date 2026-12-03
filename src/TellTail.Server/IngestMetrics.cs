@@ -17,8 +17,8 @@ public sealed class IngestMetrics
     public IngestMetrics(IMeterFactory meterFactory)
     {
         _meter = meterFactory.Create(MeterName);
-        _committed = _meter.CreateCounter<long>("telltail.ingest.events.committed", "{record}", "Records (events or spans) durably stored.");
-        _failed = _meter.CreateCounter<long>("telltail.ingest.events.failed", "{record}", "Records whose batch failed to store.");
+        _committed = _meter.CreateCounter<long>("telltail.ingest.records.committed", "{record}", "Records (events or spans) durably stored.");
+        _failed = _meter.CreateCounter<long>("telltail.ingest.records.failed", "{record}", "Records whose batch failed to store.");
         _rejected = _meter.CreateCounter<long>("telltail.ingest.requests.rejected", "{request}", "Requests refused because the queue was full.");
         _batchSize = _meter.CreateHistogram<long>("telltail.ingest.batch.size", "{record}", "Records per committed batch.");
         _commitDuration = _meter.CreateHistogram<double>("telltail.ingest.commit.duration", "s", "Time to store one batch.");

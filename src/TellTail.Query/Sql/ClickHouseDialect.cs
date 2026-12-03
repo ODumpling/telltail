@@ -26,7 +26,7 @@ public sealed class ClickHouseDialect : ISqlDialect
         return type switch
         {
             SqlType.String => $"if(JSONType({raw}) = 'String', JSONExtractString({raw}), NULL)",
-            SqlType.Number => $"if(JSONType({raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({raw}), NULL)",
+            SqlType.Number => $"multiIf(JSONType({raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({raw}), {Overflowed(raw)}, toFloat64OrNull({raw}), NULL)",
             SqlType.Boolean => $"if(JSONType({raw}) = 'Bool', JSONExtractBool({raw}) = 1, NULL)",
             _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
         };
@@ -34,8 +34,12 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string MapValue(string column, string key) => $"if(mapContains({column}, {key}), {column}[{key}], NULL)";
 
-    // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's.
-    public string JsonIsNull(string column, string path) => $"JSONType({Raw(column, path)}) = 'Null'";
+    // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's (but not an Overflowed number's).
+    public string JsonIsNull(string column, string path)
+    {
+        var raw = Raw(column, path);
+        return $"JSONType({raw}) = 'Null' AND NOT match({raw}, '^-?[0-9]+$')";
+    }
 
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 
@@ -52,12 +56,18 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 
-    // JSONExtractRaw re-serializes compactly, so equal values give equal text.
+    // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
+    // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.
     public string JsonText(string column, string path)
     {
         var raw = Raw(column, path);
-        return $"if(JSONType({raw}) = 'Null', NULL, {raw})";
+        return $"multiIf(JSONType({raw}) = 'Double', {NumberKey($"JSONExtractFloat({raw})")}, {Overflowed(raw)}, {NumberKey($"toFloat64OrNull({raw})")}, "
+            + $"JSONType({raw}) = 'Null', NULL, JSONType({raw}) = 'Int64', toString(JSONExtractInt({raw})), {raw})";
     }
+
+    // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that JSONType can't read ('Null'); missing
+    // values and JSON null are never digits.
+    private static string Overflowed(string raw) => $"JSONType({raw}) = 'Null' AND match({raw}, '^-?[0-9]+$')";
 
     // Millisecond intervals are counted from the Unix epoch.
     public string TimeBucket(string timestamp, string widthMilliseconds) =>
@@ -93,6 +103,14 @@ public sealed class ClickHouseDialect : ISqlDialect
     private static string Raw(string column, string path) =>
         $"arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{{0,17}})$'), "
         + $"JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({path}, 'Array(String)'), {column})";
+
+    // The key of double d, exactly as DuckDbDialect's: an integral value in the 64-bit integer range as integer text,
+    // infinity as the largest finite double, anything else as its double text.
+    private static string NumberKey(string d) =>
+        $"multiIf(isInfinite({d}), if({d} > 0, '{ISqlDialect.MaxDouble}', '-{ISqlDialect.MaxDouble}'), "
+        + $"{d} = trunc({d}) AND {d} >= {ISqlDialect.MinInt64} AND {d} < {ISqlDialect.MaxInt64Exclusive}, toString(toInt64({d})), "
+        + $"{d} = trunc({d}) AND {d} >= 0 AND {d} < {ISqlDialect.MaxUInt64Exclusive}, toString(toUInt64({d})), "
+        + $"toString({d}))";
 
     // Lower-cases one code point at a time (simple case mapping), like the embedded store: lowerUTF8 applies the full
     // mapping, which differs only for U+0130 (to i plus a combining dot) and a word-final capital sigma (to ς).

@@ -21,13 +21,13 @@ EOF
 
 | Field | Meaning |
 | --- | --- |
-| `@t` | Timestamp, ISO 8601 (no offset = UTC). **Required** |
+| `@t` | Timestamp, ISO 8601: a date, optionally `T` (or a space) and `hh:mm[:ss[.fraction]]`, then an optional `Z` or `±hh[:mm]` offset (none = UTC), from 1970 up to 2149-06-06. Anything else is rejected. **Required** |
 | `@m` | Rendered message |
 | `@mt` | Message template; `{Name}` holes are filled from the event's properties when `@m` is missing |
 | `@l` | Level; missing = `Information` |
 | `@x` | Exception text |
 | `@i` | Event type: a 32-bit number, or a hex string. Missing = hash of the template |
-| `@r` | Client renderings of the template's formatted tokens, in order |
+| `@r` | Client renderings of the template's formatted tokens (those with a `:format`), in order. Used only when `@m` is missing and the count matches those tokens; otherwise the line is still accepted and the server renders the whole message itself |
 | `@tr`, `@sp` | Trace id and span id |
 | anything else | A property. A name starting with `@@` is stored with a single `@` |
 
@@ -62,7 +62,7 @@ Recognized fields (case-insensitive):
 
 | Field | Meaning |
 | --- | --- |
-| `timestamp` | ISO 8601; missing = time received |
+| `timestamp` | ISO 8601, same forms as CLEF `@t`; missing = time received |
 | `level` | Level; missing = `Information` |
 | `message` | Rendered message |
 | `messageTemplate` | Template; rendered from the properties when `message` is missing |

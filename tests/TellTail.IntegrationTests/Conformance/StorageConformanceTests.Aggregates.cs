@@ -141,6 +141,44 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("[[null,1E+308]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
 
+    [Fact]
+    public async Task Equal_numbers_group_together_with_the_same_key_on_every_backend()
+    {
+        // Two batches: embedded stores keep them in a segment and the hot table.
+        var data = Backend.New();
+        await Backend.SeedAsync(
+            data,
+            """
+            [{ "message": "a", "n": 1 }, { "message": "b", "n": 1.0 }, { "message": "c", "n": 1e0 }, { "message": "d", "n": 100 },
+             { "message": "e", "n": 1e2 }, { "message": "f", "n": 0 }, { "message": "g", "n": -0.0 }, { "message": "h", "n": 1.50 }]
+            """,
+            """
+            [{ "message": "i", "n": 9007199254740993 }, { "message": "j", "n": 9007199254740992 }, { "message": "k", "n": 1e400 },
+             { "message": "l", "n": 1e19 }, { "message": "m", "n": 10000000000000000000 }, { "message": "n", "n": 0.1 },
+             { "message": "o", "n": 1e300 }, { "message": "p", "n": "1" }, { "message": "q", "n": 1e20 },
+             { "message": "r", "n": 100000000000000000000 }, { "message": "s", "n": 1.2345678901234567e17 },
+             { "message": "t", "n": 123456789012345664 }, { "message": "u", "n": 9223372036854775808.0 },
+             { "message": "v", "n": 9223372036854775808 }, { "message": "w", "n": -9223372036854775808.0 },
+             { "message": "x", "n": -9223372036854775808 }]
+            """);
+
+        var grouped = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*), min(n) group by n" }, Ct);
+        var distinct = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(distinct n), count(*) where n = 1e20 and has(n) and n != null" }, Ct);
+
+        // Groups with equal counts come in key order, and keys beyond the integers are double text that differs
+        // between backends (1e+20, 1e20), so compare the rows as a set.
+        string[] expected =
+        [
+            "[1,3,1]", "[-9223372036854775808,2,-9.223372036854776E+18]", "[0,2,0]", "[100,2,100]", "[10000000000000000000,2,1E+19]",
+            "[123456789012345664,2,1.2345678901234566E+17]", "[1E+20,2,1E+20]", "[9223372036854775808,2,9.223372036854776E+18]",
+            "[\"1\",1,null]", "[0.1,1,0.1]", "[1.5,1,1.5]", "[1.7976931348623157E+308,1,1.7976931348623157E+308]", "[1E+300,1,1E+300]",
+            "[9007199254740992,1,9007199254740992]", "[9007199254740993,1,9007199254740992]",
+        ];
+        var rows = (await grouped.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").EnumerateArray().Select(r => r.GetRawText());
+        Assert.Equal(expected.Order(StringComparer.Ordinal), rows.Order(StringComparer.Ordinal));
+        Assert.Equal("[[1,2]]", (await distinct.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+    }
+
     // The Events histogram's query (web `lib/histogram.ts`): per level and bucket, it must add up to exactly the events
     // the list pages through for the same filter, signals and bounds (from inclusive, to exclusive; boundaries on event
     // times).

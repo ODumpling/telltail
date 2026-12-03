@@ -68,10 +68,11 @@ public sealed class RedactionRuleSet
 /// override the defaults for the names they match), then the default rules.
 /// </summary>
 /// <remarks>
-/// Names are matched at every depth: top-level properties and keys nested in object or array values. A masked or dropped
-/// string or number value is also replaced wherever it appears in the event's message, template, exception and other top-level string
-/// properties (values shorter than <see cref="MinScrubLength"/> excepted), and a rendered message is re-rendered from its
-/// template. Events no rule touches are returned as-is, without allocating.
+/// Names are matched at every depth: top-level properties and keys nested in object or array values, and resource
+/// attribute keys. A masked or dropped string or number value is also replaced wherever it appears in the event's
+/// message, template, exception, service, environment, other top-level string properties and resource values (values shorter than
+/// <see cref="MinScrubLength"/> excepted, so short values such as <c>1</c> don't mangle unrelated text), and a message
+/// rendered from properties is re-rendered from its template. Events no rule touches are returned as-is, without allocating.
 /// </remarks>
 public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet defaults)
 {
@@ -138,25 +139,31 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
     public LogEvent Redact(LogEvent e)
     {
         List<string>? secrets = null;
-        if (RedactAttributes(e.Attributes, ref secrets) is not { } attributes)
+        var attributes = RedactAttributes(e.Attributes, ref secrets);
+        var resource = RedactResource(e.Resource, ref secrets);
+        if (attributes is null && resource is null)
         {
             return e;
         }
 
-        // A message rendered from the template is rendered again from what is left (client renderings can't be trusted
-        // any more); dropped values leave their placeholder as text.
-        var message = e.Message == e.MessageTemplate ? e.Message : MessageTemplates.Render(e.MessageTemplate, attributes);
+        // A message rendered from the template is rendered again from the properties left (client renderings can't be
+        // trusted any more); dropped values leave their placeholder as text.
+        var message = attributes is null || e.Message == e.MessageTemplate ? e.Message : MessageTemplates.Render(e.MessageTemplate, attributes);
         if (secrets is not null)
         {
-            Scrub(attributes, secrets);
+            attributes = Scrub(attributes ?? new Dictionary<string, JsonElement>(e.Attributes, StringComparer.Ordinal), secrets);
+            resource = Scrub(resource ?? new Dictionary<string, string>(e.Resource, StringComparer.Ordinal), secrets);
         }
 
         return e with
         {
-            Attributes = attributes,
+            Attributes = attributes ?? e.Attributes,
+            Resource = resource ?? e.Resource,
             Message = Scrub(message, secrets)!,
             MessageTemplate = Scrub(e.MessageTemplate, secrets)!, // a message without a template is its own template
             Exception = Scrub(e.Exception, secrets),
+            Service = Scrub(Derived(e.Service, e.Resource, ServiceKeys), secrets), // taken from resource attributes
+            Environment = Scrub(Derived(e.Environment, e.Resource, EnvironmentKeys), secrets),
         };
     }
 
@@ -185,7 +192,8 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
             }
         }
 
-        if (attributes is null && events is null && links is null)
+        var resource = RedactResource(span.Resource, ref secrets);
+        if (attributes is null && events is null && links is null && resource is null)
         {
             return span;
         }
@@ -193,6 +201,7 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         if (secrets is not null)
         {
             attributes = Scrub(attributes ?? new Dictionary<string, JsonElement>(span.Attributes, StringComparer.Ordinal), secrets);
+            resource = Scrub(resource ?? new Dictionary<string, string>(span.Resource, StringComparer.Ordinal), secrets);
             events ??= [.. span.Events];
             for (var i = 0; i < events.Length; i++)
             {
@@ -208,6 +217,9 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
             Attributes = attributes ?? span.Attributes,
             Events = events ?? span.Events,
             Links = links ?? span.Links,
+            Resource = resource ?? span.Resource,
+            Service = Scrub(Derived(span.Service, span.Resource, ServiceKeys), secrets),
+            Environment = Scrub(Derived(span.Environment, span.Resource, EnvironmentKeys), secrets),
             StatusMessage = Scrub(span.StatusMessage, secrets),
         };
     }
@@ -232,6 +244,50 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
             foreach (var (name, value) in attributes)
             {
                 Visit(attributes, name, value, ref result, ref secrets);
+            }
+        }
+
+        return result;
+    }
+
+    private static readonly string[] ServiceKeys = ["service.name"];
+    private static readonly string[] EnvironmentKeys = ["deployment.environment.name", "deployment.environment"];
+
+    // Service and environment are copied from the first of their resource keys present; when that key is redacted the
+    // copy is too, however short the value (scrubbing skips values under 3 characters).
+    private string? Derived(string? value, IReadOnlyDictionary<string, string> resource, string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (resource.TryGetValue(key, out var source))
+            {
+                return source == value && Match(key) is { } action ? action == RedactionAction.Drop ? null : RedactionRule.MaskText : value;
+            }
+        }
+
+        return value;
+    }
+
+    /// <summary>The redacted copy of resource attributes (flat text), or null when no rule matched a key.</summary>
+    private Dictionary<string, string>? RedactResource(IReadOnlyDictionary<string, string> resource, ref List<string>? secrets)
+    {
+        Dictionary<string, string>? result = null;
+        foreach (var (name, value) in resource)
+        {
+            if (Match(name) is not { } action)
+            {
+                continue;
+            }
+
+            result ??= new Dictionary<string, string>(resource, StringComparer.Ordinal);
+            AddSecret(value, ref secrets);
+            if (action == RedactionAction.Drop)
+            {
+                result.Remove(name);
+            }
+            else
+            {
+                result[name] = RedactionRule.MaskText;
             }
         }
 
@@ -366,12 +422,7 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         switch (value.ValueKind)
         {
             case JsonValueKind.String or JsonValueKind.Number:
-                var text = value.ValueKind == JsonValueKind.String ? value.GetString()! : value.GetRawText();
-                if (text.Length >= MinScrubLength && text != RedactionRule.MaskText)
-                {
-                    (secrets ??= []).Add(text);
-                }
-
+                AddSecret(value.ValueKind == JsonValueKind.String ? value.GetString()! : value.GetRawText(), ref secrets);
                 break;
             case JsonValueKind.Object:
                 foreach (var property in value.EnumerateObject())
@@ -388,6 +439,27 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
 
                 break;
         }
+    }
+
+    private static void AddSecret(string text, ref List<string>? secrets)
+    {
+        if (text.Length >= MinScrubLength && text != RedactionRule.MaskText)
+        {
+            (secrets ??= []).Add(text);
+        }
+    }
+
+    private static Dictionary<string, string> Scrub(Dictionary<string, string> resource, List<string> secrets)
+    {
+        foreach (var (name, text) in resource.ToArray())
+        {
+            if (Scrub(text, secrets) is var scrubbed && !ReferenceEquals(scrubbed, text))
+            {
+                resource[name] = scrubbed!;
+            }
+        }
+
+        return resource;
     }
 
     private static Dictionary<string, JsonElement> Scrub(Dictionary<string, JsonElement> attributes, List<string> secrets)

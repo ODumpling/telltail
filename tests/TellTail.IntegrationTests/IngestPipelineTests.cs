@@ -197,7 +197,7 @@ public sealed class IngestPipelineTests
         listener.SetMeasurementEventCallback<long>((instrument, value, _, _) =>
         {
             values.AddOrUpdate(instrument.Name, value, (_, total) => instrument is ObservableGauge<long> ? value : total + value);
-            if (instrument.Name == "telltail.ingest.events.committed")
+            if (instrument.Name == "telltail.ingest.records.committed")
             {
                 committed.TrySetResult();
             }
@@ -214,7 +214,7 @@ public sealed class IngestPipelineTests
         await committed.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
         listener.RecordObservableInstruments();
         Assert.Equal(0, values["telltail.ingest.queue.depth"]);
-        Assert.Equal(3, values["telltail.ingest.events.committed"]);
+        Assert.Equal(3, values["telltail.ingest.records.committed"]);
     }
 
     private static TellTailFactory Server(

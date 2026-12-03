@@ -33,6 +33,14 @@ internal static class OtlpValues
     /// <summary>Unix nanoseconds to UTC time (100 ns precision).</summary>
     public static DateTimeOffset FromUnixNanos(ulong nanos) => DateTimeOffset.UnixEpoch.AddTicks((long)(nanos / 100));
 
+    /// <summary>
+    /// <see cref="FromUnixNanos"/> for a record's own (stored, partitioned) time: after
+    /// <see cref="EventNormalizer.MaxTimestamp"/> is rejected.
+    /// </summary>
+    public static DateTimeOffset RecordTime(ulong nanos, string field) => FromUnixNanos(nanos) is var time && time <= EventNormalizer.MaxTimestamp
+        ? time
+        : throw new InvalidEventException($"'{field}' must be before 2149-06-07.");
+
     public static void AddIfAbsent(Dictionary<string, JsonElement> attributes, string name, string? value)
     {
         if (!string.IsNullOrEmpty(value) && !attributes.ContainsKey(name))
@@ -41,9 +49,18 @@ internal static class OtlpValues
         }
     }
 
-    // Empty or all-zero ids mean "not set".
-    public static string? Hex(ByteString id) =>
-        id.Span.IndexOfAnyExcept((byte)0) < 0 ? null : Convert.ToHexStringLower(id.Span);
+    public const int TraceIdBytes = 16;
+    public const int SpanIdBytes = 8;
+
+    /// <summary>
+    /// A trace or span id as lowercase hex, or null when empty or all zero ("not set"); any other length than
+    /// <paramref name="bytes"/> is rejected, zeros included.
+    /// </summary>
+    public static string? Id(ByteString id, int bytes, string field) =>
+        id.IsEmpty ? null
+        : id.Length != bytes ? throw new InvalidEventException($"'{field}' must be {bytes} bytes.")
+        : id.Span.IndexOfAnyExcept((byte)0) < 0 ? null
+        : Convert.ToHexStringLower(id.Span);
 
     public static string NoNul(string value, string field) => value.Contains('\0')
         ? throw new InvalidEventException($"'{field}' must not contain NUL characters.")
@@ -99,7 +116,7 @@ internal static class OtlpValues
                 writer.WriteNumberValue(value.IntValue);
                 break;
             case AnyValue.ValueOneofCase.DoubleValue when double.IsFinite(value.DoubleValue):
-                writer.WriteNumberValue(value.DoubleValue);
+                EventNormalizer.WriteNumber(writer, value.DoubleValue);
                 break;
             case AnyValue.ValueOneofCase.DoubleValue:
                 writer.WriteStringValue(value.DoubleValue.ToString(System.Globalization.CultureInfo.InvariantCulture));

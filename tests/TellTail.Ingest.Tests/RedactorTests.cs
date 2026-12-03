@@ -134,6 +134,103 @@ public sealed class RedactorTests
         Assert.Equal(Masked, exception["client_secret"].GetString());
     }
 
+    [Fact]
+    public void Resource_attributes_are_masked_or_dropped_by_key_and_their_values_scrubbed()
+    {
+        var redactor = new Redactor(RedactionRuleSet.Empty, new RedactionRuleSet([new("*token*", RedactionAction.Mask), new("*secret*", RedactionAction.Drop)]));
+        var e = Event("Started {Mode}", "Started with tok-123 and sec-456", ("Mode", "fast"), ("Args", "--key sec-456")) with
+        {
+            Resource = new Dictionary<string, string>
+            {
+                ["k8s.token"] = "tok-123",
+                ["app.secret"] = "sec-456",
+                ["process.command_line"] = "run tok-123",
+                ["host.name"] = "web-1",
+            },
+        };
+
+        var redacted = redactor.Apply([e]).Single();
+
+        Assert.Equal(
+            ["host.name=web-1", $"k8s.token={Masked}", $"process.command_line=run {Masked}"],
+            redacted.Resource.Select(kv => $"{kv.Key}={kv.Value}").Order(StringComparer.Ordinal));
+        Assert.Equal($"Started with {Masked} and {Masked}", redacted.Message); // a client message: kept, scrubbed
+        Assert.Equal($"--key {Masked}", redacted.Attributes["Args"].GetString());
+        Assert.Equal("fast", redacted.Attributes["Mode"].GetString());
+    }
+
+    [Fact]
+    public void Attribute_values_are_scrubbed_from_resource_values_and_span_resources_are_redacted()
+    {
+        var e = Event("Login", "Login", ("password", "hunter22")) with
+        {
+            Resource = new Dictionary<string, string> { ["process.command_line"] = "app --password hunter22" },
+        };
+        var span = new Span
+        {
+            TraceId = new string('a', 32),
+            SpanId = new string('b', 16),
+            Name = "work",
+            Kind = SpanKinds.Internal,
+            Start = DateTimeOffset.UnixEpoch,
+            DurationNs = 1,
+            Status = SpanStatuses.Unset,
+            IngestedAt = DateTimeOffset.UnixEpoch,
+            Service = "Server=x;Password=p",
+            Resource = new Dictionary<string, string> { ["db.connection_string"] = "Server=x;Password=p", ["host.name"] = "web-1" },
+        };
+        var masked = new Redactor(RedactionRuleSet.Empty, new RedactionRuleSet([new("service.name", RedactionAction.Mask)]));
+        var named = Event("Order placed", "Order placed") with
+        {
+            Service = "billing-internal",
+            Environment = "billing-internal-prod",
+            Resource = new Dictionary<string, string> { ["service.name"] = "billing-internal" },
+        };
+
+        Assert.Equal($"app --password {Masked}", Defaults.Apply([e]).Single().Resource["process.command_line"]);
+        var redactedSpan = Defaults.Apply([span]).Single();
+        Assert.Equal(
+            [$"db.connection_string={Masked}", "host.name=web-1"],
+            redactedSpan.Resource.Select(kv => $"{kv.Key}={kv.Value}").Order(StringComparer.Ordinal));
+        Assert.Equal(Masked, redactedSpan.Service);
+        var redactedNamed = masked.Apply([named]).Single();
+        Assert.Equal((Masked, $"{Masked}-prod"), (redactedNamed.Service, redactedNamed.Environment));
+    }
+
+    [Fact]
+    public void Service_and_environment_follow_their_resource_attribute_however_short()
+    {
+        var redactor = new Redactor(
+            RedactionRuleSet.Empty,
+            new RedactionRuleSet([new("service.name", RedactionAction.Mask), new("deployment.environment*", RedactionAction.Drop)]));
+        var e = Event("Order placed", "Order placed") with
+        {
+            Service = "db",
+            Environment = "qa",
+            Resource = new Dictionary<string, string> { ["service.name"] = "db", ["deployment.environment.name"] = "qa" },
+        };
+        var fromAttributes = Event("Order placed", "Order placed") with { Service = "db", Environment = "qa" };
+
+        var redacted = redactor.Apply([e, fromAttributes]);
+
+        Assert.Equal((Masked, (string?)null), (redacted[0].Service, redacted[0].Environment));
+        Assert.Equal(("db", "qa"), (redacted[1].Service, redacted[1].Environment));
+    }
+
+    [Fact]
+    public void Values_shorter_than_three_characters_are_not_scrubbed_from_text()
+    {
+        var e = Event("Pin {pin} for user 1", "Pin 12 for user 1", ("pin", "12")) with
+        {
+            Resource = new Dictionary<string, string> { ["api_key"] = "1" },
+        };
+
+        var redacted = Defaults.Apply([e]).Single();
+
+        Assert.Equal("Pin 12 for user 1", redacted.Message);
+        Assert.Equal(Masked, redacted.Resource["api_key"]);
+    }
+
     private static LogEvent Event(string template, string message, params (string Name, object Value)[] properties) => new()
     {
         Id = Guid.CreateVersion7(),

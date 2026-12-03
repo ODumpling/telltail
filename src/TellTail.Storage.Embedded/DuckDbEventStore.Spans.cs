@@ -15,6 +15,11 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, " +
         "attributes, events, links, service, environment, resource, ingested_at, api_key_id";
 
+    // Which copy of a span stored more than once counts (the waterfall and the trace list agree): the first ingested;
+    // the rest only breaks ties, and copies equal in all of these summarize the same.
+    private const string FirstCopyOrder =
+        "ingested_at, start, duration_ns, status, parent_span_id NULLS LAST, name, service NULLS LAST";
+
     private const string SpanSchema =
         """
         CREATE TABLE IF NOT EXISTS spans (
@@ -163,7 +168,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         command.CommandText =
             $"""
             SELECT {SpanColumns} FROM ({source})
-            QUALIFY row_number() OVER (PARTITION BY span_id ORDER BY ingested_at) = 1
+            QUALIFY row_number() OVER (PARTITION BY span_id ORDER BY {FirstCopyOrder}) = 1
             ORDER BY start, span_id
             LIMIT $limit
             """;
@@ -203,7 +208,8 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     /// <remarks>
     /// First the ids of traces with a matching span in range (hot spans plus the span segments that overlap the range),
     /// then those traces' spans from hot and every span segment (row-group stats prune by trace id), so a trace that
-    /// straddles the range or a seal is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once.
+    /// straddles the range or a seal is summarized whole, like <see cref="GetTraceAsync"/>. A span stored twice counts once,
+    /// as the copy <see cref="GetTraceAsync"/> returns, for the summary as well as for the filter and range.
     /// </remarks>
     public async Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default)
     {
@@ -238,26 +244,36 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         }
 
         var order = search.Sort == TraceSort.Duration ? "duration_ns DESC, trace_id" : "start DESC, trace_id DESC";
+        var where = conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions);
         await using var command = connection.CreateCommand();
-        // The root is the parentless span, else the earliest: arg_min over (has parent, start). One struct so a root
-        // without a service doesn't take a child's (arg_min skips null args).
+        // Candidates: traces with a matching span in range (any copy). Then their spans, each once (the copy the
+        // waterfall shows), and the traces where one of those still matches. The root is the parentless span, else the
+        // earliest: arg_min over (has parent, start). One struct so a root without a service doesn't take a child's
+        // (arg_min skips null args). Durations are summed in 128 bits: nanoseconds after 2262 overflow 64.
         command.CommandText =
             $"""
-            WITH matched AS (
+            WITH candidates AS (
                 SELECT DISTINCT trace_id FROM ({Source(SpanColumns, segments)})
-                {(conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions))}
+                {where}
             )
             SELECT trace_id, start, duration_ns, root.name, root.service, spans, errors, has_root FROM (
                 SELECT trace_id,
                        min(start) AS start,
-                       max(epoch_us(start) * 1000 + duration_ns) - min(epoch_us(start)) * 1000 AS duration_ns,
+                       CAST(least(max(CAST(epoch_us(start) AS HUGEINT) * 1000 + duration_ns) - min(CAST(epoch_us(start) AS HUGEINT)) * 1000,
+                                  9223372036854775807) AS BIGINT) AS duration_ns,
                        arg_min(struct_pack(name := name, service := service), (parent_span_id IS NOT NULL, start)) AS root,
-                       count(DISTINCT span_id) AS spans,
-                       count(DISTINCT span_id) FILTER (WHERE status = 'Error') AS errors,
+                       count(*) AS spans,
+                       count(*) FILTER (WHERE status = 'Error') AS errors,
                        bool_or(parent_span_id IS NULL) AS has_root
-                FROM ({Source("trace_id, span_id, parent_span_id, name, service, start, duration_ns, status", allSegments)})
-                WHERE trace_id IN (SELECT trace_id FROM matched)
+                FROM (
+                    SELECT trace_id, parent_span_id, name, service, start, duration_ns, status,
+                           {(conditions.Count == 0 ? "true" : $"({string.Join(" AND ", conditions)})")} AS is_match
+                    FROM ({Source(SpanColumns, allSegments)})
+                    WHERE trace_id IN (SELECT trace_id FROM candidates)
+                    QUALIFY row_number() OVER (PARTITION BY trace_id, span_id ORDER BY {FirstCopyOrder}) = 1
+                )
                 GROUP BY trace_id
+                HAVING bool_or(is_match)
             )
             ORDER BY {order}
             LIMIT $limit

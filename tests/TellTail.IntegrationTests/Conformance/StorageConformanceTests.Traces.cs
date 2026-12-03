@@ -171,6 +171,58 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((T0, 3_000_000_000L), (summary.Start, summary.DurationNs));
     }
 
+    [Fact]
+    public async Task The_trace_list_summarizes_a_resent_span_from_its_first_copy_like_the_waterfall()
+    {
+        var data = Backend.New();
+        var root = Span(TraceA, "0000000000000001", T0, 100);
+        var child = Span(TraceA, "0000000000000002", T0.AddMilliseconds(10), 10, parent: root.SpanId, name: "child");
+        var later = T0.AddMinutes(1);
+        // Resent with other timing, status, parent and service: none of it may show.
+        await Backend.SeedAsync(data,
+            new[] { root, child },
+            new[]
+            {
+                root with { IngestedAt = later, Start = T0.AddSeconds(-1), ParentSpanId = "00000000000000ff", Service = "other" },
+                child with { IngestedAt = later, DurationNs = 5_000_000_000, Status = SpanStatuses.Error },
+            });
+
+        var waterfall = await data.Traces.GetTraceAsync(TraceA, cancellationToken: Ct);
+        Assert.Equal([(root.Start, root.DurationNs, SpanStatuses.Unset), (child.Start, child.DurationNs, SpanStatuses.Unset)],
+            waterfall.Select(s => (s.Start, s.DurationNs, s.Status)));
+
+        var summary = Assert.Single((await ListTracesAsync(data, "")).Traces);
+        Assert.Equal(("GET /orders", "api", 2, 0, true), (summary.RootName, summary.RootService, summary.SpanCount, summary.ErrorCount, summary.HasRoot));
+        Assert.Equal((T0, 100_000_000L), (summary.Start, summary.DurationNs));
+
+        // Filters and the time range see the first copies too.
+        Assert.Empty((await ListTracesAsync(data, "@Status = 'Error'")).Traces);
+        Assert.Empty((await ListTracesAsync(data, "@Duration > 1000")).Traces);
+        Assert.Empty((await ListTracesAsync(data, "@Service = 'other'")).Traces);
+        Assert.Empty((await ListTracesAsync(data, "", $"&to={Uri.EscapeDataString(T0.ToString("O"))}")).Traces);
+        Assert.Single((await ListTracesAsync(data, "@Name = 'child'")).Traces);
+    }
+
+    [Fact]
+    public async Task Trace_durations_do_not_overflow_when_spans_end_after_2262()
+    {
+        // Ingest accepts starts up to 2149-06-06 and durations up to 2^63 - 1 ns, so a span may end after 2262, where
+        // Unix nanoseconds overflow 64 bits.
+        var data = Backend.New();
+        var start = DateTimeOffset.Parse("2149-06-06T23:59:00Z");
+        await Backend.SeedAsync(data, new[]
+        {
+            Span(TraceA, "0000000000000001", T0, 1000),
+            Span(TraceA, "0000000000000002", T0.AddSeconds(10), 10_000, parent: "0000000000000001"),
+            Span(TraceB, "0000000000000003", start, 1) with { DurationNs = long.MaxValue },
+            Span(TraceB, "0000000000000004", start.AddSeconds(30), 1, parent: "0000000000000003") with { DurationNs = long.MaxValue },
+        });
+
+        var list = await ListTracesAsync(data, "", "&sort=duration");
+
+        Assert.Equal([(TraceB, start, long.MaxValue), (TraceA, T0, 20_000_000_000L)], list.Traces.Select(t => (t.TraceId, t.Start, t.DurationNs)));
+    }
+
     [Theory]
     [InlineData("@Level = 'Error'", "firing", 3.0)]
     [InlineData("select avg(Elapsed) where @Service = 'api'", "firing", 150.0)]

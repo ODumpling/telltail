@@ -129,7 +129,7 @@ public sealed class DuckDbTranslatorTests
             $"coalesce({Str.Replace("$tql0", "$tql5", StringComparison.Ordinal)} = $tql6, false))",
             filter.Sql);
         Assert.Equal(
-            "SELECT quantile_cont(e_num, $tql0) AS a0, count(nullif(CAST(json_extract(attributes, $tql1) AS VARCHAR), 'null')) AS a1 FROM events LIMIT 10",
+            $"SELECT quantile_cont(e_num, $tql0) AS a0, count({AggregateTests.JsonText("$tql1")}) AS a1 FROM events LIMIT 10",
             aggregate.Sql);
     }
 
