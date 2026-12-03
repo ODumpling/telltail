@@ -12,7 +12,8 @@ public sealed record OtlpLogBatch(IReadOnlyList<LogEvent> Events, int Rejected, 
 /// <summary>Maps OTLP log records to <see cref="LogEvent"/>s.</summary>
 /// <remarks>
 /// Severity number (else text) → level; body → message (a string body is also the template, rendered with the attributes;
-/// the .NET <c>{OriginalFormat}</c> attribute, when present, is the template); attributes → attributes; resource
+/// the .NET <c>{OriginalFormat}</c> attribute, else a string <c>message_template.text</c> attribute (sent by the Serilog OTLP sink,
+/// which also drops its <c>message_template.hash.md5</c> and <c>message_template.renderings</c>), when present, is the template); attributes → attributes; resource
 /// attributes → resource, with <c>service.name</c> → service and <c>deployment.environment(.name)</c> → environment;
 /// trace/span ids → lowercase hex; <c>exception.stacktrace</c> → exception. Scope name/version and the event name are kept
 /// as <c>otel.scope.name</c>, <c>otel.scope.version</c> and <c>event.name</c> attributes. Time falls back to observed time,
@@ -21,6 +22,7 @@ public sealed record OtlpLogBatch(IReadOnlyList<LogEvent> Events, int Rejected, 
 public static class OtlpLogNormalizer
 {
     public const string OriginalFormatAttribute = "{OriginalFormat}";
+    public const string MessageTemplateTextAttribute = "message_template.text";
 
     public static OtlpLogBatch Normalize(ExportLogsServiceRequest request, DateTimeOffset ingestedAt)
     {
@@ -85,6 +87,14 @@ public static class OtlpLogNormalizer
         if (attributes.Remove(OriginalFormatAttribute, out var originalFormat) && originalFormat.ValueKind == JsonValueKind.String)
         {
             template = originalFormat.GetString();
+        }
+        else if (attributes.TryGetValue(MessageTemplateTextAttribute, out var templateText) && templateText.ValueKind == JsonValueKind.String)
+        {
+            // Template metadata goes with it: TellTail hashes the template itself, and renderings would outlive redaction.
+            template = templateText.GetString();
+            attributes.Remove(MessageTemplateTextAttribute);
+            attributes.Remove("message_template.hash.md5");
+            attributes.Remove("message_template.renderings");
         }
 
         var body = record.Body;
