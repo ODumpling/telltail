@@ -383,6 +383,32 @@ public sealed class AlertTests : IAsyncLifetime
         };
 
         await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Equal([("fired", "sent", 4.0)], await History(id));
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["/old", "/new"], _receiver.Deliveries.Select(d => d.Path));
+    }
+
+    [Fact]
+    public async Task A_channel_taken_off_moved_and_put_back_during_a_retry_gets_the_firing_at_its_new_address()
+    {
+        var moving = await CreateChannel(_client, "Moving", "webhook", _receiver.Url + "/old");
+        var id = await Create(Rule(channels: [moving]));
+        await Errors(4, T0.AddSeconds(-10));
+        _receiver.OnDelivery = async d =>
+        {
+            if (d.Path != "/old" || _receiver.Deliveries.Count > 1)
+            {
+                return null;
+            }
+
+            (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: []), Ct)).EnsureSuccessStatusCode();
+            (await _client.PutAsJsonAsync(
+                $"/api/alerts/channels/{moving}", new { name = "Moving", kind = "webhook", url = _receiver.Url + "/new" }, Ct)).EnsureSuccessStatusCode();
+            (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: [moving]), Ct)).EnsureSuccessStatusCode();
+            return HttpStatusCode.ServiceUnavailable;
+        };
+
+        await Runner.EvaluateAsync(id, T0, Ct);
         await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
         Assert.Equal(["/old", "/new"], _receiver.Deliveries.Select(d => d.Path));
     }

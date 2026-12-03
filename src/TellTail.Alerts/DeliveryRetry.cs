@@ -44,7 +44,7 @@ public static class DeliveryRetry
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            using var attemptStop = new CancellationTokenSource();
+            using var attemptStop = new CancellationTokenSource(Timeout.InfiniteTimeSpan, time);
             using var stopping = cancellationToken.Register(() => attemptStop.CancelAfter(StopGrace));
             bool retry;
             (error, retry) = await attempt(attemptStop.Token);

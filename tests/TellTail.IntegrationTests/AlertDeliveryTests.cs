@@ -106,6 +106,43 @@ public sealed class AlertDeliveryTests
     }
 
     [Fact]
+    public async Task A_resolve_cut_short_by_a_stop_is_sent_again_rather_than_lost()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await using var server = TellTailFactory.With(Settings());
+        var client = server.CreateAuthenticatedClient();
+        var a = await AlertTests.CreateChannel(client, "A", "webhook", receiver.Url + "/a");
+        var b = await AlertTests.CreateChannel(client, "B", "webhook", receiver.Url + "/b");
+        var response = await client.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m", channelIds = new[] { a, b } },
+            Ct);
+        var id = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        await Errors(client, 4, T0.AddSeconds(-10));
+        var runner = server.Services.GetRequiredService<AlertRunner>();
+        await runner.EvaluateAsync(id, T0, Ct);
+
+        // Resolving: A gets it; B fails and the stop comes before its retry.
+        using var stop = new CancellationTokenSource();
+        receiver.OnDelivery = async d =>
+        {
+            if (d.Path != "/b")
+            {
+                return null;
+            }
+
+            await stop.CancelAsync();
+            return HttpStatusCode.ServiceUnavailable;
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runner.EvaluateAsync(id, T0.AddMinutes(2), stop.Token));
+        receiver.OnDelivery = null;
+
+        await runner.EvaluateAsync(id, T0.AddMinutes(2).AddSeconds(10), Ct);
+        var resolves = receiver.Deliveries.Where(d => d.Json.GetProperty("status").GetString() == "resolved").Select(d => d.Path).Order();
+        Assert.Equal(["/a", "/a", "/b", "/b"], resolves);
+    }
+
+    [Fact]
     public async Task A_delivery_still_waiting_for_its_answer_holds_up_a_stop_only_briefly()
     {
         await using var receiver = await WebhookReceiver.StartAsync();
@@ -197,7 +234,7 @@ public sealed class AlertDeliveryTests
     [InlineData("PUT")]
     public async Task Saving_a_rule_whose_channel_is_deleted_meanwhile_is_a_conflict(string method)
     {
-        var race = new DeleteChannelOnSave();
+        var race = new RaceOnSave();
         await using var server = TellTailFactory.With(
             AlertTests.Settings(), services => services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(race)));
         var client = server.CreateAuthenticatedClient();
@@ -205,15 +242,44 @@ public sealed class AlertDeliveryTests
         var doomed = await AlertTests.CreateChannel(client, "Doomed", "webhook", "https://hooks.example.com/doomed");
         var id = method == "PUT" ? await CreateRule(client, kept) : 0;
 
-        race.Arm(doomed, SqliteMetadataDbContext.ConnectionString(server.DataPath));
+        race.Arm(SqliteMetadataDbContext.ConnectionString(server.DataPath), db => db.NotificationChannels.Where(c => c.Id == doomed).ExecuteDeleteAsync(Ct));
         var rule = new { title = "Errors", query = "", @operator = ">", threshold = 1, window = "1m", interval = "10s", suppressFor = "0s", channelIds = new[] { kept, doomed } };
         var response = method == "PUT" ? await client.PutAsJsonAsync($"/api/alerts/{id}", rule, Ct) : await client.PostAsJsonAsync("/api/alerts", rule, Ct);
 
-        Assert.True(race.Deleted);
+        Assert.Equal(1, race.Changed);
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.Equal("A chosen channel no longer exists; reload and choose again.", problem.GetProperty("errors").GetProperty("channelIds")[0].GetString());
         Assert.Equal(method == "PUT" ? 1 : 0, (await client.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Removing_a_channel_from_a_rule_while_the_channel_is_edited_is_a_conflict()
+    {
+        var race = new RaceOnSave();
+        await using var server = TellTailFactory.With(
+            AlertTests.Settings(), services => services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(race)));
+        var client = server.CreateAuthenticatedClient();
+        var kept = await AlertTests.CreateChannel(client, "Kept", "webhook", "https://hooks.example.com/kept");
+        var moved = await AlertTests.CreateChannel(client, "Moved", "webhook", "https://hooks.example.com/moved");
+        var created = await client.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "Errors", query = "", @operator = ">", threshold = 1, window = "1m", interval = "10s", suppressFor = "0s", channelIds = new[] { kept, moved } },
+            Ct);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+
+        // The channel's receiver changes (bumping its links' revision) just before the rule drops it.
+        race.Arm(SqliteMetadataDbContext.ConnectionString(server.DataPath), db => db.Set<AlertRuleChannel>()
+            .Where(l => l.ChannelId == moved).ExecuteUpdateAsync(set => set.SetProperty(l => l.Revision, l => l.Revision + 1), Ct));
+        var response = await client.PutAsJsonAsync(
+            $"/api/alerts/{id}",
+            new { title = "Errors", query = "", @operator = ">", threshold = 1, window = "1m", interval = "10s", suppressFor = "0s", channelIds = new[] { kept } },
+            Ct);
+
+        Assert.Equal(1, race.Changed);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("The rule or its channels changed meanwhile; reload and try again.", problem.GetProperty("errors").GetProperty("channelIds")[0].GetString());
     }
 
     [Theory]
@@ -288,26 +354,30 @@ public sealed class AlertDeliveryTests
         }
     }
 
-    /// <summary>Once armed, deletes a channel just before the next save that adds a rule ↔ channel link.</summary>
-    private sealed class DeleteChannelOnSave : SaveChangesInterceptor
+    /// <summary>
+    /// Once armed, runs an action on a separate connection just before the next save that adds or removes a rule ↔
+    /// channel link (as if another request committed in between).
+    /// </summary>
+    private sealed class RaceOnSave : SaveChangesInterceptor
     {
-        private int _channel;
+        private Func<SqliteMetadataDbContext, Task<int>>? _action;
         private string? _connectionString;
 
-        public bool Deleted { get; private set; }
+        /// <summary>Rows the action changed; -1 until it ran.</summary>
+        public int Changed { get; private set; } = -1;
 
-        public void Arm(int channel, string connectionString) => (_channel, _connectionString) = (channel, connectionString);
+        public void Arm(string connectionString, Func<SqliteMetadataDbContext, Task<int>> action) => (_connectionString, _action) = (connectionString, action);
 
         public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            if (_connectionString is { } connectionString && eventData.Context!.ChangeTracker.Entries()
-                .Any(e => e.State == EntityState.Added && e.Metadata.GetTableName() == "AlertRuleChannels"))
+            if (_action is { } action && eventData.Context!.ChangeTracker.Entries()
+                .Any(e => e.State is EntityState.Added or EntityState.Deleted && e.Metadata.GetTableName() == "AlertRuleChannels"))
             {
-                _connectionString = null;
-                var options = new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(connectionString).Options;
+                _action = null;
+                var options = new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(_connectionString).Options;
                 await using var other = new SqliteMetadataDbContext(options);
-                Deleted = await other.NotificationChannels.Where(c => c.Id == _channel).ExecuteDeleteAsync(cancellationToken) == 1;
+                Changed = await action(other);
             }
 
             return result;

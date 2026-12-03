@@ -81,7 +81,7 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
                 delivered |= await NotifyAsync(rule, pending, AlertNotificationKind.Firing, now, value, reminder: false, entries, cancellationToken);
             }
 
-            if (reminders.Count > 0)
+            if (reminders.Count > 0 && !cancellationToken.IsCancellationRequested)
             {
                 delivered |= await NotifyAsync(rule, reminders, AlertNotificationKind.Firing, now, value, reminder: true, entries, cancellationToken);
             }
@@ -187,6 +187,13 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
                 // A stopped delivery says nothing about the channel: it keeps its state and is tried again later.
                 link.NotificationError = Truncate(result.Error);
             }
+        }
+
+        if (kind == AlertNotificationKind.Resolved && cancellationToken.IsCancellationRequested && results.Any(r => r.Result.Stopped))
+        {
+            // A resolve the stop cut short can't be resumed once the rule is saved as OK: drop the evaluation, so the
+            // next leader sends the resolve again (a repeat for the channels that got it, not a miss for the others).
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
         rule.NotificationError = DescribeErrors(rule);

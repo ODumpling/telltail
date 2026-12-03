@@ -99,16 +99,18 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             await db.SaveChangesAsync(cancellationToken);
             return (rule, null);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex)
         {
-            if (!await MissingChannelAsync(channelIds, cancellationToken))
+            // A chosen channel was deleted, or the rule's channels changed (a channel's receiver was edited) meanwhile.
+            var gone = await MissingChannelAsync(channelIds, cancellationToken);
+            if (!gone && ex is not DbUpdateConcurrencyException)
             {
                 throw;
             }
 
             db.ChangeTracker.Clear();
             return (null, new AlertRuleErrors(
-                new Dictionary<string, string[]> { ["channelIds"] = [ChannelGone] }, null, Conflict: true));
+                new Dictionary<string, string[]> { ["channelIds"] = [gone ? ChannelGone : ChannelsChanged] }, null, Conflict: true));
         }
     }
 
@@ -116,6 +118,8 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         ids.Length > 0 && await db.NotificationChannels.CountAsync(c => ids.Contains(c.Id), cancellationToken) < ids.Length;
 
     private const string ChannelGone = "A chosen channel no longer exists; reload and choose again.";
+
+    private const string ChannelsChanged = "The rule or its channels changed meanwhile; reload and try again.";
 
     /// <summary>Mutes or unmutes; null if the rule doesn't exist.</summary>
     public async Task<AlertRule?> SetMutedAsync(int id, bool muted, CancellationToken cancellationToken = default)

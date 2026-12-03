@@ -181,7 +181,7 @@ public static class AlertEndpoints
         ? TypedResults.Problem(new HttpValidationProblemDetails(errors.Errors)
         {
             Status = StatusCodes.Status409Conflict,
-            Title = "A chosen channel was deleted meanwhile.",
+            Title = "The rule's channels changed meanwhile.",
         })
         : TypedResults.ValidationProblem(
             errors.Errors,
