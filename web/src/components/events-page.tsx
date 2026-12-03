@@ -262,7 +262,7 @@ function EventRow({ event, rowIndex, style }: { event: LogEvent; rowIndex: numbe
 }
 
 function firstLine(message: string) {
-  const end = message.search(/\r?\n/)
+  const end = message.search(/[\n\r\u2028\u2029]/)
   return end < 0 ? message : `${message.slice(0, end)} …`
 }
 

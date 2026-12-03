@@ -89,17 +89,16 @@ describe('Events page', () => {
     expect(cell).toHaveClass('whitespace-pre')
   })
 
-  it('shows only the first line of a multiline message in its fixed-height row', async () => {
-    stubApi({
-      '/api/version': version,
-      '/api/events': () => Response.json({ events: [event({ message: 'Unhandled error\n  at Foo()\n  at Bar()' })] }),
-    })
+  it.each(['\n', '\r\n', '\u2028', '\u2029'])('shows only the first line of a multiline message (%j)', async (br) => {
+    const message = `Unhandled error${br}  at Foo()`
+    stubApi({ '/api/version': version, '/api/events': () => Response.json({ events: [event({ message })] }) })
 
     renderApp('/events')
 
     const cell = await screen.findByText('Unhandled error …')
-    expect(cell).toHaveAttribute('title', 'Unhandled error\n  at Foo()\n  at Bar()')
+    expect(cell).toHaveAttribute('title', message)
   })
+
 })
 
 describe('Events filter', () => {
