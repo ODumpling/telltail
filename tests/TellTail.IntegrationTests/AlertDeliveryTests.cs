@@ -106,6 +106,50 @@ public sealed class AlertDeliveryTests
     }
 
     [Fact]
+    public async Task A_delivery_still_waiting_for_its_answer_holds_up_a_stop_only_briefly()
+    {
+        await using var receiver = await WebhookReceiver.StartAsync();
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(Settings()) { ["Alerts:Webhook:Timeout"] = "00:01:00" });
+        var client = server.CreateAuthenticatedClient();
+        var fast = await AlertTests.CreateChannel(client, "Fast", "webhook", receiver.Url + "/fast");
+        var slow = await AlertTests.CreateChannel(client, "Slow", "webhook", receiver.Url + "/slow");
+        var response = await client.PostAsJsonAsync(
+            "/api/alerts",
+            new { title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m", channelIds = new[] { fast, slow } },
+            Ct);
+        var id = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        await Errors(client, 4, T0.AddSeconds(-10));
+
+        // Fast answers; slow has it when the stop comes but never answers.
+        using var stop = new CancellationTokenSource();
+        var release = new TaskCompletionSource();
+        receiver.OnDelivery = async d =>
+        {
+            if (d.Path == "/slow")
+            {
+                await stop.CancelAsync();
+                await release.Task;
+            }
+
+            return null;
+        };
+        try
+        {
+            var started = TimeProvider.System.GetTimestamp();
+            Assert.True(await server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(id, T0, stop.Token));
+            Assert.InRange(TimeProvider.System.GetElapsedTime(started), TimeSpan.Zero, DeliveryRetry.StopGrace + TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        receiver.OnDelivery = null;
+        await server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["/fast", "/slow", "/slow"], receiver.Deliveries.Select(d => d.Path).Order());
+    }
+
+    [Fact]
     public async Task A_stopping_server_waits_for_running_evaluations_to_save_what_they_sent()
     {
         var dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;

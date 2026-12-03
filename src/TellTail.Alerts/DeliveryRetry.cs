@@ -2,11 +2,15 @@ namespace TellTail.Alerts;
 
 /// <summary>
 /// Runs delivery attempts with exponential backoff until one succeeds, fails for good, or attempts run out.
-/// Cancellation stops the waits between attempts, not an attempt in progress (it has its own timeout): a receiver
-/// that has the notification gets to say so, or a stopping server would leave it to be sent again.
+/// Cancellation stops the waits between attempts at once, but gives an attempt in progress up to
+/// <see cref="StopGrace"/> to finish: a receiver that has the notification gets to say so, or a stopping server would
+/// leave it to be sent again.
 /// </summary>
 public static class DeliveryRetry
 {
+    /// <summary>How long an attempt in progress may go on after cancellation (well within the host's shutdown timeout).</summary>
+    public static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(5);
+
     /// <param name="attempt">Returns null when delivered, else the error and whether it is worth retrying.</param>
     /// <param name="onFailure">Called with the attempt number and error of each failed attempt (logging).</param>
     /// <param name="gate">
@@ -36,8 +40,11 @@ public static class DeliveryRetry
                 return new DeliveryResult(n - 1, error is null ? $"Not sent: {stop}." : $"{error} (not retried: {stop})", Stopped: true);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
+            using var attemptStop = new CancellationTokenSource();
+            using var stopping = cancellationToken.Register(() => attemptStop.CancelAfter(StopGrace));
             bool retry;
-            (error, retry) = await attempt(CancellationToken.None);
+            (error, retry) = await attempt(attemptStop.Token);
             if (error is null)
             {
                 return new DeliveryResult(n, null);
