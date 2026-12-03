@@ -65,7 +65,7 @@ function PinRow({ pin, canEdit }: { pin: Pin; canEdit: boolean }) {
       queryClient.setQueryData(pinQuery(pin.eventId).queryKey, null)
       void queryClient.resetQueries({ queryKey: ['event', pin.eventId] })
     },
-    onSettled: () => void queryClient.invalidateQueries({ queryKey: pinsQuery.queryKey }),
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: pinsQuery.queryKey, exact: true }),
   })
 
   return (

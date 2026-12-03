@@ -31,7 +31,7 @@ function useRefreshPin(eventId: string) {
   const queryClient = useQueryClient()
   return (pin?: PinInfo | null) => {
     if (pin !== undefined) queryClient.setQueryData(pinQuery(eventId).queryKey, pin)
-    void queryClient.invalidateQueries({ queryKey: pinsQuery.queryKey })
+    void queryClient.invalidateQueries({ queryKey: pinsQuery.queryKey, exact: true })
     // After an unpin the event may be gone: drop the shown copy rather than keep it on a failed refetch.
     if (pin === null) void queryClient.resetQueries({ queryKey: ['event', eventId] })
     else void queryClient.invalidateQueries({ queryKey: ['event', eventId] })
@@ -41,6 +41,8 @@ function useRefreshPin(eventId: string) {
 function PinnedNotice({ pin, canEdit }: { pin: PinInfo; canEdit: boolean }) {
   const refresh = useRefreshPin(pin.eventId)
   const [confirming, setConfirming] = useState(false)
+  // Focus returns to Unpin after Cancel (the buttons swap, so focus would otherwise drop to the page).
+  const [cancelled, setCancelled] = useState(false)
   const unpin = useMutation({
     mutationFn: () => unpinEvent(pin.eventId),
     onSuccess: () => {
@@ -63,7 +65,7 @@ function PinnedNotice({ pin, canEdit }: { pin: PinInfo; canEdit: boolean }) {
           </span>
         </p>
         {canEdit && !confirming && (
-          <Button variant="ghost" size="sm" onClick={() => setConfirming(true)}>
+          <Button variant="ghost" size="sm" autoFocus={cancelled} onClick={() => setConfirming(true)}>
             <PinOff aria-hidden />
             Unpin
           </Button>
@@ -74,10 +76,17 @@ function PinnedNotice({ pin, canEdit }: { pin: PinInfo; canEdit: boolean }) {
         <div className="mt-2 flex flex-col gap-2 border-t pt-2">
           <p>Unpin this event? Its pinned copy is deleted. If retention has removed the original, the event is gone for good.</p>
           <div className="flex gap-2">
-            <Button variant="destructive" size="sm" disabled={unpin.isPending} onClick={() => unpin.mutate()}>
+            <Button variant="destructive" size="sm" autoFocus disabled={unpin.isPending} onClick={() => unpin.mutate()}>
               {unpin.isPending ? 'Unpinning…' : 'Unpin event'}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setConfirming(false)}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setConfirming(false)
+                setCancelled(true)
+              }}
+            >
               Cancel
             </Button>
           </div>
@@ -95,6 +104,7 @@ function PinnedNotice({ pin, canEdit }: { pin: PinInfo; canEdit: boolean }) {
 function PinForm({ eventId }: { eventId: string }) {
   const refresh = useRefreshPin(eventId)
   const [open, setOpen] = useState(false)
+  const [cancelled, setCancelled] = useState(false)
   const [note, setNote] = useState('')
   const noteId = useId()
   const hintId = useId()
@@ -113,7 +123,7 @@ function PinForm({ eventId }: { eventId: string }) {
   if (!open) {
     return (
       <div className="mt-3">
-        <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+        <Button variant="outline" size="sm" autoFocus={cancelled} onClick={() => setOpen(true)}>
           <Pin aria-hidden />
           Pin
         </Button>
@@ -158,6 +168,7 @@ function PinForm({ eventId }: { eventId: string }) {
           size="sm"
           onClick={() => {
             setOpen(false)
+            setCancelled(true)
             pin.reset()
           }}
         >

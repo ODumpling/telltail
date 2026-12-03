@@ -158,6 +158,18 @@ describe('Event permalink page', () => {
     expect(await screen.findByText(/isn’t stored or pinned/)).toBeInTheDocument()
   })
 
+  it('keeps keyboard focus on the unpin controls when confirming and cancelling', async () => {
+    stubApi('Editor', { pinned: pin })
+    const user = userEvent.setup()
+    renderApp(`/events/${id}`)
+
+    const notice = within(await screen.findByRole('region', { name: 'Pinned' }))
+    await user.click(notice.getByRole('button', { name: 'Unpin' }))
+    expect(notice.getByRole('button', { name: 'Unpin event' })).toHaveFocus()
+    await user.click(notice.getByRole('button', { name: 'Cancel' }))
+    expect(notice.getByRole('button', { name: 'Unpin' })).toHaveFocus()
+  })
+
   it('links to the events around it and filters there', async () => {
     stubApi('Viewer')
     const user = userEvent.setup()

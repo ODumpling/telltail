@@ -157,7 +157,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter" });
-        Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, TargetName: "pin me", Details: null });
+        Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, Details: null } && e.TargetName!.StartsWith("Information event at ", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });

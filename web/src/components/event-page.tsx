@@ -18,8 +18,8 @@ const nearby = (timestamp: string) => {
 }
 
 /**
- * One event on a page of its own: the permalink `/events/<id>`. Served from storage while the event is kept, then
- * from its pinned copy (if pinned), so a pinned event's link outlives retention.
+ * One event on a page of its own: the permalink `/events/<id>`. Served from its pinned copy if pinned, else from
+ * storage, so a pinned event's link outlives retention.
  */
 export function EventPage({ id }: { id: string }) {
   // Rechecked on every visit: the event may have been unpinned, or removed by retention, since it was cached.

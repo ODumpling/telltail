@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Claims;
 using TellTail.Core.Events;
 using TellTail.Data.Audit;
@@ -81,7 +82,7 @@ public static class PinEndpoints
 
     private static async Task<IResult> Unpin(Guid eventId, PinService pins, IAuditLog audit, CancellationToken cancellationToken)
     {
-        var pin = await pins.GetAsync(eventId, cancellationToken);
+        var pin = await pins.GetSummaryAsync(eventId, cancellationToken);
         if (pin is null || !await pins.UnpinAsync(eventId, cancellationToken))
         {
             return TypedResults.NotFound();
@@ -100,7 +101,11 @@ public static class PinEndpoints
             ? new PinAuthor(id, user.Identity?.Name)
             : new PinAuthor(null, null);
 
-    private static AuditTarget Target(PinnedEvent pin) => new(AuditTargets.Event, pin.EventId.ToString(), pin.Summary);
+    /// <summary>Named by level and time, not message: the audit log outlives the pin and retention, the message mustn't.</summary>
+    private static AuditTarget Target(PinnedEvent pin) => new(
+        AuditTargets.Event,
+        pin.EventId.ToString(),
+        $"{pin.Level} event at {pin.Timestamp.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss'Z'", CultureInfo.InvariantCulture)}");
 
     private static PinDto ToDto(PinnedEvent pin) =>
         new(pin.EventId, pin.Timestamp, pin.Level, pin.Summary, pin.Service, pin.Note, pin.PinnedAt, pin.PinnedByName);

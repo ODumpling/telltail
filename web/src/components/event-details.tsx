@@ -60,7 +60,7 @@ export function EventDetails({
           <EventBody event={event} onFilter={onFilter} />
         </>
       ) : error instanceof NotFoundError ? (
-        <p className="mt-2 text-muted-foreground">This event isn’t stored. Retention may have removed it.</p>
+        <p className="mt-2 text-muted-foreground">This event isn’t stored or pinned. Retention may have removed it.</p>
       ) : error ? (
         <p role="alert" className="mt-2 text-destructive">
           {queryErrorMessage(error, 'Couldn’t load this event. Check that the server is running, then try again.')}

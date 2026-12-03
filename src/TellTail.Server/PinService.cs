@@ -21,22 +21,26 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time)
     /// <summary>Every pin without its event copy, most recently pinned first.</summary>
     public async Task<IReadOnlyList<PinnedEvent>> ListAsync(CancellationToken cancellationToken = default) =>
         // Sorted here: SQLite can't order by DateTimeOffset.
-        (await db.PinnedEvents.AsNoTracking()
-            .Select(p => new PinnedEvent
-            {
-                EventId = p.EventId,
-                Timestamp = p.Timestamp,
-                Level = p.Level,
-                Summary = p.Summary,
-                Service = p.Service,
-                Event = "",
-                Note = p.Note,
-                PinnedAt = p.PinnedAt,
-                PinnedById = p.PinnedById,
-                PinnedByName = p.PinnedByName,
-            })
-            .ToListAsync(cancellationToken))
-            .OrderByDescending(p => p.PinnedAt).ThenByDescending(p => p.Timestamp).ToList();
+        (await Summaries().ToListAsync(cancellationToken)).OrderByDescending(p => p.PinnedAt).ThenByDescending(p => p.Timestamp).ToList();
+
+    /// <summary>The pin without its event copy, or null.</summary>
+    public Task<PinnedEvent?> GetSummaryAsync(Guid eventId, CancellationToken cancellationToken = default) =>
+        Summaries().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
+
+    /// <summary>Pins with <see cref="PinnedEvent.Event"/> left empty, so the copies aren't read.</summary>
+    private IQueryable<PinnedEvent> Summaries() => db.PinnedEvents.AsNoTracking().Select(p => new PinnedEvent
+    {
+        EventId = p.EventId,
+        Timestamp = p.Timestamp,
+        Level = p.Level,
+        Summary = p.Summary,
+        Service = p.Service,
+        Event = "",
+        Note = p.Note,
+        PinnedAt = p.PinnedAt,
+        PinnedById = p.PinnedById,
+        PinnedByName = p.PinnedByName,
+    });
 
     public Task<bool> IsPinnedAsync(Guid eventId, CancellationToken cancellationToken = default) =>
         db.PinnedEvents.AnyAsync(p => p.EventId == eventId, cancellationToken);
