@@ -5,7 +5,9 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 ## Layout
 
 - `src/TellTail.Server` — ASP.NET Core host: minimal APIs (`/api/*`), health (`/health/live`, `/health/ready`), serves SPA from `wwwroot` with client-route fallback
-- `src/TellTail.Core` — domain types and abstractions (no ASP.NET deps)
+- `src/TellTail.Core` — domain types and abstractions (no ASP.NET deps): `LogEvent`, `IEventStore`, `IEventQuery`, `StorageOptions`
+- `src/TellTail.Ingest` — format parsers/normalizers → `LogEvent` (generic JSON: `POST /api/ingest/json`)
+- `src/TellTail.Storage.Embedded` — DuckDB hot table `<data>/hot.duckdb` (`DuckDB.NET.Data.Full`)
 - `src/TellTail.ServiceDefaults` — OpenTelemetry, health checks, resilience
 - `src/TellTail.AppHost` — Aspire dev orchestration (server + Vite dev server)
 - `tests/TellTail.IntegrationTests` — xUnit v3 + `WebApplicationFactory<Program>`
@@ -19,6 +21,10 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - Lint / typecheck: `pnpm -C web lint` · `pnpm -C web typecheck` (.NET: warnings are errors)
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Web deps: `pnpm -C web install` (pnpm only)
+
+## Config
+
+- `Storage:DataPath` — data folder (default `data`, relative to content root). Tests use a temp dir via `TellTailFactory`.
 
 ## Conventions
 

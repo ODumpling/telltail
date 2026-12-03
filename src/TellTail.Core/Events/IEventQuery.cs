@@ -1,0 +1,22 @@
+namespace TellTail.Core.Events;
+
+/// <summary>Read side of an event storage backend.</summary>
+public interface IEventQuery
+{
+    /// <summary>Returns matching events, newest first.</summary>
+    Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Parameters for <see cref="IEventQuery.SearchAsync"/>.</summary>
+public sealed record EventSearch
+{
+    public const int DefaultLimit = 100;
+    public const int MaxLimit = 1000;
+
+    /// <summary>Maximum number of events to return, clamped to [1, <see cref="MaxLimit"/>].</summary>
+    public int Limit
+    {
+        get;
+        init => field = Math.Clamp(value, 1, MaxLimit);
+    } = DefaultLimit;
+}

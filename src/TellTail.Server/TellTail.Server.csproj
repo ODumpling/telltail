@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\TellTail.Core\TellTail.Core.csproj" />
+    <ProjectReference Include="..\TellTail.Ingest\TellTail.Ingest.csproj" />
+    <ProjectReference Include="..\TellTail.Storage.Embedded\TellTail.Storage.Embedded.csproj" />
     <ProjectReference Include="..\TellTail.ServiceDefaults\TellTail.ServiceDefaults.csproj" />
   </ItemGroup>
 

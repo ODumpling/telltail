@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
-import { PlaceholderPage } from '@/components/placeholder-page'
+import { EventsPage } from '@/components/events-page'
 
 export const Route = createFileRoute('/events')({
-  component: () => <PlaceholderPage title="Events" description="Search and filter structured log events." />,
+  component: EventsPage,
 })
