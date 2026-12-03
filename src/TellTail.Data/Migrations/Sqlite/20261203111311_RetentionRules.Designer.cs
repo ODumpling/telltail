@@ -11,7 +11,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261203105311_RetentionRules")]
+    [Migration("20261203111311_RetentionRules")]
     partial class RetentionRules
     {
         /// <inheritdoc />
@@ -575,6 +575,24 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasKey("Id");
 
                     b.ToTable("Signals");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Users.SetupToken", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Token")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("SetupTokens");
                 });
 
             modelBuilder.Entity("TellTail.Data.Users.TellTailUser", b =>

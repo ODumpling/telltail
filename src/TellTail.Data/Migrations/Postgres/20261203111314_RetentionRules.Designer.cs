@@ -12,7 +12,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Postgres
 {
     [DbContext(typeof(PostgresMetadataDbContext))]
-    [Migration("20261203105318_RetentionRules")]
+    [Migration("20261203111314_RetentionRules")]
     partial class RetentionRules
     {
         /// <inheritdoc />
@@ -600,6 +600,24 @@ namespace TellTail.Data.Migrations.Postgres
                     b.HasKey("Id");
 
                     b.ToTable("Signals");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Users.SetupToken", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Token")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("SetupTokens");
                 });
 
             modelBuilder.Entity("TellTail.Data.Users.TellTailUser", b =>
