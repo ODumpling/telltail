@@ -29,8 +29,10 @@ public sealed class IngestPipelineTests
 
         var json = await PostJson(client, "c");
         var clef = await client.PostAsync("/ingest/clef", new StringContent("""{"@t":"2026-12-03T10:00:00Z","@m":"d"}"""), Ct);
+        var otlp = await client.PostAsync("/v1/logs", OtlpIngestTests.Protobuf(OtlpIngestTests.Request("e")), Ct);
+        Assert.Equal(8, Google.Rpc.Status.Parser.ParseFrom(await otlp.Content.ReadAsByteArrayAsync(Ct)).Code); // RESOURCE_EXHAUSTED
 
-        foreach (var rejected in new[] { json, clef })
+        foreach (var rejected in new[] { json, clef, otlp })
         {
             Assert.Equal(HttpStatusCode.TooManyRequests, rejected.StatusCode);
             Assert.Equal(TimeSpan.FromSeconds(3), rejected.Headers.RetryAfter?.Delta);

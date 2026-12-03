@@ -30,6 +30,16 @@ public static class IngestPipeline
     /// 413 when the request alone exceeds the queue, 503 when shutting down, 500 when storing failed.
     /// </summary>
     public static async Task<IResult?> StoreAsync(
+        this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken) =>
+        await http.TryStoreAsync(events, cancellationToken) is { } failure
+            ? TypedResults.Problem(statusCode: failure.StatusCode, title: failure.Title)
+            : null;
+
+    /// <summary>
+    /// <see cref="StoreAsync"/> for endpoints with their own error format: returns the failure's status and title
+    /// (<c>Retry-After</c> is already set), or <c>null</c> once stored.
+    /// </summary>
+    public static async Task<StoreFailure?> TryStoreAsync(
         this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
     {
         if (events.Count == 0)
@@ -44,14 +54,12 @@ public static class IngestPipeline
             case EnqueueResult.Full:
                 services.GetRequiredService<IngestMetrics>().Rejected();
                 SetRetryAfter(http);
-                return TypedResults.Problem(statusCode: StatusCodes.Status429TooManyRequests, title: "Ingest queue is full; retry later.");
+                return new(StatusCodes.Status429TooManyRequests, "Ingest queue is full; retry later.");
             case EnqueueResult.TooLarge:
-                return TypedResults.Problem(
-                    statusCode: StatusCodes.Status413PayloadTooLarge,
-                    title: $"Too many events in one request; send at most {queue.Capacity} per request.");
+                return new(StatusCodes.Status413PayloadTooLarge, $"Too many events in one request; send at most {queue.Capacity} per request.");
             case EnqueueResult.Closed:
                 SetRetryAfter(http);
-                return TypedResults.Problem(statusCode: StatusCodes.Status503ServiceUnavailable, title: "Server is shutting down.");
+                return new(StatusCodes.Status503ServiceUnavailable, "Server is shutting down.");
         }
 
         try
@@ -62,7 +70,7 @@ public static class IngestPipeline
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
-            return TypedResults.Problem(statusCode: StatusCodes.Status500InternalServerError, title: "Events could not be stored.");
+            return new(StatusCodes.Status500InternalServerError, "Events could not be stored.");
         }
     }
 
@@ -73,3 +81,6 @@ public static class IngestPipeline
         http.Response.Headers.RetryAfter = seconds.ToString(CultureInfo.InvariantCulture);
     }
 }
+
+/// <summary>Why a batch was not stored: the HTTP status and a short title.</summary>
+public sealed record StoreFailure(int StatusCode, string Title);
