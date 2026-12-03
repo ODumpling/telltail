@@ -4,7 +4,7 @@ import 'uplot/dist/uPlot.min.css'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AggregateQueryResult, ResultColumn } from '@/lib/api'
-import { formatValue, maxSeries, toTimeSeries, type TimeSeries } from '@/lib/time-series'
+import { formatValue, isolatedPoints, maxSeries, toTimeSeries, type TimeSeries } from '@/lib/time-series'
 
 type View = 'chart' | 'table'
 
@@ -40,8 +40,8 @@ export function AggregateResults({ result }: { result: AggregateQueryResult }) {
 const chartHeight = 320
 
 /**
- * uPlot line chart; colors come from the `--series-n` CSS variables, the hover legend shows each value. Points use
- * uPlot's default (shown when sparse), so a series with a single value is still visible.
+ * uPlot line chart; colors come from the `--series-n` CSS variables, the hover legend shows each value. Points show
+ * when sparse (uPlot's default) and always for isolated values, so a series with a single value is visible.
  */
 function TimeSeriesChart({ data }: { data: TimeSeries }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -65,6 +65,8 @@ function TimeSeriesChart({ data }: { data: TimeSeries }) {
           label: s.label,
           stroke: style.getPropertyValue(`--series-${i + 1}`).trim() || ink,
           width: 2,
+          // uPlot hides markers on dense charts; still mark values a line can't show.
+          points: { filter: (u: uPlot, si: number, show: boolean) => (show ? null : isolatedPoints(u.data[si])) },
         })),
       ],
     }

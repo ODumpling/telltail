@@ -82,3 +82,9 @@ function bucketTimes(result: AggregateQueryResult, timeIndex: number, dataTimes:
   const withNeighbours = new Set(unique.flatMap((t) => [t - width, t, t + width].filter((n) => n >= start && n <= end)))
   return [...withNeighbours].sort((a, b) => a - b)
 }
+
+/** Indexes of values with no value on either side: a line can't show them, so they need a marker. */
+export function isolatedPoints(values: ArrayLike<number | null | undefined>): number[] | null {
+  const isolated = Array.from(values).flatMap((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? [i] : []))
+  return isolated.length > 0 ? isolated : null
+}

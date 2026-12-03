@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AggregateQueryResult } from '@/lib/api'
-import { bucketWidth, maxSeries, toTimeSeries } from '@/lib/time-series'
+import { bucketWidth, isolatedPoints, maxSeries, toTimeSeries } from '@/lib/time-series'
 
 const minute = 60_000
 const t0 = Date.parse('2026-12-03T10:00:00Z')
@@ -113,5 +113,12 @@ describe('toTimeSeries edge cases', () => {
 
     expect(series.times).toEqual([t0 - minute, t0, t0 + minute, late - minute, late, late + minute])
     expect(series.series[0].values).toEqual([0, 1, 0, 0, 2, 0])
+  })
+})
+
+describe('isolatedPoints', () => {
+  it('finds values with gaps on both sides', () => {
+    expect(isolatedPoints([null, 3, null, 1, 2, null, 5])).toEqual([1, 6])
+    expect(isolatedPoints([1, 2, null])).toBeNull()
   })
 })
