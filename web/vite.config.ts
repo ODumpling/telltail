@@ -20,6 +20,18 @@ export default defineConfig({
     proxy: {
       '/api': { target: serverUrl, changeOrigin: true, secure: false },
       '/health': { target: serverUrl, changeOrigin: true, secure: false },
+      // The hub only accepts browser connections from its own origin; present the proxied ones as such.
+      '/hubs': {
+        target: serverUrl,
+        changeOrigin: true,
+        secure: false,
+        ws: true,
+        configure: (proxy) => {
+          const origin = new URL(serverUrl).origin
+          proxy.on('proxyReq', (request) => request.setHeader('origin', origin))
+          proxy.on('proxyReqWs', (request) => request.setHeader('origin', origin))
+        },
+      },
     },
   },
   build: {

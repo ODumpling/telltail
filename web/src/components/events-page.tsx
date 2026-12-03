@@ -1,8 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { RefreshCw } from 'lucide-react'
+import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
@@ -10,6 +10,7 @@ import { EventDetails } from '@/components/event-details'
 import { QueryEditor } from '@/components/query-editor'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, type LogEvent } from '@/lib/api'
+import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { appendFilter } from '@/lib/property-filter'
 import type { TimeRange } from '@/lib/time-range'
 
@@ -28,7 +29,18 @@ export function EventsPage() {
     useInfiniteQuery({ ...query, enabled: !aggregate })
   const selectQuery = aggregateQuery({ query: filter, range })
   const results = useQuery({ ...selectQuery, enabled: aggregate })
-  const events = useMemo(() => data?.pages.flatMap((page) => page.events) ?? [], [data])
+  const history = useMemo(() => data?.pages.flatMap((page) => page.events) ?? [], [data])
+  // Live mode streams every new event (no filter yet) on top of the history, so it needs no filter and a range
+  // that runs to now.
+  const liveBlocked = aggregate ? 'aggregate' : filter ? 'filter' : to ? 'range' : null
+  const [liveWanted, setLiveWanted] = useState(false)
+  const [paused, setPaused] = useState(false)
+  const live = liveWanted && !liveBlocked
+  const feed = useLiveEvents(live, paused, () =>
+    // Subscribed: reload history now so nothing stored before the stream started is missed.
+    void queryClient.resetQueries({ queryKey: query.queryKey, exact: true }),
+  )
+  const events = useMemo(() => (live ? mergeNewestFirst(feed.rows, history) : history), [live, feed.rows, history])
   const activeError = aggregate ? results.error : error
   const filterError = activeError instanceof InvalidFilterError ? activeError : null
   const narrowed = Boolean(filter || preset || from || to)
@@ -61,17 +73,48 @@ export function EventsPage() {
               : narrowed
                 ? 'Matching events, newest first.'
                 : 'Structured log events, newest first.'}
-            {!aggregate && data && events.length > 0 && (
+            {!aggregate && !live && data && events.length > 0 && (
               <span className="tabular-nums">
                 {' '}
                 {events.length.toLocaleString()} loaded{hasNextPage ? ', scroll for more.' : '.'}
               </span>
             )}
           </p>
+          {live && <LiveStatusLine status={feed.status} paused={paused} waiting={feed.waiting} dropped={feed.dropped} />}
         </div>
         <div className="flex shrink-0 gap-2">
           <TimeRangePicker value={range} onChange={applyRange} />
-          <Button variant="outline" size="sm" onClick={reload} disabled={refreshing}>
+          {!aggregate && (
+            <Button
+              variant={live ? 'secondary' : 'outline'}
+              size="sm"
+              aria-pressed={live}
+              disabled={Boolean(liveBlocked)}
+              title={
+                liveBlocked === 'filter'
+                  ? 'Live mode shows every new event. Clear the filter to use it.'
+                  : liveBlocked === 'range'
+                    ? 'Live mode needs a time range that runs to now.'
+                    : 'Show new events as they arrive'
+              }
+              onClick={() => {
+                setLiveWanted(!live)
+                setPaused(false)
+                // Back to paged history.
+                if (live) reload()
+              }}
+            >
+              <Radio className={live && !paused ? 'text-emerald-500' : undefined} aria-hidden />
+              Live
+            </Button>
+          )}
+          {live && (
+            <Button variant="outline" size="sm" onClick={() => setPaused(!paused)}>
+              {paused ? <Play aria-hidden /> : <Pause aria-hidden />}
+              {paused ? 'Resume' : 'Pause'}
+            </Button>
+          )}
+          <Button variant="outline" size="sm" onClick={reload} disabled={refreshing || live}>
             <RefreshCw className={refreshing ? 'animate-spin' : undefined} aria-hidden />
             Refresh
           </Button>
@@ -114,9 +157,9 @@ export function EventsPage() {
           ) : (
             <EventList
               events={events}
-              hasNextPage={hasNextPage}
+              hasNextPage={hasNextPage && !live}
               isFetchingNextPage={isFetchingNextPage}
-              nextPageFailed={isError}
+              nextPageFailed={isError && !live}
               fetchNextPage={() => void fetchNextPage()}
               openId={openId}
               onOpen={openEvent}
@@ -134,6 +177,41 @@ export function EventsPage() {
         )}
       </div>
     </div>
+  )
+}
+
+function LiveStatusLine({
+  status,
+  paused,
+  waiting,
+  dropped,
+}: {
+  status: LiveStatus
+  paused: boolean
+  waiting: number
+  dropped: number
+}) {
+  const text =
+    status === 'error'
+      ? 'Live updates stopped. Check that the server is running, then turn live mode off and on.'
+      : status === 'reconnecting'
+        ? 'Connection lost, reconnecting…'
+        : status === 'connecting'
+          ? 'Connecting…'
+          : paused
+            ? `Paused. ${waiting ? `${waiting.toLocaleString()} new ${waiting === 1 ? 'event' : 'events'} waiting.` : 'No new events yet.'}`
+            : `Live: new events appear at the top (the newest ${liveRowCap.toLocaleString()} are kept).`
+  return (
+    <p className={`mt-1 text-sm ${status === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
+      <span className="tabular-nums">{text}</span>
+      {dropped > 0 && (
+        <span className="tabular-nums text-amber-700 dark:text-amber-400">
+          {' '}
+          {dropped.toLocaleString()} {dropped === 1 ? 'event was' : 'events were'} skipped because they arrived faster
+          than this page could receive them.
+        </span>
+      )}
+    </p>
   )
 }
 
@@ -219,6 +297,18 @@ function EventList({
     overscan: 20,
   })
   const items = virtualizer.getVirtualItems()
+
+  // Rows added on top (live mode) push the rest down; unless already at the top, scroll by as much so the rows in
+  // view stay put.
+  const topId = useRef<string | undefined>(undefined)
+  useLayoutEffect(() => {
+    const previous = topId.current
+    topId.current = events[0]?.id
+    const scroller = scrollRef.current
+    if (!scroller || !previous || scroller.scrollTop <= 0) return
+    const added = events.findIndex((e) => e.id === previous)
+    if (added > 0) scroller.scrollTop += added * rowHeight
+  }, [events])
   const lastVisible = items.at(-1)?.index ?? 0
 
   useEffect(() => {

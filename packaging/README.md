@@ -44,6 +44,8 @@ curl http://localhost:5341/health/ready
 
 Then open http://localhost:5341 and create the admin account. Setup runs only once, on first visit.
 
+Behind a reverse proxy, pass the original `Host` header through and allow WebSocket upgrades on `/hubs/`: Events › Live only accepts browser connections whose origin matches the host.
+
 ## Single sign-on (OIDC)
 
 Optional. Register TellTail at your provider (Keycloak, Entra ID, Okta, Google, ...) as a confidential web client using the authorization code flow, with redirect URI `https://<your-host>/api/auth/oidc/callback`, then set (env vars shown; `appsettings.json` keys `Auth:Oidc:*` work too; keep the secret out of files you share):
