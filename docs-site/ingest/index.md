@@ -43,6 +43,14 @@ X-Seq-ApiKey: tt_...
 
 The second one is the compat API key header that existing CLEF logging clients send. OTLP exporters send the same headers (as gRPC metadata over gRPC).
 
+For clients that can't set headers, ingest endpoints also take the key as a query parameter:
+
+```http
+POST /ingest/clef?apiKey=tt_...
+```
+
+Headers win when both are sent. Prefer a header where you can: URLs end up in proxy and access logs. Read endpoints never take a key from the query string.
+
 Each key has:
 
 - **Permissions**: `Ingest events` (send to the ingest endpoints) and/or `Read events` (call `GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces` and `/api/properties` without signing in).

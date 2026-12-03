@@ -108,6 +108,35 @@ public sealed class ApiKeyTests(KeyRequiredFactory factory) : IClassFixture<KeyR
         Assert.Equal(HttpStatusCode.Unauthorized, (await Ingest(created.Token + "x", Batch("bad key"), compatHeader)).StatusCode);
     }
 
+    [Theory]
+    [InlineData("/api/ingest/json")]
+    [InlineData("/api/events/raw?clef")]
+    public async Task Ingest_accepts_a_key_in_the_query_string(string path)
+    {
+        var created = await CreateKey(new { title = "query string" });
+        var content = path.Contains("clef", StringComparison.Ordinal)
+            ? ("""{"@t":"2026-12-03T10:00:00Z","@mt":"via query"}""", "application/x-ndjson")
+            : (Batch("via query"), "application/json");
+        var separator = path.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+        HttpRequestMessage Request(string token) => new(HttpMethod.Post, $"{path}{separator}apiKey={Uri.EscapeDataString(token)}")
+        {
+            Content = new StringContent(content.Item1, System.Text.Encoding.UTF8, content.Item2),
+        };
+
+        Assert.True((await _client.SendAsync(Request(created.Token), Ct)).IsSuccessStatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(Request(created.Token + "x"), Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Read_endpoints_ignore_a_key_in_the_query_string()
+    {
+        var created = await CreateKey(new { title = "query reader", permissions = new[] { "read" } });
+
+        var response = await _client.GetAsync($"/api/events?apiKey={Uri.EscapeDataString(created.Token)}", Ct);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
     [Fact]
     public async Task Revoked_key_is_rejected_and_stays_listed_as_revoked()
     {
