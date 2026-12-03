@@ -17,6 +17,7 @@ builder.Services.AddSystemd();
 builder.AddServiceDefaults();
 builder.AddEventStorage();
 builder.AddIngestPipeline();
+builder.AddLiveTail();
 builder.AddMetadataStorage();
 builder.Services.AddAlerts();
 builder.AddApiKeyAuthentication();
@@ -33,6 +34,7 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.UseRateLimiter();
 app.MapApi();
+app.MapLiveTail();
 app.MapSpa();
 
 app.Run();

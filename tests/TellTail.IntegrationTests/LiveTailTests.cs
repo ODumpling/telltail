@@ -1,0 +1,278 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Threading.Channels;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
+using TellTail.Core.Storage;
+using TellTail.Data.Users;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>Live tail: committed events are pushed to signed-in subscribers over the <c>/hubs/tail</c> hub.</summary>
+public sealed class LiveTailTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+
+    [Fact]
+    public async Task Hub_requires_a_signed_in_user()
+    {
+        await using var factory = new TellTailFactory();
+        await using var anonymous = Hub(factory, cookie: null);
+
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => anonymous.StartAsync(Ct));
+        Assert.Equal(HttpStatusCode.Unauthorized, error.StatusCode);
+    }
+
+    [Fact]
+    public async Task Viewer_receives_events_once_they_are_committed()
+    {
+        await using var factory = new TellTailFactory();
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct);
+
+        var ingest = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, (await PostJson(ingest, "hello", "live")).StatusCode);
+
+        var batch = await batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+        Assert.Equal(["hello", "live"], batch.Events.Select(e => e.Message));
+        Assert.Equal(0, batch.Dropped);
+        Assert.NotEqual(Guid.Empty, batch.Events[0].Id);
+    }
+
+    [Fact]
+    public async Task Events_that_failed_to_commit_are_not_pushed()
+    {
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), s => s.AddSingleton<IEventStore>(new FailingStore("bad")));
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct);
+
+        var ingest = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.InternalServerError, (await PostJson(ingest, "bad")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await PostJson(ingest, "good")).StatusCode);
+
+        var batch = await batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+        Assert.Equal(["good"], batch.Events.Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Cancelling_the_stream_or_disconnecting_removes_the_subscription()
+    {
+        await using var factory = new TellTailFactory();
+        var broadcaster = factory.Services.GetRequiredService<LiveTailBroadcaster>();
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+
+        using (var stream = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            await TailAsync(hub, stream.Token);
+            Assert.Equal(1, broadcaster.Count);
+            await stream.CancelAsync();
+            await WaitUntil(() => broadcaster.Count == 0);
+        }
+
+        await TailAsync(hub, Ct);
+        Assert.Equal(1, broadcaster.Count);
+        await hub.StopAsync(Ct);
+        await WaitUntil(() => broadcaster.Count == 0);
+    }
+
+    [Fact]
+    public async Task Disabled_user_stops_receiving()
+    {
+        await using var factory = TellTailFactory.With(new Dictionary<string, string> { ["LiveTail:RecheckInterval"] = "00:00:00" });
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.Closed += _ =>
+        {
+            closed.TrySetResult();
+            return Task.CompletedTask;
+        };
+
+        var admin = factory.CreateAuthenticatedClient();
+        var users = await admin.GetFromJsonAsync<UserEndpoints.UserSummary[]>("/api/users", Ct);
+        var viewer = users!.Single(u => u.UserName == "viewer");
+        (await admin.PatchAsJsonAsync($"/api/users/{viewer.Id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.OK, (await PostJson(factory.CreateClient(), "secret")).StatusCode);
+
+        await closed.Task.WaitAsync(Timeout, Ct);
+        var received = new List<string>();
+        while (batches.TryRead(out var batch))
+        {
+            received.AddRange(batch.Events.Select(e => e.Message));
+        }
+
+        Assert.Empty(received);
+    }
+
+    [Fact]
+    public async Task Browser_requests_from_another_origin_are_rejected()
+    {
+        await using var factory = new TellTailFactory();
+        var client = factory.CreateAuthenticatedClient();
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await Negotiate(client, "https://evil.example")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Negotiate(client, "http://localhost")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Negotiate(client, origin: null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync("/hubs/nope", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Slow_subscriber_drops_its_oldest_events_instead_of_blocking_ingest()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { BufferSize = 3 }));
+        using var slow = broadcaster.Subscribe("slow");
+
+        var started = Stopwatch.GetTimestamp();
+        broadcaster.OnCommitted([.. Enumerable.Range(0, 10).Select(i => Event($"e{i}"))]);
+        broadcaster.OnCommitted([Event("e10")]);
+        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1));
+
+        var batch = await slow.ReadAsync(100, Ct);
+        Assert.Equal(["e8", "e9", "e10"], batch.Events.Select(e => e.Message));
+        Assert.Equal(8, batch.Dropped);
+
+        broadcaster.OnCommitted([Event("e11")]);
+        var next = await slow.ReadAsync(100, Ct);
+        Assert.Equal(["e11"], next.Events.Select(e => e.Message));
+        Assert.Equal(0, next.Dropped);
+    }
+
+    [Fact]
+    public void Subscriptions_per_connection_are_limited()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions()));
+        var subscriptions = Enumerable.Range(0, LiveTailBroadcaster.MaxPerConnection).Select(_ => broadcaster.Subscribe("c")).ToList();
+
+        Assert.Throws<InvalidOperationException>(() => broadcaster.Subscribe("c"));
+        broadcaster.Subscribe("other").Dispose();
+        subscriptions[0].Dispose();
+        broadcaster.Subscribe("c").Dispose();
+    }
+
+    [Fact]
+    public void Subscriptions_across_the_server_are_limited()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { MaxSubscriptions = 2 }));
+        using var a = broadcaster.Subscribe("a");
+        var b = broadcaster.Subscribe("b");
+
+        Assert.Throws<InvalidOperationException>(() => broadcaster.Subscribe("c"));
+        b.Dispose();
+        broadcaster.Subscribe("c").Dispose();
+    }
+
+    [Fact]
+    public async Task Reads_split_and_join_committed_batches_in_order()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { BufferSize = 100 }));
+        using var subscription = broadcaster.Subscribe("s");
+        broadcaster.OnCommitted([Event("e0"), Event("e1"), Event("e2")]);
+        broadcaster.OnCommitted([Event("e3"), Event("e4")]);
+
+        var first = await subscription.ReadAsync(2, Ct);
+        var second = await subscription.ReadAsync(2, Ct);
+        var third = await subscription.ReadAsync(2, Ct);
+
+        Assert.Equal(["e0", "e1"], first.Events.Select(e => e.Message));
+        Assert.Equal(["e2", "e3"], second.Events.Select(e => e.Message));
+        Assert.Equal(["e4"], third.Events.Select(e => e.Message));
+        Assert.All([first, second, third], batch => Assert.Equal(0, batch.Dropped));
+    }
+
+    private static HubConnection Hub(TellTailFactory factory, string? cookie) =>
+        new HubConnectionBuilder()
+            .WithUrl(new Uri(factory.Server.BaseAddress, TailHub.Path.TrimStart('/')), options =>
+            {
+                // WebSockets, as browsers use: the cookie is checked once, at the handshake.
+                options.Transports = HttpTransportType.WebSockets;
+                options.HttpMessageHandlerFactory = _ => factory.Server.CreateHandler();
+                options.WebSocketFactory = async (context, cancellationToken) =>
+                {
+                    var client = factory.Server.CreateWebSocketClient();
+                    client.ConfigureRequest = request =>
+                    {
+                        if (cookie is not null)
+                        {
+                            request.Headers.Cookie = cookie;
+                        }
+                    };
+                    return await client.ConnectAsync(context.Uri, cancellationToken);
+                };
+                options.Headers[UserAuthentication.CsrfHeader] = "1";
+                if (cookie is not null)
+                {
+                    options.Headers["Cookie"] = cookie;
+                }
+            })
+            .Build();
+
+    /// <summary>Starts a tail and waits until it is subscribed (the first, empty batch).</summary>
+    private static async Task<ChannelReader<LiveTailBatch>> TailAsync(HubConnection hub, CancellationToken cancellationToken)
+    {
+        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", cancellationToken);
+        var first = await batches.ReadAsync(cancellationToken).AsTask().WaitAsync(Timeout, cancellationToken);
+        Assert.Empty(first.Events);
+        return batches;
+    }
+
+    private static Task<HttpResponseMessage> Negotiate(HttpClient client, string? origin)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, $"{TailHub.Path}/negotiate?negotiateVersion=1");
+        if (origin is not null)
+        {
+            request.Headers.Add("Origin", origin);
+        }
+
+        return client.SendAsync(request, Ct);
+    }
+
+    private static async Task WaitUntil(Func<bool> condition)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (!condition())
+        {
+            Assert.True(Stopwatch.GetElapsedTime(started) < Timeout, "Timed out waiting for the condition.");
+            await Task.Delay(20, Ct);
+        }
+    }
+
+    private static Task<HttpResponseMessage> PostJson(HttpClient client, params string[] messages) =>
+        client.PostAsync(
+            "/api/ingest/json",
+            new StringContent($"[{string.Join(",", messages.Select(m => $$"""{"message":"{{m}}"}"""))}]", Encoding.UTF8, "application/json"),
+            Ct);
+
+    private static LogEvent Event(string message) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        IngestedAt = DateTimeOffset.UtcNow,
+        Id = Guid.CreateVersion7(),
+        Level = "Information",
+        MessageTemplate = message,
+        Message = message,
+        TemplateHash = 0,
+    };
+
+    /// <summary>Stores nothing; fails any batch holding an event with message <paramref name="failOn"/>.</summary>
+    private sealed class FailingStore(string failOn) : IEventStore
+    {
+        public Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default) =>
+            events.Any(e => e.Message == failOn) ? Task.FromException(new IOException("disk on fire")) : Task.CompletedTask;
+
+        public Task<RetentionResult> ApplyRetentionAsync(
+            RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default) =>
+            Task.FromResult(RetentionResult.Nothing);
+    }
+}

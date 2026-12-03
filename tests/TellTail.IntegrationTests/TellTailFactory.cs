@@ -85,6 +85,22 @@ public class TellTailFactory : WebApplicationFactory<Program>
     /// </summary>
     public HttpClient CreateAuthenticatedClient(string role, string? userName = null) => SignInAs(role, userName).GetAwaiter().GetResult();
 
+    /// <summary>
+    /// The sign-in cookie (<c>name=value</c>) of a new user with <paramref name="role"/>, for clients that send their own
+    /// headers (e.g. a SignalR hub connection).
+    /// </summary>
+    public async Task<string> SignInCookieAsync(string role, string? userName = null)
+    {
+        userName ??= role.ToLowerInvariant();
+        var admin = await SignIn();
+        (await admin.PostAsJsonAsync("/api/users", new { userName, password = AdminPassword, role })).EnsureSuccessStatusCode();
+        var client = CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
+        client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        var login = await client.PostAsJsonAsync("/api/auth/login", new { userName, password = AdminPassword });
+        login.EnsureSuccessStatusCode();
+        return login.Headers.GetValues("Set-Cookie").Select(c => c.Split(';')[0]).Single(c => c.StartsWith(UserAuthentication.CookieName + "=", StringComparison.Ordinal));
+    }
+
     private async Task<HttpClient> SignInAs(string role, string? userName)
     {
         userName ??= role.ToLowerInvariant();
