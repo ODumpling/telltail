@@ -282,14 +282,18 @@ public sealed class TailHub(
         using (subscription)
         {
             yield return LiveTailBatch.Empty;
+            var interval = options.Value.RecheckInterval;
             var checkedAt = time.GetTimestamp();
             while (true)
             {
-                var batch = await subscription.ReadAsync(options.Value.MaxBatch, cancellationToken);
+                // Wait no longer than the next re-check is due, so it runs even while nothing matches (nothing to send).
+                var due = interval - time.GetElapsedTime(checkedAt);
+                var batch = await ReadAsync(subscription, due > MinRecheckWait ? due : MinRecheckWait, cancellationToken);
 
-                // The cookie was checked when the connection opened; re-check before sending more so a disabled or
-                // deleted user, or one who lost the Viewer role, stops receiving events. (Expiry: CloseOnAuthenticationExpiration.)
-                if (time.GetElapsedTime(checkedAt) >= options.Value.RecheckInterval)
+                // The cookie was checked when the connection opened; re-check now and then so a disabled or deleted
+                // user, one whose sessions were ended, or one who lost the Viewer role, stops receiving events.
+                // (Expiry: CloseOnAuthenticationExpiration.)
+                if (time.GetElapsedTime(checkedAt) >= interval)
                 {
                     if (!await IsStillViewerAsync(Context.User))
                     {
@@ -300,8 +304,29 @@ public sealed class TailHub(
                     checkedAt = time.GetTimestamp();
                 }
 
-                yield return batch;
+                if (batch is not null)
+                {
+                    yield return batch;
+                }
             }
+        }
+    }
+
+    // Shortest wait between re-checks while nothing is sent (with RecheckInterval zero, which re-checks before every message).
+    private static readonly TimeSpan MinRecheckWait = TimeSpan.FromSeconds(1);
+
+    // The next batch, or null once wait has passed without one.
+    private async Task<LiveTailBatch?> ReadAsync(LiveTailSubscription subscription, TimeSpan wait, CancellationToken cancellationToken)
+    {
+        using var timeout = new CancellationTokenSource(wait, time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        try
+        {
+            return await subscription.ReadAsync(options.Value.MaxBatch, linked.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
         }
     }
 

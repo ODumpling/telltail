@@ -68,6 +68,12 @@ export function EventsPage() {
   const liveFilter = filter.trim()
   const [paused, setPaused] = useState(false)
   const live = liveWanted && !liveBlocked && signalsReady
+  // Start a stream only for a filter the history search accepted, so an invalid one turns live mode off (above)
+  // instead of failing the stream first. Kept across the reload below; any other search error doesn't hold it back.
+  const streamKey = `${liveFilter}\n${signals.key}`
+  const [acceptedKey, setAcceptedKey] = useState<string>()
+  if (data && acceptedKey !== streamKey) setAcceptedKey(streamKey)
+  const filterChecked = acceptedKey === streamKey || (isError && !filterError)
   const feed = useLiveEvents(
     live,
     liveFilter,
@@ -76,6 +82,7 @@ export function EventsPage() {
       // Subscribed: reload history now so nothing stored before the stream started is missed.
       void queryClient.resetQueries({ queryKey: query.queryKey, exact: true }),
     signals,
+    filterChecked,
   )
   const events = useMemo(() => (live ? mergeNewestFirst(feed.rows, history) : history), [live, feed.rows, history])
   const filtered = Boolean(filter) || signals.ids.length > 0
@@ -141,6 +148,7 @@ export function EventsPage() {
               filtered={Boolean(liveFilter) || signals.ids.length > 0}
               paused={paused}
               waiting={feed.waiting}
+              behind={feed.behind}
               dropped={feed.dropped}
             />
           )}
@@ -174,7 +182,14 @@ export function EventsPage() {
             </Button>
           )}
           {live && (
-            <Button variant="outline" size="sm" onClick={() => setPaused(!paused)}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (paused) feed.resume()
+                setPaused(!paused)
+              }}
+            >
               {paused ? <Play aria-hidden /> : <Pause aria-hidden />}
               {paused ? 'Resume' : 'Pause'}
             </Button>
@@ -264,12 +279,14 @@ function LiveStatusLine({
   filtered,
   paused,
   waiting,
+  behind,
   dropped,
 }: {
   status: LiveStatus
   filtered: boolean
   paused: boolean
   waiting: number
+  behind: boolean
   dropped: number
 }) {
   const text =
@@ -279,9 +296,11 @@ function LiveStatusLine({
         ? 'Connection lost, reconnecting…'
         : status === 'connecting'
           ? 'Connecting…'
-          : paused
-            ? `Paused. ${waiting ? `${waiting.toLocaleString()} new ${waiting === 1 ? 'event' : 'events'} waiting.` : 'No new events yet.'}`
-            : `Live: new ${filtered ? 'matching ' : ''}events appear at the top (the newest ${liveRowCap.toLocaleString()} are kept).`
+          : paused && behind
+            ? 'Paused. New events load when you resume.'
+            : paused
+              ? `Paused. ${waiting ? `${waiting.toLocaleString()} new ${waiting === 1 ? 'event' : 'events'} waiting.` : 'No new events yet.'}`
+              : `Live: new ${filtered ? 'matching ' : ''}events appear at the top (the newest ${liveRowCap.toLocaleString()} are kept).`
   return (
     <p className={`mt-1 text-sm ${status === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
       <span className="tabular-nums">{text}</span>

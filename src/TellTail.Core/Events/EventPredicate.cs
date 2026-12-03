@@ -10,9 +10,10 @@ namespace TellTail.Core.Events;
 /// </summary>
 /// <remarks>
 /// What the store does, and so this does: timestamps compare at microsecond precision; text orders by code point
-/// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time (simple case mapping, with
-/// U+0130 to <c>i</c>); attribute paths follow JSON Pointer rules (the first of duplicate keys; array elements by a
-/// canonical index); numbers compare as doubles, so a JSON number too large for one is ±infinity.
+/// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time with the store's own table
+/// (<see cref="CaseMapping"/>: simple case mapping, U+0130 to <c>i</c>); attribute paths follow JSON Pointer rules (the
+/// first of duplicate keys; array elements by a canonical index); numbers compare as doubles, so a JSON number too
+/// large for one is ±infinity.
 /// </remarks>
 public static class EventPredicate
 {
@@ -294,11 +295,7 @@ public static class EventPredicate
     }
 
     // Lower-cases one code point at a time (simple case mapping), as the store's lower() does.
-    private static string Lower(string text)
-    {
-        var lowered = text.ToLowerInvariant();
-        return lowered.Contains('İ') ? lowered.Replace('İ', 'i') : lowered;
-    }
+    private static string Lower(string text) => CaseMapping.ToLower(text);
 
     // like: case-sensitive, whole value, % the only wildcard.
     private static Func<string, bool> Like(string pattern)
