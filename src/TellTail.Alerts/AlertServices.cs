@@ -3,20 +3,21 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using TellTail.Alerts.Chat;
 using TellTail.Alerts.Email;
 using TellTail.Alerts.Webhooks;
+using TellTail.Core.Cluster;
 
 namespace TellTail.Alerts;
 
 public static class AlertServices
 {
     /// <summary>
-    /// Registers alert evaluation, the scheduler (gated by <see cref="IAlertLeadership"/>), rule and channel
+    /// Registers alert evaluation, the scheduler (gated by <see cref="ILeaderElection"/>), rule and channel
     /// management and the notifiers (webhook, Slack, Teams, email). Needs <c>IEventQuery</c> and the metadata store.
     /// </summary>
     public static IServiceCollection AddAlerts(this IServiceCollection services)
     {
         services.AddOptions<AlertOptions>().BindConfiguration(AlertOptions.SectionName);
         services.TryAddSingleton(TimeProvider.System);
-        services.TryAddSingleton<IAlertLeadership, SingleNodeLeadership>();
+        services.TryAddSingleton<ILeaderElection, SingleNodeLeaderElection>();
         services.AddSingleton<AlertHttpSender>();
         services.AddSingleton<IAlertNotifier, WebhookNotifier>();
         services.AddSingleton<IAlertNotifier, SlackNotifier>();

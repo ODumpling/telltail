@@ -1,0 +1,40 @@
+# Load balancer for the scaled compose file: every `telltail` replica (found by DNS, so scaling needs no edit).
+{
+	admin off
+	servers :4317 {
+		protocols h1 h2c
+	}
+}
+
+:80 {
+	reverse_proxy {
+		dynamic a {
+			name telltail
+			port 80
+			refresh 5s
+		}
+		# A browser sticks to one node (cookie): Live's hub connection must reach the node it negotiated with.
+		# Clients without the cookie (ingest) are spread round-robin. WebSockets pass through as is.
+		lb_policy cookie telltail_node {
+			fallback round_robin
+		}
+		lb_try_duration 5s
+		fail_duration 30s
+	}
+}
+
+# OTLP/gRPC ingest (cleartext HTTP/2).
+:4317 {
+	reverse_proxy {
+		dynamic a {
+			name telltail
+			port 4317
+			refresh 5s
+		}
+		transport http {
+			versions h2c
+		}
+		lb_policy round_robin
+		fail_duration 30s
+	}
+}

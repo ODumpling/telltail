@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
@@ -41,6 +42,7 @@ public static class EventStorage
 
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<PropertyCatalogCache>();
+        builder.Services.TryAddSingleton<ILeaderElection, SingleNodeLeaderElection>();
         builder.Services.AddSingleton<RetentionRunner>();
         builder.Services.AddHostedService<RetentionJob>();
 

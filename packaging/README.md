@@ -76,3 +76,13 @@ sudo -u telltail env Storage__DataPath=/var/lib/telltail Metadata__ConnectionStr
 ```
 
 (`--connection '<connection string>'` works too, but puts the password in your shell history.) Then set both settings above and start the service.
+
+## Scaled mode (several nodes)
+
+For more than one node: events in ClickHouse, metadata in PostgreSQL, Redis between nodes, a load balancer in front. [`scaled/compose.yaml`](scaled/compose.yaml) runs all of it (3 nodes by default; `TELLTAIL_NODES`, `TELLTAIL_PORT`, `TELLTAIL_OTLP_GRPC_PORT`; set `POSTGRES_PASSWORD` and `CLICKHOUSE_PASSWORD`):
+
+```sh
+docker compose -f packaging/scaled/compose.yaml up -d --build
+```
+
+Each node needs `Cluster__Enabled=true`, `Cluster__Redis=<host:port>`, `Storage__Provider=ClickHouse` (+ `Storage__ClickHouse__ConnectionString`) and `Metadata__Provider=Postgres` (+ `Metadata__ConnectionString`); a node refuses to start with the embedded store or SQLite. Alerts and retention run on one node at a time (a Postgres lock; another node takes over within seconds if it stops). Sign-in keys are kept in PostgreSQL, so any node accepts any session. The load balancer must keep a browser on one node (sticky cookie) and allow WebSockets on `/hubs/`. Connect to PostgreSQL directly, not through a transaction-pooling proxy. Give each deployment its own Redis (nodes talk over a fixed channel).

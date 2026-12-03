@@ -256,7 +256,7 @@ public sealed class LiveTailTests
         Assert.All([first, second, third], batch => Assert.Equal(0, batch.Dropped));
     }
 
-    private static HubConnection Hub(TellTailFactory factory, string? cookie) =>
+    internal static HubConnection Hub(TellTailFactory factory, string? cookie) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(factory.Server.BaseAddress, TailHub.Path.TrimStart('/')), options =>
             {
@@ -284,7 +284,7 @@ public sealed class LiveTailTests
             .Build();
 
     /// <summary>Starts a tail (with an optional TQL filter) and waits until it is subscribed (the first, empty batch).</summary>
-    private static async Task<ChannelReader<LiveTailBatch>> TailAsync(HubConnection hub, CancellationToken cancellationToken, string? filter = null)
+    internal static async Task<ChannelReader<LiveTailBatch>> TailAsync(HubConnection hub, CancellationToken cancellationToken, string? filter = null)
     {
         var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", filter, cancellationToken);
         var first = await batches.ReadAsync(cancellationToken).AsTask().WaitAsync(Timeout, cancellationToken);
@@ -313,7 +313,7 @@ public sealed class LiveTailTests
         }
     }
 
-    private static Task<HttpResponseMessage> PostJson(HttpClient client, params string[] messages) =>
+    internal static Task<HttpResponseMessage> PostJson(HttpClient client, params string[] messages) =>
         client.PostAsync(
             "/api/ingest/json",
             new StringContent($"[{string.Join(",", messages.Select(m => $$"""{"message":"{{m}}"}"""))}]", Encoding.UTF8, "application/json"),

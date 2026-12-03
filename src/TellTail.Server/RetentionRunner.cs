@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
 using TellTail.Data.Audit;
@@ -85,17 +86,22 @@ public sealed partial class RetentionRunner(
     private partial void LogFailed(Exception exception);
 }
 
-/// <summary>Runs <see cref="RetentionRunner"/> at startup and every <see cref="RetentionOptions.Interval"/>.</summary>
-public sealed class RetentionJob(RetentionRunner runner, IOptions<StorageOptions> options, TimeProvider time) : BackgroundService
+/// <summary>
+/// Runs <see cref="RetentionRunner"/> at startup and every <see cref="RetentionOptions.Interval"/>; in scaled mode only
+/// on the leader (from when it takes over), and a node that loses leadership stops mid-pass.
+/// </summary>
+public sealed class RetentionJob(RetentionRunner runner, ILeaderElection leadership, IOptions<StorageOptions> options, TimeProvider time) : BackgroundService
 {
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => leadership.RunWhileLeaderAsync(RunTermAsync, stoppingToken);
+
+    private async Task RunTermAsync(CancellationToken cancellationToken)
     {
         var interval = options.Value.Retention.Interval;
         using var timer = new PeriodicTimer(interval > TimeSpan.Zero ? interval : TimeSpan.FromHours(1), time);
         do
         {
-            await runner.RunAsync(stoppingToken);
+            await runner.RunAsync(cancellationToken);
         }
-        while (await timer.WaitForNextTickAsync(stoppingToken));
+        while (await timer.WaitForNextTickAsync(cancellationToken));
     }
 }
