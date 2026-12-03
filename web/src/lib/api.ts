@@ -193,7 +193,6 @@ export const eventsPageQuery = ({ filter, from, to }: { filter: string; from: st
   queryOptions({
     queryKey: ['events', 'page', { filter, from, to }],
     queryFn: () => searchEvents({ filter, from, to }),
-    staleTime: Infinity,
   })
 
 /** An event plus the server's JSON for it: copied as is, since parsing rounds integers beyond 2^53. */

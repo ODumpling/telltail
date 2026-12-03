@@ -353,7 +353,7 @@ function SpanDetails({ span, logs }: { span: Span; logs: TraceLogs }) {
         ) : logs.status === 'error' ? (
           <p className="text-muted-foreground">Logs couldn’t be loaded.</p>
         ) : spanLogs.length === 0 ? (
-          <p className="text-muted-foreground">No logs.</p>
+          <p className="text-muted-foreground">{logs.truncated ? 'No logs among those loaded.' : 'No logs.'}</p>
         ) : (
           <ol className="flex flex-col">
             {spanLogs.slice(0, inlineLogLimit).map((event) => (
