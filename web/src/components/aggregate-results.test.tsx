@@ -132,7 +132,7 @@ describe('Aggregate queries', () => {
 
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('bucket width')
-    expect(within(alert).getByTestId('filter-error-span')).toHaveTextContent('5')
+    expect(screen.getByTestId('filter-error-span')).toHaveTextContent('5')
     const body = JSON.parse(String(fetchMock.mock.calls.find(([url]) => url === '/api/query')![1]?.body))
     expect(Date.parse(body.to) - Date.parse(body.from)).toBe(3_600_000)
   })

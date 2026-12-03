@@ -1,12 +1,15 @@
 /** Built-in event fields the drawer offers as filters, by TQL name (`@Level`, ...). */
 export type FilterBuiltIn = 'Level' | 'Service' | 'Environment' | 'TraceId' | 'SpanId' | 'EventType' | 'MessageTemplate'
 
-/** What a click-to-filter clause compares: a built-in, or an attribute by its key path (`['Customer', 'Tier']`). */
-export type FilterTarget = { builtIn: FilterBuiltIn } | { path: readonly string[] }
+/**
+ * What a click-to-filter clause compares: a built-in, an attribute by its key path (`['Customer', 'Tier']`), or a
+ * resource attribute by its key (`'service.version'`).
+ */
+export type FilterTarget = { builtIn: FilterBuiltIn } | { path: readonly string[] } | { resource: string }
 
 export type FilterMode = 'include' | 'exclude'
 
-// TQL keywords; a path can't start with one (the lexer reads it as the keyword).
+// TQL keywords; a bare path can't start with one (the lexer reads it as the keyword).
 const keywords = new Set(['and', 'or', 'not', 'true', 'false', 'null'])
 
 // Same rule as the TQL lexer (char.IsLetter / IsLetterOrDigit on UTF-16 units): BMP letters, decimal digits, `_`.
@@ -16,14 +19,28 @@ const astral = /[\u{10000}-\u{10FFFF}]/u
 const isName = (key: string) => identifier.test(key) && !astral.test(key)
 
 /**
- * The TQL for a property, or null when TQL can't name it. TQL paths are dotted bare names with no quoting, so a key
- * with a dot, space, dash or leading digit (e.g. OTLP's flat `http.method`) can't be filtered on.
+ * A path segment as TQL (same rule as the server's `TqlNames.Quote`): bare when it's a plain name (and, as the
+ * `first` segment, not a keyword), else backtick-quoted with backticks doubled: `http.method` → `` `http.method` ``.
  */
+export function quoteName(key: string, first = true): string {
+  return isName(key) && !(first && keywords.has(key.toLowerCase())) ? key : `\`${key.replaceAll('`', '``')}\``
+}
+
+// NUL is rejected by TQL; line breaks would vanish in the single-line editor.
+const unwritable = /[\0\n\r]/
+
+/** The TQL for a property, or null when TQL can't name it (an empty key, or one with NUL or a line break). */
 export function propertyName(target: FilterTarget): string | null {
   if ('builtIn' in target) return `@${target.builtIn}`
+  if ('resource' in target) {
+    // Resource keys are flat: the text after `@Resource.` is the key, dots included.
+    const { resource: key } = target
+    if (key === '' || unwritable.test(key)) return null
+    return `@Resource.${key.split('.').every(isName) ? key : quoteName(key)}`
+  }
   const { path } = target
-  if (path.length === 0 || !path.every(isName) || keywords.has(path[0].toLowerCase())) return null
-  return path.join('.')
+  if (path.length === 0 || path.some((key) => key === '' || unwritable.test(key))) return null
+  return path.map((key, i) => quoteName(key, i === 0)).join('.')
 }
 
 /** A TQL literal for a JSON value, or null for objects, arrays and text the filter box can't hold (NUL, line breaks). */
@@ -32,8 +49,7 @@ export function literal(value: unknown): string | null {
   if (typeof value === 'boolean') return String(value)
   // String(n) is plain or e-notation (1e+21, 5e-7), both valid TQL; JSON numbers are always finite.
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null
-  // NUL is rejected by TQL; line breaks would vanish in the single-line filter box.
-  if (typeof value === 'string') return /[\0\n\r]/.test(value) ? null : `'${value.replaceAll("'", "''")}'`
+  if (typeof value === 'string') return unwritable.test(value) ? null : `'${value.replaceAll("'", "''")}'`
   return null
 }
 
@@ -55,12 +71,12 @@ export function appendFilter(filter: string, clause: string): string {
   return hasTopLevelOr(current) ? `(${current}) and ${clause}` : `${current} and ${clause}`
 }
 
-/** True when `or` appears outside parentheses and string literals. */
+/** True when `or` appears outside parentheses, string literals and quoted names. */
 function hasTopLevelOr(filter: string): boolean {
   let depth = 0
   for (let i = 0; i < filter.length; i++) {
     const c = filter[i]
-    if (c === "'" || c === '"') {
+    if (c === "'" || c === '"' || c === '`') {
       // A doubled quote inside a string ends and restarts it, which this skip handles too.
       const end = filter.indexOf(c, i + 1)
       if (end < 0) return false

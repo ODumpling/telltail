@@ -1,0 +1,299 @@
+import type { Completion, CompletionContext, CompletionResult } from '@codemirror/autocomplete'
+import { HighlightStyle, StreamLanguage } from '@codemirror/language'
+import { tags } from '@lezer/highlight'
+import { logLevels, type PropertyCatalog } from '@/lib/api'
+import { literal, propertyName } from '@/lib/property-filter'
+
+/**
+ * TQL for the query editor: a forgiving tokenizer (never throws; the server reports errors), highlighting and
+ * autocomplete. The server's `TqlLexer`/`TqlParser` are the reference; this only has to agree on token boundaries.
+ */
+
+export type TokenType =
+  | 'string'
+  | 'number'
+  | 'name' // property path or contextual word (like, select, has, ...)
+  | 'builtin' // @Level, @Resource.key
+  | 'keyword' // and, or, not
+  | 'atom' // true, false, null
+  | 'operator'
+  | 'open'
+  | 'close'
+  | 'comma'
+  | 'star'
+  | 'error'
+
+export type Token = { type: TokenType; from: number; to: number; text: string }
+
+const keywords = new Set(['and', 'or', 'not'])
+const atoms = new Set(['true', 'false', 'null'])
+const nameStart = /[\p{L}_]/u
+const namePart = /[\p{L}\p{N}_]/u
+
+/** End of a bare or backtick-quoted path segment starting at `pos` (an unterminated quote runs to the end). */
+function segmentEnd(text: string, pos: number): number {
+  if (text[pos] === '`') {
+    let i = pos + 1
+    while (i < text.length) {
+      if (text[i] === '`') {
+        if (text[i + 1] !== '`') return i + 1
+        i++
+      }
+      i++
+    }
+    return text.length
+  }
+  let i = pos + 1
+  while (i < text.length && namePart.test(text[i])) i++
+  return i
+}
+
+const isSegmentStart = (c: string | undefined) => c !== undefined && (c === '`' || nameStart.test(c))
+
+// segment ('.' segment)*, keeping a trailing '.' so `Customer.` can be completed.
+function pathEnd(text: string, pos: number): number {
+  let i = segmentEnd(text, pos)
+  while (text[i] === '.') {
+    i++
+    if (!isSegmentStart(text[i])) break
+    i = segmentEnd(text, i)
+  }
+  return i
+}
+
+function readToken(text: string, pos: number): { type: TokenType; end: number } {
+  const c = text[pos]
+  const two = text.slice(pos, pos + 2)
+  if (c === "'" || c === '"') {
+    let i = pos + 1
+    while (i < text.length) {
+      if (text[i] === c) {
+        if (text[i + 1] !== c) return { type: 'string', end: i + 1 }
+        i++
+      }
+      i++
+    }
+    return { type: 'string', end: text.length }
+  }
+  if (c === '@') return { type: 'builtin', end: isSegmentStart(text[pos + 1]) ? pathEnd(text, pos + 1) : pos + 1 }
+  if (/\d/.test(c) || (c === '.' && /\d/.test(text[pos + 1] ?? ''))) {
+    const match = /^(?:\d*\.?\d+|\d+\.)(?:[eE][+-]?\d+)?[\p{L}\p{N}_.]*/u.exec(text.slice(pos))!
+    return { type: 'number', end: pos + match[0].length }
+  }
+  if (isSegmentStart(c)) {
+    const end = pathEnd(text, pos)
+    const word = text.slice(pos, end).toLowerCase()
+    return { type: keywords.has(word) ? 'keyword' : atoms.has(word) ? 'atom' : 'name', end }
+  }
+  if (['!=', '<>', '<=', '>='].includes(two)) return { type: 'operator', end: pos + 2 }
+  if (c === '=' || c === '<' || c === '>' || c === '-') return { type: 'operator', end: pos + 1 }
+  if (c === '(') return { type: 'open', end: pos + 1 }
+  if (c === ')') return { type: 'close', end: pos + 1 }
+  if (c === ',') return { type: 'comma', end: pos + 1 }
+  if (c === '*') return { type: 'star', end: pos + 1 }
+  return { type: 'error', end: pos + (text.codePointAt(pos)! > 0xffff ? 2 : 1) }
+}
+
+export function tokenize(text: string): Token[] {
+  const tokens: Token[] = []
+  let pos = 0
+  while (pos < text.length) {
+    if (/\s/.test(text[pos])) {
+      pos++
+      continue
+    }
+    const { type, end } = readToken(text, pos)
+    tokens.push({ type, from: pos, to: end, text: text.slice(pos, end) })
+    pos = end
+  }
+  return tokens
+}
+
+/** A path's keys, unquoted: `` Customer.`a.b` `` → `['Customer', 'a.b']`. A trailing '.' adds an empty last key. */
+export function pathKeys(text: string): string[] {
+  const keys: string[] = []
+  let pos = 0
+  while (pos <= text.length) {
+    const end = pos < text.length ? segmentEnd(text, pos) : pos
+    const raw = text.slice(pos, end)
+    keys.push(raw.startsWith('`') ? raw.slice(1, raw.endsWith('`') && raw.length > 1 ? -1 : undefined).replaceAll('``', '`') : raw)
+    if (text[end] !== '.') break
+    pos = end + 1
+  }
+  return keys
+}
+
+const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time'])
+const isOperand = (type: TokenType | null) =>
+  type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
+
+type HighlightState = { prev: TokenType | null; prevWord: string; select: boolean; first: boolean }
+
+/** Highlighting: keywords, contextual words (like, select ... where ... group by), functions, properties, values. */
+export const tqlLanguage = StreamLanguage.define<HighlightState>({
+  name: 'tql',
+  startState: () => ({ prev: null, prevWord: '', select: false, first: true }),
+  copyState: (state) => ({ ...state }),
+  token(stream, state) {
+    if (stream.eatSpace()) return null
+    const text = stream.string
+    const from = stream.pos
+    const { type, end } = readToken(text, from)
+    stream.pos = end
+    const word = text.slice(from, end).toLowerCase()
+    const next = text.slice(end).trimStart()[0]
+    // tql-prefixed: plain names like "builtin" are legacy stream token names with their own tags.
+    let style: string
+    if (type === 'name') {
+      const after = state.prev
+      if ((word === 'like' || word === 'ci_contains') && isOperand(after)) style = 'keyword'
+      else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next)) {
+        style = 'keyword'
+        state.select = true
+      } else if (state.select && (word === 'where' || word === 'group') && isOperand(after)) style = 'keyword'
+      else if (state.select && word === 'by' && state.prevWord === 'group') style = 'keyword'
+      else if (state.select && word === 'distinct' && after === 'open') style = 'keyword'
+      else if (functions.has(word) && next === '(') style = 'function'
+      else style = 'property'
+    } else {
+      style = { builtin: 'builtin', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
+    }
+    state.prev = type
+    state.prevWord = style === 'keyword' ? word : ''
+    state.first = false
+    return `tql-${style}`
+  },
+  tokenTable: {
+    'tql-keyword': tags.keyword,
+    'tql-atom': tags.atom,
+    'tql-string': tags.string,
+    'tql-number': tags.number,
+    'tql-property': tags.propertyName,
+    'tql-builtin': tags.special(tags.propertyName),
+    'tql-function': tags.function(tags.variableName),
+    'tql-operator': tags.operator,
+    'tql-paren': tags.paren,
+    'tql-punctuation': tags.separator,
+    'tql-invalid': tags.invalid,
+  },
+})
+
+export const tqlHighlightStyle = HighlightStyle.define([
+  { tag: tags.keyword, class: 'tql-keyword text-violet-700 dark:text-violet-400' },
+  { tag: tags.atom, class: 'tql-atom text-sky-700 dark:text-sky-400' },
+  { tag: tags.string, class: 'tql-string text-emerald-700 dark:text-emerald-400' },
+  { tag: tags.number, class: 'tql-number text-sky-700 dark:text-sky-400' },
+  { tag: tags.propertyName, class: 'tql-property text-foreground' },
+  { tag: tags.special(tags.propertyName), class: 'tql-builtin text-amber-700 dark:text-amber-400' },
+  { tag: tags.function(tags.variableName), class: 'tql-function text-violet-700 dark:text-violet-400' },
+  { tag: tags.operator, class: 'tql-operator text-muted-foreground' },
+  { tag: tags.invalid, class: 'tql-invalid text-destructive' },
+])
+
+/** Built-ins, as TQL names. */
+export const builtIns = [
+  'Level',
+  'Message',
+  'MessageTemplate',
+  'Timestamp',
+  'Exception',
+  'TraceId',
+  'SpanId',
+  'Service',
+  'Environment',
+  'EventType',
+  'Id',
+] as const
+
+const comparison = new Set(['=', '!=', '<>', '<', '<=', '>', '>='])
+const aggregates = ['count(*)', 'count(', 'sum(', 'avg(', 'min(', 'max(', 'percentile(']
+
+/**
+ * Autocomplete: built-ins, attribute paths and resource keys (quoted where TQL needs it) where a property can go,
+ * their common values after a comparison, and keywords/operators after an operand. `catalog` is read on each call,
+ * so it can arrive after the editor is created.
+ */
+export function tqlCompletions(catalog: () => PropertyCatalog | undefined) {
+  return (context: CompletionContext): CompletionResult | null => {
+    const text = context.state.sliceDoc(0, context.pos)
+    const tokens = tokenize(text)
+    const last = tokens.at(-1)
+    const typing = last && last.to === context.pos && last.type !== 'operator' && last.type !== 'open' && last.type !== 'close' && last.type !== 'comma' && last.type !== 'star' ? last : undefined
+    const before = typing ? tokens.slice(0, -1) : tokens
+    const prev = before.at(-1)
+    const subject = before.at(-2)
+    const from = typing?.from ?? context.pos
+    // Replace the whole token under the cursor, e.g. the closing quote closeBrackets added.
+    const to = typing ? (tokenize(context.state.doc.toString()).find((t) => t.from === from)?.to ?? context.pos) : context.pos
+    const word = typing?.text ?? ''
+    const select = tokens[0]?.text.toLowerCase() === 'select' && tokens.length > 1 && tokens[1].type !== 'operator'
+    const data = catalog()
+
+    // property = |  or  property like |
+    const valueSlot =
+      prev && subject && (subject.type === 'name' || subject.type === 'builtin') &&
+      ((prev.type === 'operator' && comparison.has(prev.text)) || (prev.type === 'name' && /^(like|ci_contains)$/i.test(prev.text)))
+    if (valueSlot) {
+      if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
+      // like / ci_contains take text only.
+      const options = valuesFor(subject, data).filter((o) => prev.type === 'operator' || o.type === 'text')
+      return options.length > 0 ? { from, to, options } : null
+    }
+
+    if (!typing && !context.explicit) return null
+    if (typing?.type === 'string' || typing?.type === 'number') return null
+
+    // After an operand: operators and joins.
+    if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by)$/i.test(prev.text))) {
+      const property = prev.type === 'name' || prev.type === 'builtin'
+      const options: Completion[] = [
+        ...(property ? ['like', 'ci_contains'].map((label) => ({ label, type: 'keyword' })) : []),
+        ...['and', 'or'].map((label) => ({ label, type: 'keyword' })),
+        ...(select ? ['where', 'group by'].map((label) => ({ label, type: 'keyword' })) : []),
+      ]
+      return { from, to, options }
+    }
+
+    // A property (or not/has/aggregate) goes here.
+    const quoted = word.includes('`')
+    const atAggregate = select && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
+    const options: Completion[] = [
+      ...builtIns.map((name) => ({ label: `@${name}`, type: 'constant' })),
+      ...(data?.attributes ?? []).flatMap(({ path, values }) => {
+        const apply = propertyName({ path })
+        return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
+      }),
+      ...(data?.resource ?? []).flatMap(({ key, values }) => {
+        const apply = propertyName({ resource: key })
+        return apply ? [{ label: quoted ? apply : `@Resource.${key}`, apply, type: 'property', detail: sample(values) }] : []
+      }),
+      { label: 'not', type: 'keyword' },
+      { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
+      ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
+      ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
+    ]
+    return { from, to, options }
+  }
+}
+
+function sample(values: readonly unknown[]): string | undefined {
+  const first = values[0]
+  return first === undefined ? undefined : typeof first === 'string' ? first : JSON.stringify(first)
+}
+
+function valuesFor(property: Token, data: PropertyCatalog | undefined): Completion[] {
+  let values: readonly unknown[] = []
+  if (property.type === 'builtin') {
+    const name = property.text.slice(1)
+    const resource = /^resource\./i.exec(name)
+    if (/^level$/i.test(name)) values = logLevels
+    else if (resource) values = data?.resource.find((r) => r.key === pathKeys(name.slice(resource[0].length)).join('.'))?.values ?? []
+  } else {
+    const keys = pathKeys(property.text)
+    values = data?.attributes.find((a) => a.path.length === keys.length && a.path.every((k, i) => k === keys[i]))?.values ?? []
+  }
+  return values.flatMap((value) => {
+    const label = literal(value)
+    return label === null ? [] : [{ label, type: typeof value === 'string' ? 'text' : 'constant' }]
+  })
+}

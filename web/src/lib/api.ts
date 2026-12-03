@@ -251,6 +251,21 @@ export const aggregateQuery = ({ query, range = {} }: { query: string; range?: T
 
 export const logLevels = ['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal'] as const
 
+/** Property names and common values sampled from the newest events (`GET /api/properties`), for autocomplete. */
+export type PropertyCatalog = {
+  sampled: number
+  attributes: { path: string[]; values: (string | number | boolean)[] }[]
+  resource: { key: string; values: string[] }[]
+}
+
+/** The server caches the catalog for a minute; so does the client. */
+export const propertiesQuery = queryOptions({
+  queryKey: ['properties'],
+  queryFn: () => getJson<PropertyCatalog>('/api/properties'),
+  staleTime: 60_000,
+  retry: false,
+})
+
 export type ApiKeyPermission = 'ingest' | 'read'
 
 export type ApiKey = {

@@ -117,7 +117,10 @@ public static class ComparisonOperatorExtensions
 /// <summary>Something compared: a property or a literal.</summary>
 public abstract record Operand(TextSpan Span) : TqlNode(Span);
 
-/// <summary>An event field: a built-in (<c>@Level</c>) or an attribute (<c>Elapsed</c>, <c>Http.Request.Path</c>).</summary>
+/// <summary>
+/// An event field: a built-in (<c>@Level</c>), an attribute (<c>Elapsed</c>, <c>Http.Request.Path</c>,
+/// <c>`http.method`</c>) or a resource attribute (<c>@Resource.service.version</c>).
+/// </summary>
 public abstract record Property(TextSpan Span) : Operand(Span);
 
 public sealed record BuiltInProperty(BuiltIn Field, TextSpan Span) : Property(Span)
@@ -125,10 +128,41 @@ public sealed record BuiltInProperty(BuiltIn Field, TextSpan Span) : Property(Sp
     public override string ToString() => "@" + Field;
 }
 
-/// <summary>An attribute addressed by its key path: <c>a.b.c</c> is key <c>c</c> of object <c>b</c> of attribute <c>a</c>.</summary>
+/// <summary>
+/// An attribute addressed by its key path: <c>a.b.c</c> is key <c>c</c> of object <c>b</c> of attribute <c>a</c>;
+/// <c>`a.b`.c</c> is key <c>c</c> of attribute <c>a.b</c>.
+/// </summary>
 public sealed record AttributeProperty(IReadOnlyList<string> Path, TextSpan Span) : Property(Span)
 {
-    public override string ToString() => string.Join('.', Path);
+    public override string ToString() => string.Join('.', Path.Select((key, i) => TqlNames.Quote(key, first: i == 0)));
+}
+
+/// <summary>
+/// <c>@Resource.key</c>: a resource attribute (e.g. OTLP <c>service.version</c>; the text after <c>@Resource.</c>, dots
+/// included, is the key). Resource values are always text, so only string comparisons and text matches can be true.
+/// </summary>
+public sealed record ResourceProperty(string Key, TextSpan Span) : Property(Span)
+{
+    public override string ToString() =>
+        "@Resource." + (Key.Split('.') is var keys && keys.All(k => TqlNames.Quote(k, first: false) == k) ? Key : TqlNames.Quote(Key));
+}
+
+/// <summary>How property names are written in TQL.</summary>
+public static class TqlNames
+{
+    private static readonly string[] Keywords = ["and", "or", "not", "true", "false", "null"];
+
+    /// <summary>
+    /// A path segment as TQL: bare when it is a plain name (letters, digits, <c>_</c>, not starting with a digit, and,
+    /// as the <paramref name="first"/> segment, not a keyword), else backtick-quoted.
+    /// </summary>
+    public static string Quote(string key, bool first = true)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        var plain = key.Length > 0 && (key[0] == '_' || char.IsLetter(key[0])) && key.All(c => c == '_' || char.IsLetterOrDigit(c))
+            && !(first && Keywords.Contains(key, StringComparer.OrdinalIgnoreCase));
+        return plain ? key : "`" + key.Replace("`", "``", StringComparison.Ordinal) + "`";
+    }
 }
 
 /// <summary>Built-in event fields, mapped to columns rather than attributes. Names are case-insensitive in queries.</summary>
@@ -345,7 +379,7 @@ public sealed record PropertyGroup(Property Property, TextSpan Span) : GroupKey(
     public override ColumnType Type => Property switch
     {
         BuiltInProperty { Field: BuiltIn.EventType } => ColumnType.Number,
-        BuiltInProperty => ColumnType.String,
+        BuiltInProperty or ResourceProperty => ColumnType.String,
         _ => ColumnType.Json,
     };
 

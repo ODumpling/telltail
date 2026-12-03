@@ -5,9 +5,9 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { RefreshCw } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { AggregateResults } from '@/components/aggregate-results'
 import { EventDetails } from '@/components/event-details'
+import { QueryEditor } from '@/components/query-editor'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, type LogEvent } from '@/lib/api'
 import { appendFilter } from '@/lib/property-filter'
@@ -159,16 +159,14 @@ function FilterForm({
       }}
     >
       <div className="flex gap-2">
-        <Input
-          aria-label="Filter"
-          className="font-mono"
+        <QueryEditor
+          label="Filter"
           placeholder="@Level >= 'Warning' and 'timeout', or select count(*) group by time(5m)"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          spellCheck={false}
-          autoComplete="off"
-          aria-invalid={error ? true : undefined}
-          aria-describedby={error ? errorId : undefined}
+          value={filter}
+          onChange={setDraft}
+          onSubmit={onApply}
+          error={error}
+          describedBy={error ? errorId : undefined}
         />
         <Button type="submit">Apply</Button>
       </div>
@@ -177,24 +175,13 @@ function FilterForm({
   )
 }
 
-/** The server's message, plus the filter with the offending part highlighted. */
+/** The server's message; the editor underlines the offending part. */
 function FilterErrorMessage({ id, filter, error }: { id: string; filter: string; error: InvalidFilterError }) {
   const start = Math.min(Math.max(error.position, 0), filter.length)
-  const end = Math.min(start + Math.max(error.length, 0), filter.length)
-
   return (
-    <div id={id} role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm">
-      <p className="text-destructive">
-        {error.message} <span className="text-muted-foreground">(at character {start + 1})</span>
-      </p>
-      <pre aria-hidden className="mt-1 overflow-x-auto font-mono text-xs">
-        {filter.slice(0, start)}
-        <mark data-testid="filter-error-span" className="rounded-sm bg-destructive/20 text-destructive">
-          {filter.slice(start, end) || ' '}
-        </mark>
-        {filter.slice(end)}
-      </pre>
-    </div>
+    <p id={id} role="alert" className="text-sm text-destructive">
+      {error.message} <span className="text-muted-foreground">(at character {start + 1})</span>
+    </p>
   )
 }
 

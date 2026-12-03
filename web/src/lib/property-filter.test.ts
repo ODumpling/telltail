@@ -14,11 +14,18 @@ describe('propertyFilter', () => {
     expect(propertyFilter({ builtIn: 'EventType' }, 3735928559, 'include')).toBe('@EventType = 3735928559')
   })
 
-  it('skips keyword paths case-insensitively, but only in the first segment', () => {
-    expect(propertyFilter({ path: ['True'] }, 1, 'include')).toBeNull()
-    expect(propertyFilter({ path: ['Null'] }, 1, 'include')).toBeNull()
+  it('quotes keyword paths case-insensitively, but only in the first segment', () => {
+    expect(propertyFilter({ path: ['True'] }, 1, 'include')).toBe('`True` = 1')
+    expect(propertyFilter({ path: ['Null'] }, 1, 'include')).toBe('`Null` = 1')
     expect(propertyFilter({ path: ['Request', 'and'] }, 1, 'include')).toBe('Request.and = 1')
   })
+
+  it.each([[{ path: [] }], [{ path: ['a', ''] }], [{ path: ['a\nb'] }], [{ path: ['a\0'] }], [{ resource: '' }], [{ resource: 'a\rb' }]])(
+    'skips names TQL or the editor cannot hold (%j)',
+    (target) => {
+      expect(propertyFilter(target as FilterTarget, 1, 'include')).toBeNull()
+    },
+  )
 
   it.each(['a\0b', 'a\nb', 'a\r\nb'])('skips text the filter box cannot hold (%j)', (text) => {
     expect(propertyFilter({ path: ['Raw'] }, text, 'include')).toBeNull()

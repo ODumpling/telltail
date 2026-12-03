@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import { InvalidFilterError, shouldRetry, type LogEvent } from '@/lib/api'
+import { editorBox, editorText, setEditorText } from '@/test/editor'
 
 function event(overrides: Partial<LogEvent>): LogEvent {
   return {
@@ -113,7 +114,8 @@ describe('Events filter', () => {
 
     renderApp('/events')
     await screen.findByText('Everything')
-    await user.type(screen.getByRole('textbox', { name: 'Filter' }), "@Level = 'Error'{Enter}")
+    setEditorText("@Level = 'Error'")
+    await user.keyboard('{Enter}')
 
     expect(await screen.findByText('Payment failed')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(
@@ -129,7 +131,7 @@ describe('Events filter', () => {
     renderApp('/events?filter=Elapsed%20%3E%20500')
 
     expect(await screen.findByText('No events match this filter.')).toBeInTheDocument()
-    expect(screen.getByRole('textbox', { name: 'Filter' })).toHaveValue('Elapsed > 500')
+    expect(editorText()).toBe('Elapsed > 500')
     expect(fetchMock).toHaveBeenCalledWith('/api/events?limit=500&filter=Elapsed+%3E+500', expect.anything())
   })
 
@@ -163,8 +165,8 @@ describe('Events filter', () => {
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('Expected a comparison for Elapsed')
     expect(alert).toHaveTextContent('(at character 22)')
-    expect(within(alert).getByTestId('filter-error-span')).toHaveTextContent('Elapsed')
-    const input = screen.getByRole('textbox', { name: 'Filter' })
+    expect(screen.getByTestId('filter-error-span')).toHaveTextContent('Elapsed')
+    const input = editorBox()
     expect(input).toHaveAttribute('aria-invalid', 'true')
     expect(input).toHaveAccessibleDescription(/Expected a comparison for Elapsed/)
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
@@ -182,7 +184,7 @@ describe('Events filter', () => {
 
     renderApp('/events?filter=a%20%3D%201')
     await screen.findByText('No events match this filter.')
-    await user.clear(screen.getByRole('textbox', { name: 'Filter' }))
+    setEditorText('')
     await user.click(screen.getByRole('button', { name: 'Apply' }))
 
     await waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith('/api/events?limit=500', expect.anything()))

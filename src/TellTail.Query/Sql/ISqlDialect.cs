@@ -32,6 +32,12 @@ public interface ISqlDialect
     /// </summary>
     string JsonValue(string column, string path, SqlType type);
 
+    /// <summary>
+    /// SQL expression: the text value of <paramref name="key"/> (a placeholder bound to a <see cref="SqlType.String"/>)
+    /// in the text-to-text map <paramref name="column"/>; NULL when the key is missing.
+    /// </summary>
+    string MapValue(string column, string key);
+
     /// <summary>SQL condition: the path is missing from <paramref name="column"/> or holds JSON null.</summary>
     string JsonIsNull(string column, string path);
 

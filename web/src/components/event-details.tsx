@@ -157,8 +157,7 @@ function EventBody({ event, onFilter }: { event: LogEvent; onFilter: OnFilter })
       </Section>
       {Object.keys(event.resource).length > 0 && (
         <Section title="Resource">
-          {/* Resource attributes can't be queried with TQL, so no filter actions. */}
-          <PropertyTree value={event.resource} path={null} onFilter={onFilter} />
+          <PropertyTree value={event.resource} path={null} resource onFilter={onFilter} />
         </Section>
       )}
     </>
@@ -218,15 +217,17 @@ const isBranch = (value: unknown): value is Record<string, unknown> | unknown[] 
 
 /**
  * Nested properties: objects and arrays expand and collapse, scalars show with filter actions. `path` is the key path
- * of `value` for TQL, or null where TQL can't reach (inside arrays, resource attributes).
+ * of `value` for TQL, or null where TQL can't reach (inside arrays); `resource` lists flat resource attributes.
  */
 function PropertyTree({
   value,
   path,
+  resource = false,
   onFilter,
 }: {
   value: Record<string, unknown> | unknown[]
   path: readonly string[] | null
+  resource?: boolean
   onFilter: OnFilter
 }) {
   const array = Array.isArray(value)
@@ -234,6 +235,7 @@ function PropertyTree({
     <ul className="flex flex-col gap-0.5 font-mono text-xs">
       {Object.entries(value).map(([key, child]) => {
         const childPath = path && !array ? [...path, key] : null
+        const target: FilterTarget | null = resource ? { resource: key } : childPath && { path: childPath }
         const label = array ? `[${key}]` : key
         return (
           <li key={key}>
@@ -253,7 +255,7 @@ function PropertyTree({
               <div className="flex items-start gap-2 leading-6">
                 <span className="shrink-0 text-muted-foreground">{label}</span>
                 <ScalarValue value={child} />
-                {childPath && <FilterActions target={{ path: childPath }} value={child} onFilter={onFilter} />}
+                {target && <FilterActions target={target} value={child} onFilter={onFilter} />}
               </div>
             )}
           </li>

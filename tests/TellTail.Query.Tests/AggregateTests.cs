@@ -24,6 +24,9 @@ public sealed class AggregateTests
     [InlineData("select count(*) group by time(24h)", "select count(*) group by time(1d)")]
     [InlineData("select count(*) group by @Level, Http.Status, time(1h)", "select count(*) group by @Level, Http.Status, time(1h)")]
     [InlineData("select count(*) group by time", "select count(*) group by time")] // an attribute called time
+    [InlineData("select avg(`http.duration`), count(distinct @Resource.host.name) where `http.method` = 'GET' group by `http.route`, @Resource.`k8s-pod`",
+        "select avg(`http.duration`), count(distinct @Resource.host.name) where (`http.method` = 'GET') group by `http.route`, @Resource.`k8s-pod`")]
+    [InlineData("select count(`distinct`), count(`*`) group by `time`", "select count(distinct), count(`*`) group by time")]
     public void Parses_to_canonical_text(string tql, string canonical)
     {
         Assert.True(TqlParser.IsAggregate(tql));
@@ -64,7 +67,7 @@ public sealed class AggregateTests
     [Fact]
     public void Columns_are_group_keys_then_aggregates_with_types()
     {
-        var query = TqlParser.ParseAggregate("select count(*), avg(Elapsed) group by time(5m), @Service, @EventType, Http.Status");
+        var query = TqlParser.ParseAggregate("select count(*), avg(Elapsed) group by time(5m), @Service, @EventType, Http.Status, @Resource.host.name");
 
         Assert.Equal(
             [
@@ -72,6 +75,7 @@ public sealed class AggregateTests
                 new ResultColumn("@Service", ColumnType.String, ColumnKind.Group),
                 new ResultColumn("@EventType", ColumnType.Number, ColumnKind.Group),
                 new ResultColumn("Http.Status", ColumnType.Json, ColumnKind.Group),
+                new ResultColumn("@Resource.host.name", ColumnType.String, ColumnKind.Group),
                 new ResultColumn("count(*)", ColumnType.Number, ColumnKind.Aggregate),
                 new ResultColumn("avg(Elapsed)", ColumnType.Number, ColumnKind.Aggregate),
             ],
@@ -118,6 +122,8 @@ public sealed class AggregateTests
     [InlineData("select count(*), count( * )", "count(*) is listed twice", 17, 10)]
     [InlineData("select count(*) group by a b", "Expected a comma or the end", 27, 1)]
     [InlineData("select count(*) where select count(*)", "Expected a comparison for select", 22, 6)]
+    [InlineData("select sum(@Resource.x)", "sum() takes a numeric attribute", 11, 11)]
+    [InlineData("select `count`(*)", "Expected an aggregate", 7, 7)]
     public void Reports_errors_with_their_position(string tql, string message, int start, int length)
     {
         var error = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate(tql));

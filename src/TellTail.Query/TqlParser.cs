@@ -218,7 +218,7 @@ public static partial class TqlParser
                     var distinct = Advance();
                     if (_current.Kind == TokenKind.RightParen)
                     {
-                        argument = new AttributeProperty([distinct.Text], distinct.Span); // an attribute called distinct
+                        argument = new AttributeProperty(distinct.Path!, distinct.Span); // an attribute called distinct
                     }
                     else
                     {
@@ -257,7 +257,7 @@ public static partial class TqlParser
             var property = PropertyOf(token) ?? throw (token.Kind == TokenKind.End
                 ? new TqlException("Query ends too early; expected a property.", token.Span)
                 : Unexpected(function == AggregateFunction.Count ? "Expected *, distinct or a property." : "Expected a property.", token));
-            if (function is not (AggregateFunction.Count or AggregateFunction.CountDistinct) && property is BuiltInProperty)
+            if (function is not (AggregateFunction.Count or AggregateFunction.CountDistinct) && property is not AttributeProperty)
             {
                 var name = function.ToString().ToLowerInvariant();
                 throw new TqlException($"{name}() takes a numeric attribute, such as {name}(Elapsed); {property} isn't one.", token.Span);
@@ -316,7 +316,7 @@ public static partial class TqlParser
 
         private static Property? PropertyOf(Token token) => token.Kind switch
         {
-            TokenKind.Identifier => new AttributeProperty(token.Text.Split('.'), token.Span),
+            TokenKind.Identifier => new AttributeProperty(token.Path!, token.Span),
             TokenKind.BuiltIn => BuiltIn(token),
             _ => null,
         };
@@ -410,10 +410,8 @@ public static partial class TqlParser
                     return inner;
                 case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text.Equals("has", StringComparison.OrdinalIgnoreCase):
                     return ParseHas(token);
-                case TokenKind.Identifier:
-                    return new AttributeProperty(token.Text.Split('.'), token.Span);
-                case TokenKind.BuiltIn:
-                    return BuiltIn(token);
+                case TokenKind.Identifier or TokenKind.BuiltIn:
+                    return PropertyOf(token)!;
                 case TokenKind.String:
                     return new StringLiteral(token.Text, token.Span);
                 case TokenKind.Number:
@@ -437,10 +435,8 @@ public static partial class TqlParser
         {
             var open = Advance();
             var argument = Advance();
-            Property property = argument.Kind switch
+            var property = PropertyOf(argument) ?? argument.Kind switch
             {
-                TokenKind.Identifier => new AttributeProperty(argument.Text.Split('.'), argument.Span),
-                TokenKind.BuiltIn => BuiltIn(argument),
                 TokenKind.End => throw new TqlException("Query ends too early; expected a property inside has().", argument.Span),
                 _ => throw Unexpected("has() takes one property, such as has(@Exception).", argument),
             };
@@ -478,12 +474,27 @@ public static partial class TqlParser
             return new TextMatch(property, op, pattern, span);
         }
 
-        private static BuiltInProperty BuiltIn(Token token) =>
-            Enum.TryParse<BuiltIn>(token.Text, ignoreCase: true, out var field)
-                ? new BuiltInProperty(field, token.Span)
-                : throw new TqlException(
-                    $"Unknown built-in property @{token.Text}; use one of {string.Join(", ", Enum.GetNames<BuiltIn>().Select(n => "@" + n))}.",
+        // @Name, or @Resource.key (the key is the rest of the path, dots included: resource keys are flat).
+        private static Property BuiltIn(Token token)
+        {
+            if (token.Text.Equals("Resource", StringComparison.OrdinalIgnoreCase))
+            {
+                return token.Path is { Count: > 0 } keys
+                    ? new ResourceProperty(string.Join('.', keys), token.Span)
+                    : throw new TqlException("Name a resource attribute, such as @Resource.service.version.", token.Span);
+            }
+
+            if (!Enum.TryParse<BuiltIn>(token.Text, ignoreCase: true, out var field) || !Enum.IsDefined(field))
+            {
+                throw new TqlException(
+                    $"Unknown built-in property @{token.Text}; use one of {string.Join(", ", Enum.GetNames<BuiltIn>().Select(n => "@" + n))} or @Resource.<key>.",
                     token.Span);
+            }
+
+            return token.Path is { Count: > 0 }
+                ? throw new TqlException($"@{field} has no keys; only @Resource.<key> does.", token.Span)
+                : new BuiltInProperty(field, token.Span);
+        }
 
         private static Comparison BindComparison(TqlNode left, Token opToken, TqlNode right)
         {

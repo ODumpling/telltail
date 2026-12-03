@@ -1,0 +1,119 @@
+import { CompletionContext } from '@codemirror/autocomplete'
+import { EditorState } from '@codemirror/state'
+import { describe, expect, it } from 'vitest'
+import type { PropertyCatalog } from '@/lib/api'
+import { pathKeys, tokenize, tqlCompletions } from '@/lib/tql'
+
+const catalog: PropertyCatalog = {
+  sampled: 3,
+  attributes: [
+    { path: ['http.method'], values: ['GET', 'POST'] },
+    { path: ['Customer', 'Tier'], values: ['gold'] },
+    { path: ['Elapsed'], values: [1.5, 20] },
+    { path: ['Retry'], values: [true] },
+    { path: ['not'], values: [] },
+    { path: ['it`s'], values: ["O'Brien"] },
+  ],
+  resource: [{ key: 'service.version', values: ['1.2.3'] }],
+}
+
+/** Completions at `|` in `text`. */
+function complete(text: string, explicit = false) {
+  const pos = text.indexOf('|')
+  const doc = text.replace('|', '')
+  const result = tqlCompletions(() => catalog)(new CompletionContext(EditorState.create({ doc }), pos, explicit))
+  return result && { from: result.from, to: result.to, options: result.options.map((o) => ({ label: o.label, apply: o.apply ?? o.label })) }
+}
+
+const labels = (text: string, explicit = false) => complete(text, explicit)?.options.map((o) => o.label) ?? []
+
+describe('tokenize', () => {
+  it.each([
+    ["`http.method` = 'GET'", ['name:`http.method`', 'operator:=', "string:'GET'"]],
+    ['Customer.`a``b`.c != 1.5e3', ['name:Customer.`a``b`.c', 'operator:!=', 'number:1.5e3']],
+    ["@Resource.`k8s pod` like 'x''y", ['builtin:@Resource.`k8s pod`', 'name:like', "string:'x''y"]],
+    ['not (a <> null) OR b', ['keyword:not', 'open:(', 'name:a', 'operator:<>', 'atom:null', 'close:)', 'keyword:OR', 'name:b']],
+    ['`not` and Customer.', ['name:`not`', 'keyword:and', 'name:Customer.']],
+    ['select count(*) group by time(5m)', ['name:select', 'name:count', 'open:(', 'star:*', 'close:)', 'name:group', 'name:by', 'name:time', 'open:(', 'number:5m', 'close:)']],
+    ['a & `unterminated', ['name:a', 'error:&', 'name:`unterminated']],
+  ])('%s', (text, expected) => {
+    expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
+  })
+})
+
+describe('pathKeys', () => {
+  it.each([
+    ['Customer.Tier', ['Customer', 'Tier']],
+    ['`http.method`', ['http.method']],
+    ['a.`b``c`.d', ['a', 'b`c', 'd']],
+    ['Customer.', ['Customer', '']],
+    ['`unterminated', ['unterminated']],
+  ])('%s', (text, keys) => {
+    expect(pathKeys(text)).toEqual(keys)
+  })
+})
+
+describe('tqlCompletions', () => {
+  it('offers built-ins, quoted property names and resource keys where a property goes', () => {
+    const result = complete('htt|')!
+    expect(result.from).toBe(0)
+    const method = result.options.find((o) => o.label === 'http.method')
+    expect(method?.apply).toBe('`http.method`')
+    expect(result.options).toContainEqual({ label: 'Customer.Tier', apply: 'Customer.Tier' })
+    expect(result.options).toContainEqual({ label: 'not', apply: '`not`' })
+    expect(result.options).toContainEqual({ label: 'it`s', apply: '`it``s`' })
+    expect(result.options).toContainEqual({ label: '@Resource.service.version', apply: '@Resource.service.version' })
+    expect(result.options.map((o) => o.label)).toEqual(expect.arrayContaining(['@Level', '@Message', '@Exception', 'has']))
+  })
+
+  it('labels options in quoted form once a backtick is typed, so they still match', () => {
+    const result = complete("@Level = 'Error' and `http|")!
+    expect(result.from).toBe(21)
+    expect(result.options).toContainEqual({ label: '`http.method`', apply: '`http.method`' })
+  })
+
+  it('completes nested paths from the whole path typed so far', () => {
+    expect(complete('Customer.T|')).toMatchObject({ from: 0, options: expect.arrayContaining([{ label: 'Customer.Tier', apply: 'Customer.Tier' }]) })
+  })
+
+  it('offers common values after a comparison, as TQL literals', () => {
+    expect(labels('`http.method` = |')).toEqual(["'GET'", "'POST'"])
+    expect(labels('Elapsed > |')).toEqual(['1.5', '20'])
+    expect(labels('Retry != |')).toEqual(['true'])
+    expect(labels('`it``s` = |')).toEqual(["'O''Brien'"])
+    expect(labels('@Resource.service.version = |')).toEqual(["'1.2.3'"])
+    expect(labels('@Resource.`service.version` like |')).toEqual(["'1.2.3'"])
+    expect(labels('@level >= |')).toEqual(["'Verbose'", "'Debug'", "'Information'", "'Warning'", "'Error'", "'Fatal'"])
+    expect(labels('Unknown = |')).toEqual([])
+    expect(labels('Elapsed like |')).toEqual([])
+    expect(labels('`http.method` ci_contains |')).toEqual(["'GET'", "'POST'"])
+  })
+
+  it('replaces the whole value being typed, including a closing quote', () => {
+    expect(complete("`http.method` = 'G|'")).toMatchObject({ from: 16, to: 19 })
+  })
+
+  it('offers operators and joins after an operand', () => {
+    expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'and', 'or'])
+    expect(labels("Elapsed > 5 a|")).toEqual(['and', 'or'])
+    expect(labels('select count(*) w|')).toEqual(['and', 'or', 'where', 'group by'])
+  })
+
+  it('offers aggregates in select and time buckets in group by', () => {
+    expect(labels('select c|')).toEqual(expect.arrayContaining(['count(*)', 'percentile(']))
+    expect(labels('select count(*), a|')).toEqual(expect.arrayContaining(['avg(']))
+    expect(labels('select count(*) group by t|')).toEqual(expect.arrayContaining(['time(5m)', 'http.method']))
+    expect(labels('Elapsed > 5 and c|')).not.toContain('count(*)')
+  })
+
+  it('stays quiet until something is typed, unless asked', () => {
+    expect(complete('Elapsed > 5 and |')).toBeNull()
+    expect(labels('Elapsed > 5 and |', true)).toContain('@Level')
+    expect(complete("@Message = 'x|")).toBeNull()
+  })
+
+  it('works before the catalog loads', () => {
+    const result = tqlCompletions(() => undefined)(new CompletionContext(EditorState.create({ doc: '@L' }), 2, false))
+    expect(result?.options.map((o) => o.label)).toContain('@Level')
+  })
+})

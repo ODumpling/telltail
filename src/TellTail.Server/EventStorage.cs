@@ -11,7 +11,7 @@ public static class EventStorage
 {
     /// <summary>
     /// Registers the embedded DuckDB store as <see cref="IEventStore"/>, <see cref="IEventQuery"/>, <see cref="ISpanStore"/>
-    /// and <see cref="ITraceQuery"/>, plus the background jobs that seal hot events and spans into Parquet segments and
+    /// and <see cref="ITraceQuery"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>), plus the background jobs that seal hot events and spans into Parquet segments and
     /// apply retention.
     /// </summary>
     public static IHostApplicationBuilder AddEventStorage(this IHostApplicationBuilder builder)
@@ -24,6 +24,7 @@ public static class EventStorage
         builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<DuckDbEventStore>());
         builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
         builder.Services.TryAddSingleton(TimeProvider.System);
+        builder.Services.AddSingleton<PropertyCatalogCache>();
         builder.Services.AddHostedService<SegmentSealer>();
         builder.Services.AddSingleton<RetentionRunner>();
         builder.Services.AddHostedService<RetentionJob>();
