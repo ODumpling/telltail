@@ -8,8 +8,11 @@ namespace TellTail.Alerts;
 /// </summary>
 public static class DeliveryRetry
 {
-    /// <summary>How long an attempt in progress may go on after cancellation (well within the host's shutdown timeout).</summary>
-    public static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(5);
+    /// <summary>
+    /// How long an attempt in progress may go on after cancellation: past the default webhook timeout (10 s), so a
+    /// webhook answers as usual, and within the host's shutdown timeout (30 s), leaving time to save the outcome.
+    /// </summary>
+    public static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(15);
 
     /// <param name="attempt">Returns null when delivered, else the error and whether it is worth retrying.</param>
     /// <param name="onFailure">Called with the attempt number and error of each failed attempt (logging).</param>

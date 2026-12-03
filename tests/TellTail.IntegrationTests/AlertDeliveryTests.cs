@@ -83,18 +83,18 @@ public sealed class AlertDeliveryTests
     public async Task A_webhook_that_answers_after_the_scheduler_stops_counts_as_delivered()
     {
         await using var receiver = await WebhookReceiver.StartAsync();
-        await using var server = TellTailFactory.With(Settings());
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(Settings()) { ["Alerts:Webhook:Timeout"] = "00:00:10" });
         var client = server.CreateAuthenticatedClient();
         var hook = await AlertTests.CreateChannel(client, "Hook", "webhook", receiver.Url + "/hook");
         var id = await CreateRule(client, hook);
         await Errors(client, 4, T0.AddSeconds(-10));
 
-        // The receiver has the notification when the stop comes, and answers a moment later.
+        // The receiver has the notification when the stop comes, and answers 6 s later (within the default webhook timeout).
         using var stop = new CancellationTokenSource();
         receiver.OnDelivery = async _ =>
         {
             await stop.CancelAsync();
-            await Task.Delay(300, Ct);
+            await Task.Delay(TimeSpan.FromSeconds(6), Ct);
             return null;
         };
         var runner = server.Services.GetRequiredService<AlertRunner>();
