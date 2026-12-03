@@ -8,6 +8,7 @@ import {
   eventsPageQuery,
   isTraceId,
   NotFoundError,
+  queryErrorMessage,
   traceQuery,
   type LogEvent,
   type Span,
@@ -50,7 +51,8 @@ export function TracePage({ traceId }: { traceId: string }) {
         logsLink
       />
     )
-  if (error) return <Message title="Couldn’t load the trace" text="Check that the server is running, then reload." alert />
+  if (error)
+    return <Message title="Couldn’t load the trace" text={queryErrorMessage(error, 'Check that the server is running, then reload.')} alert />
   if (isPending) return <p className="p-6 text-sm text-muted-foreground">Loading trace…</p>
 
   return <TraceView spans={data.spans} traceId={data.traceId} truncated={data.truncated} />
@@ -93,6 +95,7 @@ type TraceLogs = {
   traceId: string
   window: { from: string; to: string }
   status: 'pending' | 'error' | 'success'
+  error: Error | null
   bySpan: Map<string, LogEvent[]>
   total: number
   /** More logs matched than were loaded. */
@@ -101,9 +104,9 @@ type TraceLogs = {
 
 function useTraceLogs(traceId: string, waterfall: Waterfall): TraceLogs {
   const window = useMemo(() => logsWindow(waterfall), [waterfall])
-  const { data, status } = useQuery(eventsPageQuery({ filter: logsFilter(traceId), ...window }))
+  const { data, status, error } = useQuery(eventsPageQuery({ filter: logsFilter(traceId), ...window }))
   const bySpan = useMemo(() => logsBySpan(data?.events ?? []), [data])
-  return { traceId, window, status, bySpan, total: data?.events.length ?? 0, truncated: !!data?.next }
+  return { traceId, window, status, error, bySpan, total: data?.events.length ?? 0, truncated: !!data?.next }
 }
 
 /** Events, filtered to the trace's (or one span's) logs over the trace's time window; `event` opens one. */
@@ -149,7 +152,7 @@ function TraceView({ spans, traceId, truncated }: { spans: Span[]; traceId: stri
         </dl>
         {logs.status === 'error' && (
           <p role="alert" className="mt-2 text-sm text-destructive">
-            Couldn’t load this trace’s logs.
+            {queryErrorMessage(logs.error, 'Couldn’t load this trace’s logs.')}
           </p>
         )}
         {logs.truncated && (

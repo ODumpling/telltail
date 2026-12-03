@@ -9,7 +9,7 @@ import { EventDetails } from '@/components/event-details'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
 import { TimeRangePicker } from '@/components/time-range-picker'
-import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, type LogEvent } from '@/lib/api'
+import { aggregateQuery, eventsInfiniteQuery, InvalidFilterError, isAggregateQuery, queryErrorMessage, type LogEvent } from '@/lib/api'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { appendFilter } from '@/lib/property-filter'
 import type { TimeRange } from '@/lib/time-range'
@@ -140,7 +140,7 @@ export function EventsPage() {
               <p className="text-sm text-muted-foreground">Running query…</p>
             ) : filterError ? null : results.isError ? (
               <p role="alert" className="text-sm text-destructive">
-                Couldn’t run the query. Check that the server is running, then refresh.
+                {queryErrorMessage(results.error, 'Couldn’t run the query. Check that the server is running, then refresh.')}
               </p>
             ) : (
               <AggregateResults result={results.data} />
@@ -149,7 +149,7 @@ export function EventsPage() {
             <p className="text-sm text-muted-foreground">Loading events…</p>
           ) : filterError ? null : isError && events.length === 0 ? (
             <p role="alert" className="text-sm text-destructive">
-              Couldn’t load events. Check that the server is running, then refresh.
+              {queryErrorMessage(error, 'Couldn’t load events. Check that the server is running, then refresh.')}
             </p>
           ) : events.length === 0 ? (
             <p className="text-sm text-muted-foreground">
@@ -170,7 +170,7 @@ export function EventsPage() {
               events={events}
               hasNextPage={hasNextPage && !live}
               isFetchingNextPage={isFetchingNextPage}
-              nextPageFailed={isError && !live}
+              nextPageError={!live ? error : null}
               fetchNextPage={() => void fetchNextPage()}
               openId={openId}
               onOpen={openEvent}
@@ -295,7 +295,7 @@ function EventList({
   events,
   hasNextPage,
   isFetchingNextPage,
-  nextPageFailed,
+  nextPageError,
   fetchNextPage,
   openId,
   onOpen,
@@ -303,12 +303,13 @@ function EventList({
   events: LogEvent[]
   hasNextPage: boolean
   isFetchingNextPage: boolean
-  nextPageFailed: boolean
+  nextPageError: Error | null
   fetchNextPage: () => void
   openId: string | undefined
   onOpen: (id: string) => void
 }) {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const nextPageFailed = nextPageError !== null
   const footer = hasNextPage || nextPageFailed
   // The virtualizer's methods aren't memoizable; fine here, the app doesn't use the React Compiler.
   // oxlint-disable-next-line react/incompatible-library
@@ -369,11 +370,14 @@ function EventList({
               />
             ) : (
               <div key="footer" role="row" style={style} className="absolute inset-x-0 top-0 flex items-center px-3">
-                <div role="cell" className="text-muted-foreground">
+                <div role="cell" className="min-w-0 text-muted-foreground">
                   {nextPageFailed ? (
-                    <span className="text-destructive">
-                      Couldn’t load more events.{' '}
-                      <Button variant="link" size="sm" className="h-auto p-0" onClick={fetchNextPage}>
+                    // One line (the row is fixed height): the message truncates, the retry stays visible.
+                    <span className="flex items-center gap-1 text-destructive">
+                      <span className="truncate" title={queryErrorMessage(nextPageError, 'Couldn’t load more events.')}>
+                        {queryErrorMessage(nextPageError, 'Couldn’t load more events.')}
+                      </span>
+                      <Button variant="link" size="sm" className="h-auto shrink-0 p-0" onClick={fetchNextPage}>
                         Try again
                       </Button>
                     </span>

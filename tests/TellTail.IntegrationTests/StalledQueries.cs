@@ -1,0 +1,63 @@
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
+using TellTail.Core.Traces;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Stands in for a slow query: while <see cref="Stalled"/>, each read waits until its token is cancelled (a timeout, a
+/// client that went away), then runs on the real store with that cancelled token, which must refuse it. Counts the
+/// cancellations it saw.
+/// </summary>
+public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEventQuery, ITraceQuery
+{
+    private int _cancelled;
+
+    public bool Stalled { get; set; } = true;
+
+    public int Cancelled => Volatile.Read(ref _cancelled);
+
+    /// <summary>
+    /// Puts a <see cref="StalledQueries"/> in front of the store's <see cref="IEventQuery"/> and
+    /// <see cref="ITraceQuery"/>; resolve it as <see cref="StalledQueries"/>.
+    /// </summary>
+    public static void Register(IServiceCollection services)
+    {
+        services.AddSingleton(sp => new StalledQueries(
+            (IEventQuery)sp.GetRequiredService<IEventStore>(), (ITraceQuery)sp.GetRequiredService<ISpanStore>()));
+        services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<StalledQueries>());
+        services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<StalledQueries>());
+    }
+
+    public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => events.SearchAsync(search, ct), cancellationToken);
+
+    public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => events.AggregateAsync(aggregation, ct), cancellationToken);
+
+    public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => events.ListPropertiesAsync(sampleSize, ct), cancellationToken);
+
+    public Task<IReadOnlyList<Span>> GetTraceAsync(string traceId, int limit = ITraceQuery.MaxSpans, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => traces.GetTraceAsync(traceId, limit, ct), cancellationToken);
+
+    public Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => traces.ListTracesAsync(search, ct), cancellationToken);
+
+    private async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> query, CancellationToken cancellationToken)
+    {
+        if (Stalled)
+        {
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref _cancelled);
+            }
+        }
+
+        return await query(cancellationToken);
+    }
+}

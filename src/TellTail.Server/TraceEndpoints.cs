@@ -1,4 +1,6 @@
 using System.Buffers;
+using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
 using TellTail.Core.Traces;
 using TellTail.Query;
 
@@ -10,8 +12,8 @@ public static class TraceEndpoints
 
     public static RouteGroupBuilder MapTraceEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy);
-        api.MapGet("/traces/{traceId}", GetTrace).WithName("GetTrace").RequireAuthorization(UserAuthentication.ReadPolicy);
+        api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/traces/{traceId}", GetTrace).WithName("GetTrace").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         return api;
     }
 
@@ -23,8 +25,13 @@ public static class TraceEndpoints
     /// </summary>
     private static async Task<IResult> List(
         ITraceQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? sort,
-        CancellationToken cancellationToken)
+        IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
+        if (limits.Value.CheckRange(from, to, time) is { } tooWide)
+        {
+            return tooWide;
+        }
+
         if (!Enum.TryParse<TraceSort>(sort ?? nameof(TraceSort.Start), ignoreCase: true, out var order) || !Enum.IsDefined(order))
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["sort"] = ["Sort by start or duration."] });
@@ -46,7 +53,7 @@ public static class TraceEndpoints
             }
         }
 
-        var search = new TraceSearch { Limit = Math.Clamp(limit ?? TraceSearch.DefaultLimit, 1, TraceSearch.MaxLimit), From = from, To = to, Filter = predicate, Sort = order };
+        var search = new TraceSearch { Limit = limits.Value.CapRows(Math.Clamp(limit ?? TraceSearch.DefaultLimit, 1, TraceSearch.MaxLimit)), From = from, To = to, Filter = predicate, Sort = order };
         // One extra trace tells whether there are more.
         var traces = await query.ListTracesAsync(search with { Limit = search.Limit + 1 }, cancellationToken);
         var truncated = traces.Count > search.Limit;
@@ -55,10 +62,10 @@ public static class TraceEndpoints
 
     /// <summary>
     /// One trace's spans (hot and sealed), ordered by start time. <c>truncated</c> is true when the trace has more
-    /// than <see cref="ITraceQuery.MaxSpans"/> spans (the earliest are returned). 400 if the id isn't 32 hex digits,
-    /// 404 if no span of the trace is stored.
+    /// than <see cref="ITraceQuery.MaxSpans"/> (and <c>Query:MaxRows</c>) spans (the earliest are returned). 400 if the
+    /// id isn't 32 hex digits, 404 if no span of the trace is stored.
     /// </summary>
-    private static async Task<IResult> GetTrace(string traceId, ITraceQuery query, CancellationToken cancellationToken)
+    private static async Task<IResult> GetTrace(string traceId, ITraceQuery query, IOptions<QueryLimitOptions> limits, CancellationToken cancellationToken)
     {
         if (traceId.Length != 32 || traceId.AsSpan().ContainsAnyExcept(HexDigits))
         {
@@ -67,12 +74,13 @@ public static class TraceEndpoints
         }
 
         traceId = traceId.ToLowerInvariant();
+        var max = limits.Value.CapRows(ITraceQuery.MaxSpans);
         // One extra span tells whether there are more.
-        var spans = await query.GetTraceAsync(traceId, ITraceQuery.MaxSpans + 1, cancellationToken);
-        var truncated = spans.Count > ITraceQuery.MaxSpans;
+        var spans = await query.GetTraceAsync(traceId, max + 1, cancellationToken);
+        var truncated = spans.Count > max;
         return spans.Count == 0
             ? TypedResults.NotFound()
-            : TypedResults.Ok(new TraceDto(traceId, truncated ? spans.Take(ITraceQuery.MaxSpans).ToList() : spans, truncated));
+            : TypedResults.Ok(new TraceDto(traceId, truncated ? spans.Take(max).ToList() : spans, truncated));
     }
 
     public sealed record TraceListDto(IReadOnlyList<TraceSummary> Traces, bool Truncated);

@@ -18,6 +18,7 @@ namespace TellTail.Storage.ClickHouse;
 /// Event and span store on ClickHouse: <c>events</c> and <c>spans</c> tables (MergeTree, daily partitions; see
 /// <see cref="ClickHouseSchema"/>). Each batch is one bulk RowBinary insert per table; searches are newest-first keyset
 /// queries; retention sets each table's TTL and drops whole expired days.
+/// A cancelled search, aggregate or trace query is killed on the server (<see cref="KillOnCancel"/>).
 /// </summary>
 public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
 {
@@ -96,7 +97,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             + $" ORDER BY timestamp DESC, {IdOrder} DESC LIMIT {{limit:UInt32}}";
 
         var results = new List<LogEvent>(search.Limit);
-        using var reader = await _client.ExecuteReaderAsync(sql, parameters, null, cancellationToken);
+        using var kill = KillOnCancel(_client, cancellationToken, out var query);
+        using var reader = await _client.ExecuteReaderAsync(sql, parameters, query, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             results.Add(new LogEvent
@@ -132,7 +134,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
         var columns = aggregation.Query.Columns;
         var rows = new List<object?[]>();
-        using var reader = await _client.ExecuteReaderAsync(statement.Sql, parameters, null, cancellationToken);
+        using var kill = KillOnCancel(_client, cancellationToken, out var query);
+        using var reader = await _client.ExecuteReaderAsync(statement.Sql, parameters, query, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             if (rows.Count == aggregation.Limit)
@@ -274,6 +277,34 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     }
 
     public void Dispose() => _client.Dispose();
+
+    /// <summary>
+    /// Gives a read its own query id (<paramref name="options"/>). If <paramref name="cancellationToken"/> cancels
+    /// before the returned registration is disposed, the server is told to stop the query: dropping the HTTP request
+    /// alone leaves it running.
+    /// </summary>
+    internal static CancellationTokenRegistration KillOnCancel(ClickHouseClient client, CancellationToken cancellationToken, out QueryOptions options)
+    {
+        var id = Guid.NewGuid().ToString();
+        options = new QueryOptions { QueryId = id };
+        return cancellationToken.Register(() => _ = KillAsync(client, id));
+    }
+
+    private static async Task KillAsync(ClickHouseClient client, string queryId)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var parameters = new ClickHouseParameterCollection();
+            parameters.AddParameter("id", queryId);
+            // Outside any session: a session busy with the query would refuse the kill.
+            await client.ExecuteNonQueryAsync("KILL QUERY WHERE query_id = {id:String} ASYNC", parameters, new QueryOptions { UseSession = false }, timeout.Token);
+        }
+        catch (Exception)
+        {
+            // Best effort: the query may have just finished, or the server is unreachable.
+        }
+    }
 
     // One INSERT for the whole batch. A batch may span any number of days (e.g. a backfill), so no partition cap.
     private static InsertOptions InsertOptionsFor(int rows) => new()

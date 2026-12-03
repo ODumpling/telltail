@@ -4,7 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { Check, Copy, Minus, Plus, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { eventQuery, isTraceId, NotFoundError, type LogEvent } from '@/lib/api'
+import { eventQuery, isTraceId, NotFoundError, queryErrorMessage, type LogEvent } from '@/lib/api'
 import { propertyFilter, type FilterTarget } from '@/lib/property-filter'
 
 /** Adds a TQL clause (`name = value` or `name != value`) to the current filter. */
@@ -90,7 +90,7 @@ export function EventDetails({
         <p className="mt-2 text-muted-foreground">This event isn’t stored. Retention may have removed it.</p>
       ) : error ? (
         <p role="alert" className="mt-2 text-destructive">
-          Couldn’t load this event. Check that the server is running, then try again.
+          {queryErrorMessage(error, 'Couldn’t load this event. Check that the server is running, then try again.')}
         </p>
       ) : (
         <p className="mt-2 text-muted-foreground">Loading event…</p>

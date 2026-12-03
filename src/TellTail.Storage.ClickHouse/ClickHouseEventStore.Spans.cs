@@ -72,7 +72,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             """;
 
         var spans = new List<Span>();
-        using var reader = await _client.ExecuteReaderAsync(sql, parameters, null, cancellationToken);
+        using var kill = KillOnCancel(_client, cancellationToken, out var query);
+        using var reader = await _client.ExecuteReaderAsync(sql, parameters, query, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             spans.Add(new Span
@@ -141,7 +142,8 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             """;
 
         var traces = new List<TraceSummary>();
-        using var reader = await _client.ExecuteReaderAsync(sql, parameters, null, cancellationToken);
+        using var kill = KillOnCancel(_client, cancellationToken, out var query);
+        using var reader = await _client.ExecuteReaderAsync(sql, parameters, query, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);

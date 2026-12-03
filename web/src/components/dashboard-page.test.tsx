@@ -126,6 +126,18 @@ describe('Dashboard', () => {
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
   })
 
+  it('shows a panel’s timeout with the server’s reason', async () => {
+    stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels: dashboard().panels.slice(2, 3) })),
+      'POST /api/query': () => Response.json({ title: 'Query timed out', detail: 'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.', code: 'query_timeout' }, { status: 503 }),
+    })
+
+    renderApp('/dashboards/7')
+
+    const panel = await screen.findByRole('region', { name: 'Latency' })
+    expect(await within(panel).findByRole('alert')).toHaveTextContent('The query ran longer than 30 seconds and was stopped.')
+  })
+
   it('opens a panel’s query in Events with the dashboard’s time range', async () => {
     const actor = userEvent.setup()
     stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })

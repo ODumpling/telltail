@@ -20,6 +20,7 @@ import {
   NotFoundError,
   panelColumns,
   panelMaxHeight,
+  queryErrorMessage,
   refreshIntervals,
   updateDashboard,
   type AggregateQueryResult,
@@ -180,7 +181,7 @@ function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: 
           <p className="text-sm text-muted-foreground">Running query…</p>
         ) : error ? (
           <p role="alert" className="text-sm text-destructive">
-            {error instanceof InvalidFilterError ? error.message : 'Couldn’t run the query. Try Refresh.'}
+            {error instanceof InvalidFilterError ? error.message : queryErrorMessage(error, 'Couldn’t run the query. Try Refresh.')}
           </p>
         ) : (
           <PanelResult panel={panel} result={data} chartHeight={height} />

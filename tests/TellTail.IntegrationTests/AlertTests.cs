@@ -301,6 +301,24 @@ public sealed class AlertTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_query_past_the_alert_timeout_is_stopped_and_recorded_as_an_error()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>(Settings()) { ["Query:AlertTimeout"] = "00:00:00.2", ["Query:Timeout"] = "00:10:00" },
+            StalledQueries.Register);
+        var client = server.CreateAuthenticatedClient();
+        var created = await client.PostAsJsonAsync("/api/alerts", Rule(threshold: 0, channels: []), Ct);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+
+        Assert.True(await server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(id, T0, Ct));
+
+        Assert.Equal(1, server.Services.GetRequiredService<StalledQueries>().Cancelled);
+        var state = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.Equal("ok", state.GetProperty("status").GetString());
+        Assert.Equal("The query ran longer than 200 ms and was stopped.", state.GetProperty("lastError").GetString());
+    }
+
+    [Fact]
     public async Task Viewers_read_rules_and_channels_without_their_secrets()
     {
         var signed = await CreateChannel(_client, "Signed", "webhook", _receiver.Url + "/hook?token=url-secret", secret: "s3cret");

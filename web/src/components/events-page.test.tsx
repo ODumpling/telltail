@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
-import { InvalidFilterError, shouldRetry, type LogEvent } from '@/lib/api'
+import { InvalidFilterError, QueryLimitError, shouldRetry, type LogEvent } from '@/lib/api'
 import { editorBox, editorText, setEditorText } from '@/test/editor'
 
 function event(overrides: Partial<LogEvent>): LogEvent {
@@ -76,6 +76,27 @@ describe('Events page', () => {
     renderApp('/events')
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t load events')
+  })
+
+  it('shows the server’s reason when a search or query hits a limit', async () => {
+    stubApi({
+      '/api/version': version,
+      '/api/events': () => Response.json({ title: 'Query timed out', detail: 'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.', code: 'query_timeout' }, { status: 503 }),
+      '/api/query': () =>
+        Response.json(
+          { title: 'Time range too large', detail: 'Queries can cover at most 7 days. Pick a shorter time range.', code: 'range_too_large' },
+          { status: 400 },
+        ),
+    })
+
+    const { unmount } = renderApp('/events')
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.',
+    )
+    unmount()
+
+    renderApp('/events?filter=select%20count(*)')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Queries can cover at most 7 days. Pick a shorter time range.')
   })
 
   it('keeps the spacing inside messages', async () => {
@@ -174,6 +195,7 @@ describe('Events filter', () => {
 
   it('does not retry a rejected filter, but retries other failures', () => {
     expect(shouldRetry(0, new InvalidFilterError('bad', 0, 1))).toBe(false)
+    expect(shouldRetry(0, new QueryLimitError('too slow', 'query_timeout'))).toBe(false)
     expect(shouldRetry(0, new Error('500'))).toBe(true)
     expect(shouldRetry(3, new Error('500'))).toBe(false)
   })

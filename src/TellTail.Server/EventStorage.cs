@@ -20,6 +20,7 @@ public static class EventStorage
     public static IHostApplicationBuilder AddEventStorage(this IHostApplicationBuilder builder)
     {
         builder.AddStorageOptions();
+        builder.AddQueryLimits();
         var provider = builder.Configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.Provider)}"] ?? StorageOptions.EmbeddedProvider;
         if (provider.Equals(StorageOptions.ClickHouseProvider, StringComparison.OrdinalIgnoreCase))
         {

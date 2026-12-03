@@ -121,11 +121,15 @@ public abstract class StorageBackend : IAsyncLifetime
     /// </summary>
     public abstract Task CheckpointAsync(TellTailFactory server);
 
-    /// <summary>A server on a new, empty store.</summary>
-    public Dataset New(IReadOnlyDictionary<string, string>? settings = null)
+    /// <summary>A server on a new, empty store, with optional settings and service overrides.</summary>
+    public Dataset New(IReadOnlyDictionary<string, string>? settings = null, Action<IServiceCollection>? services = null)
     {
         var committed = new CommittedEvents();
-        var server = CreateServer(settings ?? new Dictionary<string, string>(), s => s.AddSingleton<ICommittedEventsListener>(committed));
+        var server = CreateServer(settings ?? new Dictionary<string, string>(), s =>
+        {
+            s.AddSingleton<ICommittedEventsListener>(committed);
+            services?.Invoke(s);
+        });
         return new Dataset(Track(server), committed);
     }
 
