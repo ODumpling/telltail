@@ -19,4 +19,10 @@ public sealed record EventSearch
         get;
         init => field = Math.Clamp(value, 1, MaxLimit);
     } = DefaultLimit;
+
+    /// <summary>Only events at or after this time.</summary>
+    public DateTimeOffset? From { get; init; }
+
+    /// <summary>Only events before this time.</summary>
+    public DateTimeOffset? To { get; init; }
 }

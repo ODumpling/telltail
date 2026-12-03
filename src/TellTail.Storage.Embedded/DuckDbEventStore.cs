@@ -6,13 +6,14 @@ using TellTail.Core.Events;
 namespace TellTail.Storage.Embedded;
 
 /// <summary>
-/// Embedded event store: the DuckDB hot table in <c>&lt;data&gt;/hot.duckdb</c>.
+/// Embedded event store: the DuckDB hot table in <c>&lt;data&gt;/hot.duckdb</c> plus sealed Parquet
+/// segments under <c>&lt;data&gt;/segments/events</c> (see <see cref="SealAsync"/>).
 /// </summary>
 /// <remarks>
 /// Each operation opens its own connection; DuckDB.NET shares one database instance per file path.
 /// A keep-alive connection held for the store's lifetime keeps that instance open between operations.
 /// </remarks>
-public sealed class DuckDbEventStore : IEventStore, IEventQuery, IDisposable
+public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDisposable
 {
     public const string FileName = "hot.duckdb";
 
@@ -75,19 +76,27 @@ public sealed class DuckDbEventStore : IEventStore, IEventQuery, IDisposable
         DROP TABLE events_staging;
         """;
 
+    private readonly string _dataPath;
     private readonly string _connectionString;
     private readonly DuckDBConnection _keepAlive;
+    private long _hotRows;
     private bool _disposed;
 
-    private DuckDbEventStore(string connectionString, DuckDBConnection keepAlive)
+    private DuckDbEventStore(string dataPath, string connectionString, DuckDBConnection keepAlive, long hotRows)
     {
+        _dataPath = dataPath;
         _connectionString = connectionString;
         _keepAlive = keepAlive;
+        _hotRows = hotRows;
     }
+
+    /// <summary>Approximate number of events in the hot table (not yet sealed).</summary>
+    public long HotRowCount => Interlocked.Read(ref _hotRows);
 
     /// <summary>Opens (creating if needed) the hot database in <paramref name="dataPath"/>.</summary>
     public static DuckDbEventStore Open(string dataPath)
     {
+        dataPath = Path.GetFullPath(dataPath);
         Directory.CreateDirectory(dataPath);
         var connectionString = new DuckDBConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ConnectionString;
 
@@ -96,16 +105,20 @@ public sealed class DuckDbEventStore : IEventStore, IEventQuery, IDisposable
         {
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
-            command.CommandText = Schema;
+            command.CommandText = Schema + CatalogSchema;
             command.ExecuteNonQuery();
+
+            RemoveUncommittedSegmentFiles(keepAlive, dataPath);
+
+            command.CommandText = "SELECT count(*) FROM events";
+            var hotRows = Convert.ToInt64(command.ExecuteScalar());
+            return new DuckDbEventStore(dataPath, connectionString, keepAlive, hotRows);
         }
         catch
         {
             keepAlive.Dispose();
             throw;
         }
-
-        return new DuckDbEventStore(connectionString, keepAlive);
     }
 
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
@@ -148,14 +161,33 @@ public sealed class DuckDbEventStore : IEventStore, IEventQuery, IDisposable
 
         await ExecuteAsync(connection, MoveStaged, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        Interlocked.Add(ref _hotRows, events.Count);
     }
 
+    /// <summary>
+    /// Newest-first search over the hot table and every cataloged segment overlapping the time range.
+    /// </summary>
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
+
+        // One snapshot for catalog + hot: a seal committing in between can't hide or double rows.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        var segments = await ListSegmentPathsAsync(connection, search.From, search.To, cancellationToken);
+
+        var filter = TimeFilter(search.From, search.To);
+        var sql = $"SELECT {Columns} FROM events{filter}";
+        if (segments.Count > 0)
+        {
+            var files = string.Join(", ", segments.Select(p => Literal(FullPath(p))));
+            sql += $" UNION ALL SELECT {Columns} FROM read_parquet([{files}]){filter}";
+        }
+
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT {Columns} FROM events ORDER BY timestamp DESC, id DESC LIMIT $limit";
+        command.CommandText = $"SELECT * FROM ({sql}) ORDER BY timestamp DESC, id DESC LIMIT $limit";
         command.Parameters.Add(new DuckDBParameter("limit", search.Limit));
+        AddTimeParameters(command, search.From, search.To);
 
         var results = new List<LogEvent>(search.Limit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -193,6 +225,7 @@ public sealed class DuckDbEventStore : IEventStore, IEventQuery, IDisposable
 
         _disposed = true;
         _keepAlive.Dispose();
+        _sealLock.Dispose();
     }
 
     private async Task<DuckDBConnection> OpenConnectionAsync(CancellationToken cancellationToken)

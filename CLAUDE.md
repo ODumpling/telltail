@@ -7,7 +7,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - `src/TellTail.Server` — ASP.NET Core host: minimal APIs (`/api/*`), health (`/health/live`, `/health/ready`), serves SPA from `wwwroot` with client-route fallback
 - `src/TellTail.Core` — domain types and abstractions (no ASP.NET deps): `LogEvent`, `IEventStore`, `IEventQuery`, `StorageOptions`
 - `src/TellTail.Ingest` — format parsers/normalizers → `LogEvent` (generic JSON: `POST /api/ingest/json`)
-- `src/TellTail.Storage.Embedded` — DuckDB hot table `<data>/hot.duckdb` (`DuckDB.NET.Data.Full`)
+- `src/TellTail.Storage.Embedded` — DuckDB hot table `<data>/hot.duckdb` (`DuckDB.NET.Data.Full`); sealed into zstd Parquet `<data>/segments/events/yyyy/MM/dd/seg-<uuidv7>.parquet`, cataloged in hot.duckdb `segments` table (catalog insert + hot delete = one transaction; uncataloged files deleted on open). Background seal: `SegmentSealer` in Server
 - `src/TellTail.Data` — EF Core metadata store (API keys, ...). Provider-neutral `MetadataDbContext`; each provider derives its own context with its own migration set (`SqliteMetadataDbContext` → `<data>/telltail.db`, `Migrations/Sqlite`). Migrated on startup
 - `src/TellTail.ServiceDefaults` — OpenTelemetry, health checks, resilience
 - `src/TellTail.AppHost` — Aspire dev orchestration (server + Vite dev server)
@@ -27,7 +27,8 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 
 ## Config
 
-- `Storage:DataPath` — data folder (default `data`, relative to content root). Tests use a temp dir via `TellTailFactory`.
+- `Storage:DataPath` — data folder (default `data`, relative to content root). Tests use a temp dir via `TellTailFactory` (`WithDataPath(path, settings, requireApiKey)` for restarts/overrides).
+- `Storage:Seal:Interval` (default `00:15:00`) / `Storage:Seal:MaxRows` (default `1000000`) — seal triggers; set low to force seals.
 - `Ingest:RequireApiKey` — default `true`: ingest needs a key with ingest permission (`Authorization: Bearer <key>` or the compat header, `ApiKeyAuthentication.CompatHeader`) else 401. `false` in `appsettings.Development.json` and `TellTailFactory`; a key that is sent is always checked. Keys: `/api/apikeys` (create returns the token once; only its SHA-256 is stored). Key management is unauthenticated until UI login lands.
 
 ## Conventions

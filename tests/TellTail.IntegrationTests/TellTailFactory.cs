@@ -14,20 +14,26 @@ public class TellTailFactory : WebApplicationFactory<Program>
 
     private readonly string _webRoot = Directory.CreateTempSubdirectory("telltail-wwwroot-").FullName;
     private readonly bool _ownsDataPath;
+    private readonly IReadOnlyDictionary<string, string> _settings;
 
     public TellTailFactory()
-        : this(Directory.CreateTempSubdirectory("telltail-data-").FullName, ownsDataPath: true)
+        : this(Directory.CreateTempSubdirectory("telltail-data-").FullName, ownsDataPath: true, settings: null)
     {
     }
 
-    /// <summary>Uses an existing data folder (left in place on dispose), e.g. to simulate a restart.</summary>
-    public static TellTailFactory WithDataPath(string dataPath, bool requireApiKey = false) =>
-        new(dataPath, ownsDataPath: false) { RequireApiKey = requireApiKey };
+    /// <summary>
+    /// Uses an existing data folder (left in place on dispose), e.g. to simulate a restart,
+    /// with optional extra configuration (e.g. <c>Storage:Seal:MaxRows</c>).
+    /// </summary>
+    public static TellTailFactory WithDataPath(
+        string dataPath, IReadOnlyDictionary<string, string>? settings = null, bool requireApiKey = false) =>
+        new(dataPath, ownsDataPath: false, settings) { RequireApiKey = requireApiKey };
 
-    private TellTailFactory(string dataPath, bool ownsDataPath)
+    private TellTailFactory(string dataPath, bool ownsDataPath, IReadOnlyDictionary<string, string>? settings)
     {
         DataPath = dataPath;
         _ownsDataPath = ownsDataPath;
+        _settings = settings ?? new Dictionary<string, string>();
         File.WriteAllText(Path.Combine(_webRoot, "index.html"), $"<!doctype html><html><body>{IndexMarker}</body></html>");
     }
 
@@ -41,6 +47,10 @@ public class TellTailFactory : WebApplicationFactory<Program>
         builder.UseWebRoot(_webRoot);
         builder.UseSetting("Storage:DataPath", DataPath);
         builder.UseSetting("Ingest:RequireApiKey", RequireApiKey ? "true" : "false");
+        foreach (var (key, value) in _settings)
+        {
+            builder.UseSetting(key, value);
+        }
     }
 
     protected override void Dispose(bool disposing)
