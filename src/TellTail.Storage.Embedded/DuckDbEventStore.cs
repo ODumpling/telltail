@@ -194,8 +194,10 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
                 break;
             }
 
-            var paths = segments.Skip(next).Take(batch).Select(s => Literal(FullPath(s.Path)));
-            next += batch;
+            // Sorted by max_ts: the batch ends at the first segment that can't reach the page.
+            var take = segments.Skip(next).Take(batch).TakeWhile(s => floor is null || s.MaxTimestamp >= floor).ToList();
+            var paths = take.Select(s => Literal(FullPath(s.Path)));
+            next += take.Count;
             var rows = await ReadPageAsync(connection, $"read_parquet([{string.Join(", ", paths)}])", search, tql, floor, cancellationToken);
             page = Merge(page, rows, search.Limit);
         }

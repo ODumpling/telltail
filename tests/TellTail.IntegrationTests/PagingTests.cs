@@ -127,6 +127,27 @@ public sealed class PagingTests : IDisposable
     }
 
     [Fact]
+    public async Task A_batch_stops_at_the_first_segment_older_than_a_full_page()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        async Task<SegmentInfo> Seal(params double[] seconds)
+        {
+            await store.AppendAsync(seconds.Select(s => Event(T0.AddSeconds(s), Guid.CreateVersion7())).ToList(), Ct);
+            return (await store.SealAsync(Ct))!;
+        }
+
+        var old = await Seal(1, 2);
+        await Seal(103.5);
+        await Seal(100, 101, 102, 103, 104);
+
+        // Page fills from the newest segment; the next batch is [overlapping, old] and must stop before old.
+        File.Delete(Path.Combine(_dataPath, old.Path));
+        var page = await store.SearchAsync(new EventSearch { Limit = 5 }, Ct);
+
+        Assert.Equal([104, 103.5, 103, 102, 101], page.Select(e => (e.Timestamp - T0).TotalSeconds));
+    }
+
+    [Fact]
     public async Task Api_pages_with_an_opaque_next_cursor()
     {
         await using var server = TellTailFactory.WithDataPath(_dataPath);

@@ -253,12 +253,17 @@ function EventRow({ event, rowIndex, style }: { event: LogEvent; rowIndex: numbe
       <div role="cell">
         <LevelBadge level={event.level} />
       </div>
-      {/* whitespace-pre keeps alignment padding in messages; single line, ellipsis on overflow. */}
+      {/* whitespace-pre keeps alignment padding; rows are fixed-height, so only the first line shows. */}
       <div role="cell" className="overflow-hidden text-ellipsis whitespace-pre" title={event.message}>
-        {event.message}
+        {firstLine(event.message)}
       </div>
     </div>
   )
+}
+
+function firstLine(message: string) {
+  const end = message.search(/\r?\n/)
+  return end < 0 ? message : `${message.slice(0, end)} …`
 }
 
 function LevelBadge({ level }: { level: string }) {
