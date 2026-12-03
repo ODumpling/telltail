@@ -121,7 +121,7 @@ See [Dashboards and alerts](/features/dashboards-alerts).
 | `Alerts:Email:Host` | — | SMTP server; email channels need it and `From` |
 | `Alerts:Email:Port` | `0` | `0`: 25, or 465 with `SslOnConnect` |
 | `Alerts:Email:Security` | `Auto` | `Auto` (TLS on 465, else STARTTLS if offered), `None`, `StartTls`, `StartTlsWhenAvailable` or `SslOnConnect` |
-| `Alerts:Email:UserName` | — | Signs in when set |
+| `Alerts:Email:UserName` | — | Signs in when set (with `Security` `None` the password is sent unencrypted: a warning is logged at startup) |
 | `Alerts:Email:Password` | — | Set it through the environment (`Alerts__Email__Password`) |
 | `Alerts:Email:From` | — | Sender, e.g. `TellTail <alerts@example.com>` |
 | `Alerts:Email:Timeout` | `00:00:30` | Per attempt |

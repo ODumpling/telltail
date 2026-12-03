@@ -24,11 +24,13 @@ public static class AlertServices
         services.AddSingleton<IAlertNotifier, TeamsNotifier>();
         services.AddSingleton<IAlertNotifier, EmailNotifier>();
         services.AddSingleton<AlertNotifications>();
+        services.AddSingleton<AlertDeliveryGate>();
         services.AddScoped<AlertEvaluator>();
         services.AddScoped<AlertRuleService>();
         services.AddScoped<NotificationChannelService>();
         services.AddSingleton<AlertRunner>();
         services.AddHostedService<AlertScheduler>();
+        services.AddHostedService<AlertSettingsCheck>();
         return services;
     }
 }

@@ -59,6 +59,9 @@ public sealed class AlertRule
     /// <summary>Where fire and resolve notifications go; none: the rule only tracks state.</summary>
     public List<NotificationChannel> Channels { get; set; } = [];
 
+    /// <summary>The links to <see cref="Channels"/>, with each channel's delivery state.</summary>
+    public List<AlertRuleChannel> ChannelStates { get; set; } = [];
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
@@ -78,12 +81,12 @@ public sealed class AlertRule
     /// <summary>When the current firing started; null when not firing.</summary>
     public DateTimeOffset? FiringSince { get; set; }
 
-    /// <summary>Whether a firing notification was delivered for the current firing (so a resolve is sent).</summary>
+    /// <summary>Whether any channel got a firing notification for the current firing (per channel: <see cref="ChannelStates"/>).</summary>
     public bool FiringNotified { get; set; }
 
-    /// <summary>When the last firing notification was delivered (suppression starts here).</summary>
+    /// <summary>When a firing notification was last delivered to any channel.</summary>
     public DateTimeOffset? LastNotifiedAt { get; set; }
 
-    /// <summary>Why the last notification failed for some or all channels; null if every channel got it.</summary>
+    /// <summary>The channels whose last notification failed and why (<c>name: error; …</c>); null if none did.</summary>
     public string? NotificationError { get; set; }
 }

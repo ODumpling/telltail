@@ -176,8 +176,14 @@ public static class AlertEndpoints
         return TypedResults.Ok(ToDto(entry, editor: true));
     }
 
-    private static IResult Invalid(AlertRuleErrors errors) =>
-        TypedResults.ValidationProblem(
+    /// <summary>400 with the field errors; 409 if a chosen channel was deleted, or the rule or its channels changed, while the rule was being saved.</summary>
+    private static IResult Invalid(AlertRuleErrors errors) => errors.Conflict
+        ? TypedResults.Problem(new HttpValidationProblemDetails(errors.Errors)
+        {
+            Status = StatusCodes.Status409Conflict,
+            Title = "The rule's channels changed meanwhile.",
+        })
+        : TypedResults.ValidationProblem(
             errors.Errors,
             title: "Invalid alert rule",
             extensions: errors.QuerySpan is { } span
@@ -187,7 +193,11 @@ public static class AlertEndpoints
     private static async Task<bool> IsEditor(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
 
-    private static AlertRuleDto ToDto(AlertRule rule, bool editor) => new(
+    private static AlertRuleDto ToDto(AlertRule rule, bool editor)
+    {
+        // From the channels' current errors: a channel's clears when it is pointed somewhere new.
+        var error = AlertEvaluator.DescribeErrors(rule);
+        return new(
         rule.Id,
         rule.Title,
         rule.Query,
@@ -205,12 +215,20 @@ public static class AlertEndpoints
             rule.LastError,
             rule.FiringSince,
             rule.LastNotifiedAt,
-            editor || rule.NotificationError is null ? rule.NotificationError : DeliveryFailed),
+            editor || error is null ? error : ViewerDeliveryError(rule)),
         rule.CreatedAt,
         rule.UpdatedAt);
+    }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
     internal const string DeliveryFailed = "Delivery failed.";
+
+    /// <summary>The rule's delivery error as Viewers see it: whether every channel failed, or only some (as in history).</summary>
+    private static string ViewerDeliveryError(AlertRule rule)
+    {
+        var failed = rule.ChannelStates.Count(l => l.NotificationError is not null);
+        return failed > 0 && failed < rule.ChannelStates.Count ? SomeDeliveriesFailed : DeliveryFailed;
+    }
 
     /// <summary>What Viewers see when some of a rule's channels failed.</summary>
     internal const string SomeDeliveriesFailed = "Delivery failed for some channels.";

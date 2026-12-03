@@ -17,21 +17,6 @@ namespace TellTail.Data.Migrations.Sqlite
 #pragma warning disable 612, 618
             modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
 
-            modelBuilder.Entity("AlertRuleChannels", b =>
-                {
-                    b.Property<int>("ChannelId")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<int>("RuleId")
-                        .HasColumnType("INTEGER");
-
-                    b.HasKey("ChannelId", "RuleId");
-
-                    b.HasIndex("RuleId");
-
-                    b.ToTable("AlertRuleChannels");
-                });
-
             modelBuilder.Entity("Microsoft.AspNetCore.DataProtection.EntityFrameworkCore.DataProtectionKey", b =>
                 {
                     b.Property<int>("Id")
@@ -305,6 +290,35 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasKey("Id");
 
                     b.ToTable("AlertRules");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertRuleChannel", b =>
+                {
+                    b.Property<int>("ChannelId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("RuleId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("FiringNotified")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset?>("LastNotifiedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("NotificationError")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("ChannelId", "RuleId");
+
+                    b.HasIndex("RuleId");
+
+                    b.ToTable("AlertRuleChannels", (string)null);
                 });
 
             modelBuilder.Entity("TellTail.Data.Alerts.NotificationChannel", b =>
@@ -641,21 +655,6 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.ToTable("AspNetUsers", (string)null);
                 });
 
-            modelBuilder.Entity("AlertRuleChannels", b =>
-                {
-                    b.HasOne("TellTail.Data.Alerts.NotificationChannel", null)
-                        .WithMany()
-                        .HasForeignKey("ChannelId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
-                        .WithMany()
-                        .HasForeignKey("RuleId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>
                 {
                     b.HasOne("Microsoft.AspNetCore.Identity.IdentityRole", null)
@@ -716,6 +715,21 @@ namespace TellTail.Data.Migrations.Sqlite
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertRuleChannel", b =>
+                {
+                    b.HasOne("TellTail.Data.Alerts.NotificationChannel", null)
+                        .WithMany()
+                        .HasForeignKey("ChannelId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
+                        .WithMany("ChannelStates")
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("TellTail.Data.Dashboards.Dashboard", b =>
                 {
                     b.OwnsMany("TellTail.Data.Dashboards.DashboardPanel", "Panels", b1 =>
@@ -751,6 +765,11 @@ namespace TellTail.Data.Migrations.Sqlite
                         });
 
                     b.Navigation("Panels");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertRule", b =>
+                {
+                    b.Navigation("ChannelStates");
                 });
 #pragma warning restore 612, 618
         }

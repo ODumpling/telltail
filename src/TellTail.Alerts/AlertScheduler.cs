@@ -8,7 +8,7 @@ namespace TellTail.Alerts;
 /// <summary>
 /// Every <see cref="AlertOptions.TickInterval"/>, while this node is the leader (<see cref="ILeaderElection"/>: one
 /// node evaluates rules cluster-wide, else notifications repeat), starts the rules that are due. Losing leadership
-/// cancels the scheduler and the evaluations it started. Off when <see cref="AlertOptions.Enabled"/> is false.
+/// cancels the scheduler and the evaluations it started, and waits for them to save what they sent. Off when <see cref="AlertOptions.Enabled"/> is false.
 /// </summary>
 public sealed partial class AlertScheduler(
     AlertRunner runner, ILeaderElection leadership, IOptions<AlertOptions> options, TimeProvider time, ILogger<AlertScheduler> logger)
@@ -38,6 +38,8 @@ public sealed partial class AlertScheduler(
         }
         finally
         {
+            // Let running evaluations save what they sent before another node (or a restart) takes over.
+            await runner.WhenIdleAsync();
             LogStopped();
         }
     }

@@ -58,7 +58,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
         };
     }
 
-    public async Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, CancellationToken cancellationToken)
+    public async Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, DeliveryGate? gate, CancellationToken cancellationToken)
     {
         if (!_options.IsConfigured)
         {
@@ -83,6 +83,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
             time,
             ct => AttemptAsync(mime, ct),
             (attempt, error) => LogAttemptFailed(channel.Name, attempt, error),
+            gate,
             cancellationToken);
     }
 

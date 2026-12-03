@@ -134,8 +134,8 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | `GET` | `/api/alerts` | Viewer | Rules with their state |
 | `GET` | `/api/alerts/{id}` | Viewer | One rule |
 | `GET` | `/api/alerts/{id}/history` | Viewer | The rule's newest history entries |
-| `POST` | `/api/alerts` | Editor | `{ title, query, operator, threshold, window, interval, suppressFor, muted?, channelIds? }` |
-| `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body) |
+| `POST` | `/api/alerts` | Editor | `{ title, query, operator, threshold, window, interval, suppressFor, muted?, channelIds? }` (`409` if a chosen channel is deleted, or the rule or its channels change, while saving) |
+| `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body; same `409`) |
 | `PUT` | `/api/alerts/{id}/muted` | Editor | `{ muted }` |
 | `DELETE` | `/api/alerts/{id}` | Editor | Delete |
 | `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |

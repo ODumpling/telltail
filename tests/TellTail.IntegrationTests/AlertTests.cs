@@ -221,21 +221,198 @@ public sealed class AlertTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_new_channel_gets_the_current_firing()
+    public async Task A_new_channel_gets_the_current_firing_and_only_it()
     {
         var id = await Create(Rule());
         await Errors(4, T0.AddSeconds(-10));
         await Runner.EvaluateAsync(id, T0, Ct);
         var other = await CreateChannel(_client, "Other", "webhook", _receiver.Url + "/other");
-        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: [other]), Ct)).EnsureSuccessStatusCode();
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: [_hook, other]), Ct)).EnsureSuccessStatusCode();
 
         await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
         Assert.Equal(["/hook", "/other"], _receiver.Deliveries.Select(d => d.Path));
 
-        // So does a channel pointed somewhere new.
+        // So does a channel pointed somewhere new (and again only it).
         (await _client.PutAsJsonAsync($"/api/alerts/channels/{other}", new { name = "Other", kind = "webhook", url = _receiver.Url + "/moved" }, Ct)).EnsureSuccessStatusCode();
         await Runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
         Assert.Equal(["/hook", "/other", "/moved"], _receiver.Deliveries.Select(d => d.Path));
+
+        // Both got the firing, so both get the resolve.
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        Assert.Equal(["/hook", "/moved"], _receiver.Deliveries.Skip(3).Select(d => d.Path).Order());
+    }
+
+    [Fact]
+    public async Task A_failed_channel_gets_the_firing_on_the_next_evaluation_without_resending_to_the_others()
+    {
+        var down = await CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var id = await Create(Rule(suppressFor: "0s", channels: [_hook, down]));
+        await Errors(4, T0.AddSeconds(-10));
+        var failing = true;
+        _receiver.OnDelivery = d => Task.FromResult(d.Path == "/down" && failing ? HttpStatusCode.BadRequest : (HttpStatusCode?)null);
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Equal(["/down", "/hook"], _receiver.Deliveries.Select(d => d.Path).Order());
+        Assert.Equal("Down: HTTP 400: nope 400", (await State(id)).GetProperty("notificationError").GetString());
+
+        // Viewers are told the same in the rule's state as in its history.
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var viewed = await viewer.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct);
+        var entry = (await viewer.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct))[0];
+        Assert.Equal(("sent", "Delivery failed for some channels."), (entry.GetProperty("delivery").GetString(), entry.GetProperty("detail").GetString()));
+        Assert.Equal("Delivery failed for some channels.", viewed.GetProperty("state").GetProperty("notificationError").GetString());
+
+        failing = false;
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal("/down", _receiver.Deliveries.Last().Path);
+        Assert.Equal(3, _receiver.Deliveries.Count);
+        Assert.False(_receiver.Deliveries.Last().Json.GetProperty("reminder").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, (await State(id)).GetProperty("notificationError").ValueKind);
+
+        // No suppression window: no reminders; then both get the resolve.
+        await Runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
+        Assert.Equal(3, _receiver.Deliveries.Count);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        Assert.Equal(["/down", "/hook"], _receiver.Deliveries.Skip(3).Select(d => d.Path).Order());
+        Assert.Equal([("resolved", "sent", 0.0), ("fired", "sent", 4.0), ("fired", "sent", 4.0)], await History(id));
+    }
+
+    [Fact]
+    public async Task All_channels_failing_reads_the_same_for_viewers_in_state_and_history()
+    {
+        var id = await Create(Rule());
+        await Errors(4, T0.AddSeconds(-10));
+        _receiver.Respond(HttpStatusCode.BadRequest);
+        await Runner.EvaluateAsync(id, T0, Ct);
+
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var state = (await viewer.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        var entry = (await viewer.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct))[0];
+        Assert.Equal(("failed", "Delivery failed."), (entry.GetProperty("delivery").GetString(), entry.GetProperty("detail").GetString()));
+        Assert.Equal("Delivery failed.", state.GetProperty("notificationError").GetString());
+    }
+
+    [Fact]
+    public async Task A_retry_stops_once_the_rule_is_muted()
+    {
+        var id = await Create(Rule());
+        await Errors(4, T0.AddSeconds(-10));
+        _receiver.OnDelivery = async d =>
+        {
+            if (_receiver.Deliveries.Count == 1)
+            {
+                (await _client.PutAsJsonAsync($"/api/alerts/{id}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+                return HttpStatusCode.ServiceUnavailable;
+            }
+
+            return null;
+        };
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Single(_receiver.Deliveries);
+        var detail = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct))[0].GetProperty("detail").GetString();
+        Assert.Equal("Hook: HTTP 503: nope 503 (not retried: the rule was muted)", detail);
+
+        // Not delivered, so unmuting sends it.
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}/muted", new { muted = false }, Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["firing", "firing"], Statuses());
+        Assert.Equal([("fired", "sent", 4.0), ("fired", "failed", 4.0)], await History(id));
+    }
+
+    [Fact]
+    public async Task A_retry_stops_once_the_rule_is_deleted()
+    {
+        var id = await Create(Rule());
+        await Errors(4, T0.AddSeconds(-10));
+        _receiver.OnDelivery = async d =>
+        {
+            (await _client.DeleteAsync($"/api/alerts/{id}", Ct)).EnsureSuccessStatusCode();
+            return HttpStatusCode.ServiceUnavailable;
+        };
+
+        Assert.True(await Runner.EvaluateAsync(id, T0, Ct));
+        Assert.Single(_receiver.Deliveries);
+    }
+
+    [Fact]
+    public async Task A_channel_pointed_elsewhere_during_a_retry_gets_the_firing_at_its_new_address()
+    {
+        var moving = await CreateChannel(_client, "Moving", "webhook", _receiver.Url + "/old");
+        var id = await Create(Rule(channels: [moving]));
+        await Errors(4, T0.AddSeconds(-10));
+        _receiver.OnDelivery = async d =>
+        {
+            if (d.Path != "/old")
+            {
+                return null;
+            }
+
+            var moved = await _client.PutAsJsonAsync(
+                $"/api/alerts/channels/{moving}", new { name = "Moving", kind = "webhook", url = _receiver.Url + "/new" }, Ct);
+            moved.EnsureSuccessStatusCode();
+            return HttpStatusCode.ServiceUnavailable;
+        };
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Equal(["/old"], _receiver.Deliveries.Select(d => d.Path));
+
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["/old", "/new"], _receiver.Deliveries.Select(d => d.Path));
+        Assert.Equal("firing", _receiver.Deliveries.Last().Json.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task A_delivery_that_succeeds_after_its_channel_moved_does_not_count_for_the_new_address()
+    {
+        var moving = await CreateChannel(_client, "Moving", "webhook", _receiver.Url + "/old");
+        var id = await Create(Rule(channels: [moving]));
+        await Errors(4, T0.AddSeconds(-10));
+
+        // The channel moves while the old address is still answering the delivery (which then succeeds).
+        _receiver.OnDelivery = async d =>
+        {
+            if (d.Path == "/old")
+            {
+                var moved = await _client.PutAsJsonAsync(
+                    $"/api/alerts/channels/{moving}", new { name = "Moving", kind = "webhook", url = _receiver.Url + "/new" }, Ct);
+                moved.EnsureSuccessStatusCode();
+            }
+
+            return null;
+        };
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Equal([("fired", "sent", 4.0)], await History(id));
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["/old", "/new"], _receiver.Deliveries.Select(d => d.Path));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.OK)]
+    public async Task A_channel_taken_off_moved_and_put_back_during_a_delivery_gets_the_firing_at_its_new_address(HttpStatusCode oldAnswer)
+    {
+        var moving = await CreateChannel(_client, "Moving", "webhook", _receiver.Url + "/old");
+        var id = await Create(Rule(channels: [moving]));
+        await Errors(4, T0.AddSeconds(-10));
+        _receiver.OnDelivery = async d =>
+        {
+            if (d.Path != "/old" || _receiver.Deliveries.Count > 1)
+            {
+                return null;
+            }
+
+            (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: []), Ct)).EnsureSuccessStatusCode();
+            (await _client.PutAsJsonAsync(
+                $"/api/alerts/channels/{moving}", new { name = "Moving", kind = "webhook", url = _receiver.Url + "/new" }, Ct)).EnsureSuccessStatusCode();
+            (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: [moving]), Ct)).EnsureSuccessStatusCode();
+            return oldAnswer;
+        };
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["/old", "/new"], _receiver.Deliveries.Select(d => d.Path));
     }
 
     [Fact]

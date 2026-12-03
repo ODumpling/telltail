@@ -19,7 +19,9 @@ public sealed partial class AlertRunner(
     public const int MaxHistory = 200;
 
     private readonly SemaphoreSlim _slots = new(Math.Max(1, options.Value.MaxConcurrency));
-    private readonly ConcurrentDictionary<int, byte> _running = new();
+
+    // The latest evaluation started per rule; StartDueAsync is called by one loop at a time.
+    private readonly ConcurrentDictionary<int, Task> _running = new();
 
     /// <summary>
     /// Starts evaluating every rule that is due and not already running: never evaluated, or its interval has passed
@@ -40,19 +42,33 @@ public sealed partial class AlertRunner(
                 .ToList();
         }
 
+        foreach (var (id, task) in _running)
+        {
+            if (task.IsCompleted)
+            {
+                _running.TryRemove(id, out _);
+            }
+        }
+
         var started = 0;
         foreach (var (id, last, interval) in rules)
         {
-            if ((last is not { } at || now - at >= interval - slack) && _running.TryAdd(id, 0))
+            if ((last is not { } at || now - at >= interval - slack) && (!_running.TryGetValue(id, out var running) || running.IsCompleted))
             {
                 started++;
                 // Off the scheduler loop: queries and notifier retries may block.
-                _ = Task.Run(() => RunAsync(id, cancellationToken), CancellationToken.None);
+                _running[id] = Task.Run(() => RunAsync(id, cancellationToken), CancellationToken.None);
             }
         }
 
         return started;
     }
+
+    /// <summary>
+    /// Completes when every evaluation started by <see cref="StartDueAsync"/> has finished (and saved what it sent):
+    /// the scheduler waits for this before it gives up leadership or lets the server stop.
+    /// </summary>
+    public Task WhenIdleAsync() => Task.WhenAll(_running.Values);
 
     private async Task RunAsync(int id, CancellationToken cancellationToken)
     {
@@ -75,35 +91,43 @@ public sealed partial class AlertRunner(
         {
             LogEvaluationFailed(ex, id);
         }
-        finally
-        {
-            _running.TryRemove(id, out _);
-        }
     }
 
-    /// <summary>Evaluates one rule now, whether due or not; false if it doesn't exist.</summary>
+    /// <summary>
+    /// Evaluates one rule now, whether due or not; false if it doesn't exist. The outcome is saved even if
+    /// <paramref name="cancellationToken"/> fires meanwhile (the server stopping, or this node losing leadership):
+    /// a notification that got out must be recorded, or the next leader (or this node after a restart) sends it again.
+    /// </summary>
     public async Task<bool> EvaluateAsync(int ruleId, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        var rule = await db.AlertRules.Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
+        // One statement: each channel's settings and its delivery revision are read together.
+        var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).AsSingleQuery()
+            .SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
         if (rule is null)
         {
             return false;
         }
 
+        IReadOnlyList<AlertHistoryEntry> entries;
         try
         {
-            var entries = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().EvaluateAsync(rule, now, cancellationToken);
-            await SaveAsync(db, rule.Id, entries, cancellationToken);
-        }
-        catch (DbUpdateException)
-        {
-            // Deleted while it was being evaluated.
+            entries = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().EvaluateAsync(rule, now, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             LogEvaluationFailed(ex, ruleId);
+            return true;
+        }
+
+        try
+        {
+            await SaveAsync(db, rule.Id, entries, CancellationToken.None);
+        }
+        catch (DbUpdateException)
+        {
+            // Deleted while it was being evaluated.
         }
 
         return true;
@@ -136,7 +160,23 @@ public sealed partial class AlertRunner(
     private static async Task SaveAsync(MetadataDbContext db, int ruleId, IReadOnlyList<AlertHistoryEntry> entries, CancellationToken cancellationToken)
     {
         db.AlertHistory.AddRange(entries);
-        await db.SaveChangesAsync(cancellationToken);
+        while (true)
+        {
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+                break;
+            }
+            catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count > 0 && ex.Entries.All(e => e.Entity is AlertRuleChannel))
+            {
+                // A channel was changed or taken off the rule while it was being notified: its new state wins.
+                foreach (var entry in ex.Entries)
+                {
+                    entry.State = EntityState.Detached;
+                }
+            }
+        }
+
         if (entries.Count == 0)
         {
             return;

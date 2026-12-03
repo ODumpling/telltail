@@ -56,7 +56,7 @@
         "body": [
           {
             "type": "TextBlock",
-            "text": "Resolved: Checkout <errors> & timeouts",
+            "text": "Resolved: Checkout \\<errors> & timeouts",
             "size": "Large",
             "weight": "Bolder",
             "color": "Good",
