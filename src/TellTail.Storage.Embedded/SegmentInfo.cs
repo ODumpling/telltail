@@ -3,6 +3,7 @@ namespace TellTail.Storage.Embedded;
 /// <summary>A sealed Parquet segment as recorded in the catalog.</summary>
 /// <param name="Path">File path relative to the data folder, with forward slashes.</param>
 /// <param name="Shredded">Top-level attributes the file also stores as typed columns, by name.</param>
+/// <param name="Bloom">Its token bloom sidecar, relative like <paramref name="Path"/>; <c>null</c> when it has none.</param>
 public sealed record SegmentInfo(
     Guid Id,
     string Path,
@@ -13,4 +14,5 @@ public sealed record SegmentInfo(
     IReadOnlyList<string> Services,
     IReadOnlyList<string> Levels,
     DateTimeOffset SealedAt,
-    IReadOnlyList<ShreddedProperty> Shredded);
+    IReadOnlyList<ShreddedProperty> Shredded,
+    string? Bloom = null);

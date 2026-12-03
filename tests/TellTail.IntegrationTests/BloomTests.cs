@@ -1,0 +1,244 @@
+using System.Text;
+using System.Text.Json;
+using TellTail.Core.Events;
+using TellTail.Core.Storage;
+using TellTail.Query;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Token bloom sidecars in the embedded store: text searches skip segments that cannot match, never one that can
+/// (random Unicode text, compared with a plain scan), and missing or corrupt sidecars only cost a scan.
+/// Compaction and retention keeping sidecars in step with segments: <see cref="CompactionTests"/>, <see cref="RetentionStoreTests"/>.
+/// </summary>
+public sealed class BloomTests : IDisposable
+{
+    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-12-03T10:00:00Z");
+
+    // Code points whose case mapping is unusual: Turkish dotted/dotless i, sharp s and its capital, final sigma, Kelvin
+    // and Ohm signs, titlecase digraphs, ligatures, Cherokee, Georgian Mtavruli, astral (Deseret, emoji), combining marks.
+    private static readonly string[] Alphabet =
+    [
+        "a", "A", "b", "B", "k", "K", "s", "S", "i", "I", "z", "0", "9", " ", "-", "_", "%", ".", "/",
+        "İ", "ı", "ß", "ẞ", "Σ", "σ", "ς", "Ο", "ο", "Δ", "δ", "K", "Ω", "ω", "ǅ", "ǆ", "Ǆ", "ǈ", "ﬀ", "ﬓ", "ŉ",
+        "Ꭰ", "ꭰ", "Ა", "ა", "Ж", "ж", "Ё", "ё", "日", "本", "😀", "～", "€", "é", "É", "𐐀", "𐐨", " ",
+    ];
+
+    // Spellings the store lower-cases alike (İ, I and i all become i; the Kelvin sign becomes k): a term may use any.
+    private static readonly string[][] SameLowerCase =
+    [
+        ["a", "A"], ["b", "B"], ["k", "K", "K"], ["s", "S"], ["i", "I", "İ"], ["ß", "ẞ"], ["σ", "Σ"], ["ο", "Ο"], ["δ", "Δ"],
+        ["ω", "Ω", "Ω"], ["ǆ", "ǅ", "Ǆ"], ["Ꭰ", "ꭰ"], ["Ა", "ა"], ["ж", "Ж"], ["ё", "Ё"], ["𐐀", "𐐨"],
+    ];
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-bloom-").FullName;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task Text_search_skips_segments_whose_sidecar_rules_the_term_out()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var declined = await Seal(store, T0, "Payment DECLINED for order 7", "Payment declined for order 8");
+        var cache = await Seal(store, T0.AddHours(1), "Cache warmed");
+        var timeout = await Seal(store, T0.AddHours(2), "Timeout after 30s");
+        Assert.All([declined, cache, timeout], s => Assert.True(File.Exists(Path.Combine(_dataPath, s.Bloom!))));
+
+        // Prove the skips: the other segments' files are gone, so reading them would fail.
+        File.Delete(Path.Combine(_dataPath, cache.Path));
+        File.Delete(Path.Combine(_dataPath, timeout.Path));
+
+        Assert.Equal(2, (await Search(store, "'declined'")).Count);
+        Assert.Single(await Search(store, "'payment declined' and @Message ci_contains 'order 7'"));
+        Assert.Equal(2, (await Search(store, "'declined' or 'no such text'")).Count);
+        Assert.Empty(await Search(store, "'no such text'"));
+        var count = await store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*) where 'DECLINED'") }, Ct);
+        Assert.Equal(2.0, count.Rows[0][0]);
+        Assert.Equal(11, store.SegmentsSkippedByBloom);
+
+        // A page the hot table fills never reaches the segments, nor their sidecars.
+        await store.AppendAsync([Event(T0.AddHours(3), "Payment declined again")], Ct);
+        var tail = await store.SearchAsync(new EventSearch { Filter = TqlParser.Parse("'declined'"), Limit = 1 }, Ct);
+        Assert.Equal("Payment declined again", Assert.Single(tail).Message);
+        Assert.Equal(11, store.SegmentsSkippedByBloom);
+
+        // Terms that can't rule a segment out read every segment: too short for a gram, negated, case-sensitive like.
+        foreach (var filter in new[] { "'dec'", "not 'declined'", "@Message like '%declined%'", "'declined' or @Level = 'Error'" })
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => Search(store, filter));
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Never_skips_a_segment_holding_a_match(int seed)
+    {
+        var rng = new Random(seed);
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.Bloom = new BloomOptions { FalsePositiveRate = 0.0001 };
+        var messages = new List<string>();
+        for (var segment = 0; segment < 8; segment++)
+        {
+            var batch = Enumerable.Range(0, 100).Select(_ => RandomText(rng, rng.Next(0, 24))).ToArray();
+            messages.AddRange(batch);
+            await Seal(store, T0.AddHours(segment), batch);
+        }
+
+        var terms = new List<string>
+        {
+            "strasse", "STRAßE", "istanbul", "οδοσ", "οδος", "kelvin k", "ǆ", "connection", "50%_off", "%", "_", "",
+        };
+        for (var i = 0; i < 150; i++)
+        {
+            var message = messages[rng.Next(messages.Count)];
+            terms.Add(rng.Next(4) == 0 ? RandomText(rng, rng.Next(1, 7)) : ChangeCase(rng, Substring(rng, message)));
+        }
+
+        var filters = terms.Select(Term).ToList();
+        for (var i = 0; i < 50; i++)
+        {
+            var (a, b) = (Term(terms[rng.Next(terms.Count)]), Term(terms[rng.Next(terms.Count)]));
+            filters.Add(rng.Next(3) switch { 0 => $"{a} and {b}", 1 => $"{a} or {b}", _ => $"not {a} and {b}" });
+        }
+
+        foreach (var filter in filters)
+        {
+            store.Bloom = new BloomOptions { Enabled = false };
+            var scanned = Ids(await Search(store, filter));
+            store.Bloom = new BloomOptions { FalsePositiveRate = 0.0001 };
+            Assert.True(scanned.SequenceEqual(Ids(await Search(store, filter))), $"Seed {seed}, filter {filter}");
+        }
+
+        // Not vacuous: plenty of segments were skipped.
+        Assert.True(store.SegmentsSkippedByBloom > 100, $"Only {store.SegmentsSkippedByBloom} segments skipped.");
+    }
+
+    [Fact]
+    public async Task Missing_or_corrupt_sidecars_are_scanned()
+    {
+        var segments = new List<SegmentInfo>();
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                segments.Add(await Seal(store, T0.AddHours(i), $"needle{i} in segment"));
+            }
+        }
+
+        string Sidecar(int i) => Path.Combine(_dataPath, segments[i].Bloom!);
+        File.Delete(Sidecar(0));
+        File.WriteAllBytes(Sidecar(1), []);
+        var bytes = File.ReadAllBytes(Sidecar(2));
+        bytes[^1] ^= 0x40; // a flipped bit: checksum fails
+        File.WriteAllBytes(Sidecar(2), bytes);
+        File.WriteAllBytes(Sidecar(3), File.ReadAllBytes(Sidecar(3))[..20]); // truncated
+
+        using var reopened = DuckDbEventStore.Open(_dataPath);
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.Single(await Search(reopened, $"'needle{i}'"));
+        }
+
+        // Only segment 4's intact sidecar rules anything out (each time a term of another segment is searched).
+        Assert.Equal(4, reopened.SegmentsSkippedByBloom);
+        Assert.Equal(5, (await Search(reopened, "'in segment'")).Count);
+    }
+
+    [Fact]
+    public async Task When_off_no_sidecars_are_written_and_every_segment_is_scanned()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        store.Bloom = new BloomOptions { Enabled = false };
+        var segment = await Seal(store, T0, "Cache warmed");
+
+        Assert.Null(segment.Bloom);
+        Assert.Empty(Directory.EnumerateFiles(_dataPath, "*" + DuckDbEventStore.BloomExtension, SearchOption.AllDirectories));
+        Assert.Empty(await Search(store, "'no such text'"));
+        Assert.Equal(0, store.SegmentsSkippedByBloom);
+
+        // Turned on later: older segments without a sidecar are still scanned; new ones get one.
+        store.Bloom = new BloomOptions();
+        var next = await Seal(store, T0.AddHours(1), "Timeout after 30s");
+        Assert.NotNull(next.Bloom);
+        Assert.Single(await Search(store, "'cache warmed'"));
+        Assert.Equal(1, store.SegmentsSkippedByBloom);
+    }
+
+    private static string Term(string text) => $"@Message ci_contains '{text.Replace("'", "''", StringComparison.Ordinal)}'";
+
+    private static string RandomText(Random rng, int length)
+    {
+        var text = new StringBuilder();
+        for (var i = 0; i < length; i++)
+        {
+            text.Append(Alphabet[rng.Next(Alphabet.Length)]);
+        }
+
+        return text.ToString();
+    }
+
+    // A substring on text element boundaries (never half a surrogate pair).
+    private static string Substring(Random rng, string text)
+    {
+        var elements = System.Globalization.StringInfo.ParseCombiningCharacters(text);
+        if (elements.Length == 0)
+        {
+            return "";
+        }
+
+        var start = rng.Next(elements.Length);
+        var end = rng.Next(start, elements.Length + 1);
+        var from = elements[start];
+        var to = end == elements.Length ? text.Length : elements[end];
+        return text[from..to];
+    }
+
+    // Per character: as it is, upper- or lower-cased by .NET, or another spelling the store lower-cases the same.
+    private static string ChangeCase(Random rng, string text)
+    {
+        var changed = new StringBuilder();
+        var elements = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        while (elements.MoveNext())
+        {
+            var element = elements.GetTextElement();
+            var same = SameLowerCase.FirstOrDefault(g => g.Contains(element, StringComparer.Ordinal));
+            changed.Append(rng.Next(4) switch
+            {
+                0 => element.ToUpperInvariant(),
+                1 => element.ToLowerInvariant(),
+                2 when same is not null => same[rng.Next(same.Length)],
+                _ => element,
+            });
+        }
+
+        return changed.ToString();
+    }
+
+    private static List<Guid> Ids(IReadOnlyList<LogEvent> events) => [.. events.Select(e => e.Id)];
+
+    private static Task<IReadOnlyList<LogEvent>> Search(DuckDbEventStore store, string filter) =>
+        store.SearchAsync(new EventSearch { Filter = TqlParser.Parse(filter), Limit = EventSearch.MaxLimit }, Ct);
+
+    private static async Task<SegmentInfo> Seal(DuckDbEventStore store, DateTimeOffset at, params string[] messages)
+    {
+        await store.AppendAsync([.. messages.Select((m, i) => Event(at.AddSeconds(i), m))], Ct);
+        return (await store.SealAsync(Ct))!;
+    }
+
+    private static LogEvent Event(DateTimeOffset timestamp, string message) => new()
+    {
+        Id = Guid.CreateVersion7(timestamp),
+        Timestamp = timestamp,
+        IngestedAt = timestamp,
+        Level = LogLevels.Information,
+        MessageTemplate = message,
+        Message = message,
+        TemplateHash = 1,
+        Attributes = new Dictionary<string, JsonElement>(),
+    };
+}

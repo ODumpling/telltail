@@ -142,16 +142,18 @@ public sealed class SegmentTests : IDisposable
         }
 
         // While closed, add what a seal killed before its catalog commit leaves behind: a renamed
-        // segment holding exactly the events still in hot, and a temp file from a killed COPY.
+        // segment holding exactly the events still in hot, its bloom sidecar, and a temp file from a killed COPY.
         var elsewhere = Directory.CreateTempSubdirectory("telltail-segments-src-").FullName;
         try
         {
             using var source = DuckDbEventStore.Open(elsewhere);
             await source.AppendAsync(events, Ct);
-            var segment = (await source.SealAsync(Ct))!.Path;
+            var sealedSegment = (await source.SealAsync(Ct))!;
+            var segment = sealedSegment.Path;
             var orphan = Path.Combine(_dataPath, segment);
             Directory.CreateDirectory(Path.GetDirectoryName(orphan)!);
             File.Copy(Path.Combine(elsewhere, segment), orphan);
+            File.Copy(Path.Combine(elsewhere, sealedSegment.Bloom!), Path.Combine(_dataPath, sealedSegment.Bloom!));
             File.Copy(orphan, Path.Combine(Path.GetDirectoryName(orphan)!, $"seg-{Guid.CreateVersion7()}.parquet.tmp"));
         }
         finally

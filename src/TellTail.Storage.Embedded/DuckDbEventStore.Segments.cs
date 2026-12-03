@@ -33,6 +33,7 @@ public sealed partial class DuckDbEventStore
             sealed_at TIMESTAMPTZ NOT NULL
         );
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR) DEFAULT MAP {};
+        ALTER TABLE segments ADD COLUMN IF NOT EXISTS bloom VARCHAR;
         CREATE TABLE IF NOT EXISTS span_segments (
             id        UUID PRIMARY KEY,
             path      VARCHAR NOT NULL,
@@ -45,6 +46,7 @@ public sealed partial class DuckDbEventStore
             sealed_at TIMESTAMPTZ NOT NULL
         );
         ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR) DEFAULT MAP {};
+        ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS bloom VARCHAR;
         """;
 
     /// <summary>
@@ -61,7 +63,7 @@ public sealed partial class DuckDbEventStore
 
     private static readonly Signal[] Signals = [EventSignal, SpanSignal];
 
-    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded";
+    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded, bloom";
 
     private readonly SemaphoreSlim _sealLock = new(1, 1);
 
@@ -177,7 +179,8 @@ public sealed partial class DuckDbEventStore
                 reader.GetFieldValue<List<string>>(6),
                 reader.GetFieldValue<List<string>>(7),
                 reader.GetFieldValue<DateTimeOffset>(8),
-                ReadShredded(reader.IsDBNull(9) ? null : reader.GetFieldValue<Dictionary<string, string>>(9))));
+                ReadShredded(reader.IsDBNull(9) ? null : reader.GetFieldValue<Dictionary<string, string>>(9)),
+                GetNullableString(reader, 10)));
         }
 
         return segments;
@@ -206,16 +209,17 @@ public sealed partial class DuckDbEventStore
         var sealedAt = DateTimeOffset.UtcNow;
         var id = Guid.CreateVersion7(sealedAt);
         string? relativePath = null;
+        string? bloom = null;
         var commitStarted = false;
         try
         {
-            (relativePath, var bytes, var shredded) = await WriteSegmentFileAsync(
+            (relativePath, var bytes, var shredded, bloom) = await WriteSegmentFileAsync(
                 connection, signal, signal.Table, where: null, [], id, sealedAt, cancellationToken);
 
             await using (var register = connection.CreateCommand())
             {
                 register.CommandText = RegisterSegmentSql(signal, signal.Table) + $"; DELETE FROM {signal.Table};";
-                AddRegisterParameters(register, id, relativePath, bytes, sealedAt, shredded);
+                AddRegisterParameters(register, id, relativePath, bytes, sealedAt, shredded, bloom);
                 await register.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -226,6 +230,11 @@ public sealed partial class DuckDbEventStore
         catch when (!commitStarted && relativePath is not null)
         {
             TryDelete(FullPath(relativePath));
+            if (bloom is not null)
+            {
+                TryDelete(FullPath(bloom));
+            }
+
             throw;
         }
 
@@ -234,7 +243,7 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>
-    /// Deletes segment files left by a seal that never committed: temp files and Parquet files with
+    /// Deletes segment files left by a seal that never committed: temp files and Parquet files (and bloom sidecars) with
     /// no catalog row (their rows are still in hot) or whose
     /// catalog row retention deleted. Runs on open, before any seal can start.
     /// </summary>
@@ -257,11 +266,15 @@ public sealed partial class DuckDbEventStore
         var cataloged = new HashSet<string>(StringComparer.Ordinal);
         using (var command = connection.CreateCommand())
         {
-            command.CommandText = $"SELECT path FROM {signal.Catalog}";
+            command.CommandText = $"SELECT path, bloom FROM {signal.Catalog}";
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
                 cataloged.Add(reader.GetString(0));
+                if (!reader.IsDBNull(1))
+                {
+                    cataloged.Add(reader.GetString(1));
+                }
             }
         }
 
@@ -269,7 +282,8 @@ public sealed partial class DuckDbEventStore
         {
             var relative = Path.GetRelativePath(dataPath, file).Replace('\\', '/');
             if (file.EndsWith(TempSuffix, StringComparison.Ordinal)
-                || (file.EndsWith(".parquet", StringComparison.Ordinal) && !cataloged.Contains(relative)))
+                || ((file.EndsWith(".parquet", StringComparison.Ordinal) || file.EndsWith(BloomExtension, StringComparison.Ordinal))
+                    && !cataloged.Contains(relative)))
             {
                 // A file something else still holds open stays until a later open.
                 TryDelete(file);

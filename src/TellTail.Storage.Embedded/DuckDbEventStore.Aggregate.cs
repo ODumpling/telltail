@@ -21,6 +21,11 @@ public sealed partial class DuckDbEventStore
 
         var segments = await ListSegmentsToSearchAsync(
             connection, new EventSearch { From = aggregation.From, To = aggregation.To }, cancellationToken);
+        if (await BloomCheckAsync(connection, aggregation.Query.Where, cancellationToken) is { } mayMatch)
+        {
+            segments = [.. segments.Where(s => mayMatch(s.Path))];
+        }
+
         var read = AttributesRead(columns => SqlTranslator.TranslateAggregate(aggregation.Query, DuckDbDialect.Instance, "events", [], "0", columns: columns));
         var source = new QuerySource(read, segments);
         var (relation, relationParameters) = source.Relation(this, hot: true, segments);

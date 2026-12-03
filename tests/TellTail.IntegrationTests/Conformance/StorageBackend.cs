@@ -217,10 +217,47 @@ public class EmbeddedBackend : StorageBackend
         TellTailFactory.With(settings, services);
 }
 
-/// <summary>Embedded DuckDB with every batch sealed: reads come from segments only.</summary>
+/// <summary>Embedded DuckDB with every batch sealed: reads come from segments only, every one scanned (no bloom sidecars).</summary>
 public sealed class SealedEmbeddedBackend : EmbeddedBackend
 {
     protected override Task FinishAsync(Dataset dataset) => CheckpointAsync(dataset.Server);
+
+    protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
+        base.CreateServer(new Dictionary<string, string>(settings) { ["Storage:Bloom:Enabled"] = "false" }, services);
+}
+
+/// <summary>
+/// Embedded DuckDB with every batch sealed and text searches skipping segments by their bloom sidecars (at a tiny
+/// false-positive rate, so they skip whenever they can); of every four segments one loses its sidecar and one gets a
+/// corrupt one, so reads mix skipped segments with scanned ones.
+/// </summary>
+public sealed class BloomEmbeddedBackend : EmbeddedBackend
+{
+    private int _seals;
+
+    public override async Task CheckpointAsync(TellTailFactory server)
+    {
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var segment = await store.SealAsync(TestContext.Current.CancellationToken);
+        await store.SealSpansAsync(TestContext.Current.CancellationToken);
+        var sidecar = segment?.Bloom is { } bloom ? Path.Combine(server.DataPath, bloom) : null;
+        switch (sidecar is null ? -1 : Interlocked.Increment(ref _seals) % 4)
+        {
+            case 2:
+                File.Delete(sidecar!);
+                break;
+            case 3:
+                var bytes = File.ReadAllBytes(sidecar!);
+                bytes[^1] ^= 1;
+                File.WriteAllBytes(sidecar!, bytes);
+                break;
+        }
+    }
+
+    protected override Task FinishAsync(Dataset dataset) => CheckpointAsync(dataset.Server);
+
+    protected override TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services) =>
+        base.CreateServer(new Dictionary<string, string>(settings) { ["Storage:Bloom:FalsePositiveRate"] = "0.000001" }, services);
 }
 
 /// <summary>
