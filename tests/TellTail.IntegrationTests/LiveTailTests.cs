@@ -161,6 +161,36 @@ public sealed class LiveTailTests
         broadcaster.Subscribe("c").Dispose();
     }
 
+    [Fact]
+    public void Subscriptions_across_the_server_are_limited()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { MaxSubscriptions = 2 }));
+        using var a = broadcaster.Subscribe("a");
+        var b = broadcaster.Subscribe("b");
+
+        Assert.Throws<InvalidOperationException>(() => broadcaster.Subscribe("c"));
+        b.Dispose();
+        broadcaster.Subscribe("c").Dispose();
+    }
+
+    [Fact]
+    public async Task Reads_split_and_join_committed_batches_in_order()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { BufferSize = 100 }));
+        using var subscription = broadcaster.Subscribe("s");
+        broadcaster.OnCommitted([Event("e0"), Event("e1"), Event("e2")]);
+        broadcaster.OnCommitted([Event("e3"), Event("e4")]);
+
+        var first = await subscription.ReadAsync(2, Ct);
+        var second = await subscription.ReadAsync(2, Ct);
+        var third = await subscription.ReadAsync(2, Ct);
+
+        Assert.Equal(["e0", "e1"], first.Events.Select(e => e.Message));
+        Assert.Equal(["e2", "e3"], second.Events.Select(e => e.Message));
+        Assert.Equal(["e4"], third.Events.Select(e => e.Message));
+        Assert.All([first, second, third], batch => Assert.Equal(0, batch.Dropped));
+    }
+
     private static HubConnection Hub(TellTailFactory factory, string? cookie) =>
         new HubConnectionBuilder()
             .WithUrl(new Uri(factory.Server.BaseAddress, TailHub.Path.TrimStart('/')), options =>

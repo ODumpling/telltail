@@ -21,8 +21,11 @@ public sealed class LiveTailOptions
     /// <summary>Most events in one message to a subscriber.</summary>
     public int MaxBatch { get; set; } = 500;
 
-    /// <summary>How long a subscriber's sign-in is trusted before it is checked again (disabled, deleted or signed-out users stop receiving).</summary>
+    /// <summary>How long a subscriber's sign-in is trusted before it is checked again (disabled or deleted users, and lost roles, stop receiving).</summary>
     public TimeSpan RecheckInterval { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>Most live tails across all connections; bounds the work each commit does for subscribers.</summary>
+    public int MaxSubscriptions { get; set; } = 100;
 }
 
 /// <summary>
@@ -52,7 +55,9 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
     public int Count => Volatile.Read(ref _subscriptions).Length;
 
     /// <summary>Starts buffering committed events for <paramref name="owner"/> (a connection); dispose to stop.</summary>
-    /// <exception cref="InvalidOperationException">The owner already has <see cref="MaxPerConnection"/> subscriptions.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The owner already has <see cref="MaxPerConnection"/> subscriptions, or the server has <see cref="LiveTailOptions.MaxSubscriptions"/>.
+    /// </exception>
     public LiveTailSubscription Subscribe(string owner)
     {
         var subscription = new LiveTailSubscription(this, owner, options.Value.BufferSize);
@@ -61,6 +66,11 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
             if (_subscriptions.Count(s => s.Owner == owner) >= MaxPerConnection)
             {
                 throw new InvalidOperationException($"At most {MaxPerConnection} live tails per connection.");
+            }
+
+            if (_subscriptions.Length >= options.Value.MaxSubscriptions)
+            {
+                throw new InvalidOperationException("Too many live tails are open on this server; try again later.");
             }
 
             _subscriptions = [.. _subscriptions, subscription];
@@ -86,51 +96,121 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
     }
 }
 
-/// <summary>A subscriber's bounded buffer of committed events. The place to apply a per-subscriber filter.</summary>
+/// <summary>
+/// A subscriber's bounded buffer of committed events. Offering a commit is O(1) (the batch is queued by reference),
+/// so subscribers add almost nothing to the ingest loop; once more than <c>capacity</c> events are held, the oldest
+/// are dropped (and counted). The place to apply a per-subscriber filter.
+/// </summary>
 public sealed class LiveTailSubscription : IDisposable
 {
     private readonly LiveTailBroadcaster _broadcaster;
-    private readonly Channel<LogEvent> _buffer;
+    private readonly int _capacity;
+    private readonly Lock _gate = new();
+    private readonly Queue<IReadOnlyList<LogEvent>> _batches = new();
+    private readonly Channel<bool> _signal = Channel.CreateBounded<bool>(
+        new BoundedChannelOptions(1) { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
+
+    // Events already taken (or dropped) from the head batch, events held, events dropped since the last read.
+    private int _headOffset;
+    private int _count;
     private long _dropped;
 
     internal LiveTailSubscription(LiveTailBroadcaster broadcaster, string owner, int capacity)
     {
         _broadcaster = broadcaster;
+        _capacity = capacity;
         Owner = owner;
-        // Dropping the oldest keeps a lagging subscriber on the newest events.
-        _buffer = Channel.CreateBounded<LogEvent>(
-            new BoundedChannelOptions(capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest },
-            _ => Interlocked.Increment(ref _dropped));
     }
 
     public string Owner { get; }
 
     internal void Offer(IReadOnlyList<LogEvent> events)
     {
-        foreach (var e in events)
+        if (events.Count == 0)
         {
-            _buffer.Writer.TryWrite(e);
+            return;
         }
+
+        lock (_gate)
+        {
+            _batches.Enqueue(events);
+            _count += events.Count;
+            // Dropping the oldest keeps a lagging subscriber on the newest events.
+            while (_count > _capacity)
+            {
+                var head = _batches.Peek();
+                var excess = _count - _capacity;
+                var left = head.Count - _headOffset;
+                if (left <= excess)
+                {
+                    _batches.Dequeue();
+                    _headOffset = 0;
+                    _count -= left;
+                    _dropped += left;
+                }
+                else
+                {
+                    _headOffset += excess;
+                    _count -= excess;
+                    _dropped += excess;
+                }
+            }
+        }
+
+        _signal.Writer.TryWrite(true);
     }
 
     /// <summary>Waits for events, then returns up to <paramref name="max"/> of them with the drop count since the last call.</summary>
     public async Task<LiveTailBatch> ReadAsync(int max, CancellationToken cancellationToken)
     {
-        var reader = _buffer.Reader;
-        await reader.WaitToReadAsync(cancellationToken);
-        var events = new List<LogEvent>(Math.Min(max, reader.Count));
-        while (events.Count < max && reader.TryRead(out var e))
+        while (true)
         {
-            events.Add(e);
-        }
+            lock (_gate)
+            {
+                if (_count > 0 || _dropped > 0)
+                {
+                    var events = new List<LogEvent>(Math.Min(max, _count));
+                    while (events.Count < max && _batches.TryPeek(out var head))
+                    {
+                        var take = Math.Min(max - events.Count, head.Count - _headOffset);
+                        for (var i = 0; i < take; i++)
+                        {
+                            events.Add(head[_headOffset + i]);
+                        }
 
-        return new(events, Interlocked.Exchange(ref _dropped, 0));
+                        _headOffset += take;
+                        _count -= take;
+                        if (_headOffset == head.Count)
+                        {
+                            _batches.Dequeue();
+                            _headOffset = 0;
+                        }
+                    }
+
+                    if (_count > 0)
+                    {
+                        _signal.Writer.TryWrite(true);
+                    }
+
+                    var dropped = _dropped;
+                    _dropped = 0;
+                    return new(events, dropped);
+                }
+            }
+
+            if (!await _signal.Reader.WaitToReadAsync(cancellationToken))
+            {
+                return LiveTailBatch.Empty;
+            }
+
+            _signal.Reader.TryRead(out _);
+        }
     }
 
     public void Dispose()
     {
         _broadcaster.Remove(this);
-        _buffer.Writer.TryComplete();
+        _signal.Writer.TryComplete();
     }
 }
 
@@ -168,8 +248,8 @@ public sealed class TailHub(
             {
                 var batch = await subscription.ReadAsync(options.Value.MaxBatch, cancellationToken);
 
-                // The cookie was checked when the connection opened; re-check before sending more so a disabled,
-                // deleted or signed-out user stops receiving events.
+                // The cookie was checked when the connection opened; re-check before sending more so a disabled or
+                // deleted user, or one who lost the Viewer role, stops receiving events. (Expiry: CloseOnAuthenticationExpiration.)
                 if (time.GetElapsedTime(checkedAt) >= options.Value.RecheckInterval)
                 {
                     if (!await IsStillViewerAsync(Context.User))
@@ -217,8 +297,8 @@ public static class LiveTail
     {
         builder.Services.AddOptions<LiveTailOptions>()
             .BindConfiguration(LiveTailOptions.SectionName)
-            .Validate(o => o.BufferSize > 0 && o.MaxBatch > 0 && o.RecheckInterval >= TimeSpan.Zero,
-                "LiveTail: BufferSize and MaxBatch must be positive, RecheckInterval not negative.")
+            .Validate(o => o.BufferSize > 0 && o.MaxBatch > 0 && o.MaxSubscriptions > 0 && o.RecheckInterval >= TimeSpan.Zero,
+                "LiveTail: BufferSize, MaxBatch and MaxSubscriptions must be positive, RecheckInterval not negative.")
             .ValidateOnStart();
         builder.Services.AddSingleton<LiveTailBroadcaster>();
         builder.Services.AddSingleton<ICommittedEventsListener>(sp => sp.GetRequiredService<LiveTailBroadcaster>());
@@ -232,7 +312,7 @@ public static class LiveTail
     /// </summary>
     public static WebApplication MapLiveTail(this WebApplication app)
     {
-        app.MapHub<TailHub>(TailHub.Path).Add(endpoint =>
+        app.MapHub<TailHub>(TailHub.Path, o => o.CloseOnAuthenticationExpiration = true).Add(endpoint =>
         {
             var next = endpoint.RequestDelegate!;
             endpoint.RequestDelegate = http =>
