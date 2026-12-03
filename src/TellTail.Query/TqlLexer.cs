@@ -16,8 +16,6 @@ internal enum TokenKind
     True,
     False,
     Null,
-    Like,
-    CiContains,
     LeftParen,
     RightParen,
     Minus,
@@ -43,8 +41,6 @@ internal sealed class TqlLexer(string text)
         ["true"] = TokenKind.True,
         ["false"] = TokenKind.False,
         ["null"] = TokenKind.Null,
-        ["like"] = TokenKind.Like,
-        ["ci_contains"] = TokenKind.CiContains,
     };
 
     private int _position;

@@ -42,7 +42,8 @@ public sealed record NotPredicate(Predicate Operand, TextSpan Span) : Predicate(
 /// so integers beyond 2^53 are approximate. <c>!=</c> is exactly <c>not (... = ...)</c>,
 /// so it also matches events without the property. <c>= null</c> matches a missing or null property.
 /// <c>@Level</c> orders by severity (Verbose &lt; Debug &lt; Information &lt; Warning &lt; Error &lt; Fatal), so
-/// <c>@Level &gt;= 'Warning'</c> is warnings and worse; ordering against a level that isn't one of those is false.
+/// <c>@Level &gt;= 'Warning'</c> is warnings and worse. The value must be one of those names; a stored level outside
+/// that scale never satisfies an ordering.
 /// </remarks>
 public sealed record Comparison(Property Property, ComparisonOperator Operator, Literal Value, TextSpan Span) : Predicate(Span)
 {

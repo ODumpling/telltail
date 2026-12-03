@@ -64,7 +64,7 @@ public static partial class TqlParser
         private TqlNode ParseExpression(int minPrecedence)
         {
             var left = ParsePrefix();
-            while (InfixPrecedence(_current.Kind) is var precedence && precedence > minPrecedence)
+            while (InfixPrecedence(_current) is var precedence && precedence > minPrecedence)
             {
                 var op = Advance();
                 if (precedence == ComparisonPrecedence)
@@ -75,8 +75,8 @@ public static partial class TqlParser
                     }
 
                     var operand = ParseExpression(precedence);
-                    left = op.Kind is TokenKind.Like or TokenKind.CiContains
-                        ? BindTextMatch(left, op, operand)
+                    left = TextOperator(op) is { } textOperator
+                        ? BindTextMatch(left, op, textOperator, operand)
                         : BindComparison(left, op, operand);
                     continue;
                 }
@@ -171,9 +171,9 @@ public static partial class TqlParser
             return new HasPredicate(property, TextSpan.Between(has.Span, close.Span));
         }
 
-        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TqlNode right)
+        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right)
         {
-            var name = opToken.Kind == TokenKind.Like ? "like" : "ci_contains";
+            var name = op == TextMatchOperator.Like ? "like" : "ci_contains";
             if (right is Predicate)
             {
                 throw new TqlException("Expected a property or value here.", right.Span);
@@ -190,7 +190,6 @@ public static partial class TqlParser
                 throw new TqlException($"{builtIn} isn't text, so it can't be used with {name}.", opToken.Span);
             }
 
-            var op = opToken.Kind == TokenKind.Like ? TextMatchOperator.Like : TextMatchOperator.CiContains;
             return new TextMatch(property, op, pattern, span);
         }
 
@@ -284,14 +283,21 @@ public static partial class TqlParser
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
         };
 
-        private static int InfixPrecedence(TokenKind kind) => kind switch
+        private static int InfixPrecedence(Token token) => token.Kind switch
         {
             TokenKind.Or => OrPrecedence,
             TokenKind.And => AndPrecedence,
             TokenKind.Equal or TokenKind.NotEqual or TokenKind.Less or TokenKind.LessOrEqual
-                or TokenKind.Greater or TokenKind.GreaterOrEqual or TokenKind.Like or TokenKind.CiContains => ComparisonPrecedence,
+                or TokenKind.Greater or TokenKind.GreaterOrEqual => ComparisonPrecedence,
+            _ when TextOperator(token) is not null => ComparisonPrecedence,
             _ => 0,
         };
+
+        // like / ci_contains are operators only after an operand, so attributes may still be named Like.
+        private static TextMatchOperator? TextOperator(Token token) => token.Kind != TokenKind.Identifier ? null
+            : token.Text.Equals("like", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Like
+            : token.Text.Equals("ci_contains", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.CiContains
+            : null;
 
         // A string on its own is a message search.
         private static Predicate RequirePredicate(TqlNode node) => node switch

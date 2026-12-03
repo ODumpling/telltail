@@ -52,6 +52,8 @@ public sealed class ParserTests
     [InlineData("HAS ( Customer.Tier ) and not has(x)", "(has(Customer.Tier) and (not has(x)))")]
     [InlineData("has = 1", "(has = 1)")]
     [InlineData("has.x = 1", "(has.x = 1)")]
+    [InlineData("Like = 'yes' and has(ci_contains)", "((Like = 'yes') and has(ci_contains))")]
+    [InlineData("like like 'x%' or ci_contains ci_contains 'y'", "((like like 'x%') or (ci_contains ci_contains 'y'))")]
     [InlineData("@Level >= 'warning'", "(@Level >= 'Warning')")]
     [InlineData("'Debug' < @Level", "(@Level > 'Debug')")]
     [InlineData("@Level = 'warning'", "(@Level = 'warning')")]
