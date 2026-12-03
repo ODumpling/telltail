@@ -8,13 +8,13 @@ public static class EventEndpoints
 {
     public static RouteGroupBuilder MapEventEndpoints(this RouteGroupBuilder api)
     {
-        api.MapPost("/ingest/json", IngestJson).WithName("IngestJson");
+        api.MapPost("/ingest/json", IngestJson).WithName("IngestJson").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         api.MapGet("/events", Search).WithName("SearchEvents");
         return api;
     }
 
-    /// <summary>Accepts a JSON array of events; all or none are stored.</summary>
-    private static async Task<IResult> IngestJson(JsonElement body, IEventStore store, CancellationToken cancellationToken)
+    /// <summary>Accepts a JSON array of events; all or none are stored (minus those below the key's minimum level).</summary>
+    private static async Task<IResult> IngestJson(JsonElement body, HttpContext http, IEventStore store, CancellationToken cancellationToken)
     {
         if (body.ValueKind != JsonValueKind.Array)
         {
@@ -38,8 +38,13 @@ public static class EventEndpoints
             index++;
         }
 
-        await store.AppendAsync(events, cancellationToken);
-        return TypedResults.Ok(new IngestResult(events.Count));
+        var accepted = http.GetApiKey() is { } key ? ApiKeyIngest.Apply(events, key) : events;
+        if (accepted.Count > 0)
+        {
+            await store.AppendAsync(accepted, cancellationToken);
+        }
+
+        return TypedResults.Ok(new IngestResult(accepted.Count));
     }
 
     private static async Task<IResult> Search(IEventQuery query, int? limit, CancellationToken cancellationToken)

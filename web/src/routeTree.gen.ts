@@ -16,6 +16,8 @@ import { Route as EventsRouteImport } from './routes/events'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SignalsRouteImport } from './routes/signals'
 import { Route as TracesRouteImport } from './routes/traces'
+import { Route as SettingsIndexRouteImport } from './routes/settings.index'
+import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -52,24 +54,37 @@ const TracesRoute = TracesRouteImport.update({
   path: '/traces',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SettingsIndexRoute = SettingsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsApiKeysRoute = SettingsApiKeysRouteImport.update({
+  id: '/api-keys',
+  path: '/api-keys',
+  getParentRoute: () => SettingsRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
   '/dashboards': typeof DashboardsRoute
   '/events': typeof EventsRoute
-  '/settings': typeof SettingsRoute
+  '/settings': typeof SettingsRouteWithChildren
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
+  '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/': typeof SettingsIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
   '/dashboards': typeof DashboardsRoute
   '/events': typeof EventsRoute
-  '/settings': typeof SettingsRoute
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
+  '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings': typeof SettingsIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -77,9 +92,11 @@ export interface FileRoutesById {
   '/alerts': typeof AlertsRoute
   '/dashboards': typeof DashboardsRoute
   '/events': typeof EventsRoute
-  '/settings': typeof SettingsRoute
+  '/settings': typeof SettingsRouteWithChildren
   '/signals': typeof SignalsRoute
   '/traces': typeof TracesRoute
+  '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/': typeof SettingsIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -91,15 +108,18 @@ export interface FileRouteTypes {
     | '/settings'
     | '/signals'
     | '/traces'
+    | '/settings/api-keys'
+    | '/settings/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/alerts'
     | '/dashboards'
     | '/events'
-    | '/settings'
     | '/signals'
     | '/traces'
+    | '/settings/api-keys'
+    | '/settings'
   id:
     | '__root__'
     | '/'
@@ -109,6 +129,8 @@ export interface FileRouteTypes {
     | '/settings'
     | '/signals'
     | '/traces'
+    | '/settings/api-keys'
+    | '/settings/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -116,7 +138,7 @@ export interface RootRouteChildren {
   AlertsRoute: typeof AlertsRoute
   DashboardsRoute: typeof DashboardsRoute
   EventsRoute: typeof EventsRoute
-  SettingsRoute: typeof SettingsRoute
+  SettingsRoute: typeof SettingsRouteWithChildren
   SignalsRoute: typeof SignalsRoute
   TracesRoute: typeof TracesRoute
 }
@@ -172,15 +194,43 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof TracesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/settings/': {
+      id: '/settings/'
+      path: '/'
+      fullPath: '/settings/'
+      preLoaderRoute: typeof SettingsIndexRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/api-keys': {
+      id: '/settings/api-keys'
+      path: '/api-keys'
+      fullPath: '/settings/api-keys'
+      preLoaderRoute: typeof SettingsApiKeysRouteImport
+      parentRoute: typeof SettingsRoute
+    }
   }
 }
+
+interface SettingsRouteChildren {
+  SettingsApiKeysRoute: typeof SettingsApiKeysRoute
+  SettingsIndexRoute: typeof SettingsIndexRoute
+}
+
+const SettingsRouteChildren: SettingsRouteChildren = {
+  SettingsApiKeysRoute: SettingsApiKeysRoute,
+  SettingsIndexRoute: SettingsIndexRoute,
+}
+
+const SettingsRouteWithChildren = SettingsRoute._addFileChildren(
+  SettingsRouteChildren,
+)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AlertsRoute: AlertsRoute,
   DashboardsRoute: DashboardsRoute,
   EventsRoute: EventsRoute,
-  SettingsRoute: SettingsRoute,
+  SettingsRoute: SettingsRouteWithChildren,
   SignalsRoute: SignalsRoute,
   TracesRoute: TracesRoute,
 }

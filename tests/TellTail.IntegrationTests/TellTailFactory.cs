@@ -6,8 +6,9 @@ namespace TellTail.IntegrationTests;
 /// <summary>
 /// Hosts the server in-memory with a throwaway web root holding a stub index.html,
 /// so SPA hosting is testable without building web/, and a data folder in a temp dir.
+/// Ingest API keys are optional unless <see cref="RequireApiKey"/> is set.
 /// </summary>
-public sealed class TellTailFactory : WebApplicationFactory<Program>
+public class TellTailFactory : WebApplicationFactory<Program>
 {
     public const string IndexMarker = "<!-- telltail-test-index -->";
 
@@ -20,7 +21,8 @@ public sealed class TellTailFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>Uses an existing data folder (left in place on dispose), e.g. to simulate a restart.</summary>
-    public static TellTailFactory WithDataPath(string dataPath) => new(dataPath, ownsDataPath: false);
+    public static TellTailFactory WithDataPath(string dataPath, bool requireApiKey = false) =>
+        new(dataPath, ownsDataPath: false) { RequireApiKey = requireApiKey };
 
     private TellTailFactory(string dataPath, bool ownsDataPath)
     {
@@ -31,11 +33,14 @@ public sealed class TellTailFactory : WebApplicationFactory<Program>
 
     public string DataPath { get; }
 
+    public bool RequireApiKey { get; init; }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
         builder.UseWebRoot(_webRoot);
         builder.UseSetting("Storage:DataPath", DataPath);
+        builder.UseSetting("Ingest:RequireApiKey", RequireApiKey ? "true" : "false");
     }
 
     protected override void Dispose(bool disposing)

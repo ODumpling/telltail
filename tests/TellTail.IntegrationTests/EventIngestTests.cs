@@ -108,6 +108,20 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
         Assert.True(File.Exists(Path.Combine(factory.DataPath, DuckDbEventStore.FileName)));
     }
 
+    [Theory]
+    [InlineData("Authorization", "Bearer tt_unknown")]
+    [InlineData(TellTail.Server.ApiKeyAuthentication.CompatHeader, "tt_unknown")]
+    public async Task Unknown_key_is_rejected_even_when_keys_are_optional(string header, string value)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/api/ingest/json")
+        {
+            Content = new StringContent("""[{"message":"unknown key"}]""", Encoding.UTF8, "application/json"),
+        };
+        request.Headers.TryAddWithoutValidation(header, value);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(request, Ct)).StatusCode);
+    }
+
     private Task<HttpResponseMessage> PostJson(string json) =>
         _client.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
 

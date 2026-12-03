@@ -1,0 +1,33 @@
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
+using TellTail.Data.ApiKeys;
+
+namespace TellTail.Data;
+
+/// <summary>
+/// Metadata store (API keys, later users, signals, alerts, ...). Provider-neutral model;
+/// each database provider has a derived context that owns its own migration set.
+/// </summary>
+public abstract class MetadataDbContext(DbContextOptions options) : DbContext(options)
+{
+    public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        var apiKey = modelBuilder.Entity<ApiKey>();
+        apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);
+        apiKey.Property(k => k.TokenHash).HasMaxLength(64);
+        apiKey.HasIndex(k => k.TokenHash).IsUnique();
+        apiKey.Property(k => k.TokenPrefix).HasMaxLength(16);
+        apiKey.Property(k => k.MinimumLevel).HasMaxLength(16);
+        apiKey.Property(k => k.AppliedProperties)
+            .HasConversion(
+                v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+                v => JsonSerializer.Deserialize<Dictionary<string, string>>(v, (JsonSerializerOptions?)null) ?? new(),
+                new ValueComparer<Dictionary<string, string>>(
+                    (a, b) => a!.Count == b!.Count && !a.Except(b).Any(),
+                    v => v.Aggregate(0, (hash, kv) => HashCode.Combine(hash, kv.Key, kv.Value)),
+                    v => new Dictionary<string, string>(v)));
+    }
+}
