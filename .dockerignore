@@ -1,0 +1,11 @@
+# Allowlist: send only what the image build needs.
+*
+!global.json
+!Directory.Build.props
+!src/
+!web/
+
+**/bin/
+**/obj/
+**/node_modules/
+src/TellTail.Server/wwwroot/
