@@ -235,7 +235,8 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined) {
       ((prev.type === 'operator' && comparison.has(prev.text)) || (prev.type === 'name' && /^(like|ci_contains)$/i.test(prev.text)))
     if (valueSlot) {
       if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
-      const options = valuesFor(subject, data)
+      // like / ci_contains take text only.
+      const options = valuesFor(subject, data).filter((o) => prev.type === 'operator' || o.type === 'text')
       return options.length > 0 ? { from, to, options } : null
     }
 

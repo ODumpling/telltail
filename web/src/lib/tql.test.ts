@@ -85,6 +85,8 @@ describe('tqlCompletions', () => {
     expect(labels('@Resource.`service.version` like |')).toEqual(["'1.2.3'"])
     expect(labels('@level >= |')).toEqual(["'Verbose'", "'Debug'", "'Information'", "'Warning'", "'Error'", "'Fatal'"])
     expect(labels('Unknown = |')).toEqual([])
+    expect(labels('Elapsed like |')).toEqual([])
+    expect(labels('`http.method` ci_contains |')).toEqual(["'GET'", "'POST'"])
   })
 
   it('replaces the whole value being typed, including a closing quote', () => {

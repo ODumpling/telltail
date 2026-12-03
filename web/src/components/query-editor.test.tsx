@@ -61,6 +61,28 @@ describe('QueryEditor', () => {
     expect(editorText()).toBe("`http.method` = 'GET'")
   })
 
+  it('runs the text as typed on Enter while suggestions are open', async () => {
+    const { fetchMock, onSubmit } = renderEditor()
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const view = editorView()
+
+    setEditorText('`http.method` = ')
+    startCompletion(view)
+    await waitFor(() => expect(currentCompletions(view.state)).toHaveLength(2))
+    await settle()
+    await userEvent.setup().keyboard('{Enter}')
+
+    expect(onSubmit).toHaveBeenCalledWith('`http.method` = ')
+    expect(editorText()).toBe('`http.method` = ')
+  })
+
+  it('keeps error offsets for a URL filter with line breaks', () => {
+    renderEditor({ value: 'a = 1\r\nand b', error: { position: 11, length: 1 } })
+
+    expect(editorText()).toBe('a = 1  and b')
+    expect(screen.getByTestId('filter-error-span')).toHaveTextContent('b')
+  })
+
   it('stays on one line: pasted line breaks become spaces', () => {
     renderEditor()
 
@@ -93,7 +115,7 @@ describe('QueryEditor', () => {
     await waitFor(() => expect(currentCompletions(view.state).map((c) => c.label)).toContain('http.method'))
     await waitFor(() => expect(screen.getByRole('listbox')).toHaveTextContent('http.method'))
     await settle()
-    await user.keyboard('{Enter}')
+    await user.keyboard('{ArrowDown}{Enter}')
 
     expect(editorText()).toBe('`http.method`')
     expect(onSubmit).not.toHaveBeenCalled()
@@ -102,7 +124,7 @@ describe('QueryEditor', () => {
     startCompletion(view)
     await waitFor(() => expect(currentCompletions(view.state).map((c) => c.label)).toEqual(["'GET'", "'POST'"]))
     await settle()
-    await user.keyboard('{ArrowDown}{Enter}')
+    await user.keyboard('{ArrowDown}{ArrowDown}{Enter}')
 
     expect(editorText()).toBe("`http.method` = 'POST'")
     await user.keyboard('{Enter}')

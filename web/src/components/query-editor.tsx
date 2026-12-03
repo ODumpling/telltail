@@ -98,15 +98,17 @@ export function QueryEditor({
     const editor = new EditorView({
       parent: host.current!,
       state: EditorState.create({
-        doc: value,
+        // Line breaks (from a URL) become spaces one for one, so server error offsets still line up.
+        doc: value.replace(/[\r\n]/g, ' '),
         extensions: [
           singleLine,
           history(),
           closeBrackets(),
           tqlLanguage,
           syntaxHighlighting(tqlHighlightStyle),
-          // Its keymap (Enter accepts a suggestion) takes precedence over Enter-to-run below.
-          autocompletion({ override: [tqlCompletions(() => latest.current.catalog)], icons: false }),
+          // Nothing is preselected, so Enter runs the text as typed; after arrowing to a suggestion, Enter accepts it
+          // (the completion keymap takes precedence over Enter-to-run below).
+          autocompletion({ override: [tqlCompletions(() => latest.current.catalog)], icons: false, selectOnOpen: false }),
           keymap.of([
             ...closeBracketsKeymap,
             { key: 'Enter', run: (v) => (latest.current.onSubmit(v.state.doc.toString()), true) },
