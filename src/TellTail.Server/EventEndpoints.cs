@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
@@ -12,6 +13,7 @@ public static class EventEndpoints
     {
         api.MapPost("/ingest/json", IngestJson).WithName("IngestJson").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/events/export", Export).WithName("ExportEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         return api;
     }
@@ -64,37 +66,10 @@ public static class EventEndpoints
                 new Dictionary<string, string[]> { ["after"] = ["Invalid cursor; use the next value from a previous page."] });
         }
 
-        if (!SignalService.TryParseIds(signals, out var signalIds))
+        var (combined, invalid) = await ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, cancellationToken);
+        if (invalid is not null)
         {
-            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] });
-        }
-
-        Predicate? predicate = null;
-        if (!string.IsNullOrWhiteSpace(filter))
-        {
-            try
-            {
-                predicate = TqlParser.Parse(filter);
-            }
-            catch (TqlException ex)
-            {
-                return TypedResults.ValidationProblem(
-                    new Dictionary<string, string[]> { ["filter"] = [ex.Message] },
-                    title: "Invalid filter",
-                    extensions: new Dictionary<string, object?> { ["position"] = ex.Span.Start, ["length"] = ex.Span.Length });
-            }
-        }
-
-        // After the filter: an invalid filter is reported first, whatever the range (live mode relies on it).
-        if (limits.Value.CheckRange(from, to, time) is { } tooWide)
-        {
-            return tooWide;
-        }
-
-        var (combined, signalError) = await signalService.CombineAsync(signalIds, predicate, cancellationToken);
-        if (signalError is not null)
-        {
-            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });
+            return invalid;
         }
 
         var search = new EventSearch
@@ -108,6 +83,123 @@ public static class EventEndpoints
         var events = await query.SearchAsync(search, cancellationToken);
         var next = events.Count == search.Limit ? EventCursor.From(events[^1]).ToString() : null;
         return TypedResults.Ok(new EventPage(events, next));
+    }
+
+    /// <summary>Export output is flushed once this much is buffered, so large events don't pile up in memory.</summary>
+    private const int FlushBytes = 64 * 1024;
+
+    /// <summary>
+    /// Streams every event matching the filter, signals and range (as <see cref="Search"/> takes them), newest first, as a
+    /// download in <c>format</c> (<see cref="EventExportWriter"/>): at most <c>limit</c> events, default and cap
+    /// <c>Query:MaxRows</c>. Pages through the store by keyset, flushing each page, so the server never holds the whole
+    /// export. The first page is read before the response starts, so its errors (timeout, bad filter) are plain problem
+    /// responses; a timeout later aborts the connection (<see cref="QueryLimits"/>), so a cut-off file never looks complete.
+    /// </summary>
+    private static async Task<IResult> Export(
+        HttpContext http, IEventQuery query, string? format, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter,
+        string? signals, SignalService signalService, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+    {
+        if (!EventExportWriter.TryParseFormat(format, out var exportFormat))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["format"] = ["Use csv, json or clef."] });
+        }
+
+        if (limit is < 1)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["limit"] = ["The limit must be at least 1."] });
+        }
+
+        var (combined, invalid) = await ResolveFilterAsync(filter, signals, from, to, signalService, limits.Value, time, cancellationToken);
+        if (invalid is not null)
+        {
+            return invalid;
+        }
+
+        var remaining = limits.Value.CapRows(limit ?? int.MaxValue);
+        var search = new EventSearch { Limit = remaining, From = from, To = to, Filter = combined };
+        var page = await query.SearchAsync(search, cancellationToken);
+
+        // A timeout so far is still a plain 503. Once started, the response is never replaced by an error body: a later
+        // timeout aborts the connection (QueryLimits) rather than appending a problem to the file.
+        cancellationToken.ThrowIfCancellationRequested();
+        var response = http.Response;
+        response.ContentType = EventExportWriter.ContentType(exportFormat);
+        var stamp = time.GetUtcNow().ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+        var name = $"telltail-events-{stamp}.{EventExportWriter.Extension(exportFormat)}";
+        response.Headers.ContentDisposition = $"attachment; filename=\"{name}\"";
+        response.Headers.CacheControl = "no-store";
+        await response.StartAsync(CancellationToken.None);
+
+        using var writer = new EventExportWriter(exportFormat, response.BodyWriter);
+        writer.Start();
+        while (true)
+        {
+            foreach (var e in page)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                writer.Write(e);
+                if (!response.BodyWriter.CanGetUnflushedBytes || response.BodyWriter.UnflushedBytes >= FlushBytes)
+                {
+                    await response.BodyWriter.FlushAsync(cancellationToken);
+                }
+            }
+
+            remaining -= page.Count;
+            var full = page.Count == search.Limit;
+            if (!full || remaining == 0)
+            {
+                break;
+            }
+
+            await response.BodyWriter.FlushAsync(cancellationToken);
+            search = search with { Limit = remaining, After = EventCursor.From(page[^1]) };
+            page = await query.SearchAsync(search, cancellationToken);
+        }
+
+        writer.End();
+        await response.BodyWriter.FlushAsync(cancellationToken);
+        return TypedResults.Empty;
+    }
+
+    /// <summary>
+    /// The TQL <c>filter</c> ANDed with the saved <c>signals</c> (ids, <c>1,4</c>), or the 400 to return: malformed
+    /// signal ids, then an invalid filter (with <c>position</c>/<c>length</c>) whatever the range (live mode relies on
+    /// it), then a range wider than <c>Query:MaxRange</c>, then signals that can't be combined.
+    /// </summary>
+    private static async Task<(Predicate? Filter, IResult? Error)> ResolveFilterAsync(
+        string? filter, string? signals, DateTimeOffset? from, DateTimeOffset? to, SignalService signalService,
+        QueryLimitOptions limits, TimeProvider time, CancellationToken cancellationToken)
+    {
+        if (!SignalService.TryParseIds(signals, out var signalIds))
+        {
+            return (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] }));
+        }
+
+        Predicate? predicate = null;
+        if (!string.IsNullOrWhiteSpace(filter))
+        {
+            try
+            {
+                predicate = TqlParser.Parse(filter);
+            }
+            catch (TqlException ex)
+            {
+                return (null, TypedResults.ValidationProblem(
+                    new Dictionary<string, string[]> { ["filter"] = [ex.Message] },
+                    title: "Invalid filter",
+                    extensions: new Dictionary<string, object?> { ["position"] = ex.Span.Start, ["length"] = ex.Span.Length }));
+            }
+        }
+
+        if (limits.CheckRange(from, to, time) is { } tooWide)
+        {
+            return (null, tooWide);
+        }
+
+        var (combined, signalError) = await signalService.CombineAsync(signalIds, predicate, cancellationToken);
+        return signalError is null
+            ? (combined, null)
+            : (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] }));
     }
 
     /// <summary>One event by id, hot or sealed. 400 if the id isn't a UUID, 404 if no such event is stored.</summary>

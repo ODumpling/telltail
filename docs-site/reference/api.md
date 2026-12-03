@@ -45,6 +45,7 @@ See [Sending data](/ingest/).
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/events` | Read | Search: `filter` (TQL), `from`, `to`, `limit` (default 100, max 1000), `after` (cursor), `signals` (`1,4`) → `{ events, next }` |
+| `GET` | `/api/events/export` | Read | Download a search: `format` (`csv`, `json`, `clef`), `filter`, `from`, `to`, `signals`, `limit` (default and max `Query:MaxRows`); streamed newest first ([formats](/query/#export)) |
 | `GET` | `/api/events/{id}` | Read | One event by UUID (`404` if not stored) |
 | `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default 1000, max 10000) → `{ columns, rows, truncated }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |

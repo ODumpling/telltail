@@ -94,6 +94,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         foreach (var query in new[] { "", "?" + wider, "?to=2026-12-03T11:00:00Z", "?from=2026-01-01T00:00:00Z" })
         {
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events" + query, Ct));
+            await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events/export?format=json&" + query.TrimStart('?'), Ct));
             await AssertRangeTooLargeAsync(await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = Param(query, "from"), to = Param(query, "to") }, Ct));
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
         }
@@ -133,6 +134,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["c", "b"], page.Events.Select(e => e.Message));
         Assert.Equal(["a"], (await data.PageAsync("?limit=100&after=" + Uri.EscapeDataString(page.Next!))).Events.Select(e => e.Message));
 
+        var export = await data.Client.GetStringAsync("/api/events/export?format=json&limit=100", Ct);
+        Assert.Equal(["c", "b"], JsonDocument.Parse(export).RootElement.EnumerateArray().Select(e => e.GetProperty("message").GetString()));
+
         var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*) group by time(30m)", limit = 100 }, Ct);
         var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.Equal(2, result.GetProperty("rows").GetArrayLength());
@@ -144,6 +148,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [
         ("events", () => new HttpRequestMessage(HttpMethod.Get, "/api/events?filter=" + Uri.EscapeDataString("@Message = 'a'"))),
         ("event", () => new HttpRequestMessage(HttpMethod.Get, $"/api/events/{eventId}")),
+        ("export", () => new HttpRequestMessage(HttpMethod.Get, "/api/events/export?format=csv&filter=" + Uri.EscapeDataString("@Message = 'a'"))),
         ("query", () => new HttpRequestMessage(HttpMethod.Post, "/api/query") { Content = JsonContent.Create(new { query = "select count(*) group by time(1h)" }) }),
         ("properties", () => new HttpRequestMessage(HttpMethod.Get, "/api/properties")),
         ("traces list", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces")),

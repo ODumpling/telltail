@@ -214,6 +214,10 @@ public sealed class AuthTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, search.StatusCode);
         Assert.Contains("keyed", await search.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Forbidden, (await anonymous.SendAsync(WithKey(HttpMethod.Get, "/api/events", ingestKey), Ct)).StatusCode);
+        var export = await anonymous.SendAsync(WithKey(HttpMethod.Get, "/api/events/export?format=clef", readKey), Ct);
+        Assert.Equal(HttpStatusCode.OK, export.StatusCode);
+        Assert.Contains("keyed", await export.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Forbidden, (await anonymous.SendAsync(WithKey(HttpMethod.Get, "/api/events/export?format=clef", ingestKey), Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.SendAsync(WithKey(HttpMethod.Get, "/api/apikeys", readKey), Ct)).StatusCode);
 
         // A keyed ingest that also happens to carry the session cookie needs no CSRF header.

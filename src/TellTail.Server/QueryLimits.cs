@@ -21,7 +21,8 @@ public static partial class QueryLimits
     /// <summary>
     /// Runs the endpoint under <c>Query:Timeout</c>: its <see cref="CancellationToken"/> parameter (bound to
     /// <c>RequestAborted</c>, so a client that goes away stops the query) also cancels when the timeout passes, which
-    /// becomes a 503 <see cref="TimeoutCode"/> (as does a <see cref="QueryTimeoutException"/> from a shared query).
+    /// becomes a 503 <see cref="TimeoutCode"/> (as does a <see cref="QueryTimeoutException"/> from a shared query), or an
+    /// aborted connection if the endpoint already started streaming its response.
     /// </summary>
     public static RouteHandlerBuilder WithQueryLimits(this RouteHandlerBuilder builder) =>
         builder.AddEndpointFilter(async (context, next) =>
@@ -46,6 +47,13 @@ public static partial class QueryLimits
             catch (QueryTimeoutException ex)
             {
                 LogTimedOut(http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(QueryLimits)), http.Request.Path.Value, ex.Timeout);
+                if (http.Response.HasStarted)
+                {
+                    // A streamed response (export) is cut off: drop the connection so the client sees a failure, not a short file.
+                    http.Abort();
+                    return TypedResults.Empty;
+                }
+
                 return TypedResults.Problem(
                     statusCode: StatusCodes.Status503ServiceUnavailable,
                     title: "Query timed out",
