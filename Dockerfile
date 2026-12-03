@@ -2,7 +2,7 @@
 
 # Embedded mode: one process, all data under the /data volume.
 #   docker build -t telltail .
-#   docker run -p 5341:80 -v telltail:/data telltail
+#   docker run -p 5341:80 -p 4317:4317 -v telltail:/data telltail   (4317 = OTLP/gRPC)
 
 # 1. Web: build the SPA into the server's wwwroot.
 FROM node:24-bookworm-slim AS web
@@ -35,7 +35,7 @@ RUN mkdir /data && chown $APP_UID:$APP_UID /data
 VOLUME /data
 ENV ASPNETCORE_HTTP_PORTS=80 \
     Storage__DataPath=/data
-EXPOSE 80
+EXPOSE 80 4317
 # Non-root user shipped with the base image (uid 1654). Docker lets it bind port 80.
 USER $APP_UID
 ENTRYPOINT ["dotnet", "TellTail.Server.dll"]

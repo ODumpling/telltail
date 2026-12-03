@@ -33,43 +33,62 @@ public static class OtlpEndpoints
 
     private static Task<IResult> IngestLogs(HttpContext http, CancellationToken cancellationToken) =>
         IngestAsync<ExportLogsServiceRequest>(http, cancellationToken, async (request, encoding) =>
-        {
-            var batch = OtlpLogNormalizer.Normalize(request, DateTimeOffset.UtcNow);
-            var key = http.GetApiKey();
-            var accepted = key is null ? batch.Events : ApiKeyIngest.Apply(batch.Events, key);
-            if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
-            {
-                return Error(encoding, failure.StatusCode, failure.Title);
-            }
-
-            var response = new ExportLogsServiceResponse();
-            if (batch.Rejected > 0)
-            {
-                response.PartialSuccess = new ExportLogsPartialSuccess { RejectedLogRecords = batch.Rejected, ErrorMessage = batch.Error ?? "" };
-            }
-
-            return new OtlpResult(response, encoding, StatusCodes.Status200OK);
-        });
+            Respond(await ExportLogsAsync(http, request, cancellationToken), encoding));
 
     private static Task<IResult> IngestTraces(HttpContext http, CancellationToken cancellationToken) =>
         IngestAsync<ExportTraceServiceRequest>(http, cancellationToken, async (request, encoding) =>
+            Respond(await ExportTracesAsync(http, request, cancellationToken), encoding));
+
+    /// <summary>
+    /// Normalizes a logs request, applies the request's API key and stores the events: the response (with
+    /// <c>partial_success</c> when records were rejected), or why they weren't stored. Shared by OTLP/HTTP and OTLP/gRPC.
+    /// </summary>
+    internal static async Task<(ExportLogsServiceResponse? Response, StoreFailure? Failure)> ExportLogsAsync(
+        HttpContext http, ExportLogsServiceRequest request, CancellationToken cancellationToken)
+    {
+        var batch = OtlpLogNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        var key = http.GetApiKey();
+        var accepted = key is null ? batch.Events : ApiKeyIngest.Apply(batch.Events, key);
+        if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
         {
-            var batch = OtlpSpanNormalizer.Normalize(request, DateTimeOffset.UtcNow);
-            var key = http.GetApiKey();
-            var accepted = key is null ? batch.Spans : ApiKeyIngest.Apply(batch.Spans, key);
-            if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
-            {
-                return Error(encoding, failure.StatusCode, failure.Title);
-            }
+            return (null, failure);
+        }
 
-            var response = new ExportTraceServiceResponse();
-            if (batch.Rejected > 0)
-            {
-                response.PartialSuccess = new ExportTracePartialSuccess { RejectedSpans = batch.Rejected, ErrorMessage = batch.Error ?? "" };
-            }
+        var response = new ExportLogsServiceResponse();
+        if (batch.Rejected > 0)
+        {
+            response.PartialSuccess = new ExportLogsPartialSuccess { RejectedLogRecords = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+        }
 
-            return new OtlpResult(response, encoding, StatusCodes.Status200OK);
-        });
+        return (response, null);
+    }
+
+    /// <summary><see cref="ExportLogsAsync"/> for spans.</summary>
+    internal static async Task<(ExportTraceServiceResponse? Response, StoreFailure? Failure)> ExportTracesAsync(
+        HttpContext http, ExportTraceServiceRequest request, CancellationToken cancellationToken)
+    {
+        var batch = OtlpSpanNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        var key = http.GetApiKey();
+        var accepted = key is null ? batch.Spans : ApiKeyIngest.Apply(batch.Spans, key);
+        if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
+        {
+            return (null, failure);
+        }
+
+        var response = new ExportTraceServiceResponse();
+        if (batch.Rejected > 0)
+        {
+            response.PartialSuccess = new ExportTracePartialSuccess { RejectedSpans = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+        }
+
+        return (response, null);
+    }
+
+    private static IResult Respond<T>((T? Response, StoreFailure? Failure) result, OtlpEncoding encoding)
+        where T : class, IMessage =>
+        result.Failure is { } failure
+            ? Error(encoding, failure.StatusCode, failure.Title)
+            : new OtlpResult(result.Response!, encoding, StatusCodes.Status200OK);
 
     /// <summary>Decodes the request body, mapping transport failures to OTLP errors, then hands it to <paramref name="store"/>.</summary>
     private static async Task<IResult> IngestAsync<TRequest>(
