@@ -3,55 +3,92 @@ using Microsoft.Extensions.Hosting.WindowsServices;
 using TellTail.Alerts;
 using TellTail.Server;
 
-var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+// Startup failures (e.g. a store not reachable) exit with code 1 instead of escaping Main: the runtime's crash
+// abort cannot end PID 1 in a container, which then hangs at 100% CPU instead of being restarted.
+WebApplication? app = null;
+try
 {
-    Args = args,
-    // Services start in System32 (Windows) or / (systemd); resolve wwwroot and relative paths from the install folder.
-    ContentRootPath = WindowsServiceHelpers.IsWindowsService() || SystemdHelpers.IsSystemdService() ? AppContext.BaseDirectory : null,
-});
-
-// No-ops unless running as a Windows service / systemd unit (Type=notify readiness, journald log format).
-builder.Services.AddWindowsService();
-builder.Services.AddSystemd();
-
-if (MigrateCommand.Matches(args))
-{
-    using var cancel = new CancellationTokenSource();
-    Console.CancelKeyPress += (_, e) =>
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions
     {
-        e.Cancel = true;
-        cancel.Cancel();
-    };
-    return await MigrateCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token);
+        Args = args,
+        // Services start in System32 (Windows) or / (systemd); resolve wwwroot and relative paths from the install folder.
+        ContentRootPath = WindowsServiceHelpers.IsWindowsService() || SystemdHelpers.IsSystemdService() ? AppContext.BaseDirectory : null,
+    });
+
+    // No-ops unless running as a Windows service / systemd unit (Type=notify readiness, journald log format).
+    builder.Services.AddWindowsService();
+    builder.Services.AddSystemd();
+
+    if (MigrateCommand.Matches(args))
+    {
+        using var cancel = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cancel.Cancel();
+        };
+        return await MigrateCommand.RunAsync(args, builder.Configuration, builder.Environment.ContentRootPath, Console.Out, Console.Error, cancel.Token);
+    }
+
+    builder.AddServiceDefaults();
+    builder.AddCluster();
+    builder.AddEventStorage();
+    builder.AddIngestPipeline();
+    builder.AddOtlpGrpc();
+    builder.AddLiveTail();
+    builder.AddMetadataStorage();
+    builder.Services.AddAlerts();
+    builder.AddApiKeyAuthentication();
+    builder.AddUserAuthentication();
+
+    app = builder.Build();
+
+    app.InitializeMetadata();
+
+    app.MapDefaultEndpoints();
+    app.UseSpaFiles();
+    app.UseCsrfProtection();
+    app.UseAuthentication();
+    app.UseAuthorization();
+    app.UseRateLimiter();
+    app.MapApi();
+    app.MapLiveTail();
+    app.MapSpa();
+
+    // Not app.Run(): it disposes the host (and its loggers) before the catch below could log.
+    try
+    {
+        await app.StartAsync();
+    }
+    catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested)
+    {
+        // Stopped (service stop, SIGTERM) while still starting: not a crash. Shut down normally below, so a
+        // Windows service reports stopped before the process exits (else its recovery restarts it).
+    }
+
+    await app.WaitForShutdownAsync();
+    return 0;
 }
+catch (Exception ex) when (ex is not HostAbortedException)
+{
+    if (app is null)
+    {
+        Console.Error.WriteLine($"TellTail stopped on an unhandled error: {ex}");
+    }
+    else
+    {
+        app.Logger.LogCritical(ex, "TellTail stopped on an unhandled error");
+    }
 
-builder.AddServiceDefaults();
-builder.AddCluster();
-builder.AddEventStorage();
-builder.AddIngestPipeline();
-builder.AddOtlpGrpc();
-builder.AddLiveTail();
-builder.AddMetadataStorage();
-builder.Services.AddAlerts();
-builder.AddApiKeyAuthentication();
-builder.AddUserAuthentication();
-
-var app = builder.Build();
-
-app.InitializeMetadata();
-
-app.MapDefaultEndpoints();
-app.UseSpaFiles();
-app.UseCsrfProtection();
-app.UseAuthentication();
-app.UseAuthorization();
-app.UseRateLimiter();
-app.MapApi();
-app.MapLiveTail();
-app.MapSpa();
-
-app.Run();
-return 0;
+    return 1;
+}
+finally
+{
+    if (app is not null)
+    {
+        await app.DisposeAsync();
+    }
+}
 
 /// <summary>Entry point; public so integration tests can host it via WebApplicationFactory.</summary>
 public partial class Program;
