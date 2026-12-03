@@ -2,5 +2,5 @@
 
 Unmodified copies, compiled by `Grpc.Tools` (see `TellTail.Ingest.csproj`). Apache License 2.0, headers kept.
 
-- `opentelemetry/proto/**` — [open-telemetry/opentelemetry-proto](https://github.com/open-telemetry/opentelemetry-proto) `v1.11.1`. Add other signals' files (e.g. `trace/v1`, `collector/trace/v1`) from the same tag.
+- `opentelemetry/proto/**` — [open-telemetry/opentelemetry-proto](https://github.com/open-telemetry/opentelemetry-proto) `v1.11.1`. Logs and traces (`logs/v1`, `trace/v1`, `collector/{logs,trace}/v1`); add other signals' files from the same tag.
 - `google/rpc/status.proto` — [googleapis/googleapis](https://github.com/googleapis/googleapis) `ebd1d23`. OTLP error response body.

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using TellTail.Core.Events;
+using TellTail.Core.Traces;
 using TellTail.Data.ApiKeys;
 
 namespace TellTail.Server;
@@ -14,7 +15,7 @@ public static class ApiKeyIngest
     public static IReadOnlyList<LogEvent> Apply(IReadOnlyList<LogEvent> events, ApiKey key)
     {
         var minimumRank = key.MinimumLevel is null ? null : LogLevels.Rank(key.MinimumLevel);
-        var applied = key.AppliedProperties.Select(p => (p.Key, Value: JsonSerializer.SerializeToElement(p.Value))).ToList();
+        var applied = AppliedProperties(key);
 
         var result = new List<LogEvent>(events.Count);
         foreach (var e in events)
@@ -24,21 +25,36 @@ public static class ApiKeyIngest
                 continue;
             }
 
-            var attributes = e.Attributes;
-            if (applied.Count > 0)
-            {
-                var merged = new Dictionary<string, JsonElement>(e.Attributes, StringComparer.Ordinal);
-                foreach (var (name, value) in applied)
-                {
-                    merged[name] = value;
-                }
-
-                attributes = merged;
-            }
-
-            result.Add(e with { Attributes = attributes, ApiKeyId = (uint)key.Id });
+            result.Add(e with { Attributes = Merge(e.Attributes, applied), ApiKeyId = (uint)key.Id });
         }
 
         return result;
+    }
+
+    /// <summary>Adds the key's applied properties to each span's attributes and stamps the key id (minimum level doesn't apply).</summary>
+    public static IReadOnlyList<Span> Apply(IReadOnlyList<Span> spans, ApiKey key)
+    {
+        var applied = AppliedProperties(key);
+        return [.. spans.Select(s => s with { Attributes = Merge(s.Attributes, applied), ApiKeyId = (uint)key.Id })];
+    }
+
+    private static List<(string Key, JsonElement Value)> AppliedProperties(ApiKey key) =>
+        [.. key.AppliedProperties.Select(p => (p.Key, JsonSerializer.SerializeToElement(p.Value)))];
+
+    private static IReadOnlyDictionary<string, JsonElement> Merge(
+        IReadOnlyDictionary<string, JsonElement> attributes, List<(string Key, JsonElement Value)> applied)
+    {
+        if (applied.Count == 0)
+        {
+            return attributes;
+        }
+
+        var merged = new Dictionary<string, JsonElement>(attributes, StringComparer.Ordinal);
+        foreach (var (name, value) in applied)
+        {
+            merged[name] = value;
+        }
+
+        return merged;
     }
 }

@@ -18,6 +18,7 @@ public static class ApiEndpoints
 
         app.MapAuthEndpoints();
         api.MapEventEndpoints();
+        api.MapTraceEndpoints();
         api.MapApiKeyEndpoints();
         api.MapStorageAdminEndpoints();
         api.MapRetentionEndpoints();

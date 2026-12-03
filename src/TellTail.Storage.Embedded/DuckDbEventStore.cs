@@ -8,7 +8,8 @@ namespace TellTail.Storage.Embedded;
 
 /// <summary>
 /// Embedded event store: the DuckDB hot table in <c>&lt;data&gt;/hot.duckdb</c> plus sealed Parquet
-/// segments under <c>&lt;data&gt;/segments/events</c> (see <see cref="SealAsync"/>).
+/// segments under <c>&lt;data&gt;/segments/events</c> (see <see cref="SealAsync(CancellationToken)"/>); spans likewise
+/// (<c>spans</c> table, <c>segments/spans</c>).
 /// </summary>
 /// <remarks>
 /// Each operation opens its own connection; DuckDB.NET shares one database instance per file path.
@@ -84,13 +85,14 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     private long _hotRows;
     private bool _disposed;
 
-    private DuckDbEventStore(string dataPath, string connectionString, DuckDBConnection keepAlive, long hotRows)
+    private DuckDbEventStore(string dataPath, string connectionString, DuckDBConnection keepAlive, long hotRows, long hotSpanRows)
     {
         _dataPath = dataPath;
         _connectionString = connectionString;
         _keepAlive = keepAlive;
         _reaper = new SegmentFileReaper(dataPath);
         _hotRows = hotRows;
+        _hotSpanRows = hotSpanRows;
     }
 
     /// <summary>Approximate number of events in the hot table (not yet sealed).</summary>
@@ -108,14 +110,16 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         {
             keepAlive.Open();
             using var command = keepAlive.CreateCommand();
-            command.CommandText = Schema + CatalogSchema;
+            command.CommandText = Schema + SpanSchema + CatalogSchema;
             command.ExecuteNonQuery();
 
             RemoveUncommittedSegmentFiles(keepAlive, dataPath);
 
             command.CommandText = "SELECT count(*) FROM events";
             var hotRows = Convert.ToInt64(command.ExecuteScalar());
-            return new DuckDbEventStore(dataPath, connectionString, keepAlive, hotRows);
+            command.CommandText = "SELECT count(*) FROM spans";
+            var hotSpanRows = Convert.ToInt64(command.ExecuteScalar());
+            return new DuckDbEventStore(dataPath, connectionString, keepAlive, hotRows, hotSpanRows);
         }
         catch
         {

@@ -1,7 +1,4 @@
-using System.Buffers;
-using System.Text.Encodings.Web;
 using System.Text.Json;
-using Google.Protobuf;
 using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Common.V1;
 using OpenTelemetry.Proto.Logs.V1;
@@ -25,8 +22,6 @@ public static class OtlpLogNormalizer
 {
     public const string OriginalFormatAttribute = "{OriginalFormat}";
 
-    private static readonly JsonWriterOptions WriterOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-
     public static OtlpLogBatch Normalize(ExportLogsServiceRequest request, DateTimeOffset ingestedAt)
     {
         var events = new List<LogEvent>();
@@ -39,9 +34,9 @@ public static class OtlpLogNormalizer
             string? service = null, environment = null, resourceError = null;
             try
             {
-                resource = ToResource(resourceLogs.Resource);
+                resource = OtlpValues.ToResource(resourceLogs.Resource);
                 service = resource.GetValueOrDefault("service.name");
-                environment = resource.GetValueOrDefault("deployment.environment.name") ?? resource.GetValueOrDefault("deployment.environment");
+                environment = OtlpValues.Environment(resource);
             }
             catch (Exception ex) when (ex is InvalidEventException or ArgumentException)
             {
@@ -73,20 +68,6 @@ public static class OtlpLogNormalizer
         return new OtlpLogBatch(events, rejected, error);
     }
 
-    private static Dictionary<string, string> ToResource(OpenTelemetry.Proto.Resource.V1.Resource? resource)
-    {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var attribute in resource?.Attributes ?? [])
-        {
-            var value = attribute.Value?.ValueCase == AnyValue.ValueOneofCase.StringValue
-                ? attribute.Value.StringValue
-                : ToJsonText(attribute.Value);
-            result[NoNul(attribute.Key, "resource")] = NoNul(value, "resource");
-        }
-
-        return result;
-    }
-
     private static LogEvent Normalize(
         LogRecord record,
         InstrumentationScope? scope,
@@ -95,10 +76,10 @@ public static class OtlpLogNormalizer
         string? environment,
         DateTimeOffset ingestedAt)
     {
-        var attributes = ToDictionary(record.Attributes);
-        AddIfAbsent(attributes, "otel.scope.name", scope?.Name);
-        AddIfAbsent(attributes, "otel.scope.version", scope?.Version);
-        AddIfAbsent(attributes, "event.name", record.EventName);
+        var attributes = OtlpValues.ToDictionary(record.Attributes);
+        OtlpValues.AddIfAbsent(attributes, "otel.scope.name", scope?.Name);
+        OtlpValues.AddIfAbsent(attributes, "otel.scope.version", scope?.Version);
+        OtlpValues.AddIfAbsent(attributes, "event.name", record.EventName);
 
         string? template = null;
         if (attributes.Remove(OriginalFormatAttribute, out var originalFormat) && originalFormat.ValueKind == JsonValueKind.String)
@@ -109,7 +90,7 @@ public static class OtlpLogNormalizer
         var body = record.Body;
         var bodyText = body is null || body.ValueCase == AnyValue.ValueOneofCase.None ? null
             : body.ValueCase == AnyValue.ValueOneofCase.StringValue ? body.StringValue
-            : ToJsonText(body);
+            : OtlpValues.ToJsonText(body);
         template ??= bodyText ?? (record.EventName.Length > 0 ? record.EventName : "");
         var message = bodyText is not null && (bodyText != template || body!.ValueCase != AnyValue.ValueOneofCase.StringValue)
             ? bodyText
@@ -127,22 +108,22 @@ public static class OtlpLogNormalizer
         }
 
         var nanos = record.TimeUnixNano != 0 ? record.TimeUnixNano : record.ObservedTimeUnixNano;
-        var at = nanos != 0 ? DateTimeOffset.UnixEpoch.AddTicks((long)(nanos / 100)) : ingestedAt.ToUniversalTime();
+        var at = nanos != 0 ? OtlpValues.FromUnixNanos(nanos) : ingestedAt.ToUniversalTime();
 
         return new LogEvent
         {
             Id = Guid.CreateVersion7(at),
             Timestamp = at,
             IngestedAt = ingestedAt.ToUniversalTime(),
-            Level = NoNul(Level(record), "severity_text"),
-            MessageTemplate = NoNul(template, "body"),
-            Message = NoNul(message, "body"),
+            Level = OtlpValues.NoNul(Level(record), "severity_text"),
+            MessageTemplate = OtlpValues.NoNul(template, "body"),
+            Message = OtlpValues.NoNul(message, "body"),
             TemplateHash = MessageTemplates.Hash(template),
-            Exception = exception is null ? null : NoNul(exception, "exception"),
+            Exception = exception is null ? null : OtlpValues.NoNul(exception, "exception"),
             Service = service,
             Environment = environment,
-            TraceId = Hex(record.TraceId),
-            SpanId = Hex(record.SpanId),
+            TraceId = OtlpValues.Hex(record.TraceId),
+            SpanId = OtlpValues.Hex(record.SpanId),
             Attributes = attributes,
             Resource = resource,
         };
@@ -159,103 +140,4 @@ public static class OtlpLogNormalizer
         >= 21 and <= 24 => LogLevels.Fatal,
         _ => LogLevels.Normalize(record.SeverityText),
     };
-
-    private static void AddIfAbsent(Dictionary<string, JsonElement> attributes, string name, string? value)
-    {
-        if (!string.IsNullOrEmpty(value) && !attributes.ContainsKey(name))
-        {
-            attributes[name] = JsonSerializer.SerializeToElement(value);
-        }
-    }
-
-    // Empty or all-zero ids mean "not set".
-    private static string? Hex(ByteString id) =>
-        id.Span.IndexOfAnyExcept((byte)0) < 0 ? null : Convert.ToHexStringLower(id.Span);
-
-    private static string NoNul(string value, string field) => value.Contains('\0')
-        ? throw new InvalidEventException($"'{field}' must not contain NUL characters.")
-        : value;
-
-    private static Dictionary<string, JsonElement> ToDictionary(IEnumerable<KeyValue> attributes)
-    {
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer, WriterOptions))
-        {
-            writer.WriteStartObject();
-            foreach (var attribute in attributes)
-            {
-                writer.WritePropertyName(attribute.Key);
-                Write(writer, attribute.Value);
-            }
-
-            writer.WriteEndObject();
-        }
-
-        using var document = JsonDocument.Parse(buffer.WrittenMemory, new JsonDocumentOptions { MaxDepth = 256 });
-        var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var property in document.RootElement.Clone().EnumerateObject())
-        {
-            result[property.Name] = property.Value; // duplicate keys: last wins
-        }
-
-        return result;
-    }
-
-    private static string ToJsonText(AnyValue? value)
-    {
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer, WriterOptions))
-        {
-            Write(writer, value);
-        }
-
-        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
-    }
-
-    private static void Write(Utf8JsonWriter writer, AnyValue? value)
-    {
-        switch (value?.ValueCase)
-        {
-            case AnyValue.ValueOneofCase.StringValue:
-                writer.WriteStringValue(value.StringValue);
-                break;
-            case AnyValue.ValueOneofCase.BoolValue:
-                writer.WriteBooleanValue(value.BoolValue);
-                break;
-            case AnyValue.ValueOneofCase.IntValue:
-                writer.WriteNumberValue(value.IntValue);
-                break;
-            case AnyValue.ValueOneofCase.DoubleValue when double.IsFinite(value.DoubleValue):
-                writer.WriteNumberValue(value.DoubleValue);
-                break;
-            case AnyValue.ValueOneofCase.DoubleValue:
-                writer.WriteStringValue(value.DoubleValue.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                break;
-            case AnyValue.ValueOneofCase.BytesValue:
-                writer.WriteBase64StringValue(value.BytesValue.Span);
-                break;
-            case AnyValue.ValueOneofCase.ArrayValue:
-                writer.WriteStartArray();
-                foreach (var item in value.ArrayValue.Values)
-                {
-                    Write(writer, item);
-                }
-
-                writer.WriteEndArray();
-                break;
-            case AnyValue.ValueOneofCase.KvlistValue:
-                writer.WriteStartObject();
-                foreach (var item in value.KvlistValue.Values)
-                {
-                    writer.WritePropertyName(item.Key);
-                    Write(writer, item.Value);
-                }
-
-                writer.WriteEndObject();
-                break;
-            default:
-                writer.WriteNullValue();
-                break;
-        }
-    }
 }

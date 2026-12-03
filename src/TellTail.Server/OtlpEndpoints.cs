@@ -2,13 +2,14 @@ using System.IO.Compression;
 using Google.Protobuf;
 using Microsoft.AspNetCore.Http.Features;
 using OpenTelemetry.Proto.Collector.Logs.V1;
+using OpenTelemetry.Proto.Collector.Trace.V1;
 using TellTail.Ingest;
 using TellTail.Ingest.Otlp;
 
 namespace TellTail.Server;
 
 /// <summary>
-/// OTLP/HTTP ingest (<c>POST /v1/logs</c>): binary protobuf or OTLP/JSON, optionally gzip-compressed, authenticated
+/// OTLP/HTTP ingest (<c>POST /v1/logs</c>, <c>POST /v1/traces</c>): binary protobuf or OTLP/JSON, optionally gzip-compressed, authenticated
 /// like every other ingest endpoint (API key via <c>Authorization: Bearer</c> or the compat header).
 /// </summary>
 /// <remarks>
@@ -26,10 +27,54 @@ public static class OtlpEndpoints
     public static IEndpointRouteBuilder MapOtlpHttp(this IEndpointRouteBuilder app)
     {
         app.MapPost($"{Prefix}/logs", IngestLogs).WithName("OtlpLogs").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        app.MapPost($"{Prefix}/traces", IngestTraces).WithName("OtlpTraces").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         return app;
     }
 
-    private static async Task<IResult> IngestLogs(HttpContext http, CancellationToken cancellationToken)
+    private static Task<IResult> IngestLogs(HttpContext http, CancellationToken cancellationToken) =>
+        IngestAsync<ExportLogsServiceRequest>(http, cancellationToken, async (request, encoding) =>
+        {
+            var batch = OtlpLogNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+            var key = http.GetApiKey();
+            var accepted = key is null ? batch.Events : ApiKeyIngest.Apply(batch.Events, key);
+            if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
+            {
+                return Error(encoding, failure.StatusCode, failure.Title);
+            }
+
+            var response = new ExportLogsServiceResponse();
+            if (batch.Rejected > 0)
+            {
+                response.PartialSuccess = new ExportLogsPartialSuccess { RejectedLogRecords = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+            }
+
+            return new OtlpResult(response, encoding, StatusCodes.Status200OK);
+        });
+
+    private static Task<IResult> IngestTraces(HttpContext http, CancellationToken cancellationToken) =>
+        IngestAsync<ExportTraceServiceRequest>(http, cancellationToken, async (request, encoding) =>
+        {
+            var batch = OtlpSpanNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+            var key = http.GetApiKey();
+            var accepted = key is null ? batch.Spans : ApiKeyIngest.Apply(batch.Spans, key);
+            if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
+            {
+                return Error(encoding, failure.StatusCode, failure.Title);
+            }
+
+            var response = new ExportTraceServiceResponse();
+            if (batch.Rejected > 0)
+            {
+                response.PartialSuccess = new ExportTracePartialSuccess { RejectedSpans = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+            }
+
+            return new OtlpResult(response, encoding, StatusCodes.Status200OK);
+        });
+
+    /// <summary>Decodes the request body, mapping transport failures to OTLP errors, then hands it to <paramref name="store"/>.</summary>
+    private static async Task<IResult> IngestAsync<TRequest>(
+        HttpContext http, CancellationToken cancellationToken, Func<TRequest, OtlpEncoding, Task<IResult>> store)
+        where TRequest : IMessage<TRequest>, new()
     {
         if (OtlpPayload.FromContentType(http.Request.ContentType) is not { } encoding)
         {
@@ -37,7 +82,7 @@ public static class OtlpEndpoints
                 $"Content-Type must be {OtlpPayload.ProtobufContentType} or {OtlpPayload.JsonContentType}.");
         }
 
-        ExportLogsServiceRequest request;
+        TRequest request;
         try
         {
             if (await ReadBodyAsync(http, encoding, cancellationToken) is not { } body)
@@ -45,7 +90,7 @@ public static class OtlpEndpoints
                 return Error(encoding, StatusCodes.Status413PayloadTooLarge, "Request body is too large.");
             }
 
-            request = OtlpPayload.Parse<ExportLogsServiceRequest>(body, encoding);
+            request = OtlpPayload.Parse<TRequest>(body, encoding);
         }
         catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
         {
@@ -60,21 +105,7 @@ public static class OtlpEndpoints
             return Error(encoding, StatusCodes.Status400BadRequest, ex.Message);
         }
 
-        var batch = OtlpLogNormalizer.Normalize(request, DateTimeOffset.UtcNow);
-        var key = http.GetApiKey();
-        var accepted = key is null ? batch.Events : ApiKeyIngest.Apply(batch.Events, key);
-        if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
-        {
-            return Error(encoding, failure.StatusCode, failure.Title);
-        }
-
-        var response = new ExportLogsServiceResponse();
-        if (batch.Rejected > 0)
-        {
-            response.PartialSuccess = new ExportLogsPartialSuccess { RejectedLogRecords = batch.Rejected, ErrorMessage = batch.Error ?? "" };
-        }
-
-        return new OtlpResult(response, encoding, StatusCodes.Status200OK);
+        return await store(request, encoding);
     }
 
     /// <summary>The (decompressed) body, or null when it exceeds the request body limit.</summary>

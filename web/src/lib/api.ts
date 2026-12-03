@@ -9,6 +9,9 @@ export class UnauthorizedError extends Error {}
 /** The user's role no longer allows this (403); the app re-reads the session so the UI matches the new role. */
 export class ForbiddenError extends Error {}
 
+/** The resource doesn't exist (404). */
+export class NotFoundError extends Error {}
+
 /** Sent with every state-changing request; the server rejects cookie requests without it (CSRF). */
 const csrfHeaders = { 'X-TellTail-Csrf': '1' }
 
@@ -16,6 +19,7 @@ async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, { headers: { Accept: 'application/json' } })
   if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
+  if (response.status === 404) throw new NotFoundError(`${path} failed: 404`)
   if (!response.ok) throw new Error(`${path} failed: ${response.status}`)
   return (await response.json()) as T
 }
@@ -110,9 +114,13 @@ export class InvalidFilterError extends Error {
   }
 }
 
-/** App-wide query retry rule: up to 3 retries, none for a rejected filter or a lost session (re-sending can't help). */
+/** App-wide query retry rule: up to 3 retries, none for a rejected filter, a lost session or a 404 (re-sending can't help). */
 export const shouldRetry = (failures: number, error: Error) =>
-  !(error instanceof InvalidFilterError) && !(error instanceof UnauthorizedError) && !(error instanceof ForbiddenError) && failures < 3
+  !(error instanceof InvalidFilterError) &&
+  !(error instanceof UnauthorizedError) &&
+  !(error instanceof ForbiddenError) &&
+  !(error instanceof NotFoundError) &&
+  failures < 3
 
 type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number; length?: number }
 
@@ -313,3 +321,44 @@ export async function resetPassword(id: string, password: string): Promise<void>
 export async function deleteUser(id: string): Promise<void> {
   await send('DELETE', `/api/users/${encodeURIComponent(id)}`)
 }
+
+export type SpanEvent = { name: string; timestamp: string; attributes: Record<string, unknown> }
+
+export type SpanLink = { traceId: string; spanId: string; attributes: Record<string, unknown> }
+
+export type SpanKind = 'Unspecified' | 'Internal' | 'Server' | 'Client' | 'Producer' | 'Consumer'
+
+export type SpanStatus = 'Unset' | 'Ok' | 'Error'
+
+export type Span = {
+  traceId: string
+  spanId: string
+  parentSpanId: string | null
+  name: string
+  kind: SpanKind
+  /** ISO time, microsecond precision. */
+  start: string
+  durationNs: number
+  status: SpanStatus
+  statusMessage: string | null
+  ingestedAt: string
+  service: string | null
+  environment: string | null
+  attributes: Record<string, unknown>
+  events: SpanEvent[]
+  links: SpanLink[]
+  resource: Record<string, string>
+  apiKeyId: number | null
+}
+
+/** Spans ordered by start; `truncated` when the trace has more spans than the server returns. */
+export type Trace = { traceId: string; spans: Span[]; truncated: boolean }
+
+export const isTraceId = (value: string) => /^[0-9a-f]{32}$/i.test(value)
+
+/** A trace's spans; fails with {@link NotFoundError} when no span of it is stored. */
+export const traceQuery = (traceId: string) =>
+  queryOptions({
+    queryKey: ['traces', traceId.toLowerCase()],
+    queryFn: () => getJson<Trace>(`/api/traces/${encodeURIComponent(traceId)}`),
+  })
