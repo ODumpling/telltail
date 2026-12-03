@@ -21,6 +21,7 @@ public static class ApiEndpoints
         api.MapApiKeyEndpoints();
         api.MapStorageAdminEndpoints();
         app.MapClefIngest();
+        app.MapOtlpHttp();
 
         return app;
     }

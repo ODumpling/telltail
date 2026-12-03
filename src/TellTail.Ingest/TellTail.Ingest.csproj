@@ -4,4 +4,14 @@
     <ProjectReference Include="..\TellTail.Core\TellTail.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Tools" Version="2.86.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Vendored OTLP protos (see Otlp/Protos/README.md); messages only, gRPC services are generated where they are hosted. -->
+    <Protobuf Include="Otlp\Protos\**\*.proto" ProtoRoot="Otlp\Protos" GrpcServices="None" />
+  </ItemGroup>
+
 </Project>

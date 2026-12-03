@@ -1,0 +1,132 @@
+using System.IO.Compression;
+using Google.Protobuf;
+using Microsoft.AspNetCore.Http.Features;
+using OpenTelemetry.Proto.Collector.Logs.V1;
+using TellTail.Ingest;
+using TellTail.Ingest.Otlp;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// OTLP/HTTP ingest (<c>POST /v1/logs</c>): binary protobuf or OTLP/JSON, optionally gzip-compressed, authenticated
+/// like every other ingest endpoint (API key via <c>Authorization: Bearer</c> or the compat header).
+/// </summary>
+/// <remarks>
+/// Responses follow the OTLP/HTTP spec, encoded like the request: 200 + <c>Export*ServiceResponse</c> (with
+/// <c>partial_success</c> when records were rejected); errors carry a <c>google.rpc.Status</c> body — 400 malformed,
+/// 415 unsupported content type or encoding, 413 too large, 429/503 + <c>Retry-After</c> when the ingest queue is full
+/// or shutting down.
+/// </remarks>
+public static class OtlpEndpoints
+{
+    public const string Prefix = "/v1";
+
+    private const long DefaultMaxBodyBytes = 30_000_000; // Kestrel's default request body limit
+
+    public static IEndpointRouteBuilder MapOtlpHttp(this IEndpointRouteBuilder app)
+    {
+        app.MapPost($"{Prefix}/logs", IngestLogs).WithName("OtlpLogs").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        return app;
+    }
+
+    private static async Task<IResult> IngestLogs(HttpContext http, CancellationToken cancellationToken)
+    {
+        if (OtlpPayload.FromContentType(http.Request.ContentType) is not { } encoding)
+        {
+            return Error(OtlpEncoding.Protobuf, StatusCodes.Status415UnsupportedMediaType,
+                $"Content-Type must be {OtlpPayload.ProtobufContentType} or {OtlpPayload.JsonContentType}.");
+        }
+
+        ExportLogsServiceRequest request;
+        try
+        {
+            if (await ReadBodyAsync(http, encoding, cancellationToken) is not { } body)
+            {
+                return Error(encoding, StatusCodes.Status413PayloadTooLarge, "Request body is too large.");
+            }
+
+            request = OtlpPayload.Parse<ExportLogsServiceRequest>(body, encoding);
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            return Error(encoding, StatusCodes.Status413PayloadTooLarge, "Request body is too large.");
+        }
+        catch (UnsupportedEncodingException ex)
+        {
+            return Error(encoding, StatusCodes.Status415UnsupportedMediaType, ex.Message);
+        }
+        catch (Exception ex) when (ex is InvalidEventException or InvalidDataException)
+        {
+            return Error(encoding, StatusCodes.Status400BadRequest, ex.Message);
+        }
+
+        var batch = OtlpLogNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        var key = http.GetApiKey();
+        var accepted = key is null ? batch.Events : ApiKeyIngest.Apply(batch.Events, key);
+        if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
+        {
+            return Error(encoding, failure.StatusCode, failure.Title);
+        }
+
+        var response = new ExportLogsServiceResponse();
+        if (batch.Rejected > 0)
+        {
+            response.PartialSuccess = new ExportLogsPartialSuccess { RejectedLogRecords = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+        }
+
+        return new OtlpResult(response, encoding, StatusCodes.Status200OK);
+    }
+
+    /// <summary>The (decompressed) body, or null when it exceeds the request body limit.</summary>
+    private static async Task<ReadOnlyMemory<byte>?> ReadBodyAsync(HttpContext http, OtlpEncoding encoding, CancellationToken cancellationToken)
+    {
+        var limit = http.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize ?? DefaultMaxBodyBytes;
+        var contentEncoding = http.Request.Headers.ContentEncoding.ToString().Trim();
+        await using var body = contentEncoding.ToLowerInvariant() switch
+        {
+            "" or "identity" => http.Request.Body,
+            "gzip" => new GZipStream(http.Request.Body, CompressionMode.Decompress, leaveOpen: true),
+            _ => throw new UnsupportedEncodingException($"Content-Encoding '{contentEncoding}' is not supported; use gzip or none."),
+        };
+
+        // Bounds decompressed size too, so a small compressed body can't expand without limit.
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = await body.ReadAsync(chunk, cancellationToken)) > 0)
+        {
+            if (buffer.Length + read > limit)
+            {
+                return null;
+            }
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        return buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
+    }
+
+    private static OtlpResult Error(OtlpEncoding encoding, int statusCode, string message) =>
+        new(new Google.Rpc.Status { Code = GrpcCode(statusCode), Message = message }, encoding, statusCode);
+
+    // gRPC status codes for the Status body, as OTLP/gRPC would report the same failure.
+    private static int GrpcCode(int httpStatus) => httpStatus switch
+    {
+        StatusCodes.Status400BadRequest or StatusCodes.Status415UnsupportedMediaType => 3, // INVALID_ARGUMENT
+        StatusCodes.Status413PayloadTooLarge or StatusCodes.Status429TooManyRequests => 8, // RESOURCE_EXHAUSTED
+        StatusCodes.Status503ServiceUnavailable => 14, // UNAVAILABLE
+        _ => 13, // INTERNAL
+    };
+
+    private sealed class UnsupportedEncodingException(string message) : Exception(message);
+
+    private sealed class OtlpResult(IMessage message, OtlpEncoding encoding, int statusCode) : IResult
+    {
+        public Task ExecuteAsync(HttpContext httpContext)
+        {
+            httpContext.Response.StatusCode = statusCode;
+            httpContext.Response.ContentType = OtlpPayload.ContentType(encoding);
+            return httpContext.Response.Body.WriteAsync(OtlpPayload.Encode(message, encoding)).AsTask();
+        }
+    }
+}
