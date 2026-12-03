@@ -1,6 +1,9 @@
 import { Link, Outlet } from '@tanstack/react-router'
 
-const sections = [{ to: '/settings/api-keys', label: 'API keys' }] as const
+const sections = [
+  { to: '/settings/api-keys', label: 'API keys' },
+  { to: '/settings/storage', label: 'Storage' },
+] as const
 
 export function SettingsLayout() {
   return (

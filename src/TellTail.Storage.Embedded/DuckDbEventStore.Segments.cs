@@ -66,12 +66,43 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>All cataloged segments, newest data first.</summary>
-    public Task<IReadOnlyList<SegmentInfo>> ListSegmentsAsync(CancellationToken cancellationToken = default) =>
-        ReadSegmentsAsync(id: null, cancellationToken);
-
-    private async Task<IReadOnlyList<SegmentInfo>> ReadSegmentsAsync(Guid? id, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<SegmentInfo>> ListSegmentsAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        return await ReadSegmentsAsync(connection, id: null, cancellationToken);
+    }
+
+    /// <summary>
+    /// Disk usage: exact hot row count and the segment catalog from one snapshot (a concurrent seal
+    /// can't count rows twice or not at all), plus the current size of the hot database files.
+    /// </summary>
+    public async Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        long hotRows;
+        await using (var count = connection.CreateCommand())
+        {
+            count.CommandText = "SELECT count(*) FROM events";
+            hotRows = Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        }
+
+        var segments = await ReadSegmentsAsync(connection, id: null, cancellationToken);
+        var hotFile = Path.Combine(_dataPath, FileName);
+        var hotBytes = FileLength(hotFile) + FileLength(hotFile + ".wal");
+        return new StorageUsage(hotRows, hotBytes, segments);
+    }
+
+    private static long FileLength(string path)
+    {
+        var file = new FileInfo(path);
+        return file.Exists ? file.Length : 0;
+    }
+
+    private static async Task<IReadOnlyList<SegmentInfo>> ReadSegmentsAsync(
+        DuckDBConnection connection, Guid? id, CancellationToken cancellationToken)
+    {
         await using var command = connection.CreateCommand();
         command.CommandText = $"SELECT {SegmentColumns} FROM segments"
             + (id is null ? "" : " WHERE id = $id")
@@ -175,7 +206,7 @@ public sealed partial class DuckDbEventStore
         }
 
         Interlocked.Add(ref _hotRows, -rows);
-        return (await ReadSegmentsAsync(id, CancellationToken.None)).Single();
+        return (await ReadSegmentsAsync(connection, id, CancellationToken.None)).Single();
     }
 
     /// <summary>

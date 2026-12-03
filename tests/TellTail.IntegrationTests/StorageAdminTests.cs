@@ -1,0 +1,84 @@
+using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Storage.Embedded;
+using static TellTail.Server.StorageAdminEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary><c>GET /api/admin/storage</c>: totals, hot table and segment list, checked against the files on disk.</summary>
+public sealed class StorageAdminTests : IDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-storage-admin-").FullName;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task Empty_store_reports_no_rows_or_segments()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+
+        var storage = await Get(server.CreateClient());
+
+        Assert.Equal(0, storage.TotalRows);
+        Assert.Equal(0, storage.HotRows);
+        Assert.Equal(0, storage.SegmentCount);
+        Assert.Empty(storage.Segments);
+        Assert.Equal(HotFileBytes(), storage.HotBytes);
+        Assert.Equal(storage.HotBytes, storage.TotalBytes);
+    }
+
+    [Fact]
+    public async Task Reports_sealed_segments_and_hot_rows_matching_the_files_on_disk()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+
+        await Ingest(client, "2026-12-03T10:00:00Z", 3);
+        var first = (await store.SealAsync(Ct))!;
+        await Ingest(client, "2026-12-03T11:00:00Z", 2);
+        var second = (await store.SealAsync(Ct))!;
+        await Ingest(client, "2026-12-03T12:00:00Z", 4);
+
+        var storage = await Get(client);
+
+        Assert.Equal(9, storage.TotalRows);
+        Assert.Equal(4, storage.HotRows);
+        Assert.Equal(2, storage.SegmentCount);
+        Assert.Equal(5, storage.SegmentRows);
+
+        // Newest data first; rows, time range and bytes as cataloged and as on disk.
+        Assert.Equal([second.Id, first.Id], storage.Segments.Select(s => s.Id));
+        var newest = storage.Segments[0];
+        Assert.Equal(2, newest.Rows);
+        Assert.Equal(DateTimeOffset.Parse("2026-12-03T11:00:00Z"), newest.MinTimestamp);
+        Assert.Equal(DateTimeOffset.Parse("2026-12-03T11:00:01Z"), newest.MaxTimestamp);
+        Assert.Equal(3, storage.Segments[1].Rows);
+        foreach (var segment in storage.Segments)
+        {
+            Assert.Equal(new FileInfo(Path.Combine(_dataPath, segment.Path)).Length, segment.Bytes);
+        }
+
+        var segmentFiles = Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*.parquet", SearchOption.AllDirectories);
+        Assert.Equal(segmentFiles.Sum(f => new FileInfo(f).Length), storage.SegmentBytes);
+        Assert.Equal(HotFileBytes(), storage.HotBytes);
+        Assert.Equal(storage.HotBytes + storage.SegmentBytes, storage.TotalBytes);
+    }
+
+    private long HotFileBytes() =>
+        new[] { DuckDbEventStore.FileName, DuckDbEventStore.FileName + ".wal" }
+            .Select(name => new FileInfo(Path.Combine(_dataPath, name)))
+            .Sum(file => file.Exists ? file.Length : 0);
+
+    private static async Task<StorageDto> Get(HttpClient client) =>
+        (await client.GetFromJsonAsync<StorageDto>("/api/admin/storage", Ct))!;
+
+    private static async Task Ingest(HttpClient client, string start, int count)
+    {
+        var t0 = DateTimeOffset.Parse(start);
+        var batch = Enumerable.Range(0, count).Select(i => new { message = $"row {i}", timestamp = t0.AddSeconds(i) });
+        (await client.PostAsJsonAsync("/api/ingest/json", batch, Ct)).EnsureSuccessStatusCode();
+    }
+}
