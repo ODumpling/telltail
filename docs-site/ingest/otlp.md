@@ -80,11 +80,11 @@ For gRPC use the `otlp` exporter with `endpoint: telltail:4317` and `tls: { inse
 | Time | `@Timestamp`; falls back to observed time, then the time received |
 | Attributes | Properties |
 | `exception.stacktrace` attribute | `@Exception` |
-| Trace id, span id | `@TraceId`, `@SpanId` (lowercase hex) |
+| Trace id, span id | `@TraceId`, `@SpanId` (lowercase hex). Trace ids must be 16 bytes and span ids 8; OTLP/JSON sends them as hex (base64 is rejected with `400`) |
 | Resource attributes | `@Resource.<key>`; `service.name` → `@Service`; `deployment.environment.name` (or the older `deployment.environment`) → `@Environment` |
 | Scope name and version, event name | Properties `otel.scope.name`, `otel.scope.version`, `event.name` |
 
-Spans map the same way for service, environment and resource; see [Traces](/features/traces) for span fields. Records that can't be stored (for example text containing NUL characters) are rejected and counted in `partial_success`.
+Spans map the same way for service, environment and resource; see [Traces](/features/traces) for span fields. Records that can't be stored (for example text containing NUL characters, ids of the wrong length, or a time after 2149-06-06) are rejected and counted in `partial_success`.
 
 ## Limits
 

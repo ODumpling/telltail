@@ -1,6 +1,6 @@
 # Redaction
 
-Redaction rules mask or drop properties whose **names** look secret before anything is stored, for every ingest format (CLEF, JSON, OTLP logs and spans). Live tail sees the redacted events too. Rules apply to event and span attributes (span events and links included), not to resource attributes: keep secrets out of those.
+Redaction rules mask or drop properties whose **names** look secret before anything is stored, for every ingest format (CLEF, JSON, OTLP logs and spans). Live tail sees the redacted events too. Rules apply to event and span attributes (span events and links included) and to resource attributes.
 
 Admins edit them under **Settings › Redaction** (default rules) and per API key under **Settings › API keys**.
 
@@ -8,7 +8,7 @@ Admins edit them under **Settings › Redaction** (default rules) and per API ke
 
 A rule is a name pattern and an action:
 
-- **Pattern**: a glob matched case-insensitively against the whole name: `*` is any run of characters, `?` one character. It is checked against top-level properties and against keys nested at any depth inside object and array values.
+- **Pattern**: a glob matched case-insensitively against the whole name: `*` is any run of characters, `?` one character. It is checked against top-level properties, keys nested at any depth inside object and array values, and resource attribute keys (`k8s.secret.token`).
 - **Action**:
   - `mask`: the value becomes `[REDACTED]`; the property stays.
   - `drop`: the property is removed.
@@ -16,7 +16,7 @@ A rule is a name pattern and an action:
 
 When several rules match a name the strictest wins: `drop`, then `mask`, then `keep`.
 
-A masked or dropped string or number value is also scrubbed wherever it appears in the event's message, template, exception and other top-level string properties (values shorter than 3 characters excepted), and the message is re-rendered from its template.
+A masked or dropped string or number value is also scrubbed wherever it appears in the event's message, template, exception, other top-level string properties and resource values, and a message rendered from properties is re-rendered from its template. Values shorter than 3 characters are masked or dropped but not scrubbed from text: replacing every `1` or `ok` in a message would mangle unrelated text.
 
 ## Default rules
 

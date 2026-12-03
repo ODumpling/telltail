@@ -43,7 +43,10 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Matches(string expression, string pattern) => $"regexp_matches({expression}, {pattern})";
 
-    public string JsonText(string column, string path) => $"nullif(CAST(json_extract({column}, {path}) AS VARCHAR), 'null')";
+    // Integers keep their text; a non-integer JSON number (1.0, 1e2) is keyed by its double value.
+    public string JsonText(string column, string path) =>
+        $"CASE json_type({column}, {path}) WHEN 'DOUBLE' THEN {NumberKey($"CAST(json_extract_string({column}, {path}) AS DOUBLE)")} "
+        + $"ELSE nullif(CAST(json_extract({column}, {path}) AS VARCHAR), 'null') END";
 
     public string TimeBucket(string timestamp, string widthMilliseconds) =>
         $"time_bucket(to_milliseconds({widthMilliseconds}), {timestamp}, TIMESTAMPTZ '1970-01-01 00:00:00+00')";
@@ -52,6 +55,14 @@ public sealed class DuckDbDialect : ISqlDialect
 
     // DuckDB compares UUIDs by their bytes.
     public string UuidOrder(string expression) => expression;
+
+    // The key of double d: an integral value in the 64-bit integer range as integer text (so 1.0 groups with 1),
+    // infinity as the largest finite double, anything else as its double text (shortest round trip).
+    private static string NumberKey(string d) =>
+        $"CASE WHEN isinf({d}) THEN CASE WHEN {d} > 0 THEN '{ISqlDialect.MaxDouble}' ELSE '-{ISqlDialect.MaxDouble}' END "
+        + $"WHEN {d} = trunc({d}) AND {d} >= {ISqlDialect.MinInt64} AND {d} < {ISqlDialect.MaxInt64Exclusive} THEN CAST(CAST({d} AS BIGINT) AS VARCHAR) "
+        + $"WHEN {d} = trunc({d}) AND {d} >= 0 AND {d} < {ISqlDialect.MaxUInt64Exclusive} THEN CAST(CAST({d} AS UBIGINT) AS VARCHAR) "
+        + $"ELSE CAST({d} AS VARCHAR) END";
 
     // Makes every character literal in a LIKE ... ESCAPE '\' pattern.
     private static string EscapeLike(string text) => text

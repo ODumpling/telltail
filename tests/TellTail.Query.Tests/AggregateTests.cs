@@ -146,6 +146,18 @@ public sealed class AggregateTests
     private const string Num = "CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN CAST(json_extract_string(attributes, $tql0) AS DOUBLE) END";
     private const string Bucket = "time_bucket(to_milliseconds($tql0), timestamp, TIMESTAMPTZ '1970-01-01 00:00:00+00')";
 
+    /// <summary>DuckDB's group / distinct key of the attribute at path parameter <paramref name="path"/>.</summary>
+    internal static string JsonText(string path)
+    {
+        var d = $"CAST(json_extract_string(attributes, {path}) AS DOUBLE)";
+        return $"CASE json_type(attributes, {path}) WHEN 'DOUBLE' THEN "
+            + $"CASE WHEN isinf({d}) THEN CASE WHEN {d} > 0 THEN '1.7976931348623157e308' ELSE '-1.7976931348623157e308' END "
+            + $"WHEN {d} = trunc({d}) AND {d} >= -9.223372036854775808e18 AND {d} < 9.223372036854775808e18 THEN CAST(CAST({d} AS BIGINT) AS VARCHAR) "
+            + $"WHEN {d} = trunc({d}) AND {d} >= 0 AND {d} < 1.8446744073709551616e19 THEN CAST(CAST({d} AS UBIGINT) AS VARCHAR) "
+            + $"ELSE CAST({d} AS VARCHAR) END "
+            + $"ELSE nullif(CAST(json_extract(attributes, {path}) AS VARCHAR), 'null') END";
+    }
+
     public static TheoryData<string, string, object[]> Golden => new()
     {
         { "select count(*)", "SELECT count(*) AS a0 FROM events LIMIT $limit", [] },
@@ -161,7 +173,7 @@ public sealed class AggregateTests
         },
         {
             "select count(*) group by Http.Status, time(1h)",
-            $"SELECT nullif(CAST(json_extract(attributes, $tql0) AS VARCHAR), 'null') AS g0, {Bucket.Replace("tql0", "tql1")} AS g1, count(*) AS a0 FROM events "
+            $"SELECT {JsonText("$tql0")} AS g0, {Bucket.Replace("tql0", "tql1")} AS g1, count(*) AS a0 FROM events "
             + "GROUP BY g0, g1 ORDER BY g1 ASC, a0 DESC NULLS LAST, g0 ASC NULLS LAST LIMIT $limit",
             ["/Http/Status", 3_600_000L]
         },
@@ -179,8 +191,8 @@ public sealed class AggregateTests
         },
         {
             "select count(UserId), count(distinct UserId), count(@Exception), count(distinct @Level)",
-            "SELECT count(nullif(CAST(json_extract(attributes, $tql0) AS VARCHAR), 'null')) AS a0, "
-            + "count(DISTINCT nullif(CAST(json_extract(attributes, $tql1) AS VARCHAR), 'null')) AS a1, count(exception) AS a2, count(DISTINCT level) AS a3 FROM events LIMIT $limit",
+            $"SELECT count({JsonText("$tql0")}) AS a0, "
+            + $"count(DISTINCT {JsonText("$tql1")}) AS a1, count(exception) AS a2, count(DISTINCT level) AS a3 FROM events LIMIT $limit",
             ["/UserId", "/UserId"]
         },
         {

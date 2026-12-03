@@ -178,6 +178,35 @@ public sealed class OtlpLogNormalizerTests
     }
 
     [Fact]
+    public void Records_with_ids_of_the_wrong_length_are_rejected()
+    {
+        var shortTrace = new LogRecord { Body = Str("a"), TraceId = ByteString.CopyFrom(1, 2, 3, 4, 5, 6, 7, 8) };
+        var longSpan = new LogRecord { Body = Str("b"), SpanId = ByteString.CopyFrom(new byte[16] { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }) };
+        var ok = new LogRecord { Body = Str("c"), TraceId = ByteString.CopyFrom(new byte[16] { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }) };
+
+        var batch = OtlpLogNormalizer.Normalize(Request(shortTrace, longSpan, ok), IngestedAt);
+
+        Assert.Equal(["c"], batch.Events.Select(e => e.Message));
+        Assert.Equal(2, batch.Rejected);
+        Assert.Equal("'trace_id' must be 16 bytes.", batch.Error);
+    }
+
+    [Fact]
+    public void Records_after_2149_06_06_are_rejected()
+    {
+        var last = (ulong)(EventNormalizer.MaxTimestamp - DateTimeOffset.UnixEpoch).Ticks * 100;
+        var late = new LogRecord { Body = Str("late"), TimeUnixNano = last + 100 };
+        var lateObserved = new LogRecord { Body = Str("late observed"), ObservedTimeUnixNano = ulong.MaxValue };
+        var ok = new LogRecord { Body = Str("ok"), TimeUnixNano = last };
+
+        var batch = OtlpLogNormalizer.Normalize(Request(late, lateObserved, ok), IngestedAt);
+
+        Assert.Equal([EventNormalizer.MaxTimestamp], batch.Events.Select(e => e.Timestamp));
+        Assert.Equal(2, batch.Rejected);
+        Assert.Equal("'time_unix_nano' must be before 2149-06-07.", batch.Error);
+    }
+
+    [Fact]
     public void Time_falls_back_to_observed_time_then_ingest_time_and_zero_ids_are_unset()
     {
         var observed = new LogRecord { ObservedTimeUnixNano = 1_000_000_000, Body = Str("a"), TraceId = ByteString.CopyFrom(new byte[16]) };
@@ -240,6 +269,8 @@ public sealed class OtlpLogNormalizerTests
     [InlineData(OtlpEncoding.Json, "not json")]
     [InlineData(OtlpEncoding.Json, "[]")]
     [InlineData(OtlpEncoding.Json, """{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"traceId":"xyz"}]}]}]}""")]
+    [InlineData(OtlpEncoding.Json, """{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"traceId":"S/kvNXezTaajzpKdDg5HNg=="}]}]}]}""")]
+    [InlineData(OtlpEncoding.Json, """{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"spanId":"APBnqgupArc="}]}]}]}""")]
     [InlineData(OtlpEncoding.Json, """{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"\ud800"}}]}]}]}""")]
     [InlineData(OtlpEncoding.Protobuf, "\u000aÿ")]
     public void Malformed_payloads_throw_invalid_event(OtlpEncoding encoding, string body)

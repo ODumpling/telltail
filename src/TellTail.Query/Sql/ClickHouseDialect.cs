@@ -52,11 +52,13 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 
-    // JSONExtractRaw re-serializes compactly, so equal values give equal text.
+    // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
+    // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.
     public string JsonText(string column, string path)
     {
         var raw = Raw(column, path);
-        return $"if(JSONType({raw}) = 'Null', NULL, {raw})";
+        return $"multiIf(JSONType({raw}) = 'Null', NULL, JSONType({raw}) = 'Double', {NumberKey($"JSONExtractFloat({raw})")}, "
+            + $"JSONType({raw}) = 'Int64', toString(JSONExtractInt({raw})), {raw})";
     }
 
     // Millisecond intervals are counted from the Unix epoch.
@@ -93,6 +95,14 @@ public sealed class ClickHouseDialect : ISqlDialect
     private static string Raw(string column, string path) =>
         $"arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{{0,17}})$'), "
         + $"JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({path}, 'Array(String)'), {column})";
+
+    // The key of double d, exactly as DuckDbDialect's: an integral value in the 64-bit integer range as integer text,
+    // infinity as the largest finite double, anything else as its double text.
+    private static string NumberKey(string d) =>
+        $"multiIf(isInfinite({d}), if({d} > 0, '{ISqlDialect.MaxDouble}', '-{ISqlDialect.MaxDouble}'), "
+        + $"{d} = trunc({d}) AND {d} >= {ISqlDialect.MinInt64} AND {d} < {ISqlDialect.MaxInt64Exclusive}, toString(toInt64({d})), "
+        + $"{d} = trunc({d}) AND {d} >= 0 AND {d} < {ISqlDialect.MaxUInt64Exclusive}, toString(toUInt64({d})), "
+        + $"toString({d}))";
 
     // Lower-cases one code point at a time (simple case mapping), like the embedded store: lowerUTF8 applies the full
     // mapping, which differs only for U+0130 (to i plus a combining dot) and a word-final capital sigma (to ς).

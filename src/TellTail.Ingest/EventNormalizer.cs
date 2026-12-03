@@ -1,11 +1,13 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using TellTail.Core.Events;
 
 namespace TellTail.Ingest;
 
 /// <summary>Normalizes incoming JSON events (generic JSON or CLEF) into <see cref="LogEvent"/>s.</summary>
-public static class EventNormalizer
+public static partial class EventNormalizer
 {
     /// <summary>
     /// Generic JSON (<c>POST /api/ingest/json</c>). Recognized fields (case-insensitive): <c>timestamp</c>, <c>level</c>,
@@ -163,6 +165,14 @@ public static class EventNormalizer
             throw new InvalidEventException($"'{timestampField}' is required.");
         }
 
+        foreach (var name in attributes.Keys.ToArray())
+        {
+            if (HasHugeNumber(attributes[name]))
+            {
+                attributes[name] = ClampHugeNumbers(attributes[name]);
+            }
+        }
+
         template ??= message!;
         message ??= NoNul(MessageTemplates.Render(template, attributes, renderings), "message");
         var at = (timestamp ?? ingestedAt).ToUniversalTime();
@@ -187,29 +197,36 @@ public static class EventNormalizer
     }
 
     /// <summary>
-    /// Parses an ISO 8601 date or date/time (no offset means UTC). Values without a date part, such as <c>"10:30"</c>, fail.
+    /// Parses an ISO 8601 date (<c>2026-12-03</c>) or date/time in extended format: <c>T</c> (or a space) then
+    /// <c>hh:mm</c>, optional seconds and fraction, and an optional <c>Z</c> or <c>±hh[:mm]</c> offset (none means UTC).
+    /// Anything else fails, such as time-only values (<c>"10:30"</c>) or trailing text (<c>"2026-12-03 Thursday"</c>).
     /// </summary>
     internal static bool TryParseIsoDateTime(string value, out DateTimeOffset parsed)
     {
         parsed = default;
-        return value.Length >= 10
-            && char.IsAsciiDigit(value[0]) && char.IsAsciiDigit(value[1]) && char.IsAsciiDigit(value[2]) && char.IsAsciiDigit(value[3])
-            && value[4] == '-' && char.IsAsciiDigit(value[5]) && char.IsAsciiDigit(value[6])
-            && value[7] == '-' && char.IsAsciiDigit(value[8]) && char.IsAsciiDigit(value[9])
-            && (value.Length == 10 || value[10] is 'T' or 't' or ' ')
+        return IsoDateTime().IsMatch(value)
             && DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsed);
     }
+
+    [GeneratedRegex(@"^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?(?:[Zz]|[+-][0-9]{2}(?::?[0-9]{2})?)?)?\z", RegexOptions.CultureInvariant)]
+    private static partial Regex IsoDateTime();
+
+    /// <summary>
+    /// The latest time an event or span can have (2149-06-06, to the last 100 ns): the last day ClickHouse can partition
+    /// by (its <c>Date</c> type), well inside its nanosecond timestamps (to 2262).
+    /// </summary>
+    public static readonly DateTimeOffset MaxTimestamp = new DateTimeOffset(2149, 6, 7, 0, 0, 0, TimeSpan.Zero).AddTicks(-1);
 
     private static DateTimeOffset ParseTimestamp(JsonProperty field)
     {
         if (field.Value.ValueKind == JsonValueKind.String
             && TryParseIsoDateTime(field.Value.GetString()!, out var parsed)
-            && parsed >= DateTimeOffset.UnixEpoch)
+            && parsed >= DateTimeOffset.UnixEpoch && parsed <= MaxTimestamp)
         {
             return parsed;
         }
 
-        throw new InvalidEventException($"'{field.Name}' must be an ISO 8601 date/time string from 1970 onwards.");
+        throw new InvalidEventException($"'{field.Name}' must be an ISO 8601 date/time string from 1970 up to 2149-06-06.");
     }
 
     // Event type: a uint, or a hex string as emitted by common CLEF formatters; other strings are hashed.
@@ -260,6 +277,62 @@ public static class EventNormalizer
     private static JsonElement GetObject(JsonProperty field) => field.Value.ValueKind == JsonValueKind.Object
         ? field.Value
         : throw new InvalidEventException($"'{field.Name}' must be an object.");
+
+    // A number beyond the double range (such as 1e400) is stored as the largest finite double of its sign, the same on
+    // every storage backend: queries compare numbers as doubles, JSON has no infinity, and ClickHouse can't read one.
+    private static bool HasHugeNumber(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Number => IsHuge(value),
+        JsonValueKind.Object => value.EnumerateObject().Any(p => HasHugeNumber(p.Value)),
+        JsonValueKind.Array => value.EnumerateArray().Any(HasHugeNumber),
+        _ => false,
+    };
+
+    private static bool IsHuge(JsonElement number) => !number.TryGetDouble(out var value) || !double.IsFinite(value);
+
+    private static JsonElement ClampHugeNumbers(JsonElement value)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            Write(writer, value);
+        }
+
+        using var document = JsonDocument.Parse(buffer.WrittenMemory);
+        return document.RootElement.Clone();
+
+        static void Write(Utf8JsonWriter writer, JsonElement value)
+        {
+            switch (value.ValueKind)
+            {
+                case JsonValueKind.Number when IsHuge(value):
+                    writer.WriteNumberValue(value.GetRawText().StartsWith('-') ? double.MinValue : double.MaxValue);
+                    break;
+                case JsonValueKind.Object:
+                    writer.WriteStartObject();
+                    foreach (var property in value.EnumerateObject())
+                    {
+                        writer.WritePropertyName(property.Name);
+                        Write(writer, property.Value);
+                    }
+
+                    writer.WriteEndObject();
+                    break;
+                case JsonValueKind.Array:
+                    writer.WriteStartArray();
+                    foreach (var item in value.EnumerateArray())
+                    {
+                        Write(writer, item);
+                    }
+
+                    writer.WriteEndArray();
+                    break;
+                default:
+                    value.WriteTo(writer);
+                    break;
+            }
+        }
+    }
 
     // Escaped lone surrogates (e.g. "\ud800") parse as JSON but cannot be read or re-serialized as text.
     private static void EnsureValidUnicode(JsonElement json)

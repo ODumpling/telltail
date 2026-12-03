@@ -116,11 +116,16 @@ public sealed class OtlpSpanNormalizerTests
         badParent.ParentSpanId = Id("01");
         var nul = Valid();
         nul.Name = "a\0b";
+        var late = Valid();
+        late.StartTimeUnixNano = ulong.MaxValue - 1;
+        late.EndTimeUnixNano = ulong.MaxValue;
+        var badLink = Valid();
+        badLink.Links.Add(new OtlpSpan.Types.Link { TraceId = Id("0af76519"), SpanId = Id("b7ad6b7169203331") });
 
-        var batch = OtlpSpanNormalizer.Normalize(Request(noTrace, zeroSpan, shortTrace, badParent, nul, Valid()), IngestedAt);
+        var batch = OtlpSpanNormalizer.Normalize(Request(noTrace, zeroSpan, shortTrace, badParent, nul, badLink, late, Valid()), IngestedAt);
 
         Assert.Single(batch.Spans);
-        Assert.Equal(5, batch.Rejected);
+        Assert.Equal(7, batch.Rejected);
         Assert.Equal("'trace_id' is required.", batch.Error);
     }
 

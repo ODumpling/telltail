@@ -1,3 +1,5 @@
+import { isRawJson } from '@/lib/json'
+
 /** Built-in event fields the drawer offers as filters, by TQL name (`@Level`, ...). */
 export type FilterBuiltIn = 'Level' | 'Service' | 'Environment' | 'TraceId' | 'SpanId' | 'EventType' | 'MessageTemplate'
 
@@ -49,6 +51,8 @@ export function literal(value: unknown): string | null {
   if (typeof value === 'boolean') return String(value)
   // String(n) is plain or e-notation (1e+21, 5e-7), both valid TQL; JSON numbers are always finite.
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null
+  // An integer beyond 2^53, kept exact: its digits are a valid TQL number.
+  if (isRawJson(value)) return value.rawJSON
   if (typeof value === 'string') return unwritable.test(value) ? null : `'${value.replaceAll("'", "''")}'`
   return null
 }

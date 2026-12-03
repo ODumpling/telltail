@@ -15,7 +15,7 @@ Every format ends up as the same event model, so queries, alerts and dashboards 
 
 | Field | Query as | Notes |
 | --- | --- | --- |
-| Timestamp | `@Timestamp` | When the event happened (UTC). Defaults to the time it was received when the format allows it to be missing |
+| Timestamp | `@Timestamp` | When the event happened (UTC), from 1970 up to 2149-06-06 (the range every storage backend can keep); other times are rejected. Defaults to the time it was received when the format allows it to be missing |
 | Level | `@Level` | One of `Verbose`, `Debug`, `Information`, `Warning`, `Error`, `Fatal`. Common spellings are normalized (`info`, `WARN`, `err`, `critical`, `trc`, ...); unknown values are kept as sent. A missing level is `Information` |
 | Message | `@Message` | The rendered message |
 | Message template | `@MessageTemplate` | The template before rendering (`User {UserId} signed in`); the message itself when none is sent |
@@ -24,8 +24,17 @@ Every format ends up as the same event model, so queries, alerts and dashboards 
 | Service, environment | `@Service`, `@Environment` | Which service emitted it, and where |
 | Trace and span ids | `@TraceId`, `@SpanId` | Link the event to a [trace](/features/traces) |
 | Id | `@Id` | A UUID assigned on arrival |
-| Properties | `Name`, `A.B` | Any other fields: strings, numbers, booleans, objects and arrays, kept as JSON |
+| Properties | `Name`, `A.B` | Any other fields: strings, numbers, booleans, objects and arrays, kept as JSON (see [numbers](#numbers)) |
 | Resource | `@Resource.<key>` | Text attributes of the emitting process (OTLP resource attributes, or JSON `resource`) |
+
+### Numbers
+
+Numbers are kept as sent, with two exceptions that keep every storage backend alike:
+
+- A number beyond the 64-bit floating-point range (such as `1e400`) is stored as the largest finite number of its sign (`±1.7976931348623157E+308`).
+- On ClickHouse, an integer beyond the 64-bit integer range (above 18446744073709551615 or below -9223372036854775808) is stored as its nearest 64-bit floating-point value, because ClickHouse's JSON functions can't read it. The embedded store keeps its digits.
+
+Queries compare numbers as 64-bit floating point (see [values](/query/reference#values)).
 
 ## API keys
 

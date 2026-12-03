@@ -5,6 +5,7 @@ import { Check, Copy, Minus, Plus, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { eventQuery, isTraceId, NotFoundError, queryErrorMessage, type LogEvent } from '@/lib/api'
+import { isRawJson } from '@/lib/json'
 import { propertyFilter, type FilterTarget } from '@/lib/property-filter'
 
 /** Adds a TQL clause (`name = value` or `name != value`) to the current filter. */
@@ -212,8 +213,9 @@ function FilterActions({ target, value, onFilter }: { target: FilterTarget; valu
   )
 }
 
+// A number kept as raw JSON (an integer beyond 2^53) is an object too, but a scalar.
 const isBranch = (value: unknown): value is Record<string, unknown> | unknown[] =>
-  typeof value === 'object' && value !== null
+  typeof value === 'object' && value !== null && !isRawJson(value)
 
 /**
  * Nested properties: objects and arrays expand and collapse, scalars show with filter actions. `path` is the key path

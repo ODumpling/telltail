@@ -151,7 +151,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
                     ColumnType.Time => Utc(reader.GetValue(i)),
                     ColumnType.String => reader.GetString(i),
                     ColumnType.Number => Finite(Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture)),
-                    _ => JsonElement.Parse(reader.GetString(i)),
+                    _ => AggregateResult.JsonValue(reader.GetString(i)),
                 };
             }
 
@@ -421,6 +421,6 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private static string? NullableString(DbDataReader reader, int ordinal) =>
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
 
-    // JSON has no infinity (a sum can overflow); report it as no value.
-    private static double? Finite(double value) => double.IsFinite(value) ? value : null;
+    // JSON has no infinity (a sum can overflow); report it as no value. -0 is 0, as on every backend.
+    private static double? Finite(double value) => !double.IsFinite(value) ? null : value == 0 ? 0 : value;
 }

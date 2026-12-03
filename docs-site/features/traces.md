@@ -6,6 +6,8 @@ TellTail stores OpenTelemetry spans next to log events. Send them with any OTLP 
 
 **Traces** lists traces that have at least one span starting in the time range and matching the filter, newest first or, sorted by duration, longest first. Each row shows the root span's name and service, the trace's start and duration, its span count and how many spans failed.
 
+A span sent more than once (for example an export retried after a lost response) counts once, as its first stored copy: the list, its filter and the waterfall all use that copy.
+
 The filter is TQL over **spans**: the shared built-ins (`@Timestamp` is the span's start, `@TraceId`, `@SpanId`, `@Service`, `@Environment`, `@Resource.<key>`), span attributes, and four span built-ins:
 
 | Built-in | Meaning |
@@ -35,7 +37,7 @@ A trace with more than 10000 spans shows the earliest 10000.
 | OTLP | Stored as |
 | --- | --- |
 | Trace id, span id, parent span id | Lowercase hex. A trace id must be 16 bytes and a span id 8, not all zero; an empty or all-zero parent means a root span |
-| Start and end time | Start and duration (0 when end precedes start; a missing start falls back to the time received) |
+| Start and end time | Start and duration (0 when end precedes start; a missing start falls back to the time received). A start after 2149-06-06 is rejected |
 | Kind, status code | Canonical names above, plus the status message |
 | Attributes, events, links | Kept with their attributes as JSON |
 | Resource attributes | `@Resource.<key>`, with `service.name` → `@Service` and `deployment.environment.name` (or `deployment.environment`) → `@Environment` |

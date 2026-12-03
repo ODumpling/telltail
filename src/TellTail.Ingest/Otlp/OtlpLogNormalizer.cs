@@ -17,7 +17,8 @@ public sealed record OtlpLogBatch(IReadOnlyList<LogEvent> Events, int Rejected, 
 /// attributes → resource, with <c>service.name</c> → service and <c>deployment.environment(.name)</c> → environment;
 /// trace/span ids → lowercase hex; <c>exception.stacktrace</c> → exception. Scope name/version and the event name are kept
 /// as <c>otel.scope.name</c>, <c>otel.scope.version</c> and <c>event.name</c> attributes. Time falls back to observed time,
-/// then to ingest time. Records that can't be stored (NUL characters in stored text) are rejected and counted.
+/// then to ingest time. Records that can't be stored (NUL characters in stored text, ids of the wrong length) are rejected
+/// and counted.
 /// </remarks>
 public static class OtlpLogNormalizer
 {
@@ -118,7 +119,8 @@ public static class OtlpLogNormalizer
         }
 
         var nanos = record.TimeUnixNano != 0 ? record.TimeUnixNano : record.ObservedTimeUnixNano;
-        var at = nanos != 0 ? OtlpValues.FromUnixNanos(nanos) : ingestedAt.ToUniversalTime();
+        var at = nanos == 0 ? ingestedAt.ToUniversalTime()
+            : OtlpValues.RecordTime(nanos, record.TimeUnixNano != 0 ? "time_unix_nano" : "observed_time_unix_nano");
 
         return new LogEvent
         {
@@ -132,8 +134,8 @@ public static class OtlpLogNormalizer
             Exception = exception is null ? null : OtlpValues.NoNul(exception, "exception"),
             Service = service,
             Environment = environment,
-            TraceId = OtlpValues.Hex(record.TraceId),
-            SpanId = OtlpValues.Hex(record.SpanId),
+            TraceId = OtlpValues.Id(record.TraceId, OtlpValues.TraceIdBytes, "trace_id"),
+            SpanId = OtlpValues.Id(record.SpanId, OtlpValues.SpanIdBytes, "span_id"),
             Attributes = attributes,
             Resource = resource,
         };

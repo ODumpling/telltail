@@ -141,6 +141,32 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("[[null,1E+308]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
 
+    [Fact]
+    public async Task Equal_numbers_group_together_with_the_same_key_on_every_backend()
+    {
+        // Two batches: embedded stores keep them in a segment and the hot table.
+        var data = Backend.New();
+        await Backend.SeedAsync(
+            data,
+            """
+            [{ "message": "a", "n": 1 }, { "message": "b", "n": 1.0 }, { "message": "c", "n": 1e0 }, { "message": "d", "n": 100 },
+             { "message": "e", "n": 1e2 }, { "message": "f", "n": 0 }, { "message": "g", "n": -0.0 }, { "message": "h", "n": 1.50 }]
+            """,
+            """
+            [{ "message": "i", "n": 9007199254740993 }, { "message": "j", "n": 9007199254740992 }, { "message": "k", "n": 1e400 },
+             { "message": "l", "n": 1e19 }, { "message": "m", "n": 10000000000000000000 }, { "message": "n", "n": 0.1 },
+             { "message": "o", "n": 1e300 }, { "message": "p", "n": "1" }]
+            """);
+
+        var grouped = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*), min(n) group by n" }, Ct);
+        var distinct = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(distinct n)" }, Ct);
+
+        Assert.Equal(
+            """[[1,3,1],[0,2,0],[100,2,100],[10000000000000000000,2,1E+19],["1",1,null],[0.1,1,0.1],[1.5,1,1.5],[1.7976931348623157E+308,1,1.7976931348623157E+308],[1E+300,1,1E+300],[9007199254740992,1,9007199254740992],[9007199254740993,1,9007199254740992]]""",
+            (await grouped.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+        Assert.Equal("[[11]]", (await distinct.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+    }
+
     // The Events histogram's query (web `lib/histogram.ts`): per level and bucket, it must add up to exactly the events
     // the list pages through for the same filter, signals and bounds (from inclusive, to exclusive; boundaries on event
     // times).

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using TellTail.Query;
 
 namespace TellTail.Core.Events;
@@ -43,7 +44,21 @@ public sealed record EventAggregation
 /// (Number), <see cref="System.Text.Json.JsonElement"/> (Json), or null.
 /// </summary>
 /// <param name="Truncated">More rows matched than the limit; only the first ones (in the query's order) are here.</param>
-public sealed record AggregateResult(IReadOnlyList<ResultColumn> Columns, IReadOnlyList<object?[]> Rows, bool Truncated);
+public sealed record AggregateResult(IReadOnlyList<ResultColumn> Columns, IReadOnlyList<object?[]> Rows, bool Truncated)
+{
+    /// <summary>
+    /// A Json column's value from the store's text: a number that isn't an integer is written as .NET writes its double
+    /// (<c>1.5E+300</c>), so every backend returns the same text; anything else as the store wrote it.
+    /// </summary>
+    public static JsonElement JsonValue(string text)
+    {
+        var value = JsonElement.Parse(text);
+        return value.ValueKind == JsonValueKind.Number && !value.TryGetInt64(out _) && !value.TryGetUInt64(out _)
+            && value.TryGetDouble(out var number) && double.IsFinite(number)
+            ? JsonSerializer.SerializeToElement(number)
+            : value;
+    }
+}
 
 /// <summary>Parameters for <see cref="IEventQuery.SearchAsync"/>.</summary>
 public sealed record EventSearch

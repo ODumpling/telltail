@@ -68,8 +68,17 @@ public interface ISqlDialect
     /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as canonical JSON text,
     /// equal for equal values (so it groups and counts distinct values); NULL when the path is missing or holds JSON null.
+    /// A JSON integer keeps its digits; any other number is keyed by its double value: integer text when it's integral
+    /// and in the 64-bit integer range (so <c>1.0</c> and <c>1e0</c> are <c>1</c>), <see cref="MaxDouble"/> of its sign
+    /// when infinite, else the backend's text for the double (callers normalize that text).
     /// </summary>
     string JsonText(string column, string path);
+
+    // Double literals both backends read as DOUBLE / Float64, for JsonText's number keys.
+    internal const string MaxDouble = "1.7976931348623157e308";
+    internal const string MinInt64 = "-9.223372036854775808e18";
+    internal const string MaxInt64Exclusive = "9.223372036854775808e18";
+    internal const string MaxUInt64Exclusive = "1.8446744073709551616e19";
 
     /// <summary>
     /// SQL expression: the start of the fixed-width bucket holding <paramref name="timestamp"/>, a timestamp
