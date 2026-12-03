@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
@@ -23,12 +24,21 @@ public static class MessageTemplates
     }
 
     /// <summary>
-    /// Replaces <c>{Name}</c>, <c>{@Name}</c>, <c>{$Name}</c> and <c>{Name,align:format}</c> with property values.
-    /// Strings render unquoted, other values as JSON. Unknown names and <c>{{</c>/<c>}}</c> escapes are kept literal/unescaped.
+    /// Replaces <c>{Name}</c>, <c>{@Name}</c>, <c>{$Name}</c> and <c>{Name,alignment:format}</c> with property values.
     /// </summary>
-    public static string Render(string template, IReadOnlyDictionary<string, JsonElement> properties)
+    /// <remarks>
+    /// Formats apply to numbers and ISO 8601 date strings using the invariant culture; <c>:j</c> renders JSON.
+    /// Top-level strings render unquoted, objects as <c>Type { A: 1, B: "x" }</c> (type from <c>$type</c>), arrays as <c>[1, 2]</c>.
+    /// <paramref name="renderings"/> are client-side renderings of the tokens that have a format, in template order;
+    /// when given (and their count matches) they are used as-is. Unknown names and malformed tokens stay literal; <c>{{</c>/<c>}}</c> unescape.
+    /// </remarks>
+    public static string Render(
+        string template,
+        IReadOnlyDictionary<string, JsonElement> properties,
+        IReadOnlyList<string>? renderings = null)
     {
         var output = new StringBuilder(template.Length);
+        var formatted = 0;
         var i = 0;
         while (i < template.Length)
         {
@@ -49,16 +59,36 @@ public static class MessageTemplates
             }
 
             var token = template.AsSpan(i + 1, close - i - 1);
-            var name = token.TrimStart("@$");
-            var end = name.IndexOfAny(',', ':');
-            if (end >= 0)
+            if (token.Contains('{'))
             {
-                name = name[..end];
+                // "{a {B}": the first brace is text; the real token starts later.
+                output.Append(c);
+                i++;
+                continue;
             }
 
-            if (properties.TryGetValue(name.ToString(), out var value))
+            if (!TryParseToken(token, out var name, out var alignment, out var format))
             {
-                output.Append(value.ValueKind == JsonValueKind.String ? value.GetString() : value.GetRawText());
+                output.Append(template, i, close - i + 1);
+                i = close + 1;
+                continue;
+            }
+
+            // Renderings follow the client's tokens with a format, in order, whether or not the property is present.
+            var rendering = format is not null ? formatted++ : -1;
+            if (rendering >= 0 && renderings is not null && rendering < renderings.Count)
+            {
+                output.Append(renderings[rendering]);
+            }
+            else if (properties.TryGetValue(name, out var value))
+            {
+                var rendered = RenderValue(value, format);
+                output.Append(alignment switch
+                {
+                    > 0 => rendered.PadLeft(alignment),
+                    < 0 => rendered.PadRight(-alignment),
+                    _ => rendered,
+                });
             }
             else
             {
@@ -68,6 +98,142 @@ public static class MessageTemplates
             i = close + 1;
         }
 
+        // Renderings that don't line up with the formatted tokens can't be trusted: render everything here instead.
+        return renderings is not null && formatted != renderings.Count
+            ? Render(template, properties)
+            : output.ToString();
+    }
+
+    private const int MaxAlignment = 1000;
+
+    // [@|$]Name[,alignment][:format]; an empty format counts as none.
+    private static bool TryParseToken(ReadOnlySpan<char> token, out string name, out int alignment, out string? format)
+    {
+        name = "";
+        alignment = 0;
+        format = null;
+
+        if (token.Length > 0 && token[0] is '@' or '$')
+        {
+            token = token[1..];
+        }
+
+        var colon = token.IndexOf(':');
+        if (colon >= 0)
+        {
+            format = colon + 1 < token.Length ? token[(colon + 1)..].ToString() : null;
+            token = token[..colon];
+        }
+
+        var comma = token.IndexOf(',');
+        if (comma >= 0)
+        {
+            if (!int.TryParse(token[(comma + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out alignment))
+            {
+                return false;
+            }
+
+            if (alignment is < -MaxAlignment or > MaxAlignment)
+            {
+                alignment = 0; // valid token, but too wide to pad
+            }
+
+            token = token[..comma];
+        }
+
+        if (token.IsEmpty || token.Contains(' '))
+        {
+            return false;
+        }
+
+        name = token.ToString();
+        return true;
+    }
+
+    private static string RenderValue(JsonElement value, string? format)
+    {
+        if (format == "j")
+        {
+            return value.GetRawText();
+        }
+
+        try
+        {
+            switch (value.ValueKind)
+            {
+                case JsonValueKind.String:
+                    var text = value.GetString()!;
+                    return format is not null && EventNormalizer.TryParseIsoDateTime(text, out var date)
+                        ? date.ToString(format, CultureInfo.InvariantCulture)
+                        : text;
+                case JsonValueKind.Number when format is not null:
+                    if (value.TryGetInt64(out var integer))
+                    {
+                        return integer.ToString(format, CultureInfo.InvariantCulture);
+                    }
+
+                    return value.TryGetDecimal(out var number)
+                        ? number.ToString(format, CultureInfo.InvariantCulture)
+                        : value.GetDouble().ToString(format, CultureInfo.InvariantCulture);
+            }
+        }
+        catch (FormatException)
+        {
+            // Not a format this value understands: fall back to the plain rendering.
+        }
+
+        var output = new StringBuilder();
+        AppendStructured(output, value, topLevel: true);
         return output.ToString();
+    }
+
+    private static void AppendStructured(StringBuilder output, JsonElement value, bool topLevel)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.String when topLevel:
+                output.Append(value.GetString());
+                break;
+            case JsonValueKind.String:
+                output.Append('"').Append(value.GetString()!.Replace("\"", "\\\"", StringComparison.Ordinal)).Append('"');
+                break;
+            case JsonValueKind.Array:
+                output.Append('[');
+                var first = true;
+                foreach (var item in value.EnumerateArray())
+                {
+                    output.Append(first ? "" : ", ");
+                    AppendStructured(output, item, topLevel: false);
+                    first = false;
+                }
+
+                output.Append(']');
+                break;
+            case JsonValueKind.Object:
+                if (value.TryGetProperty("$type", out var type) && type.ValueKind == JsonValueKind.String)
+                {
+                    output.Append(type.GetString()).Append(' ');
+                }
+
+                output.Append("{ ");
+                foreach (var property in value.EnumerateObject())
+                {
+                    if (property.NameEquals("$type"))
+                    {
+                        continue;
+                    }
+
+                    output.Append(property.Name).Append(": ");
+                    AppendStructured(output, property.Value, topLevel: false);
+                    output.Append(", ");
+                }
+
+                output.Length -= output[^2] == ',' ? 2 : 0;
+                output.Append(" }");
+                break;
+            default:
+                output.Append(value.GetRawText());
+                break;
+        }
     }
 }
