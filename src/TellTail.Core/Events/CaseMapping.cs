@@ -28,7 +28,14 @@ public static partial class CaseMapping
             if (lower != code)
             {
                 lowered ??= new StringBuilder(text.Length).Append(text, 0, i);
-                lowered.Append(new Rune(lower).ToString());
+                if (lower <= char.MaxValue)
+                {
+                    lowered.Append((char)lower);
+                }
+                else
+                {
+                    lowered.Append(char.ConvertFromUtf32(lower));
+                }
             }
             else
             {

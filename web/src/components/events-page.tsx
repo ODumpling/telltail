@@ -72,8 +72,8 @@ export function EventsPage() {
   // instead of failing the stream first. Kept across the reload below; any other search error doesn't hold it back.
   const streamKey = `${liveFilter}\n${signals.key}`
   const [acceptedKey, setAcceptedKey] = useState<string>()
-  if (data && acceptedKey !== streamKey) setAcceptedKey(streamKey)
-  const filterChecked = acceptedKey === streamKey || (isError && !filterError)
+  if ((data || (isError && !filterError)) && acceptedKey !== streamKey) setAcceptedKey(streamKey)
+  const filterChecked = acceptedKey === streamKey
   const feed = useLiveEvents(
     live,
     liveFilter,

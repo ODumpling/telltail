@@ -288,7 +288,7 @@ public sealed class TailHub(
             {
                 // Wait no longer than the next re-check is due, so it runs even while nothing matches (nothing to send).
                 var due = interval - time.GetElapsedTime(checkedAt);
-                var batch = await ReadAsync(subscription, due > MinRecheckWait ? due : MinRecheckWait, cancellationToken);
+                var batch = await ReadAsync(subscription, Math.Clamp(due.Ticks, MinRecheckWait.Ticks, MaxRecheckWait.Ticks), cancellationToken);
 
                 // The cookie was checked when the connection opened; re-check now and then so a disabled or deleted
                 // user, one whose sessions were ended, or one who lost the Viewer role, stops receiving events.
@@ -312,13 +312,15 @@ public sealed class TailHub(
         }
     }
 
-    // Shortest wait between re-checks while nothing is sent (with RecheckInterval zero, which re-checks before every message).
+    // Shortest wait between re-checks while nothing is sent (with RecheckInterval zero, which re-checks before every
+    // message), and longest one timer takes (a timer can't wait 50 days; a longer interval just wakes up idle).
     private static readonly TimeSpan MinRecheckWait = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MaxRecheckWait = TimeSpan.FromDays(1);
 
-    // The next batch, or null once wait has passed without one.
-    private async Task<LiveTailBatch?> ReadAsync(LiveTailSubscription subscription, TimeSpan wait, CancellationToken cancellationToken)
+    // The next batch, or null once wait (ticks) has passed without one.
+    private async Task<LiveTailBatch?> ReadAsync(LiveTailSubscription subscription, long wait, CancellationToken cancellationToken)
     {
-        using var timeout = new CancellationTokenSource(wait, time);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromTicks(wait), time);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         try
         {

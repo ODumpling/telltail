@@ -303,6 +303,24 @@ describe('Events live mode', () => {
     await waitFor(() => expect(hub.state.stopped).toBe(1))
   })
 
+  it('holds one stream while the search fails for another reason', async () => {
+    const fetchMock = stubEvents((filter) => (filter === 'down' ? new Response(null, { status: 503 }) : [event(`old ${filter}`)]))
+    const searches = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('filter=down')).length
+    const { router } = renderApp('/events?filter=boom')
+    await screen.findByText('old boom')
+    await goLive()
+
+    await act(() => router.navigate({ to: '/events', search: { filter: 'down' } }))
+    await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    expect(hub.state.streams[1]).toEqual(['Tail', 'down', null])
+    // Subscribed: the history reload fails again, which must not restart the stream.
+    for (let i = 0; i < 3; i++) await push({ events: [], dropped: 0 })
+    await waitFor(() => expect(searches()).toBe(2))
+
+    expect(hub.state.streams).toHaveLength(2)
+    expect(await screen.findByText(/new matching events appear at the top/)).toBeInTheDocument()
+  })
+
   it('is unavailable while the filter is invalid', async () => {
     stubEvents(() =>
       Response.json(
