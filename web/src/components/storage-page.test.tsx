@@ -44,6 +44,7 @@ const usage: StorageUsage = {
     segment({ id: 'b', rows: 600_000, bytes: 1536 * 1024, services: ['orders', 'payments'] }),
     segment({ id: 'a', rows: 400_000, bytes: 512 * 1024, services: [] }),
   ],
+  lastRetentionRun: null,
 }
 
 function stat(label: string) {
@@ -79,6 +80,28 @@ describe('Settings > Storage', () => {
     expect(within(rows[2]).getAllByRole('cell')[3]).toHaveTextContent('—')
   })
 
+  it('shows the last retention run', async () => {
+    stubStorage({
+      ...usage,
+      lastRetentionRun: {
+        startedAt: '2026-12-03T11:00:00Z',
+        finishedAt: '2026-12-03T11:00:01Z',
+        eventsCutoff: '2026-11-03T11:00:00Z',
+        segmentsDeleted: 3,
+        rowsDeleted: 1_500,
+        bytesDeleted: 3 * 1024 * 1024,
+        error: null,
+      },
+    })
+
+    renderApp('/settings/storage')
+
+    const summary = await screen.findByText(/^Last run/)
+    expect(summary).toHaveTextContent(new Date('2026-12-03T11:00:01Z').toLocaleString())
+    expect(summary).toHaveTextContent(`deleted 3 segments (${(1_500).toLocaleString()} events, 3.0 MB).`)
+    expect(screen.getByRole('link', { name: 'Retention settings' })).toHaveAttribute('href', '/settings/retention')
+  })
+
   it('says when nothing is sealed yet and refreshes on demand', async () => {
     const user = userEvent.setup()
     const empty: StorageUsage = { ...usage, totalRows: 3, hotRows: 3, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
@@ -87,6 +110,7 @@ describe('Settings > Storage', () => {
     renderApp('/settings/storage')
 
     expect(await screen.findByText('No sealed segments yet.')).toBeInTheDocument()
+    expect(screen.getByText('Retention hasn’t run since the server started.')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
     expect(await screen.findAllByRole('row')).toHaveLength(3)
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/admin/storage')).toHaveLength(2)

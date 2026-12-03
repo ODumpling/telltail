@@ -80,6 +80,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     private readonly string _dataPath;
     private readonly string _connectionString;
     private readonly DuckDBConnection _keepAlive;
+    private readonly SegmentFileReaper _reaper;
     private long _hotRows;
     private bool _disposed;
 
@@ -88,6 +89,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _dataPath = dataPath;
         _connectionString = connectionString;
         _keepAlive = keepAlive;
+        _reaper = new SegmentFileReaper(dataPath);
         _hotRows = hotRows;
     }
 
@@ -176,6 +178,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     /// </remarks>
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
+        // Entered before the catalog is read: segment files this query lists aren't deleted until it ends.
+        using var lease = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
 
         // One snapshot for catalog + hot: a seal committing in between can't hide or double rows.
@@ -323,6 +327,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _disposed = true;
         _keepAlive.Dispose();
         _sealLock.Dispose();
+        _reaper.DeleteUnreferenced();
     }
 
     private async Task<DuckDBConnection> OpenConnectionAsync(CancellationToken cancellationToken)

@@ -2,7 +2,7 @@ using TellTail.Storage.Embedded;
 
 namespace TellTail.Server;
 
-/// <summary>Storage administration: <c>/api/admin/storage</c>. Unauthenticated until UI login lands.</summary>
+/// <summary>Storage administration: <c>/api/admin/storage</c>, with the last retention pass.</summary>
 public static class StorageAdminEndpoints
 {
     public static RouteGroupBuilder MapStorageAdminEndpoints(this RouteGroupBuilder api)
@@ -11,7 +11,7 @@ public static class StorageAdminEndpoints
         return api;
     }
 
-    private static async Task<IResult> GetStorage(DuckDbEventStore store, CancellationToken cancellationToken)
+    private static async Task<IResult> GetStorage(DuckDbEventStore store, RetentionRunner retention, CancellationToken cancellationToken)
     {
         var usage = await store.GetUsageAsync(cancellationToken);
         return TypedResults.Ok(new StorageDto(
@@ -22,7 +22,8 @@ public static class StorageAdminEndpoints
             usage.Segments.Count,
             usage.SegmentRows,
             usage.SegmentBytes,
-            usage.Segments));
+            usage.Segments,
+            retention.LastRun));
     }
 
     public sealed record StorageDto(
@@ -33,5 +34,6 @@ public static class StorageAdminEndpoints
         int SegmentCount,
         long SegmentRows,
         long SegmentBytes,
-        IReadOnlyList<SegmentInfo> Segments);
+        IReadOnlyList<SegmentInfo> Segments,
+        RetentionRun? LastRetentionRun);
 }

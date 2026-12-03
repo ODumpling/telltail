@@ -2,6 +2,7 @@ import { Link, Outlet } from '@tanstack/react-router'
 
 const sections = [
   { to: '/settings/api-keys', label: 'API keys' },
+  { to: '/settings/retention', label: 'Retention' },
   { to: '/settings/storage', label: 'Storage' },
 ] as const
 

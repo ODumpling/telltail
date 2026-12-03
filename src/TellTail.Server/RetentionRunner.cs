@@ -1,0 +1,93 @@
+using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
+using TellTail.Core.Storage;
+using TellTail.Data.Retention;
+
+namespace TellTail.Server;
+
+/// <summary>One retention pass: when it ran and what it removed, or why it failed.</summary>
+public sealed record RetentionRun(
+    DateTimeOffset StartedAt,
+    DateTimeOffset FinishedAt,
+    DateTimeOffset? EventsCutoff,
+    int SegmentsDeleted,
+    long RowsDeleted,
+    long BytesDeleted,
+    string? Error);
+
+/// <summary>
+/// Applies the saved retention policy to the event store, one pass at a time, and remembers the last pass
+/// (in memory; a pass runs at startup).
+/// </summary>
+public sealed partial class RetentionRunner(
+    IEventStore store, IServiceScopeFactory scopes, TimeProvider time, ILogger<RetentionRunner> logger)
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private volatile RetentionRun? _lastRun;
+
+    public RetentionRun? LastRun => _lastRun;
+
+    public async Task<RetentionRun> RunAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var startedAt = time.GetUtcNow();
+            RetentionRun run;
+            try
+            {
+                RetentionSettings settings;
+                using (var scope = scopes.CreateScope())
+                {
+                    settings = await scope.ServiceProvider.GetRequiredService<RetentionSettingsService>().GetAsync(cancellationToken);
+                }
+
+                var result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
+                run = new RetentionRun(
+                    startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, null);
+                if (result.SegmentsDeleted > 0)
+                {
+                    LogDeleted(result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, result.EventsCutoff);
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                LogFailed(ex);
+                run = new RetentionRun(startedAt, time.GetUtcNow(), null, 0, 0, 0, ex.Message);
+            }
+
+            _lastRun = run;
+            return run;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public static RetentionPolicy ToPolicy(RetentionSettings settings) =>
+        new(Days(settings.EventsDays), Days(settings.SpansDays));
+
+    private static TimeSpan? Days(int? days) => days is { } d ? TimeSpan.FromDays(d) : null;
+
+    [LoggerMessage(LogLevel.Information, "Retention deleted {Segments} segments ({Rows} events, {Bytes} bytes) older than {Cutoff}")]
+    private partial void LogDeleted(int segments, long rows, long bytes, DateTimeOffset? cutoff);
+
+    [LoggerMessage(LogLevel.Error, "Retention pass failed")]
+    private partial void LogFailed(Exception exception);
+}
+
+/// <summary>Runs <see cref="RetentionRunner"/> at startup and every <see cref="RetentionOptions.Interval"/>.</summary>
+public sealed class RetentionJob(RetentionRunner runner, IOptions<StorageOptions> options, TimeProvider time) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var interval = options.Value.Retention.Interval;
+        using var timer = new PeriodicTimer(interval > TimeSpan.Zero ? interval : TimeSpan.FromHours(1), time);
+        do
+        {
+            await runner.RunAsync(stoppingToken);
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+}
