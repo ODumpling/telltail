@@ -14,6 +14,11 @@
     <ProjectReference Include="..\TellTail.ServiceDefaults\TellTail.ServiceDefaults.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
+  </ItemGroup>
+
   <Target Name="BuildWebApp" BeforeTargets="BeforeBuild" Condition="'$(BuildWebApp)' == 'true'">
     <Exec Command="pnpm install --frozen-lockfile" WorkingDirectory="$(WebAppDir)" />
     <Exec Command="pnpm build" WorkingDirectory="$(WebAppDir)" />

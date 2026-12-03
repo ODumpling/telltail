@@ -1,0 +1,176 @@
+name: Release
+
+# Self-contained service packages per OS/arch. Tags (v1.2.3) publish a GitHub release;
+# PRs that touch packaging build and install-test them without publishing.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/release.yml
+      - src/TellTail.Server/Program.cs
+      - src/TellTail.Server/TellTail.Server.csproj
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  package:
+    name: Build packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: web/package.json
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      # Built once into wwwroot; each publish below skips the csproj's own web build.
+      - name: Build web app
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Publish
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
+          for rid in win-x64 linux-x64 linux-arm64; do
+            packaging/publish.sh "$rid" -p:SkipWebBuild=true
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: |
+            artifacts/*.zip
+            artifacts/*.tar.gz
+          if-no-files-found: error
+
+  test-linux:
+    name: Install test (systemd)
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+
+      - name: Install
+        run: |
+          tar -xzf telltail-*-linux-x64.tar.gz
+          sudo ./telltail-*-linux-x64/install.sh
+          # Re-running is the upgrade path.
+          sudo ./telltail-*-linux-x64/install.sh
+
+      # Type=notify: "systemctl start" returned only after the app reported ready.
+      - name: Smoke test
+        run: |
+          test "$(systemctl show -p ActiveState --value telltail)" = active
+          test "$(systemctl show -p Type --value telltail)" = notify
+          test "$(ps -o user= -p "$(systemctl show -p MainPID --value telltail)")" = telltail
+          curl -fsS http://localhost:5341/health/ready
+          curl -fsS http://localhost:5341/api/version
+          curl -fsS http://localhost:5341/ | grep -q '<title>TellTail</title>'
+          # The event store opens on first use; it must land in the service's data folder.
+          curl -fsS http://localhost:5341/api/events
+          sudo test -f /var/lib/telltail/hot.duckdb
+
+      - name: Uninstall
+        run: |
+          sudo ./telltail-*-linux-x64/uninstall.sh --purge
+          if systemctl cat telltail >/dev/null 2>&1 || id telltail >/dev/null 2>&1; then exit 1; fi
+          test ! -e /opt/telltail
+          test ! -e /var/lib/telltail
+
+      - name: Service logs
+        if: failure()
+        run: sudo journalctl -u telltail --no-pager
+
+  test-windows:
+    name: Install test (Windows service)
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        # Windows PowerShell 5.1: the scripts must run on stock Windows.
+        shell: powershell
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+
+      - name: Install
+        run: |
+          Expand-Archive -Path (Get-Item telltail-*-win-x64.zip) -DestinationPath .
+          & (Get-Item telltail-*-win-x64\install.ps1).FullName -Port 5399 -OpenFirewall
+          # Re-running is the upgrade path; it must keep the custom port.
+          & (Get-Item telltail-*-win-x64\install.ps1).FullName
+
+      - name: Smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $service = Get-CimInstance Win32_Service -Filter "Name='TellTail'"
+          if ($service.State -ne 'Running') { throw "service state: $($service.State)" }
+          if ($service.StartName -ne 'NT SERVICE\TellTail') { throw "service account: $($service.StartName)" }
+          for ($i = 0; $i -lt 30; $i++) {
+            try { Invoke-RestMethod http://localhost:5399/health/ready; break } catch { Start-Sleep 1 }
+          }
+          Invoke-RestMethod http://localhost:5399/health/ready
+          Invoke-RestMethod http://localhost:5399/api/version
+          if ((Invoke-WebRequest http://localhost:5399/ -UseBasicParsing).Content -notmatch '<title>TellTail</title>') { throw 'SPA not served' }
+          # The event store opens on first use; it must land in the service's data folder.
+          Invoke-RestMethod http://localhost:5399/api/events
+          if (-not (Test-Path "$env:ProgramData\TellTail\hot.duckdb")) { throw 'no data in ProgramData' }
+
+      - name: Uninstall
+        run: |
+          & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
+          if (Get-Service TellTail -ErrorAction SilentlyContinue) { throw 'service still installed' }
+          if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
+          if (Test-Path "$env:ProgramData\TellTail") { throw 'data still present' }
+
+      - name: Service logs
+        if: failure()
+        run: Get-EventLog -LogName Application -Newest 50 | Format-List TimeGenerated, Source, EntryType, Message
+
+  release:
+    name: Publish release
+    if: github.ref_type == 'tag'
+    needs: [test-linux, test-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.zip ./*.tar.gz

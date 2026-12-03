@@ -6,6 +6,7 @@ obj/
 *.user
 .vs/
 TestResults/
+artifacts/
 
 # Web
 node_modules/
