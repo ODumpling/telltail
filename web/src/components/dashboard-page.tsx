@@ -1,0 +1,571 @@
+import { useId, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
+import { QueryEditor } from '@/components/query-editor'
+import { TimeRangePicker } from '@/components/time-range-picker'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  aggregateQuery,
+  ApiError,
+  authStateQuery,
+  dashboardQuery,
+  dashboardsQuery,
+  deleteDashboard,
+  InvalidFilterError,
+  isAggregateQuery,
+  NotFoundError,
+  panelColumns,
+  panelMaxHeight,
+  refreshIntervals,
+  updateDashboard,
+  type AggregateQueryResult,
+  type Dashboard,
+  type DashboardInput,
+  type DashboardPanel,
+  type PanelVisualization,
+} from '@/lib/api'
+import { hasRole } from '@/lib/auth'
+import { rangePresets, type RangePreset, type TimeRange } from '@/lib/time-range'
+import { formatValue, toTimeSeries } from '@/lib/time-series'
+import type { DashboardSearch } from '@/routes/dashboards.$dashboardId'
+
+const selectClass =
+  'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
+
+/** One grid row, in px (`auto-rows-[11rem]`), and the gap between rows (`gap-4`). */
+const rowHeight = 176
+const rowGap = 16
+/** Panel padding, header and the chart legend: what a chart's plot area leaves of the panel. */
+const chartChrome = 92
+
+const unitMs = { s: 1_000, m: 60_000, h: 3_600_000 } as const
+
+/** `30s` → 30000; undefined for anything else. */
+function intervalMs(interval: string | null): number | undefined {
+  const match = interval ? /^(\d+)([smh])$/.exec(interval) : null
+  return match ? Number(match[1]) * unitMs[match[2] as keyof typeof unitMs] : undefined
+}
+
+/** The range in the URL, else the dashboard's default. */
+function viewedRange(search: DashboardSearch, fallback: RangePreset | null): TimeRange {
+  if (search.from || search.to) return { ...(search.from && { from: search.from }), ...(search.to && { to: search.to }) }
+  if (search.range === 'all') return {}
+  if (search.range) return { range: search.range }
+  return fallback ? { range: fallback } : {}
+}
+
+/** Spans `width` of 12 columns from the md breakpoint (full width below), and `height` rows. */
+const panelStyle = (panel: Pick<DashboardPanel, 'width' | 'height'>) =>
+  ({ '--panel-width': panel.width, gridRow: `span ${panel.height} / span ${panel.height}` }) as CSSProperties
+
+const panelClass = 'col-span-12 flex min-w-0 flex-col gap-2 rounded-md border p-3 md:[grid-column:span_var(--panel-width)/span_var(--panel-width)]'
+
+export function DashboardPage({ id }: { id: number | null }) {
+  const { data, error, isPending } = useQuery({ ...dashboardQuery(id ?? 0), enabled: id !== null })
+  const { data: auth } = useQuery(authStateQuery)
+  const canEdit = hasRole(auth, 'Editor')
+  const [editing, setEditing] = useState(false)
+
+  if (id === null || error instanceof NotFoundError) {
+    return (
+      <div className="flex flex-col gap-2 p-6">
+        <h1 className="text-xl font-semibold tracking-tight">Dashboard not found</h1>
+        <p className="text-sm text-muted-foreground">
+          It may have been deleted.{' '}
+          <Link to="/dashboards" className="underline underline-offset-4">
+            Back to dashboards
+          </Link>
+        </p>
+      </div>
+    )
+  }
+  if (isPending || !data) {
+    return (
+      <div className="p-6">
+        {error ? (
+          <p role="alert" className="text-sm text-destructive">
+            Couldn’t load the dashboard. Check that the server is running, then reload.
+          </p>
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading dashboard…</p>
+        )}
+      </div>
+    )
+  }
+  return editing ? (
+    <DashboardEditor dashboard={data} onDone={() => setEditing(false)} />
+  ) : (
+    <DashboardView dashboard={data} canEdit={canEdit} onEdit={() => setEditing(true)} />
+  )
+}
+
+function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; canEdit: boolean; onEdit: () => void }) {
+  const search = useSearch({ from: '/dashboards/$dashboardId' })
+  const navigate = useNavigate({ from: '/dashboards/$dashboardId' })
+  const queryClient = useQueryClient()
+  const range = useMemo(() => viewedRange(search, dashboard.timeRange), [search, dashboard.timeRange])
+  const refreshMs = intervalMs(dashboard.refreshInterval)
+
+  const applyRange = (next: TimeRange) =>
+    void navigate({
+      search: { range: next.range ?? (next.from || next.to ? undefined : 'all'), from: next.from, to: next.to },
+    })
+  // Reruns every panel on screen; a relative range moves to now.
+  const refresh = () => void queryClient.refetchQueries({ queryKey: ['query'], type: 'active' })
+
+  return (
+    <div className="flex flex-col gap-4 p-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0">
+          <Link to="/dashboards" className="text-sm text-muted-foreground underline-offset-4 hover:underline">
+            Dashboards
+          </Link>
+          <h1 className="truncate text-xl font-semibold tracking-tight">{dashboard.title}</h1>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {dashboard.refreshInterval && (
+            <span className="text-sm text-muted-foreground">Refreshes every {dashboard.refreshInterval}</span>
+          )}
+          <TimeRangePicker value={range} onChange={applyRange} />
+          <Button variant="outline" size="sm" onClick={refresh}>
+            <RefreshCw aria-hidden />
+            Refresh
+          </Button>
+          {canEdit && (
+            <Button size="sm" onClick={onEdit}>
+              <Pencil aria-hidden />
+              Edit
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {dashboard.panels.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No panels yet.{canEdit ? ' Choose Edit to add one.' : ''}</p>
+      ) : (
+        <div className="grid auto-rows-[11rem] grid-cols-12 gap-4">
+          {dashboard.panels.map((panel, i) => (
+            <PanelView key={i} panel={panel} range={range} refreshMs={refreshMs} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Runs its own query: a failing panel shows its error and the others still load. The title opens the query in Events. */
+function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: TimeRange; refreshMs?: number }) {
+  const { data, error, isPending } = useQuery({ ...aggregateQuery({ query: panel.query, range }), refetchInterval: refreshMs ?? false })
+  const height = panel.height * rowHeight + (panel.height - 1) * rowGap - chartChrome
+
+  return (
+    <section aria-label={panel.title} style={panelStyle(panel)} className={`${panelClass} overflow-hidden`}>
+      <h2 className="truncate text-sm font-medium">
+        <Link
+          to="/events"
+          search={{ filter: panel.query, range: range.range, from: range.from, to: range.to }}
+          className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline"
+          title={`Open in Events: ${panel.query}`}
+        >
+          <span className="truncate">{panel.title}</span>
+          <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
+        </Link>
+      </h2>
+      <div className="flex min-h-0 flex-1 flex-col">
+        {isPending ? (
+          <p className="text-sm text-muted-foreground">Running query…</p>
+        ) : error ? (
+          <p role="alert" className="text-sm text-destructive">
+            {error instanceof InvalidFilterError ? error.message : 'Couldn’t run the query. Try Refresh.'}
+          </p>
+        ) : (
+          <PanelResult panel={panel} result={data} chartHeight={height} />
+        )}
+      </div>
+    </section>
+  )
+}
+
+function PanelResult({ panel, result, chartHeight }: { panel: DashboardPanel; result: AggregateQueryResult; chartHeight: number }) {
+  const series = useMemo(() => (panel.visualization === 'chart' ? toTimeSeries(result) : null), [panel.visualization, result])
+  if (panel.visualization === 'value') return <SingleValue result={result} />
+  if (series) return <TimeSeriesChart data={series} height={chartHeight} label={`Chart: ${panel.title}`} />
+  return (
+    <>
+      {panel.visualization === 'chart' && (
+        <p className="mb-1 text-xs text-muted-foreground">
+          {result.truncated ? 'Too many rows to chart; showing a table.' : 'Group by time(…) to chart this; showing a table.'}
+        </p>
+      )}
+      <ResultTable result={result} label={panel.title} />
+    </>
+  )
+}
+
+/** The first aggregate of the first row, large. */
+function SingleValue({ result }: { result: AggregateQueryResult }) {
+  const index = result.columns.findIndex((c) => c.kind === 'aggregate')
+  const value = index >= 0 ? result.rows[0]?.[index] : undefined
+  const text =
+    value === null || value === undefined
+      ? '—'
+      : typeof value === 'number'
+        ? value.toLocaleString(undefined, { maximumFractionDigits: 3 })
+        : formatValue(value)
+  return (
+    <div className="flex flex-1 flex-col justify-center">
+      <p className="truncate text-4xl font-semibold tracking-tight tabular-nums" title={text}>
+        {text}
+      </p>
+      {index >= 0 && (
+        <p className="truncate font-mono text-xs text-muted-foreground">
+          {result.columns[index].name}
+          {result.rows.length > 1 && ` (first of ${result.rows.length.toLocaleString()} rows)`}
+        </p>
+      )}
+    </div>
+  )
+}
+
+type DraftPanel = DashboardPanel & { key: number }
+
+type Draft = Omit<DashboardInput, 'panels'> & { panels: DraftPanel[] }
+
+const newPanel = (key: number): DraftPanel => ({
+  key,
+  title: 'Events over time',
+  query: 'select count(*) group by time(5m)',
+  visualization: 'chart',
+  width: 6,
+  height: 2,
+})
+
+/** The panel at `index` moved `by` places. */
+function move(draft: Draft, index: number, by: number): Draft {
+  const panels = [...draft.panels]
+  const [panel] = panels.splice(index, 1)
+  panels.splice(index + by, 0, panel)
+  return { ...draft, panels }
+}
+
+const widthLabel = (columns: number) => (columns === panelColumns ? 'Full width' : `${columns} of ${panelColumns} columns`)
+
+function validate(draft: Draft): Record<string, string> {
+  const errors: Record<string, string> = {}
+  if (!draft.title.trim()) errors.title = 'Enter a title.'
+  draft.panels.forEach((panel, i) => {
+    if (!panel.title.trim()) errors[`panels[${i}].title`] = 'Enter a title.'
+    if (!isAggregateQuery(panel.query)) errors[`panels[${i}].query`] = 'Enter an aggregate query: select count(*) …'
+  })
+  return errors
+}
+
+/** Field errors from a failed save (keys like `panels[0].query`), or `form` with a fallback message. */
+function errorsFrom(error: Error): Record<string, string> {
+  const fieldErrors = error instanceof ApiError ? error.errors : {}
+  return Object.keys(fieldErrors).length > 0
+    ? Object.fromEntries(Object.entries(fieldErrors).map(([field, messages]) => [field, messages.join(' ')]))
+    : { form: (error instanceof ApiError && error.title) || 'Couldn’t save the dashboard. Try again.' }
+}
+
+/** Edits title, defaults and panels (add, remove, reorder, resize); saving replaces the dashboard at once. */
+function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: () => void }) {
+  const queryClient = useQueryClient()
+  const navigate = useNavigate()
+  const id = useId()
+  const [draft, setDraft] = useState<Draft>(() => ({
+    title: dashboard.title,
+    timeRange: dashboard.timeRange,
+    refreshInterval: dashboard.refreshInterval,
+    panels: dashboard.panels.map((panel, key) => ({ ...panel, key })),
+  }))
+  const [nextKey, setNextKey] = useState(dashboard.panels.length)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+
+  const save = useMutation({
+    mutationFn: (input: DashboardInput) => updateDashboard(dashboard.id, input),
+    onSuccess: (saved) => {
+      queryClient.setQueryData(dashboardQuery(dashboard.id).queryKey, saved)
+      void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey, exact: true })
+      onDone()
+    },
+    onError: (error) => setErrors(errorsFrom(error)),
+  })
+  const remove = useMutation({
+    mutationFn: () => deleteDashboard(dashboard.id),
+    onSuccess: () => {
+      queryClient.removeQueries({ queryKey: dashboardQuery(dashboard.id).queryKey })
+      void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey, exact: true })
+      void navigate({ to: '/dashboards' })
+    },
+    onError: (error) => setErrors(errorsFrom(error)),
+  })
+  const busy = save.isPending || remove.isPending
+
+  const setPanel = (key: number, changes: Partial<DashboardPanel>) =>
+    setDraft((d) => ({ ...d, panels: d.panels.map((p) => (p.key === key ? { ...p, ...changes } : p)) }))
+  // Errors are keyed by position: drop them when panels move or go.
+  const restructure = (change: (d: Draft) => Draft) => {
+    setDraft(change)
+    setErrors({})
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    const next = validate(draft)
+    setErrors(next)
+    if (Object.keys(next).length > 0) return
+    save.mutate({
+      title: draft.title.trim(),
+      timeRange: draft.timeRange,
+      refreshInterval: draft.refreshInterval,
+      panels: draft.panels.map(({ key: _key, ...panel }) => ({ ...panel, title: panel.title.trim(), query: panel.query.trim() })),
+    })
+  }
+
+  const fieldError = (field: string) =>
+    errors[field] ? (
+      <p id={`${id}-${field}-error`} className="text-sm text-destructive">
+        {errors[field]}
+      </p>
+    ) : null
+  const describedBy = (field: string) => (errors[field] ? `${id}-${field}-error` : undefined)
+
+  return (
+    <form aria-label={`Edit ${dashboard.title}`} onSubmit={submit} noValidate className="flex flex-col gap-4 p-6">
+      <div className="flex flex-wrap items-end gap-4">
+        <div className="flex min-w-64 flex-1 flex-col gap-2">
+          <Label htmlFor={`${id}-title`}>Dashboard title</Label>
+          <Input
+            id={`${id}-title`}
+            value={draft.title}
+            onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))}
+            autoComplete="off"
+            aria-invalid={!!errors.title}
+            aria-describedby={describedBy('title')}
+          />
+        </div>
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={`${id}-range`}>Default time range</Label>
+          <select
+            id={`${id}-range`}
+            className={selectClass}
+            value={draft.timeRange ?? ''}
+            onChange={(e) => setDraft((d) => ({ ...d, timeRange: (e.target.value || null) as RangePreset | null }))}
+          >
+            <option value="">All time</option>
+            {rangePresets.map((p) => (
+              <option key={p.key} value={p.key}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={`${id}-refresh`}>Auto-refresh</Label>
+          <select
+            id={`${id}-refresh`}
+            className={selectClass}
+            value={draft.refreshInterval ?? ''}
+            onChange={(e) => setDraft((d) => ({ ...d, refreshInterval: e.target.value || null }))}
+          >
+            <option value="">Off</option>
+            {refreshIntervals.map((interval) => (
+              <option key={interval} value={interval}>
+                Every {interval}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex gap-2">
+          <Button type="submit" disabled={busy}>
+            {save.isPending ? 'Saving…' : 'Save'}
+          </Button>
+          <Button type="button" variant="ghost" onClick={onDone} disabled={busy}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              if (window.confirm(`Delete “${dashboard.title}”? This can’t be undone.`)) remove.mutate()
+            }}
+          >
+            <Trash2 aria-hidden />
+            Delete dashboard
+          </Button>
+        </div>
+      </div>
+      {fieldError('title')}
+      {fieldError('timeRange')}
+      {fieldError('refreshInterval')}
+      {fieldError('panels')}
+      {errors.form && (
+        <p role="alert" className="text-sm text-destructive">
+          {errors.form}
+        </p>
+      )}
+      {Object.keys(errors).length > 0 && !errors.form && (
+        <p role="alert" className="text-sm text-destructive">
+          Fix the highlighted fields, then save.
+        </p>
+      )}
+
+      <div className="grid auto-rows-[minmax(11rem,auto)] grid-cols-12 gap-4">
+        {draft.panels.map((panel, i) => (
+          <PanelEditor
+            key={panel.key}
+            panel={panel}
+            index={i}
+            count={draft.panels.length}
+            errors={errors}
+            onChange={(changes) => setPanel(panel.key, changes)}
+            onMove={(by) => restructure((d) => move(d, i, by))}
+            onRemove={() => restructure((d) => ({ ...d, panels: d.panels.filter((p) => p.key !== panel.key) }))}
+          />
+        ))}
+        <button
+          type="button"
+          onClick={() => {
+            restructure((d) => ({ ...d, panels: [...d.panels, newPanel(nextKey)] }))
+            setNextKey((k) => k + 1)
+          }}
+          className={`${panelClass} items-center justify-center border-dashed text-sm text-muted-foreground hover:bg-accent hover:text-accent-foreground`}
+          style={panelStyle({ width: 6, height: 1 })}
+        >
+          <Plus aria-hidden className="size-4" />
+          Add panel
+        </button>
+      </div>
+    </form>
+  )
+}
+
+function PanelEditor({
+  panel,
+  index,
+  count,
+  errors,
+  onChange,
+  onMove,
+  onRemove,
+}: {
+  panel: DraftPanel
+  index: number
+  count: number
+  errors: Record<string, string>
+  onChange: (changes: Partial<DashboardPanel>) => void
+  onMove: (by: number) => void
+  onRemove: () => void
+}) {
+  const id = useId()
+  const n = index + 1
+  const key = (field: string) => `panels[${index}].${field}`
+  const error = (field: string) =>
+    errors[key(field)] ? (
+      <p id={`${id}-${field}-error`} className="text-sm text-destructive">
+        {errors[key(field)]}
+      </p>
+    ) : null
+  const describedBy = (field: string) => (errors[key(field)] ? `${id}-${field}-error` : undefined)
+  const select = (field: 'visualization' | 'width' | 'height', label: string, options: ReactNode) => (
+    <div className="flex flex-col gap-1.5">
+      <Label htmlFor={`${id}-${field}`} className="text-xs">
+        {label}
+      </Label>
+      <select
+        id={`${id}-${field}`}
+        className={selectClass}
+        value={panel[field]}
+        onChange={(e) =>
+          onChange({ [field]: field === 'visualization' ? (e.target.value as PanelVisualization) : Number(e.target.value) })
+        }
+        aria-describedby={describedBy(field)}
+      >
+        {options}
+      </select>
+    </div>
+  )
+
+  return (
+    <fieldset aria-label={`Panel ${n}`} style={panelStyle(panel)} className={panelClass}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-muted-foreground">Panel {n}</span>
+        <div className="flex gap-1">
+          <Button type="button" variant="ghost" size="icon-xs" aria-label={`Move panel ${n} earlier`} disabled={index === 0} onClick={() => onMove(-1)}>
+            <ArrowLeft aria-hidden />
+          </Button>
+          <Button type="button" variant="ghost" size="icon-xs" aria-label={`Move panel ${n} later`} disabled={index === count - 1} onClick={() => onMove(1)}>
+            <ArrowRight aria-hidden />
+          </Button>
+          <Button type="button" variant="ghost" size="icon-xs" aria-label={`Remove panel ${n}`} onClick={onRemove}>
+            <Trash2 aria-hidden />
+          </Button>
+        </div>
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor={`${id}-title`} className="text-xs">
+          Title
+        </Label>
+        <Input
+          id={`${id}-title`}
+          value={panel.title}
+          onChange={(e) => onChange({ title: e.target.value })}
+          autoComplete="off"
+          aria-invalid={!!errors[key('title')]}
+          aria-describedby={describedBy('title')}
+        />
+        {error('title')}
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <span className="text-xs font-medium">Query</span>
+        <QueryEditor
+          label={`Panel ${n} query`}
+          value={panel.query}
+          onChange={(query) => onChange({ query })}
+          onSubmit={() => undefined}
+          error={null}
+          describedBy={describedBy('query')}
+        />
+        {error('query')}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {select(
+          'visualization',
+          'Show as',
+          <>
+            <option value="chart">Chart</option>
+            <option value="table">Table</option>
+            <option value="value">Single value</option>
+          </>,
+        )}
+        {select(
+          'width',
+          'Width',
+          Array.from({ length: panelColumns }, (_, i) => i + 1).map((w) => (
+            <option key={w} value={w}>
+              {widthLabel(w)}
+            </option>
+          )),
+        )}
+        {select(
+          'height',
+          'Height',
+          Array.from({ length: panelMaxHeight }, (_, i) => i + 1).map((h) => (
+            <option key={h} value={h}>
+              {h === 1 ? '1 row' : `${h} rows`}
+            </option>
+          )),
+        )}
+      </div>
+      {error('visualization')}
+      {error('width')}
+      {error('height')}
+    </fieldset>
+  )
+}

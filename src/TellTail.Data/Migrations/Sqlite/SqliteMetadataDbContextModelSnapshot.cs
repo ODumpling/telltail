@@ -394,6 +394,36 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.ToTable("AuditEntries");
                 });
 
+            modelBuilder.Entity("TellTail.Data.Dashboards.Dashboard", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("RefreshInterval")
+                        .HasMaxLength(16)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TimeRange")
+                        .HasMaxLength(16)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("Dashboards");
+                });
+
             modelBuilder.Entity("TellTail.Data.Retention.RetentionSettings", b =>
                 {
                     b.Property<int>("Id")
@@ -545,6 +575,43 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasForeignKey("RuleId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("TellTail.Data.Dashboards.Dashboard", b =>
+                {
+                    b.OwnsMany("TellTail.Data.Dashboards.DashboardPanel", "Panels", b1 =>
+                        {
+                            b1.Property<int>("DashboardId");
+
+                            b1.Property<int>("__synthesizedOrdinal")
+                                .ValueGeneratedOnAddOrUpdate();
+
+                            b1.Property<int>("Height");
+
+                            b1.Property<string>("Query")
+                                .IsRequired();
+
+                            b1.Property<string>("Title")
+                                .IsRequired();
+
+                            b1.Property<string>("Visualization")
+                                .IsRequired();
+
+                            b1.Property<int>("Width");
+
+                            b1.HasKey("DashboardId", "__synthesizedOrdinal");
+
+                            b1.ToTable("Dashboards");
+
+                            b1
+                                .ToJson("Panels")
+                                .HasColumnType("TEXT");
+
+                            b1.WithOwner()
+                                .HasForeignKey("DashboardId");
+                        });
+
+                    b.Navigation("Panels");
                 });
 #pragma warning restore 612, 618
         }

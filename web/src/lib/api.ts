@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
-import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
+import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
 
@@ -583,4 +583,45 @@ export async function deleteAlert(id: number): Promise<void> {
 /** Sends a test notification with the saved settings; resolves to the history entry (check `delivery`). */
 export async function testAlert(id: number): Promise<AlertHistoryEntry> {
   return (await (await send('POST', `/api/alerts/${id}/test`)).json()) as AlertHistoryEntry
+}
+
+export type PanelVisualization = 'chart' | 'table' | 'value'
+
+/** One query-backed panel; its place in the grid is its index. `width` is in columns (of 12), `height` in rows. */
+export type DashboardPanel = { title: string; query: string; visualization: PanelVisualization; width: number; height: number }
+
+/** `timeRange` is the default relative range (`1h`; null = all time); `refreshInterval` is null when off. */
+export type DashboardInput = { title: string; timeRange: RangePreset | null; refreshInterval: string | null; panels: DashboardPanel[] }
+
+export type Dashboard = DashboardInput & { id: number; createdAt: string; updatedAt: string }
+
+/** Server limits (`DashboardPanel.Columns` / `MaxHeight`). */
+export const panelColumns = 12
+export const panelMaxHeight = 4
+
+/** Auto-refresh choices the server accepts. */
+export const refreshIntervals = ['10s', '30s', '1m', '5m', '15m', '30m', '1h'] as const
+
+export const dashboardsQuery = queryOptions({
+  queryKey: ['dashboards'],
+  queryFn: () => getJson<Dashboard[]>('/api/dashboards'),
+})
+
+export const dashboardQuery = (id: number) =>
+  queryOptions({
+    queryKey: ['dashboards', id],
+    queryFn: () => getJson<Dashboard>(`/api/dashboards/${id}`),
+  })
+
+export async function createDashboard(dashboard: DashboardInput): Promise<Dashboard> {
+  return (await (await send('POST', '/api/dashboards', dashboard)).json()) as Dashboard
+}
+
+/** Replaces the dashboard's settings and panels (in order). */
+export async function updateDashboard(id: number, dashboard: DashboardInput): Promise<Dashboard> {
+  return (await (await send('PUT', `/api/dashboards/${id}`, dashboard)).json()) as Dashboard
+}
+
+export async function deleteDashboard(id: number): Promise<void> {
+  await send('DELETE', `/api/dashboards/${id}`)
 }

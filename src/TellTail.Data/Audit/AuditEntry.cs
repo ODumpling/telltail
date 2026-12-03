@@ -86,6 +86,9 @@ public static class AuditActions
     public const string AlertUnmute = "alert.unmute";
     public const string AlertDelete = "alert.delete";
     public const string AlertTest = "alert.test";
+    public const string DashboardCreate = "dashboard.create";
+    public const string DashboardUpdate = "dashboard.update";
+    public const string DashboardDelete = "dashboard.delete";
 }
 
 public static class AuditTargets
@@ -94,4 +97,5 @@ public static class AuditTargets
     public const string ApiKey = "apikey";
     public const string Settings = "settings";
     public const string Alert = "alert";
+    public const string Dashboard = "dashboard";
 }
