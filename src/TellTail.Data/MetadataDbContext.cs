@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
+using TellTail.Data.Audit;
 using TellTail.Data.Retention;
 using TellTail.Data.Users;
 
@@ -24,6 +25,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<AlertRule> AlertRules => Set<AlertRule>();
 
     public DbSet<AlertHistoryEntry> AlertHistory => Set<AlertHistoryEntry>();
+
+    public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -52,6 +55,21 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         history.Property(h => h.Delivery).HasConversion<string>().HasMaxLength(16);
         history.HasIndex(h => new { h.RuleId, h.Id });
         history.HasOne<AlertRule>().WithMany().HasForeignKey(h => h.RuleId).OnDelete(DeleteBehavior.Cascade);
+
+        var audit = modelBuilder.Entity<AuditEntry>();
+        audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);
+        audit.Property(e => e.ActorId).HasMaxLength(AuditEntry.MaxNameLength);
+        audit.Property(e => e.ActorName).HasMaxLength(AuditEntry.MaxNameLength);
+        audit.Property(e => e.Action).HasMaxLength(AuditEntry.MaxActionLength);
+        audit.Property(e => e.TargetType).HasMaxLength(32);
+        audit.Property(e => e.TargetId).HasMaxLength(AuditEntry.MaxNameLength);
+        audit.Property(e => e.TargetName).HasMaxLength(AuditEntry.MaxNameLength);
+        audit.Property(e => e.Outcome).HasConversion<string>().HasMaxLength(16);
+        audit.Property(e => e.Details).HasMaxLength(AuditEntry.MaxDetailsLength);
+        audit.Property(e => e.IpAddress).HasMaxLength(AuditEntry.MaxIpLength);
+        audit.Property(e => e.UserAgent).HasMaxLength(AuditEntry.MaxUserAgentLength);
+        audit.HasIndex(e => e.Timestamp);
+        audit.HasIndex(e => e.Action);
 
         var apiKey = modelBuilder.Entity<ApiKey>();
         apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);

@@ -1,0 +1,189 @@
+import { useId, useState, type FormEvent } from 'react'
+import { useInfiniteQuery } from '@tanstack/react-query'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { auditInfiniteQuery, type AuditEntry, type AuditFilter, type AuditOutcome } from '@/lib/api'
+
+const selectClass =
+  'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
+
+/** Filter choices: areas first, then single actions. */
+const actionFilters: readonly { value: string; label: string }[] = [
+  { value: 'auth', label: 'Sign-ins and setup' },
+  { value: 'user', label: 'User changes' },
+  { value: 'apikey', label: 'API key changes' },
+  { value: 'retention', label: 'Retention' },
+  { value: 'alert', label: 'Alert rule changes' },
+]
+
+const actionLabels: Record<string, string> = {
+  'auth.setup': 'First-run setup',
+  'auth.login': 'Sign-in',
+  'auth.logout': 'Sign-out',
+  'user.create': 'User created',
+  'user.role_change': 'Role changed',
+  'user.disable': 'User disabled',
+  'user.enable': 'User enabled',
+  'user.password_reset': 'Password reset',
+  'user.delete': 'User deleted',
+  'user.link': 'Single sign-on linked',
+  'apikey.create': 'API key created',
+  'apikey.revoke': 'API key revoked',
+  'retention.update': 'Retention changed',
+  'retention.run': 'Retention run',
+  'alert.create': 'Alert rule created',
+  'alert.update': 'Alert rule changed',
+  'alert.mute': 'Alert rule muted',
+  'alert.unmute': 'Alert rule unmuted',
+  'alert.delete': 'Alert rule deleted',
+  'alert.test': 'Alert test sent',
+}
+
+const actorKinds: Record<AuditEntry['actor']['type'], string | null> = {
+  user: null,
+  apiKey: 'API key',
+  system: 'System',
+  anonymous: 'Not signed in',
+}
+
+export function AuditLogPage() {
+  const id = useId()
+  const [filter, setFilter] = useState<AuditFilter>({})
+  const [actor, setActor] = useState('')
+  const [target, setTarget] = useState('')
+  const query = useInfiniteQuery(auditInfiniteQuery(filter))
+  const entries = query.data?.pages.flatMap((page) => page.entries) ?? []
+  const filtered = Object.values(filter).some(Boolean)
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    setFilter((current) => ({ ...current, actor: actor.trim() || undefined, target: target.trim() || undefined }))
+  }
+
+  return (
+    <section aria-labelledby="audit-heading" className="flex flex-col gap-4">
+      <div>
+        <h2 id="audit-heading" className="text-lg font-semibold tracking-tight">
+          Audit log
+        </h2>
+        <p className="mt-1 max-w-prose text-sm text-muted-foreground">
+          Sign-ins, user and role changes, API key, alert rule and settings changes: who, what, when and from where. Entries
+          can’t be edited; old ones are removed as set under Retention.
+        </p>
+      </div>
+
+      <form aria-label="Filter audit log" onSubmit={submit} className="flex flex-wrap items-end gap-3">
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={`${id}-action`}>Action</Label>
+          <select
+            id={`${id}-action`}
+            className={selectClass}
+            value={filter.action ?? ''}
+            onChange={(e) => setFilter((current) => ({ ...current, action: e.target.value || undefined }))}
+          >
+            <option value="">All actions</option>
+            <optgroup label="Areas">
+              {actionFilters.map(({ value, label }) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Actions">
+              {Object.entries(actionLabels).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </optgroup>
+          </select>
+        </div>
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={`${id}-outcome`}>Result</Label>
+          <select
+            id={`${id}-outcome`}
+            className={selectClass}
+            value={filter.outcome ?? ''}
+            onChange={(e) => setFilter((current) => ({ ...current, outcome: (e.target.value || undefined) as AuditOutcome | undefined }))}
+          >
+            <option value="">Any result</option>
+            <option value="success">Succeeded</option>
+            <option value="failure">Failed</option>
+          </select>
+        </div>
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={`${id}-actor`}>By</Label>
+          <Input id={`${id}-actor`} value={actor} onChange={(e) => setActor(e.target.value)} placeholder="User name" className="w-44" />
+        </div>
+        <div className="flex flex-col gap-2">
+          <Label htmlFor={`${id}-target`}>Target</Label>
+          <Input id={`${id}-target`} value={target} onChange={(e) => setTarget(e.target.value)} placeholder="User or key" className="w-44" />
+        </div>
+        <Button type="submit" variant="outline">
+          Filter
+        </Button>
+      </form>
+
+      {query.isPending ? (
+        <p className="text-sm text-muted-foreground">Loading the audit log…</p>
+      ) : query.isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t load the audit log. Check that the server is running, then reload.
+        </p>
+      ) : entries.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{filtered ? 'No entries match these filters.' : 'Nothing recorded yet.'}</p>
+      ) : (
+        <>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Time</TableHead>
+                <TableHead>By</TableHead>
+                <TableHead>Action</TableHead>
+                <TableHead>Target</TableHead>
+                <TableHead>Result</TableHead>
+                <TableHead>Details</TableHead>
+                <TableHead>From</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {entries.map((entry) => (
+                <AuditRow key={entry.id} entry={entry} />
+              ))}
+            </TableBody>
+          </Table>
+          {query.hasNextPage && (
+            <Button variant="outline" className="self-start" onClick={() => void query.fetchNextPage()} disabled={query.isFetchingNextPage}>
+              {query.isFetchingNextPage ? 'Loading…' : 'Load older entries'}
+            </Button>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+function AuditRow({ entry }: { entry: AuditEntry }) {
+  const kind = actorKinds[entry.actor.type]
+  return (
+    <TableRow>
+      <TableCell className="whitespace-nowrap tabular-nums">
+        <time dateTime={entry.timestamp}>{new Date(entry.timestamp).toLocaleString()}</time>
+      </TableCell>
+      <TableCell>
+        {entry.actor.name ?? '—'}
+        {kind && <span className="ml-1 text-muted-foreground">({kind})</span>}
+      </TableCell>
+      <TableCell title={entry.action}>{actionLabels[entry.action] ?? entry.action}</TableCell>
+      <TableCell>{entry.target?.name ?? entry.target?.id ?? '—'}</TableCell>
+      <TableCell>{entry.outcome === 'failure' ? <Badge variant="destructive">Failed</Badge> : 'OK'}</TableCell>
+      <TableCell className="max-w-sm whitespace-normal">{entry.details ?? ''}</TableCell>
+      <TableCell className="whitespace-nowrap tabular-nums" title={entry.userAgent ?? undefined}>
+        {entry.ipAddress ?? '—'}
+      </TableCell>
+    </TableRow>
+  )
+}

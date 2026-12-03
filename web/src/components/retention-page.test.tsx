@@ -11,6 +11,7 @@ const run: RetentionRun = {
   segmentsDeleted: 1,
   rowsDeleted: 250,
   bytesDeleted: 4096,
+  auditEntriesDeleted: 0,
   error: null,
 }
 
@@ -41,7 +42,7 @@ const calls = (fetchMock: ReturnType<typeof stubRetention>, method: string, url:
 describe('Settings > Retention', () => {
   it('shows the saved policy and saves new limits, empty meaning keep forever', async () => {
     const user = userEvent.setup()
-    const fetchMock = stubRetention({ eventsDays: 30, spansDays: null, lastRun: null })
+    const fetchMock = stubRetention({ eventsDays: 30, spansDays: null, auditDays: 365, lastRun: null })
 
     renderApp('/settings/retention')
 
@@ -60,7 +61,7 @@ describe('Settings > Retention', () => {
 
     expect(await screen.findByRole('status')).toHaveTextContent('Saved.')
     const [put] = calls(fetchMock, 'PUT', '/api/retention')
-    expect(JSON.parse(String(put[1]?.body))).toEqual({ eventsDays: 7, spansDays: 14 })
+    expect(JSON.parse(String(put[1]?.body))).toEqual({ eventsDays: 7, spansDays: 14, auditDays: 365 })
     expect(put[1]?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
 
     await user.clear(screen.getByLabelText('Events'))
@@ -69,12 +70,13 @@ describe('Settings > Retention', () => {
     expect(JSON.parse(String(calls(fetchMock, 'PUT', '/api/retention')[1][1]?.body))).toEqual({
       eventsDays: null,
       spansDays: 14,
+      auditDays: 365,
     })
   })
 
   it('rejects days that are not a whole number in range without saving', async () => {
     const user = userEvent.setup()
-    const fetchMock = stubRetention({ eventsDays: null, spansDays: null, lastRun: null })
+    const fetchMock = stubRetention({ eventsDays: null, spansDays: null, auditDays: 365, lastRun: null })
 
     renderApp('/settings/retention')
 
@@ -90,7 +92,7 @@ describe('Settings > Retention', () => {
   it('shows server validation errors on the field', async () => {
     const user = userEvent.setup()
     stubRetention(
-      { eventsDays: null, spansDays: null, lastRun: null },
+      { eventsDays: null, spansDays: null, auditDays: 365, lastRun: null },
       { put: () => Response.json({ errors: { eventsDays: ['Too long.'] } }, { status: 400 }) },
     )
 
@@ -105,7 +107,7 @@ describe('Settings > Retention', () => {
 
   it('runs retention on demand and shows what it deleted', async () => {
     const user = userEvent.setup()
-    const fetchMock = stubRetention({ eventsDays: 7, spansDays: null, lastRun: null })
+    const fetchMock = stubRetention({ eventsDays: 7, spansDays: null, auditDays: 365, lastRun: null })
 
     renderApp('/settings/retention')
 
@@ -119,7 +121,7 @@ describe('Settings > Retention', () => {
     const user = userEvent.setup()
     let finishSave: (response: Response) => void = () => {}
     stubRetention(
-      { eventsDays: 7, spansDays: null, lastRun: null },
+      { eventsDays: 7, spansDays: null, auditDays: 365, lastRun: null },
       { put: () => new Promise<Response>((resolve) => (finishSave = resolve)) },
     )
 
@@ -130,13 +132,13 @@ describe('Settings > Retention', () => {
 
     expect(await screen.findByRole('button', { name: 'Saving…' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Run now' })).toBeDisabled()
-    finishSave(Response.json({ eventsDays: 7, spansDays: 3, lastRun: null }))
+    finishSave(Response.json({ eventsDays: 7, spansDays: 3, auditDays: 365, lastRun: null }))
     expect(await screen.findByRole('status')).toHaveTextContent('Saved.')
     expect(screen.getByRole('button', { name: 'Run now' })).toBeEnabled()
   })
 
   it('shows a failed run as an error', async () => {
-    stubRetention({ eventsDays: 7, spansDays: null, lastRun: { ...run, error: 'disk on fire' } })
+    stubRetention({ eventsDays: 7, spansDays: null, auditDays: 365, lastRun: { ...run, error: 'disk on fire' } })
 
     renderApp('/settings/retention')
 

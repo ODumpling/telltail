@@ -181,6 +181,9 @@ describe('Role-based UI', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
     await router.navigate({ to: '/settings/retention' })
     expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
+    await router.navigate({ to: '/settings/audit-log' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Only Admins can use this page.')
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('/api/audit'))).toBe(false)
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/users')
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/apikeys')
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/retention')
@@ -210,6 +213,6 @@ describe('Role-based UI', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings/api-keys'))
     const nav = await screen.findByRole('navigation', { name: 'Settings' })
-    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Retention', 'Storage'])
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Retention', 'Audit log', 'Storage'])
   })
 })

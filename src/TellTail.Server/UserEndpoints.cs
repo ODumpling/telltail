@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
+using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
 namespace TellTail.Server;
@@ -24,9 +25,18 @@ public static class UserEndpoints
         return api;
     }
 
-    /// <summary>Creates a user with <paramref name="role"/> in one transaction; on failure returns a validation problem.</summary>
+    /// <summary>
+    /// Creates a user with <paramref name="role"/> and records <paramref name="audit"/> in one transaction; on failure
+    /// returns a validation problem.
+    /// </summary>
     internal static async Task<(TellTailUser? User, IResult? Errors)> CreateUserAsync(
-        UserManager<TellTailUser> users, MetadataDbContext db, string? userName, string? password, string role, CancellationToken cancellationToken)
+        UserManager<TellTailUser> users,
+        MetadataDbContext db,
+        string? userName,
+        string? password,
+        string role,
+        Func<TellTailUser, Task> audit,
+        CancellationToken cancellationToken)
     {
         var user = new TellTailUser(userName?.Trim() ?? "");
         if (string.IsNullOrEmpty(user.UserName))
@@ -46,6 +56,7 @@ public static class UserEndpoints
             return (null, ValidationProblem(created));
         }
 
+        await audit(user);
         await transaction.CommitAsync(cancellationToken);
         return (user, null);
     }
@@ -66,6 +77,7 @@ public static class UserEndpoints
         SignInManager<TellTailUser> signIn,
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
+        IAuditLog audit,
         CancellationToken cancellationToken)
     {
         if (Role.Normalize(request.Role) is not { } role)
@@ -81,8 +93,20 @@ public static class UserEndpoints
                 return TypedResults.Forbid();
             }
 
-            var (user, errors) = await CreateUserAsync(users, db, request.UserName, request.Password, role, cancellationToken);
-            return user is null ? errors! : TypedResults.Created((string?)null, ToDto(user, role));
+            var (user, errors) = await CreateUserAsync(
+                users,
+                db,
+                request.UserName,
+                request.Password,
+                role,
+                created => audit.RecordAsync(AuditActions.UserCreate, Target(created), $"Role: {role}", cancellationToken: cancellationToken),
+                cancellationToken);
+            if (user is null)
+            {
+                return errors!;
+            }
+
+            return TypedResults.Created((string?)null, ToDto(user, role));
         }
         finally
         {
@@ -99,6 +123,7 @@ public static class UserEndpoints
         SignInManager<TellTailUser> signIn,
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
+        IAuditLog audit,
         CancellationToken cancellationToken)
     {
         string? newRole = null;
@@ -153,6 +178,9 @@ public static class UserEndpoints
                 {
                     return ValidationProblem(changed);
                 }
+
+                await audit.RecordAsync(
+                    AuditActions.UserRoleChange, Target(user), $"Role: {currentRole ?? "none"} → {newRole}", cancellationToken: cancellationToken);
             }
 
             if (disabled != user.Disabled)
@@ -165,6 +193,8 @@ public static class UserEndpoints
                 {
                     return ValidationProblem(changed);
                 }
+
+                await audit.RecordAsync(disabled ? AuditActions.UserDisable : AuditActions.UserEnable, Target(user), cancellationToken: cancellationToken);
             }
 
             await transaction.CommitAsync(cancellationToken);
@@ -185,6 +215,7 @@ public static class UserEndpoints
         MetadataDbContext db,
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
+        IAuditLog audit,
         CancellationToken cancellationToken)
     {
         await gate.Lock.WaitAsync(cancellationToken);
@@ -222,6 +253,8 @@ public static class UserEndpoints
                 return ValidationProblem(updated);
             }
 
+            await audit.RecordAsync(AuditActions.UserPasswordReset, Target(user), "Sessions ended, lockout cleared", cancellationToken: cancellationToken);
+
             if (id == users.GetUserId(http.User))
             {
                 // Keep the Admin who reset their own password signed in.
@@ -244,6 +277,7 @@ public static class UserEndpoints
         SignInManager<TellTailUser> signIn,
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
+        IAuditLog audit,
         CancellationToken cancellationToken)
     {
         await gate.Lock.WaitAsync(cancellationToken);
@@ -270,8 +304,16 @@ public static class UserEndpoints
                 return Conflict("At least one enabled Admin must remain.");
             }
 
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             var deleted = await users.DeleteAsync(user);
-            return deleted.Succeeded ? TypedResults.NoContent() : ValidationProblem(deleted);
+            if (!deleted.Succeeded)
+            {
+                return ValidationProblem(deleted);
+            }
+
+            await audit.RecordAsync(AuditActions.UserDelete, Target(user), role is null ? null : $"Role: {role}", cancellationToken: cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return TypedResults.NoContent();
         }
         finally
         {
@@ -323,6 +365,12 @@ public static class UserEndpoints
             .GroupBy(a => a.UserId)
             .ToDictionary(g => g.Key, g => Role.All.First(r => g.Any(a => a.Role == r)));
     }
+
+    /// <summary>Audit target for <paramref name="user"/> (id and a snapshot of the user name).</summary>
+    internal static AuditTarget Target(TellTailUser user) => new(AuditTargets.User, user.Id, user.UserName);
+
+    /// <summary>Audit actor for <paramref name="user"/>, when it isn't (yet) the request's signed-in user.</summary>
+    internal static AuditActor Actor(TellTailUser user) => new(AuditActorType.User, user.Id, user.UserName);
 
     private static UserSummary ToDto(TellTailUser user, string? role, bool sso = false) => new(user.Id, user.UserName!, role, user.Disabled, sso);
 

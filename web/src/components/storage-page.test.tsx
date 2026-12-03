@@ -90,6 +90,7 @@ describe('Settings > Storage', () => {
         segmentsDeleted: 3,
         rowsDeleted: 1_500,
         bytesDeleted: 3 * 1024 * 1024,
+        auditEntriesDeleted: 0,
         error: null,
       },
     })

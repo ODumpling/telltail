@@ -1,0 +1,97 @@
+namespace TellTail.Data.Audit;
+
+public enum AuditActorType
+{
+    /// <summary>No signed-in user, e.g. a failed sign-in for an unknown user name, or sign-in turned off.</summary>
+    Anonymous,
+
+    User,
+
+    ApiKey,
+
+    /// <summary>The server itself, e.g. an OIDC role mapping applied at sign-in.</summary>
+    System,
+}
+
+public enum AuditOutcome
+{
+    Success,
+    Failure,
+}
+
+/// <summary>
+/// One security-relevant action: who (a snapshot, so it survives renames and deletes), what, when, from where, and
+/// whether it worked. Append-only: nothing in the API changes or deletes entries; retention prunes old ones.
+/// Never holds secrets (passwords, tokens, key hashes).
+/// </summary>
+public sealed class AuditEntry
+{
+    public const int MaxNameLength = 256;
+    public const int MaxActionLength = 64;
+    public const int MaxDetailsLength = 2000;
+    public const int MaxIpLength = 64;
+    public const int MaxUserAgentLength = 512;
+
+    public long Id { get; set; }
+
+    public DateTimeOffset Timestamp { get; set; }
+
+    public AuditActorType ActorType { get; set; }
+
+    /// <summary>User id or API key id.</summary>
+    public string? ActorId { get; set; }
+
+    /// <summary>User name or API key title at the time; for a failed sign-in, the user name that was tried.</summary>
+    public string? ActorName { get; set; }
+
+    /// <summary>One of <see cref="AuditActions"/>, e.g. <c>user.create</c>.</summary>
+    public required string Action { get; set; }
+
+    public string? TargetType { get; set; }
+
+    public string? TargetId { get; set; }
+
+    public string? TargetName { get; set; }
+
+    public AuditOutcome Outcome { get; set; }
+
+    /// <summary>Short human-readable summary, e.g. <c>Role: Viewer → Editor</c> or why it failed.</summary>
+    public string? Details { get; set; }
+
+    public string? IpAddress { get; set; }
+
+    public string? UserAgent { get; set; }
+}
+
+/// <summary>Audited action names: <c>&lt;area&gt;.&lt;verb&gt;</c>; filtering by an area (e.g. <c>user</c>) matches all of its actions.</summary>
+public static class AuditActions
+{
+    public const string Setup = "auth.setup";
+    public const string Login = "auth.login";
+    public const string Logout = "auth.logout";
+    public const string UserCreate = "user.create";
+    public const string UserRoleChange = "user.role_change";
+    public const string UserDisable = "user.disable";
+    public const string UserEnable = "user.enable";
+    public const string UserPasswordReset = "user.password_reset";
+    public const string UserDelete = "user.delete";
+    public const string UserLink = "user.link";
+    public const string ApiKeyCreate = "apikey.create";
+    public const string ApiKeyRevoke = "apikey.revoke";
+    public const string RetentionUpdate = "retention.update";
+    public const string RetentionRun = "retention.run";
+    public const string AlertCreate = "alert.create";
+    public const string AlertUpdate = "alert.update";
+    public const string AlertMute = "alert.mute";
+    public const string AlertUnmute = "alert.unmute";
+    public const string AlertDelete = "alert.delete";
+    public const string AlertTest = "alert.test";
+}
+
+public static class AuditTargets
+{
+    public const string User = "user";
+    public const string ApiKey = "apikey";
+    public const string Settings = "settings";
+    public const string Alert = "alert";
+}

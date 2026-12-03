@@ -26,6 +26,7 @@ public static class ApiEndpoints
         api.MapRetentionEndpoints();
         api.MapUserEndpoints();
         api.MapAlertEndpoints();
+        api.MapAuditEndpoints();
         app.MapClefIngest();
         app.MapOtlpHttp();
 

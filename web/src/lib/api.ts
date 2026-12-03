@@ -371,11 +371,12 @@ export type RetentionRun = {
   segmentsDeleted: number
   rowsDeleted: number
   bytesDeleted: number
+  auditEntriesDeleted: number
   error: string | null
 }
 
-/** Days to keep each signal; `null` keeps it forever. */
-export type RetentionSettings = { eventsDays: number | null; spansDays: number | null }
+/** Days to keep each signal and the audit log; `null` keeps it forever. */
+export type RetentionSettings = { eventsDays: number | null; spansDays: number | null; auditDays: number | null }
 
 export type Retention = RetentionSettings & { lastRun: RetentionRun | null }
 
@@ -419,6 +420,42 @@ export async function resetPassword(id: string, password: string): Promise<void>
 export async function deleteUser(id: string): Promise<void> {
   await send('DELETE', `/api/users/${encodeURIComponent(id)}`)
 }
+
+export type AuditOutcome = 'success' | 'failure'
+
+/** One audited action. `actor.name` is a snapshot (for a failed sign-in, the user name that was tried). */
+export type AuditEntry = {
+  id: number
+  timestamp: string
+  actor: { type: 'user' | 'apiKey' | 'system' | 'anonymous'; id: string | null; name: string | null }
+  action: string
+  target: { type: string; id: string | null; name: string | null } | null
+  outcome: AuditOutcome
+  details: string | null
+  ipAddress: string | null
+  userAgent: string | null
+}
+
+export type AuditPage = { entries: AuditEntry[]; next: number | null }
+
+/** `action` is an action (`user.create`) or an area (`user`); `actor` and `target` match part of a name. */
+export type AuditFilter = { action?: string; actor?: string; target?: string; outcome?: AuditOutcome }
+
+export const auditPageSize = 100
+
+/** Newest-first audit entries (Admins only), one keyset page at a time. */
+export const auditInfiniteQuery = (filter: AuditFilter = {}) =>
+  infiniteQueryOptions({
+    queryKey: ['audit', filter],
+    initialPageParam: null as number | null,
+    queryFn: ({ pageParam }) => {
+      const params = new URLSearchParams({ limit: String(auditPageSize) })
+      for (const [key, value] of Object.entries(filter)) if (value) params.set(key, value)
+      if (pageParam !== null) params.set('before', String(pageParam))
+      return getJson<AuditPage>(`/api/audit?${params}`)
+    },
+    getNextPageParam: (last) => last.next ?? undefined,
+  })
 
 export type SpanEvent = { name: string; timestamp: string; attributes: Record<string, unknown> }
 

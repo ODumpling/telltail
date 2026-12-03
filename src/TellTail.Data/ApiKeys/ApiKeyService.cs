@@ -33,18 +33,22 @@ public sealed class ApiKeyService(MetadataDbContext db, TimeProvider time)
     public async Task<IReadOnlyList<ApiKey>> ListAsync(CancellationToken cancellationToken = default) =>
         await db.ApiKeys.AsNoTracking().OrderByDescending(k => k.Id).ToListAsync(cancellationToken);
 
-    /// <summary>Revokes a key; false if it does not exist. Revoking twice keeps the first revocation time.</summary>
-    public async Task<bool> RevokeAsync(int id, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Revokes a key; null if it does not exist. Revoking twice keeps the first revocation time
+    /// (<c>Changed</c> is false the second time).
+    /// </summary>
+    public async Task<(ApiKey Key, bool Changed)?> RevokeAsync(int id, CancellationToken cancellationToken = default)
     {
         var key = await db.ApiKeys.FindAsync([id], cancellationToken);
         if (key is null)
         {
-            return false;
+            return null;
         }
 
+        var changed = key.RevokedAt is null;
         key.RevokedAt ??= time.GetUtcNow();
         await db.SaveChangesAsync(cancellationToken);
-        return true;
+        return (key, changed);
     }
 
     /// <summary>The active (non-revoked) key with this token, if any.</summary>

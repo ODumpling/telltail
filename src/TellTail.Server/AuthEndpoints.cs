@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
+using TellTail.Data.Audit;
 using TellTail.Data.Users;
 
 namespace TellTail.Server;
@@ -59,6 +60,7 @@ public static class AuthEndpoints
         SignInManager<TellTailUser> signIn,
         MetadataDbContext db,
         UserAuthentication.UserGate gate,
+        IAuditLog audit,
         CancellationToken cancellationToken)
     {
         await gate.Lock.WaitAsync(cancellationToken);
@@ -69,7 +71,15 @@ public static class AuthEndpoints
                 return TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "Setup is already complete");
             }
 
-            var (user, errors) = await UserEndpoints.CreateUserAsync(users, db, request.UserName, request.Password, Role.Admin, cancellationToken);
+            var (user, errors) = await UserEndpoints.CreateUserAsync(
+                users,
+                db,
+                request.UserName,
+                request.Password,
+                Role.Admin,
+                created => audit.RecordAsync(
+                    AuditActions.Setup, UserEndpoints.Target(created), "Created the first Admin", actor: UserEndpoints.Actor(created), cancellationToken: cancellationToken),
+                cancellationToken);
             if (user is null)
             {
                 return errors!;
@@ -84,17 +94,31 @@ public static class AuthEndpoints
         }
     }
 
-    private static async Task<IResult> Login(Credentials request, SignInManager<TellTailUser> signIn)
+    private static async Task<IResult> Login(
+        Credentials request, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit, CancellationToken cancellationToken)
     {
         var userName = request.UserName?.Trim() ?? "";
-        var result = userName.Length == 0 || string.IsNullOrEmpty(request.Password)
+        var user = userName.Length == 0 ? null : await signIn.UserManager.FindByNameAsync(userName);
+        var result = user is null || string.IsNullOrEmpty(request.Password)
             ? Microsoft.AspNetCore.Identity.SignInResult.Failed
-            : await signIn.PasswordSignInAsync(userName, request.Password, isPersistent: false, lockoutOnFailure: true);
-        if (result.Succeeded && await signIn.UserManager.FindByNameAsync(userName) is { } user)
+            : await signIn.PasswordSignInAsync(user, request.Password, isPersistent: false, lockoutOnFailure: true);
+        var actor = user is null ? new AuditActor(AuditActorType.Anonymous, null, userName.Length == 0 ? null : userName) : UserEndpoints.Actor(user);
+        if (result.Succeeded && user is not null)
         {
+            await audit.RecordAsync(AuditActions.Login, details: "Password", actor: actor, cancellationToken: cancellationToken);
             var role = Role.All.FirstOrDefault((await signIn.UserManager.GetRolesAsync(user)).Contains);
             return TypedResults.Ok(new UserDto(user.UserName!, role));
         }
+
+        var reason = user is null ? "Unknown user name"
+            : string.IsNullOrEmpty(request.Password) ? "No password"
+            : result.IsLockedOut ? "Locked out after too many failed attempts"
+            : result.IsNotAllowed ? "The user is disabled"
+            : "Wrong password";
+
+        // A failed attempt may leave a rejected (concurrent) lockout counter update tracked; don't let the audit save retry it.
+        db.ChangeTracker.Clear();
+        await audit.RecordAsync(AuditActions.Login, details: reason, outcome: AuditOutcome.Failure, actor: actor, cancellationToken: cancellationToken);
 
         // A disabled account (NotAllowed) gets the same answer as a wrong password, so it can't be probed.
         return TypedResults.Problem(
@@ -102,8 +126,13 @@ public static class AuthEndpoints
             title: result.IsLockedOut ? "Too many failed sign-in attempts. Try again in a few minutes." : "Invalid user name or password.");
     }
 
-    private static async Task<IResult> Logout(SignInManager<TellTailUser> signIn)
+    private static async Task<IResult> Logout(HttpContext http, SignInManager<TellTailUser> signIn, IAuditLog audit, CancellationToken cancellationToken)
     {
+        if (http.User.GetRole() is not null)
+        {
+            await audit.RecordAsync(AuditActions.Logout, cancellationToken: cancellationToken);
+        }
+
         await signIn.SignOutAsync();
         return TypedResults.NoContent();
     }

@@ -56,6 +56,13 @@ public sealed class OidcTests : IAsyncDisposable
         await SignInAsync(server, Identity("u1", "dana@corp.test", verified: true));
         var users = await Users(admin);
         var dana = Assert.Single(users, u => u.UserName == "dana@corp.test");
+        Assert.Equal(
+            [
+                ("auth.login", "user", "dana@corp.test", "Single sign-on"),
+                ("auth.login", "user", "dana@corp.test", "Single sign-on"),
+                ("user.create", "system", "single sign-on", "Role: Viewer; auto-provisioned"),
+            ],
+            (await Audit(admin, "")).Take(3));
         Assert.True(dana.Sso);
         Assert.Equal("Viewer", dana.Role);
         Assert.Equal(2, users.Count);
@@ -88,6 +95,17 @@ public sealed class OidcTests : IAsyncDisposable
             .EnsureSuccessStatusCode();
         var (browser, _) = await SignInAsync(server, Identity("u2", "b@corp.test", verified: true, groups: ["telltail-editors", "telltail-admins"]));
         Assert.Equal(new UserDto("b@corp.test", "Admin"), (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+
+        Assert.Equal(
+            [
+                ("auth.login", "user", "b@corp.test", "Single sign-on"),
+                ("user.role_change", "system", "single sign-on", "Role: Viewer → Admin (role mapping)"),
+                ("user.link", "system", "single sign-on", "Linked by verified email"),
+            ],
+            (await Audit(admin, "")).Take(3));
+        Assert.Equal(
+            [("auth.login", "anonymous", "a@corp.test", "Single sign-on refused: unknown user and auto-provisioning is off")],
+            await Audit(admin, "outcome=failure"));
     }
 
     [Fact]
@@ -271,6 +289,11 @@ public sealed class OidcTests : IAsyncDisposable
 
         return claims;
     }
+
+    /// <summary>Audit entries, newest first, as (action, actor type, actor name, details).</summary>
+    private static async Task<List<(string, string, string?, string?)>> Audit(HttpClient admin, string query) =>
+        [.. (await admin.GetFromJsonAsync<AuditEndpoints.AuditPage>($"/api/audit?{query}", Ct))!.Entries
+            .Select(e => (e.Action, e.Actor.Type, e.Actor.Name, e.Details))];
 
     private static async Task<List<UserRow>> Users(HttpClient admin) => (await admin.GetFromJsonAsync<List<UserRow>>("/api/users", Ct))!;
 

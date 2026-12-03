@@ -1,0 +1,336 @@
+using System.Net;
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data;
+using TellTail.Data.Audit;
+using TellTail.Server;
+using static TellTail.Server.AuditEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// The audit log: every state-changing endpoint records an entry (enforced from the route table), entries say who,
+/// what, when, from where and the outcome, never hold secrets, are read-only, filterable by Admins, and pruned.
+/// </summary>
+public sealed class AuditTests : IAsyncDisposable
+{
+    private const string Password = TellTailFactory.AdminPassword;
+    private const string ClientIp = "203.0.113.7";
+    private const string UserAgent = "audit-test/1.0";
+
+    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest and read-only queries.</summary>
+    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "OtlpLogs", "OtlpTraces", "RunQuery"];
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly TellTailFactory _server = TellTailFactory.With(
+        AlertTests.Settings(),
+        services => services.AddSingleton<IStartupFilter>(new FixedClientIp()));
+
+    public async ValueTask DisposeAsync()
+    {
+        await _server.DisposeAsync();
+        SqliteConnection.ClearAllPools();
+    }
+
+    [Fact]
+    public async Task Every_state_changing_endpoint_writes_an_entry_without_secrets()
+    {
+        var anonymous = Browser();
+        var admin = Browser();
+        var userId = "";
+        var keyId = 0;
+        var token = "";
+        var alertId = 0;
+        const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
+        const string NewPassword = "the reset password value";
+
+        // Endpoint name → a request that should succeed, and the action it must record. Runs in this order.
+        var recipes = new List<(string Endpoint, string Action, Func<Task<HttpResponseMessage>> Send)>
+        {
+            ("Setup", AuditActions.Setup, () => admin.PostAsJsonAsync("/api/auth/setup", new { userName = "admin", password = Password }, Ct)),
+            ("Login", AuditActions.Login, () => anonymous.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = Password }, Ct)),
+            ("CreateUser", AuditActions.UserCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/users", new { userName = "bob", password = Password, role = "Viewer" }, Ct);
+                userId = (await response.Content.ReadFromJsonAsync<UserEndpoints.UserSummary>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateUser", AuditActions.UserRoleChange, () => admin.PatchAsJsonAsync($"/api/users/{userId}", new { role = "Editor" }, Ct)),
+            ("ResetUserPassword", AuditActions.UserPasswordReset, () => admin.PostAsJsonAsync($"/api/users/{userId}/password", new { password = NewPassword }, Ct)),
+            ("DeleteUser", AuditActions.UserDelete, () => admin.DeleteAsync($"/api/users/{userId}", Ct)),
+            ("CreateApiKey", AuditActions.ApiKeyCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync(
+                    "/api/apikeys", new { title = "ci", permissions = new[] { "ingest", "read" }, appliedProperties = new { env = "secret-ish value" } }, Ct);
+                var created = (await response.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+                (keyId, token) = (created.ApiKey.Id, created.Token);
+                return response;
+            }),
+            ("RevokeApiKey", AuditActions.ApiKeyRevoke, () => admin.DeleteAsync($"/api/apikeys/{keyId}", Ct)),
+            ("SaveRetention", AuditActions.RetentionUpdate, () => admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)),
+            ("RunRetention", AuditActions.RetentionRun, () => admin.PostAsync("/api/retention/run", null, Ct)),
+            ("CreateAlert", AuditActions.AlertCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/alerts", Alert(WebhookUrl, "first-webhook-secret"), Ct);
+                alertId = (await response.Content.ReadFromJsonAsync<AlertEndpoints.AlertRuleDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateAlert", AuditActions.AlertUpdate, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}", Alert(WebhookUrl + "2", "second-webhook-secret"), Ct)),
+            ("MuteAlert", AuditActions.AlertMute, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}/muted", new { muted = true }, Ct)),
+            ("TestAlert", AuditActions.AlertTest, () => admin.PostAsync($"/api/alerts/{alertId}/test", null, Ct)),
+            ("DeleteAlert", AuditActions.AlertDelete, () => admin.DeleteAsync($"/api/alerts/{alertId}", Ct)),
+            ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
+        };
+
+        Assert.Equal(StateChangingEndpoints().Except(Exempt).Order(), recipes.Select(r => r.Endpoint).Order());
+
+        foreach (var (endpoint, action, send) in recipes)
+        {
+            var before = await CountAsync(action);
+            var response = await send();
+            Assert.True(response.IsSuccessStatusCode, $"{endpoint}: {response.StatusCode}");
+            Assert.True(await CountAsync(action) > before, $"{endpoint} recorded no {action} entry");
+        }
+
+        // A failed sign-in too; then nothing secret anywhere in the log.
+        await anonymous.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = "a wrong password guess" }, Ct);
+        var entries = await EntriesAsync();
+        Assert.Contains(entries, e => e is { Action: AuditActions.Login, Outcome: AuditOutcome.Failure });
+
+        await using var scope = _server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var adminUser = await db.Users.AsNoTracking().SingleAsync(Ct);
+        var key = await db.ApiKeys.AsNoTracking().SingleAsync(Ct);
+        Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Changed webhook URL, webhook secret" });
+        string[] secrets = [Password, NewPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
+        foreach (var secret in secrets)
+        {
+            Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Entries_say_who_what_when_where_and_how_it_went()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        admin.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
+        var started = DateTimeOffset.UtcNow;
+        var bob = await CreateUserAsync(admin, "bob");
+        await admin.PatchAsJsonAsync($"/api/users/{bob}", new { role = "Admin", disabled = true }, Ct);
+
+        var page = await SearchAsync(admin, "action=user");
+        var adminId = page.Entries.First(e => e.Action == AuditActions.UserCreate).Actor.Id;
+        Assert.Equal(
+            [
+                (AuditActions.UserDisable, (string?)null),
+                (AuditActions.UserRoleChange, "Role: Viewer → Admin"),
+                (AuditActions.UserCreate, "Role: Viewer"),
+            ],
+            page.Entries.Select(e => (e.Action, e.Details)));
+        Assert.All(page.Entries, e =>
+        {
+            Assert.Equal(new AuditActorDto("user", adminId, "admin"), e.Actor);
+            Assert.Equal(new AuditTargetDto("user", bob, "bob"), e.Target);
+            Assert.Equal("success", e.Outcome);
+            Assert.Equal(ClientIp, e.IpAddress);
+            Assert.Equal(UserAgent, e.UserAgent);
+            Assert.InRange(e.Timestamp, started, DateTimeOffset.UtcNow);
+        });
+        Assert.NotNull(adminId);
+    }
+
+    [Fact]
+    public async Task Failed_sign_ins_and_lockouts_are_recorded()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var bob = await CreateUserAsync(admin, "bob");
+        for (var i = 0; i < 5; i++)
+        {
+            await Browser().PostAsJsonAsync("/api/auth/login", new { userName = "bob", password = $"wrong {i}" }, Ct);
+        }
+
+        await Browser().PostAsJsonAsync("/api/auth/login", new { userName = "nobody", password = "whatever it is" }, Ct);
+        await CreateUserAsync(admin, "carol");
+        var carol = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "carol").Id;
+        await admin.PatchAsJsonAsync($"/api/users/{carol}", new { disabled = true }, Ct);
+        await Browser().PostAsJsonAsync("/api/auth/login", new { userName = "carol", password = Password }, Ct);
+
+        var failures = (await SearchAsync(admin, "action=auth.login&outcome=failure")).Entries;
+        Assert.Equal(
+            [
+                ("user", "carol", "The user is disabled"),
+                ("anonymous", "nobody", "Unknown user name"),
+                ("user", "bob", "Locked out after too many failed attempts"),
+                ("user", "bob", "Wrong password"),
+                ("user", "bob", "Wrong password"),
+                ("user", "bob", "Wrong password"),
+                ("user", "bob", "Wrong password"),
+            ],
+            failures.Select(e => (e.Actor.Type, e.Actor.Name!, e.Details!)));
+        Assert.Equal(bob, failures[^1].Actor.Id);
+        Assert.All(failures, e => Assert.Equal(ClientIp, e.IpAddress));
+        Assert.All((await SearchAsync(admin, "action=auth.login&outcome=success")).Entries, e => Assert.Equal("Password", e.Details));
+    }
+
+    [Fact]
+    public async Task Admins_filter_and_page_newest_first()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        foreach (var name in new[] { "u1", "u2", "u3", "u4", "u5" })
+        {
+            await CreateUserAsync(admin, name);
+        }
+
+        var first = await SearchAsync(admin, "action=user.create&limit=2");
+        Assert.Equal(["u5", "u4"], first.Entries.Select(e => e.Target!.Name));
+        var second = await SearchAsync(admin, $"action=user.create&limit=2&before={first.Next}");
+        Assert.Equal(["u3", "u2"], second.Entries.Select(e => e.Target!.Name));
+        var last = await SearchAsync(admin, $"action=user.create&limit=2&before={second.Next}");
+        Assert.Equal(["u1"], last.Entries.Select(e => e.Target!.Name));
+        Assert.Null(last.Next);
+
+        Assert.Equal(["u3"], (await SearchAsync(admin, "target=U3")).Entries.Select(e => e.Target!.Name));
+        Assert.Equal(5, (await SearchAsync(admin, "actor=ADM&action=user")).Entries.Count);
+        Assert.Empty((await SearchAsync(admin, "actor=someone-else")).Entries);
+        Assert.Empty((await SearchAsync(admin, "action=user.cr")).Entries);
+        Assert.Empty((await SearchAsync(admin, "outcome=failure")).Entries);
+
+        var now = DateTimeOffset.UtcNow;
+        Assert.Empty((await SearchAsync(admin, $"from={Uri.EscapeDataString(now.AddMinutes(1).ToString("O"))}")).Entries);
+        Assert.Empty((await SearchAsync(admin, $"to={Uri.EscapeDataString(now.AddMinutes(-5).ToString("O"))}")).Entries);
+
+        // A non-UTC offset means the same instant.
+        var inUtcPlus2 = now.AddMinutes(-5).ToOffset(TimeSpan.FromHours(2)).ToString("O");
+        Assert.Equal(6, (await SearchAsync(admin, $"from={Uri.EscapeDataString(inUtcPlus2)}")).Entries.Count);
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.GetAsync("/api/audit?outcome=maybe", Ct)).StatusCode);
+
+        // The largest page still says whether more exist.
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var store = scope.ServiceProvider.GetRequiredService<AuditLogStore>();
+            for (var i = 0; i < AuditLogStore.MaxLimit; i++)
+            {
+                await store.AppendAsync(new AuditEntry { Action = "test.bulk", Timestamp = now }, Ct);
+            }
+        }
+
+        var full = await SearchAsync(admin, $"limit={AuditLogStore.MaxLimit + 50}");
+        Assert.Equal(AuditLogStore.MaxLimit, full.Entries.Count);
+        Assert.NotNull(full.Next);
+    }
+
+    [Theory]
+    [InlineData("POST", "/api/audit")]
+    [InlineData("PUT", "/api/audit")]
+    [InlineData("PATCH", "/api/audit")]
+    [InlineData("DELETE", "/api/audit")]
+    [InlineData("PUT", "/api/audit/1")]
+    [InlineData("PATCH", "/api/audit/1")]
+    [InlineData("DELETE", "/api/audit/1")]
+    public async Task Entries_cannot_be_changed_through_the_api(string method, string path)
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var before = await EntriesAsync();
+
+        var response = await admin.SendAsync(new HttpRequestMessage(new HttpMethod(method), path) { Content = JsonContent.Create(new { action = "x" }) }, Ct);
+
+        Assert.Contains(response.StatusCode, new[] { HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
+        Assert.Equal(before.Select(e => (e.Id, e.Action, e.Details)), (await EntriesAsync()).Select(e => (e.Id, e.Action, e.Details)));
+    }
+
+    [Fact]
+    public async Task Retention_prunes_old_entries_keeping_a_year_by_default()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        Assert.Equal(365, (await admin.GetFromJsonAsync<RetentionEndpoints.RetentionDto>("/api/retention", Ct))!.AuditDays);
+
+        var now = DateTimeOffset.UtcNow;
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var store = scope.ServiceProvider.GetRequiredService<AuditLogStore>();
+            await store.AppendAsync(new AuditEntry { Action = "test.ancient", Timestamp = now.AddDays(-400) }, Ct);
+            await store.AppendAsync(new AuditEntry { Action = "test.old", Timestamp = now.AddDays(-40) }, Ct);
+        }
+
+        var run = await (await admin.PostAsync("/api/retention/run", null, Ct)).Content.ReadFromJsonAsync<RetentionRun>(Ct);
+        Assert.Equal(1, run!.AuditEntriesDeleted);
+        Assert.Equal(["test.old"], (await EntriesAsync()).Where(e => e.Action.StartsWith("test.", StringComparison.Ordinal)).Select(e => e.Action));
+
+        (await admin.PutAsJsonAsync("/api/retention", new { auditDays = 30 }, Ct)).EnsureSuccessStatusCode();
+        await admin.PostAsync("/api/retention/run", null, Ct);
+        Assert.DoesNotContain(await EntriesAsync(), e => e.Action.StartsWith("test.", StringComparison.Ordinal));
+
+        var update = (await SearchAsync(admin, "action=retention.update")).Entries.Single();
+        Assert.Equal("Audit log: 365 days → 30 days", update.Details);
+        Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/retention", new { auditDays = 0 }, Ct)).StatusCode);
+    }
+
+    /// <summary>Names of every endpoint that isn't GET/HEAD, from the live route table (new endpoints show up here).</summary>
+    private IEnumerable<string> StateChangingEndpoints() =>
+        _server.Services.GetRequiredService<EndpointDataSource>().Endpoints
+            .OfType<RouteEndpoint>()
+            .Where(e => e.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods.Any(m => m is not ("GET" or "HEAD")) == true)
+            .Select(e => e.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName ?? e.RoutePattern.RawText!)
+            .Distinct();
+
+    private static object Alert(string webhookUrl, string webhookSecret) => new
+    {
+        title = "Errors",
+        query = "@Level = 'Error'",
+        @operator = ">",
+        threshold = 3,
+        window = "1m",
+        interval = "10s",
+        suppressFor = "5m",
+        webhookUrl,
+        webhookSecret,
+    };
+
+    private HttpClient Browser()
+    {
+        var client = _server.CreateClient();
+        client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        return client;
+    }
+
+    private static async Task<string> CreateUserAsync(HttpClient admin, string userName)
+    {
+        var response = await admin.PostAsJsonAsync("/api/users", new { userName, password = Password, role = "Viewer" }, Ct);
+        response.EnsureSuccessStatusCode();
+        return (await response.Content.ReadFromJsonAsync<UserEndpoints.UserSummary>(Ct))!.Id;
+    }
+
+    private static async Task<AuditPage> SearchAsync(HttpClient admin, string query) =>
+        (await admin.GetFromJsonAsync<AuditPage>($"/api/audit?{query}", Ct))!;
+
+    private async Task<List<AuditEntry>> EntriesAsync()
+    {
+        await using var scope = _server.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking().OrderBy(e => e.Id).ToListAsync(Ct);
+    }
+
+    private async Task<int> CountAsync(string action) => (await EntriesAsync()).Count(e => e.Action == action);
+
+    /// <summary>The in-memory test server has no client address; give every request one.</summary>
+    private sealed class FixedClientIp : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use((http, nextMiddleware) =>
+            {
+                http.Connection.RemoteIpAddress = IPAddress.Parse(ClientIp);
+                return nextMiddleware(http);
+            });
+            next(app);
+        };
+    }
+}
