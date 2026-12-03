@@ -40,7 +40,7 @@ The sidebar lists [signals](/features/live-tail-signals#signals): saved filters 
 
 **Export** downloads what the page shows:
 
-- **Events**: the events matching the query box, the selected signals and the time range, newest first, as **CSV**, **JSON** or **CLEF** (newline-delimited JSON). A relative range (last hour, ...) is fixed when the list loads, so the file has the same events as the list; a range with no end (all time, or only a start) has no upper bound in the export either. An export holds at most `Query:MaxRows` events (default 10000): narrow the time range to reach older ones.
+- **Events**: the events matching the query box, the selected signals and the time range, newest first, as **CSV**, **JSON** or **CLEF** (newline-delimited JSON). A relative range (last hour, ...) is fixed when the list loads, so the file has the same events as the list (in Live mode it is taken afresh when the download starts); a range with no end (all time, or only a start) has no upper bound in the export either. An export holds at most `Query:MaxRows` events (default 10000): narrow the time range to reach older ones.
 - **Aggregate results**: the result table as **CSV** or **JSON**, exactly as shown. Each [dashboard](/features/dashboards-alerts#dashboards) panel has the same download.
 
 | Format | Contents |
