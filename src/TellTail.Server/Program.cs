@@ -44,6 +44,8 @@ try
     app = builder.Build();
 
     app.InitializeMetadata();
+    app.SecureKeyStorage();
+    await app.InitializeSetupTokenAsync();
 
     app.MapDefaultEndpoints();
     app.UseSpaFiles();

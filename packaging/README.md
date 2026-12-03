@@ -42,7 +42,16 @@ If PowerShell blocks scripts, run them with `powershell -ExecutionPolicy Bypass 
 curl http://localhost:5341/health/ready
 ```
 
-Then open http://localhost:5341 and create the admin account. Setup runs only once, on first visit.
+Then open http://localhost:5341 and create the admin account. Setup runs only once and needs the **setup token** the server logs at startup while no user exists (`journalctl -u telltail | grep "Setup token"`, Windows Event Log, `docker logs <container> | grep "Setup token"`; any node in scaled mode). To choose it yourself (e.g. automated installs), set `Auth__SetupToken`.
+
+## HTTPS
+
+Over plain HTTP, passwords and the sign-in cookie cross the network unencrypted (the sign-in page warns). Use HTTPS for anything beyond `localhost`, either:
+
+- **TLS-terminating reverse proxy** (Caddy, nginx, Traefik, an ingress, ...): set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` so TellTail takes the scheme and client IP from `X-Forwarded-Proto` / `X-Forwarded-For` (the sign-in cookie is then `Secure`). Only do this when clients can't reach TellTail except through the proxy: it trusts those headers from anyone.
+- **TellTail itself**: `ASPNETCORE_HTTPS_PORTS=5342`, `Kestrel__Certificates__Default__Path=/etc/telltail/tls.pfx` and `Kestrel__Certificates__Default__Password=...` (or `__Path` = PEM certificate + `__KeyPath` = PEM key). Keep or drop the HTTP port with `ASPNETCORE_HTTP_PORTS`.
+
+Sign-in cookie keys live in `keys/` in the data folder (PostgreSQL in scaled mode). Windows encrypts them with DPAPI. Elsewhere the folder is readable only by the service user, and a startup warning says they aren't encrypted: to encrypt them, set `DataProtection__CertificatePath` to a PFX file with a private key (`DataProtection__CertificatePassword`; the same file on every node in scaled mode, e.g. `openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=telltail-keys -keyout k.pem -out c.pem && openssl pkcs12 -export -inkey k.pem -in c.pem -out keys.pfx`). Keep the certificate: keys it encrypted can't be read without it (users would have to sign in again). Existing keys stay readable.
 
 OTLP: send to `http://<host>:5341/v1/logs` and `/v1/traces` (HTTP), or gRPC on port 4317 (all interfaces; change with `Ingest__OtlpGrpcUrl=http://*:<port>`, empty turns it off; open it in your firewall yourself). Both take an API key as `Authorization: Bearer <key>` (a header, or gRPC metadata).
 
@@ -63,7 +72,7 @@ Optional. Register TellTail at your provider (Keycloak, Entra ID, Okta, Google, 
 | `Auth__Oidc__Roles__Admin__0` (`Editor`, `Viewer`; `__1`, ...) | Claim values granting that role. When set, the provider owns the role of users who sign in with it: each sign-in applies the highest match, else `DefaultRole` (the last enabled Admin is never demoted) |
 | `Auth__Oidc__Scope` | Default `openid profile email` |
 
-A first OIDC sign-in whose **verified** email equals a local user's email or user name signs in as that user (create `alice@example.com` in Settings › Users to pre-assign a role). Password sign-in keeps working. Finish setup (the first admin) before using OIDC. Behind a TLS-terminating proxy set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` so the redirect URI uses `https`.
+A first OIDC sign-in whose **verified** email equals a local user's email or user name signs in as that user (create `alice@example.com` in Settings › Users to pre-assign a role). Password sign-in keeps working. Finish setup (the first admin) before using OIDC. Behind a TLS-terminating proxy set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` (see [HTTPS](#https)) so the redirect URI uses `https`.
 
 ## PostgreSQL metadata
 

@@ -86,17 +86,22 @@ export const authStateQuery = queryOptions({
 
 export type Credentials = { userName: string; password: string }
 
-/** A rejected setup or login; `errors` holds field messages (setup validation). */
+/** `setupToken`: printed in the server log at startup while no user exists. */
+export type SetupCredentials = Credentials & { setupToken: string }
+
+/** A rejected setup or login (HTTP `status`); `errors` holds field messages (setup validation). */
 export class AuthError extends Error {
+  readonly status: number
   readonly errors: Record<string, string[]>
 
-  constructor(message: string, errors: Record<string, string[]> = {}) {
+  constructor(message: string, status: number, errors: Record<string, string[]> = {}) {
     super(message)
+    this.status = status
     this.errors = errors
   }
 }
 
-async function postAuth(path: string, credentials: Credentials): Promise<AuthUser> {
+async function postAuth(path: string, credentials: Credentials | SetupCredentials): Promise<AuthUser> {
   const response = await fetch(path, {
     method: 'POST',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
@@ -106,11 +111,11 @@ async function postAuth(path: string, credentials: Credentials): Promise<AuthUse
   const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
   const message =
     response.status === 429 ? 'Too many attempts. Wait a minute and try again.' : (problem?.title ?? `Request failed (${response.status}).`)
-  throw new AuthError(message, problem?.errors)
+  throw new AuthError(message, response.status, problem?.errors)
 }
 
 /** First-run setup: creates the admin and signs them in. */
-export const setup = (credentials: Credentials) => postAuth('/api/auth/setup', credentials)
+export const setup = (credentials: SetupCredentials) => postAuth('/api/auth/setup', credentials)
 
 export const login = (credentials: Credentials) => postAuth('/api/auth/login', credentials)
 

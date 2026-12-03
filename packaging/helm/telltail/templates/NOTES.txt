@@ -6,4 +6,6 @@ Open it locally, then create the first (admin) user:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "telltail.fullname" . }} 5341:{{ .Values.service.port }}
   http://localhost:5341/
 {{- end }}
+Setup asks for the setup token the server logs while no user exists:
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/component=server --tail=-1 | grep "Setup token"
 OTLP/gRPC ingest: {{ include "telltail.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.otlpGrpcPort }}

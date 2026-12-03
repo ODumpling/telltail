@@ -7,6 +7,8 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.DataProtection.Repositories;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
 using TellTail.Data.ApiKeys;
@@ -24,6 +26,9 @@ public sealed class AuthOptions
 
     /// <summary>Setup and login attempts allowed per client IP per minute.</summary>
     public int LoginAttemptsPerMinute { get; set; } = 10;
+
+    /// <summary>The token first-run setup needs; unset = generated and logged at startup while no user exists.</summary>
+    public string? SetupToken { get; set; }
 }
 
 /// <summary>
@@ -108,8 +113,10 @@ public static class UserAuthentication
 
         // Keep cookie keys in the data folder so sign-ins survive restarts and container rebuilds (scaled mode: in the
         // metadata database, see Cluster.AddCluster).
-        builder.Services.AddDataProtection().SetApplicationName("TellTail");
-        if (!ClusterOptions.From(builder.Configuration).Enabled)
+        // Encrypted at rest when possible (KeyProtection).
+        var cluster = ClusterOptions.From(builder.Configuration).Enabled;
+        builder.Services.AddDataProtection().SetApplicationName("TellTail").ProtectKeys(builder, cluster);
+        if (!cluster)
         {
             builder.Services.AddOptions<KeyManagementOptions>().Configure<IServiceProvider>((keys, sp) =>
                 keys.XmlRepository = new FileSystemXmlRepository(
@@ -196,12 +203,67 @@ public static class UserAuthentication
             .Build();
 
     /// <summary>
-    /// Serializes user changes (setup, user management) so "no user yet" and "another active admin is left" checks
-    /// can't race.
+    /// Serializes user changes (setup, user management, single sign-on) so "no user yet" and "another active admin is
+    /// left" checks can't race, also across nodes sharing the metadata store: <see cref="EnterAsync"/> takes this
+    /// process's lock, then opens the metadata transaction the change runs in and checks under, which holds a
+    /// database-wide lock (Postgres: a transaction-scoped advisory lock; SQLite: <c>BEGIN IMMEDIATE</c>, the write lock).
     /// </summary>
     public sealed class UserGate
     {
+        internal const long LockKey = 0x5454_4C45_4144_0003;
+
         public SemaphoreSlim Lock { get; } = new(1, 1);
+
+        /// <summary>Holds the gate until the result is disposed; changes count once <see cref="Held.CommitAsync"/> ran.</summary>
+        public async Task<Held> EnterAsync(MetadataDbContext db, CancellationToken cancellationToken)
+        {
+            await Lock.WaitAsync(cancellationToken);
+            IDbContextTransaction? transaction = null;
+            try
+            {
+                transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+                if (db.Database.IsNpgsql())
+                {
+                    await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({LockKey})", cancellationToken);
+                }
+
+                return new Held(this, transaction);
+            }
+            catch
+            {
+                try
+                {
+                    if (transaction is not null)
+                    {
+                        await transaction.DisposeAsync();
+                    }
+                }
+                finally
+                {
+                    Lock.Release();
+                }
+
+                throw;
+            }
+        }
+
+        /// <summary>The held gate: disposing rolls back what wasn't committed and releases the locks.</summary>
+        public sealed class Held(UserGate gate, IDbContextTransaction transaction) : IAsyncDisposable
+        {
+            public Task CommitAsync(CancellationToken cancellationToken) => transaction.CommitAsync(cancellationToken);
+
+            public async ValueTask DisposeAsync()
+            {
+                try
+                {
+                    await transaction.DisposeAsync();
+                }
+                finally
+                {
+                    gate.Lock.Release();
+                }
+            }
+        }
     }
 
     /// <summary>Rejects disabled users at sign-in and on every request (their cookie stops working).</summary>

@@ -9,7 +9,8 @@ using TellTail.Data.Users;
 namespace TellTail.Server;
 
 /// <summary>
-/// First-run setup and cookie sign-in: <c>/api/auth</c>. Setup creates the first Admin and works only while no user exists.
+/// First-run setup and cookie sign-in: <c>/api/auth</c>. Setup creates the first Admin and works only while no user
+/// exists, with the setup token (<see cref="FirstRunSetup"/>).
 /// </summary>
 public static class AuthEndpoints
 {
@@ -55,43 +56,50 @@ public static class AuthEndpoints
             [OidcAuthentication.Scheme]);
 
     private static async Task<IResult> Setup(
-        Credentials request,
+        SetupRequest request,
         UserManager<TellTailUser> users,
         SignInManager<TellTailUser> signIn,
         MetadataDbContext db,
+        IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
-        await gate.Lock.WaitAsync(cancellationToken);
-        try
+        await using var held = await gate.EnterAsync(db, cancellationToken);
+        if (await users.Users.AnyAsync(cancellationToken))
         {
-            if (await users.Users.AnyAsync(cancellationToken))
-            {
-                return TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "Setup is already complete");
-            }
-
-            var (user, errors) = await UserEndpoints.CreateUserAsync(
-                users,
-                db,
-                request.UserName,
-                request.Password,
-                Role.Admin,
-                created => audit.RecordAsync(
-                    AuditActions.Setup, UserEndpoints.Target(created), "Created the first Admin", actor: UserEndpoints.Actor(created), cancellationToken: cancellationToken),
-                cancellationToken);
-            if (user is null)
-            {
-                return errors!;
-            }
-
-            await signIn.SignInAsync(user, isPersistent: false);
-            return TypedResults.Ok(new UserDto(user.UserName!, Role.Admin));
+            return TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "Setup is already complete");
         }
-        finally
+
+        if (options.Value.Enabled && !await FirstRunSetup.RedeemAsync(db, options.Value, request.SetupToken, cancellationToken))
         {
-            gate.Lock.Release();
+            var userName = request.UserName?.Trim();
+            await audit.RecordAsync(
+                AuditActions.Setup,
+                details: "Wrong setup token",
+                outcome: AuditOutcome.Failure,
+                actor: new AuditActor(AuditActorType.Anonymous, null, string.IsNullOrEmpty(userName) ? null : userName),
+                cancellationToken: cancellationToken);
+            await held.CommitAsync(cancellationToken);
+            return TypedResults.ValidationProblem(
+                new Dictionary<string, string[]> { ["setupToken"] = ["Wrong setup token. Find the current one in the server log."] });
         }
+
+        var (user, errors) = await UserEndpoints.CreateUserAsync(
+            users,
+            request.UserName,
+            request.Password,
+            Role.Admin,
+            created => audit.RecordAsync(
+                AuditActions.Setup, UserEndpoints.Target(created), "Created the first Admin", actor: UserEndpoints.Actor(created), cancellationToken: cancellationToken));
+        if (user is null)
+        {
+            return errors!;
+        }
+
+        await held.CommitAsync(cancellationToken);
+        await signIn.SignInAsync(user, isPersistent: false);
+        return TypedResults.Ok(new UserDto(user.UserName!, Role.Admin));
     }
 
     private static async Task<IResult> Login(
@@ -138,6 +146,9 @@ public static class AuthEndpoints
     }
 
     public sealed record Credentials(string? UserName, string? Password);
+
+    /// <summary><see cref="SetupToken"/>: the token the server logs at startup (or <c>Auth:SetupToken</c>).</summary>
+    public sealed record SetupRequest(string? UserName, string? Password, string? SetupToken);
 
     /// <summary>The signed-in user; <see cref="Role"/> is one of <see cref="Data.Users.Role.All"/>.</summary>
     public sealed record UserDto(string UserName, string? Role);

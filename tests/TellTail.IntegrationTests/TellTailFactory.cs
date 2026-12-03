@@ -20,6 +20,9 @@ public class TellTailFactory : WebApplicationFactory<Program>
     public const string AdminUserName = "admin";
     public const string AdminPassword = "correct horse battery";
 
+    /// <summary><c>Auth:SetupToken</c> unless a test overrides it (empty = generated, as in production).</summary>
+    public const string SetupToken = "test-setup-token";
+
     private readonly string _webRoot = Directory.CreateTempSubdirectory("telltail-wwwroot-").FullName;
     private readonly bool _ownsDataPath;
     private readonly IReadOnlyDictionary<string, string> _settings;
@@ -62,6 +65,7 @@ public class TellTailFactory : WebApplicationFactory<Program>
         builder.UseSetting("Storage:DataPath", DataPath);
         builder.UseSetting("Ingest:RequireApiKey", RequireApiKey ? "true" : "false");
         builder.UseSetting("Auth:LoginAttemptsPerMinute", "1000");
+        builder.UseSetting("Auth:SetupToken", SetupToken);
         foreach (var (key, value) in _settings)
         {
             builder.UseSetting(key, value);
@@ -120,7 +124,7 @@ public class TellTailFactory : WebApplicationFactory<Program>
             return client;
         }
 
-        var setup = await client.PostAsJsonAsync("/api/auth/setup", credentials);
+        var setup = await client.PostAsJsonAsync("/api/auth/setup", new { userName, password = AdminPassword, setupToken = SetupToken });
         if (setup.StatusCode == HttpStatusCode.Conflict)
         {
             (await client.PostAsJsonAsync("/api/auth/login", credentials)).EnsureSuccessStatusCode();
