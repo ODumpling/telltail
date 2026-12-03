@@ -1,0 +1,92 @@
+# Performance baseline
+
+Recorded 2026-12-03 on `7049f0d` (main) with the embedded store (DuckDB + Parquet), default settings.
+ClickHouse not measured yet.
+
+**Machine:** Apple M3 Pro (12 cores), 36 GB RAM, macOS 26.6.2, .NET 10.0.0 (SDK 10.0.100, Arm64 RyuJIT).
+Server and load generator ran on the same machine. **Not a quiet machine:** another workload (an integration test
+run at up to ~4.6 cores, plus a container VM at ~1 core) was running at the same time (load average 8–24), so treat
+these as a floor and compare runs only on the same machine and conditions.
+
+## Hot paths (BenchmarkDotNet, `--job short`)
+
+Per event where noted (each invocation handles a 100-event payload); otherwise per call.
+
+| Benchmark | Mean | Allocated |
+|---|--:|--:|
+| CLEF read (parse + normalize), per event | 2.69 µs | 7.1 KB |
+| CLEF normalize (pre-parsed JSON), per event | 1.92 µs | 6.1 KB |
+| OTLP logs protobuf (parse + map), per event | 2.39 µs | 9.7 KB |
+| OTLP logs JSON (parse + map), per event | 11.97 µs | 28.4 KB |
+| OTLP spans protobuf (parse + map), per span | 1.13 µs | 3.9 KB |
+| Message template render | 0.29 µs | 816 B |
+| TQL parse filter | 0.96 µs | 3.3 KB |
+| TQL translate filter (DuckDB) | 1.24 µs | 9.4 KB |
+| TQL translate filter (ClickHouse) | 2.63 µs | 31.9 KB |
+| TQL parse + translate aggregate (DuckDB) | 2.66 µs | 13.3 KB |
+| `EventPredicate` compile | 0.20 µs | 1.6 KB |
+| `EventPredicate` eval, per event | 0.07 µs | 125 B |
+| Redact, no match (default rules), per event | 0.29 µs | 0 B |
+| Redact, match (mask + re-render + scrub), per event | 1.27 µs | 2.3 KB |
+
+## End to end (load generator, Release server)
+
+### Ingest
+
+| Mode | Concurrency × batch | Throughput | p50 / p90 / p99 ms | Errors |
+|---|---|--:|---|---|
+| CLEF, sustained 7 min (45.9M events, 44 seals) | 32 × 1000 | **105,700 events/s** | 227 / 685 / 1008 | 0 |
+| CLEF | 32 × 1000 | 115,000 events/s | 209 / 653 / 917 | 0 |
+| OTLP logs, protobuf | 32 × 1000 | 68,400 events/s | 357 / 951 / 1108 | 64 × 429 |
+| OTLP logs, JSON | 32 × 1000 | 55,600 events/s | 426 / 1040 / 1208 | 51 × 429 |
+| OTLP traces, protobuf | 32 × 1000 | 88,400 spans/s | 277 / 767 / 977 | 0 |
+| CLEF, small batches | 8 × 100 | 11,700 events/s | 62 / 65 / 252 | 0 |
+| CLEF, paced 100 req/s | 8 × 100 | 10,000 events/s | 46 / 63 / 160 | 0 |
+
+30 s runs unless noted. Small-batch latency sits on `Ingest:BatchDelay` (50 ms): a request is acknowledged only
+after its batch commits. 429s are the ingest queue being full (`Ingest:QueueCapacity`), i.e. backpressure working.
+
+### Query (over the 45.9M events above, hot table + 44 segments)
+
+| Query | Concurrency | Throughput | p50 / p90 / p99 ms |
+|---|---|--:|---|
+| search `StatusCode >= 500` (3% match, page of 100) | 1 | 26 req/s | 37 / 39 / 56 |
+| search `StatusCode >= 500` | 8 | 89 req/s | 74 / 145 / 258 |
+| search `RequestId = 'no-such-id'` (no match: full scan) | 1 | 0.1 req/s | 6066 / 6836 / 6836 |
+| search `'no such text'` (message, no match: full scan) | 1 | 0.7 req/s | 1269 / 1649 / 1909 |
+| `select count(*) group by time(1m), @Level` | 1 | 2.0 req/s | 479 / 633 / 836 |
+| `select count(*), percentile(Elapsed, 95) where StatusCode >= 400 group by Application` | 1 | 0.1 req/s | 6299 / 6882 / 6882 |
+
+20 s runs; requests still in flight when a run ends are not counted, hence the tiny counts for slow queries.
+
+### Against the plan's targets
+
+- Ingest ≥ 30k events/s on 4 cores: 105,700 events/s sustained here, but unconstrained on 12 cores; the 4-core
+  figure is unverified until a run with the server limited to 4 cores.
+- Property filter over 10M events < 1 s: **not met yet** for the worst case. A no-match property filter scans
+  ~7.5M events/s (6.1 s over 45.9M, roughly 1.3 s per 10M); filters that fill a page early return in ~40 ms.
+  Property shredding and bloom sidecars (M10) target this.
+
+## Reproduce
+
+```sh
+# Hot paths (all, or e.g. --filter '*Redaction*'); also the manual "Benchmarks" workflow (bench.yml)
+dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job short
+
+# Server (Release, fresh data dir, gRPC listener off)
+dotnet build src/TellTail.Server -c Release
+Storage__DataPath=/tmp/telltail-bench Ingest__OtlpGrpcUrl= \
+  dotnet src/TellTail.Server/bin/Release/net10.0/TellTail.Server.dll --urls http://127.0.0.1:5341
+
+# First admin + an API key with ingest and read permission
+curl -c jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+  -d '{"userName":"bench","password":"Bench-pass-123!"}' http://127.0.0.1:5341/api/auth/setup
+export TELLTAIL_API_KEY=$(curl -s -b jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+  -d '{"title":"bench","permissions":["ingest","read"]}' http://127.0.0.1:5341/api/apikeys | jq -r .token)
+
+# Load (options: --help)
+dotnet run -c Release --project bench/TellTail.LoadGen -- --mode clef --concurrency 32 --batch 1000 --duration 30
+dotnet run -c Release --project bench/TellTail.LoadGen -- --mode otlp-logs --rate 100 --concurrency 8 --batch 100
+dotnet run -c Release --project bench/TellTail.LoadGen -- --mode search --concurrency 1 --query "StatusCode >= 500"
+dotnet run -c Release --project bench/TellTail.LoadGen -- --mode aggregate --query "select count(*) group by @Level"
+```
