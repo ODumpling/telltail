@@ -34,8 +34,8 @@ public class TellTailFactory : WebApplicationFactory<Program>
     /// with optional extra configuration (e.g. <c>Storage:Seal:MaxRows</c>).
     /// </summary>
     public static TellTailFactory WithDataPath(
-        string dataPath, IReadOnlyDictionary<string, string>? settings = null, bool requireApiKey = false) =>
-        new(dataPath, ownsDataPath: false, settings) { RequireApiKey = requireApiKey };
+        string dataPath, IReadOnlyDictionary<string, string>? settings = null, bool requireApiKey = false, Action<IServiceCollection>? services = null) =>
+        new(dataPath, ownsDataPath: false, settings) { RequireApiKey = requireApiKey, TestServices = services };
 
     /// <summary>Own temp data folder, extra configuration and service overrides (e.g. a fake <c>IEventStore</c>).</summary>
     public static TellTailFactory With(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection>? services = null) =>

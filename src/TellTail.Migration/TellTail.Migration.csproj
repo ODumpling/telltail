@@ -2,6 +2,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\TellTail.Data\TellTail.Data.csproj" />
+    <ProjectReference Include="..\TellTail.Storage.ClickHouse\TellTail.Storage.ClickHouse.csproj" />
+    <ProjectReference Include="..\TellTail.Storage.Embedded\TellTail.Storage.Embedded.csproj" />
   </ItemGroup>
 
 </Project>

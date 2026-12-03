@@ -1,9 +1,14 @@
+using ClickHouse.Driver.ADO;
+using DuckDB.NET.Data;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using TellTail.Core.Storage;
 using TellTail.Data;
 using TellTail.Migration;
+using TellTail.Migration.Events;
+using TellTail.Storage.ClickHouse;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.Server;
 
@@ -11,10 +16,15 @@ namespace TellTail.Server;
 /// <c>telltail migrate metadata --to postgres [--connection &lt;cs&gt;] [--overwrite]</c>: copies the SQLite metadata store
 /// (<c>&lt;Storage:DataPath&gt;/telltail.db</c>) into PostgreSQL. The connection string may come from
 /// <c>Metadata:ConnectionString</c> (e.g. an environment variable) instead of the command line; it is never printed.
+/// <c>telltail migrate events --to clickhouse [--connection &lt;cs&gt;] [--cutover]</c>: see <see cref="RunEventsAsync"/>.
 /// </summary>
 public static class MigrateCommand
 {
-    public const string Usage = "Usage: telltail migrate metadata --to postgres [--connection <connection string>] [--overwrite]";
+    public const string Usage =
+        """
+        Usage: telltail migrate metadata --to postgres [--connection <connection string>] [--overwrite]
+               telltail migrate events --to clickhouse [--connection <connection string>] [--cutover]
+        """;
 
     public static bool Matches(string[] args) => args is ["migrate", ..];
 
@@ -22,14 +32,22 @@ public static class MigrateCommand
     public static async Task<int> RunAsync(
         string[] args, IConfiguration configuration, string contentRoot, TextWriter output, TextWriter error, CancellationToken cancellationToken)
     {
-        if (!TryParse(args, out var connection, out var overwrite, out var problem))
+        if (!TryParse(args, out var what, out var connection, out var flag, out var problem))
         {
             await error.WriteLineAsync(problem);
             await error.WriteLineAsync(Usage);
             return 2;
         }
 
-        connection ??= configuration[$"{MetadataOptions.SectionName}:{nameof(MetadataOptions.ConnectionString)}"];
+        var dataPath = Path.GetFullPath(configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.DataPath)}"] ?? new StorageOptions().DataPath, contentRoot);
+        return what == "events"
+            ? await RunEventsAsync(dataPath, connection ?? configuration[$"{ClickHouseOptions.SectionName}:{nameof(ClickHouseOptions.ConnectionString)}"], flag, output, error, cancellationToken)
+            : await RunMetadataAsync(dataPath, connection ?? configuration[$"{MetadataOptions.SectionName}:{nameof(MetadataOptions.ConnectionString)}"], flag, output, error, cancellationToken);
+    }
+
+    private static async Task<int> RunMetadataAsync(
+        string dataPath, string? connection, bool overwrite, TextWriter output, TextWriter error, CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(connection))
         {
             await error.WriteLineAsync("No connection string: pass --connection or set Metadata:ConnectionString.");
@@ -49,7 +67,6 @@ public static class MigrateCommand
             return 2;
         }
 
-        var dataPath = Path.GetFullPath(configuration[$"{StorageOptions.SectionName}:{nameof(StorageOptions.DataPath)}"] ?? new StorageOptions().DataPath, contentRoot);
         var file = Path.Combine(dataPath, SqliteMetadataDbContext.FileName);
         if (!File.Exists(file))
         {
@@ -89,18 +106,133 @@ public static class MigrateCommand
         }
     }
 
-    private static bool TryParse(string[] args, out string? connection, out bool overwrite, out string problem)
+    /// <summary>
+    /// Moves events and spans to ClickHouse (<see cref="ClickHouseMigration"/>). Without <c>--cutover</c> it may run
+    /// while the server does: it starts (or resumes) the migration, after which the server also writes new data to
+    /// ClickHouse, and copies the segments sealed before it started. <c>--cutover</c> needs the server stopped: it
+    /// seals and copies the rest, verifies, and switches the server to ClickHouse. Interrupted runs resume where
+    /// they stopped. The connection string may come from <c>Storage:ClickHouse:ConnectionString</c>, or, when
+    /// resuming, from the migration's state; it is never printed.
+    /// </summary>
+    private static async Task<int> RunEventsAsync(
+        string dataPath, string? connection, bool cutover, TextWriter output, TextWriter error, CancellationToken cancellationToken)
     {
+        string? target = null;
+        if (!string.IsNullOrWhiteSpace(connection))
+        {
+            try
+            {
+                var settings = new ClickHouseClientSettings(connection);
+                target = $"{settings.Host}:{settings.Port}/{settings.Database}";
+            }
+            catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException or KeyNotFoundException)
+            {
+                // The message may quote the connection string; don't echo it.
+                await error.WriteLineAsync("The connection string is not a valid ClickHouse connection string.");
+                return 2;
+            }
+        }
+        else if (EventMigrationState.Read(dataPath) is null)
+        {
+            await error.WriteLineAsync("No connection string: pass --connection or set Storage:ClickHouse:ConnectionString.");
+            return 2;
+        }
+
+        if (!Directory.Exists(dataPath))
+        {
+            await error.WriteLineAsync($"No data folder at {dataPath}; set Storage:DataPath to the server's data folder.");
+            return 1;
+        }
+
+        await output.WriteLineAsync($"Migrating events and spans in {dataPath} to ClickHouse {target ?? "(the migration in progress)"} ...");
+        var progress = new SyncProgress<EventMigrationProgress>(p => output.WriteLine(
+            $"  [{p.Done}/{p.Total}] {p.Path}: {p.Rows} rows ({p.Rows - p.Inserted} already there)"));
+        try
+        {
+            using var migration = await ClickHouseMigration.OpenAsync(dataPath, string.IsNullOrWhiteSpace(connection) ? null : connection, cancellationToken);
+            var copied = await migration.BackfillAsync(progress, cancellationToken);
+            await output.WriteLineAsync($"Copied {copied} segment(s) sealed before the migration started.");
+            if (!cutover)
+            {
+                await output.WriteLineAsync(
+                    "While the migration is in progress the server writes new events and spans to ClickHouse too. To finish: stop the server, "
+                    + "run this again with --cutover, then start it.");
+                return 0;
+            }
+
+            DuckDbEventStore store;
+            try
+            {
+                store = DuckDbEventStore.Open(dataPath);
+            }
+            catch (DuckDBException)
+            {
+                await error.WriteLineAsync("Can't open the embedded store; stop the server before --cutover.");
+                return 1;
+            }
+
+            IReadOnlyList<DayCount> days;
+            using (store)
+            {
+                days = await migration.CutOverAsync(store, progress, cancellationToken);
+            }
+
+            await WriteDaysAsync(output, days);
+            await output.WriteLineAsync(
+                $"Verified and switched: the server uses ClickHouse from its next start (unless Storage:Provider says otherwise). "
+                + $"The embedded data ({DuckDbEventStore.FileName}, segments/) is kept as it was and no longer read or written; delete it when no longer needed.");
+            return 0;
+        }
+        catch (VerificationFailedException e)
+        {
+            await WriteDaysAsync(error, e.Days);
+            await error.WriteLineAsync($"{e.Message} Run again to retry.");
+            return 1;
+        }
+        catch (EventMigrationException e)
+        {
+            await error.WriteLineAsync(e.Message);
+            return 1;
+        }
+        catch (OperationCanceledException)
+        {
+            await error.WriteLineAsync("Interrupted. Run the same command again to resume.");
+            return 1;
+        }
+        catch (Exception e)
+        {
+            await error.WriteLineAsync($"Migration failed: {e.GetBaseException().Message} Run the same command again to resume.");
+            return 1;
+        }
+    }
+
+    private static async Task WriteDaysAsync(TextWriter writer, IReadOnlyList<DayCount> days)
+    {
+        await writer.WriteLineAsync("Rows per day (embedded / ClickHouse):");
+        foreach (var day in days)
+        {
+            var note = day.Duplicates > 0 ? $"  {day.Duplicates} stored twice"
+                : day.ClickHouse < day.Embedded ? "  MISSING"
+                : day.ClickHouse > day.Embedded ? "  more in ClickHouse (e.g. deleted by retention since copied)" : "";
+            await writer.WriteLineAsync($"  {day.Signal} {day.Day:yyyy-MM-dd}: {day.Embedded} / {day.ClickHouse}{note}");
+        }
+    }
+
+    private static bool TryParse(string[] args, out string what, out string? connection, out bool flag, out string problem)
+    {
+        what = "";
         connection = null;
-        overwrite = false;
+        flag = false;
         problem = "";
-        if (args is not ["migrate", "metadata", .. var rest])
+        if (args is not ["migrate", "metadata" or "events", .. var rest])
         {
             // Don't echo arguments: one may be a connection string.
-            problem = args is ["migrate", _, ..] ? "Only 'migrate metadata' is supported." : "What to migrate is missing.";
+            problem = args is ["migrate", _, ..] ? "Only 'migrate metadata' and 'migrate events' are supported." : "What to migrate is missing.";
             return false;
         }
 
+        what = args[1];
+        var (target, flagName) = what == "events" ? ("clickhouse", "--cutover") : ("postgres", "--overwrite");
         string? to = null;
         for (var i = 0; i < rest.Length; i++)
         {
@@ -112,8 +244,8 @@ public static class MigrateCommand
                 case "--connection" when i + 1 < rest.Length:
                     connection = rest[++i];
                     break;
-                case "--overwrite":
-                    overwrite = true;
+                case var option when option == flagName:
+                    flag = true;
                     break;
                 case ['-', '-', ..] when rest[i].Contains('=', StringComparison.Ordinal):
                     // A configuration override (e.g. --Storage:DataPath=/data); the host's configuration has it.
@@ -124,12 +256,18 @@ public static class MigrateCommand
             }
         }
 
-        if (!string.Equals(to, "postgres", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(to, target, StringComparison.OrdinalIgnoreCase))
         {
-            problem = to is null ? "--to is missing." : "Only --to postgres is supported.";
+            problem = to is null ? "--to is missing." : $"Only --to {target} is supported for {what}.";
             return false;
         }
 
         return true;
+    }
+
+    /// <summary>Reports on the calling thread (<see cref="Progress{T}"/> posts to the thread pool, out of order).</summary>
+    private sealed class SyncProgress<T>(Action<T> report) : IProgress<T>
+    {
+        public void Report(T value) => report(value);
     }
 }

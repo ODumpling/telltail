@@ -1,0 +1,228 @@
+using System.Globalization;
+using System.Net.Http.Json;
+using System.Text.Json;
+using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
+using TellTail.Core.Traces;
+using TellTail.Migration.Events;
+using TellTail.Server;
+using TellTail.Storage.ClickHouse;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// <c>migrate events --to clickhouse</c>: interruption and resume, idempotency, dual-write, verification and cutover.
+/// That queries return the same after a migration is <see cref="MigratedConformanceTests"/>.
+/// </summary>
+public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFixture<ClickHouseBackend>, IDisposable
+{
+    private static readonly DateTimeOffset T0 = DateTimeOffset.Parse("2026-11-30T10:00:00Z", CultureInfo.InvariantCulture);
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-migrate-").FullName;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task Resumes_after_interruptions_without_duplicates_then_cuts_over()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        var password = new ClickHouseClientSettings(connection).Password;
+        using var ch = clickHouse.Client(database);
+
+        IReadOnlyList<LogEvent> embedded;
+        IReadOnlyList<Span> trace;
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var store = server.Services.GetRequiredService<DuckDbEventStore>();
+            var spans = server.Services.GetRequiredService<ISpanStore>();
+
+            // Three event segments over two days (one with attributes ClickHouse's JSON functions can't parse as
+            // sent), two span segments (one span stored twice by a client retry, one sent twice in one request), then
+            // rows left hot.
+            for (var i = 0; i < 3; i++)
+            {
+                var at = T0.AddDays(i / 2).AddMinutes(i);
+                await PostAsync(server, $$"""[{ "timestamp": "{{at:O}}", "message": "batch {{i}}" }, { "timestamp": "{{at:O}}", "message": "big {{i}}", "big": 123456789012345678901234567890 }]""");
+                await store.SealAsync(Ct);
+            }
+
+            await spans.AppendAsync([Span("s1", T0), Span("s2", T0.AddSeconds(1))], Ct);
+            await store.SealSpansAsync(Ct);
+            await spans.AppendAsync([Span("s2", T0.AddSeconds(1), retry: true), Span("s3", T0.AddDays(1)), Span("s4", T0), Span("s4", T0)], Ct);
+            await store.SealSpansAsync(Ct);
+            await PostAsync(server, """[{ "message": "hot before the migration" }]""");
+
+            // Interrupted after the first segment.
+            using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+            {
+                using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+                Assert.Equal(5, migration.State.Snapshot.Count);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => migration.BackfillAsync(new CancelOnReport(cancel), cancel.Token));
+            }
+
+            var status = EventMigrationStatus.Read(_dataPath)!;
+            Assert.Equal((EventMigrationPhase.Backfilling, 5, 1), (status.Phase, status.SnapshotSegments, status.SegmentsCopied));
+
+            // A crash mid-segment: some of the next segment's rows already in ClickHouse.
+            var second = (await store.ListSegmentsAsync(Ct)).OrderBy(s => s.MinTimestamp).ElementAt(1);
+            var secondRows = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(
+                new EventSearch { From = second.MinTimestamp, To = second.MaxTimestamp.AddTicks(10), Limit = 10 }, Ct);
+            using (var target = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connection }, Ct))
+            {
+                await target.AppendAsync([secondRows[0]], Ct);
+            }
+
+            await ch.ExecuteNonQueryAsync("CREATE TABLE migration_events_leftover AS events", null, null, Ct); // not ours
+
+            // While the migration is in progress the server writes to both stores.
+            await PostAsync(server, """[{ "message": "dual-written" }]""");
+            Assert.Equal(1L, await Count(ch, "SELECT count() FROM events WHERE message = 'dual-written'"));
+
+            // Resumed while the server runs: the connection string comes from the migration's state, never printed.
+            var (code, output) = await RunAsync("migrate", "events", "--to", "clickhouse");
+            Assert.True(code == 0, output);
+            Assert.Contains("[4/4]", output);
+            Assert.Contains("--cutover", output);
+            Assert.DoesNotContain(password, output);
+
+            embedded = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 100 }, Ct);
+            trace = await server.Services.GetRequiredService<ITraceQuery>().GetTraceAsync(TraceId, cancellationToken: Ct);
+        }
+
+        // Server stopped: the cutover seals and copies the rest, verifies, switches.
+        var (cutCode, cutOutput) = await RunAsync("migrate", "events", "--to", "clickhouse", "--connection", connection, "--cutover");
+        Assert.True(cutCode == 0, cutOutput);
+        Assert.Contains("Verified and switched", cutOutput);
+        Assert.DoesNotContain(password, cutOutput);
+        Assert.DoesNotContain("MISSING", cutOutput);
+        Assert.Equal(EventMigrationPhase.CutOver, EventMigrationState.Read(_dataPath)!.Phase);
+
+        Assert.Equal(new long[] { embedded.Count, embedded.Count }, await Counts(ch, "SELECT count(), uniqExact(id) FROM events"));
+        Assert.Equal(new long[] { 6, 5 }, await Counts(ch, "SELECT count(), uniqExact(trace_id, span_id, ingested_at) FROM spans"));
+        // Staging tables are gone; a table that only looks like one isn't touched.
+        Assert.Equal(0L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name LIKE 'migration%' AND name != 'migration_events_leftover'"));
+        Assert.Equal(1L, await Count(ch, "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = 'migration_events_leftover'"));
+
+        // Done: a rerun refuses; the embedded files are still there.
+        var (again, againOutput) = await RunAsync("migrate", "events", "--to", "clickhouse");
+        Assert.Equal(1, again);
+        Assert.Contains("already migrated", againOutput);
+        Assert.True(File.Exists(Path.Combine(_dataPath, DuckDbEventStore.FileName)));
+        Assert.NotEmpty(Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*.parquet", SearchOption.AllDirectories));
+
+        // With no provider configured the server starts on the migrated database (not another configured one) and
+        // returns what the embedded store did.
+        var elsewhere = new Dictionary<string, string> { ["Storage:ClickHouse:ConnectionString"] = clickHouse.ConnectionString("elsewhere") };
+        await using (var server = TellTailFactory.WithDataPath(_dataPath, elsewhere))
+        {
+            Assert.IsType<ClickHouseEventStore>(server.Services.GetRequiredService<IEventStore>());
+            var migrated = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Limit = 100 }, Ct);
+            Assert.Equal(embedded.Select(Describe), migrated.Select(Describe));
+            var big = TellTail.Query.TqlParser.Parse("big > 1");
+            Assert.Equal(3, (await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch { Filter = big }, Ct)).Count);
+            var migratedTrace = await server.Services.GetRequiredService<ITraceQuery>().GetTraceAsync(TraceId, cancellationToken: Ct);
+            Assert.Equal(trace.Select(s => s.SpanId), migratedTrace.Select(s => s.SpanId));
+        }
+    }
+
+    [Fact]
+    public async Task Cutover_refuses_when_counts_differ()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        using var ch = clickHouse.Client(database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            await PostAsync(server, $$"""[{ "timestamp": "{{T0:O}}", "message": "a" }, { "timestamp": "{{T0:O}}", "message": "b" }]""");
+            await server.Services.GetRequiredService<DuckDbEventStore>().SealAsync(Ct);
+        }
+
+        using var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct);
+        await migration.BackfillAsync(cancellationToken: Ct);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events DELETE WHERE message = 'a' SETTINGS mutations_sync = 1", null, null, Ct);
+
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var failed = await Assert.ThrowsAsync<VerificationFailedException>(() => migration.CutOverAsync(store, cancellationToken: Ct));
+        var day = Assert.Single(failed.Days);
+        Assert.Equal(("events", 2L, 1L), (day.Signal, day.Embedded, day.ClickHouse));
+        Assert.Equal(EventMigrationPhase.Backfilling, EventMigrationState.Read(_dataPath)!.Phase);
+    }
+
+    [Fact]
+    public async Task Refuses_a_target_with_data_and_bad_arguments()
+    {
+        var database = "m" + Guid.NewGuid().ToString("N");
+        var connection = clickHouse.ConnectionString(database);
+        await ClickHouseSchema.MigrateAsync(new ClickHouseOptions { ConnectionString = connection }, Ct);
+        using (var ch = clickHouse.Client(database))
+        {
+            await ch.ExecuteNonQueryAsync("INSERT INTO spans (trace_id, span_id, name, kind, start, duration_ns, status, attributes, events, links, ingested_at) VALUES ('t', 's', 'n', 'Server', now(), 1, 'Ok', '{}', '[]', '[]', now())", null, null, Ct);
+        }
+
+        var (code, output) = await RunAsync("migrate", "events", "--to", "clickhouse", "--connection", connection);
+        Assert.Equal(1, code);
+        Assert.Contains("empty", output);
+        Assert.Null(EventMigrationState.Read(_dataPath));
+
+        Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "postgres")).Code);
+        Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "clickhouse")).Code);
+        Assert.Equal(2, (await RunAsync("migrate", "events", "--to", "clickhouse", "--overwrite")).Code);
+    }
+
+    private const string TraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    private static Span Span(string spanId, DateTimeOffset start, bool retry = false) => new()
+    {
+        TraceId = TraceId,
+        SpanId = spanId,
+        Name = $"op {spanId}",
+        Kind = SpanKinds.Server,
+        Start = start,
+        DurationNs = 1_000,
+        Status = SpanStatuses.Ok,
+        IngestedAt = start.AddSeconds(retry ? 2 : 0),
+        Service = "checkout",
+        Attributes = new Dictionary<string, JsonElement> { ["big"] = JsonSerializer.SerializeToElement(1e300) },
+    };
+
+    private static string Describe(LogEvent e) =>
+        $"{e.Id} {e.Timestamp:O} {e.Message} {e.Level} {JsonSerializer.Serialize(e.Attributes.Keys.Order())}";
+
+    private static async Task PostAsync(TellTailFactory server, string json)
+    {
+        using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+        (await server.CreateClient().PostAsync("/api/ingest/json", content, Ct)).EnsureSuccessStatusCode();
+    }
+
+    private async Task<(int Code, string Output)> RunAsync(params string[] args)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Storage:DataPath"] = _dataPath })
+            .Build();
+        using var output = new StringWriter();
+        var code = await MigrateCommand.RunAsync(args, configuration, _dataPath, output, output, Ct);
+        return (code, output.ToString());
+    }
+
+    private static async Task<long> Count(ClickHouseClient client, string sql) =>
+        Convert.ToInt64(await client.ExecuteScalarAsync(sql, null, null, Ct), CultureInfo.InvariantCulture);
+
+    private static async Task<long[]> Counts(ClickHouseClient client, string sql)
+    {
+        using var reader = await client.ExecuteReaderAsync(sql, null, null, Ct);
+        Assert.True(await reader.ReadAsync(Ct));
+        return [.. Enumerable.Range(0, reader.FieldCount).Select(i => Convert.ToInt64(reader.GetValue(i), CultureInfo.InvariantCulture))];
+    }
+
+    private sealed class CancelOnReport(CancellationTokenSource cancel) : IProgress<EventMigrationProgress>
+    {
+        public void Report(EventMigrationProgress value) => cancel.Cancel();
+    }
+}
