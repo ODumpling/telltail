@@ -17,12 +17,13 @@ import { Route as LoginRouteImport } from './routes/login'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as SignalsRouteImport } from './routes/signals'
-import { Route as TracesRouteImport } from './routes/traces'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
 import { Route as SettingsUsersRouteImport } from './routes/settings.users'
+import { Route as TracesIndexRouteImport } from './routes/traces.index'
+import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -64,11 +65,6 @@ const SignalsRoute = SignalsRouteImport.update({
   path: '/signals',
   getParentRoute: () => rootRouteImport,
 } as any)
-const TracesRoute = TracesRouteImport.update({
-  id: '/traces',
-  path: '/traces',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const SettingsIndexRoute = SettingsIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -94,6 +90,16 @@ const SettingsUsersRoute = SettingsUsersRouteImport.update({
   path: '/users',
   getParentRoute: () => SettingsRoute,
 } as any)
+const TracesIndexRoute = TracesIndexRouteImport.update({
+  id: '/traces/',
+  path: '/traces/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TracesTraceIdRoute = TracesTraceIdRouteImport.update({
+  id: '/traces/$traceId',
+  path: '/traces/$traceId',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -104,12 +110,13 @@ export interface FileRoutesByFullPath {
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
-  '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/settings/': typeof SettingsIndexRoute
+  '/traces/': typeof TracesIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -119,12 +126,13 @@ export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
-  '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/settings': typeof SettingsIndexRoute
+  '/traces': typeof TracesIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -136,12 +144,13 @@ export interface FileRoutesById {
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
-  '/traces': typeof TracesRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
+  '/traces/$traceId': typeof TracesTraceIdRoute
   '/settings/': typeof SettingsIndexRoute
+  '/traces/': typeof TracesIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -154,12 +163,13 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/signals'
-    | '/traces'
     | '/settings/api-keys'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
+    | '/traces/$traceId'
     | '/settings/'
+    | '/traces/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -169,12 +179,13 @@ export interface FileRouteTypes {
     | '/login'
     | '/setup'
     | '/signals'
-    | '/traces'
     | '/settings/api-keys'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
+    | '/traces/$traceId'
     | '/settings'
+    | '/traces'
   id:
     | '__root__'
     | '/'
@@ -185,12 +196,13 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/signals'
-    | '/traces'
     | '/settings/api-keys'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
+    | '/traces/$traceId'
     | '/settings/'
+    | '/traces/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -202,7 +214,8 @@ export interface RootRouteChildren {
   SettingsRoute: typeof SettingsRouteWithChildren
   SetupRoute: typeof SetupRoute
   SignalsRoute: typeof SignalsRoute
-  TracesRoute: typeof TracesRoute
+  TracesTraceIdRoute: typeof TracesTraceIdRoute
+  TracesIndexRoute: typeof TracesIndexRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -263,13 +276,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SignalsRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/traces': {
-      id: '/traces'
-      path: '/traces'
-      fullPath: '/traces'
-      preLoaderRoute: typeof TracesRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/settings/': {
       id: '/settings/'
       path: '/'
@@ -305,6 +311,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsUsersRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/traces/': {
+      id: '/traces/'
+      path: '/traces'
+      fullPath: '/traces/'
+      preLoaderRoute: typeof TracesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/traces/$traceId': {
+      id: '/traces/$traceId'
+      path: '/traces/$traceId'
+      fullPath: '/traces/$traceId'
+      preLoaderRoute: typeof TracesTraceIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -337,7 +357,8 @@ const rootRouteChildren: RootRouteChildren = {
   SettingsRoute: SettingsRouteWithChildren,
   SetupRoute: SetupRoute,
   SignalsRoute: SignalsRoute,
-  TracesRoute: TracesRoute,
+  TracesTraceIdRoute: TracesTraceIdRoute,
+  TracesIndexRoute: TracesIndexRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

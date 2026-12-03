@@ -5,8 +5,8 @@ using TellTail.Storage.Embedded;
 namespace TellTail.Server;
 
 /// <summary>
-/// Seals the hot table into a Parquet segment when it holds <see cref="SealOptions.MaxRows"/> events
-/// or its oldest unsealed event was ingested <see cref="SealOptions.Interval"/> ago (also across restarts).
+/// Seals each hot table (events, spans) into a Parquet segment when it holds <see cref="SealOptions.MaxRows"/> rows
+/// or its oldest unsealed row was ingested <see cref="SealOptions.Interval"/> ago (also across restarts).
 /// </summary>
 public sealed partial class SegmentSealer(
     DuckDbEventStore store, IOptions<StorageOptions> options, TimeProvider time, ILogger<SegmentSealer> logger)
@@ -22,53 +22,84 @@ public sealed partial class SegmentSealer(
         var maxRows = Math.Max(1, seal.MaxRows);
         var period = interval < MaxPollPeriod ? interval : MaxPollPeriod;
 
-        DateTimeOffset? pendingSince = null;
-        var notBefore = DateTimeOffset.MinValue;
+        Target[] targets =
+        [
+            new("events", () => store.HotRowCount, store.GetOldestHotIngestedAtAsync, store.SealAsync),
+            new("spans", () => store.SpanHotRowCount, store.GetOldestHotSpanIngestedAtAsync, store.SealSpansAsync),
+        ];
 
         using var timer = new PeriodicTimer(period, time);
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
-            var now = time.GetUtcNow();
-            var rows = store.HotRowCount;
-            if (rows <= 0)
+            foreach (var target in targets)
             {
-                pendingSince = null;
-                continue;
-            }
-
-            if (now < notBefore)
-            {
-                continue;
-            }
-
-            try
-            {
-                // Read once per pending batch (not every tick): rows survive restarts and seals.
-                pendingSince ??= await store.GetOldestHotIngestedAtAsync(stoppingToken) ?? now;
-                if (rows < maxRows && now - pendingSince < interval)
-                {
-                    continue;
-                }
-
-                var segment = await store.SealAsync(stoppingToken);
-                if (segment is not null)
-                {
-                    LogSealed(segment.Rows, segment.Path, segment.Bytes);
-                }
-
-                pendingSince = null;
-            }
-            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-            {
-                LogSealFailed(ex, RetryDelay);
-                notBefore = now + RetryDelay;
+                await TickAsync(target, interval, maxRows, stoppingToken);
             }
         }
     }
 
-    [LoggerMessage(LogLevel.Information, "Sealed {Rows} events into {Path} ({Bytes} bytes)")]
-    private partial void LogSealed(long rows, string path, long bytes);
+    private async Task TickAsync(Target target, TimeSpan interval, long maxRows, CancellationToken stoppingToken)
+    {
+        var now = time.GetUtcNow();
+        var rows = target.HotRows();
+        if (rows <= 0)
+        {
+            target.PendingSince = null;
+            return;
+        }
 
-    [LoggerMessage(LogLevel.Error, "Seal failed; retrying in {Delay}")]
-    private partial void LogSealFailed(Exception exception, TimeSpan delay);
+        if (now < target.NotBefore)
+        {
+            return;
+        }
+
+        try
+        {
+            // Read once per pending batch (not every tick): rows survive restarts and seals.
+            target.PendingSince ??= await target.OldestHotIngestedAt(stoppingToken) ?? now;
+            if (rows < maxRows && now - target.PendingSince < interval)
+            {
+                return;
+            }
+
+            var segment = await target.Seal(stoppingToken);
+            if (segment is not null)
+            {
+                LogSealed(segment.Rows, target.Name, segment.Path, segment.Bytes);
+            }
+
+            target.PendingSince = null;
+        }
+        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+        {
+            LogSealFailed(ex, target.Name, RetryDelay);
+            target.NotBefore = now + RetryDelay;
+        }
+    }
+
+    [LoggerMessage(LogLevel.Information, "Sealed {Rows} {Signal} into {Path} ({Bytes} bytes)")]
+    private partial void LogSealed(long rows, string signal, string path, long bytes);
+
+    [LoggerMessage(LogLevel.Error, "Sealing {Signal} failed; retrying in {Delay}")]
+    private partial void LogSealFailed(Exception exception, string signal, TimeSpan delay);
+
+    /// <summary>One hot table and its seal state.</summary>
+    private sealed class Target(
+        string name,
+        Func<long> hotRows,
+        Func<CancellationToken, Task<DateTimeOffset?>> oldestHotIngestedAt,
+        Func<CancellationToken, Task<SegmentInfo?>> seal)
+    {
+        public string Name => name;
+
+        public Func<long> HotRows => hotRows;
+
+        public Func<CancellationToken, Task<DateTimeOffset?>> OldestHotIngestedAt => oldestHotIngestedAt;
+
+        public Func<CancellationToken, Task<SegmentInfo?>> Seal => seal;
+
+        public DateTimeOffset? PendingSince { get; set; }
+
+        public DateTimeOffset NotBefore { get; set; } = DateTimeOffset.MinValue;
+    }
 }

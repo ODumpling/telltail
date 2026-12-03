@@ -11,10 +11,12 @@ namespace TellTail.Storage.Embedded;
 //   crash before it -> rows still in hot; the segment file (temp or final name) is not cataloged,
 //                      queries never read it, and the next Open deletes it.
 //   crash after it  -> rows only in the cataloged segment.
-// No event is lost or read twice in either case.
+// No event is lost or read twice in either case. Spans use the same mechanism with their own hot table,
+// folder and catalog table (`spans`, `segments/spans`, `span_segments`).
 public sealed partial class DuckDbEventStore
 {
     public const string SegmentsFolder = "segments/events";
+    public const string SpanSegmentsFolder = "segments/spans";
     private const string TempSuffix = ".tmp";
 
     private const string CatalogSchema =
@@ -30,7 +32,32 @@ public sealed partial class DuckDbEventStore
             levels    VARCHAR[] NOT NULL,
             sealed_at TIMESTAMPTZ NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS span_segments (
+            id        UUID PRIMARY KEY,
+            path      VARCHAR NOT NULL,
+            min_ts    TIMESTAMPTZ NOT NULL,
+            max_ts    TIMESTAMPTZ NOT NULL,
+            rows      BIGINT NOT NULL,
+            bytes     BIGINT NOT NULL,
+            services  VARCHAR[] NOT NULL,
+            levels    VARCHAR[] NOT NULL,
+            sealed_at TIMESTAMPTZ NOT NULL
+        );
         """;
+
+    /// <summary>
+    /// A signal's hot table, segment folder and catalog table. Span segments are sorted by trace id so a
+    /// trace lookup reads one row group per file; their catalog <c>levels</c> are always empty.
+    /// </summary>
+    private sealed record Signal(string Table, string Folder, string Catalog, string Columns, string Time, string SortKey, string Levels);
+
+    private static readonly Signal EventSignal =
+        new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)");
+
+    private static readonly Signal SpanSignal =
+        new("spans", SpanSegmentsFolder, "span_segments", SpanColumns, "start", "trace_id, start", "[]::VARCHAR[]");
+
+    private static readonly Signal[] Signals = [EventSignal, SpanSignal];
 
     private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at";
 
@@ -42,12 +69,42 @@ public sealed partial class DuckDbEventStore
     /// and records it in the catalog. Events appended while sealing stay in hot for the next seal.
     /// </summary>
     /// <returns>The new segment, or <c>null</c> when hot was empty.</returns>
-    public async Task<SegmentInfo?> SealAsync(CancellationToken cancellationToken = default)
+    public Task<SegmentInfo?> SealAsync(CancellationToken cancellationToken = default) => SealAsync(EventSignal, cancellationToken);
+
+    /// <summary>
+    /// <see cref="SealAsync(CancellationToken)"/> for spans: <c>segments/spans/yyyy/MM/dd/seg-&lt;uuidv7&gt;.parquet</c>,
+    /// sorted by trace id, start; cataloged in <c>span_segments</c>.
+    /// </summary>
+    public Task<SegmentInfo?> SealSpansAsync(CancellationToken cancellationToken = default) => SealAsync(SpanSignal, cancellationToken);
+
+    /// <summary>When the oldest event still in hot was ingested, or <c>null</c> when hot is empty.</summary>
+    public Task<DateTimeOffset?> GetOldestHotIngestedAtAsync(CancellationToken cancellationToken = default) =>
+        GetOldestHotIngestedAtAsync(EventSignal, cancellationToken);
+
+    /// <summary>When the oldest span still in hot was ingested, or <c>null</c> when none is.</summary>
+    public Task<DateTimeOffset?> GetOldestHotSpanIngestedAtAsync(CancellationToken cancellationToken = default) =>
+        GetOldestHotIngestedAtAsync(SpanSignal, cancellationToken);
+
+    /// <summary>All cataloged event segments, newest data first.</summary>
+    public async Task<IReadOnlyList<SegmentInfo>> ListSegmentsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        return await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken);
+    }
+
+    /// <summary>All cataloged span segments, newest data first.</summary>
+    public async Task<IReadOnlyList<SegmentInfo>> ListSpanSegmentsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        return await ReadSegmentsAsync(connection, SpanSignal, id: null, cancellationToken);
+    }
+
+    private async Task<SegmentInfo?> SealAsync(Signal signal, CancellationToken cancellationToken)
     {
         await _sealLock.WaitAsync(cancellationToken);
         try
         {
-            return await SealCoreAsync(cancellationToken);
+            return await SealCoreAsync(signal, cancellationToken);
         }
         finally
         {
@@ -55,21 +112,13 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    /// <summary>When the oldest event still in hot was ingested, or <c>null</c> when hot is empty.</summary>
-    public async Task<DateTimeOffset?> GetOldestHotIngestedAtAsync(CancellationToken cancellationToken = default)
+    private async Task<DateTimeOffset?> GetOldestHotIngestedAtAsync(Signal signal, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = "SELECT min(ingested_at) FROM events";
+        command.CommandText = $"SELECT min(ingested_at) FROM {signal.Table}";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) && !reader.IsDBNull(0) ? reader.GetFieldValue<DateTimeOffset>(0) : null;
-    }
-
-    /// <summary>All cataloged segments, newest data first.</summary>
-    public async Task<IReadOnlyList<SegmentInfo>> ListSegmentsAsync(CancellationToken cancellationToken = default)
-    {
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        return await ReadSegmentsAsync(connection, id: null, cancellationToken);
     }
 
     /// <summary>
@@ -88,7 +137,7 @@ public sealed partial class DuckDbEventStore
             hotRows = Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
         }
 
-        var segments = await ReadSegmentsAsync(connection, id: null, cancellationToken);
+        var segments = await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken);
         var hotFile = Path.Combine(_dataPath, FileName);
         var hotBytes = FileLength(hotFile) + FileLength(hotFile + ".wal");
         return new StorageUsage(hotRows, hotBytes, segments);
@@ -101,10 +150,10 @@ public sealed partial class DuckDbEventStore
     }
 
     private static async Task<IReadOnlyList<SegmentInfo>> ReadSegmentsAsync(
-        DuckDBConnection connection, Guid? id, CancellationToken cancellationToken)
+        DuckDBConnection connection, Signal signal, Guid? id, CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT {SegmentColumns} FROM segments"
+        command.CommandText = $"SELECT {SegmentColumns} FROM {signal.Catalog}"
             + (id is null ? "" : " WHERE id = $id")
             + " ORDER BY max_ts DESC, id DESC";
         if (id is not null)
@@ -131,18 +180,18 @@ public sealed partial class DuckDbEventStore
         return segments;
     }
 
-    private async Task<SegmentInfo?> SealCoreAsync(CancellationToken cancellationToken)
+    private async Task<SegmentInfo?> SealCoreAsync(Signal signal, CancellationToken cancellationToken)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
 
-        // Every statement below reads the same snapshot of `events`. Rows committed by concurrent
+        // Every statement below reads the same snapshot of the hot table. Rows committed by concurrent
         // appends after it are invisible: neither copied nor deleted, so they wait for the next seal.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         long rows;
         await using (var count = connection.CreateCommand())
         {
-            count.CommandText = "SELECT count(*) FROM events";
+            count.CommandText = $"SELECT count(*) FROM {signal.Table}";
             rows = Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
         }
 
@@ -153,7 +202,7 @@ public sealed partial class DuckDbEventStore
 
         var sealedAt = DateTimeOffset.UtcNow;
         var id = Guid.CreateVersion7(sealedAt);
-        var relativePath = string.Create(CultureInfo.InvariantCulture, $"{SegmentsFolder}/{sealedAt:yyyy}/{sealedAt:MM}/{sealedAt:dd}/seg-{id}.parquet");
+        var relativePath = string.Create(CultureInfo.InvariantCulture, $"{signal.Folder}/{sealedAt:yyyy}/{sealedAt:MM}/{sealedAt:dd}/seg-{id}.parquet");
         var path = FullPath(relativePath);
         var tempPath = path + TempSuffix;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -163,7 +212,7 @@ public sealed partial class DuckDbEventStore
         {
             await ExecuteAsync(
                 connection,
-                $"COPY (SELECT {Columns} FROM events ORDER BY service, timestamp) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)",
+                $"COPY (SELECT {signal.Columns} FROM {signal.Table} ORDER BY {signal.SortKey}) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)",
                 cancellationToken);
 
             // Durable contents before the name is published.
@@ -178,14 +227,14 @@ public sealed partial class DuckDbEventStore
             await using (var register = connection.CreateCommand())
             {
                 register.CommandText =
-                    """
-                    INSERT INTO segments
-                    SELECT $id, $path, min(timestamp), max(timestamp), count(*), $bytes,
+                    $"""
+                    INSERT INTO {signal.Catalog}
+                    SELECT $id, $path, min({signal.Time}), max({signal.Time}), count(*), $bytes,
                            coalesce(list(DISTINCT service ORDER BY service) FILTER (WHERE service IS NOT NULL), []),
-                           list(DISTINCT level ORDER BY level),
+                           {signal.Levels},
                            $sealed_at
-                    FROM events;
-                    DELETE FROM events;
+                    FROM {signal.Table};
+                    DELETE FROM {signal.Table};
                     """;
                 register.Parameters.Add(new DuckDBParameter("id", id));
                 register.Parameters.Add(new DuckDBParameter("path", relativePath));
@@ -205,18 +254,26 @@ public sealed partial class DuckDbEventStore
             throw;
         }
 
-        Interlocked.Add(ref _hotRows, -rows);
-        return (await ReadSegmentsAsync(connection, id, CancellationToken.None)).Single();
+        Interlocked.Add(ref HotRows(signal), -rows);
+        return (await ReadSegmentsAsync(connection, signal, id, CancellationToken.None)).Single();
     }
 
     /// <summary>
     /// Deletes segment files left by a seal that never committed: temp files and Parquet files with
-    /// no catalog row (their events are still in hot) or whose
+    /// no catalog row (their rows are still in hot) or whose
     /// catalog row retention deleted. Runs on open, before any seal can start.
     /// </summary>
     private static void RemoveUncommittedSegmentFiles(DuckDBConnection connection, string dataPath)
     {
-        var folder = Path.Combine(dataPath, SegmentsFolder);
+        foreach (var signal in Signals)
+        {
+            RemoveUncommittedSegmentFiles(connection, dataPath, signal);
+        }
+    }
+
+    private static void RemoveUncommittedSegmentFiles(DuckDBConnection connection, string dataPath, Signal signal)
+    {
+        var folder = Path.Combine(dataPath, signal.Folder);
         if (!Directory.Exists(folder))
         {
             return;
@@ -225,7 +282,7 @@ public sealed partial class DuckDbEventStore
         var cataloged = new HashSet<string>(StringComparer.Ordinal);
         using (var command = connection.CreateCommand())
         {
-            command.CommandText = "SELECT path FROM segments";
+            command.CommandText = $"SELECT path FROM {signal.Catalog}";
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {

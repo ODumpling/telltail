@@ -47,7 +47,7 @@ public sealed partial class RetentionRunner(
                     startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, null);
                 if (result.SegmentsDeleted > 0)
                 {
-                    LogDeleted(result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, result.EventsCutoff);
+                    LogDeleted(result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, result.EventsCutoff, result.SpansCutoff);
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -70,8 +70,8 @@ public sealed partial class RetentionRunner(
 
     private static TimeSpan? Days(int? days) => days is { } d ? TimeSpan.FromDays(d) : null;
 
-    [LoggerMessage(LogLevel.Information, "Retention deleted {Segments} segments ({Rows} events, {Bytes} bytes) older than {Cutoff}")]
-    private partial void LogDeleted(int segments, long rows, long bytes, DateTimeOffset? cutoff);
+    [LoggerMessage(LogLevel.Information, "Retention deleted {Segments} segments ({Rows} rows, {Bytes} bytes); events cutoff {EventsCutoff}, spans cutoff {SpansCutoff}")]
+    private partial void LogDeleted(int segments, long rows, long bytes, DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff);
 
     [LoggerMessage(LogLevel.Error, "Retention pass failed")]
     private partial void LogFailed(Exception exception);

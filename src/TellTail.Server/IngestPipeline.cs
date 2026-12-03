@@ -1,10 +1,14 @@
 using Microsoft.Extensions.Options;
 using System.Globalization;
 using TellTail.Core.Events;
+using TellTail.Core.Traces;
 
 namespace TellTail.Server;
 
-/// <summary>Ingest endpoints → bounded <see cref="IngestQueue"/> → <see cref="BatchWriter"/> → <see cref="IEventStore"/>.</summary>
+/// <summary>
+/// Ingest endpoints → bounded <see cref="IngestQueue"/> → <see cref="BatchWriter"/> → <see cref="IEventStore"/> /
+/// <see cref="ISpanStore"/>.
+/// </summary>
 public static class IngestPipeline
 {
     public static IHostApplicationBuilder AddIngestPipeline(this IHostApplicationBuilder builder)
@@ -39,24 +43,33 @@ public static class IngestPipeline
     /// <see cref="StoreAsync"/> for endpoints with their own error format: returns the failure's status and title
     /// (<c>Retry-After</c> is already set), or <c>null</c> once stored.
     /// </summary>
-    public static async Task<StoreFailure?> TryStoreAsync(
-        this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
-    {
-        if (events.Count == 0)
-        {
-            return null;
-        }
+    public static Task<StoreFailure?> TryStoreAsync(
+        this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken) =>
+        events.Count == 0
+            ? Task.FromResult<StoreFailure?>(null)
+            : http.TryStoreAsync(queue => (queue.TryEnqueue(events, out var committed), committed), "events", cancellationToken);
 
+    /// <summary><see cref="TryStoreAsync(HttpContext, IReadOnlyList{LogEvent}, CancellationToken)"/> for spans.</summary>
+    public static Task<StoreFailure?> TryStoreAsync(
+        this HttpContext http, IReadOnlyList<Span> spans, CancellationToken cancellationToken) =>
+        spans.Count == 0
+            ? Task.FromResult<StoreFailure?>(null)
+            : http.TryStoreAsync(queue => (queue.TryEnqueue(spans, out var committed), committed), "spans", cancellationToken);
+
+    private static async Task<StoreFailure?> TryStoreAsync(
+        this HttpContext http, Func<IngestQueue, (EnqueueResult, Task)> enqueue, string what, CancellationToken cancellationToken)
+    {
         var services = http.RequestServices;
         var queue = services.GetRequiredService<IngestQueue>();
-        switch (queue.TryEnqueue(events, out var committed))
+        var (result, committed) = enqueue(queue);
+        switch (result)
         {
             case EnqueueResult.Full:
                 services.GetRequiredService<IngestMetrics>().Rejected();
                 SetRetryAfter(http);
                 return new(StatusCodes.Status429TooManyRequests, "Ingest queue is full; retry later.");
             case EnqueueResult.TooLarge:
-                return new(StatusCodes.Status413PayloadTooLarge, $"Too many events in one request; send at most {queue.Capacity} per request.");
+                return new(StatusCodes.Status413PayloadTooLarge, $"Too many {what} in one request; send at most {queue.Capacity} per request.");
             case EnqueueResult.Closed:
                 SetRetryAfter(http);
                 return new(StatusCodes.Status503ServiceUnavailable, "Server is shutting down.");
@@ -64,13 +77,13 @@ public static class IngestPipeline
 
         try
         {
-            // The events are stored even if the client goes away; only the wait is cancelled.
+            // The records are stored even if the client goes away; only the wait is cancelled.
             await committed.WaitAsync(cancellationToken);
             return null;
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
-            return new(StatusCodes.Status500InternalServerError, "Events could not be stored.");
+            return new(StatusCodes.Status500InternalServerError, $"The {what} could not be stored.");
         }
     }
 

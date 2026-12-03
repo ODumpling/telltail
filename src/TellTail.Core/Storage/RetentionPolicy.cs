@@ -10,9 +10,11 @@ public sealed record RetentionPolicy(TimeSpan? Events, TimeSpan? Spans)
     public static readonly RetentionPolicy KeepForever = new(null, null);
 }
 
-/// <summary>What one retention pass removed.</summary>
+/// <summary>What one retention pass removed (event and span segments together).</summary>
 /// <param name="EventsCutoff">Events older than this were eligible; <c>null</c> when events are kept forever.</param>
-public sealed record RetentionResult(DateTimeOffset? EventsCutoff, int SegmentsDeleted, long RowsDeleted, long BytesDeleted)
+/// <param name="SpansCutoff">Spans older than this were eligible; <c>null</c> when spans are kept forever.</param>
+public sealed record RetentionResult(
+    DateTimeOffset? EventsCutoff, int SegmentsDeleted, long RowsDeleted, long BytesDeleted, DateTimeOffset? SpansCutoff = null)
 {
     public static readonly RetentionResult Nothing = new(null, 0, 0, 0);
 }

@@ -1,19 +1,22 @@
 using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Traces;
 
 namespace TellTail.Server;
 
 /// <summary>
-/// Single consumer of the <see cref="IngestQueue"/>: groups queued requests into one <see cref="IEventStore.AppendAsync"/>
-/// commit once it holds <see cref="IngestOptions.BatchSize"/> events or the first waited <see cref="IngestOptions.BatchDelay"/>,
-/// then completes each request (ack after commit) and notifies <see cref="ICommittedEventsListener"/>s.
+/// Single consumer of the <see cref="IngestQueue"/>: groups queued requests into one commit per signal
+/// (<see cref="IEventStore.AppendAsync"/>, <see cref="ISpanStore.AppendAsync"/>) once it holds
+/// <see cref="IngestOptions.BatchSize"/> records or the first waited <see cref="IngestOptions.BatchDelay"/>,
+/// then completes each request (ack after commit) and notifies <see cref="ICommittedEventsListener"/>s of events.
 /// Admission closes as soon as the app starts stopping, so partial batches flush while in-flight requests wait;
 /// the writer stops once the queue is drained.
 /// </summary>
 public sealed partial class BatchWriter(
     IngestQueue queue,
     IEventStore store,
+    ISpanStore spanStore,
     IEnumerable<ICommittedEventsListener> listeners,
     IngestMetrics metrics,
     IOptions<IngestOptions> options,
@@ -72,7 +75,7 @@ public sealed partial class BatchWriter(
                 while (events < batchSize && reader.TryRead(out var pending))
                 {
                     batch.Add(pending);
-                    events += pending.Events.Count;
+                    events += pending.Count;
                 }
 
                 var remaining = batchDelay - time.GetElapsedTime(started);
@@ -100,11 +103,30 @@ public sealed partial class BatchWriter(
         }
     }
 
-    // Every request is settled (acked or failed) before metrics, logs and listeners run, so none of those can strand it.
     private async Task CommitAsync(List<PendingIngest> batch)
     {
-        var all = batch.Count == 1 ? batch[0].Events : batch.SelectMany(p => p.Events).ToList();
-        var (error, elapsed) = await TryAppendAsync(all);
+        if (batch.OfType<PendingEvents>().ToList() is { Count: > 0 } events)
+        {
+            await CommitAsync(events, p => p.Events, store.AppendAsync, Notify, "logs");
+        }
+
+        if (batch.OfType<PendingSpans>().ToList() is { Count: > 0 } spans)
+        {
+            await CommitAsync(spans, p => p.Spans, spanStore.AppendAsync, null, "traces");
+        }
+    }
+
+    // Every request is settled (acked or failed) before metrics, logs and listeners run, so none of those can strand it.
+    private async Task CommitAsync<TPending, T>(
+        List<TPending> batch,
+        Func<TPending, IReadOnlyList<T>> records,
+        Func<IReadOnlyList<T>, CancellationToken, Task> append,
+        Action<IReadOnlyList<T>>? notify,
+        string signal)
+        where TPending : PendingIngest
+    {
+        var all = batch.Count == 1 ? records(batch[0]) : batch.SelectMany(records).ToList();
+        var (error, elapsed) = await TryAppendAsync(all, append);
         if (error is null)
         {
             foreach (var pending in batch)
@@ -112,40 +134,41 @@ public sealed partial class BatchWriter(
                 Settle(pending, null);
             }
 
-            OnCommitted(all, elapsed);
+            OnCommitted(all, elapsed, notify, signal);
             return;
         }
 
         if (batch.Count == 1)
         {
             Settle(batch[0], error);
-            OnFailed(batch[0].Events.Count, error);
+            OnFailed(batch[0].Count, error, signal);
             return;
         }
 
-        // A batch is one transaction: isolate the failing request(s) so others' events are still stored.
+        // A batch is one transaction: isolate the failing request(s) so others' records are still stored.
         foreach (var pending in batch)
         {
-            var (requestError, requestElapsed) = await TryAppendAsync(pending.Events);
+            var (requestError, requestElapsed) = await TryAppendAsync(records(pending), append);
             Settle(pending, requestError);
             if (requestError is null)
             {
-                OnCommitted(pending.Events, requestElapsed);
+                OnCommitted(records(pending), requestElapsed, notify, signal);
             }
             else
             {
-                OnFailed(pending.Events.Count, requestError);
+                OnFailed(pending.Count, requestError, signal);
             }
         }
     }
 
-    private async Task<(Exception? Error, TimeSpan Elapsed)> TryAppendAsync(IReadOnlyList<LogEvent> events)
+    private async Task<(Exception? Error, TimeSpan Elapsed)> TryAppendAsync<T>(
+        IReadOnlyList<T> records, Func<IReadOnlyList<T>, CancellationToken, Task> append)
     {
         var started = time.GetTimestamp();
         try
         {
             // Never cancelled: once started, a commit runs to completion so its outcome is known.
-            await store.AppendAsync(events, CancellationToken.None);
+            await append(records, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -158,7 +181,7 @@ public sealed partial class BatchWriter(
     // Capacity is released before the response can be sent, so an acked client never sees its own events as queued.
     private void Settle(PendingIngest pending, Exception? error)
     {
-        queue.Release(pending.Events.Count);
+        queue.Release(pending.Count);
         if (error is null)
         {
             pending.Succeed();
@@ -169,16 +192,16 @@ public sealed partial class BatchWriter(
         }
     }
 
-    private void OnCommitted(IReadOnlyList<LogEvent> events, TimeSpan elapsed)
+    private void OnCommitted<T>(IReadOnlyList<T> records, TimeSpan elapsed, Action<IReadOnlyList<T>>? notify, string signal)
     {
-        Notify(events);
-        metrics.Committed(events.Count, elapsed);
+        notify?.Invoke(records);
+        metrics.Committed(signal, records.Count, elapsed);
     }
 
-    private void OnFailed(int events, Exception error)
+    private void OnFailed(int records, Exception error, string signal)
     {
-        LogAppendFailed(error, events);
-        metrics.Failed(events);
+        LogAppendFailed(error, records, signal);
+        metrics.Failed(signal, records);
     }
 
     private void Notify(IReadOnlyList<LogEvent> events)
@@ -196,8 +219,8 @@ public sealed partial class BatchWriter(
         }
     }
 
-    [LoggerMessage(LogLevel.Error, "Storing {Count} ingested events failed")]
-    private partial void LogAppendFailed(Exception exception, int count);
+    [LoggerMessage(LogLevel.Error, "Storing {Count} ingested {Signal} records failed")]
+    private partial void LogAppendFailed(Exception exception, int count, string signal);
 
     [LoggerMessage(LogLevel.Critical, "Ingest batch writer failed; ingest is stopped")]
     private partial void LogWriterFailed(Exception exception);

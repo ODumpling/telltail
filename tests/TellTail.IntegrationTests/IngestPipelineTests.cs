@@ -9,6 +9,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
+using TellTail.Core.Traces;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -124,7 +125,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         var committed = Enumerable.Range(0, 5).Select(i =>
@@ -140,6 +141,32 @@ public sealed class IngestPipelineTests
         await writer.StopAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
 
         Assert.Equal(["e0", "e1", "e2", "e3", "e4"], store.Committed.Select(e => e.Message));
+        Assert.Equal(0, queue.Depth);
+    }
+
+    [Fact]
+    public async Task Spans_share_the_queue_bound_and_commit_beside_events()
+    {
+        var store = new FakeStore();
+        var options = Options.Create(new IngestOptions { QueueCapacity = 3, BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
+        using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var metrics = new IngestMetrics(meters.GetRequiredService<IMeterFactory>());
+        var queue = new IngestQueue(options, metrics);
+        var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
+        using var writer = new BatchWriter(
+            queue, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+        await writer.StartAsync(Ct);
+
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Span("s1"), Span("s2")], out var spans));
+        Assert.Equal(EnqueueResult.Full, queue.TryEnqueue([Span("s3")], out _));
+
+        lifetime.StopApplication();
+        await Task.WhenAll(events, spans).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await writer.StopAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Equal(["e"], store.Committed.Select(e => e.Message));
+        Assert.Equal(["s1", "s2"], Assert.Single(store.SpanBatches).Select(s => s.Name));
         Assert.Equal(0, queue.Depth);
     }
 
@@ -191,6 +218,7 @@ public sealed class IngestPipelineTests
         TellTailFactory.With(settings, s =>
         {
             s.AddSingleton<IEventStore>(store);
+            s.AddSingleton<ISpanStore>(store);
             services?.Invoke(s);
         });
 
@@ -211,7 +239,19 @@ public sealed class IngestPipelineTests
         TemplateHash = 0,
     };
 
-    private sealed class FakeStore : IEventStore
+    private static Span Span(string name) => new()
+    {
+        TraceId = "4bf92f3577b34da6a3ce929d0e0e4736",
+        SpanId = "00f067aa0ba902b7",
+        Name = name,
+        Kind = SpanKinds.Internal,
+        Start = DateTimeOffset.UtcNow,
+        DurationNs = 0,
+        Status = SpanStatuses.Unset,
+        IngestedAt = DateTimeOffset.UtcNow,
+    };
+
+    private sealed class FakeStore : IEventStore, ISpanStore
     {
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -224,6 +264,14 @@ public sealed class IngestPipelineTests
         public ConcurrentQueue<IReadOnlyList<LogEvent>> Batches { get; } = new();
 
         public IEnumerable<LogEvent> Committed => Batches.SelectMany(b => b);
+
+        public ConcurrentQueue<IReadOnlyList<Span>> SpanBatches { get; } = new();
+
+        public Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
+        {
+            SpanBatches.Enqueue([.. spans]);
+            return Task.CompletedTask;
+        }
 
         public void Release() => _gate.TrySetResult();
 

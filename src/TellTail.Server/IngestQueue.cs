@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Traces;
 
 namespace TellTail.Server;
 
@@ -20,8 +21,9 @@ public enum EnqueueResult
 }
 
 /// <summary>
-/// Bounded hand-off from ingest requests to the <see cref="BatchWriter"/>. The bound is in events (not requests)
-/// and covers events until their batch is committed, so memory stays bounded however clients behave.
+/// Bounded hand-off from ingest requests to the <see cref="BatchWriter"/>, shared by every signal. The bound is in
+/// records (events + spans, not requests) and covers them until their batch is committed, so memory stays bounded
+/// however clients behave.
 /// </summary>
 public sealed class IngestQueue
 {
@@ -49,25 +51,32 @@ public sealed class IngestQueue
     /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed.
     /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed.
     /// </summary>
-    public EnqueueResult TryEnqueue(IReadOnlyList<LogEvent> events, out Task committed)
+    public EnqueueResult TryEnqueue(IReadOnlyList<LogEvent> events, out Task committed) =>
+        TryEnqueue(new PendingEvents(events), out committed);
+
+    /// <summary>Queues <paramref name="spans"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>.</summary>
+    public EnqueueResult TryEnqueue(IReadOnlyList<Span> spans, out Task committed) =>
+        TryEnqueue(new PendingSpans(spans), out committed);
+
+    private EnqueueResult TryEnqueue(PendingIngest pending, out Task committed)
     {
-        ArgumentOutOfRangeException.ThrowIfZero(events.Count);
+        var count = pending.Count;
+        ArgumentOutOfRangeException.ThrowIfZero(count);
         committed = Task.CompletedTask;
-        if (events.Count > _capacity)
+        if (count > _capacity)
         {
             return EnqueueResult.TooLarge;
         }
 
-        if (Interlocked.Add(ref _depth, events.Count) > _capacity)
+        if (Interlocked.Add(ref _depth, count) > _capacity)
         {
-            Interlocked.Add(ref _depth, -events.Count);
+            Interlocked.Add(ref _depth, -count);
             return EnqueueResult.Full;
         }
 
-        var pending = new PendingIngest(events);
         if (!_channel.Writer.TryWrite(pending))
         {
-            Interlocked.Add(ref _depth, -events.Count);
+            Interlocked.Add(ref _depth, -count);
             return EnqueueResult.Closed;
         }
 
@@ -82,16 +91,30 @@ public sealed class IngestQueue
     internal void Release(int events) => Interlocked.Add(ref _depth, -events);
 }
 
-/// <summary>One request's events and the completion its HTTP response awaits.</summary>
-internal sealed class PendingIngest(IReadOnlyList<LogEvent> events)
+/// <summary>One request's records (events or spans) and the completion its response awaits.</summary>
+internal abstract class PendingIngest
 {
     private readonly TaskCompletionSource _committed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public IReadOnlyList<LogEvent> Events { get; } = events;
+    public abstract int Count { get; }
 
     public Task Committed => _committed.Task;
 
     public void Succeed() => _committed.TrySetResult();
 
     public void Fail(Exception exception) => _committed.TrySetException(exception);
+}
+
+internal sealed class PendingEvents(IReadOnlyList<LogEvent> events) : PendingIngest
+{
+    public IReadOnlyList<LogEvent> Events { get; } = events;
+
+    public override int Count => Events.Count;
+}
+
+internal sealed class PendingSpans(IReadOnlyList<Span> spans) : PendingIngest
+{
+    public IReadOnlyList<Span> Spans { get; } = spans;
+
+    public override int Count => Spans.Count;
 }

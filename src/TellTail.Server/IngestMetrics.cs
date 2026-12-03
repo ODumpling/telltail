@@ -17,24 +17,26 @@ public sealed class IngestMetrics
     public IngestMetrics(IMeterFactory meterFactory)
     {
         _meter = meterFactory.Create(MeterName);
-        _committed = _meter.CreateCounter<long>("telltail.ingest.events.committed", "{event}", "Events durably stored.");
-        _failed = _meter.CreateCounter<long>("telltail.ingest.events.failed", "{event}", "Events whose batch failed to store.");
+        _committed = _meter.CreateCounter<long>("telltail.ingest.events.committed", "{record}", "Records (events or spans) durably stored.");
+        _failed = _meter.CreateCounter<long>("telltail.ingest.events.failed", "{record}", "Records whose batch failed to store.");
         _rejected = _meter.CreateCounter<long>("telltail.ingest.requests.rejected", "{request}", "Requests refused because the queue was full.");
-        _batchSize = _meter.CreateHistogram<long>("telltail.ingest.batch.size", "{event}", "Events per committed batch.");
+        _batchSize = _meter.CreateHistogram<long>("telltail.ingest.batch.size", "{record}", "Records per committed batch.");
         _commitDuration = _meter.CreateHistogram<double>("telltail.ingest.commit.duration", "s", "Time to store one batch.");
     }
 
     internal void ObserveQueueDepth(Func<long> depth) =>
         _meter.CreateObservableGauge("telltail.ingest.queue.depth", depth, "{event}", "Events queued or being committed.");
 
-    internal void Committed(int events, TimeSpan duration)
+    /// <param name="signal"><c>logs</c> or <c>traces</c>, recorded as the <c>signal</c> tag.</param>
+    internal void Committed(string signal, int records, TimeSpan duration)
     {
-        _committed.Add(events);
-        _batchSize.Record(events);
-        _commitDuration.Record(duration.TotalSeconds);
+        var tag = new KeyValuePair<string, object?>("signal", signal);
+        _committed.Add(records, tag);
+        _batchSize.Record(records, tag);
+        _commitDuration.Record(duration.TotalSeconds, tag);
     }
 
-    internal void Failed(int events) => _failed.Add(events);
+    internal void Failed(string signal, int records) => _failed.Add(records, new KeyValuePair<string, object?>("signal", signal));
 
     internal void Rejected() => _rejected.Add(1);
 }

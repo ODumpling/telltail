@@ -118,7 +118,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
   return (
     <form aria-label="Retention" onSubmit={submit} noValidate className="flex max-w-xl flex-col gap-4 rounded-md border p-4">
       {field('eventsDays', 'Events', events, setEvents, 'Log events, by their timestamp. Leave empty to keep everything.')}
-      {field('spansDays', 'Spans', spans, setSpans, 'Trace spans. Applies once traces are stored.')}
+      {field('spansDays', 'Spans', spans, setSpans, 'Trace spans.')}
 
       {errors.form && (
         <p role="alert" className="text-sm text-destructive">
