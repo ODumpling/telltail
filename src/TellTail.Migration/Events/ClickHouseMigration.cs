@@ -280,9 +280,9 @@ public sealed class ClickHouseMigration : IDisposable
             {
                 checkpoint = await CopySegmentAsync(signal, path, cancellationToken);
             }
-            catch (IOException) when (!File.Exists(Path.Combine(_dataPath, path)))
+            catch (Exception e) when (e is not OperationCanceledException && !File.Exists(Path.Combine(_dataPath, path)))
             {
-                // Deleted while listed: by retention, or replaced by a rewrite the server committed just before the
+                // Deleted while listed (opening it, or DuckDB counting its rows, failed): by retention, or replaced by a rewrite the server committed just before the
                 // migration started (its rows are in the replacement, copied later). Its staging table is dropped at cutover.
                 continue;
             }
