@@ -51,6 +51,7 @@ public sealed class AuditTests : IAsyncDisposable
         var dashboardId = 0;
         var signalId = 0;
         var channelId = 0;
+        var eventId = Guid.Empty;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
         const string NewPassword = "the reset password value";
 
@@ -123,6 +124,13 @@ public sealed class AuditTests : IAsyncDisposable
             }),
             ("UpdateSignal", AuditActions.SignalUpdate, () => admin.PutAsJsonAsync($"/api/signals/{signalId}", new { title = "Errors", filter = "@Level >= 'Error'" }, Ct)),
             ("DeleteSignal", AuditActions.SignalDelete, () => admin.DeleteAsync($"/api/signals/{signalId}", Ct)),
+            ("PinEvent", AuditActions.EventPin, async () =>
+            {
+                (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { message = "pin me" } }, Ct)).EnsureSuccessStatusCode();
+                eventId = (await admin.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events[0].Id;
+                return await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "evidence" }, Ct);
+            }),
+            ("UnpinEvent", AuditActions.EventUnpin, () => admin.DeleteAsync($"/api/pins/{eventId}", Ct)),
             ("DeleteAlertChannel", AuditActions.ChannelDelete, () => admin.DeleteAsync($"/api/alerts/channels/{channelId}", Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
@@ -149,6 +157,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, TargetName: "pin me", Details: "evidence" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });

@@ -31,6 +31,8 @@ Deletion is coarse, so data can outlive its cutoff for a while:
   With rules set, a pass also rewrites segments that hold expired events, without them.
 - **ClickHouse** tables are partitioned by day. Each pass sets the tables' TTL from the policy and drops whole daily partitions past the cutoff.
 
+[Pinned events](/features/pinned-events) are copies kept in the metadata database, so retention never deletes them.
+
 ## Compaction
 
 Embedded storage seals small segments often. In the background, the segments of each finished UTC hour are merged into one, then those of each finished UTC day (`Storage:Compaction:*`, on by default, every 10 minutes). Merging also drops events the policy has already expired. Each merge swaps the files in one catalog step, so searches and paging stay correct while it runs. Compaction pauses while a [migration](/operations/migration) to ClickHouse is copying segments.

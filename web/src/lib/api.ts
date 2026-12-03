@@ -1033,3 +1033,45 @@ export async function deleteChannel(id: number): Promise<void> {
 export async function testChannel(id: number): Promise<{ delivered: boolean; error: string | null }> {
   return (await (await send('POST', `/api/alerts/channels/${id}/test`)).json()) as { delivered: boolean; error: string | null }
 }
+
+/** A pinned event, without its copy (`message` is cut to 500 characters). `pinnedBy` is null when sign-in was off. */
+export type Pin = {
+  eventId: string
+  timestamp: string
+  level: string
+  message: string
+  service: string | null
+  note: string | null
+  pinnedAt: string
+  pinnedBy: string | null
+}
+
+/** Most recently pinned first. */
+export const pinsQuery = queryOptions({
+  queryKey: ['pins'],
+  queryFn: () => getJson<Pin[]>('/api/pins'),
+})
+
+/** The event's pin, or null if it isn't pinned. */
+export const pinQuery = (eventId: string) =>
+  queryOptions({
+    queryKey: ['pins', eventId],
+    queryFn: async (): Promise<Pin | null> => {
+      try {
+        return (await getJson<{ pin: Pin }>(`/api/pins/${encodeURIComponent(eventId)}`)).pin
+      } catch (error) {
+        if (error instanceof NotFoundError) return null
+        throw error
+      }
+    },
+  })
+
+/** Copies a stored event into the pin store. Fails (`ApiError`) if it isn't stored or is already pinned. */
+export async function pinEvent(eventId: string, note: string): Promise<Pin> {
+  return ((await (await send('POST', '/api/pins', { eventId, note })).json()) as { pin: Pin }).pin
+}
+
+/** Deletes the pinned copy; once retention has removed the original, the event is gone. */
+export async function unpinEvent(eventId: string): Promise<void> {
+  await send('DELETE', `/api/pins/${encodeURIComponent(eventId)}`)
+}

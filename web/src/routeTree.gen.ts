@@ -11,16 +11,18 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AlertsRouteImport } from './routes/alerts'
-import { Route as EventsRouteImport } from './routes/events'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as SignalsRouteImport } from './routes/signals'
 import { Route as DashboardsIndexRouteImport } from './routes/dashboards.index'
 import { Route as DashboardsDashboardIdRouteImport } from './routes/dashboards.$dashboardId'
+import { Route as EventsIndexRouteImport } from './routes/events.index'
+import { Route as EventsEventIdRouteImport } from './routes/events.$eventId'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
+import { Route as SettingsPinnedEventsRouteImport } from './routes/settings.pinned-events'
 import { Route as SettingsRedactionRouteImport } from './routes/settings.redaction'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
@@ -36,11 +38,6 @@ const IndexRoute = IndexRouteImport.update({
 const AlertsRoute = AlertsRouteImport.update({
   id: '/alerts',
   path: '/alerts',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const EventsRoute = EventsRouteImport.update({
-  id: '/events',
-  path: '/events',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -73,6 +70,16 @@ const DashboardsDashboardIdRoute = DashboardsDashboardIdRouteImport.update({
   path: '/dashboards/$dashboardId',
   getParentRoute: () => rootRouteImport,
 } as any)
+const EventsIndexRoute = EventsIndexRouteImport.update({
+  id: '/events/',
+  path: '/events/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const EventsEventIdRoute = EventsEventIdRouteImport.update({
+  id: '/events/$eventId',
+  path: '/events/$eventId',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsIndexRoute = SettingsIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -86,6 +93,11 @@ const SettingsApiKeysRoute = SettingsApiKeysRouteImport.update({
 const SettingsAuditLogRoute = SettingsAuditLogRouteImport.update({
   id: '/audit-log',
   path: '/audit-log',
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsPinnedEventsRoute = SettingsPinnedEventsRouteImport.update({
+  id: '/pinned-events',
+  path: '/pinned-events',
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsRedactionRoute = SettingsRedactionRouteImport.update({
@@ -122,39 +134,43 @@ const TracesTraceIdRoute = TracesTraceIdRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
-  '/events': typeof EventsRoute
   '/login': typeof LoginRoute
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
+  '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
+  '/events/': typeof EventsIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/traces/': typeof TracesIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
-  '/events': typeof EventsRoute
   '/login': typeof LoginRoute
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
+  '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards': typeof DashboardsIndexRoute
+  '/events': typeof EventsIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/traces': typeof TracesIndexRoute
 }
@@ -162,20 +178,22 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
-  '/events': typeof EventsRoute
   '/login': typeof LoginRoute
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
+  '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
   '/settings/users': typeof SettingsUsersRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
+  '/events/': typeof EventsIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/traces/': typeof TracesIndexRoute
 }
@@ -184,59 +202,65 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/alerts'
-    | '/events'
     | '/login'
     | '/settings'
     | '/setup'
     | '/signals'
     | '/dashboards/$dashboardId'
+    | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/pinned-events'
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
     | '/traces/$traceId'
     | '/dashboards/'
+    | '/events/'
     | '/settings/'
     | '/traces/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/alerts'
-    | '/events'
     | '/login'
     | '/setup'
     | '/signals'
     | '/dashboards/$dashboardId'
+    | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/pinned-events'
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
     | '/traces/$traceId'
     | '/dashboards'
+    | '/events'
     | '/settings'
     | '/traces'
   id:
     | '__root__'
     | '/'
     | '/alerts'
-    | '/events'
     | '/login'
     | '/settings'
     | '/setup'
     | '/signals'
     | '/dashboards/$dashboardId'
+    | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/pinned-events'
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
     | '/settings/users'
     | '/traces/$traceId'
     | '/dashboards/'
+    | '/events/'
     | '/settings/'
     | '/traces/'
   fileRoutesById: FileRoutesById
@@ -244,14 +268,15 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AlertsRoute: typeof AlertsRoute
-  EventsRoute: typeof EventsRoute
   LoginRoute: typeof LoginRoute
   SettingsRoute: typeof SettingsRouteWithChildren
   SetupRoute: typeof SetupRoute
   SignalsRoute: typeof SignalsRoute
   DashboardsDashboardIdRoute: typeof DashboardsDashboardIdRoute
+  EventsEventIdRoute: typeof EventsEventIdRoute
   TracesTraceIdRoute: typeof TracesTraceIdRoute
   DashboardsIndexRoute: typeof DashboardsIndexRoute
+  EventsIndexRoute: typeof EventsIndexRoute
   TracesIndexRoute: typeof TracesIndexRoute
 }
 
@@ -269,13 +294,6 @@ declare module '@tanstack/react-router' {
       path: '/alerts'
       fullPath: '/alerts'
       preLoaderRoute: typeof AlertsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/events': {
-      id: '/events'
-      path: '/events'
-      fullPath: '/events'
-      preLoaderRoute: typeof EventsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -320,6 +338,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardsDashboardIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/events/': {
+      id: '/events/'
+      path: '/events'
+      fullPath: '/events/'
+      preLoaderRoute: typeof EventsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/events/$eventId': {
+      id: '/events/$eventId'
+      path: '/events/$eventId'
+      fullPath: '/events/$eventId'
+      preLoaderRoute: typeof EventsEventIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings/': {
       id: '/settings/'
       path: '/'
@@ -339,6 +371,13 @@ declare module '@tanstack/react-router' {
       path: '/audit-log'
       fullPath: '/settings/audit-log'
       preLoaderRoute: typeof SettingsAuditLogRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    '/settings/pinned-events': {
+      id: '/settings/pinned-events'
+      path: '/pinned-events'
+      fullPath: '/settings/pinned-events'
+      preLoaderRoute: typeof SettingsPinnedEventsRouteImport
       parentRoute: typeof SettingsRoute
     }
     '/settings/redaction': {
@@ -389,6 +428,7 @@ declare module '@tanstack/react-router' {
 interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsAuditLogRoute: typeof SettingsAuditLogRoute
+  SettingsPinnedEventsRoute: typeof SettingsPinnedEventsRoute
   SettingsRedactionRoute: typeof SettingsRedactionRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
   SettingsStorageRoute: typeof SettingsStorageRoute
@@ -399,6 +439,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsAuditLogRoute: SettingsAuditLogRoute,
+  SettingsPinnedEventsRoute: SettingsPinnedEventsRoute,
   SettingsRedactionRoute: SettingsRedactionRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
   SettingsStorageRoute: SettingsStorageRoute,
@@ -413,14 +454,15 @@ const SettingsRouteWithChildren = SettingsRoute._addFileChildren(
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AlertsRoute: AlertsRoute,
-  EventsRoute: EventsRoute,
   LoginRoute: LoginRoute,
   SettingsRoute: SettingsRouteWithChildren,
   SetupRoute: SetupRoute,
   SignalsRoute: SignalsRoute,
   DashboardsDashboardIdRoute: DashboardsDashboardIdRoute,
+  EventsEventIdRoute: EventsEventIdRoute,
   TracesTraceIdRoute: TracesTraceIdRoute,
   DashboardsIndexRoute: DashboardsIndexRoute,
+  EventsIndexRoute: EventsIndexRoute,
   TracesIndexRoute: TracesIndexRoute,
 }
 export const routeTree = rootRouteImport

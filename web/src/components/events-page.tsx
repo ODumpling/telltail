@@ -37,12 +37,12 @@ const eventExportOptions: ExportOption<EventExportFormat>[] = [
 ]
 
 export function EventsPage() {
-  const { filter = '', signals: signalsParam, event: openId, range: preset, from, to } = useSearch({ from: '/events' })
+  const { filter = '', signals: signalsParam, event: openId, range: preset, from, to } = useSearch({ from: '/events/' })
   const range = useMemo<TimeRange>(
     () => ({ ...(preset && { range: preset }), ...(from && { from }), ...(to && { to }) }),
     [preset, from, to],
   )
-  const navigate = useNavigate({ from: '/events' })
+  const navigate = useNavigate({ from: '/events/' })
   const queryClient = useQueryClient()
   // Selected signals (shared saved filters) AND with the filter, on the server, for searches, aggregates and live.
   const [liveWanted, setLiveWanted] = useState(false)

@@ -202,23 +202,33 @@ public static class EventEndpoints
             : (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] }));
     }
 
-    /// <summary>One event by id, hot or sealed. 400 if the id isn't a UUID, 404 if no such event is stored.</summary>
-    private static async Task<IResult> Get(string id, IEventQuery query, CancellationToken cancellationToken)
+    /// <summary>
+    /// One event by id, hot or sealed, else its pinned copy (<see cref="PinService"/>), so a pinned event's link outlives
+    /// retention. 400 if the id isn't a UUID, 404 if the event is neither stored nor pinned.
+    /// </summary>
+    private static async Task<IResult> Get(string id, IEventQuery query, PinService pins, CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(id, out var guid))
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["id"] = ["An event id is a UUID."] });
         }
 
+        var stored = await FindAsync(query, guid, cancellationToken) ?? await pins.GetEventAsync(guid, cancellationToken);
+        return stored is null ? TypedResults.NotFound() : TypedResults.Ok(stored);
+    }
+
+    /// <summary>The stored event with this id (hot or sealed), or null.</summary>
+    public static async Task<LogEvent?> FindAsync(IEventQuery query, Guid id, CancellationToken cancellationToken)
+    {
         // The same search path as the list, so hot rows and every segment are covered (segment stats prune by id).
         var span = new TextSpan(0, 0);
         var search = new EventSearch
         {
             Limit = 1,
-            Filter = new Comparison(new BuiltInProperty(BuiltIn.Id, span), ComparisonOperator.Equal, new UuidLiteral(guid, span), span),
+            Filter = new Comparison(new BuiltInProperty(BuiltIn.Id, span), ComparisonOperator.Equal, new UuidLiteral(id, span), span),
         };
         var events = await query.SearchAsync(search, cancellationToken);
-        return events.Count == 0 ? TypedResults.NotFound() : TypedResults.Ok(events[0]);
+        return events.Count == 0 ? null : events[0];
     }
 
     public sealed record IngestResult(int Ingested);

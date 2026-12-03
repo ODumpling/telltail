@@ -6,7 +6,7 @@ import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 /** `event` is the id of the event open in the details panel; `signals` the selected signal ids (`1,4`). */
 export type EventsSearch = { filter?: string; signals?: string; event?: string } & TimeRange
 
-export const Route = createFileRoute('/events')({
+export const Route = createFileRoute('/events/')({
   // `?filter=true` / `?filter=123` arrive as primitives (see searchSerialization); String() restores the text.
   // Every key is set, even to undefined: the router passes unvalidated raw values through otherwise.
   validateSearch: (search: Record<string, unknown>): EventsSearch => {

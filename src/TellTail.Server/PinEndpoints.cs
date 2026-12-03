@@ -1,0 +1,125 @@
+using System.Security.Claims;
+using TellTail.Core.Events;
+using TellTail.Data.Audit;
+using TellTail.Data.Pins;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// Pinned events (permalinks): <c>/api/pins</c>. Viewers list and read; Editors pin and unpin. A pin copies the event
+/// into the metadata store, so <c>GET /api/events/{id}</c> keeps returning it after retention deletes the original.
+/// </summary>
+public static class PinEndpoints
+{
+    public static RouteGroupBuilder MapPinEndpoints(this RouteGroupBuilder api)
+    {
+        var pins = api.MapGroup("/pins").RequireAuthorization(UserAuthentication.ViewerPolicy);
+        pins.MapGet("", List).WithName("ListPins");
+        pins.MapGet("/{eventId:guid}", Get).WithName("GetPin");
+
+        var manage = pins.MapGroup("").RequireAuthorization(UserAuthentication.EditorPolicy);
+        manage.MapPost("", Pin).WithName("PinEvent").WithQueryLimits();
+        manage.MapDelete("/{eventId:guid}", Unpin).WithName("UnpinEvent");
+        return api;
+    }
+
+    private static async Task<IResult> List(PinService pins, CancellationToken cancellationToken) =>
+        TypedResults.Ok((await pins.ListAsync(cancellationToken)).Select(ToDto));
+
+    private static async Task<IResult> Get(Guid eventId, PinService pins, CancellationToken cancellationToken) =>
+        await pins.GetAsync(eventId, cancellationToken) is { } pin
+            ? TypedResults.Ok(new PinDetailDto(ToDto(pin), PinService.ReadEvent(pin.Event)))
+            : TypedResults.NotFound();
+
+    /// <summary>
+    /// Copies a stored event into the pin store. 400 on a bad id or note, 404 if the event isn't stored, 409 if it's
+    /// already pinned.
+    /// </summary>
+    private static async Task<IResult> Pin(
+        PinInput request, HttpContext http, IEventQuery query, PinService pins, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (!Guid.TryParse(request.EventId, out var eventId))
+        {
+            errors["eventId"] = ["An event id is a UUID."];
+        }
+
+        var note = PinService.NormalizeNote(request.Note, out var noteError);
+        if (noteError is not null)
+        {
+            errors["note"] = [noteError];
+        }
+
+        if (errors.Count > 0)
+        {
+            return TypedResults.ValidationProblem(errors, title: "Invalid pin");
+        }
+
+        if (await pins.GetAsync(eventId, cancellationToken) is not null)
+        {
+            return AlreadyPinned();
+        }
+
+        var stored = await EventEndpoints.FindAsync(query, eventId, cancellationToken);
+        if (stored is null)
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status404NotFound, title: "This event isn’t stored, so it can’t be pinned. Retention may have removed it.");
+        }
+
+        var pin = await pins.PinAsync(stored, note, Author(http.User), cancellationToken);
+        if (pin is null)
+        {
+            return AlreadyPinned();
+        }
+
+        await audit.RecordAsync(AuditActions.EventPin, Target(pin), pin.Note, cancellationToken: cancellationToken);
+        return TypedResults.Created($"/api/pins/{pin.EventId}", new PinDetailDto(ToDto(pin), stored));
+    }
+
+    private static async Task<IResult> Unpin(Guid eventId, PinService pins, IAuditLog audit, CancellationToken cancellationToken)
+    {
+        var pin = await pins.GetAsync(eventId, cancellationToken);
+        if (pin is null || !await pins.UnpinAsync(eventId, cancellationToken))
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(AuditActions.EventUnpin, Target(pin), cancellationToken: cancellationToken);
+        return TypedResults.NoContent();
+    }
+
+    private static IResult AlreadyPinned() =>
+        TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: "This event is already pinned.");
+
+    /// <summary>The signed-in user (as the audit log names them); nobody when sign-in is off.</summary>
+    private static PinAuthor Author(ClaimsPrincipal user) =>
+        user.GetRole() is not null && user.FindFirstValue(ClaimTypes.NameIdentifier) is { } id
+            ? new PinAuthor(id, user.Identity?.Name)
+            : new PinAuthor(null, null);
+
+    private static AuditTarget Target(PinnedEvent pin) => new(AuditTargets.Event, pin.EventId.ToString(), pin.Summary);
+
+    private static PinDto ToDto(PinnedEvent pin) =>
+        new(pin.EventId, pin.Timestamp, pin.Level, pin.Summary, pin.Service, pin.Note, pin.PinnedAt, pin.PinnedByName);
+
+    /// <param name="EventId">The event's id (a UUID).</param>
+    /// <param name="Note">Optional, up to 2000 characters.</param>
+    public sealed record PinInput(string? EventId, string? Note);
+
+    /// <summary>A pin without its event copy.</summary>
+    /// <param name="Message">The event's message, cut to 500 characters.</param>
+    /// <param name="PinnedBy">The user name at the time; null when sign-in was off.</param>
+    public sealed record PinDto(
+        Guid EventId,
+        DateTimeOffset Timestamp,
+        string Level,
+        string Message,
+        string? Service,
+        string? Note,
+        DateTimeOffset PinnedAt,
+        string? PinnedBy);
+
+    /// <summary>A pin with the pinned copy of its event.</summary>
+    public sealed record PinDetailDto(PinDto Pin, LogEvent Event);
+}
