@@ -19,6 +19,9 @@ public sealed partial class DuckDbEventStore
     public const string SpanSegmentsFolder = "segments/spans";
     private const string TempSuffix = ".tmp";
 
+    // No function defaults (`DEFAULT MAP {}`) in ALTER ... ADD COLUMN: DuckDB can't replay one from the WAL
+    // ("GetDefaultDatabase with no default database set"), so a process killed before its first checkpoint
+    // never opened again. Backfill with UPDATE instead.
     private const string CatalogSchema =
         """
         CREATE TABLE IF NOT EXISTS segments (
@@ -32,7 +35,8 @@ public sealed partial class DuckDbEventStore
             levels    VARCHAR[] NOT NULL,
             sealed_at TIMESTAMPTZ NOT NULL
         );
-        ALTER TABLE segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR) DEFAULT MAP {};
+        ALTER TABLE segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR);
+        UPDATE segments SET shredded = MAP {} WHERE shredded IS NULL;
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS bloom VARCHAR;
         CREATE TABLE IF NOT EXISTS span_segments (
             id        UUID PRIMARY KEY,
@@ -45,7 +49,8 @@ public sealed partial class DuckDbEventStore
             levels    VARCHAR[] NOT NULL,
             sealed_at TIMESTAMPTZ NOT NULL
         );
-        ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR) DEFAULT MAP {};
+        ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR);
+        UPDATE span_segments SET shredded = MAP {} WHERE shredded IS NULL;
         ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS bloom VARCHAR;
         """;
 

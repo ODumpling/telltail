@@ -132,6 +132,31 @@ public sealed class SegmentTests : IDisposable
     }
 
     [Fact]
+    public async Task A_process_killed_before_its_first_checkpoint_reopens_from_the_wal()
+    {
+        var events = Enumerable.Range(0, 3).Select(i => Event(T0.AddSeconds(i))).ToList();
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync(events, Ct);
+
+            // Same connection string, same DuckDB instance: closing now leaves the schema and events only in the WAL,
+            // which is what a SIGKILL (`docker rm -f`) leaves behind.
+            var path = Path.Combine(_dataPath, DuckDbEventStore.FileName);
+            await using var duck = new DuckDBConnection(new DuckDBConnectionStringBuilder { DataSource = path }.ConnectionString);
+            await duck.OpenAsync(Ct);
+            await using var pragma = duck.CreateCommand();
+            pragma.CommandText = "PRAGMA disable_checkpoint_on_shutdown";
+            await pragma.ExecuteNonQueryAsync(Ct);
+        }
+        Assert.True(new FileInfo(Path.Combine(_dataPath, DuckDbEventStore.FileName + ".wal")).Length > 0);
+
+        using var reopened = DuckDbEventStore.Open(_dataPath);
+
+        Assert.Equal(3, reopened.HotRowCount);
+        Assert.Equal(events.AsEnumerable().Reverse(), await SearchAll(reopened), EventComparer.Instance);
+    }
+
+    [Fact]
     public async Task Files_from_a_seal_killed_before_commit_are_discarded_on_open_without_losing_or_duplicating_events()
     {
         var events = Enumerable.Range(0, 5).Select(i => Event(T0.AddSeconds(i), $"svc-{i % 2}")).ToList();
