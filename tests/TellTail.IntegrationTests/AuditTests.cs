@@ -48,6 +48,7 @@ public sealed class AuditTests : IAsyncDisposable
         var keyId = 0;
         var token = "";
         var alertId = 0;
+        var dashboardId = 0;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
         const string NewPassword = "the reset password value";
 
@@ -86,6 +87,14 @@ public sealed class AuditTests : IAsyncDisposable
             ("MuteAlert", AuditActions.AlertMute, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}/muted", new { muted = true }, Ct)),
             ("TestAlert", AuditActions.AlertTest, () => admin.PostAsync($"/api/alerts/{alertId}/test", null, Ct)),
             ("DeleteAlert", AuditActions.AlertDelete, () => admin.DeleteAsync($"/api/alerts/{alertId}", Ct)),
+            ("CreateDashboard", AuditActions.DashboardCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/dashboards", Dashboard("Ops"), Ct);
+                dashboardId = (await response.Content.ReadFromJsonAsync<DashboardEndpoints.DashboardDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateDashboard", AuditActions.DashboardUpdate, () => admin.PutAsJsonAsync($"/api/dashboards/{dashboardId}", Dashboard("Ops v2"), Ct)),
+            ("DeleteDashboard", AuditActions.DashboardDelete, () => admin.DeleteAsync($"/api/dashboards/{dashboardId}", Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
 
@@ -109,6 +118,8 @@ public sealed class AuditTests : IAsyncDisposable
         var adminUser = await db.Users.AsNoTracking().SingleAsync(Ct);
         var key = await db.ApiKeys.AsNoTracking().SingleAsync(Ct);
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Changed webhook URL, webhook secret" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "1 panel" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         string[] secrets = [Password, NewPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
@@ -293,6 +304,13 @@ public sealed class AuditTests : IAsyncDisposable
         suppressFor = "5m",
         webhookUrl,
         webhookSecret,
+    };
+
+    private static object Dashboard(string title) => new
+    {
+        title,
+        timeRange = "1h",
+        panels = new[] { new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 } },
     };
 
     private HttpClient Browser()

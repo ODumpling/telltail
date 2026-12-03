@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore.ChangeTracking;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
+using TellTail.Data.Dashboards;
 using TellTail.Data.Retention;
 using TellTail.Data.Users;
 
@@ -27,6 +28,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<AlertHistoryEntry> AlertHistory => Set<AlertHistoryEntry>();
 
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
+
+    public DbSet<Dashboard> Dashboards => Set<Dashboard>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -55,6 +58,16 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         history.Property(h => h.Delivery).HasConversion<string>().HasMaxLength(16);
         history.HasIndex(h => new { h.RuleId, h.Id });
         history.HasOne<AlertRule>().WithMany().HasForeignKey(h => h.RuleId).OnDelete(DeleteBehavior.Cascade);
+
+        var dashboard = modelBuilder.Entity<Dashboard>();
+        dashboard.Property(d => d.Title).HasMaxLength(Dashboard.MaxTitleLength);
+        dashboard.Property(d => d.TimeRange).HasMaxLength(16);
+        dashboard.Property(d => d.RefreshInterval).HasMaxLength(16);
+        dashboard.OwnsMany(d => d.Panels, panel =>
+        {
+            panel.ToJson();
+            panel.Property(p => p.Visualization).HasConversion<string>();
+        });
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

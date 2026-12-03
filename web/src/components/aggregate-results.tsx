@@ -37,13 +37,20 @@ export function AggregateResults({ result }: { result: AggregateQueryResult }) {
   )
 }
 
-const chartHeight = 320
-
 /**
  * uPlot line chart; colors come from the `--series-n` CSS variables, the hover legend shows each value. Points show
  * when sparse (uPlot's default) and always for isolated values, so a series with a single value is visible.
+ * `height` is the plot area's, without the legend.
  */
-function TimeSeriesChart({ data }: { data: TimeSeries }) {
+export function TimeSeriesChart({
+  data,
+  height = 320,
+  label = 'Time-series chart of the query result',
+}: {
+  data: TimeSeries
+  height?: number
+  label?: string
+}) {
   const ref = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -55,7 +62,7 @@ function TimeSeriesChart({ data }: { data: TimeSeries }) {
     const axis: uPlot.Axis = { stroke: ink, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1 } }
     const options: uPlot.Options = {
       width: element.clientWidth,
-      height: chartHeight,
+      height,
       scales: { x: { time: true } },
       axes: [axis, { ...axis, size: 60 }],
       cursor: { points: { size: 8 } },
@@ -80,7 +87,7 @@ function TimeSeriesChart({ data }: { data: TimeSeries }) {
       if (disposed) return
       plot = new UPlot(options, values, element)
       if (typeof ResizeObserver === 'undefined') return
-      resize = new ResizeObserver(() => plot?.setSize({ width: element.clientWidth, height: chartHeight }))
+      resize = new ResizeObserver(() => plot?.setSize({ width: element.clientWidth, height }))
       resize.observe(element)
     })
     return () => {
@@ -88,16 +95,16 @@ function TimeSeriesChart({ data }: { data: TimeSeries }) {
       resize?.disconnect()
       plot?.destroy()
     }
-  }, [data])
+  }, [data, height])
 
-  return <div ref={ref} role="img" aria-label="Time-series chart of the query result" className="w-full text-xs text-muted-foreground" />
+  return <div ref={ref} role="img" aria-label={label} className="w-full text-xs text-muted-foreground" />
 }
 
-function ResultTable({ result }: { result: AggregateQueryResult }) {
+export function ResultTable({ result, label = 'Query result' }: { result: AggregateQueryResult; label?: string }) {
   if (result.rows.length === 0) return <p className="text-sm text-muted-foreground">No groups matched.</p>
   return (
     <div className="min-h-0 flex-1 overflow-auto rounded-md border">
-      <Table aria-label="Query result">
+      <Table aria-label={label}>
         <TableHeader>
           <TableRow>
             {result.columns.map((c) => (
