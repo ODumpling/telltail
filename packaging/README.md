@@ -77,6 +77,16 @@ sudo -u telltail env Storage__DataPath=/var/lib/telltail Metadata__ConnectionStr
 
 (`--connection '<connection string>'` works too, but puts the password in your shell history.) Then set both settings above and start the service.
 
+## Moving events to ClickHouse
+
+Copies events and spans from the data folder into an empty ClickHouse database, then switches the server to it. Start it while the service runs (it copies the sealed segments; from then on the service writes new events and spans to both stores):
+
+```sh
+sudo -u telltail env Storage__DataPath=/var/lib/telltail Storage__ClickHouse__ConnectionString='Host=ch;Port=8123;Database=telltail;Username=...;Password=...' /opt/telltail/TellTail.Server migrate events --to clickhouse
+```
+
+Then stop the service and run the same command with `--cutover`: it copies the rest, compares row counts per segment and per day, and only if they match switches the service to ClickHouse (recorded in `migration/clickhouse.json` in the data folder; an explicit `Storage__Provider` still wins). Start the service. Both steps can be interrupted and rerun; nothing is copied twice. The embedded data (`hot.duckdb`, `segments/`) stays untouched; delete it once you no longer need it. With the service already stopped, `--cutover` alone does everything.
+
 ## Scaled mode (several nodes)
 
 For more than one node: events in ClickHouse, metadata in PostgreSQL, Redis between nodes, a load balancer in front. [`scaled/compose.yaml`](scaled/compose.yaml) runs all of it (3 nodes by default; `TELLTAIL_NODES`, `TELLTAIL_PORT`, `TELLTAIL_OTLP_GRPC_PORT`; set `POSTGRES_PASSWORD` and `CLICKHOUSE_PASSWORD`):

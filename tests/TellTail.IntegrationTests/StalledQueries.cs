@@ -1,6 +1,8 @@
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
 using TellTail.Core.Traces;
+using TellTail.Storage.ClickHouse;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
@@ -23,8 +25,12 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEv
     /// </summary>
     public static void Register(IServiceCollection services)
     {
-        services.AddSingleton(sp => new StalledQueries(
-            (IEventQuery)sp.GetRequiredService<IEventStore>(), (ITraceQuery)sp.GetRequiredService<ISpanStore>()));
+        services.AddSingleton(sp =>
+        {
+            // The query side of the configured store (the embedded store's writes go through DualWriteStore).
+            var store = (object?)sp.GetService<DuckDbEventStore>() ?? sp.GetRequiredService<ClickHouseEventStore>();
+            return new StalledQueries((IEventQuery)store, (ITraceQuery)store);
+        });
         services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<StalledQueries>());
         services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<StalledQueries>());
     }

@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+    <InternalsVisibleTo Include="TellTail.Migration" />
   </ItemGroup>
 
   <ItemGroup>

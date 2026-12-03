@@ -57,18 +57,27 @@ public sealed class CommittedEvents : ICommittedEventsListener
 /// <summary>A server on its own store, with a signed-in admin client and the events committed to it.</summary>
 public sealed class Dataset(TellTailFactory server, CommittedEvents committed)
 {
-    public TellTailFactory Server => server;
+    private HttpClient? _client;
 
-    public HttpClient Client { get; } = server.CreateAuthenticatedClient();
+    public TellTailFactory Server { get; private set; } = server;
 
-    public IEventStore Store => server.Services.GetRequiredService<IEventStore>();
+    public HttpClient Client => _client ??= Server.CreateAuthenticatedClient();
 
-    public IEventQuery Query => server.Services.GetRequiredService<IEventQuery>();
+    public IEventStore Store => Server.Services.GetRequiredService<IEventStore>();
 
-    public ITraceQuery Traces => server.Services.GetRequiredService<ITraceQuery>();
+    public IEventQuery Query => Server.Services.GetRequiredService<IEventQuery>();
+
+    public ITraceQuery Traces => Server.Services.GetRequiredService<ITraceQuery>();
 
     /// <summary>Every event written so far, as committed (before the store saw it).</summary>
     public CommittedEvents Committed => committed;
+
+    /// <summary>Continues on <paramref name="next"/> (e.g. the same data folder after a migration).</summary>
+    public void MoveTo(TellTailFactory next)
+    {
+        Server = next;
+        _client = null;
+    }
 
     /// <summary>Posts to the ingest API and waits until the listeners have seen the events (they run after the response).</summary>
     public async Task PostAsync(string json)
@@ -171,7 +180,7 @@ public abstract class StorageBackend : IAsyncLifetime
             }
         }
 
-        await FinishAsync(dataset.Server);
+        await FinishAsync(dataset);
     }
 
     protected abstract TellTailFactory CreateServer(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection> services);
@@ -183,8 +192,15 @@ public abstract class StorageBackend : IAsyncLifetime
         return server;
     }
 
+    /// <summary>Disposes <paramref name="server"/> now.</summary>
+    protected async Task StopAsync(TellTailFactory server)
+    {
+        _servers.Remove(server);
+        await server.DisposeAsync();
+    }
+
     /// <summary>Called after the last batch.</summary>
-    protected virtual Task FinishAsync(TellTailFactory server) => Task.CompletedTask;
+    protected virtual Task FinishAsync(Dataset dataset) => Task.CompletedTask;
 }
 
 /// <summary>Embedded DuckDB: every batch but the last sealed into its own Parquet segment, the last one hot.</summary>
@@ -204,7 +220,7 @@ public class EmbeddedBackend : StorageBackend
 /// <summary>Embedded DuckDB with every batch sealed: reads come from segments only.</summary>
 public sealed class SealedEmbeddedBackend : EmbeddedBackend
 {
-    protected override Task FinishAsync(TellTailFactory server) => CheckpointAsync(server);
+    protected override Task FinishAsync(Dataset dataset) => CheckpointAsync(dataset.Server);
 }
 
 /// <summary>

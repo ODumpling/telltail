@@ -43,3 +43,6 @@ public sealed class SealedEmbeddedConformanceTests(SealedEmbeddedBackend backend
 
 /// <summary>ClickHouse (Testcontainers).</summary>
 public sealed class ClickHouseConformanceTests(ClickHouseBackend backend) : StorageConformanceTests<ClickHouseBackend>(backend);
+
+/// <summary>Written embedded, then migrated to ClickHouse (Testcontainers).</summary>
+public sealed class MigratedConformanceTests(MigratedBackend backend) : StorageConformanceTests<MigratedBackend>(backend);
