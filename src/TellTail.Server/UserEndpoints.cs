@@ -54,7 +54,8 @@ public static class UserEndpoints
     {
         var users = await db.Users.AsNoTracking().OrderBy(u => u.NormalizedUserName).ToListAsync(cancellationToken);
         var roles = await RolesByUserAsync(db, cancellationToken);
-        return TypedResults.Ok(users.Select(u => ToDto(u, roles.GetValueOrDefault(u.Id))));
+        var sso = (await db.UserLogins.AsNoTracking().Select(l => l.UserId).ToListAsync(cancellationToken)).ToHashSet();
+        return TypedResults.Ok(users.Select(u => ToDto(u, roles.GetValueOrDefault(u.Id), sso.Contains(u.Id))));
     }
 
     private static async Task<IResult> Create(
@@ -119,13 +120,14 @@ public static class UserEndpoints
                 return TypedResults.NotFound();
             }
 
+            var sso = await db.UserLogins.AnyAsync(l => l.UserId == user.Id, cancellationToken);
             var currentRoles = await users.GetRolesAsync(user);
             var currentRole = Role.All.FirstOrDefault(currentRoles.Contains);
             newRole ??= currentRole;
             var disabled = request.Disabled ?? user.Disabled;
             if (newRole == currentRole && disabled == user.Disabled)
             {
-                return TypedResults.Ok(ToDto(user, currentRole));
+                return TypedResults.Ok(ToDto(user, currentRole, sso));
             }
 
             if (id == users.GetUserId(http.User))
@@ -166,7 +168,7 @@ public static class UserEndpoints
             }
 
             await transaction.CommitAsync(cancellationToken);
-            return TypedResults.Ok(ToDto(user, newRole));
+            return TypedResults.Ok(ToDto(user, newRole, sso));
         }
         finally
         {
@@ -299,7 +301,7 @@ public static class UserEndpoints
     }
 
     /// <summary>True when <paramref name="user"/> is the only enabled Admin.</summary>
-    private static async Task<bool> RemovesLastAdminAsync(MetadataDbContext db, TellTailUser user, string? role, CancellationToken cancellationToken)
+    internal static async Task<bool> RemovesLastAdminAsync(MetadataDbContext db, TellTailUser user, string? role, CancellationToken cancellationToken)
     {
         if (role != Role.Admin || user.Disabled)
         {
@@ -322,7 +324,7 @@ public static class UserEndpoints
             .ToDictionary(g => g.Key, g => Role.All.First(r => g.Any(a => a.Role == r)));
     }
 
-    private static UserSummary ToDto(TellTailUser user, string? role) => new(user.Id, user.UserName!, role, user.Disabled);
+    private static UserSummary ToDto(TellTailUser user, string? role, bool sso = false) => new(user.Id, user.UserName!, role, user.Disabled, sso);
 
     private static IResult InvalidRole() =>
         TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["role"] = [$"Expected one of {string.Join(", ", Role.All)}."] });
@@ -334,7 +336,8 @@ public static class UserEndpoints
             .GroupBy(e => e.Code.StartsWith("Password", StringComparison.Ordinal) ? "password" : "userName")
             .ToDictionary(g => g.Key, g => g.Select(e => e.Description).ToArray()));
 
-    public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled);
+    /// <summary><see cref="Sso"/>: the user signs in through the OIDC provider (has an external login).</summary>
+    public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled, bool Sso);
 
     public sealed record CreateUserRequest(string? UserName, string? Password, string? Role);
 

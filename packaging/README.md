@@ -43,3 +43,20 @@ curl http://localhost:5341/health/ready
 ```
 
 Then open http://localhost:5341 and create the admin account. Setup runs only once, on first visit.
+
+## Single sign-on (OIDC)
+
+Optional. Register TellTail at your provider (Keycloak, Entra ID, Okta, Google, ...) as a confidential web client using the authorization code flow, with redirect URI `https://<your-host>/api/auth/oidc/callback`, then set (env vars shown; `appsettings.json` keys `Auth:Oidc:*` work too; keep the secret out of files you share):
+
+| Setting | Meaning |
+| --- | --- |
+| `Auth__Oidc__Authority` | Issuer URL, e.g. `https://login.example.com/realms/acme`. Setting it turns OIDC on |
+| `Auth__Oidc__ClientId`, `Auth__Oidc__ClientSecret` | Client credentials |
+| `Auth__Oidc__DisplayName` | Login button text: "Sign in with …" |
+| `Auth__Oidc__AutoProvision` | `true` creates unknown users on first sign-in (default `false`: only existing or linked users sign in) |
+| `Auth__Oidc__DefaultRole` | Role for new users, and for mapped users whose claim matches nothing: `Viewer` (default), `Editor` or `Admin` |
+| `Auth__Oidc__RoleClaim` | ID token claim with groups/roles (default `groups`) |
+| `Auth__Oidc__Roles__Admin__0` (`Editor`, `Viewer`; `__1`, ...) | Claim values granting that role. When set, the provider owns the role of users who sign in with it: each sign-in applies the highest match, else `DefaultRole` (the last enabled Admin is never demoted) |
+| `Auth__Oidc__Scope` | Default `openid profile email` |
+
+A first OIDC sign-in whose **verified** email equals a local user's email or user name signs in as that user (create `alice@example.com` in Settings › Users to pre-assign a role). Password sign-in keeps working. Finish setup (the first admin) before using OIDC. Behind a TLS-terminating proxy set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` so the redirect URI uses `https`.

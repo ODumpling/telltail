@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -20,21 +21,37 @@ public static class AuthEndpoints
         auth.MapPost("/setup", Setup).WithName("Setup").RequireRateLimiting(UserAuthentication.LoginRateLimit);
         auth.MapPost("/login", Login).WithName("Login").RequireRateLimiting(UserAuthentication.LoginRateLimit);
         auth.MapPost("/logout", Logout).WithName("Logout");
+        if (app.ServiceProvider.GetRequiredService<IOptions<OidcOptions>>().Value.Enabled)
+        {
+            auth.MapGet("/oidc/login", OidcLogin).WithName("OidcLogin");
+        }
+
         return app;
     }
 
     private static async Task<IResult> GetState(
-        HttpContext http, UserManager<TellTailUser> users, IOptions<AuthOptions> options, CancellationToken cancellationToken)
+        HttpContext http,
+        UserManager<TellTailUser> users,
+        IOptions<AuthOptions> options,
+        IOptions<OidcOptions> oidc,
+        CancellationToken cancellationToken)
     {
         if (!options.Value.Enabled)
         {
-            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null));
+            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null));
         }
 
         var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name, http.User.GetRole()) : null;
         var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
-        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn));
+        var provider = oidc.Value.Enabled ? new OidcProvider(oidc.Value.DisplayName) : null;
+        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider));
     }
+
+    /// <summary>Starts OIDC sign-in; the provider redirects back to the callback, which signs in and goes to <paramref name="redirect"/>.</summary>
+    private static IResult OidcLogin(string? redirect) =>
+        TypedResults.Challenge(
+            new AuthenticationProperties { RedirectUri = OidcAuthentication.SafeRedirect(redirect) },
+            [OidcAuthentication.Scheme]);
 
     private static async Task<IResult> Setup(
         Credentials request,
@@ -96,5 +113,8 @@ public static class AuthEndpoints
     /// <summary>The signed-in user; <see cref="Role"/> is one of <see cref="Data.Users.Role.All"/>.</summary>
     public sealed record UserDto(string UserName, string? Role);
 
-    public sealed record AuthState(bool Enabled, bool SetupRequired, UserDto? User);
+    /// <summary><see cref="Oidc"/> is set when OIDC sign-in is configured.</summary>
+    public sealed record AuthState(bool Enabled, bool SetupRequired, UserDto? User, OidcProvider? Oidc);
+
+    public sealed record OidcProvider(string DisplayName);
 }

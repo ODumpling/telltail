@@ -137,6 +137,34 @@ describe('Login', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/login'))
   })
 
+  it('offers single sign-on when configured, keeping the way back', async () => {
+    stubApi(() => ({ ...signedOut, oidc: { displayName: 'Acme SSO' } }))
+
+    renderApp('/events?filter=Level')
+
+    const link = await screen.findByRole('link', { name: 'Sign in with Acme SSO' })
+    expect(link).toHaveAttribute('href', `/api/auth/oidc/login?redirect=${encodeURIComponent('/events?filter=Level')}`)
+    expect(screen.getByRole('form', { name: 'Sign in' })).toBeInTheDocument()
+  })
+
+  it('has no single sign-on button when it is not configured', async () => {
+    stubApi(() => signedOut)
+
+    renderApp('/login')
+
+    expect(await screen.findByRole('form', { name: 'Sign in' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /Sign in with/ })).not.toBeInTheDocument()
+  })
+
+  it('explains a refused single sign-on', async () => {
+    stubApi(() => ({ ...signedOut, oidc: { displayName: 'Acme SSO' } }))
+
+    renderApp('/login?error=denied')
+
+    const form = await screen.findByRole('form', { name: 'Sign in' })
+    expect(within(form).getByRole('alert')).toHaveTextContent('Your account can’t sign in to TellTail. Ask an admin for access.')
+  })
+
   it('skips setup and login when sign-in is disabled', async () => {
     stubApi(() => ({ enabled: false, setupRequired: false, user: null }))
 

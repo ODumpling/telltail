@@ -34,8 +34,21 @@ export const roles: readonly Role[] = ['Admin', 'Editor', 'Viewer']
 
 export type AuthUser = { userName: string; role: Role | null }
 
-/** `enabled: false` means sign-in is turned off (local dev): no setup, no login. */
-export type AuthState = { enabled: boolean; setupRequired: boolean; user: AuthUser | null }
+/**
+ * `enabled: false` means sign-in is turned off (local dev): no setup, no login. `oidc` is set when single sign-on is
+ * configured.
+ */
+export type AuthState = {
+  enabled: boolean
+  setupRequired: boolean
+  user: AuthUser | null
+  oidc?: { displayName: string } | null
+}
+
+/** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
+export function oidcLoginHref(redirect?: string): string {
+  return `/api/auth/oidc/login?redirect=${encodeURIComponent(redirect ?? '/events')}`
+}
 
 export const authStateQuery = queryOptions({
   queryKey: ['auth'],
@@ -364,7 +377,8 @@ export async function runRetention(): Promise<RetentionRun> {
   return (await (await send('POST', '/api/retention/run')).json()) as RetentionRun
 }
 
-export type User = { id: string; userName: string; role: Role | null; disabled: boolean }
+/** `sso`: signs in through the single sign-on provider. */
+export type User = { id: string; userName: string; role: Role | null; disabled: boolean; sso?: boolean }
 
 export const usersQuery = queryOptions({
   queryKey: ['users'],

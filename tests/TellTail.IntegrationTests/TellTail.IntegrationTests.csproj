@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.15" />
+    <PackageReference Include="Testcontainers.Keycloak" Version="4.17.0" />
     <PackageReference Include="xunit.v3" Version="4.0.3" />
   </ItemGroup>
 
@@ -17,6 +18,7 @@
   <ItemGroup>
     <!-- Shared with the web tests: click-to-filter TQL generated there must parse and match here. -->
     <None Include="..\..\web\src\lib\property-filter.cases.json" Link="fixtures\property-filters.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="telltail-realm.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

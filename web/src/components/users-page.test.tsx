@@ -43,7 +43,7 @@ describe('Settings > Users', () => {
   it('lists users; your own row has no role, disable or delete controls', async () => {
     stubApi('Admin', {
       'GET /api/users': () =>
-        Response.json([user({}), user({ id: 'u2', userName: 'bob', role: 'Editor', disabled: true })]),
+        Response.json([user({}), user({ id: 'u2', userName: 'bob', role: 'Editor', disabled: true, sso: true })]),
     })
 
     renderApp('/settings/users')
@@ -56,6 +56,8 @@ describe('Settings > Users', () => {
     expect(within(rows[1]).getByRole('button', { name: 'Reset password for admin' })).toBeInTheDocument()
     expect(within(rows[2]).getByRole('combobox', { name: 'Role for bob' })).toHaveValue('Editor')
     expect(within(rows[2]).getByText('Disabled')).toBeInTheDocument()
+    expect(within(rows[2]).getByText('SSO')).toBeInTheDocument()
+    expect(within(rows[1]).queryByText('SSO')).not.toBeInTheDocument()
     expect(within(rows[2]).getByRole('button', { name: 'Enable bob' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Users' })).toHaveAttribute('aria-current', 'page')
   })

@@ -1,10 +1,10 @@
 import { useId, useState, type FormEvent, type ReactNode } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { AuthError, authStateQuery, login, setup, type AuthUser, type Credentials } from '@/lib/api'
+import { AuthError, authStateQuery, login, oidcLoginHref, setup, type AuthUser, type Credentials } from '@/lib/api'
 
 const minPasswordLength = 12
 
@@ -19,18 +19,39 @@ function useSignedIn(redirect?: string) {
   }
 }
 
+const ssoErrors = {
+  denied: 'Your account can’t sign in to TellTail. Ask an admin for access.',
+  failed: 'Single sign-on didn’t complete. Try again.',
+}
+
 export function LoginPage() {
-  const { redirect } = useSearch({ from: '/login' })
+  const { redirect, error: ssoError } = useSearch({ from: '/login' })
+  const { data: auth } = useQuery(authStateQuery)
   const onSignedIn = useSignedIn(redirect)
   const mutation = useMutation({ mutationFn: login, onSuccess: onSignedIn })
+  const formError =
+    mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null
 
   return (
     <AuthCard title="Sign in" description="Sign in to TellTail.">
+      {auth?.oidc && (
+        <>
+          <Button asChild variant="outline">
+            <a href={oidcLoginHref(redirect)}>Sign in with {auth.oidc.displayName}</a>
+          </Button>
+          <div className="flex items-center gap-3 text-xs text-muted-foreground">
+            <span className="h-px flex-1 bg-border" />
+            or use your TellTail password
+            <span className="h-px flex-1 bg-border" />
+          </div>
+        </>
+      )}
       <CredentialsForm
         label="Sign in"
         submitLabel="Sign in"
+        autoFocus={!auth?.oidc}
         pending={mutation.isPending}
-        error={mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null}
+        error={formError ?? (ssoError ? ssoErrors[ssoError] : null)}
         onSubmit={(credentials) => mutation.mutate(credentials)}
       />
     </AuthCard>
@@ -87,6 +108,7 @@ function CredentialsForm({
   label,
   submitLabel,
   confirmPassword = false,
+  autoFocus = true,
   pending,
   error,
   onSubmit,
@@ -94,6 +116,7 @@ function CredentialsForm({
   label: string
   submitLabel: string
   confirmPassword?: boolean
+  autoFocus?: boolean
   pending: boolean
   error: string | null
   onSubmit: (credentials: Credentials) => void
@@ -124,7 +147,7 @@ function CredentialsForm({
         <Input
           id={`${id}-user`}
           autoComplete="username"
-          autoFocus
+          autoFocus={autoFocus}
           required
           value={userName}
           onChange={(e) => setUserName(e.target.value)}
