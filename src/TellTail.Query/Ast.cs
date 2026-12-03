@@ -41,10 +41,40 @@ public sealed record NotPredicate(Predicate Operand, TextSpan Span) : Predicate(
 /// <c>Elapsed</c> values and <c>Elapsed = '500'</c> only string ones. Numbers compare as 64-bit floating point,
 /// so integers beyond 2^53 are approximate. <c>!=</c> is exactly <c>not (... = ...)</c>,
 /// so it also matches events without the property. <c>= null</c> matches a missing or null property.
+/// <c>@Level</c> orders by severity (Verbose &lt; Debug &lt; Information &lt; Warning &lt; Error &lt; Fatal), so
+/// <c>@Level &gt;= 'Warning'</c> is warnings and worse. The value must be one of those names; a stored level outside
+/// that scale never satisfies an ordering.
 /// </remarks>
 public sealed record Comparison(Property Property, ComparisonOperator Operator, Literal Value, TextSpan Span) : Predicate(Span)
 {
     public override string ToString() => $"({Property} {Operator.Symbol()} {Value})";
+}
+
+/// <summary>
+/// <c>property like 'pattern'</c> or <c>property ci_contains 'text'</c>: text matching on a text built-in or a
+/// string attribute (false for a missing or non-string value, like <see cref="Comparison"/>).
+/// Bare quoted text (<c>'timeout'</c>) is parsed as <c>@Message ci_contains 'timeout'</c>.
+/// </summary>
+/// <remarks>
+/// <c>like</c> is case-sensitive and matches the whole value; in its pattern <c>%</c> matches any run of
+/// characters (including none) and every other character, <c>_</c> and <c>\</c> included, matches itself.
+/// <c>ci_contains</c> is a case-insensitive substring match with no wildcards.
+/// </remarks>
+public sealed record TextMatch(Property Property, TextMatchOperator Operator, StringLiteral Pattern, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => $"({Property} {(Operator == TextMatchOperator.Like ? "like" : "ci_contains")} {Pattern})";
+}
+
+public enum TextMatchOperator
+{
+    Like,
+    CiContains,
+}
+
+/// <summary><c>has(property)</c>: the property is present and not null; exactly <c>property != null</c>.</summary>
+public sealed record HasPredicate(Property Property, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() => $"has({Property})";
 }
 
 public enum ComparisonOperator
@@ -100,14 +130,55 @@ public sealed record AttributeProperty(IReadOnlyList<string> Path, TextSpan Span
     public override string ToString() => string.Join('.', Path);
 }
 
-/// <summary>Built-in event fields, mapped to columns rather than attributes.</summary>
+/// <summary>Built-in event fields, mapped to columns rather than attributes. Names are case-insensitive in queries.</summary>
 public enum BuiltIn
 {
+    /// <summary>Canonical level name (text; ordering compares severity).</summary>
     Level,
+
+    /// <summary>Rendered message (text).</summary>
     Message,
+
+    /// <summary>Message template before rendering (text).</summary>
+    MessageTemplate,
+
+    /// <summary>When the event happened; compared with an ISO 8601 date/time string.</summary>
     Timestamp,
+
+    /// <summary>Exception text (text, may be missing).</summary>
     Exception,
+
+    /// <summary>Trace id (text, may be missing).</summary>
     TraceId,
+
+    /// <summary>Span id (text, may be missing).</summary>
+    SpanId,
+
+    /// <summary>Emitting service (text, may be missing).</summary>
+    Service,
+
+    /// <summary>Deployment environment (text, may be missing).</summary>
+    Environment,
+
+    /// <summary>Event type: the 32-bit hash of the message template, compared with a number.</summary>
+    EventType,
+
+    /// <summary>Event id: a UUID, compared with a UUID string.</summary>
+    Id,
+}
+
+public static class BuiltInExtensions
+{
+    /// <summary>Canonical level names, lowest severity first; ordering comparisons on <c>@Level</c> follow this order.</summary>
+    public static IReadOnlyList<string> LevelsBySeverity => Levels;
+
+    private static readonly string[] Levels = ["Verbose", "Debug", "Information", "Warning", "Error", "Fatal"];
+
+    /// <summary>Position of a canonical level name in <see cref="LevelsBySeverity"/> (Verbose = 0); -1 for any other value.</summary>
+    public static int Severity(string level) => Array.IndexOf(Levels, level);
+
+    /// <summary>Whether the built-in holds text, so <c>like</c> and <c>ci_contains</c> apply to it.</summary>
+    public static bool IsText(this BuiltIn field) => field is not (BuiltIn.Timestamp or BuiltIn.EventType or BuiltIn.Id);
 }
 
 public abstract record Literal(TextSpan Span) : Operand(Span);
@@ -130,6 +201,12 @@ public sealed record BooleanLiteral(bool Value, TextSpan Span) : Literal(Span)
 public sealed record NullLiteral(TextSpan Span) : Literal(Span)
 {
     public override string ToString() => "null";
+}
+
+/// <summary>A string literal compared with <c>@Id</c>, parsed as a UUID.</summary>
+public sealed record UuidLiteral(Guid Value, TextSpan Span) : Literal(Span)
+{
+    public override string ToString() => $"'{Value:D}'";
 }
 
 /// <summary>A string literal compared with <c>@Timestamp</c>, parsed as an ISO 8601 date/time (UTC unless it has an offset).</summary>

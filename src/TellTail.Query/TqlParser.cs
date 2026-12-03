@@ -5,7 +5,9 @@ namespace TellTail.Query;
 
 /// <summary>
 /// Parses TQL filters into a typed <see cref="Predicate"/> tree (Pratt parser). Precedence, loosest first:
-/// <c>or</c>, <c>and</c>, prefix <c>not</c>, comparisons (<c>= != &lt;&gt; &lt; &lt;= &gt; &gt;=</c>, not chainable).
+/// <c>or</c>, <c>and</c>, prefix <c>not</c>, comparisons (<c>= != &lt;&gt; &lt; &lt;= &gt; &gt;= like ci_contains</c>,
+/// not chainable). Strings are single- or double-quoted. A string standing alone as a condition is a message search
+/// (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
 /// </summary>
 public static partial class TqlParser
 {
@@ -62,7 +64,7 @@ public static partial class TqlParser
         private TqlNode ParseExpression(int minPrecedence)
         {
             var left = ParsePrefix();
-            while (InfixPrecedence(_current.Kind) is var precedence && precedence > minPrecedence)
+            while (InfixPrecedence(_current) is var precedence && precedence > minPrecedence)
             {
                 var op = Advance();
                 if (precedence == ComparisonPrecedence)
@@ -72,7 +74,10 @@ public static partial class TqlParser
                         throw new TqlException("Comparisons can't be chained; join them with and/or.", op.Span);
                     }
 
-                    left = BindComparison(left, op, ParseExpression(precedence));
+                    var operand = ParseExpression(precedence);
+                    left = TextOperator(op) is { } textOperator
+                        ? BindTextMatch(left, op, textOperator, operand)
+                        : BindComparison(left, op, operand);
                     continue;
                 }
 
@@ -118,6 +123,8 @@ public static partial class TqlParser
                     Advance();
                     _depth--;
                     return inner;
+                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text.Equals("has", StringComparison.OrdinalIgnoreCase):
+                    return ParseHas(token);
                 case TokenKind.Identifier:
                     return new AttributeProperty(token.Text.Split('.'), token.Span);
                 case TokenKind.BuiltIn:
@@ -138,6 +145,52 @@ public static partial class TqlParser
                 default:
                     throw Unexpected("Expected a property, value, not or '('.", token);
             }
+        }
+
+        // has(property); the caller has consumed 'has' and the current token is '('.
+        private HasPredicate ParseHas(Token has)
+        {
+            var open = Advance();
+            var argument = Advance();
+            Property property = argument.Kind switch
+            {
+                TokenKind.Identifier => new AttributeProperty(argument.Text.Split('.'), argument.Span),
+                TokenKind.BuiltIn => BuiltIn(argument),
+                TokenKind.End => throw new TqlException("Query ends too early; expected a property inside has().", argument.Span),
+                _ => throw Unexpected("has() takes one property, such as has(@Exception).", argument),
+            };
+
+            if (_current.Kind != TokenKind.RightParen)
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Missing ')' to close this '('.", open.Span)
+                    : Unexpected("has() takes one property; expected ')'.");
+            }
+
+            var close = Advance();
+            return new HasPredicate(property, TextSpan.Between(has.Span, close.Span));
+        }
+
+        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right)
+        {
+            var name = op == TextMatchOperator.Like ? "like" : "ci_contains";
+            if (right is Predicate)
+            {
+                throw new TqlException("Expected a property or value here.", right.Span);
+            }
+
+            var span = TextSpan.Between(left.Span, right.Span);
+            if (left is not Property property || right is not StringLiteral pattern)
+            {
+                throw new TqlException($"Put a property before {name} and a quoted string after it, such as Path {name} '/api/%'.", span);
+            }
+
+            if (property is BuiltInProperty builtIn && !builtIn.Field.IsText())
+            {
+                throw new TqlException($"{builtIn} isn't text, so it can't be used with {name}.", opToken.Span);
+            }
+
+            return new TextMatch(property, op, pattern, span);
         }
 
         private static BuiltInProperty BuiltIn(Token token) =>
@@ -169,7 +222,7 @@ public static partial class TqlParser
                 throw new TqlException($"{literal} can only be compared with = or !=.", opToken.Span);
             }
 
-            return new Comparison(property, op, Typed(property, literal), span);
+            return new Comparison(property, op, Typed(property, op, literal), span);
         }
 
         private static Literal Flip(Literal literal, ref ComparisonOperator op)
@@ -179,25 +232,44 @@ public static partial class TqlParser
         }
 
         // Built-in columns have fixed types; attributes can hold any JSON value, so any literal goes.
-        private static Literal Typed(Property property, Literal literal)
+        private static Literal Typed(Property property, ComparisonOperator op, Literal literal)
         {
             if (property is not BuiltInProperty builtIn || literal is NullLiteral)
             {
                 return literal;
             }
 
-            if (builtIn.Field == Query.BuiltIn.Timestamp)
+            switch (builtIn.Field)
             {
-                // A full date is required: time-only strings would otherwise take today's date.
-                return literal is StringLiteral s && IsoDate().IsMatch(s.Value) && DateTimeOffset.TryParse(
-                        s.Value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AllowWhiteSpaces, out var time)
-                    ? new TimestampLiteral(time.ToUniversalTime(), s.Span)
-                    : throw new TqlException("Compare @Timestamp with a date/time string, such as '2026-12-03T10:00:00Z'.", literal.Span);
+                case Query.BuiltIn.Timestamp:
+                    // A full date is required: time-only strings would otherwise take today's date.
+                    return literal is StringLiteral s && IsoDate().IsMatch(s.Value) && DateTimeOffset.TryParse(
+                            s.Value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AllowWhiteSpaces, out var time)
+                        ? new TimestampLiteral(time.ToUniversalTime(), s.Span)
+                        : throw new TqlException("Compare @Timestamp with a date/time string, such as '2026-12-03T10:00:00Z'.", literal.Span);
+                case Query.BuiltIn.Id:
+                    return literal is StringLiteral id && Guid.TryParse(id.Value, out var uuid)
+                        ? new UuidLiteral(uuid, id.Span)
+                        : throw new TqlException("Compare @Id with a UUID string, such as '0193a5c2-7d1e-7c3a-8f00-123456789abc'.", literal.Span);
+                case Query.BuiltIn.EventType:
+                    return literal is NumberLiteral
+                        ? literal
+                        : throw new TqlException("@EventType is a number; compare it with one, such as @EventType = 3735928559.", literal.Span);
+                case Query.BuiltIn.Level when op.IsOrdering():
+                    // Ordering compares severity, so the value must be a level that has one.
+                    var level = literal is StringLiteral l
+                        ? BuiltInExtensions.LevelsBySeverity.FirstOrDefault(n => n.Equals(l.Value, StringComparison.OrdinalIgnoreCase))
+                        : null;
+                    return level is not null
+                        ? new StringLiteral(level, literal.Span)
+                        : throw new TqlException(
+                            $"@Level {op.Symbol()} compares severity; use one of {string.Join(", ", BuiltInExtensions.LevelsBySeverity.Select(n => $"'{n}'"))}.",
+                            literal.Span);
+                default:
+                    return literal is StringLiteral
+                        ? literal
+                        : throw new TqlException($"{builtIn} is text; compare it with a quoted string.", literal.Span);
             }
-
-            return literal is StringLiteral
-                ? literal
-                : throw new TqlException($"{builtIn} is text; compare it with a quoted string.", literal.Span);
         }
 
         private static ComparisonOperator Operator(TokenKind kind) => kind switch
@@ -211,19 +283,31 @@ public static partial class TqlParser
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
         };
 
-        private static int InfixPrecedence(TokenKind kind) => kind switch
+        private static int InfixPrecedence(Token token) => token.Kind switch
         {
             TokenKind.Or => OrPrecedence,
             TokenKind.And => AndPrecedence,
             TokenKind.Equal or TokenKind.NotEqual or TokenKind.Less or TokenKind.LessOrEqual
                 or TokenKind.Greater or TokenKind.GreaterOrEqual => ComparisonPrecedence,
+            _ when TextOperator(token) is not null => ComparisonPrecedence,
             _ => 0,
         };
 
-        private static Predicate RequirePredicate(TqlNode node) => node as Predicate
-            ?? throw new TqlException(
+        // like / ci_contains are operators only after an operand, so attributes may still be named Like.
+        private static TextMatchOperator? TextOperator(Token token) => token.Kind != TokenKind.Identifier ? null
+            : token.Text.Equals("like", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Like
+            : token.Text.Equals("ci_contains", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.CiContains
+            : null;
+
+        // A string on its own is a message search.
+        private static Predicate RequirePredicate(TqlNode node) => node switch
+        {
+            Predicate predicate => predicate,
+            StringLiteral text => new TextMatch(new BuiltInProperty(Query.BuiltIn.Message, text.Span), TextMatchOperator.CiContains, text, text.Span),
+            _ => throw new TqlException(
                 node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'." : "Expected a condition, such as Elapsed > 500.",
-                node.Span);
+                node.Span),
+        };
 
         private Token Advance()
         {

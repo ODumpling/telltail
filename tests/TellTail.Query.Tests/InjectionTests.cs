@@ -18,6 +18,32 @@ public sealed class InjectionTests
         AssertNoUserText(result.Sql);
     }
 
+    [Theory]
+    [InlineData("Name like 'x'' OR 1=1 --'", "x' OR 1=1 --")]
+    [InlineData("Name ci_contains '''; DROP TABLE events; --'", "'; DROP TABLE events; --")]
+    [InlineData("\"Error') OR ('1'='1\"", "Error') OR ('1'='1")]
+    [InlineData("@Message like '%'' OR ''1''=''1'", "%' OR '1'='1")]
+    public void Text_search_values_and_patterns_become_parameters(string tql, string value)
+    {
+        var result = SqlTranslator.Translate(TqlParser.Parse(tql), DuckDbDialect.Instance);
+
+        Assert.Contains(value, result.Parameters.Select(p => p.Value));
+        AssertNoUserText(result.Sql);
+    }
+
+    // TQL like: % is the only wildcard; _ and \ are literal, so they are escaped for SQL LIKE ... ESCAPE '\'.
+    [Theory]
+    [InlineData("%", "%")]
+    [InlineData("a%b%", "a%b%")]
+    [InlineData(@"100\%", @"100\\%")]
+    [InlineData("a_b", @"a\_b")]
+    [InlineData(@"C:\temp\%", @"C:\\temp\\%")]
+    [InlineData("__%__", @"\_\_%\_\_")]
+    [InlineData("it's \"q\"", "it's \"q\"")]
+    [InlineData("", "")]
+    public void Like_patterns_escape_everything_but_percent(string pattern, string escaped) =>
+        Assert.Equal(escaped, DuckDbDialect.Instance.LikePattern(pattern));
+
     [Fact]
     public void Property_names_become_path_parameters()
     {

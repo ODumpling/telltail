@@ -7,6 +7,7 @@ public enum SqlType
     Number,
     Boolean,
     Timestamp,
+    Uuid,
 }
 
 /// <summary>
@@ -32,4 +33,16 @@ public interface ISqlDialect
 
     /// <summary>SQL condition: the path is missing from <paramref name="column"/> or holds JSON null.</summary>
     string JsonIsNull(string column, string path);
+
+    /// <summary>
+    /// The value to bind for a TQL <c>like</c> pattern, in which <c>%</c> matches any run of characters and every
+    /// other character only itself (so this escapes the backend's other wildcard and escape characters).
+    /// </summary>
+    string LikePattern(string pattern);
+
+    /// <summary>SQL condition: text <paramref name="expression"/> matches <paramref name="pattern"/>, a placeholder bound to a <see cref="LikePattern"/> value; case-sensitive.</summary>
+    string Like(string expression, string pattern);
+
+    /// <summary>SQL condition: text <paramref name="expression"/> contains the text bound at <paramref name="text"/>, ignoring case; no wildcards.</summary>
+    string ContainsIgnoreCase(string expression, string text);
 }

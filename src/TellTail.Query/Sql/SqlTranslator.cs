@@ -10,8 +10,9 @@ public sealed record SqlFilter(string Sql, IReadOnlyList<SqlParameter> Parameter
 
 /// <summary>
 /// Translates a TQL <see cref="Predicate"/> into a SQL condition over the logical event schema
-/// (columns <c>level</c>, <c>message</c>, <c>timestamp</c>, <c>exception</c>, <c>trace_id</c>, JSON <c>attributes</c>).
-/// Every literal and attribute path becomes a parameter; query text never reaches the SQL.
+/// (columns <c>id</c>, <c>timestamp</c>, <c>level</c>, <c>message</c>, <c>message_template</c>, <c>template_hash</c>,
+/// <c>exception</c>, <c>service</c>, <c>environment</c>, <c>trace_id</c>, <c>span_id</c>, JSON <c>attributes</c>).
+/// Every literal, pattern and attribute path becomes a parameter; query text never reaches the SQL.
 /// </summary>
 /// <remarks>The result is never NULL for a row, so <c>not</c> is plain boolean negation (see <see cref="Comparison"/>).</remarks>
 public static class SqlTranslator
@@ -33,9 +34,15 @@ public static class SqlTranslator
     {
         BuiltIn.Level => ("level", SqlType.String, false),
         BuiltIn.Message => ("message", SqlType.String, false),
+        BuiltIn.MessageTemplate => ("message_template", SqlType.String, false),
         BuiltIn.Timestamp => ("timestamp", SqlType.Timestamp, false),
         BuiltIn.Exception => ("exception", SqlType.String, true),
         BuiltIn.TraceId => ("trace_id", SqlType.String, true),
+        BuiltIn.SpanId => ("span_id", SqlType.String, true),
+        BuiltIn.Service => ("service", SqlType.String, true),
+        BuiltIn.Environment => ("environment", SqlType.String, true),
+        BuiltIn.EventType => ("template_hash", SqlType.Number, false),
+        BuiltIn.Id => ("id", SqlType.Uuid, false),
         _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
     };
 
@@ -72,6 +79,12 @@ public static class SqlTranslator
                 case Comparison comparison:
                     sql.Append(Comparison(comparison));
                     break;
+                case TextMatch match:
+                    sql.Append(TextMatch(match));
+                    break;
+                case HasPredicate has:
+                    sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
+                    break;
                 default:
                     throw new NotSupportedException($"Unsupported predicate {predicate.GetType().Name}.");
             }
@@ -104,6 +117,13 @@ public static class SqlTranslator
                 };
             }
 
+            if (c.Property is BuiltInProperty { Field: BuiltIn.Level } && c.Operator.IsOrdering())
+            {
+                // Severity, not alphabetical. The parser only lets canonical names through; other stored levels have no rank (false).
+                var rank = BuiltInExtensions.Severity(((StringLiteral)c.Value).Value);
+                return $"coalesce({LevelRank()} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
+            }
+
             var (value, type) = Value(c.Value);
             var (expression, nullable) = c.Property switch
             {
@@ -114,6 +134,33 @@ public static class SqlTranslator
 
             var comparison = $"{expression} {Symbol(c.Operator)} {Bind(value, type)}";
             return nullable ? $"coalesce({comparison}, false)" : $"({comparison})";
+        }
+
+        private string TextMatch(TextMatch m)
+        {
+            var (expression, nullable) = m.Property switch
+            {
+                BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
+                AttributeProperty a => (dialect.JsonValue(AttributesColumn, Path(a), SqlType.String), true),
+                _ => throw Unsupported(m.Property),
+            };
+
+            var condition = m.Operator == TextMatchOperator.Like
+                ? dialect.Like(expression, Bind(dialect.LikePattern(m.Pattern.Value), SqlType.String))
+                : dialect.ContainsIgnoreCase(expression, Bind(m.Pattern.Value, SqlType.String));
+            return nullable ? $"coalesce({condition}, false)" : $"({condition})";
+        }
+
+        // Severity rank of the level column; NULL for a level outside LevelsBySeverity. Names are ours, not query text.
+        private static string LevelRank()
+        {
+            var rank = new StringBuilder("CASE level");
+            for (var i = 0; i < BuiltInExtensions.LevelsBySeverity.Count; i++)
+            {
+                rank.Append(" WHEN '").Append(BuiltInExtensions.LevelsBySeverity[i]).Append("' THEN ").Append(i);
+            }
+
+            return rank.Append(" END").ToString();
         }
 
         private static bool IsNullable(Property property) => property is not BuiltInProperty b || Column(b.Field).Nullable;
@@ -133,6 +180,7 @@ public static class SqlTranslator
             NumberLiteral n => (n.Value, SqlType.Number),
             BooleanLiteral b => (b.Value, SqlType.Boolean),
             TimestampLiteral t => (t.Value, SqlType.Timestamp),
+            UuidLiteral u => (u.Value, SqlType.Uuid),
             _ => throw new NotSupportedException($"Unsupported literal {literal.GetType().Name}."),
         };
 
