@@ -30,6 +30,7 @@ public static class ApiEndpoints
         api.MapAuditEndpoints();
         app.MapClefIngest();
         app.MapOtlpHttp();
+        app.MapOtlpGrpc();
 
         return app;
     }

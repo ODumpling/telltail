@@ -1,0 +1,235 @@
+using System.IO.Compression;
+using Google.Protobuf;
+using Google.Protobuf.Reflection;
+using Grpc.AspNetCore.Server;
+using Grpc.AspNetCore.Server.Model;
+using Grpc.Core;
+using Grpc.Net.Compression;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Options;
+using OpenTelemetry.Proto.Collector.Logs.V1;
+using OpenTelemetry.Proto.Collector.Trace.V1;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// OTLP/gRPC ingest: the logs and trace <c>Export</c> methods on their own HTTP/2 listener (<see cref="IngestOptions.OtlpGrpcUrl"/>),
+/// sharing the mapping, API key auth (the same headers, sent as gRPC metadata) and limits with OTLP/HTTP.
+/// </summary>
+/// <remarks>
+/// Status codes: unparseable request → INVALID_ARGUMENT; too large → RESOURCE_EXHAUSTED; queue full or shutting down →
+/// UNAVAILABLE (exporters retry it); backend without the signal → UNIMPLEMENTED; no/invalid key → UNAUTHENTICATED (HTTP
+/// 401), key without ingest permission → PERMISSION_DENIED (HTTP 403).
+/// </remarks>
+public static class OtlpGrpc
+{
+    public static readonly Method<ExportLogsServiceRequest, ExportLogsServiceResponse> ExportLogs =
+        Export(ExportLogsServiceRequest.Descriptor, ExportLogsServiceRequest.Parser, ExportLogsServiceResponse.Parser);
+
+    public static readonly Method<ExportTraceServiceRequest, ExportTraceServiceResponse> ExportTraces =
+        Export(ExportTraceServiceRequest.Descriptor, ExportTraceServiceRequest.Parser, ExportTraceServiceResponse.Parser);
+
+    public static WebApplicationBuilder AddOtlpGrpc(this WebApplicationBuilder builder)
+    {
+        builder.Services.AddGrpc();
+        builder.Services.AddSingleton<IServiceMethodProvider<OtlpGrpcService>, OtlpGrpcService.Methods>();
+        // gRPC lifts the request body limit for its calls; apply the same limit as OTLP/HTTP to each message. gRPC checks it
+        // on the wire only, so gzip output is bounded too: a small message can't expand without limit.
+        builder.Services.AddOptions<GrpcServiceOptions>().Configure<IOptions<KestrelServerOptions>>((grpc, kestrel) =>
+        {
+            if (kestrel.Value.Limits.MaxRequestBodySize is { } max)
+            {
+                grpc.MaxReceiveMessageSize = (int)Math.Min(max, int.MaxValue);
+                grpc.CompressionProviders.Clear();
+                grpc.CompressionProviders.Add(new BoundedGzipProvider(grpc.MaxReceiveMessageSize.Value));
+            }
+            else
+            {
+                grpc.MaxReceiveMessageSize = null;
+            }
+        });
+
+        var url = builder.Configuration.GetSection(IngestOptions.SectionName).Get<IngestOptions>()?.OtlpGrpcUrl ?? IngestOptions.DefaultOtlpGrpcUrl;
+        // Explicit Kestrel endpoints replace the URLs; whoever configures them adds an HTTP/2 endpoint for gRPC too.
+        if (!string.IsNullOrWhiteSpace(url) && !builder.Configuration.GetSection("Kestrel:Endpoints").Exists())
+        {
+            Listen(builder, url.Trim());
+        }
+
+        return builder;
+    }
+
+    public static IEndpointRouteBuilder MapOtlpGrpc(this IEndpointRouteBuilder app)
+    {
+        app.MapGrpcService<OtlpGrpcService>().RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        return app;
+    }
+
+    /// <summary>
+    /// Adds <paramref name="url"/> to the HTTP URLs (the <c>urls</c> setting, else <c>http_ports</c>/<c>https_ports</c>, else
+    /// Kestrel's default) and makes it HTTP/2 only: cleartext gRPC needs HTTP/2 without negotiation.
+    /// </summary>
+    private static void Listen(WebApplicationBuilder builder, string url)
+    {
+        var config = builder.Configuration;
+        var port = BindingAddress.Parse(url).Port;
+        List<string> urls = [.. Split(config[WebHostDefaults.ServerUrlsKey])];
+        if (urls.Count == 0)
+        {
+            urls.AddRange(Split(config[WebHostDefaults.HttpPortsKey]).Select(p => $"http://*:{p}"));
+            urls.AddRange(Split(config[WebHostDefaults.HttpsPortsKey]).Select(p => $"https://*:{p}"));
+        }
+
+        if (urls.Count == 0)
+        {
+            urls.Add("http://localhost:5000");
+        }
+
+        if (urls.Any(u => BindingAddress.Parse(u).Port == port))
+        {
+            throw new InvalidOperationException(
+                $"{IngestOptions.SectionName}:{nameof(IngestOptions.OtlpGrpcUrl)} '{url}' uses an HTTP port; pick another port or set it empty to turn OTLP/gRPC off.");
+        }
+
+        // The ports are folded into the URLs; cleared so the host doesn't warn that the URLs override them.
+        builder.WebHost.UseSetting(WebHostDefaults.HttpPortsKey, "");
+        builder.WebHost.UseSetting(WebHostDefaults.HttpsPortsKey, "");
+        builder.WebHost.UseUrls([.. urls, url]);
+        builder.WebHost.ConfigureKestrel(kestrel => kestrel.ConfigureEndpointDefaults(endpoint =>
+        {
+            if (endpoint.IPEndPoint?.Port == port)
+            {
+                endpoint.Protocols = HttpProtocols.Http2;
+            }
+        }));
+    }
+
+    private static string[] Split(string? value) =>
+        value?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];
+
+    private static Method<TRequest, TResponse> Export<TRequest, TResponse>(
+        MessageDescriptor request, MessageParser<TRequest> requests, MessageParser<TResponse> responses)
+        where TRequest : class, IMessage<TRequest>
+        where TResponse : class, IMessage<TResponse>
+    {
+        var service = request.File.Services.Single();
+        return new(MethodType.Unary, service.FullName, service.Methods.Single().Name, Marshaller(requests), Marshaller(responses));
+    }
+
+    private static Marshaller<T> Marshaller<T>(MessageParser<T> parser)
+        where T : class, IMessage<T> =>
+        Marshallers.Create<T>(
+            (message, context) =>
+            {
+                context.SetPayloadLength(message.CalculateSize());
+                message.WriteTo(context.GetBufferWriter());
+                context.Complete();
+            },
+            context =>
+            {
+                try
+                {
+                    return parser.ParseFrom(context.PayloadAsReadOnlySequence());
+                }
+                catch (InvalidProtocolBufferException ex)
+                {
+                    throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+                }
+            });
+
+    private static RpcException TooLarge() => new(new Status(StatusCode.ResourceExhausted, "Received message exceeds the maximum configured message size."));
+
+    private sealed class BoundedGzipProvider(int limit) : ICompressionProvider
+    {
+        public string EncodingName => "gzip";
+
+        public Stream CreateCompressionStream(Stream stream, CompressionLevel? compressionLevel) =>
+            new GZipStream(stream, compressionLevel ?? CompressionLevel.Fastest, leaveOpen: true);
+
+        public Stream CreateDecompressionStream(Stream stream) => new BoundedReadStream(new GZipStream(stream, CompressionMode.Decompress), limit);
+    }
+
+    /// <summary>Reads <paramref name="inner"/>, failing with RESOURCE_EXHAUSTED past <paramref name="limit"/> bytes.</summary>
+    private sealed class BoundedReadStream(Stream inner, long limit) : Stream
+    {
+        private long _read;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => _read; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer) => Count(inner.Read(buffer));
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Count(await inner.ReadAsync(buffer, cancellationToken));
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                inner.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private int Count(int read) => (_read += read) > limit ? throw TooLarge() : read;
+    }
+}
+
+/// <summary>The OTLP/gRPC service; its methods are bound by <see cref="Methods"/> (no generated base class).</summary>
+public sealed class OtlpGrpcService
+{
+    private static async Task<ExportLogsServiceResponse> ExportLogsAsync(ExportLogsServiceRequest request, ServerCallContext call)
+    {
+        var (response, failure) = await OtlpEndpoints.ExportLogsAsync(call.GetHttpContext(), request, call.CancellationToken);
+        return response ?? throw Error(failure!);
+    }
+
+    private static async Task<ExportTraceServiceResponse> ExportTracesAsync(ExportTraceServiceRequest request, ServerCallContext call)
+    {
+        var (response, failure) = await OtlpEndpoints.ExportTracesAsync(call.GetHttpContext(), request, call.CancellationToken);
+        return response ?? throw Error(failure!);
+    }
+
+    private static RpcException Error(StoreFailure failure) => new(new Status(
+        failure.StatusCode switch
+        {
+            StatusCodes.Status413PayloadTooLarge => StatusCode.ResourceExhausted,
+            // Not RESOURCE_EXHAUSTED: without RetryInfo, exporters treat that as permanent and drop the data.
+            StatusCodes.Status429TooManyRequests or StatusCodes.Status503ServiceUnavailable => StatusCode.Unavailable,
+            StatusCodes.Status501NotImplemented => StatusCode.Unimplemented,
+            _ => StatusCode.Internal,
+        },
+        failure.Title));
+
+    internal sealed class Methods : IServiceMethodProvider<OtlpGrpcService>
+    {
+        public void OnServiceMethodDiscovery(ServiceMethodProviderContext<OtlpGrpcService> context)
+        {
+            context.AddUnaryMethod(OtlpGrpc.ExportLogs, [], (_, request, call) => ExportLogsAsync(request, call));
+            context.AddUnaryMethod(OtlpGrpc.ExportTraces, [], (_, request, call) => ExportTracesAsync(request, call));
+        }
+    }
+}

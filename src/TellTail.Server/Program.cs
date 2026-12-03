@@ -28,6 +28,7 @@ if (MigrateCommand.Matches(args))
 builder.AddServiceDefaults();
 builder.AddEventStorage();
 builder.AddIngestPipeline();
+builder.AddOtlpGrpc();
 builder.AddLiveTail();
 builder.AddMetadataStorage();
 builder.Services.AddAlerts();

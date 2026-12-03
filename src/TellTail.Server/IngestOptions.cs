@@ -5,6 +5,14 @@ public sealed class IngestOptions
 {
     public const string SectionName = "Ingest";
 
+    public const string DefaultOtlpGrpcUrl = "http://*:4317";
+
+    /// <summary>
+    /// Where OTLP/gRPC listens (HTTP/2 only, beside the HTTP URLs; read at startup); empty turns it off. Its port must
+    /// differ from the HTTP ports.
+    /// </summary>
+    public string OtlpGrpcUrl { get; set; } = DefaultOtlpGrpcUrl;
+
     /// <summary>
     /// When false, ingest without a key is accepted (local dev). A key that is sent is always checked.
     /// </summary>

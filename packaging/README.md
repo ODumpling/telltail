@@ -44,6 +44,8 @@ curl http://localhost:5341/health/ready
 
 Then open http://localhost:5341 and create the admin account. Setup runs only once, on first visit.
 
+OTLP: send to `http://<host>:5341/v1/logs` and `/v1/traces` (HTTP), or gRPC on port 4317 (all interfaces; change with `Ingest__OtlpGrpcUrl=http://*:<port>`, empty turns it off; open it in your firewall yourself). Both take an API key as `Authorization: Bearer <key>` (a header, or gRPC metadata).
+
 Behind a reverse proxy, pass the original `Host` header through and allow WebSocket upgrades on `/hubs/`: Events › Live only accepts browser connections whose origin matches the host.
 
 ## Single sign-on (OIDC)

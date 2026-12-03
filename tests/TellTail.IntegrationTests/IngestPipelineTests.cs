@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Text;
+using Grpc.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting.Internal;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -33,6 +34,9 @@ public sealed class IngestPipelineTests
         var clef = await client.PostAsync("/ingest/clef", new StringContent("""{"@t":"2026-12-03T10:00:00Z","@m":"d"}"""), Ct);
         var otlp = await client.PostAsync("/v1/logs", OtlpIngestTests.Protobuf(OtlpIngestTests.Request("e")), Ct);
         Assert.Equal(8, Google.Rpc.Status.Parser.ParseFrom(await otlp.Content.ReadAsByteArrayAsync(Ct)).Code); // RESOURCE_EXHAUSTED
+        var grpc = await Assert.ThrowsAsync<RpcException>(() =>
+            OtlpGrpcTests.Invoker(server).AsyncUnaryCall(OtlpGrpc.ExportLogs, null, new(cancellationToken: Ct), OtlpIngestTests.Request("f")).ResponseAsync);
+        Assert.Equal(StatusCode.Unavailable, grpc.StatusCode); // retryable, unlike RESOURCE_EXHAUSTED without RetryInfo
 
         foreach (var rejected in new[] { json, clef, otlp })
         {
