@@ -61,6 +61,12 @@ public static class OtlpGrpc
 
     public static IEndpointRouteBuilder MapOtlpGrpc(this IEndpointRouteBuilder app)
     {
+        // Off means off: not served on other HTTP/2 endpoints either.
+        if (string.IsNullOrWhiteSpace(app.ServiceProvider.GetRequiredService<IOptions<IngestOptions>>().Value.OtlpGrpcUrl))
+        {
+            return app;
+        }
+
         app.MapGrpcService<OtlpGrpcService>().RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         return app;
     }
@@ -149,7 +155,7 @@ public static class OtlpGrpc
         public Stream CreateDecompressionStream(Stream stream) => new BoundedReadStream(new GZipStream(stream, CompressionMode.Decompress), limit);
     }
 
-    /// <summary>Reads <paramref name="inner"/>, failing with RESOURCE_EXHAUSTED past <paramref name="limit"/> bytes.</summary>
+    /// <summary>Reads <paramref name="inner"/>, failing with RESOURCE_EXHAUSTED past <paramref name="limit"/> bytes and INVALID_ARGUMENT on bad gzip.</summary>
     private sealed class BoundedReadStream(Stream inner, long limit) : Stream
     {
         private long _read;
@@ -166,10 +172,29 @@ public static class OtlpGrpc
 
         public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
 
-        public override int Read(Span<byte> buffer) => Count(inner.Read(buffer));
+        public override int Read(Span<byte> buffer)
+        {
+            try
+            {
+                return Count(inner.Read(buffer));
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+            }
+        }
 
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            Count(await inner.ReadAsync(buffer, cancellationToken));
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                return Count(await inner.ReadAsync(buffer, cancellationToken));
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, ex.Message));
+            }
+        }
 
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
             ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();

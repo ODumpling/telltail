@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using Grpc.Core;
 using Grpc.Net.Client;
@@ -64,6 +65,7 @@ public sealed class OtlpGrpcTests(TellTailFactory factory) : IClassFixture<TellT
 
         var malformed = await Assert.ThrowsAsync<RpcException>(() => invoker.AsyncUnaryCall(raw, null, new(cancellationToken: Ct), [0x0a, 0xff]).ResponseAsync);
         Assert.Equal(StatusCode.InvalidArgument, malformed.StatusCode);
+        Assert.Equal("3", await GzipFlaggedStatus(factory, [1, 2, 3])); // not gzip: INVALID_ARGUMENT
 
         // Over the 30 MB request limit, also when it only gets there once decompressed.
         var gzip = new CallOptions(new Metadata { { "grpc-internal-encoding-request", "gzip" } }, cancellationToken: Ct);
@@ -83,6 +85,31 @@ public sealed class OtlpGrpcTests(TellTailFactory factory) : IClassFixture<TellT
         var ex = await Assert.ThrowsAsync<RpcException>(() => Invoker(server).AsyncUnaryCall(OtlpGrpc.ExportLogs, null, new(cancellationToken: Ct), request).ResponseAsync);
 
         Assert.Equal(StatusCode.ResourceExhausted, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task Empty_url_turns_otlp_grpc_off()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Ingest:OtlpGrpcUrl"] = "" });
+
+        var ex = await Assert.ThrowsAsync<RpcException>(() =>
+            Invoker(server).AsyncUnaryCall(OtlpGrpc.ExportLogs, null, new(cancellationToken: Ct), OtlpIngestTests.Request("off")).ResponseAsync);
+
+        // Not mapped, so the path falls to the signed-in-user fallback policy (mapped, it would succeed without a key here).
+        Assert.Equal(StatusCode.Unauthenticated, ex.StatusCode);
+    }
+
+    /// <summary>The <c>grpc-status</c> for a raw Export call whose one message is flagged gzip-compressed.</summary>
+    private static async Task<string> GzipFlaggedStatus(TellTailFactory server, byte[] payload)
+    {
+        byte[] frame = [1, 0, 0, 0, (byte)payload.Length, .. payload];
+        var request = new HttpRequestMessage(HttpMethod.Post, OtlpGrpc.ExportLogs.FullName) { Version = HttpVersion.Version20, Content = new ByteArrayContent(frame) };
+        request.Content.Headers.ContentType = new("application/grpc");
+        request.Headers.Add("grpc-encoding", "gzip");
+        request.Headers.TE.Add(new("trailers"));
+        var response = await server.CreateClient().SendAsync(request, Ct);
+        await response.Content.ReadAsByteArrayAsync(Ct);
+        return (response.TrailingHeaders.TryGetValues("grpc-status", out var trailer) ? trailer : response.Headers.GetValues("grpc-status")).Single();
     }
 
     /// <summary>A gRPC client on <paramref name="server"/>'s in-memory handler.</summary>
