@@ -17,6 +17,7 @@ public static class ApiEndpoints
 
         api.MapEventEndpoints();
         api.MapApiKeyEndpoints();
+        app.MapClefIngest();
 
         return app;
     }

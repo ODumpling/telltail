@@ -28,7 +28,7 @@ public static class EventEndpoints
         {
             try
             {
-                events.Add(JsonEventNormalizer.Normalize(item, ingestedAt));
+                events.Add(EventNormalizer.NormalizeJson(item, ingestedAt));
             }
             catch (InvalidEventException ex)
             {

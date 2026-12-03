@@ -2,7 +2,7 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Serves the built web app (web/ → wwwroot) with client-side routing fallback.
-/// Unknown /api and /health paths stay 404 instead of returning index.html.
+/// Unknown /api, /health and /ingest paths stay 404 instead of returning index.html.
 /// </summary>
 public static class SpaHosting
 {
@@ -13,6 +13,7 @@ public static class SpaHosting
 
         app.MapFallback($"{ApiEndpoints.Prefix}/{{**path}}", () => Results.NotFound());
         app.MapFallback("/health/{**path}", () => Results.NotFound());
+        app.MapFallback("/ingest/{**path}", () => Results.NotFound());
         app.MapFallbackToFile("index.html");
 
         return app;
