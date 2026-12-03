@@ -116,12 +116,12 @@ dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job 
 
 # Server (Release, fresh data dir, gRPC listener off)
 dotnet build src/TellTail.Server -c Release
-Storage__DataPath=/tmp/telltail-bench Ingest__OtlpGrpcUrl= Auth__SetupToken=bench-setup \
+Storage__DataPath=/tmp/telltail-bench Ingest__OtlpGrpcUrl= \
   dotnet src/TellTail.Server/bin/Release/net10.0/TellTail.Server.dll --urls http://127.0.0.1:5341
 
 # First admin + an API key with ingest and read permission
 curl -f -c jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
-  -d '{"userName":"bench","password":"Bench-pass-123!","setupToken":"bench-setup"}' http://127.0.0.1:5341/api/auth/setup
+  -d '{"userName":"bench","password":"Bench-pass-123!"}' http://127.0.0.1:5341/api/auth/setup
 export TELLTAIL_API_KEY=$(curl -s -b jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
   -d '{"title":"bench","permissions":["ingest","read"]}' http://127.0.0.1:5341/api/apikeys | jq -r .token)
 

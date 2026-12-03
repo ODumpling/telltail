@@ -67,7 +67,6 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | --- | --- | --- |
 | `Auth:Enabled` | `true` | `false` opens every API and skips setup and sign-in (local development only; ingest keys unaffected) |
 | `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client IP per minute |
-| `Auth:SetupToken` | — | The token first-run setup needs. Unset: generated and logged at startup while no user exists |
 | `Auth:Oidc:Authority` | — | OIDC issuer URL. Setting it turns single sign-on on |
 | `Auth:Oidc:ClientId` | — | Client id at the provider |
 | `Auth:Oidc:ClientSecret` | — | Client secret (optional for public clients, which rely on PKCE) |

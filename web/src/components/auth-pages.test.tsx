@@ -40,7 +40,6 @@ describe('Setup wizard', () => {
     expect(await screen.findByRole('heading', { name: 'Welcome to TellTail' })).toBeInTheDocument()
     expect(router.state.location.pathname).toBe('/setup')
     const form = screen.getByRole('form', { name: 'Create admin account' })
-    await user.type(within(form).getByLabelText('Setup token'), ' ABCD2345 ')
     await user.type(within(form).getByLabelText('User name'), 'admin')
     await user.type(within(form).getByLabelText('Password'), 'correct horse battery')
     await user.type(within(form).getByLabelText('Confirm password'), 'correct horse batterx')
@@ -57,7 +56,6 @@ describe('Setup wizard', () => {
     expect(JSON.parse(String(init?.body))).toEqual({
       userName: 'admin',
       password: 'correct horse battery',
-      setupToken: 'ABCD2345',
     })
     expect(init?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
     expect(screen.getByText('admin')).toBeInTheDocument()
@@ -73,7 +71,6 @@ describe('Setup wizard', () => {
     renderApp('/setup')
 
     const form = await screen.findByRole('form', { name: 'Create admin account' })
-    await user.type(within(form).getByLabelText('Setup token'), 'token')
     await user.type(within(form).getByLabelText('User name'), 'bad name')
     await user.type(within(form).getByLabelText('Password'), 'correct horse battery')
     await user.type(within(form).getByLabelText('Confirm password'), 'correct horse battery')
@@ -95,7 +92,6 @@ describe('Setup wizard', () => {
     const { router } = renderApp('/setup')
 
     const form = await screen.findByRole('form', { name: 'Create admin account' })
-    await user.type(within(form).getByLabelText('Setup token'), 'token')
     await user.type(within(form).getByLabelText('User name'), 'admin')
     await user.type(within(form).getByLabelText('Password'), 'correct horse battery')
     await user.type(within(form).getByLabelText('Confirm password'), 'correct horse battery')

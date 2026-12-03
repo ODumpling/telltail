@@ -42,7 +42,7 @@ If PowerShell blocks scripts, run them with `powershell -ExecutionPolicy Bypass 
 curl http://localhost:5341/health/ready
 ```
 
-Then open http://localhost:5341 and create the admin account. Setup runs only once and needs the **setup token** the server logs at startup while no user exists (`journalctl -u telltail | grep "Setup token"`, Windows Event Log, `docker logs <container> | grep "Setup token"`; any node in scaled mode). To choose it yourself (e.g. automated installs), set `Auth__SetupToken`.
+Then open http://localhost:5341 and create the admin account. Setup runs only once; whoever opens a new server first can do it, so create the admin before exposing the server to others.
 
 ## HTTPS
 

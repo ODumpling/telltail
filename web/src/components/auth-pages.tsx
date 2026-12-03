@@ -12,7 +12,6 @@ import {
   setup,
   type AuthUser,
   type Credentials,
-  type SetupCredentials,
 } from '@/lib/api'
 
 const minPasswordLength = 12
@@ -98,10 +97,9 @@ export function SetupPage() {
         label="Create admin account"
         submitLabel="Create admin"
         confirmPassword
-        setupToken
         pending={mutation.isPending}
         error={error}
-        onSubmit={(credentials) => mutation.mutate(credentials as SetupCredentials)}
+        onSubmit={(credentials) => mutation.mutate(credentials)}
       />
     </AuthCard>
   )
@@ -134,7 +132,6 @@ function CredentialsForm({
   label,
   submitLabel,
   confirmPassword = false,
-  setupToken: withToken = false,
   autoFocus = true,
   pending,
   error,
@@ -143,15 +140,12 @@ function CredentialsForm({
   label: string
   submitLabel: string
   confirmPassword?: boolean
-  /** Ask for the setup token too (first-run setup). */
-  setupToken?: boolean
   autoFocus?: boolean
   pending: boolean
   error: string | null
-  onSubmit: (credentials: Credentials | SetupCredentials) => void
+  onSubmit: (credentials: Credentials) => void
 }) {
   const id = useId()
-  const [token, setToken] = useState('')
   const [userName, setUserName] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -165,36 +159,19 @@ function CredentialsForm({
       setLocalError('The passwords do not match.')
     } else {
       setLocalError(null)
-      onSubmit({ userName: userName.trim(), password, ...(withToken ? { setupToken: token.trim() } : {}) })
+      onSubmit({ userName: userName.trim(), password })
     }
   }
 
   const message = localError ?? error
   return (
     <form aria-label={label} className="flex flex-col gap-4" onSubmit={submit} noValidate>
-      {withToken && (
-        <div className="flex flex-col gap-2">
-          <Label htmlFor={`${id}-token`}>Setup token</Label>
-          <Input
-            id={`${id}-token`}
-            autoComplete="off"
-            spellCheck={false}
-            autoFocus={autoFocus}
-            required
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-          />
-          <p className="text-xs text-muted-foreground">
-            Printed in the server log at startup: look for “Setup token”.
-          </p>
-        </div>
-      )}
       <div className="flex flex-col gap-2">
         <Label htmlFor={`${id}-user`}>User name</Label>
         <Input
           id={`${id}-user`}
           autoComplete="username"
-          autoFocus={autoFocus && !withToken}
+          autoFocus={autoFocus}
           required
           value={userName}
           onChange={(e) => setUserName(e.target.value)}
@@ -232,7 +209,7 @@ function CredentialsForm({
           {message}
         </p>
       )}
-      <Button type="submit" disabled={pending || !userName.trim() || !password || (withToken && !token.trim())}>
+      <Button type="submit" disabled={pending || !userName.trim() || !password}>
         {pending ? 'Please wait…' : submitLabel}
       </Button>
     </form>

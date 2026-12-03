@@ -26,14 +26,7 @@ curl http://localhost:5341/health/ready
 
 ## 2. Create the admin account
 
-Setup needs the one-time **setup token** the server prints in its log while it has no users:
-
-```sh
-docker logs telltail 2>&1 | grep "Setup token"
-# ... TellTail isn't set up yet: open it in a browser and create the admin. Setup token: 7KQ2...
-```
-
-Open <http://localhost:5341>. The first visit shows **Welcome to TellTail**: paste the setup token, pick a user name and a password (at least 12 characters) and choose **Create admin account**. This works once; after that the page is a normal sign-in. (The page warns that plain HTTP is unencrypted; that's fine on `localhost`. See [HTTPS](/operations/security#https) before using it over a network.)
+Open <http://localhost:5341>. The first visit shows **Welcome to TellTail**: pick a user name and a password (at least 12 characters) and choose **Create admin account**. This works once; after that the page is a normal sign-in. (The page warns that plain HTTP is unencrypted; that's fine on `localhost`. See [HTTPS](/operations/security#https) before using it over a network.)
 
 ## 3. Create an API key
 
