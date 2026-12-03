@@ -6,12 +6,16 @@ export type ServerVersion = { name: string; version: string; commit: string | nu
 /** The session is missing or expired (401); the app sends the user back to sign in. */
 export class UnauthorizedError extends Error {}
 
+/** The user's role no longer allows this (403); the app re-reads the session so the UI matches the new role. */
+export class ForbiddenError extends Error {}
+
 /** Sent with every state-changing request; the server rejects cookie requests without it (CSRF). */
 const csrfHeaders = { 'X-TellTail-Csrf': '1' }
 
 async function getJson<T>(path: string): Promise<T> {
   const response = await fetch(path, { headers: { Accept: 'application/json' } })
   if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
+  if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
   if (!response.ok) throw new Error(`${path} failed: ${response.status}`)
   return (await response.json()) as T
 }
@@ -108,7 +112,7 @@ export class InvalidFilterError extends Error {
 
 /** App-wide query retry rule: up to 3 retries, none for a rejected filter or a lost session (re-sending can't help). */
 export const shouldRetry = (failures: number, error: Error) =>
-  !(error instanceof InvalidFilterError) && !(error instanceof UnauthorizedError) && failures < 3
+  !(error instanceof InvalidFilterError) && !(error instanceof UnauthorizedError) && !(error instanceof ForbiddenError) && failures < 3
 
 type InvalidFilterProblem = { errors?: { filter?: string[] }; position?: number; length?: number }
 
@@ -204,6 +208,7 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
   })
   if (response.ok) return response
   if (response.status === 401) throw new UnauthorizedError(`${method} ${path} failed: 401`)
+  if (response.status === 403) throw new ForbiddenError(`${method} ${path} failed: 403`)
   const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
   throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors, problem?.title)
 }

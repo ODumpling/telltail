@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using TellTail.Data;
 using TellTail.Data.Users;
 
@@ -57,8 +58,11 @@ public static class UserEndpoints
 
     private static async Task<IResult> Create(
         CreateUserRequest request,
+        HttpContext http,
         UserManager<TellTailUser> users,
         MetadataDbContext db,
+        SignInManager<TellTailUser> signIn,
+        IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         CancellationToken cancellationToken)
     {
@@ -70,6 +74,11 @@ public static class UserEndpoints
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
+            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            {
+                return TypedResults.Forbid();
+            }
+
             var (user, errors) = await CreateUserAsync(users, db, request.UserName, request.Password, role, cancellationToken);
             return user is null ? errors! : TypedResults.Created((string?)null, ToDto(user, role));
         }
@@ -85,6 +94,8 @@ public static class UserEndpoints
         HttpContext http,
         UserManager<TellTailUser> users,
         MetadataDbContext db,
+        SignInManager<TellTailUser> signIn,
+        IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         CancellationToken cancellationToken)
     {
@@ -97,6 +108,11 @@ public static class UserEndpoints
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
+            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            {
+                return TypedResults.Forbid();
+            }
+
             if (await users.FindByIdAsync(id) is not { } user)
             {
                 return TypedResults.NotFound();
@@ -163,12 +179,18 @@ public static class UserEndpoints
         HttpContext http,
         UserManager<TellTailUser> users,
         SignInManager<TellTailUser> signIn,
+        IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         CancellationToken cancellationToken)
     {
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
+            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            {
+                return TypedResults.Forbid();
+            }
+
             if (await users.FindByIdAsync(id) is not { } user)
             {
                 return TypedResults.NotFound();
@@ -215,12 +237,19 @@ public static class UserEndpoints
         HttpContext http,
         UserManager<TellTailUser> users,
         MetadataDbContext db,
+        SignInManager<TellTailUser> signIn,
+        IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         CancellationToken cancellationToken)
     {
         await gate.Lock.WaitAsync(cancellationToken);
         try
         {
+            if (!await CallerIsStillAdminAsync(http, signIn, options))
+            {
+                return TypedResults.Forbid();
+            }
+
             if (await users.FindByIdAsync(id) is not { } user)
             {
                 return TypedResults.NotFound();
@@ -245,6 +274,14 @@ public static class UserEndpoints
             gate.Lock.Release();
         }
     }
+
+    /// <summary>
+    /// Re-checks, holding the gate, that the caller is still an enabled Admin with a current session: a change queued
+    /// behind their own demotion, disabling or password reset must not run.
+    /// </summary>
+    private static async Task<bool> CallerIsStillAdminAsync(HttpContext http, SignInManager<TellTailUser> signIn, IOptions<AuthOptions> options) =>
+        !options.Value.Enabled
+        || (await signIn.ValidateSecurityStampAsync(http.User) is { } caller && await signIn.UserManager.IsInRoleAsync(caller, Role.Admin));
 
     /// <summary>True when <paramref name="user"/> is the only enabled Admin.</summary>
     private static async Task<bool> RemovesLastAdminAsync(MetadataDbContext db, TellTailUser user, string? role, CancellationToken cancellationToken)

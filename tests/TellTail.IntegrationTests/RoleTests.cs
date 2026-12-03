@@ -237,6 +237,33 @@ public sealed class RoleTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_change_queued_behind_the_callers_demotion_is_refused()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var second = _server.CreateAuthenticatedClient(Role.Admin, "admin2");
+        var victimId = await IdOf(admin, "admin");
+        var secondId = await IdOf(admin, "admin2");
+        var gate = _server.Services.GetRequiredService<UserAuthentication.UserGate>();
+
+        // admin2's delete passes authorization, then waits for the gate while admin2 is demoted.
+        await gate.Lock.WaitAsync(Ct);
+        Task<HttpResponseMessage> queued;
+        try
+        {
+            queued = second.DeleteAsync($"/api/users/{victimId}", Ct);
+            await Task.Delay(200, Ct);
+            await Scalar($"UPDATE AspNetUserRoles SET RoleId = 'viewer' WHERE UserId = '{secondId}'");
+        }
+        finally
+        {
+            gate.Lock.Release();
+        }
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await queued).StatusCode);
+        Assert.Equal(2L, await Scalar("SELECT COUNT(*) FROM AspNetUsers"));
+    }
+
+    [Fact]
     public async Task Last_enabled_admin_cannot_be_demoted_disabled_or_deleted()
     {
         // With sign-in off nobody is "self", so only the last-admin rule protects the admin.

@@ -178,6 +178,23 @@ describe('Role-based UI', () => {
     expect(fetchMock.mock.calls.map(([url]) => String(url))).not.toContain('/api/apikeys')
   })
 
+  it('re-reads the role after a 403, so a demoted Admin loses the admin pages', async () => {
+    let role: Role = 'Admin'
+    stubApi('Admin', {
+      'GET /api/auth/state': () => signedInAs(role),
+      'GET /api/users': () => {
+        role = 'Viewer'
+        return new Response(null, { status: 403 })
+      },
+    })
+
+    renderApp('/settings/users')
+
+    expect(await screen.findByText(/Only Admins can use this page/)).toBeInTheDocument()
+    const nav = screen.getByRole('navigation', { name: 'Settings' })
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Storage'])
+  })
+
   it('Admin sees every Settings section', async () => {
     stubApi('Admin', { 'GET /api/apikeys': () => Response.json([]) })
 

@@ -185,7 +185,7 @@ public static class UserAuthentication
     /// Serializes user changes (setup, user management) so "no user yet" and "another active admin is left" checks
     /// can't race.
     /// </summary>
-    internal sealed class UserGate
+    public sealed class UserGate
     {
         public SemaphoreSlim Lock { get; } = new(1, 1);
     }
