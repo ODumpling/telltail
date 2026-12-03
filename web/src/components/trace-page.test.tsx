@@ -1,9 +1,9 @@
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
-import type { Span } from '@/lib/api'
-import { buildWaterfall, epochMicros, formatDuration } from '@/lib/trace'
+import type { LogEvent, Span } from '@/lib/api'
+import { buildWaterfall, epochMicros, formatDuration, logsBySpan, logsFilter, logsWindow } from '@/lib/trace'
 
 const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
 
@@ -53,12 +53,42 @@ const spans: Span[] = [
   span({ spanId: 'd', parentSpanId: 'b', name: 'connect', start: '2026-12-03T12:00:00.011Z', durationNs: 2_500 }),
 ]
 
-function stubApi(trace: () => Response) {
+function log(overrides: Partial<LogEvent>): LogEvent {
+  return {
+    id: crypto.randomUUID(),
+    timestamp: '2026-12-03T12:00:00Z',
+    ingestedAt: '2026-12-03T12:00:01Z',
+    level: 'Information',
+    messageTemplate: '',
+    message: '',
+    templateHash: 0,
+    exception: null,
+    service: 'checkout',
+    environment: null,
+    traceId,
+    spanId: null,
+    attributes: {},
+    resource: {},
+    apiKeyId: null,
+    ...overrides,
+  }
+}
+
+// Newest first, as the server returns them.
+const logs: LogEvent[] = [
+  log({ spanId: 'c', timestamp: '2026-12-03T12:00:00.180Z', level: 'Error', message: 'Card declined for order 42' }),
+  log({ spanId: 'c', timestamp: '2026-12-03T12:00:00.120Z', message: 'Charging card' }),
+  log({ spanId: 'b', timestamp: '2026-12-03T12:00:00.020Z', message: 'Query took 40 ms' }),
+  log({ timestamp: '2026-12-03T12:00:00.001Z', message: 'No span' }),
+]
+
+function stubApi(trace: () => Response, events: () => Response = () => Response.json({ events: [], next: null })) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
     if (url.startsWith('/api/traces/')) return trace()
+    if (url.startsWith('/api/events?')) return events()
     return new Response(null, { status: 404 })
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -102,12 +132,82 @@ describe('Trace page', () => {
     expect(within(details).getByText(/at Charge\(\)\s+at Main\(\)/)).toBeInTheDocument()
   })
 
-  it('says when the trace is unknown', async () => {
+  it('counts each span’s logs, lists them in the span’s details and links to them in Events over the trace’s time', async () => {
+    const fetchMock = stubApi(
+      () => Response.json({ traceId, spans, truncated: false }),
+      () => Response.json({ events: logs, next: null }),
+    )
+    const user = userEvent.setup()
+    const window = { from: '2026-12-03T11:55:00.000Z', to: '2026-12-03T12:05:00.250Z' }
+
+    const { router } = renderApp(`/traces/${traceId}`)
+
+    const list = await screen.findByRole('list', { name: 'Spans' })
+    await within(list).findByRole('button', { name: /^charge card, .*, 2 logs$/ })
+    expect(within(list).getAllByRole('button').map((row) => row.getAttribute('aria-label'))).toEqual([
+      'GET /orders/{id}, checkout, 250 ms',
+      'SELECT orders, checkout, 50.0 ms, 1 log',
+      'connect, checkout, 2.50 µs',
+      'charge card, payments, 100 ms, error, 2 logs',
+    ])
+    // One search for the whole trace, bounded by its time plus the margin.
+    const searches = fetchMock.mock.calls.map(([input]) => String(input)).filter((url) => url.startsWith('/api/events?'))
+    expect(searches).toHaveLength(1)
+    const params = new URL(searches[0], 'http://x').searchParams
+    expect(Object.fromEntries(params)).toMatchObject({ filter: `@TraceId = '${traceId}'`, ...window })
+    const header = screen.getByRole('heading', { level: 1 }).closest('header')!
+    expect(within(header).getByText('Logs').nextElementSibling).toHaveTextContent('4 · View in Events')
+
+    await user.click(within(list).getByRole('button', { name: /^charge card/ }))
+    const spanLogs = screen.getByRole('region', { name: 'Span logs' })
+    const entries = within(spanLogs).getAllByRole('listitem')
+    expect(entries.map((li) => li.textContent)).toEqual(['+20.0 msInformationCharging card', '+80.0 msErrorCard declined for order 42'])
+
+    await user.click(within(entries[1]).getByRole('link'))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toMatchObject({
+      filter: `@TraceId = '${traceId}' and @SpanId = 'c'`,
+      ...window,
+      event: logs[0].id,
+    })
+  })
+
+  it('links to all of the trace’s logs in Events', async () => {
+    stubApi(() => Response.json({ traceId, spans, truncated: false }))
+    const user = userEvent.setup()
+    const { router } = renderApp(`/traces/${traceId}`)
+
+    const header = (await screen.findByRole('heading', { level: 1 })).closest('header')!
+    await user.click(within(header).getByRole('link', { name: 'View in Events' }))
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toMatchObject({
+      filter: `@TraceId = '${traceId}'`,
+      from: '2026-12-03T11:55:00.000Z',
+      to: '2026-12-03T12:05:00.250Z',
+    })
+  })
+
+  it('says when the trace is unknown and offers its logs', async () => {
     stubApi(() => new Response(null, { status: 404 }))
 
     renderApp(`/traces/${traceId}`)
 
     expect(await screen.findByRole('heading', { name: 'Trace not found' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Find this trace’s logs' })).toBeInTheDocument()
+  })
+
+  it('offers the trace’s logs when the storage keeps no traces (501)', async () => {
+    stubApi(() => new Response(null, { status: 501 }))
+    const user = userEvent.setup()
+    const { router } = renderApp(`/traces/${traceId}`)
+
+    expect(await screen.findByRole('heading', { name: 'Traces aren’t available' })).toBeInTheDocument()
+    await user.click(screen.getByRole('link', { name: 'Find this trace’s logs' }))
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toMatchObject({ filter: `@TraceId = '${traceId}'` })
+    expect(router.state.location.search).not.toHaveProperty('from')
   })
 
   it('rejects a malformed id without asking the server', async () => {
@@ -132,6 +232,17 @@ describe('buildWaterfall', () => {
       ['x', 0, 500],
     ])
     expect(waterfall.totalUs).toBe(2_000)
+  })
+
+  it('groups logs by span, oldest first, and bounds their search by the trace’s time plus a margin', () => {
+    const bySpan = logsBySpan(logs)
+    expect([...bySpan.keys()]).toEqual(['b', 'c'])
+    expect(bySpan.get('c')!.map((event) => event.message)).toEqual(['Charging card', 'Card declined for order 42'])
+    expect(logsWindow({ startUs: epochMicros('2026-12-03T12:00:00.0005Z'), totalUs: 1 })).toEqual({
+      from: '2026-12-03T11:55:00.000Z',
+      to: '2026-12-03T12:05:00.001Z',
+    })
+    expect(logsFilter(traceId, 'c')).toBe(`@TraceId = '${traceId}' and @SpanId = 'c'`)
   })
 
   it('keeps sub-millisecond precision and formats durations compactly', () => {
