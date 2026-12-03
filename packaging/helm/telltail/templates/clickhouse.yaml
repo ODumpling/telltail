@@ -1,0 +1,70 @@
+{{- if and (include "telltail.scaled" .) .Values.clickhouse.bundled.enabled }}
+{{- $name := include "telltail.storeName" (dict "ctx" . "store" "clickhouse") }}
+{{- $b := .Values.clickhouse.bundled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+spec:
+  ports:
+    - name: http
+      port: 8123
+  selector:
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "clickhouse") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "clickhouse") | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "telltail.selectorLabels" (dict "ctx" . "component" "clickhouse") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "telltail.selectorLabels" (dict "ctx" . "component" "clickhouse") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: clickhouse
+          image: {{ $b.image }}
+          env:
+            - name: CLICKHOUSE_USER
+              value: telltail
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ include "telltail.fullname" . }}, key: clickhouse-password } }
+            - name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT
+              value: "1"
+          ports:
+            - name: http
+              containerPort: 8123
+          readinessProbe:
+            httpGet: { path: /ping, port: http }
+            periodSeconds: 5
+          {{- with $b.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/clickhouse
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $b.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $b.persistence.size }}
+{{- end }}

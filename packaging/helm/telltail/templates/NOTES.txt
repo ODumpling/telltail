@@ -1,0 +1,9 @@
+TellTail ({{ .Values.mode }} mode{{ if include "telltail.scaled" . }}, {{ .Values.replicaCount }} pods{{ end }}).
+{{- if .Values.ingress.enabled }}
+Open {{ if .Values.ingress.tls }}https{{ else }}http{{ end }}://{{ (first .Values.ingress.hosts).host }}/ and create the first (admin) user.
+{{- else }}
+Open it locally, then create the first (admin) user:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "telltail.fullname" . }} 5341:{{ .Values.service.port }}
+  http://localhost:5341/
+{{- end }}
+OTLP/gRPC ingest: {{ include "telltail.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.otlpGrpcPort }}

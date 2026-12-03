@@ -1,0 +1,6 @@
+apiVersion: v2
+name: telltail
+description: Self-hosted structured logging and tracing. Single node (embedded store) or scaled mode (ClickHouse, PostgreSQL, Redis).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

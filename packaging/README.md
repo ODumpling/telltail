@@ -86,3 +86,20 @@ docker compose -f packaging/scaled/compose.yaml up -d --build
 ```
 
 Each node needs `Cluster__Enabled=true`, `Cluster__Redis=<host:port>`, `Storage__Provider=ClickHouse` (+ `Storage__ClickHouse__ConnectionString`) and `Metadata__Provider=Postgres` (+ `Metadata__ConnectionString`); a node refuses to start with the embedded store or SQLite. Alerts and retention run on one node at a time (a Postgres lock; another node takes over within seconds if it stops). Sign-in keys are kept in PostgreSQL, so any node accepts any session. The load balancer must keep a browser on one node (sticky cookie) and allow WebSockets on `/hubs/`. Connect to PostgreSQL directly, not through a transaction-pooling proxy. Give each deployment its own Redis (nodes talk over a fixed channel).
+
+## Kubernetes (Helm)
+
+[`helm/telltail`](helm/telltail) runs either mode. Build the image and push it where the cluster can pull it (`docker build -t <registry>/telltail:<tag> .`), then:
+
+```sh
+# Single node: embedded store on a persistent volume.
+helm install telltail packaging/helm/telltail --set image.repository=<registry>/telltail --set image.tag=<tag>
+
+# Scaled: N pods sharing external stores; the Secret holds their connection strings.
+kubectl create secret generic telltail-stores --from-literal=clickhouse-connection-string='Host=...' \
+  --from-literal=postgres-connection-string='Host=...' --from-literal=redis-connection-string='redis:6379,password=...'
+helm install telltail packaging/helm/telltail --set mode=scaled --set replicaCount=3 \
+  --set image.repository=<registry>/telltail --set image.tag=<tag> --set existingSecret=telltail-stores
+```
+
+Instead of `existingSecret`, set `<store>.connectionString`, or `<store>.bundled.enabled=true` to run that store as one in-cluster pod (small installs; its password is generated unless set). `ingress.enabled` adds an Ingress with cookie affinity for live tail (`ingress.stickySessions`; set for ingress-nginx and Traefik, other controllers need their own annotations). OTLP/gRPC is on the Service's port 4317 (`service.type: LoadBalancer` to expose it). Every setting is in [`values.yaml`](helm/telltail/values.yaml); other configuration goes in `env`.

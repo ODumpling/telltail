@@ -1,0 +1,114 @@
+# single: one pod, events and metadata on a persistent volume (embedded store + SQLite).
+# scaled: `replicaCount` stateless pods sharing ClickHouse (events), PostgreSQL (metadata) and Redis (live tail between pods).
+mode: single
+
+# Pods in scaled mode (single mode always runs one).
+replicaCount: 2
+
+image:
+  # Build it from the repository root (`docker build -t <registry>/telltail:<tag> .`) and push it where the cluster can pull.
+  repository: telltail
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Secret with the external stores' connection strings (keys clickhouse-connection-string,
+# postgres-connection-string, redis-connection-string), used instead of `<store>.connectionString`.
+existingSecret: ""
+
+# Extra environment variables (configuration, e.g. `Ingest__RequireApiKey`, `Alerts__PublicUrl`, `Auth__Oidc__Authority`).
+env: []
+envFrom: []
+
+service:
+  type: ClusterIP
+  port: 80
+  # OTLP/gRPC ingest (cleartext HTTP/2).
+  otlpGrpcPort: 4317
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # Live tail's hub connection must stay on the pod it negotiated with. true adds cookie affinity for ingress-nginx
+  # (Ingress annotations) and Traefik (Service annotations); for another controller, set its affinity annotations yourself.
+  # WebSockets on /hubs/ must be allowed (both controllers above allow them by default).
+  stickySessions: true
+  hosts:
+    - host: telltail.example.com
+  tls: []
+  #  - secretName: telltail-tls
+  #    hosts: [telltail.example.com]
+
+# Single mode: the volume for events and metadata.
+persistence:
+  size: 10Gi
+  storageClass: ""
+  # Use an existing PersistentVolumeClaim instead of creating one.
+  existingClaim: ""
+
+resources: {}
+#  requests: { cpu: 250m, memory: 512Mi }
+#  limits: { memory: 2Gi }
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1654
+  runAsGroup: 1654
+  fsGroup: 1654
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# Scaled mode stores. Each one is either external (set `connectionString`, or the key in `existingSecret`) or
+# bundled (one in-cluster pod, fine for small installs; use a managed or replicated service for production).
+clickhouse:
+  # e.g. Host=clickhouse;Port=8123;Protocol=http;Database=telltail;Username=telltail;Password=...
+  connectionString: ""
+  bundled:
+    enabled: false
+    image: clickhouse/clickhouse-server:25.8
+    # Letters and digits. Generated (and kept across upgrades) when empty. Set it before the first install: changing it
+    # later does not change the store's own password.
+    password: ""
+    persistence:
+      size: 20Gi
+      storageClass: ""
+    resources: {}
+
+postgres:
+  # e.g. Host=postgres;Database=telltail;Username=telltail;Password=...  (directly, not through a transaction-pooling proxy)
+  connectionString: ""
+  bundled:
+    enabled: false
+    image: postgres:17-alpine
+    password: ""
+    persistence:
+      size: 5Gi
+      storageClass: ""
+    resources: {}
+
+redis:
+  # StackExchange.Redis format, e.g. redis:6379,password=...  Give each deployment its own Redis.
+  connectionString: ""
+  bundled:
+    enabled: false
+    image: redis:7-alpine
+    password: ""
+    resources: {}

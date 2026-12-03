@@ -1,0 +1,53 @@
+{{- if and (include "telltail.scaled" .) .Values.redis.bundled.enabled }}
+{{- $name := include "telltail.storeName" (dict "ctx" . "store" "redis") }}
+{{- $b := .Values.redis.bundled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+spec:
+  ports:
+    - name: redis
+      port: 6379
+  selector:
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "redis") | nindent 4 }}
+---
+# Pub/sub only (live tail between pods): nothing to persist.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "redis") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "telltail.selectorLabels" (dict "ctx" . "component" "redis") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "telltail.selectorLabels" (dict "ctx" . "component" "redis") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: redis
+          image: {{ $b.image }}
+          args: [--requirepass, $(REDIS_PASSWORD), --save, "", --appendonly, "no"]
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ include "telltail.fullname" . }}, key: redis-password } }
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            tcpSocket: { port: redis }
+            periodSeconds: 5
+          {{- with $b.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

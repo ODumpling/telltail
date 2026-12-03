@@ -1,0 +1,153 @@
+{{- $scaled := include "telltail.scaled" . }}
+{{- $fullname := include "telltail.fullname" . }}
+{{- $secret := include "telltail.secretName" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 4 }}
+spec:
+  replicas: {{ if $scaled }}{{ .Values.replicaCount }}{{ else }}1{{ end }}
+  strategy:
+    {{- if $scaled }}
+    type: RollingUpdate
+    {{- else }}
+    # One process owns the data volume.
+    type: Recreate
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Restart on credential changes (generated passwords never change).
+        checksum/secret: {{ list .Values.existingSecret .Values.clickhouse.connectionString .Values.clickhouse.bundled.password .Values.postgres.connectionString .Values.postgres.bundled.password .Values.redis.connectionString .Values.redis.bundled.password | toJson | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      # The app is not PID 1, which ignores SIGABRT: a crash at startup (e.g. a store not up yet) would hang, not restart.
+      shareProcessNamespace: true
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: telltail
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: otlp-grpc
+              containerPort: 4317
+          env:
+            # Unprivileged port: no NET_BIND_SERVICE needed.
+            - name: ASPNETCORE_HTTP_PORTS
+              value: "8080"
+            - name: Ingest__OtlpGrpcUrl
+              value: "http://*:4317"
+            - name: Storage__DataPath
+              value: /data
+            {{- if .Values.ingress.enabled }}
+            # Client IPs (login rate limit, audit log) come from the ingress controller's X-Forwarded-For.
+            - name: ASPNETCORE_FORWARDEDHEADERS_ENABLED
+              value: "true"
+            {{- end }}
+            {{- if $scaled }}
+            - name: Cluster__Enabled
+              value: "true"
+            - name: Storage__Provider
+              value: ClickHouse
+            - name: Metadata__Provider
+              value: Postgres
+            {{- if .Values.clickhouse.bundled.enabled }}
+            - name: TELLTAIL_CLICKHOUSE_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $fullname }}, key: clickhouse-password } }
+            - name: Storage__ClickHouse__ConnectionString
+              value: "Host={{ include "telltail.storeName" (dict "ctx" . "store" "clickhouse") }};Port=8123;Protocol=http;Database=telltail;Username=telltail;Password=$(TELLTAIL_CLICKHOUSE_PASSWORD)"
+            {{- else }}
+            - name: Storage__ClickHouse__ConnectionString
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: clickhouse-connection-string } }
+            {{- end }}
+            {{- if .Values.postgres.bundled.enabled }}
+            - name: TELLTAIL_POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $fullname }}, key: postgres-password } }
+            - name: Metadata__ConnectionString
+              value: "Host={{ include "telltail.storeName" (dict "ctx" . "store" "postgres") }};Database=telltail;Username=telltail;Password=$(TELLTAIL_POSTGRES_PASSWORD)"
+            {{- else }}
+            - name: Metadata__ConnectionString
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: postgres-connection-string } }
+            {{- end }}
+            {{- if .Values.redis.bundled.enabled }}
+            - name: TELLTAIL_REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $fullname }}, key: redis-password } }
+            - name: Cluster__Redis
+              value: "{{ include "telltail.storeName" (dict "ctx" . "store" "redis") }}:6379,password=$(TELLTAIL_REDIS_PASSWORD)"
+            {{- else }}
+            - name: Cluster__Redis
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: redis-connection-string } }
+            {{- end }}
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          # Startup runs metadata migrations before the server listens.
+          startupProbe:
+            httpGet: { path: /health/live, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /health/ready, port: http }
+            periodSeconds: 5
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          {{- if $scaled }}
+          emptyDir: {}
+          {{- else }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default $fullname }}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
