@@ -53,8 +53,10 @@ public static class DeliveryRetry
                 return new DeliveryResult(n, null);
             }
 
+            // Taken as the attempt ends; one that fails just as the grace runs out errs toward sending again.
+            var stopped = cancellationToken.IsCancellationRequested && (attemptStop.IsCancellationRequested || (retry && n < attempts));
             onFailure(n, error);
-            if (cancellationToken.IsCancellationRequested && (attemptStop.IsCancellationRequested || (retry && n < attempts)))
+            if (stopped)
             {
                 // Cut off by the grace, or the stop prevents a retry: not tried out, so it says nothing about the channel.
                 return new DeliveryResult(n, error, Stopped: true);

@@ -134,7 +134,7 @@ public sealed partial class AlertHttpSender : IDisposable
             var text = Encoding.UTF8.GetString(buffer, 0, read).ReplaceLineEndings(" ").Trim();
             return text.Length > 200 ? text[..200] + "…" : text;
         }
-        catch (Exception ex) when (ex is IOException or HttpRequestException)
+        catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
         {
             return "";
         }

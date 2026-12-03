@@ -124,13 +124,17 @@ public sealed class AlertDeliveryTests
 
         // Resolving: A gets it; B fails and the stop comes before its retry.
         using var stop = new CancellationTokenSource();
+        var aArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         receiver.OnDelivery = async d =>
         {
             if (d.Path != "/b")
             {
+                aArrived.TrySetResult();
                 return null;
             }
 
+            // Stop only once A's attempt is under way.
+            await aArrived.Task.WaitAsync(Ct);
             await stop.CancelAsync();
             return HttpStatusCode.ServiceUnavailable;
         };
@@ -161,13 +165,17 @@ public sealed class AlertDeliveryTests
 
         // Resolving: A gets it; B rejects it for good (no retry) just as the stop comes.
         using var stop = new CancellationTokenSource();
+        var aArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         receiver.OnDelivery = async d =>
         {
             if (d.Path != "/b")
             {
+                aArrived.TrySetResult();
                 return null;
             }
 
+            // Stop only once A's attempt is under way.
+            await aArrived.Task.WaitAsync(Ct);
             await stop.CancelAsync();
             return HttpStatusCode.BadRequest;
         };
@@ -199,10 +207,17 @@ public sealed class AlertDeliveryTests
         // Fast answers; slow has it when the stop comes but never answers.
         using var stop = new CancellationTokenSource();
         var release = new TaskCompletionSource();
+        var fastArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         receiver.OnDelivery = async d =>
         {
+            if (d.Path == "/fast")
+            {
+                fastArrived.TrySetResult();
+            }
+
             if (d.Path == "/slow")
             {
+                await fastArrived.Task.WaitAsync(Ct);
                 await stop.CancelAsync();
                 await release.Task;
             }
