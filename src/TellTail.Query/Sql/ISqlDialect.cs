@@ -54,6 +54,18 @@ public interface ISqlDialect
     string ContainsIgnoreCase(string expression, string text);
 
     /// <summary>
+    /// The value to bind for a TQL <c>matches</c> pattern (RE2 syntax already checked by <see cref="TqlRegex"/>), set up
+    /// so the backend reads it with RE2's defaults: <c>.</c> doesn't match <c>\n</c>, <c>^</c>/<c>$</c> only at the ends.
+    /// </summary>
+    string RegexPattern(string pattern);
+
+    /// <summary>
+    /// SQL condition: the RE2 regular expression bound at <paramref name="pattern"/> (a <see cref="RegexPattern"/> value)
+    /// matches somewhere in text <paramref name="expression"/>.
+    /// </summary>
+    string Matches(string expression, string pattern);
+
+    /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as canonical JSON text,
     /// equal for equal values (so it groups and counts distinct values); NULL when the path is missing or holds JSON null.
     /// </summary>

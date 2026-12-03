@@ -87,6 +87,7 @@ describe('tqlCompletions', () => {
     expect(labels('Unknown = |')).toEqual([])
     expect(labels('Elapsed like |')).toEqual([])
     expect(labels('`http.method` ci_contains |')).toEqual(["'GET'", "'POST'"])
+    expect(complete('`http.method` matches |', true)).toBeNull()
   })
 
   it('replaces the whole value being typed, including a closing quote', () => {
@@ -94,7 +95,7 @@ describe('tqlCompletions', () => {
   })
 
   it('offers operators and joins after an operand', () => {
-    expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'and', 'or'])
+    expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'matches', 'and', 'or'])
     expect(labels("Elapsed > 5 a|")).toEqual(['and', 'or'])
     expect(labels('select count(*) w|')).toEqual(['and', 'or', 'where', 'group by'])
   })

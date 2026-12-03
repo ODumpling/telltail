@@ -37,6 +37,7 @@ public sealed class AggregateTests
     [InlineData("select = 1")]
     [InlineData("select like 'ok'")]
     [InlineData("select CI_CONTAINS 'ok'")]
+    [InlineData("select matches 'ok'")]
     [InlineData("select")]
     [InlineData("selected = 1")]
     [InlineData("@Level = 'Error'")]

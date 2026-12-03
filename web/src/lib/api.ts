@@ -298,11 +298,11 @@ export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'ag
 export type AggregateResult = { columns: ResultColumn[]; rows: unknown[][]; truncated: boolean }
 
 /**
- * Same rule as the server: `select` followed by a name other than `like`/`ci_contains` (so `select = 1` and
- * `select like 'x'` stay filters on an attribute called select).
+ * Same rule as the server: `select` followed by a name other than `like`/`ci_contains`/`matches` (so `select = 1`
+ * and `select like 'x'` stay filters on an attribute called select).
  */
 export const isAggregateQuery = (text: string) =>
-  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
+  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
 
 /** Server maximum (`EventAggregation.MaxLimit`; `Query:MaxRows` may lower it). */
 export const aggregateRowLimit = 10_000

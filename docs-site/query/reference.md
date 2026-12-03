@@ -10,7 +10,7 @@ TQL (TellTail query language) has two forms:
 select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by time(5m)
 ```
 
-Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `has`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `has`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
 
 ## Properties
 
@@ -110,15 +110,37 @@ Rules shared by every storage backend:
 | --- | --- |
 | `p like 'pattern'` | Case-sensitive match of the **whole** value. `%` matches any run of characters (including none); every other character, `_` and `\` included, matches itself |
 | `p ci_contains 'text'` | Case-insensitive substring match; no wildcards |
+| `p matches 'regex'` | Regular expression found **anywhere** in the value (anchor with `^` and `$`); see [Regular expressions](#regular-expressions) |
 | `'text'` on its own | Message search: `@Message ci_contains 'text'` (on spans: `@Name ci_contains 'text'`) |
 
 ```tql
 Path like '/api/%'
 @Exception ci_contains 'timeout'
 'payment failed'
+RequestPath matches '^/api/v\d+/orders/'
 ```
 
 Text operators work on text built-ins and string attributes; non-text built-ins (`@Timestamp`, `@EventType`, `@Id`, `@Duration`) are an error, and a non-string attribute value never matches.
+
+### Regular expressions
+
+`matches` takes [RE2 syntax](https://github.com/google/re2/wiki/Syntax), the same in stored queries and live tail. TQL strings have no backslash escapes, so write the pattern as is: `'\d+'` is the regex `\d+`; double a quote to include it (`'it''s'`).
+
+```tql
+Code matches '^ERR-\d{4}$'
+@Message matches '(?i)timed? ?out'
+@Exception matches '(?s)TimeoutException.*at Checkout\.'
+@Resource.host.name matches '^web-[0-9]+$'
+```
+
+- **Search:** true when the pattern matches anywhere in the value. `^` and `$` match only at its start and end (`$` not before a final `\n`).
+- **Flags:** `(?i)` case-insensitive, `(?s)` lets `.` match `\n` (by default it doesn't), `(?m)` makes `^` and `$` match around each `\n` (only LF counts as a line break, not `\r`); also scoped, as `(?i:...)`, or turned off, as `(?-i)`. `(?U)` (ungreedy) is accepted and changes nothing, since only whether the value matches counts.
+- **Characters:** `.` and classes match one Unicode code point (`😀` is one). `\d`, `\w`, `\s` and `\b` are ASCII (`\d` is `[0-9]`); use `\p{L}`, `\p{Nd}` (and other general categories, `\pL`, `\P{L}`) for Unicode. `[[:alpha:]]`-style classes are ASCII too. `[^a]`, `\D`, `\W` and `\S` match `\n`.
+- **Escapes:** `\` before any punctuation matches it literally (`\.`, `\(`, `\{`, `\\`). `\t`, `\n`, `\r`, `\f`, `\v`, `\a`, `\x41`, `\x{1F600}`.
+- **Case-insensitive** matching uses simple Unicode case folding: `(?i)k` also matches the Kelvin sign `K` (U+212A) and `(?i)σ` all three sigmas, but `(?i)ß` never matches `ss`, and Turkish dotted/dotless `İ` and `ı` don't fold to `i`/`I`.
+- **Not supported** (an error): backreferences (`\1`), lookahead and lookbehind, atomic and named groups, `\Q...\E`, octal escapes, a repeat with nothing before it (`*a`), on an anchor (`^*`) or right after another (`a**`), `{` that isn't a repeat (`a{x`, `a{02}`; write `\{`). Of Unicode classes, only general categories are supported: not scripts (`\p{Greek}`) and not `\p{C}` (use `\p{Cc}`, `\p{Cf}` or `\p{Co}`).
+- **Size:** a repeat count is at most 1000 (`{n,m}`), and so is the product of nested ones (`(a{10}){100}`); a pattern whose compiled form would be too large (such as a Unicode class repeated more than about 100 times, `\p{L}{200}`) is an error. Stores match in time linear in the value's length, so no pattern can hang a query.
+- **Differences:** live tail's `\b` and `\B` also count non-ASCII letters, digits and marks as word characters (stored queries count only `[0-9A-Za-z_]`). Unicode categories and case folding come from each engine's Unicode tables (the embedded store's, ClickHouse's and live tail's are different versions), so they can disagree on newer or unusual characters: for example ClickHouse folds the ligatures `ﬅ` and `ﬆ` together under `(?i)` and the embedded store doesn't. Live tail runs .NET's regex engine and, if a value takes it more than 20 ms (a pattern like `(a+)+$`), finishes that value, and from then on the pattern, with .NET's linear-time engine; a value that takes longer than 250 ms there (only possible for very large values), or a pattern too large for that engine (a few dozen repeats of a Unicode class can be), counts as not matching.
 
 ## has()
 
@@ -206,6 +228,7 @@ A word like `select`, `where`, `group`, `by` or `time` is only a keyword where t
 | Aggregates in one `select` | 16 |
 | `group by` keys | 8 |
 | `time()` bucket width | 1s to 366d |
+| `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
 | Aggregate rows (`POST /api/query` `limit`) | default 1000, max 10000 |
 | Traces per list (`GET /api/traces` `limit`) | default 100, max 1000 |

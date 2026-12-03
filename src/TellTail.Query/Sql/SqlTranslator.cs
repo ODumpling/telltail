@@ -288,9 +288,12 @@ public static class SqlTranslator
                 _ => throw Unsupported(m.Property),
             };
 
-            var condition = m.Operator == TextMatchOperator.Like
-                ? dialect.Like(expression, Bind(dialect.LikePattern(m.Pattern.Value), SqlType.String))
-                : dialect.ContainsIgnoreCase(expression, Bind(m.Pattern.Value, SqlType.String));
+            var condition = m.Operator switch
+            {
+                TextMatchOperator.Like => dialect.Like(expression, Bind(dialect.LikePattern(m.Pattern.Value), SqlType.String)),
+                TextMatchOperator.Matches => dialect.Matches(expression, Bind(dialect.RegexPattern(m.Pattern.Value), SqlType.String)),
+                _ => dialect.ContainsIgnoreCase(expression, Bind(m.Pattern.Value, SqlType.String)),
+            };
             return nullable ? $"coalesce({condition}, false)" : $"({condition})";
         }
 

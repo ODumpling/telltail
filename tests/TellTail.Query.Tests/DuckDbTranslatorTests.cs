@@ -53,6 +53,8 @@ public sealed class DuckDbTranslatorTests
         { "@Service like '%-api'", "coalesce(service LIKE $tql0 ESCAPE '\\', false)", ["%-api"] },
         { "Path like '/a_b/%'", $"coalesce({Str} LIKE $tql1 ESCAPE '\\', false)", ["/Path", "/a\\_b/%"] },
         { "Path ci_contains 'Ab'", $"coalesce(contains(lower({Str}), lower($tql1)), false)", ["/Path", "Ab"] },
+        { @"@Message matches '^GET /api/v\d+'", "(regexp_matches(message, $tql0))", [@"(^GET /api/v\d+)"] },
+        { "Path matches '(?i)a.b'", $"coalesce(regexp_matches({Str}, $tql1), false)", ["/Path", "((?i)a.b)"] },
         { "has(@Exception)", "(NOT (exception IS NULL))", [] },
         { "has(@Level)", "(NOT (level IS NULL))", [] },
         { "has(Customer.Tier)", "(NOT (coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL'))", ["/Customer/Tier"] },

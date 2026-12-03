@@ -11,9 +11,10 @@ namespace TellTail.Core.Events;
 /// <remarks>
 /// What the store does, and so this does: timestamps compare at microsecond precision; text orders by code point
 /// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time with the store's own table
-/// (<see cref="CaseMapping"/>: simple case mapping, U+0130 to <c>i</c>); attribute paths follow JSON Pointer rules (the
-/// first of duplicate keys; array elements by a canonical index); numbers compare as doubles, so a JSON number too
-/// large for one is ±infinity.
+/// (<see cref="CaseMapping"/>: simple case mapping, U+0130 to <c>i</c>); <c>matches</c> runs <see cref="TqlRegex"/>'s
+/// .NET translation of the RE2 pattern (time-limited per value, see <see cref="TqlRegex.Matcher"/>); attribute paths
+/// follow JSON Pointer rules (the first of duplicate keys; array elements by a canonical index); numbers compare as
+/// doubles, so a JSON number too large for one is ±infinity.
 /// </remarks>
 public static class EventPredicate
 {
@@ -154,6 +155,12 @@ public static class EventPredicate
             ResourceProperty r => e => e.Resource.TryGetValue(r.Key, out var s) ? s : null,
             _ => throw Unsupported(m.Property),
         };
+
+        if (m.Operator == TextMatchOperator.Matches)
+        {
+            var regex = TqlRegex.Compile(m.Pattern.Value);
+            return e => value(e) is { } s && regex.IsMatch(s);
+        }
 
         if (m.Operator == TextMatchOperator.CiContains)
         {

@@ -20,6 +20,34 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, Labels(LiveEvents.Where(EventPredicate.Compile(parsed))));
     }
 
+    /// <summary>Regular expressions: the stores (RE2) and live tail (the .NET translation) match the same events.</summary>
+    [Theory]
+    [MemberData(nameof(FilterCases.Regex), MemberType = typeof(FilterCases))]
+    public async Task Regex_matches_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("regex", RegexEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, RegexLabels(stored));
+        Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed))));
+    }
+
+    /// <summary>Patterns at the size limits still compile on the store.</summary>
+    [Theory]
+    [InlineData(@"\p{L}{100}")]
+    [InlineData("(a{10}){100}")]
+    [InlineData(".{1000}")]
+    [InlineData("^.{1000}")]
+    [InlineData("[^a]{1000}$")]
+    public async Task Regex_at_the_limits_runs_on_the_store(string pattern)
+    {
+        var data = await Backend.DatasetAsync("regex", RegexEvents);
+
+        Assert.Empty(await data.Query.SearchAsync(new EventSearch { Filter = TqlParser.Parse($"@Message matches '{pattern}'"), Limit = 10 }, Ct));
+    }
+
     [Theory]
     [MemberData(nameof(Text), MemberType = typeof(FilterCases))]
     public async Task Searches_text(string filter, string[] expected) =>
@@ -81,6 +109,9 @@ public abstract partial class StorageConformanceTests<TBackend>
     private Task<Dataset> TextAsync() => Backend.DatasetAsync("text", TextData);
 
     private Task<Dataset> AttributesAsync() => Backend.DatasetAsync("attributes", AttributeData);
+
+    private static string[] RegexLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(RegexEvents, x => x.Id == e.Id)).Order().Select(i => $"r{i + 1}")];
 
     private static string[] Labels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(LiveEvents, x => x.Id == e.Id)).Order().Select(i => $"e{i + 1}")];

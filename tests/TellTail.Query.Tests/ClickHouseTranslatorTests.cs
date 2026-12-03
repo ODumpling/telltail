@@ -45,6 +45,9 @@ public sealed class ClickHouseTranslatorTests
             ["[\"Path\"]", "api"]
         },
         { "Path like '%/x'", $"coalesce({Str} LIKE {{tql1:String}}, false)", ["[\"Path\"]", "%/x"] },
+        // ClickHouse's . matches \n by default; (?-s) restores RE2's default, and |\b\B turns its substring analysis off.
+        { @"@Message matches '^GET /api/v\d+'", "(match(message, {tql0:String}))", [@"(?-s)\b\B|(?:^GET /api/v\d+)"] },
+        { "Path matches '(?s)a.b|c'", $"coalesce(match({Str}, {{tql1:String}}), false)", ["[\"Path\"]", @"(?-s)\b\B|(?:(?s)a.b|c)"] },
         { "has(@Service)", "(NOT (service IS NULL))", [] },
         { "@Service != 'api'", "(NOT coalesce(service = {tql0:String}, false))", ["api"] },
         { "@Level >= 'Warning'", "coalesce(CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END >= {tql0:Float64}, false)", [3] },

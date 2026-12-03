@@ -36,15 +36,15 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 100))
 
 describe('QueryEditor', () => {
   it('highlights keywords, strings, numbers, properties, built-ins and operators', async () => {
-    renderEditor({ value: "@Level = 'Error' and `http.method` != 5 or not has(x) and a like 'b%'" })
+    renderEditor({ value: "@Level = 'Error' and `http.method` != 5 or not has(x) and a like 'b%' or a matches '^b'" })
 
     const box = editorBox()
     const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
     // The parser runs in the background.
     await waitFor(() => expect(text('.tql-builtin')).toEqual(['@Level']))
-    expect(text('.tql-string')).toEqual(["'Error'", "'b%'"])
-    expect(text('.tql-keyword')).toEqual(['and', 'or', 'not', 'and', 'like'])
-    expect(text('.tql-property')).toEqual(['`http.method`', 'x', 'a'])
+    expect(text('.tql-string')).toEqual(["'Error'", "'b%'", "'^b'"])
+    expect(text('.tql-keyword')).toEqual(['and', 'or', 'not', 'and', 'like', 'or', 'matches'])
+    expect(text('.tql-property')).toEqual(['`http.method`', 'x', 'a', 'a'])
     expect(text('.tql-number')).toEqual(['5'])
     expect(text('.tql-operator')).toEqual(['=', '!='])
     expect(text('.tql-function')).toEqual(['has'])

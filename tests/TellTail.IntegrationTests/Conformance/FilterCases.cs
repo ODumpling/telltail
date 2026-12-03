@@ -317,6 +317,96 @@ public static class FilterCases
         .Where(c => c.GetProperty("include").ValueKind == JsonValueKind.String)
         .Select(c => c.GetProperty("include").GetString()!));
 
+    public static readonly LogEvent[] RegexEvents =
+    [
+        Event("20000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "GET /api/v2/orders/42 200", 1,
+            """{"Path":"/api/v2/orders/42","Code":"ERR-1042","n":42}""", resource: new() { ["host"] = "web-12" }),
+        Event("20000000-0000-0000-0000-000000000002", T0.AddSeconds(1), LogLevels.Error, "line one\nline two", 2, "{}",
+            exception: "System.TimeoutException: boom\n   at Foo.Bar()", service: "api"),
+        Event("20000000-0000-0000-0000-000000000003", T0.AddSeconds(2), LogLevels.Warning, "Straße KELVIN K ſ ΟΔΟΣ", 3, "{}"),
+        Event("20000000-0000-0000-0000-000000000004", T0.AddSeconds(3), LogLevels.Information, "emoji 😀 x", 4, """{"s":"😀"}"""),
+        Event("20000000-0000-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Information, "ends with newline\n", 5, "{}"),
+        Event("20000000-0000-0000-0000-000000000006", T0.AddSeconds(5), LogLevels.Debug, @"a.b*c (paren) [x] {y} back\slash $5 ^caret|pipe", 6, "{}"),
+        Event("20000000-0000-0000-0000-000000000007", T0.AddSeconds(6), LogLevels.Information, "٣ arabic digit é word", 7, """{"Code":1042}"""),
+        Event("20000000-0000-0000-0000-000000000008", T0.AddSeconds(7), LogLevels.Information, "", 8, "{}"),
+    ];
+
+    /// <summary>
+    /// <c>matches</c> over <see cref="RegexEvents"/>: the labels (r1 = the first event, ...) of the matches. RE2 semantics
+    /// on every backend and in live tail: <c>.</c>, <c>^</c> and <c>$</c> around <c>\n</c>, flags, case folding, code points.
+    /// </summary>
+    public static TheoryData<string, string[]> Regex => new()
+    {
+        // Unanchored search; missing or non-string values never match.
+        { @"@Message matches '^GET /api/v\d+/'", ["r1"] },
+        { @"Path matches 'orders/\d+$'", ["r1"] },
+        { @"Code matches '^ERR-\d{4}$'", ["r1"] },
+        { "not Code matches 'ERR'", ["r2", "r3", "r4", "r5", "r6", "r7", "r8"] },
+        { "n matches '42'", [] },
+        { "@Service matches 'x'", [] },
+        { @"@Resource.host matches '^web-\d+$'", ["r1"] },
+        { "@Message matches ''", ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"] },
+        { "@Message matches '^$'", ["r8"] },
+        { "@Message matches '(?i)GET|EMOJI'", ["r1", "r4"] },
+        { "@Message matches '^(?:[a-z]+ ){2}'", ["r5"] },
+
+        // Line breaks: . skips \n unless (?s); ^/$ are the value's ends unless (?m); $ isn't before a final \n.
+        { "@Message matches 'one.line'", [] },
+        { "@Message matches '(?s)one.line'", ["r2"] },
+        { @"@Message matches 'one\nline'", ["r2"] },
+        { "@Message matches 'one[^x]line'", ["r2"] },
+        { @"@Message matches 'one\sline'", ["r2"] },
+        { "@Message matches '^line two$'", [] },
+        { "@Message matches '(?m)^line two$'", ["r2"] },
+        { "@Message matches 'newline$'", [] },
+        { @"@Message matches 'newline\n$'", ["r5"] },
+        { "@Message matches '(?m)newline$'", ["r5"] },
+        { @"@Message matches '\p{L}\n$'", ["r5"] },
+        { @"@Message matches '[^\p{L}]$'", ["r1", "r5"] },
+        { "@Exception matches 'Timeout.*Foo'", [] },
+        { "@Exception matches '(?s)Timeout.*Foo'", ["r2"] },
+
+        // Case folding (simple Unicode folding): Kelvin sign, long s, sigmas, ẞ; never ß to ss.
+        { "@Message matches 'kelvin'", [] },
+        { "@Message matches '(?i)kelvin k s'", ["r3"] },
+        { @"@Message matches '\x{212A}'", ["r3"] },
+        { "@Message matches '(?i)οδοσ'", ["r3"] },
+        { "@Message matches '(?i)STRAẞE'", ["r3"] },
+        { "@Message matches '(?i)strasse'", [] },
+
+        // Code points, not UTF-16 units; ASCII \d \w \s, Unicode \p{...}.
+        { "s matches '^.$'", ["r4"] },
+        { "s matches '^..$'", [] },
+        { "@Message matches '[😀]'", ["r4"] },
+        { @"@Message matches '[\x{1F600}-\x{1F64F}] x$'", ["r4"] },
+        { "@Message matches '^(?:GET|emoji) 😀? ?[/x]'", ["r1", "r4"] },
+        { "@Message matches '^GET ü{0,2}/api'", ["r1"] },
+        { @"@Message matches '\d'", ["r1", "r6"] },
+        { @"@Message matches '\p{Nd}'", ["r1", "r6", "r7"] },
+        { @"@Message matches '\bword\b'", ["r7"] },
+        { @"@Message matches '^\p{L}+ \p{Lu}+'", ["r3"] },
+
+        // Escaped metacharacters.
+        { @"@Message matches 'a\.b\*c \(paren\) \[x\] \{y\} back\\slash \$5 \^caret\|pipe'", ["r6"] },
+        { @"@Message matches 'a.b\*c'", ["r6"] },
+        { @"@Message matches '[]a]\.b'", ["r6"] },
+        { "@Message matches '[^]a]a'", ["r1", "r3", "r6", "r7"] },
+        { "@Message matches '[^])]paren'", ["r6"] },
+        { @"@Message matches '\x47ET'", ["r1"] },
+        { @"@Message matches '\pL\.b'", ["r6"] },
+        { @"@Message matches '\PN😀'", ["r4"] },
+
+        // Empty groups and anchors in odd places (store regex optimizers misread these unless guarded).
+        { "@Message matches '(?:)GET'", ["r1"] },
+        { "@Message matches 'GET(?:)'", ["r1"] },
+        { "@Message matches 'a^'", [] },
+        { "@Message matches 'x$a'", [] },
+        { @"@Message matches 'a\zb'", [] },
+        { @"@Message matches '\A(?:\A)'", ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"] },
+        { @"@Message matches '$\z'", ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"] },
+        { "@Message matches '(?m)$^'", ["r5", "r8"] },
+    };
+
     private static LogEvent Event(
         string id, DateTimeOffset timestamp, string level, string message, uint templateHash, string attributes,
         string? template = null, string? exception = null, string? service = null, string? environment = null,

@@ -123,6 +123,7 @@ export function pathKeys(text: string): string[] {
   return keys
 }
 
+const textOperators = new Set(['like', 'ci_contains', 'matches'])
 const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time'])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
@@ -146,7 +147,7 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
     let style: string
     if (type === 'name') {
       const after = state.prev
-      if ((word === 'like' || word === 'ci_contains') && isOperand(after)) style = 'keyword'
+      if (textOperators.has(word) && isOperand(after)) style = 'keyword'
       else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next)) {
         style = 'keyword'
         state.select = true
@@ -238,9 +239,11 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // property = |  or  property like |
     const valueSlot =
       prev && subject && (subject.type === 'name' || subject.type === 'builtin') &&
-      ((prev.type === 'operator' && comparison.has(prev.text)) || (prev.type === 'name' && /^(like|ci_contains)$/i.test(prev.text)))
+      ((prev.type === 'operator' && comparison.has(prev.text)) || (prev.type === 'name' && textOperators.has(prev.text.toLowerCase())))
     if (valueSlot) {
       if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
+      // A regular expression isn't a value; stored values would need escaping to work as one.
+      if (prev.text.toLowerCase() === 'matches') return null
       // like / ci_contains take text only.
       const options = valuesFor(subject, data).filter((o) => prev.type === 'operator' || o.type === 'text')
       return options.length > 0 ? { from, to, options } : null
@@ -253,7 +256,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by)$/i.test(prev.text))) {
       const property = prev.type === 'name' || prev.type === 'builtin'
       const options: Completion[] = [
-        ...(property ? ['like', 'ci_contains'].map((label) => ({ label, type: 'keyword' })) : []),
+        ...(property ? [...textOperators].map((label) => ({ label, type: 'keyword' })) : []),
         ...['and', 'or'].map((label) => ({ label, type: 'keyword' })),
         ...(select ? ['where', 'group by'].map((label) => ({ label, type: 'keyword' })) : []),
       ]
