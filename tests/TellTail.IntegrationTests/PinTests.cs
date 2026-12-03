@@ -79,7 +79,7 @@ public sealed class PinTests : IAsyncDisposable
         Assert.Empty((await admin.GetFromJsonAsync<List<PinDto>>("/api/pins", Ct))!);
 
         var audit = (await admin.GetFromJsonAsync<AuditEndpoints.AuditPage>("/api/audit?action=event", Ct))!.Entries;
-        Assert.Contains(audit, e => e is { Action: AuditActions.EventPin, Actor.Name: "alice", Target: { Type: AuditTargets.Event, Name: "Payment failed" }, Details: "INC-12 evidence" }
+        Assert.Contains(audit, e => e is { Action: AuditActions.EventPin, Actor.Name: "alice", Target: { Type: AuditTargets.Event, Name: "Payment failed" }, Details: null }
             && e.Target.Id == pinnedId.ToString());
         Assert.Contains(audit, e => e is { Action: AuditActions.EventUnpin, Actor.Name: "alice" } && e.Target!.Id == pinnedId.ToString());
     }

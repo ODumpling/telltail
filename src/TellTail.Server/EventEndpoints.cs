@@ -203,8 +203,9 @@ public static class EventEndpoints
     }
 
     /// <summary>
-    /// One event by id, hot or sealed, else its pinned copy (<see cref="PinService"/>), so a pinned event's link outlives
-    /// retention. 400 if the id isn't a UUID, 404 if the event is neither stored nor pinned.
+    /// One event by id: its pinned copy (<see cref="PinService"/>) if pinned, so a pinned event's link outlives retention
+    /// and never waits on a storage scan; else the stored event, hot or sealed. 400 if the id isn't a UUID, 404 if the
+    /// event is neither pinned nor stored.
     /// </summary>
     private static async Task<IResult> Get(string id, IEventQuery query, PinService pins, CancellationToken cancellationToken)
     {
@@ -213,8 +214,9 @@ public static class EventEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["id"] = ["An event id is a UUID."] });
         }
 
-        var stored = await FindAsync(query, guid, cancellationToken) ?? await pins.GetEventAsync(guid, cancellationToken);
-        return stored is null ? TypedResults.NotFound() : TypedResults.Ok(stored);
+        // A pin is an exact copy of the stored event (stored events never change), and a key lookup.
+        var found = await pins.GetEventAsync(guid, cancellationToken) ?? await FindAsync(query, guid, cancellationToken);
+        return found is null ? TypedResults.NotFound() : TypedResults.Ok(found);
     }
 
     /// <summary>The stored event with this id (hot or sealed), or null.</summary>

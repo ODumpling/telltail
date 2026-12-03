@@ -86,7 +86,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity linked to a user)
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`
-- Pinned events: `event.pin` (with the note), `event.unpin`
+- Pinned events: `event.pin`, `event.unpin` (the event's id and message; not the note)
 - Storage migration: `storage.migration_test`, `storage.migration_start`, `storage.migration_pause`, `storage.migration_resume`, `storage.cutover`
 
 Admins browse it under **Settings › Audit log**, filtering by action, actor, target, outcome and time, or via `GET /api/audit`. Entries are kept 365 days by default ([Retention](/operations/retention)).

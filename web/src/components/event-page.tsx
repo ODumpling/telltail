@@ -22,9 +22,11 @@ const nearby = (timestamp: string) => {
  * from its pinned copy (if pinned), so a pinned event's link outlives retention.
  */
 export function EventPage({ id }: { id: string }) {
-  const { data, error } = useQuery(eventQuery(id))
-  const event = data?.event
-  const copy = useEventCopy(id, data?.json)
+  // Rechecked on every visit: the event may have been unpinned, or removed by retention, since it was cached.
+  const { data, error } = useQuery({ ...eventQuery(id), staleTime: 0 })
+  const gone = error instanceof NotFoundError
+  const event = gone ? undefined : data?.event
+  const copy = useEventCopy(id, gone ? undefined : data?.json)
   const navigate = useNavigate()
   const linkClass = 'text-sm underline underline-offset-2'
 
@@ -40,7 +42,11 @@ export function EventPage({ id }: { id: string }) {
           <div className="flex shrink-0 gap-1">{copy.buttons}</div>
         </div>
         {copy.fallback}
-        {event ? (
+        {gone ? (
+          <p className="mt-2 text-muted-foreground">
+            This event isn’t stored or pinned. Retention may have removed it, or the link may be wrong.
+          </p>
+        ) : event ? (
           <>
             <PinControl eventId={id} />
             <EventBody
@@ -51,10 +57,6 @@ export function EventPage({ id }: { id: string }) {
               Show events from {nearbyMinutes} minutes either side
             </Link>
           </>
-        ) : error instanceof NotFoundError ? (
-          <p className="mt-2 text-muted-foreground">
-            This event isn’t stored or pinned. Retention may have removed it, or the link may be wrong.
-          </p>
         ) : error ? (
           <p role="alert" className="mt-2 text-destructive">
             {queryErrorMessage(error, 'Couldn’t load this event. Check that the server is running, then try again.')}

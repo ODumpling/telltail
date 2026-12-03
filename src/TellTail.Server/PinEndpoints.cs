@@ -73,7 +73,8 @@ public static class PinEndpoints
             return AlreadyPinned();
         }
 
-        await audit.RecordAsync(AuditActions.EventPin, Target(pin), pin.Note, cancellationToken: cancellationToken);
+        // The note stays out of the audit log: it is free text, and the log outlives the pin.
+        await audit.RecordAsync(AuditActions.EventPin, Target(pin), cancellationToken: cancellationToken);
         return TypedResults.Created($"/api/pins/{pin.EventId}", new PinDetailDto(ToDto(pin), stored));
     }
 
