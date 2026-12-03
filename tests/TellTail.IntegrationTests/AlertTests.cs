@@ -401,14 +401,22 @@ public sealed class AlertTests : IAsyncLifetime
         var created = await client.PostAsJsonAsync("/api/alerts", Rule(threshold: 0, channels: [hook]), Ct);
         var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
 
+        // The webhook is delivered before the rule's state is saved, so wait for both.
+        string? status = null;
         var deadline = DateTime.UtcNow.AddSeconds(15);
-        while (_receiver.Deliveries.IsEmpty && DateTime.UtcNow < deadline)
+        while (DateTime.UtcNow < deadline)
         {
+            status = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state").GetProperty("status").GetString();
+            if (!_receiver.Deliveries.IsEmpty && status == "firing")
+            {
+                break;
+            }
+
             await Task.Delay(50, Ct);
         }
 
         Assert.Equal(["firing"], Statuses());
-        Assert.Equal("firing", (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state").GetProperty("status").GetString());
+        Assert.Equal("firing", status);
     }
 
     [Theory]
