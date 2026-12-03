@@ -84,6 +84,10 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
     [InlineData("""{"message":"not an array"}""")]
     [InlineData("""[{"message":"ok"},{"level":"Error"}]""")]
     [InlineData("""[{"message":"ok","timestamp":"yesterday"}]""")]
+    [InlineData("""[{"message":"ok","timestamp":"1969-12-31T23:59:59Z"}]""")]
+    [InlineData("""[{"message":"before\u0000after"}]""")]
+    [InlineData("""[{"message":"ok","resource":{"host":"a\u0000b"}}]""")]
+    [InlineData("""[{"messageTemplate":"Host {host}","host":"a\u0000b"}]""")]
     [InlineData("""[42]""")]
     [InlineData("""not json""")]
     public async Task Invalid_batches_are_rejected_without_storing_anything(string body)

@@ -68,8 +68,8 @@ public static class JsonEventNormalizer
                 case "resource":
                     foreach (var property in GetObject(field).EnumerateObject())
                     {
-                        resource[property.Name] = property.Value.ValueKind == JsonValueKind.String
-                            ? property.Value.GetString()!
+                        resource[NoNul(property.Name, field.Name)] = property.Value.ValueKind == JsonValueKind.String
+                            ? NoNul(property.Value.GetString()!, field.Name)
                             : property.Value.GetRawText();
                     }
 
@@ -86,7 +86,7 @@ public static class JsonEventNormalizer
         }
 
         template ??= message!;
-        message ??= MessageTemplates.Render(template, attributes);
+        message ??= NoNul(MessageTemplates.Render(template, attributes), "message");
         var at = (timestamp ?? ingestedAt).ToUniversalTime();
 
         return new LogEvent
@@ -111,20 +111,26 @@ public static class JsonEventNormalizer
     private static DateTimeOffset ParseTimestamp(JsonElement value)
     {
         if (value.ValueKind == JsonValueKind.String
-            && DateTimeOffset.TryParse(value.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+            && DateTimeOffset.TryParse(value.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
+            && parsed >= DateTimeOffset.UnixEpoch)
         {
             return parsed;
         }
 
-        throw new InvalidEventException("'timestamp' must be an ISO 8601 date/time string.");
+        throw new InvalidEventException("'timestamp' must be an ISO 8601 date/time string from 1970 onwards.");
     }
 
     private static string? GetString(JsonProperty field) => field.Value.ValueKind switch
     {
-        JsonValueKind.String => field.Value.GetString(),
+        JsonValueKind.String => NoNul(field.Value.GetString()!, field.Name),
         JsonValueKind.Null => null,
         _ => throw new InvalidEventException($"'{field.Name}' must be a string."),
     };
+
+    // Stored string columns end at a NUL character, so reject rather than silently truncate.
+    private static string NoNul(string value, string fieldName) => value.Contains('\0')
+        ? throw new InvalidEventException($"'{fieldName}' must not contain NUL characters.")
+        : value;
 
     private static JsonElement GetObject(JsonProperty field) => field.Value.ValueKind == JsonValueKind.Object
         ? field.Value
