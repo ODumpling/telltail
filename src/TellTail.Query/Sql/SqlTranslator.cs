@@ -14,13 +14,15 @@ public sealed record SqlStatement(string Sql, IReadOnlyList<SqlParameter> Parame
 /// <summary>
 /// Translates a TQL <see cref="Predicate"/> into a SQL condition over the logical event schema
 /// (columns <c>id</c>, <c>timestamp</c>, <c>level</c>, <c>message</c>, <c>message_template</c>, <c>template_hash</c>,
-/// <c>exception</c>, <c>service</c>, <c>environment</c>, <c>trace_id</c>, <c>span_id</c>, JSON <c>attributes</c>).
-/// Every literal, pattern and attribute path becomes a parameter; query text never reaches the SQL.
+/// <c>exception</c>, <c>service</c>, <c>environment</c>, <c>trace_id</c>, <c>span_id</c>, JSON <c>attributes</c>,
+/// text-to-text map <c>resource</c>). Every literal, pattern, attribute path and resource key becomes a parameter;
+/// query text never reaches the SQL.
 /// </summary>
 /// <remarks>The result is never NULL for a row, so <c>not</c> is plain boolean negation (see <see cref="Comparison"/>).</remarks>
 public static class SqlTranslator
 {
     public const string AttributesColumn = "attributes";
+    public const string ResourceColumn = "resource";
 
     /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
     public static SqlFilter Translate(Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql")
@@ -193,6 +195,7 @@ public static class SqlTranslator
         {
             BuiltInProperty b => Column(b.Field).Column,
             AttributeProperty a => dialect.JsonText(AttributesColumn, Path(a)),
+            ResourceProperty r => Resource(r),
             _ => throw Unsupported(property),
         };
 
@@ -219,6 +222,7 @@ public static class SqlTranslator
                 {
                     BuiltInProperty b => $"({Column(b.Field).Column} IS NULL)",
                     AttributeProperty a => $"({dialect.JsonIsNull(AttributesColumn, Path(a))})",
+                    ResourceProperty r => $"({Resource(r)} IS NULL)",
                     _ => throw Unsupported(c.Property),
                 };
             }
@@ -231,10 +235,16 @@ public static class SqlTranslator
             }
 
             var (value, type) = Value(c.Value);
+            if (c.Property is ResourceProperty && type != SqlType.String)
+            {
+                return "false"; // resource values are always text
+            }
+
             var (expression, nullable) = c.Property switch
             {
                 BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
                 AttributeProperty a => (dialect.JsonValue(AttributesColumn, Path(a), type), true),
+                ResourceProperty r => (Resource(r), true),
                 _ => throw Unsupported(c.Property),
             };
 
@@ -248,6 +258,7 @@ public static class SqlTranslator
             {
                 BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
                 AttributeProperty a => (dialect.JsonValue(AttributesColumn, Path(a), SqlType.String), true),
+                ResourceProperty r => (Resource(r), true),
                 _ => throw Unsupported(m.Property),
             };
 
@@ -272,6 +283,8 @@ public static class SqlTranslator
         private static bool IsNullable(Property property) => property is not BuiltInProperty b || Column(b.Field).Nullable;
 
         private string Path(AttributeProperty attribute) => Bind(dialect.JsonPath(attribute.Path), SqlType.String);
+
+        private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Bind(resource.Key, SqlType.String));
 
         private string Bind(object value, SqlType type)
         {

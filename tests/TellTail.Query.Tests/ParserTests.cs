@@ -62,6 +62,22 @@ public sealed class ParserTests
     [InlineData("@EventType = 3735928559", "(@EventType = 3735928559)")]
     [InlineData("@Id = '0193A5C2-7D1E-7C3A-8F00-123456789ABC'", "(@Id = '0193a5c2-7d1e-7c3a-8f00-123456789abc')")]
     [InlineData("@Service != null", "(@Service != null)")]
+    [InlineData("`http.method` = 'GET'", "(`http.method` = 'GET')")]
+    [InlineData("Customer.`a.b` = 1", "(Customer.`a.b` = 1)")]
+    [InlineData("`a.b`.`c`.d = 1", "(`a.b`.c.d = 1)")]
+    [InlineData("`Elapsed` > 1", "(Elapsed > 1)")]
+    [InlineData("`a``b` = 1", "(`a``b` = 1)")]
+    [InlineData("`user name` = 'x' or `2fa` = true or `a-b` = 1", "(((`user name` = 'x') or (`2fa` = true)) or (`a-b` = 1))")]
+    [InlineData("`not` = 1 and `OR` = 2 and x.not = 3", "(((`not` = 1) and (`OR` = 2)) and (x.not = 3))")]
+    [InlineData("`😀` = 1", "(`😀` = 1)")]
+    [InlineData("`it's \"q\"` = 1", "(`it's \"q\"` = 1)")]
+    [InlineData("has(`http.method`) and `has` = 1", "(has(`http.method`) and (has = 1))")]
+    [InlineData("`like` like 'x' and `http.url` ci_contains 'api'", "((like like 'x') and (`http.url` ci_contains 'api'))")]
+    [InlineData("@Resource.service.version = '1.2'", "(@Resource.service.version = '1.2')")]
+    [InlineData("@resource.`service.version` != null", "(@Resource.service.version != null)")]
+    [InlineData("@Resource.`k8s-pod` like 'web-%'", "(@Resource.`k8s-pod` like 'web-%')")]
+    [InlineData("@Resource.`a..b` = 'x'", "(@Resource.`a..b` = 'x')")]
+    [InlineData("has(@Resource.host.name)", "has(@Resource.host.name)")]
     public void Parses_to_the_expected_tree(string tql, string expected) =>
         Assert.Equal(expected, TqlParser.Parse(tql).ToString());
 
@@ -76,6 +92,38 @@ public sealed class ParserTests
         Assert.Equal(["Http", "Path"], ((AttributeProperty)right.Property).Path);
         Assert.Equal(new TextSpan(21, 9), right.Property.Span);
         Assert.Equal(new TextSpan(34, 3), right.Value.Span);
+    }
+
+    [Fact]
+    public void Quoted_names_are_unescaped_path_segments()
+    {
+        var comparison = (Comparison)TqlParser.Parse("Customer.`a.b``c`.`d e` = 1");
+
+        Assert.Equal(["Customer", "a.b`c", "d e"], ((AttributeProperty)comparison.Property).Path);
+        Assert.Equal(new TextSpan(0, 23), comparison.Property.Span);
+    }
+
+    [Theory]
+    [InlineData("http.method", "`http.method`")]
+    [InlineData("Elapsed", "Elapsed")]
+    [InlineData("not", "`not`")]
+    [InlineData("a`b", "`a``b`")]
+    [InlineData("", "``")]
+    public void Names_are_quoted_only_when_needed(string key, string tql) => Assert.Equal(tql, TqlNames.Quote(key));
+
+    [Theory]
+    [InlineData("http.method")]
+    [InlineData("not")]
+    [InlineData("a`b")]
+    [InlineData("user name")]
+    [InlineData("😀")]
+    [InlineData("2fa")]
+    public void Quoted_names_round_trip(string key)
+    {
+        var comparison = (Comparison)TqlParser.Parse($"{TqlNames.Quote(key)}.{TqlNames.Quote(key, first: false)} = 1");
+
+        Assert.Equal([key, key], ((AttributeProperty)comparison.Property).Path);
+        Assert.Equal(comparison.ToString(), TqlParser.Parse(comparison.ToString()).ToString());
     }
 
     [Fact]
@@ -125,7 +173,16 @@ public sealed class ParserTests
     [InlineData("a = 1)", "Unmatched ')'", 5, 1)]
     [InlineData("()", "Empty parentheses", 0, 2)]
     [InlineData("a = 'oops", "Unterminated string", 4, 5)]
-    [InlineData("a = `x`", "Unexpected character '`'", 4, 1)]
+    [InlineData("a = `x`", "not with another property", 0, 7)]
+    [InlineData("`` = 1", "Empty property name", 0, 2)]
+    [InlineData("`abc = 1", "Unterminated quoted name", 0, 8)]
+    [InlineData("a.`b", "Unterminated quoted name", 2, 2)]
+    [InlineData("`a\0b` = 1", "NUL", 2, 1)]
+    [InlineData("a.1 = 2", "quote names like `http.method`", 1, 1)]
+    [InlineData("`a`b = 1", "Expected a comparison for a", 0, 3)]
+    [InlineData("@Resource = 'x'", "Name a resource attribute", 0, 9)]
+    [InlineData("@Resource. = 'x'", "Expected a property name after '.'", 9, 1)]
+    [InlineData("@Level.x = 'a'", "@Level has no keys", 0, 8)]
     [InlineData("a ! b", "Use !=", 2, 1)]
     [InlineData("a = 12abc", "Invalid number '12abc'", 4, 5)]
     [InlineData("a = 1.2.3", "Invalid number '1.2.3'", 4, 5)]

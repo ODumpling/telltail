@@ -213,6 +213,11 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         return page;
     }
 
+    /// <inheritdoc />
+    /// <remarks>The newest events, hot or sealed, via <see cref="SearchAsync"/>, so the sample costs one page.</remarks>
+    public async Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+        PropertyCatalog.FromEvents(await SearchAsync(new EventSearch { Limit = sampleSize }, cancellationToken));
+
     private static async Task<List<LogEvent>> ReadPageAsync(
         DuckDBConnection connection, string source, EventSearch search, SqlFilter? tql, DateTimeOffset? floor,
         CancellationToken cancellationToken)

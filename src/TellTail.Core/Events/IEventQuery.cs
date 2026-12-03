@@ -10,6 +10,9 @@ public interface IEventQuery
 
     /// <summary>Runs a TQL aggregate query (<c>select ... group by ...</c>) over the events in a time range.</summary>
     Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default);
+
+    /// <summary>Property names and common values of the newest <paramref name="sampleSize"/> events (at most <see cref="EventSearch.MaxLimit"/>).</summary>
+    Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Parameters for <see cref="IEventQuery.AggregateAsync"/>.</summary>

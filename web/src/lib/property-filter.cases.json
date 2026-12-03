@@ -24,7 +24,7 @@
       "Unicode": "café ☕",
       "Ünïcode": "ok",
       "und_score1": 1,
-      "Customer": { "Tier": "gold", "Address": { "City": "Zürich" }, "a.b": 1 },
+      "Customer": { "Tier": "gold", "Address": { "City": "Zürich" }, "a.b": 1, "not": 2 },
       "Tags": ["a", "b"],
       "http.method": "GET",
       "user name": "x",
@@ -32,8 +32,10 @@
       "a-b": 1,
       "not": 1,
       "OR": 1,
-      "😀": 1
-    }
+      "😀": 1,
+      "it's `q`": "or"
+    },
+    "resource": { "service.version": "1.2.3", "k8s pod": "web-1", "a..b": "x" }
   },
   "cases": [
     { "target": { "builtIn": "Level" }, "value": "Error", "include": "@Level = 'Error'", "exclude": "@Level != 'Error'" },
@@ -57,16 +59,21 @@
     { "target": { "path": ["und_score1"] }, "value": 1, "include": "und_score1 = 1", "exclude": "und_score1 != 1" },
     { "target": { "path": ["Customer", "Tier"] }, "value": "gold", "include": "Customer.Tier = 'gold'", "exclude": "Customer.Tier != 'gold'" },
     { "target": { "path": ["Customer", "Address", "City"] }, "value": "Zürich", "include": "Customer.Address.City = 'Zürich'", "exclude": "Customer.Address.City != 'Zürich'" },
-    { "target": { "path": ["Customer", "a.b"] }, "value": 1, "include": null, "exclude": null },
+    { "target": { "path": ["Customer", "a.b"] }, "value": 1, "include": "Customer.`a.b` = 1", "exclude": "Customer.`a.b` != 1" },
     { "target": { "path": ["Customer"] }, "value": { "Tier": "gold" }, "include": null, "exclude": null },
     { "target": { "path": ["Tags"] }, "value": ["a", "b"], "include": null, "exclude": null },
-    { "target": { "path": ["http.method"] }, "value": "GET", "include": null, "exclude": null },
-    { "target": { "path": ["user name"] }, "value": "x", "include": null, "exclude": null },
-    { "target": { "path": ["2fa"] }, "value": true, "include": null, "exclude": null },
-    { "target": { "path": ["a-b"] }, "value": 1, "include": null, "exclude": null },
-    { "target": { "path": ["not"] }, "value": 1, "include": null, "exclude": null },
-    { "target": { "path": ["OR"] }, "value": 1, "include": null, "exclude": null },
-    { "target": { "path": ["😀"] }, "value": 1, "include": null, "exclude": null }
+    { "target": { "path": ["http.method"] }, "value": "GET", "include": "`http.method` = 'GET'", "exclude": "`http.method` != 'GET'" },
+    { "target": { "path": ["user name"] }, "value": "x", "include": "`user name` = 'x'", "exclude": "`user name` != 'x'" },
+    { "target": { "path": ["2fa"] }, "value": true, "include": "`2fa` = true", "exclude": "`2fa` != true" },
+    { "target": { "path": ["a-b"] }, "value": 1, "include": "`a-b` = 1", "exclude": "`a-b` != 1" },
+    { "target": { "path": ["not"] }, "value": 1, "include": "`not` = 1", "exclude": "`not` != 1" },
+    { "target": { "path": ["OR"] }, "value": 1, "include": "`OR` = 1", "exclude": "`OR` != 1" },
+    { "target": { "path": ["😀"] }, "value": 1, "include": "`😀` = 1", "exclude": "`😀` != 1" },
+    { "target": { "path": ["it's `q`"] }, "value": "or", "include": "`it's ``q``` = 'or'", "exclude": "`it's ``q``` != 'or'" },
+    { "target": { "path": ["Customer", "not"] }, "value": 2, "include": "Customer.not = 2", "exclude": "Customer.not != 2" },
+    { "target": { "resource": "service.version" }, "value": "1.2.3", "include": "@Resource.service.version = '1.2.3'", "exclude": "@Resource.service.version != '1.2.3'" },
+    { "target": { "resource": "k8s pod" }, "value": "web-1", "include": "@Resource.`k8s pod` = 'web-1'", "exclude": "@Resource.`k8s pod` != 'web-1'" },
+    { "target": { "resource": "a..b" }, "value": "x", "include": "@Resource.`a..b` = 'x'", "exclude": "@Resource.`a..b` != 'x'" }
   ],
   "combined": [
     { "filter": "", "clause": "Retry = true", "expected": "Retry = true", "matches": true },
@@ -75,6 +82,8 @@
     { "filter": "Count = -3 OR Done = true", "clause": "Retry != true", "expected": "(Count = -3 OR Done = true) and Retry != true", "matches": false },
     { "filter": "Name = 'a or b' and ORder = 1", "clause": "Retry = true", "expected": "Name = 'a or b' and ORder = 1 and Retry = true", "matches": false },
     { "filter": "Name != 'it''s or'", "clause": "Retry = true", "expected": "Name != 'it''s or' and Retry = true", "matches": true },
-    { "filter": "not (Retry = false or Done = true)", "clause": "Customer.Address.City = 'Zürich'", "expected": "not (Retry = false or Done = true) and Customer.Address.City = 'Zürich'", "matches": true }
+    { "filter": "not (Retry = false or Done = true)", "clause": "Customer.Address.City = 'Zürich'", "expected": "not (Retry = false or Done = true) and Customer.Address.City = 'Zürich'", "matches": true },
+    { "filter": "`OR` = 1 and `it's ``q``` = 'or'", "clause": "`http.method` = 'GET'", "expected": "`OR` = 1 and `it's ``q``` = 'or' and `http.method` = 'GET'", "matches": true },
+    { "filter": "`a-b` = 2 or @Resource.`k8s pod` = 'web-1'", "clause": "`2fa` = true", "expected": "(`a-b` = 2 or @Resource.`k8s pod` = 'web-1') and `2fa` = true", "matches": true }
   ]
 }

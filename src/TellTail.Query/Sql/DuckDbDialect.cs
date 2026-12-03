@@ -26,6 +26,8 @@ public sealed class DuckDbDialect : ISqlDialect
         };
     }
 
+    public string MapValue(string column, string key) => $"map_extract_value({column}, {key})";
+
     public string JsonIsNull(string column, string path) => $"coalesce(json_type({column}, {path}), 'NULL') = 'NULL'";
 
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));

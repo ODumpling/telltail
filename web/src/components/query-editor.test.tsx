@@ -1,0 +1,111 @@
+import { useState } from 'react'
+import { currentCompletions, startCompletion } from '@codemirror/autocomplete'
+import { QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import { QueryEditor, type QueryError } from '@/components/query-editor'
+import { createQueryClient } from '@/lib/query-client'
+import type { PropertyCatalog } from '@/lib/api'
+import { editorBox, editorText, editorView, setEditorText } from '@/test/editor'
+
+const catalog: PropertyCatalog = {
+  sampled: 2,
+  attributes: [{ path: ['http.method'], values: ['GET', 'POST'] }],
+  resource: [],
+}
+
+function renderEditor({ value = '', error = null as QueryError | null, onSubmit = vi.fn<(text: string) => void>() } = {}) {
+  const fetchMock = vi.fn<typeof fetch>(async () => Response.json(catalog))
+  vi.stubGlobal('fetch', fetchMock)
+  const onChange = vi.fn<(text: string) => void>()
+  function Host() {
+    const [current] = useState(error)
+    return <QueryEditor label="Filter" value={value} onChange={onChange} onSubmit={onSubmit} error={current} />
+  }
+  render(
+    <QueryClientProvider client={createQueryClient({ onUnauthorized: () => {}, retry: false })}>
+      <Host />
+    </QueryClientProvider>,
+  )
+  return { fetchMock, onChange, onSubmit }
+}
+
+// Keys pressed right after the list opens are ignored (CodeMirror's interactionDelay), so wait that out.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 100))
+
+describe('QueryEditor', () => {
+  it('highlights keywords, strings, numbers, properties, built-ins and operators', async () => {
+    renderEditor({ value: "@Level = 'Error' and `http.method` != 5 or not has(x) and a like 'b%'" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    // The parser runs in the background.
+    await waitFor(() => expect(text('.tql-builtin')).toEqual(['@Level']))
+    expect(text('.tql-string')).toEqual(["'Error'", "'b%'"])
+    expect(text('.tql-keyword')).toEqual(['and', 'or', 'not', 'and', 'like'])
+    expect(text('.tql-property')).toEqual(['`http.method`', 'x', 'a'])
+    expect(text('.tql-number')).toEqual(['5'])
+    expect(text('.tql-operator')).toEqual(['=', '!='])
+    expect(text('.tql-function')).toEqual(['has'])
+  })
+
+  it('runs the query on Enter and reports edits', async () => {
+    const { onChange, onSubmit } = renderEditor({ value: 'a = 1' })
+
+    setEditorText("`http.method` = 'GET'")
+    await userEvent.setup().keyboard('{Enter}')
+
+    expect(onChange).toHaveBeenLastCalledWith("`http.method` = 'GET'")
+    expect(onSubmit).toHaveBeenCalledWith("`http.method` = 'GET'")
+    expect(editorText()).toBe("`http.method` = 'GET'")
+  })
+
+  it('stays on one line: pasted line breaks become spaces', () => {
+    renderEditor()
+
+    editorView().dispatch({ changes: { from: 0, insert: 'a = 1\nand\r\nb = 2' } })
+
+    expect(editorText()).toBe('a = 1 and b = 2')
+  })
+
+  it('underlines the parse error in place', () => {
+    renderEditor({ value: "@Level = 'Error' and Elapsed", error: { position: 21, length: 7 } })
+
+    expect(screen.getByTestId('filter-error-span')).toHaveTextContent('Elapsed')
+    expect(editorBox()).toHaveAttribute('aria-invalid', 'true')
+  })
+
+  it('marks the last character for an error at the end of the query', () => {
+    renderEditor({ value: 'a =', error: { position: 3, length: 0 } })
+
+    expect(screen.getByTestId('filter-error-span')).toHaveTextContent('=')
+  })
+
+  it('autocompletes property names from /api/properties, quoting them, then their values; Enter accepts', async () => {
+    const { fetchMock, onSubmit } = renderEditor()
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/properties', expect.anything()))
+    const user = userEvent.setup()
+    const view = editorView()
+
+    setEditorText('http')
+    startCompletion(view)
+    await waitFor(() => expect(currentCompletions(view.state).map((c) => c.label)).toContain('http.method'))
+    await waitFor(() => expect(screen.getByRole('listbox')).toHaveTextContent('http.method'))
+    await settle()
+    await user.keyboard('{Enter}')
+
+    expect(editorText()).toBe('`http.method`')
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    setEditorText('`http.method` = ')
+    startCompletion(view)
+    await waitFor(() => expect(currentCompletions(view.state).map((c) => c.label)).toEqual(["'GET'", "'POST'"]))
+    await settle()
+    await user.keyboard('{ArrowDown}{Enter}')
+
+    expect(editorText()).toBe("`http.method` = 'POST'")
+    await user.keyboard('{Enter}')
+    expect(onSubmit).toHaveBeenCalledWith("`http.method` = 'POST'")
+  })
+})

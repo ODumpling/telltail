@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 import type { LogEvent } from '@/lib/api'
+import { editorText } from '@/test/editor'
 
 const id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'
 
@@ -111,13 +112,15 @@ describe('Event details', () => {
       "Name = 'O''Brien'",
       'Missing = null',
       "Customer.Address.City = 'Zürich'",
+      "`http.method` = 'GET'",
+      "@Resource.host.name = 'web-1'",
     ])
       expect(details.getByRole('button', { name: `Include ${clause}` })).toBeInTheDocument()
     expect(details.getByRole('button', { name: "Exclude Customer.Tier != 'gold'" })).toBeInTheDocument()
 
     const actions = details.getAllByRole('button', { name: /^(Include|Exclude) / }).map((b) => b.getAttribute('aria-label'))
-    // Arrays, flat dotted keys and resource attributes can't be filtered on; null built-ins aren't shown.
-    expect(actions.filter((a) => /Sku|Tags|http|host|@Environment/.test(a!))).toEqual([])
+    // Arrays and their items can't be filtered on; null built-ins aren't shown.
+    expect(actions.filter((a) => /Sku|Tags|@Environment/.test(a!))).toEqual([])
   })
 
   it('adds include and exclude clauses to the filter and reruns the search', async () => {
@@ -129,7 +132,7 @@ describe('Event details', () => {
     await user.click(await details.findByRole('button', { name: "Include Customer.Tier = 'gold'" }))
 
     const included = "(@Level = 'Error' or 'boom') and Customer.Tier = 'gold'"
-    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Filter' })).toHaveValue(included))
+    await waitFor(() => expect(editorText()).toBe(included))
     expect(router.state.location.search).toMatchObject({ filter: included, event: id })
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
@@ -141,7 +144,7 @@ describe('Event details', () => {
     await user.click(within(await panel()).getByRole('button', { name: 'Exclude Elapsed != 501.5' }))
 
     const excluded = `${included} and Elapsed != 501.5`
-    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Filter' })).toHaveValue(excluded))
+    await waitFor(() => expect(editorText()).toBe(excluded))
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
         `/api/events?${new URLSearchParams({ limit: '500', filter: excluded })}`,

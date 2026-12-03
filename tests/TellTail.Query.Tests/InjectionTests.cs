@@ -55,6 +55,20 @@ public sealed class InjectionTests
     }
 
     [Theory]
+    [InlineData("`'; DROP TABLE events; --` = 1", "/'; DROP TABLE events; --")]
+    [InlineData("a.`x\") OR 1=1 --` = 1", "/a/x\") OR 1=1 --")]
+    [InlineData("has(`$tql0 \"`)", "/$tql0 \"")]
+    [InlineData("@Resource.`') OR 1=1; DROP TABLE events --` = 'x'", "') OR 1=1; DROP TABLE events --")]
+    [InlineData("@Resource.`x\"; --` like 'a'", "x\"; --")]
+    public void Quoted_names_become_parameters_verbatim(string tql, string value)
+    {
+        var result = SqlTranslator.Translate(TqlParser.Parse(tql), DuckDbDialect.Instance);
+
+        Assert.Contains(value, result.Parameters.Select(p => p.Value));
+        AssertNoUserText(result.Sql);
+    }
+
+    [Theory]
     [InlineData("Na'me = 1")]
     [InlineData("Name\" = 1")]
     [InlineData("Name; DROP TABLE events = 1")]
