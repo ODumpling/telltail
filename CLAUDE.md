@@ -36,10 +36,10 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 
 ## Endpoints
 
-- Every endpoint gets a policy: `ViewerPolicy` (reads) / `EditorPolicy` (signals, dashboards, alerts) / `AdminPolicy` (users, keys, settings); public ones say `AllowAnonymous()`; ingest uses `ApiKeyAuthentication.IngestPolicy` (key only), event/trace reads `ReadPolicy` (user or read key).
-- Every state-changing endpoint records `IAuditLog.RecordAsync` (never passwords, tokens, key hashes); `AuditTests` fails for a new non-GET route without a recipe.
-- Cookie requests that change state, and all `/api/auth/*` POSTs, need header `X-TellTail-Csrf` (ingest exempt).
-- Read endpoints use `.WithQueryLimits()`; stores must stop on cancel (DuckDB interrupt, ClickHouse `KillOnCancel`).
+- Every endpoint gets a policy: `ViewerPolicy` (reads) / `EditorPolicy` (signals, dashboards, alerts) / `AdminPolicy` (users, keys, settings); public ones say `AllowAnonymous()`; ingest uses `ApiKeyAuthentication.IngestPolicy` (API key, never cookie; optional while `Ingest:RequireApiKey=false`), event/trace reads `ReadPolicy` (user or read key).
+- Every state-changing endpoint records `IAuditLog.RecordAsync` (never passwords, tokens, key hashes); `AuditTests` fails for a new non-GET route without a recipe (exempt: ingest, `RunQuery`).
+- Non-GET/HEAD/OPTIONS requests carrying the cookie (`POST /api/query` too), and all `/api/auth/*` POSTs, need header `X-TellTail-Csrf` (ingest exempt).
+- Storage query endpoints (events, properties, traces, `/api/query`) use `.WithQueryLimits()`; stores must stop on cancel (DuckDB interrupt, ClickHouse `KillOnCancel`).
 - User changes run inside `UserGate.EnterAsync` (last-enabled-Admin checks across nodes).
 - Unknown `/api/*`, `/health/*`, `/hubs/*`, `/ingest/*`, `/v1/*` paths must 404, never fall back to `index.html`.
 - UI hides what the role can't do (`hasRole`, `RoleGate`); the server enforces.
