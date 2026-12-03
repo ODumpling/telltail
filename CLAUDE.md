@@ -34,6 +34,7 @@ Self-hosted structured logging + tracing server. .NET 10 backend, React 19 SPA.
 - `Storage:DataPath` — data folder (default `data`, relative to content root; content root is the app folder when running as a Windows service / systemd unit). Services set it: `/var/lib/telltail`, `C:\ProgramData\TellTail`. Tests use a temp dir via `TellTailFactory` (`WithDataPath(path, settings, requireApiKey)` for restarts/overrides).
 - `Storage:Seal:Interval` (default `00:15:00`) / `Storage:Seal:MaxRows` (default `1000000`) — seal triggers; set low to force seals.
 - `Ingest:RequireApiKey` — default `true`: ingest needs a key with ingest permission (`Authorization: Bearer <key>` or the compat header, `ApiKeyAuthentication.CompatHeader`) else 401. `false` in `appsettings.Development.json` and `TellTailFactory`; a key that is sent is always checked. Keys: `/api/apikeys` (create returns the token once; only its SHA-256 is stored). Key management is unauthenticated until UI login lands.
+- Ingest write path: endpoints → bounded `IngestQueue` (`Ingest:QueueCapacity` events, default 50000; full ⇒ 429 + `Retry-After` = `Ingest:RetryAfter`) → single `BatchWriter` (commits on `Ingest:BatchSize` events or `Ingest:BatchDelay`, defaults 5000 / 50 ms; requests never split) → `IEventStore`. Response only after its batch commits (500 if it failed); shutdown drains. Hook for committed batches: `ICommittedEventsListener`. Metrics: meter `TellTail.Ingest`. Tests swap the store via `TellTailFactory.With(settings, services)`.
 
 ## Conventions
 

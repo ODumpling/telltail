@@ -20,15 +20,15 @@ public static class ClefEndpoints
     /// <summary>
     /// Stores every valid line (minus those below the key's minimum level). 201, or 400 when lines were sent but none was valid.
     /// </summary>
-    private static async Task<IResult> Ingest(HttpContext http, IEventStore store, CancellationToken cancellationToken)
+    private static async Task<IResult> Ingest(HttpContext http, CancellationToken cancellationToken)
     {
         var batch = await ClefReader.ReadAsync(http.Request.Body, DateTimeOffset.UtcNow, cancellationToken);
 
         var key = http.GetApiKey();
         var accepted = key is null ? batch.Events : ApiKeyIngest.Apply(batch.Events, key);
-        if (accepted.Count > 0)
+        if (await http.StoreAsync(accepted, cancellationToken) is { } error)
         {
-            await store.AppendAsync(accepted, cancellationToken);
+            return error;
         }
 
         var result = new ClefIngestResult(key?.MinimumLevel, accepted.Count, batch.Rejected, batch.Errors);

@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace TellTail.IntegrationTests;
 
@@ -29,6 +31,10 @@ public class TellTailFactory : WebApplicationFactory<Program>
         string dataPath, IReadOnlyDictionary<string, string>? settings = null, bool requireApiKey = false) =>
         new(dataPath, ownsDataPath: false, settings) { RequireApiKey = requireApiKey };
 
+    /// <summary>Own temp data folder, extra configuration and service overrides (e.g. a fake <c>IEventStore</c>).</summary>
+    public static TellTailFactory With(IReadOnlyDictionary<string, string> settings, Action<IServiceCollection>? services = null) =>
+        new(Directory.CreateTempSubdirectory("telltail-data-").FullName, ownsDataPath: true, settings) { TestServices = services };
+
     private TellTailFactory(string dataPath, bool ownsDataPath, IReadOnlyDictionary<string, string>? settings)
     {
         DataPath = dataPath;
@@ -41,6 +47,8 @@ public class TellTailFactory : WebApplicationFactory<Program>
 
     public bool RequireApiKey { get; init; }
 
+    private Action<IServiceCollection>? TestServices { get; init; }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
@@ -50,6 +58,11 @@ public class TellTailFactory : WebApplicationFactory<Program>
         foreach (var (key, value) in _settings)
         {
             builder.UseSetting(key, value);
+        }
+
+        if (TestServices is not null)
+        {
+            builder.ConfigureTestServices(TestServices);
         }
     }
 

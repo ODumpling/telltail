@@ -1,0 +1,75 @@
+using Microsoft.Extensions.Options;
+using System.Globalization;
+using TellTail.Core.Events;
+
+namespace TellTail.Server;
+
+/// <summary>Ingest endpoints → bounded <see cref="IngestQueue"/> → <see cref="BatchWriter"/> → <see cref="IEventStore"/>.</summary>
+public static class IngestPipeline
+{
+    public static IHostApplicationBuilder AddIngestPipeline(this IHostApplicationBuilder builder)
+    {
+        builder.Services.AddOptions<IngestOptions>()
+            .BindConfiguration(IngestOptions.SectionName)
+            .Validate(
+                o => o.QueueCapacity > 0 && o.BatchSize > 0 && o.BatchDelay >= TimeSpan.Zero
+                    && o.BatchDelay <= TimeSpan.FromMinutes(1) && o.RetryAfter >= TimeSpan.Zero,
+                "Ingest: QueueCapacity and BatchSize must be positive, BatchDelay within 0..1 minute, RetryAfter not negative.")
+            .ValidateOnStart();
+        builder.Services.AddMetrics();
+        builder.Services.AddSingleton<IngestMetrics>();
+        builder.Services.AddSingleton<IngestQueue>();
+        builder.Services.AddHostedService<BatchWriter>();
+        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
+        return builder;
+    }
+
+    /// <summary>
+    /// Queues <paramref name="events"/> and waits until they are durably stored. Returns <c>null</c> once stored
+    /// (or when there is nothing to store), else the error response: 429 + <c>Retry-After</c> when the queue is full,
+    /// 413 when the request alone exceeds the queue, 503 when shutting down, 500 when storing failed.
+    /// </summary>
+    public static async Task<IResult?> StoreAsync(
+        this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
+    {
+        if (events.Count == 0)
+        {
+            return null;
+        }
+
+        var services = http.RequestServices;
+        var queue = services.GetRequiredService<IngestQueue>();
+        switch (queue.TryEnqueue(events, out var committed))
+        {
+            case EnqueueResult.Full:
+                services.GetRequiredService<IngestMetrics>().Rejected();
+                SetRetryAfter(http);
+                return TypedResults.Problem(statusCode: StatusCodes.Status429TooManyRequests, title: "Ingest queue is full; retry later.");
+            case EnqueueResult.TooLarge:
+                return TypedResults.Problem(
+                    statusCode: StatusCodes.Status413PayloadTooLarge,
+                    title: $"Too many events in one request; send at most {queue.Capacity} per request.");
+            case EnqueueResult.Closed:
+                SetRetryAfter(http);
+                return TypedResults.Problem(statusCode: StatusCodes.Status503ServiceUnavailable, title: "Server is shutting down.");
+        }
+
+        try
+        {
+            // The events are stored even if the client goes away; only the wait is cancelled.
+            await committed.WaitAsync(cancellationToken);
+            return null;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return TypedResults.Problem(statusCode: StatusCodes.Status500InternalServerError, title: "Events could not be stored.");
+        }
+    }
+
+    private static void SetRetryAfter(HttpContext http)
+    {
+        var retryAfter = http.RequestServices.GetRequiredService<IOptions<IngestOptions>>().Value.RetryAfter;
+        var seconds = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds));
+        http.Response.Headers.RetryAfter = seconds.ToString(CultureInfo.InvariantCulture);
+    }
+}

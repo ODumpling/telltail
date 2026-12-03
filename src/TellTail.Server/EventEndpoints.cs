@@ -15,7 +15,7 @@ public static class EventEndpoints
     }
 
     /// <summary>Accepts a JSON array of events; all or none are stored (minus those below the key's minimum level).</summary>
-    private static async Task<IResult> IngestJson(JsonElement body, HttpContext http, IEventStore store, CancellationToken cancellationToken)
+    private static async Task<IResult> IngestJson(JsonElement body, HttpContext http, CancellationToken cancellationToken)
     {
         if (body.ValueKind != JsonValueKind.Array)
         {
@@ -40,12 +40,7 @@ public static class EventEndpoints
         }
 
         var accepted = http.GetApiKey() is { } key ? ApiKeyIngest.Apply(events, key) : events;
-        if (accepted.Count > 0)
-        {
-            await store.AppendAsync(accepted, cancellationToken);
-        }
-
-        return TypedResults.Ok(new IngestResult(accepted.Count));
+        return await http.StoreAsync(accepted, cancellationToken) ?? TypedResults.Ok(new IngestResult(accepted.Count));
     }
 
     /// <summary>

@@ -15,6 +15,7 @@ builder.Services.AddSystemd();
 
 builder.AddServiceDefaults();
 builder.AddEventStorage();
+builder.AddIngestPipeline();
 builder.AddMetadataStorage();
 builder.AddApiKeyAuthentication();
 
