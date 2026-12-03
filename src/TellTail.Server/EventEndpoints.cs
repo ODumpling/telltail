@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Ingest;
 using TellTail.Query;
@@ -10,8 +11,8 @@ public static class EventEndpoints
     public static RouteGroupBuilder MapEventEndpoints(this RouteGroupBuilder api)
     {
         api.MapPost("/ingest/json", IngestJson).WithName("IngestJson").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
-        api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy);
-        api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy);
+        api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         return api;
     }
 
@@ -49,12 +50,17 @@ public static class EventEndpoints
     /// Keyset paging: a full page carries <c>next</c>, an opaque cursor; pass it back as <c>after</c> (with the same
     /// filter and range) for the following page. Events ingested meanwhile never shift later pages.
     /// A malformed cursor is a 400 on <c>errors.after</c>. An invalid filter is a 400 whose <c>errors.filter</c> says what is wrong and whose <c>position</c>/<c>length</c>
-    /// (UTF-16 offsets into the filter) say where.
+    /// (UTF-16 offsets into the filter) say where. <c>Query:*</c> limits apply (<see cref="QueryLimits"/>).
     /// </summary>
     private static async Task<IResult> Search(
         IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after,
-        CancellationToken cancellationToken)
+        IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
+        if (limits.Value.CheckRange(from, to, time) is { } tooWide)
+        {
+            return tooWide;
+        }
+
         EventCursor? cursor = null;
         if (after is not null && !EventCursor.TryParse(after, out cursor))
         {
@@ -80,7 +86,7 @@ public static class EventEndpoints
 
         var search = new EventSearch
         {
-            Limit = limit ?? EventSearch.DefaultLimit,
+            Limit = limits.Value.CapRows(limit ?? EventSearch.DefaultLimit),
             From = from,
             To = to,
             After = cursor,

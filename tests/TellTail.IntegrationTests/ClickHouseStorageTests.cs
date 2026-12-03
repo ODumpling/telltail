@@ -193,6 +193,49 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         IngestedAt = start,
     };
 
+    [Fact]
+    public async Task A_cancelled_query_is_killed_on_the_server()
+    {
+        using var client = fixture.Client("default");
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        using var kill = ClickHouseEventStore.KillOnCancel(client, cancel.Token, out var query);
+        cancel.CancelAfter(TimeSpan.FromMilliseconds(500));
+
+        // Minutes of work; dropping the HTTP request alone leaves it running.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ExecuteReaderAsync(
+            "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, query, cancel.Token));
+
+        await AssertStoppedAsync(query.QueryId!);
+    }
+
+    [Fact]
+    public async Task A_query_cancelled_while_its_rows_stream_is_killed_on_the_server()
+    {
+        using var client = fixture.Client("default");
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        using var kill = ClickHouseEventStore.KillOnCancel(client, cancel.Token, out var query);
+
+        // One row per block, half a second each: the response starts long before the query ends.
+        using var reader = await client.ExecuteReaderAsync(
+            "SELECT sleepEachRow(0.5) FROM numbers(120) SETTINGS max_block_size = 1, output_format_parallel_formatting = 0",
+            null, query, cancel.Token);
+        Assert.True(await reader.ReadAsync(cancel.Token));
+        await cancel.CancelAsync();
+
+        await AssertStoppedAsync(query.QueryId!);
+    }
+
+    private async Task AssertStoppedAsync(string queryId)
+    {
+        using var ch = fixture.Client("default");
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (Convert.ToInt64((await Row(ch, $"SELECT count() FROM system.processes WHERE query_id = '{queryId}'"))[0], CultureInfo.InvariantCulture) > 0)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The query is still running on the server.");
+            await Task.Delay(50, Ct);
+        }
+    }
+
     private static LogEvent Event(DateTimeOffset timestamp) => new()
     {
         Id = Guid.CreateVersion7(timestamp),

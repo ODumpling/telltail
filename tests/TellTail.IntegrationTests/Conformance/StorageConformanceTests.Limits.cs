@@ -1,0 +1,138 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary><c>Query:*</c> limits: timeout, client disconnect, time range and rows, on every read endpoint.</summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    private const string TraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    private static readonly Batch LimitData =
+        """
+        [
+          { "timestamp": "2026-12-03T10:00:00Z", "message": "a", "traceId": "4bf92f3577b34da6a3ce929d0e0e4736" },
+          { "timestamp": "2026-12-03T10:30:00Z", "message": "b" },
+          { "timestamp": "2026-12-03T11:00:00Z", "message": "c" }
+        ]
+        """;
+
+    [Fact]
+    public async Task Stops_queries_at_the_timeout_and_keeps_serving()
+    {
+        var data = Backend.New(new Dictionary<string, string> { ["Query:Timeout"] = "00:00:00.2" }, StalledQueries.Register);
+        await Backend.SeedAsync(data, LimitData);
+        var stalled = data.Server.Services.GetRequiredService<StalledQueries>();
+        var reads = ReadRequests(data.Committed.ToArray()[0].Id.ToString()).ToList();
+        foreach (var (name, request) in reads)
+        {
+            using var response = await data.Client.SendAsync(request(), Ct);
+            Assert.True(response.StatusCode == HttpStatusCode.ServiceUnavailable, $"{name}: {response.StatusCode}");
+            var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.Equal("query_timeout", problem.GetProperty("code").GetString());
+            Assert.Equal("The query ran longer than 200 ms and was stopped. Narrow the time range or the filter, then try again.", problem.GetProperty("detail").GetString());
+        }
+
+        // The store refused the cancelled queries and still answers the next ones.
+        stalled.Stalled = false;
+        foreach (var (name, request) in reads)
+        {
+            using var response = await data.Client.SendAsync(request(), Ct);
+            // No span of the trace looked up is stored (404).
+            Assert.True(response.IsSuccessStatusCode || (name == "traces detail" && response.StatusCode == HttpStatusCode.NotFound), $"{name}: {response.StatusCode}");
+        }
+    }
+
+    [Fact]
+    public async Task Cancels_the_query_when_the_client_disconnects()
+    {
+        var data = Backend.New(services: StalledQueries.Register);
+        await Backend.SeedAsync(data, LimitData);
+        var stalled = data.Server.Services.GetRequiredService<StalledQueries>();
+
+        foreach (var (name, request) in ReadRequests(Guid.Empty.ToString()))
+        {
+            if (name == "properties")
+            {
+                // A shared refresh: a caller that leaves doesn't stop it (the timeout does).
+                continue;
+            }
+
+            var before = stalled.Cancelled;
+            using var gone = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+            gone.CancelAfter(TimeSpan.FromMilliseconds(100));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => data.Client.SendAsync(request(), gone.Token));
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (stalled.Cancelled == before)
+            {
+                Assert.True(DateTime.UtcNow < deadline, $"{name}: the query wasn't cancelled.");
+                await Task.Delay(10, Ct);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Rejects_time_ranges_wider_than_the_maximum()
+    {
+        var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRange"] = "01:00:00" });
+        await Backend.SeedAsync(data, LimitData);
+        const string within = "from=2026-12-03T10:00:00Z&to=2026-12-03T11:00:00Z";
+        const string wider = "from=2026-12-03T10:00:00Z&to=2026-12-03T11:00:01Z";
+
+        Assert.Equal(2, (await data.PageAsync("?" + within)).Events.Count);
+        foreach (var query in new[] { "", "?" + wider, "?to=2026-12-03T11:00:00Z", "?from=2026-01-01T00:00:00Z" })
+        {
+            await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events" + query, Ct));
+            await AssertRangeTooLargeAsync(await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = Param(query, "from"), to = Param(query, "to") }, Ct));
+            await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
+        }
+
+        var count = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = "2026-12-03T10:00:00Z", to = "2026-12-03T11:00:00Z" }, Ct);
+        Assert.Equal("[[2]]", (await count.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+
+        // Lookups by id and autocomplete aren't ranged.
+        var first = (await data.PageAsync("?" + within)).Events[0];
+        Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync($"/api/events/{first.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync("/api/properties", Ct)).StatusCode);
+
+        static async Task AssertRangeTooLargeAsync(HttpResponseMessage response)
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.Equal("range_too_large", problem.GetProperty("code").GetString());
+            Assert.Equal("Queries can cover at most 1 hour. Pick a shorter time range.", problem.GetProperty("detail").GetString());
+        }
+
+        static string? Param(string query, string name) =>
+            query.TrimStart('?').Split('&').Select(p => p.Split('=')).Where(p => p[0] == name).Select(p => p[1]).FirstOrDefault();
+    }
+
+    [Fact]
+    public async Task Caps_rows_at_the_maximum()
+    {
+        var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRows"] = "2" });
+        await Backend.SeedAsync(data, LimitData);
+
+        var page = await data.PageAsync("?limit=100");
+        Assert.Equal(["c", "b"], page.Events.Select(e => e.Message));
+        Assert.Equal(["a"], (await data.PageAsync("?limit=100&after=" + Uri.EscapeDataString(page.Next!))).Events.Select(e => e.Message));
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*) group by time(30m)", limit = 100 }, Ct);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(2, result.GetProperty("rows").GetArrayLength());
+        Assert.True(result.GetProperty("truncated").GetBoolean());
+    }
+
+    /// <summary>One request per read endpoint (fresh each time: a request message is sent once).</summary>
+    private static IEnumerable<(string Name, Func<HttpRequestMessage> Request)> ReadRequests(string eventId) =>
+    [
+        ("events", () => new HttpRequestMessage(HttpMethod.Get, "/api/events?filter=" + Uri.EscapeDataString("@Message = 'a'"))),
+        ("event", () => new HttpRequestMessage(HttpMethod.Get, $"/api/events/{eventId}")),
+        ("query", () => new HttpRequestMessage(HttpMethod.Post, "/api/query") { Content = JsonContent.Create(new { query = "select count(*) group by time(1h)" }) }),
+        ("properties", () => new HttpRequestMessage(HttpMethod.Get, "/api/properties")),
+        ("traces list", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces")),
+        ("traces detail", () => new HttpRequestMessage(HttpMethod.Get, $"/api/traces/{TraceId}")),
+    ];
+}

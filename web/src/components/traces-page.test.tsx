@@ -84,6 +84,14 @@ describe('Traces page', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Unknown span property @Level')
   })
 
+  it('shows the server’s reason when the list hits a limit', async () => {
+    stubApi(() => Response.json({ title: 'Query timed out', detail: 'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.', code: 'query_timeout' }, { status: 503 }))
+
+    renderApp('/traces')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('The query ran longer than 30 seconds and was stopped.')
+  })
+
   it('opens the waterfall from a row or a pasted trace id', async () => {
     stubApi(() => Response.json({ traces: [slow], truncated: false }))
     const user = userEvent.setup()

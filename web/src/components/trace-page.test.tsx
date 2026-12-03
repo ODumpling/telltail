@@ -188,6 +188,14 @@ describe('Trace page', () => {
     })
   })
 
+  it('shows the server’s reason when loading the trace hits a limit', async () => {
+    stubApi(() => Response.json({ title: 'Query timed out', detail: 'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.', code: 'query_timeout' }, { status: 503 }))
+
+    renderApp(`/traces/${traceId}`)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('The query ran longer than 30 seconds and was stopped.')
+  })
+
   it('says when the trace is unknown and offers its logs', async () => {
     stubApi(() => new Response(null, { status: 404 }))
 

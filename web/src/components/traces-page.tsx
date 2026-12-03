@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { FilterForm } from '@/components/events-page'
 import { TimeRangePicker } from '@/components/time-range-picker'
-import { InvalidFilterError, isTraceId, tracesQuery, type TraceSort } from '@/lib/api'
+import { InvalidFilterError, isTraceId, queryErrorMessage, tracesQuery, type TraceSort } from '@/lib/api'
 import type { TimeRange } from '@/lib/time-range'
 import { formatDuration, formatTime } from '@/lib/trace'
 
@@ -70,7 +70,7 @@ export function TracesPage() {
           <p className="text-sm text-muted-foreground">Loading traces…</p>
         ) : filterError ? null : error ? (
           <p role="alert" className="text-sm text-destructive">
-            Couldn’t load traces. Check that the server is running, then refresh.
+            {queryErrorMessage(error, 'Couldn’t load traces. Check that the server is running, then refresh.')}
           </p>
         ) : data.traces.length === 0 ? (
           <p className="text-sm text-muted-foreground">

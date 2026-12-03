@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Data.Alerts;
 using TellTail.Query;
@@ -14,9 +15,10 @@ namespace TellTail.Alerts;
 /// that was delivered is repeated as a reminder each time <see cref="AlertRule.SuppressFor"/> passes (never if zero).</item>
 /// <item>Firing → OK: a resolve notification, only if the firing was notified (and not muted).</item>
 /// </list>
-/// A failed evaluation keeps the status and records an error once until it succeeds again.
+/// A failed evaluation (including a query that runs past <c>Query:AlertTimeout</c>) keeps the status and records an
+/// error once until it succeeds again.
 /// </summary>
-public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifications)
+public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifications, IOptions<QueryLimitOptions> limits)
 {
     public async Task<IReadOnlyList<AlertHistoryEntry>> EvaluateAsync(AlertRule rule, DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -106,8 +108,10 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
     private async Task<double?> ValueAsync(AlertRule rule, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var query = AlertQuery.Parse(rule.Query);
-        var result = await events.AggregateAsync(
-            new EventAggregation { Query = query, From = now - rule.Window, To = now, Limit = 1 }, cancellationToken);
+        var result = await QueryTimeout.RunAsync(
+            limits.Value.AlertTimeout,
+            ct => events.AggregateAsync(new EventAggregation { Query = query, From = now - rule.Window, To = now, Limit = 1 }, ct),
+            cancellationToken);
         return result.Rows.Count == 0 || result.Rows[0][^1] is not { } cell ? null : Convert.ToDouble(cell, System.Globalization.CultureInfo.InvariantCulture);
     }
 

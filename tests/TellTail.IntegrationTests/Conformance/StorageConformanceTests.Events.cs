@@ -99,19 +99,20 @@ public abstract partial class StorageConformanceTests<TBackend>
     {
         var data = Backend.New(new Dictionary<string, string> { ["Query:Properties:CacheDuration"] = "00:00:00" });
         await Backend.SeedAsync(data,
-            """[{ "message": "old", "timestamp": "2026-12-03T09:00:00Z", "http.method": "GET", "Old": 1, "resource": { "host.name": "web-1" } }]""",
-            """[{ "message": "new", "http.method": "POST", "Customer": { "Tier": "gold" }, "resource": { "host.name": "web-2" } }]""");
+            """[{ "message": "old", "timestamp": "2026-01-01T09:00:00Z", "http.method": "GET", "Old": 1, "resource": { "host.name": "web-1" } }]""",
+            """[{ "message": "new", "timestamp": "2026-01-01T10:00:00Z", "http.method": "POST", "Customer": { "Tier": "gold" }, "resource": { "host.name": "web-2" } }]""");
 
         var catalog = await data.Client.GetFromJsonAsync<JsonElement>("/api/properties", Ct);
 
         Assert.Equal(2, catalog.GetProperty("sampled").GetInt32());
         var attributes = catalog.GetProperty("attributes").EnumerateArray()
             .ToDictionary(a => string.Join('.', a.GetProperty("path").EnumerateArray().Select(p => p.GetString())), a => a.GetProperty("values").GetRawText());
-        Assert.Equal("""["GET","POST"]""", attributes["http.method"]);
+        // Newest first.
+        Assert.Equal("""["POST","GET"]""", attributes["http.method"]);
         Assert.Equal("[1]", attributes["Old"]);
         Assert.Equal("""["gold"]""", attributes["Customer.Tier"]);
         Assert.Equal(
-            """[{"key":"host.name","values":["web-1","web-2"]}]""",
+            """[{"key":"host.name","values":["web-2","web-1"]}]""",
             catalog.GetProperty("resource").GetRawText());
     }
 

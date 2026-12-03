@@ -12,6 +12,31 @@ export class ForbiddenError extends Error {}
 /** The resource doesn't exist (404). */
 export class NotFoundError extends Error {}
 
+/**
+ * The server stopped or refused a query to protect itself: it ran past the timeout (503 `query_timeout`) or its time
+ * range is too wide (400 `range_too_large`). The message is the server's, saying what to change.
+ */
+export class QueryLimitError extends Error {
+  readonly code: string
+
+  constructor(message: string, code: string) {
+    super(message)
+    this.code = code
+  }
+}
+
+/** The {@link QueryLimitError} a failed response carries, if any (the body stays readable). */
+async function queryLimitError(response: Response): Promise<QueryLimitError | null> {
+  if (response.status !== 400 && response.status !== 503) return null
+  const problem = (await response.clone().json().catch(() => null)) as { code?: string; detail?: string } | null
+  return problem?.code === 'query_timeout' || problem?.code === 'range_too_large'
+    ? new QueryLimitError(problem.detail ?? 'The server stopped the query.', problem.code)
+    : null
+}
+
+/** What to show for a failed query: the server's reason when it hit a limit, else `fallback`. */
+export const queryErrorMessage = (error: Error | null, fallback: string) => (error instanceof QueryLimitError ? error.message : fallback)
+
 /** Sent with every state-changing request; the server rejects cookie requests without it (CSRF). */
 const csrfHeaders = { 'X-TellTail-Csrf': '1' }
 
@@ -21,6 +46,8 @@ async function getText(path: string): Promise<string> {
   if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
   if (response.status === 404) throw new NotFoundError(`${path} failed: 404`)
+  const limited = await queryLimitError(response)
+  if (limited) throw limited
   if (!response.ok) throw new Error(`${path} failed: ${response.status}`)
   return await response.text()
 }
@@ -130,9 +157,10 @@ export class InvalidFilterError extends Error {
   }
 }
 
-/** App-wide query retry rule: up to 3 retries, none for a rejected filter, a lost session or a 404 (re-sending can't help). */
+/** App-wide query retry rule: up to 3 retries, none for a rejected filter or query, a lost session or a 404 (re-sending can't help). */
 export const shouldRetry = (failures: number, error: Error) =>
   !(error instanceof InvalidFilterError) &&
+  !(error instanceof QueryLimitError) &&
   !(error instanceof UnauthorizedError) &&
   !(error instanceof ForbiddenError) &&
   !(error instanceof NotFoundError) &&
@@ -152,6 +180,8 @@ async function searchEvents({ filter, from, to, after }: EventsRequest): Promise
   if (after) params.set('after', after)
   const response = await fetch(`/api/events?${params}`, { headers: { Accept: 'application/json' } })
   if (response.status === 401) throw new UnauthorizedError('/api/events failed: 401')
+  const limited = await queryLimitError(response)
+  if (limited) throw limited
   if (response.status === 400) {
     const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
     const message = problem?.errors?.filter?.[0]
@@ -222,7 +252,7 @@ export type AggregateResult = { columns: ResultColumn[]; rows: unknown[][]; trun
 export const isAggregateQuery = (text: string) =>
   /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
 
-/** Server maximum (`EventAggregation.MaxLimit`). */
+/** Server maximum (`EventAggregation.MaxLimit`; `Query:MaxRows` may lower it). */
 export const aggregateRowLimit = 10_000
 
 /** A loaded aggregate result plus the concrete bounds it ran over. */
@@ -244,6 +274,8 @@ export const aggregateQuery = ({ query, range = {} }: { query: string; range?: T
       })
       if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
       if (response.status === 403) throw new ForbiddenError('/api/query failed: 403')
+      const limited = await queryLimitError(response)
+      if (limited) throw limited
       if (response.status === 400) {
         const problem = (await response.json().catch(() => null)) as InvalidQueryProblem | null
         const message = problem?.errors?.query?.[0]
@@ -564,6 +596,8 @@ export const tracesQuery = ({ filter = '', range = {}, sort = 'start' }: { filte
       const response = await fetch(`/api/traces?${params}`, { headers: { Accept: 'application/json' } })
       if (response.status === 401) throw new UnauthorizedError('/api/traces failed: 401')
       if (response.status === 403) throw new ForbiddenError('/api/traces failed: 403')
+      const limited = await queryLimitError(response)
+      if (limited) throw limited
       if (response.status === 400) {
         const problem = (await response.json().catch(() => null)) as InvalidFilterProblem | null
         const message = problem?.errors?.filter?.[0]

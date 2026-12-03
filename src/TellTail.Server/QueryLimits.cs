@@ -1,0 +1,77 @@
+using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
+
+namespace TellTail.Server;
+
+/// <summary>
+/// <c>Query:*</c> limits on the read endpoints (<see cref="QueryLimitOptions"/>). Errors are problem details with a
+/// <c>code</c> the web app shows: 503 <see cref="TimeoutCode"/>, 400 <see cref="RangeCode"/>.
+/// </summary>
+public static partial class QueryLimits
+{
+    public const string TimeoutCode = "query_timeout";
+    public const string RangeCode = "range_too_large";
+
+    internal static void AddQueryLimits(this IHostApplicationBuilder builder) =>
+        builder.Services.AddOptions<QueryLimitOptions>().BindConfiguration(QueryLimitOptions.SectionName)
+            .Validate(o => o.MaxRows > 0, "Query:MaxRows must be at least 1.")
+            .Validate(o => o.MaxRange is not { } range || range > TimeSpan.Zero, "Query:MaxRange must be positive.")
+            .ValidateOnStart();
+
+    /// <summary>
+    /// Runs the endpoint under <c>Query:Timeout</c>: its <see cref="CancellationToken"/> parameter (bound to
+    /// <c>RequestAborted</c>, so a client that goes away stops the query) also cancels when the timeout passes, which
+    /// becomes a 503 <see cref="TimeoutCode"/> (as does a <see cref="QueryTimeoutException"/> from a shared query).
+    /// </summary>
+    public static RouteHandlerBuilder WithQueryLimits(this RouteHandlerBuilder builder) =>
+        builder.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            var timeout = http.RequestServices.GetRequiredService<IOptions<QueryLimitOptions>>().Value.Timeout;
+            try
+            {
+                return await QueryTimeout.RunAsync(timeout, token =>
+                {
+                    for (var i = 0; i < context.Arguments.Count; i++)
+                    {
+                        if (context.Arguments[i] is CancellationToken)
+                        {
+                            context.Arguments[i] = token;
+                        }
+                    }
+
+                    return next(context).AsTask();
+                }, http.RequestAborted);
+            }
+            catch (QueryTimeoutException ex)
+            {
+                LogTimedOut(http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(QueryLimits)), http.Request.Path.Value, ex.Timeout);
+                return TypedResults.Problem(
+                    statusCode: StatusCodes.Status503ServiceUnavailable,
+                    title: "Query timed out",
+                    detail: $"{ex.Message} Narrow the time range or the filter, then try again.",
+                    extensions: new Dictionary<string, object?> { ["code"] = TimeoutCode });
+            }
+        });
+
+    /// <summary>A 400 <see cref="RangeCode"/> if <c>Query:MaxRange</c> is set and the range is wider (no <c>from</c> = all time, no <c>to</c> = now).</summary>
+    public static IResult? CheckRange(this QueryLimitOptions options, DateTimeOffset? from, DateTimeOffset? to, TimeProvider time)
+    {
+        if (options.MaxRange is not { } max || (from is { } start && (to ?? time.GetUtcNow()) - start <= max))
+        {
+            return null;
+        }
+
+        return TypedResults.Problem(
+            statusCode: StatusCodes.Status400BadRequest,
+            title: "Time range too large",
+            detail: $"Queries can cover at most {QueryLimitOptions.Describe(max)}. Pick a shorter time range.",
+            extensions: new Dictionary<string, object?> { ["code"] = RangeCode });
+    }
+
+    /// <summary><paramref name="limit"/> capped at <c>Query:MaxRows</c>.</summary>
+    public static int CapRows(this QueryLimitOptions options, int limit) => Math.Min(limit, options.MaxRows);
+
+    [LoggerMessage(LogLevel.Warning, "Query on {Path} ran longer than {Timeout} and was stopped")]
+    private static partial void LogTimedOut(ILogger logger, string? path, TimeSpan timeout);
+}

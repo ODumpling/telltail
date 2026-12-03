@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 
 namespace TellTail.Server;
@@ -6,7 +7,7 @@ public static class PropertyEndpoints
 {
     public static RouteGroupBuilder MapPropertyEndpoints(this RouteGroupBuilder api)
     {
-        api.MapGet("/properties", Get).WithName("ListProperties").RequireAuthorization(UserAuthentication.ReadPolicy);
+        api.MapGet("/properties", Get).WithName("ListProperties").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         return api;
     }
 
@@ -20,10 +21,10 @@ public static class PropertyEndpoints
 
 /// <summary>
 /// The <see cref="PropertyCatalog"/> of the newest <c>Query:Properties:SampleSize</c> events (default 1000), reused
-/// for <c>Query:Properties:CacheDuration</c> (default 1 minute). Concurrent requests share one refresh; a failed
-/// refresh isn't cached.
+/// for <c>Query:Properties:CacheDuration</c> (default 1 minute). Concurrent requests share one refresh, bounded by
+/// <c>Query:Timeout</c> (a caller that leaves doesn't stop it); a failed refresh isn't cached.
 /// </summary>
-public sealed class PropertyCatalogCache(IEventQuery events, TimeProvider time, IConfiguration configuration)
+public sealed class PropertyCatalogCache(IEventQuery events, TimeProvider time, IConfiguration configuration, IOptions<QueryLimitOptions> limits)
 {
     private readonly int _sampleSize = Math.Clamp(configuration.GetValue("Query:Properties:SampleSize", EventSearch.MaxLimit), 1, EventSearch.MaxLimit);
     private readonly TimeSpan _duration = configuration.GetValue("Query:Properties:CacheDuration", TimeSpan.FromMinutes(1));
@@ -39,7 +40,7 @@ public sealed class PropertyCatalogCache(IEventQuery events, TimeProvider time, 
             if (_entry is not { } entry || entry.Catalog.IsFaulted || entry.Catalog.IsCanceled || (entry.Catalog.IsCompleted && now >= entry.Expires))
             {
                 // Not tied to this request: other callers may be waiting for the same refresh.
-                _entry = entry = (events.ListPropertiesAsync(_sampleSize, CancellationToken.None), now + _duration);
+                _entry = entry = (QueryTimeout.RunAsync(limits.Value.Timeout, ct => events.ListPropertiesAsync(_sampleSize, ct), CancellationToken.None), now + _duration);
             }
 
             catalog = entry.Catalog;
