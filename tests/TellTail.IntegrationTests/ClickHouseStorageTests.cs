@@ -209,6 +209,17 @@ public sealed class ClickHouseStorageTests(ClickHouseFixture fixture) : IClassFi
         Assert.Equal(("1", "2000"), (inserts[0]!.ToString(), inserts[1]!.ToString()));
     }
 
+    [Fact]
+    public async Task One_batch_may_span_more_days_than_the_default_partition_cap()
+    {
+        var store = fixture.Server(out _).Services.GetRequiredService<ClickHouseEventStore>();
+        var start = DateTimeOffset.Parse("2026-01-01T00:00:00Z", CultureInfo.InvariantCulture);
+
+        await store.AppendAsync(Enumerable.Range(0, 150).Select(i => Event(start.AddDays(i))).ToList(), Ct);
+
+        Assert.Equal(150, (await store.SearchAsync(new EventSearch { Limit = 1000 }, Ct)).Count);
+    }
+
     [Theory]
     [MemberData(nameof(TextSearchTests.Cases), MemberType = typeof(TextSearchTests))]
     public async Task Filters_like_the_embedded_store(string filter, string[] expected)

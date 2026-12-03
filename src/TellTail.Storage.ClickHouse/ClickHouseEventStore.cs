@@ -65,8 +65,13 @@ public sealed class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
             e.ApiKeyId,
         });
 
-        // One INSERT for the whole batch: a single part, committed atomically.
-        await _client.InsertBinaryAsync("events", ColumnNames, rows!, new InsertOptions { BatchSize = Math.Max(events.Count, 1) }, cancellationToken);
+        // One INSERT for the whole batch. A batch may span any number of days (e.g. a backfill), so no partition cap.
+        var options = new InsertOptions
+        {
+            BatchSize = events.Count,
+            CustomSettings = new Dictionary<string, object> { ["max_partitions_per_insert_block"] = 0 },
+        };
+        await _client.InsertBinaryAsync("events", ColumnNames, rows!, options, cancellationToken);
     }
 
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
