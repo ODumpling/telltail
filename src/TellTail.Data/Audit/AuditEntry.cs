@@ -95,6 +95,11 @@ public static class AuditActions
     public const string ChannelUpdate = "channel.update";
     public const string ChannelDelete = "channel.delete";
     public const string ChannelTest = "channel.test";
+    public const string StorageMigrationTest = "storage.migration_test";
+    public const string StorageMigrationStart = "storage.migration_start";
+    public const string StorageMigrationPause = "storage.migration_pause";
+    public const string StorageMigrationResume = "storage.migration_resume";
+    public const string StorageCutOver = "storage.cutover";
 }
 
 public static class AuditTargets
@@ -105,4 +110,5 @@ public static class AuditTargets
     public const string Alert = "alert";
     public const string Dashboard = "dashboard";
     public const string Channel = "channel";
+    public const string Storage = "storage";
 }

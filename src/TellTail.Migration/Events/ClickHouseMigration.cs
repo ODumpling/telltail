@@ -51,7 +51,8 @@ public sealed class VerificationFailedException(IReadOnlyList<DayCount> days)
 /// every committed batch also goes to ClickHouse.</item>
 /// <item><see cref="BackfillAsync"/>: copies the snapshot's segments (safe while the server runs: it only reads
 /// sealed, immutable Parquet files).</item>
-/// <item><see cref="CutOverAsync"/>: with the store opened by the caller (server stopped), seals the hot tables,
+/// <item><see cref="CutOverAsync"/>: with the store opened by the caller (server stopped, or the running server with its
+/// writes held), seals the hot tables,
 /// copies every cataloged segment not copied yet, verifies per-segment and per-day counts, then marks the state cut
 /// over, which makes the server use ClickHouse. The embedded files stay as they are.</item>
 /// </list>
@@ -195,6 +196,17 @@ public sealed class ClickHouseMigration : IDisposable
         var pending = _state.Snapshot.Where(p => !_state.Copied.ContainsKey(p) && File.Exists(Path.Combine(_dataPath, p))).ToList();
         return await CopyAsync(pending, progress, cancellationToken);
     }
+
+    /// <summary>
+    /// Copies segments sealed after the migration started (<paramref name="paths"/>, relative, as cataloged) that
+    /// aren't copied yet, so a later cutover has less to do. Their rows may have been dual-written: the caller must
+    /// make sure no dual-write of rows in them is still in flight (every batch committed before they were listed has
+    /// finished writing to ClickHouse), or a row could be stored twice.
+    /// </summary>
+    /// <returns>The number of segments copied by this call.</returns>
+    public Task<int> CatchUpAsync(
+        IEnumerable<string> paths, IProgress<EventMigrationProgress>? progress = null, CancellationToken cancellationToken = default) =>
+        CopyAsync([.. paths.Where(p => !_state.Copied.ContainsKey(p) && File.Exists(Path.Combine(_dataPath, p)))], progress, cancellationToken);
 
     /// <summary>
     /// Seals <paramref name="store"/>'s hot tables, copies every cataloged segment not copied yet, verifies, and on

@@ -40,6 +40,10 @@ public static class EventStorage
             builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddHostedService<SegmentSealer>();
+            builder.Services.AddSingleton(sp => new StorageMigration(
+                sp.GetRequiredService<DuckDbEventStore>(), sp.GetRequiredService<DualWriteStore>(), ResolveDataPath(sp), TimeProvider.System,
+                sp.GetRequiredService<ILogger<StorageMigration>>()));
+            builder.Services.AddHostedService(sp => sp.GetRequiredService<StorageMigration>());
         }
         else
         {

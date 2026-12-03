@@ -434,6 +434,79 @@ export const storageQuery = queryOptions({
   queryFn: () => getJson<StorageUsage>('/api/admin/storage'),
 })
 
+/** Connection details for a ClickHouse server's HTTP interface. */
+export type ClickHouseConnection = {
+  host: string
+  port: number
+  secure: boolean
+  database: string
+  username: string
+  password: string
+}
+
+export type MigrationPhase =
+  | 'none'
+  | 'copying'
+  | 'paused'
+  | 'stopped'
+  | 'failed'
+  | 'ready'
+  | 'cuttingOver'
+  | 'cutOver'
+
+/** Rows of one signal on one UTC day, in each store. */
+export type DayCount = { signal: string; day: string; embedded: number; clickHouse: number; duplicates: number }
+
+export type SegmentCheckpoint = { signal: string; path: string; rows: number; inserted: number; copiedAt: string }
+
+export type MigrationStatus = {
+  phase: MigrationPhase
+  target: Omit<ClickHouseConnection, 'password'> | null
+  startedAt: string | null
+  cutOverAt: string | null
+  /** Sealed segments (events and spans) as cataloged now; rate and ETA only while copying. */
+  progress: {
+    segmentsDone: number
+    segmentsTotal: number
+    rowsDone: number
+    rowsTotal: number
+    rowsPerSecond: number | null
+    etaSeconds: number | null
+    current: string | null
+  } | null
+  /** Newest first; each was verified present in ClickHouse. */
+  recentSegments: SegmentCheckpoint[]
+  error: string | null
+  verification: { passed: boolean; at: string; days: DayCount[]; message: string | null } | null
+  /** This server cut over: new events go to ClickHouse, reads move at the next restart. */
+  restartRequired: boolean
+}
+
+/** `unavailable`: `clickHouse` (already there) or `scaled`. `providerOverride`: `Storage:Provider` as configured. */
+export type StorageMigration = {
+  available: boolean
+  unavailable: 'clickHouse' | 'scaled' | null
+  providerOverride: string | null
+  status: MigrationStatus
+}
+
+export const storageMigrationQuery = queryOptions({
+  queryKey: ['admin', 'storage', 'migration'],
+  queryFn: () => getJson<StorageMigration>('/api/admin/storage/migration'),
+})
+
+export async function testClickHouseConnection(connection: ClickHouseConnection): Promise<{ ok: boolean; message: string }> {
+  return (await (await send('POST', '/api/admin/storage/migration/test', connection)).json()) as { ok: boolean; message: string }
+}
+
+export async function startStorageMigration(connection: ClickHouseConnection): Promise<void> {
+  await send('POST', '/api/admin/storage/migration', connection)
+}
+
+export async function changeStorageMigration(action: 'pause' | 'resume' | 'cutover'): Promise<void> {
+  await send('POST', `/api/admin/storage/migration/${action}`)
+}
+
 /** One retention pass. `eventsCutoff` is `null` when events are kept forever; `error` is set if it failed. */
 export type RetentionRun = {
   startedAt: string

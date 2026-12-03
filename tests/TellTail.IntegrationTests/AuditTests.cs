@@ -108,6 +108,12 @@ public sealed class AuditTests : IAsyncDisposable
             }),
             ("UpdateDashboard", AuditActions.DashboardUpdate, () => admin.PutAsJsonAsync($"/api/dashboards/{dashboardId}", Dashboard("Ops v2"), Ct)),
             ("DeleteDashboard", AuditActions.DashboardDelete, () => admin.DeleteAsync($"/api/dashboards/{dashboardId}", Ct)),
+            // Nothing listens on port 9: refusals are audited as failures, without the password.
+            ("TestStorageMigration", AuditActions.StorageMigrationTest, () => Expect(HttpStatusCode.OK, admin.PostAsJsonAsync("/api/admin/storage/migration/test", ClickHouse(), Ct))),
+            ("StartStorageMigration", AuditActions.StorageMigrationStart, () => Expect(HttpStatusCode.BadRequest, admin.PostAsJsonAsync("/api/admin/storage/migration", ClickHouse(), Ct))),
+            ("PauseStorageMigration", AuditActions.StorageMigrationPause, () => Expect(HttpStatusCode.Conflict, admin.PostAsync("/api/admin/storage/migration/pause", null, Ct))),
+            ("ResumeStorageMigration", AuditActions.StorageMigrationResume, () => Expect(HttpStatusCode.Conflict, admin.PostAsync("/api/admin/storage/migration/resume", null, Ct))),
+            ("CutOverStorage", AuditActions.StorageCutOver, () => Expect(HttpStatusCode.Conflict, admin.PostAsync("/api/admin/storage/migration/cutover", null, Ct))),
             ("DeleteAlertChannel", AuditActions.ChannelDelete, () => admin.DeleteAsync($"/api/alerts/channels/{channelId}", Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
@@ -137,7 +143,8 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
-        string[] secrets = [Password, NewPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {
@@ -330,6 +337,20 @@ public sealed class AuditTests : IAsyncDisposable
         timeRange = "1h",
         panels = new[] { new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 } },
     };
+
+    private const string MigrationPassword = "clickhouse-password-secret";
+
+    private static object ClickHouse() =>
+        new { host = "127.0.0.1", port = 9, secure = false, database = "telltail", username = "default", password = MigrationPassword };
+
+    /// <summary>Checks a request that is refused on purpose, then reports success to the recipe loop.</summary>
+    private static async Task<HttpResponseMessage> Expect(HttpStatusCode status, Task<HttpResponseMessage> send)
+    {
+        var response = await send;
+        Assert.Equal(status, response.StatusCode);
+        Assert.DoesNotContain(MigrationPassword, await response.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        return new HttpResponseMessage(HttpStatusCode.OK);
+    }
 
     private HttpClient Browser()
     {

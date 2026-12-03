@@ -18,6 +18,7 @@ const actionFilters: readonly { value: string; label: string }[] = [
   { value: 'retention', label: 'Retention' },
   { value: 'alert', label: 'Alert rule changes' },
   { value: 'channel', label: 'Notification channel changes' },
+  { value: 'storage', label: 'Storage migration' },
 ]
 
 const actionLabels: Record<string, string> = {
@@ -45,6 +46,11 @@ const actionLabels: Record<string, string> = {
   'channel.update': 'Channel changed',
   'channel.delete': 'Channel deleted',
   'channel.test': 'Channel test sent',
+  'storage.migration_test': 'ClickHouse connection tested',
+  'storage.migration_start': 'Migration started',
+  'storage.migration_pause': 'Migration paused',
+  'storage.migration_resume': 'Migration resumed',
+  'storage.cutover': 'Cut over to ClickHouse',
 }
 
 const actorKinds: Record<AuditEntry['actor']['type'], string | null> = {
