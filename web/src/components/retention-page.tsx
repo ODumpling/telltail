@@ -1,13 +1,22 @@
 import { useId, useState, type FormEvent } from 'react'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Play } from 'lucide-react'
+import { Play, Plus, X } from 'lucide-react'
 import { RetentionRunSummary } from '@/components/retention-run'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ApiError, retentionQuery, runRetention, saveRetention, storageQuery, type Retention } from '@/lib/api'
+import {
+  ApiError,
+  retentionQuery,
+  runRetention,
+  saveRetention,
+  storageQuery,
+  type EventRetentionRule,
+  type Retention,
+} from '@/lib/api'
 
 const maxDays = 36_500
+const maxRules = 20
 
 const saveKey = ['retention', 'save']
 
@@ -22,7 +31,8 @@ export function RetentionPage() {
         </h2>
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
           Data older than this is deleted. Disk space is freed a whole segment at a time, once its newest event is past
-          the limit, so some older events stay a little longer. Retention runs every hour.
+          the limit, so some older events stay a little longer; small segments are merged hourly, then daily, dropping
+          expired events on the way. Retention runs every hour.
         </p>
       </div>
 
@@ -58,6 +68,8 @@ function RetentionForm({ retention }: { retention: Retention }) {
   const [events, setEvents] = useState(retention.eventsDays?.toString() ?? '')
   const [spans, setSpans] = useState(retention.spansDays?.toString() ?? '')
   const [audit, setAudit] = useState(retention.auditDays?.toString() ?? '')
+  const [rules, setRules] = useState(() => (retention.eventRules ?? []).map((r) => ({ filter: r.filter, days: r.days.toString() })))
+  const rulesSupported = retention.eventRulesSupported === true
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const save = useMutation({
@@ -83,10 +95,31 @@ function RetentionForm({ retention }: { retention: Retention }) {
     if (typeof eventsDays === 'string') next.eventsDays = eventsDays
     if (typeof spansDays === 'string') next.spansDays = spansDays
     if (typeof auditDays === 'string') next.auditDays = auditDays
+    const eventRules: EventRetentionRule[] = []
+    rules.forEach((rule, i) => {
+      const days = parseDays(rule.days)
+      if (rule.filter.trim() === '') next[`eventRules[${i}].filter`] = 'Enter a filter, such as @Level = \'Debug\'.'
+      if (typeof days === 'string' || days === null)
+        next[`eventRules[${i}].days`] = `Enter a whole number of days from 1 to ${maxDays.toLocaleString()}.`
+      else eventRules.push({ filter: rule.filter.trim(), days })
+    })
     setErrors(next)
     if (typeof eventsDays === 'string' || typeof spansDays === 'string' || typeof auditDays === 'string') return
-    save.mutate({ eventsDays, spansDays, auditDays })
+    if (Object.keys(next).length > 0) return
+    save.mutate(rulesSupported ? { eventsDays, spansDays, auditDays, eventRules } : { eventsDays, spansDays, auditDays })
   }
+
+  const setRule = (index: number, change: Partial<{ filter: string; days: string }>) => {
+    setRules((current) => current.map((rule, i) => (i === index ? { ...rule, ...change } : rule)))
+    save.reset()
+  }
+
+  const fieldError = (name: string) =>
+    errors[name] && (
+      <p id={`${id}-${name}-error`} className="text-sm text-destructive">
+        {errors[name]}
+      </p>
+    )
 
   const field = (name: 'eventsDays' | 'spansDays' | 'auditDays', label: string, value: string, set: (v: string) => void, hint: string) => (
     <div className="flex flex-col gap-2">
@@ -121,6 +154,72 @@ function RetentionForm({ retention }: { retention: Retention }) {
   return (
     <form aria-label="Retention" onSubmit={submit} noValidate className="flex max-w-xl flex-col gap-4 rounded-md border p-4">
       {field('eventsDays', 'Events', events, setEvents, 'Log events, by their timestamp. Leave empty to keep everything.')}
+      {rulesSupported && (
+        <fieldset className="flex flex-col gap-2">
+          <legend className="text-sm leading-none font-medium">Event rules</legend>
+          <p id={`${id}-rules-hint`} className="mt-2 text-sm text-muted-foreground">
+            Keep events matching a filter for a different time, such as errors longer or debug events shorter. The first
+            matching rule wins; other events follow the Events limit.
+          </p>
+          {rules.map((rule, i) => (
+            <div key={i} className="flex flex-col gap-1">
+              <div className="flex items-center gap-2">
+                <Input
+                  aria-label={`Rule ${i + 1} filter`}
+                  value={rule.filter}
+                  onChange={(e) => setRule(i, { filter: e.target.value })}
+                  placeholder="@Level = 'Debug'"
+                  spellCheck={false}
+                  className="min-w-0 flex-1 font-mono"
+                  aria-invalid={!!errors[`eventRules[${i}].filter`]}
+                  aria-describedby={errors[`eventRules[${i}].filter`] ? `${id}-eventRules[${i}].filter-error` : undefined}
+                />
+                <Input
+                  aria-label={`Rule ${i + 1} days`}
+                  inputMode="numeric"
+                  value={rule.days}
+                  onChange={(e) => setRule(i, { days: e.target.value })}
+                  className="w-20 tabular-nums"
+                  aria-invalid={!!errors[`eventRules[${i}].days`]}
+                  aria-describedby={errors[`eventRules[${i}].days`] ? `${id}-eventRules[${i}].days-error` : undefined}
+                />
+                <span className="text-sm text-muted-foreground">days</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label={`Remove rule ${i + 1}`}
+                  onClick={() => {
+                    setRules((current) => current.filter((_, j) => j !== i))
+                    setErrors({})
+                    save.reset()
+                  }}
+                >
+                  <X aria-hidden />
+                </Button>
+              </div>
+              {fieldError(`eventRules[${i}].filter`)}
+              {fieldError(`eventRules[${i}].days`)}
+            </div>
+          ))}
+          {fieldError('eventRules')}
+          <div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={rules.length >= maxRules}
+              onClick={() => {
+                setRules((current) => [...current, { filter: '', days: '' }])
+                save.reset()
+              }}
+            >
+              <Plus aria-hidden />
+              Add rule
+            </Button>
+          </div>
+        </fieldset>
+      )}
       {field('spansDays', 'Spans', spans, setSpans, 'Trace spans.')}
       {field('auditDays', 'Audit log', audit, setAudit, 'Sign-ins and changes to users, API keys and settings. Default 365.')}
 

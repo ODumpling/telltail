@@ -224,6 +224,24 @@ public sealed class SealedEmbeddedBackend : EmbeddedBackend
 }
 
 /// <summary>
+/// Embedded DuckDB with every batch sealed, then compacted as if days had passed: reads come from merged segments (the
+/// data sets span days, so several), each written through the same rewrite path compaction uses.
+/// </summary>
+public sealed class CompactedEmbeddedBackend : EmbeddedBackend
+{
+    protected override async Task FinishAsync(Dataset dataset)
+    {
+        await CheckpointAsync(dataset.Server);
+        var store = dataset.Server.Services.GetRequiredService<DuckDbEventStore>();
+        var before = await store.ListSegmentsAsync(TestContext.Current.CancellationToken);
+        var result = await store.CompactAsync(
+            Core.Storage.RetentionPolicy.KeepForever, DateTimeOffset.UtcNow.AddYears(50), long.MaxValue, TestContext.Current.CancellationToken);
+        Assert.Equal(0, result.RowsDropped);
+        Assert.True(before.Count < 2 || result.SegmentsMerged > 0, "Nothing was compacted.");
+    }
+}
+
+/// <summary>
 /// ClickHouse in one container per test class (Testcontainers, random host port); each server gets its own database.
 /// Without Docker the tests are skipped, except in CI (<c>CI</c> set), where they fail.
 /// </summary>

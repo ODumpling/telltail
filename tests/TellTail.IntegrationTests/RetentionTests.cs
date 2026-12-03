@@ -280,6 +280,47 @@ public sealed class RetentionApiTests : IDisposable
         Assert.Equal(recent.Rows, page.Events.Count);
     }
 
+    [Fact]
+    public async Task Event_rules_are_validated_saved_audited_and_applied_by_a_run()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var now = DateTimeOffset.UtcNow;
+
+        var invalid = await client.PutAsJsonAsync(
+            "/api/retention", new { eventsDays = 30, eventRules = new object[] { new { filter = "@Level = ", days = 3 }, new { filter = "@Level = 'Error'", days = 0 } } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        var problem = await invalid.Content.ReadAsStringAsync(Ct);
+        Assert.Contains("eventRules[0].filter", problem);
+        Assert.Contains("eventRules[1].days", problem);
+
+        var rules = new[] { new EventRuleDto("@Level = 'Debug'", 3), new EventRuleDto("@Level = 'Error'", 90) };
+        var saved = (await (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30, eventRules = rules }, Ct)).Content.ReadFromJsonAsync<RetentionDto>(Ct))!;
+        Assert.Equal(rules, saved.EventRules);
+        Assert.True(saved.EventRulesSupported);
+
+        // Omitted rules are kept; the change is audited.
+        (await client.PutAsJsonAsync("/api/retention", new { eventsDays = 30, spansDays = 7 }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(rules, (await client.GetFromJsonAsync<RetentionDto>("/api/retention", Ct))!.EventRules);
+        var audit = await client.GetStringAsync("/api/audit?action=retention.update", Ct);
+        Assert.Contains("Event rules: none → @Level = 'Debug' (3 days), @Level = 'Error' (90 days)", audit);
+
+        foreach (var (level, days) in new[] { ("Debug", 1), ("Debug", 10), ("Error", 60), ("Information", 60) })
+        {
+            var batch = Enumerable.Range(0, 3).Select(i => new { message = $"{level} {days}", level, timestamp = now.AddDays(-days).AddSeconds(i) });
+            (await client.PostAsJsonAsync("/api/ingest/json", batch, Ct)).EnsureSuccessStatusCode();
+        }
+
+        await store.SealAsync(Ct);
+        var run = (await (await client.PostAsync("/api/retention/run", null, Ct)).Content.ReadFromJsonAsync<RetentionRun>(Ct))!;
+
+        Assert.Null(run.Error);
+        Assert.Equal((0, 1, 6L), (run.SegmentsDeleted, run.SegmentsRewritten, run.RowsDeleted));
+        var page = (await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!;
+        Assert.Equal(["Debug 1", "Error 60"], page.Events.Select(e => e.Message).Distinct().Order());
+    }
+
     private static (int?, int?) Days(RetentionDto dto) => (dto.EventsDays, dto.SpansDays);
 
     private static async Task Ingest(HttpClient client, DateTimeOffset start, string message)

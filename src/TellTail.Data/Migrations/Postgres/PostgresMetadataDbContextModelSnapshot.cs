@@ -545,6 +545,12 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<int?>("AuditDays")
                         .HasColumnType("integer");
 
+                    b.Property<string>("EventRules")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]");
+
                     b.Property<int?>("EventsDays")
                         .HasColumnType("integer");
 
@@ -559,7 +565,8 @@ namespace TellTail.Data.Migrations.Postgres
                         new
                         {
                             Id = 1,
-                            AuditDays = 365
+                            AuditDays = 365,
+                            EventRules = "[]"
                         });
                 });
 

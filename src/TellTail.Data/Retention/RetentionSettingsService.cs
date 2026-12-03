@@ -8,12 +8,26 @@ public sealed class RetentionSettingsService(MetadataDbContext db)
     public async Task<RetentionSettings> GetAsync(CancellationToken cancellationToken = default) =>
         await db.RetentionSettings.AsNoTracking().SingleAsync(cancellationToken);
 
-    /// <summary>Replaces every limit in one statement, so concurrent saves can't mix their values.</summary>
-    public async Task<RetentionSettings> SaveAsync(int? eventsDays, int? spansDays, int? auditDays, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Replaces every limit (and the event rules, unless <paramref name="eventRules"/> is <c>null</c>) in one statement,
+    /// so concurrent saves can't mix their values.
+    /// </summary>
+    public async Task<RetentionSettings> SaveAsync(
+        int? eventsDays, int? spansDays, int? auditDays, IReadOnlyList<EventRetentionRule>? eventRules = null, CancellationToken cancellationToken = default)
     {
+        if (eventRules is null)
+        {
+            await db.RetentionSettings.ExecuteUpdateAsync(
+                set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.AuditDays, auditDays),
+                cancellationToken);
+            return await GetAsync(cancellationToken);
+        }
+
+        List<EventRetentionRule> rules = [.. eventRules];
         await db.RetentionSettings.ExecuteUpdateAsync(
-            set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.AuditDays, auditDays),
+            set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.AuditDays, auditDays)
+                .SetProperty(r => r.EventRules, rules),
             cancellationToken);
-        return new RetentionSettings { EventsDays = eventsDays, SpansDays = spansDays, AuditDays = auditDays };
+        return new RetentionSettings { EventsDays = eventsDays, SpansDays = spansDays, AuditDays = auditDays, EventRules = rules };
     }
 }

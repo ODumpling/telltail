@@ -18,17 +18,22 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
     )
   }
 
+  const rewritten = run.segmentsRewritten ?? 0
+  const segments = (count: number) => `${formatCount(count)} ${count === 1 ? 'segment' : 'segments'}`
   return (
     <p className="text-sm text-muted-foreground">
       Last run {when}:{' '}
-      {run.eventsCutoff === null ? (
-        'events are kept forever, nothing to delete.'
-      ) : run.segmentsDeleted === 0 ? (
-        'no segments old enough to delete.'
+      {run.segmentsDeleted === 0 && rewritten === 0 ? (
+        run.eventsCutoff === null ? (
+          'nothing expired.'
+        ) : (
+          'no segments old enough to delete.'
+        )
       ) : (
         <span className="text-foreground tabular-nums">
-          deleted {formatCount(run.segmentsDeleted)} {run.segmentsDeleted === 1 ? 'segment' : 'segments'} (
-          {formatCount(run.rowsDeleted)} events, {formatBytes(run.bytesDeleted)}).
+          {run.segmentsDeleted > 0 && `deleted ${segments(run.segmentsDeleted)}`}
+          {run.segmentsDeleted > 0 && rewritten > 0 && ', '}
+          {rewritten > 0 && `rewrote ${segments(rewritten)}`} ({formatCount(run.rowsDeleted)} events, {formatBytes(run.bytesDeleted)}).
         </span>
       )}
     </p>

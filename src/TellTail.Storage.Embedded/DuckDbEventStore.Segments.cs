@@ -202,44 +202,17 @@ public sealed partial class DuckDbEventStore
 
         var sealedAt = DateTimeOffset.UtcNow;
         var id = Guid.CreateVersion7(sealedAt);
-        var relativePath = string.Create(CultureInfo.InvariantCulture, $"{signal.Folder}/{sealedAt:yyyy}/{sealedAt:MM}/{sealedAt:dd}/seg-{id}.parquet");
-        var path = FullPath(relativePath);
-        var tempPath = path + TempSuffix;
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-
+        string? relativePath = null;
         var commitStarted = false;
         try
         {
-            await ExecuteAsync(
-                connection,
-                $"COPY (SELECT {signal.Columns} FROM {signal.Table} ORDER BY {signal.SortKey}) TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)",
-                cancellationToken);
-
-            // Durable contents before the name is published.
-            using (var file = new FileStream(tempPath, FileMode.Open, FileAccess.ReadWrite))
-            {
-                file.Flush(flushToDisk: true);
-            }
-
-            File.Move(tempPath, path);
-            var bytes = new FileInfo(path).Length;
+            (relativePath, var bytes) = await WriteSegmentFileAsync(
+                connection, signal, signal.Table, where: null, [], id, sealedAt, cancellationToken);
 
             await using (var register = connection.CreateCommand())
             {
-                register.CommandText =
-                    $"""
-                    INSERT INTO {signal.Catalog}
-                    SELECT $id, $path, min({signal.Time}), max({signal.Time}), count(*), $bytes,
-                           coalesce(list(DISTINCT service ORDER BY service) FILTER (WHERE service IS NOT NULL), []),
-                           {signal.Levels},
-                           $sealed_at
-                    FROM {signal.Table};
-                    DELETE FROM {signal.Table};
-                    """;
-                register.Parameters.Add(new DuckDBParameter("id", id));
-                register.Parameters.Add(new DuckDBParameter("path", relativePath));
-                register.Parameters.Add(new DuckDBParameter("bytes", bytes));
-                register.Parameters.Add(new DuckDBParameter("sealed_at", sealedAt));
+                register.CommandText = RegisterSegmentSql(signal, signal.Table) + $"; DELETE FROM {signal.Table};";
+                AddRegisterParameters(register, id, relativePath, bytes, sealedAt);
                 await register.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -247,10 +220,9 @@ public sealed partial class DuckDbEventStore
             commitStarted = true;
             await transaction.CommitAsync(CancellationToken.None);
         }
-        catch when (!commitStarted)
+        catch when (!commitStarted && relativePath is not null)
         {
-            TryDelete(tempPath);
-            TryDelete(path);
+            TryDelete(FullPath(relativePath));
             throw;
         }
 

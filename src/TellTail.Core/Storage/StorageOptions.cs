@@ -19,6 +19,9 @@ public sealed class StorageOptions
 
     /// <summary>When the retention policy is applied.</summary>
     public RetentionOptions Retention { get; set; } = new();
+
+    /// <summary>When small segments are merged (embedded store).</summary>
+    public CompactionOptions Compaction { get; set; } = new();
 }
 
 /// <summary>Seal triggers: whichever fires first seals the whole hot table.</summary>
@@ -36,4 +39,19 @@ public sealed class RetentionOptions
 {
     /// <summary>Time between retention passes (one also runs at startup).</summary>
     public TimeSpan Interval { get; set; } = TimeSpan.FromHours(1);
+}
+
+/// <summary>
+/// Segment compaction (embedded store): segments of a finished hour are merged into one, then those of a finished day
+/// (UTC, by each segment's newest row), dropping rows the retention policy has expired.
+/// </summary>
+public sealed class CompactionOptions
+{
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Time between compaction passes (one also runs at startup).</summary>
+    public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(10);
+
+    /// <summary>A merged segment holds at most this many rows; segments with half as many are left as they are.</summary>
+    public long MaxRows { get; set; } = 10_000_000;
 }

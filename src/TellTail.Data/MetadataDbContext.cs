@@ -54,6 +54,12 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
         var retention = modelBuilder.Entity<RetentionSettings>();
         retention.Property(r => r.Id).ValueGeneratedNever();
+        retention.Property(r => r.EventRules).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<List<EventRetentionRule>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<List<EventRetentionRule>>(
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, rule) => HashCode.Combine(hash, rule)), v => new List<EventRetentionRule>(v)))
+            .HasDefaultValue(new List<EventRetentionRule>());
         retention.HasData(new RetentionSettings());
 
         var redaction = modelBuilder.Entity<RedactionSettings>();

@@ -137,6 +137,87 @@ describe('Settings > Retention', () => {
     expect(screen.getByRole('button', { name: 'Run now' })).toBeEnabled()
   })
 
+  it('edits per-filter event rules and saves them in order', async () => {
+    const user = userEvent.setup()
+    const fetchMock = stubRetention({
+      eventsDays: 30,
+      spansDays: null,
+      auditDays: 365,
+      lastRun: null,
+      eventRules: [{ filter: "@Level = 'Debug'", days: 3 }],
+      eventRulesSupported: true,
+    })
+
+    renderApp('/settings/retention')
+
+    expect(await screen.findByLabelText('Rule 1 filter')).toHaveValue("@Level = 'Debug'")
+    expect(screen.getByLabelText('Rule 1 days')).toHaveValue('3')
+
+    await user.click(screen.getByRole('button', { name: 'Add rule' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(screen.getByLabelText('Rule 2 filter')).toHaveAttribute('aria-invalid', 'true')
+    expect(screen.getByLabelText('Rule 2 days')).toHaveAccessibleDescription(/Enter a whole number of days/)
+    expect(calls(fetchMock, 'PUT', '/api/retention')).toHaveLength(0)
+
+    await user.type(screen.getByLabelText('Rule 2 filter'), "@Level = 'Error'")
+    await user.type(screen.getByLabelText('Rule 2 days'), '90')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Saved.')
+    expect(JSON.parse(String(calls(fetchMock, 'PUT', '/api/retention')[0][1]?.body))).toEqual({
+      eventsDays: 30,
+      spansDays: null,
+      auditDays: 365,
+      eventRules: [
+        { filter: "@Level = 'Debug'", days: 3 },
+        { filter: "@Level = 'Error'", days: 90 },
+      ],
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Remove rule 1' }))
+    expect(screen.getByLabelText('Rule 1 filter')).toHaveValue("@Level = 'Error'")
+    expect(screen.queryByLabelText('Rule 2 filter')).not.toBeInTheDocument()
+  })
+
+  it('shows a rule the server rejects on its field', async () => {
+    const user = userEvent.setup()
+    stubRetention(
+      { eventsDays: null, spansDays: null, auditDays: 365, lastRun: null, eventRules: [], eventRulesSupported: true },
+      { put: () => Response.json({ errors: { 'eventRules[0].filter': ['Expected a value.'] } }, { status: 400 }) },
+    )
+
+    renderApp('/settings/retention')
+
+    await user.click(await screen.findByRole('button', { name: 'Add rule' }))
+    await user.type(screen.getByLabelText('Rule 1 filter'), '@Level =')
+    await user.type(screen.getByLabelText('Rule 1 days'), '3')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(await screen.findByText('Expected a value.')).toBeInTheDocument()
+    expect(screen.getByLabelText('Rule 1 filter')).toHaveAccessibleDescription('Expected a value.')
+  })
+
+  it('hides event rules where the storage can’t apply them', async () => {
+    stubRetention({ eventsDays: 30, spansDays: null, auditDays: 365, lastRun: null, eventRules: [], eventRulesSupported: false })
+
+    renderApp('/settings/retention')
+
+    await screen.findByLabelText('Events')
+    expect(screen.queryByRole('button', { name: 'Add rule' })).not.toBeInTheDocument()
+  })
+
+  it('reports segments rewritten by rules', async () => {
+    stubRetention({
+      eventsDays: 7,
+      spansDays: null,
+      auditDays: 365,
+      lastRun: { ...run, segmentsDeleted: 0, segmentsRewritten: 2, rowsDeleted: 40 },
+    })
+
+    renderApp('/settings/retention')
+
+    expect(await screen.findByText(/rewrote 2 segments \(40 events, 4\.0 KB\)/)).toBeInTheDocument()
+  })
+
   it('shows a failed run as an error', async () => {
     stubRetention({ eventsDays: 7, spansDays: null, auditDays: 365, lastRun: { ...run, error: 'disk on fire' } })
 

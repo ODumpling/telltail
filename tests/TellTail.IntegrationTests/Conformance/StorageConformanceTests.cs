@@ -41,6 +41,9 @@ public sealed class EmbeddedConformanceTests(EmbeddedBackend backend) : StorageC
 /// <summary>Embedded DuckDB, everything sealed into Parquet segments.</summary>
 public sealed class SealedEmbeddedConformanceTests(SealedEmbeddedBackend backend) : StorageConformanceTests<SealedEmbeddedBackend>(backend);
 
+/// <summary>Embedded DuckDB, sealed then compacted into merged segments.</summary>
+public sealed class CompactedEmbeddedConformanceTests(CompactedEmbeddedBackend backend) : StorageConformanceTests<CompactedEmbeddedBackend>(backend);
+
 /// <summary>ClickHouse (Testcontainers).</summary>
 public sealed class ClickHouseConformanceTests(ClickHouseBackend backend) : StorageConformanceTests<ClickHouseBackend>(backend);
 

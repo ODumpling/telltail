@@ -1,0 +1,392 @@
+using System.Globalization;
+using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
+using TellTail.Core.Storage;
+using TellTail.Query;
+using TellTail.Storage.Embedded;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Segment compaction and per-filter retention in the embedded store: what merges when, the atomic catalog swap under
+/// concurrent queries, disk usage, and rewrites refused while a migration copies segments.
+/// </summary>
+public sealed class CompactionTests : IDisposable
+{
+    private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-03T12:00:00Z", CultureInfo.InvariantCulture);
+    private const long MaxRows = 1_000_000;
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-compaction-").FullName;
+
+    public void Dispose() => Directory.Delete(_dataPath, recursive: true);
+
+    [Fact]
+    public async Task Merges_finished_hours_then_the_finished_day_keeping_every_event()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var today = Now.UtcDateTime.Date;
+        for (var i = 0; i < 4; i++)
+        {
+            await Seal(store, Now.AddHours(-3).AddMinutes(i * 10), 5); // 09:xx
+        }
+
+        for (var i = 0; i < 3; i++)
+        {
+            await Seal(store, Now.AddHours(-2).AddMinutes(i * 10), 5); // 10:xx
+        }
+
+        await Seal(store, Now.AddHours(-1), 5); // 11:xx, alone
+        await Seal(store, Now.AddMinutes(1), 5); // 12:xx, still running
+        await Seal(store, Now.AddMinutes(2), 5);
+        for (var i = 0; i < 3; i++)
+        {
+            await Seal(store, Now.AddDays(-1).AddHours(i * 5), 5); // yesterday
+        }
+
+        var all = await Ids(store);
+        Assert.Equal(13, (await store.ListSegmentsAsync(Ct)).Count);
+
+        var first = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct);
+
+        // Yesterday's three → one, 09:xx four → one, 10:xx three → one; 11:xx alone and 12:xx (running) untouched.
+        Assert.Equal((10, 3, 0L, false), (first.SegmentsMerged, first.SegmentsWritten, first.RowsDropped, first.Paused));
+        var segments = await store.ListSegmentsAsync(Ct);
+        Assert.Equal(6, segments.Count);
+        Assert.Equal(all, await Ids(store));
+        Assert.Equal(20, segments.Single(s => s.MaxTimestamp.UtcDateTime.Hour == 9 && s.MaxTimestamp.UtcDateTime.Date == today).Rows);
+        Assert.Equal(15, segments.Single(s => s.MaxTimestamp.UtcDateTime.Date < today).Rows);
+        AssertFilesMatchCatalog(segments);
+
+        // Nothing left to merge until the clock moves on.
+        Assert.Equal(0, (await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct)).SegmentsMerged);
+
+        // Next day: today's segments become one.
+        var second = await store.CompactAsync(RetentionPolicy.KeepForever, Day(1).AddMinutes(5), MaxRows, Ct);
+        Assert.Equal((5, 1), (second.SegmentsMerged, second.SegmentsWritten));
+        segments = await store.ListSegmentsAsync(Ct);
+        Assert.Equal(2, segments.Count);
+        Assert.Equal(all, await Ids(store));
+        Assert.Equal(["Error", "Information"], segments[0].Levels);
+        Assert.Equal(["svc"], segments[0].Services);
+        AssertFilesMatchCatalog(segments);
+    }
+
+    [Fact]
+    public async Task Disk_usage_drops_when_small_segments_merge()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        for (var i = 0; i < 60; i++)
+        {
+            await Seal(store, Day(-2).AddMinutes(i * 15), 50);
+        }
+
+        var before = SegmentFolderBytes();
+        var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct);
+
+        var after = SegmentFolderBytes();
+        Assert.Equal((60, 1), (result.SegmentsMerged, result.SegmentsWritten));
+        Assert.Equal(before, result.BytesBefore);
+        Assert.Equal(after, result.BytesAfter);
+        Assert.True(after * 3 < before, $"{before} → {after} bytes");
+        Assert.Equal(3000, (await store.ListSegmentsAsync(Ct)).Single().Rows);
+    }
+
+    [Fact]
+    public void Plans_groups_of_at_most_max_rows_and_leaves_big_segments_alone()
+    {
+        var day = Now.AddDays(-1);
+        SegmentInfo Segment(long rows, int minute) =>
+            new(Guid.CreateVersion7(), $"s{minute}", day.AddMinutes(minute), day.AddMinutes(minute + 1), rows, 1, [], [], day);
+
+        var segments = new[] { Segment(30, 0), Segment(40, 1), Segment(30, 2), Segment(50, 3), Segment(10, 4), Segment(5, 5), Segment(5, Now.Minute + 2000) };
+
+        var groups = DuckDbEventStore.PlanCompaction(segments, Now, maxRows: 100).Select(g => g.Select(s => s.Rows).ToArray()).ToArray();
+
+        // 50 is half of 100: already big enough. 30 + 40 + 30 fills one; 10 + 5 another; the running hour waits.
+        Assert.Equal([[30L, 40L, 30L], [10L, 5L]], groups);
+    }
+
+    [Fact]
+    public async Task Queries_and_paging_stay_correct_while_compaction_swaps_segments()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        const int PerGroup = 10;
+        const int Seeded = 48;
+
+        // Seeded: one segment per group, four per hour over two days.
+        for (var g = 0; g < Seeded; g++)
+        {
+            await SealGroup(store, $"g{g}", Now.AddDays(-2).AddMinutes(g * 15), PerGroup);
+        }
+
+        var seeded = await Ids(store);
+        var done = false;
+
+        // Late events keep arriving for old hours while compaction runs.
+        var writer = Task.Run(async () =>
+        {
+            for (var g = Seeded; g < Seeded + 30; g++)
+            {
+                await SealGroup(store, $"g{g}", Now.AddDays(-2).AddMinutes((g - Seeded) * 47), PerGroup);
+            }
+        }, Ct);
+
+        var compactor = Task.Run(async () =>
+        {
+            for (var hours = -36; hours <= 48; hours += 6)
+            {
+                await store.CompactAsync(RetentionPolicy.KeepForever, Now.AddHours(hours), MaxRows, Ct);
+            }
+
+            await writer;
+            await store.CompactAsync(RetentionPolicy.KeepForever, Now.AddDays(3), MaxRows, Ct);
+        }, Ct);
+
+        var readers = Enumerable.Range(0, 3).Select(r => Task.Run(async () =>
+        {
+            var checks = 0;
+            while (!Volatile.Read(ref done))
+            {
+                if (r == 0)
+                {
+                    // A full scan: every group is whole (no segment read twice or missed).
+                    var events = await store.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, Ct);
+                    Assert.All(events.GroupBy(e => e.Service), g => Assert.Equal(PerGroup, g.Count()));
+                }
+                else if (r == 1)
+                {
+                    // Paging across swaps: no duplicates, nothing seeded missing.
+                    var ids = new List<Guid>();
+                    EventCursor? after = null;
+                    while (true)
+                    {
+                        var page = await store.SearchAsync(new EventSearch { Limit = 37, After = after }, Ct);
+                        ids.AddRange(page.Select(e => e.Id));
+                        if (page.Count < 37)
+                        {
+                            break;
+                        }
+
+                        after = new EventCursor(page[^1].Timestamp, page[^1].Id);
+                    }
+
+                    Assert.Equal(ids.Count, ids.Distinct().Count());
+                    Assert.Superset(seeded.ToHashSet(), ids.ToHashSet());
+                }
+                else
+                {
+                    var counts = await store.AggregateAsync(
+                        new EventAggregation { Query = TqlParser.ParseAggregate("select count(*) group by @Service"), Limit = 1000 }, Ct);
+                    Assert.All(counts.Rows, row => Assert.Equal(PerGroup, Convert.ToInt32(row[1], CultureInfo.InvariantCulture)));
+                }
+
+                checks++;
+            }
+
+            return checks;
+        }, Ct)).ToList();
+
+        await compactor;
+        Volatile.Write(ref done, true);
+        await Task.WhenAll(readers);
+        Assert.All(readers, r => Assert.True(r.Result > 0));
+
+        var segments = await store.ListSegmentsAsync(Ct);
+        Assert.Equal(2, segments.Count); // one per day
+        Assert.Equal((Seeded + 30) * PerGroup, segments.Sum(s => s.Rows));
+        Assert.Equal((Seeded + 30) * PerGroup, (await Ids(store)).Count);
+        Assert.Equal(0, store.PendingSegmentDeletes);
+        AssertFilesMatchCatalog(segments);
+    }
+
+    [Fact]
+    public async Task Per_level_rules_rewrite_segments_and_free_disk()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var levels = new[] { LogLevels.Debug, LogLevels.Information, LogLevels.Error };
+        foreach (var days in new[] { 1, 5, 40, 100 })
+        {
+            await store.AppendAsync([.. levels.SelectMany(level => Enumerable.Range(0, 50).Select(i => Event(Now.AddDays(-days).AddSeconds(i), level)))], Ct);
+            await store.SealAsync(Ct);
+        }
+
+        await store.AppendAsync([Event(Now.AddDays(-50), LogLevels.Debug)], Ct); // hot: waits for the seal
+        var policy = Policy(30, ("@Level = 'Debug'", 3), ("@Level = 'Error'", 90));
+        var before = SegmentFolderBytes();
+
+        var result = await store.ApplyRetentionAsync(policy, Now, Ct);
+
+        // 100 days: past every rule, deleted whole. 40 and 5 days: rewritten. 1 day: nothing expired.
+        Assert.Equal((1, 2), (result.SegmentsDeleted, result.SegmentsRewritten));
+        Assert.Equal(150 + 100 + 50, result.RowsDeleted);
+        Assert.Equal(before - SegmentFolderBytes(), result.BytesDeleted);
+        var kept = (await store.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, Ct))
+            .GroupBy(e => ((int)Math.Round((Now - e.Timestamp).TotalDays), e.Level)).Select(g => g.Key).Order().ToList();
+        Assert.Equal(
+            [(1, "Debug"), (1, "Error"), (1, "Information"), (5, "Error"), (5, "Information"), (40, "Error"), (50, "Debug")],
+            kept);
+        AssertFilesMatchCatalog(await store.ListSegmentsAsync(Ct));
+        Assert.Equal(0, store.PendingSegmentDeletes);
+
+        // Again: nothing more to do.
+        Assert.Equal((0, 0, 0L), Summary(await store.ApplyRetentionAsync(policy, Now, Ct)));
+    }
+
+    [Fact]
+    public async Task Rules_match_any_filter_first_match_wins_and_compaction_applies_them_too()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await store.AppendAsync(
+            [
+                Event(Now.AddDays(-10), LogLevels.Error, "checkout"),
+                Event(Now.AddDays(-10), LogLevels.Error, "noisy"),
+                Event(Now.AddDays(-10), LogLevels.Information, "noisy"),
+            ], Ct);
+        await store.SealAsync(Ct);
+        await store.AppendAsync([Event(Now.AddDays(-10).AddMinutes(1), LogLevels.Information, "checkout")], Ct);
+        await store.SealAsync(Ct);
+
+        // Errors kept 30 days, then anything from noisy 2 days; the rest forever.
+        var policy = new RetentionPolicy(null, null)
+        {
+            EventRules = [new(TqlParser.Parse("@Level = 'Error'"), TimeSpan.FromDays(30)), new(TqlParser.Parse("@Service = 'noisy' or @Resource.x = 'y'"), TimeSpan.FromDays(2))],
+        };
+
+        var result = await store.CompactAsync(policy, Now, MaxRows, Ct);
+
+        Assert.Equal((2, 1, 1L), (result.SegmentsMerged, result.SegmentsWritten, result.RowsDropped));
+        var kept = await store.SearchAsync(new EventSearch { Limit = 100 }, Ct);
+        Assert.Equal(["checkout/Error", "checkout/Information", "noisy/Error"], kept.Select(e => $"{e.Service}/{e.Level}").Order());
+    }
+
+    [Fact]
+    public async Task Rewrites_wait_while_not_allowed_but_whole_expired_segments_still_go()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-200), 5);
+        var straddling = await Seal(store, Now.AddDays(-20), 5);
+        await Seal(store, Now.AddDays(-20).AddMinutes(5), 5);
+        var allowed = false;
+        store.RewritesAllowed = () => allowed;
+        var policy = Policy(30, ("@Level = 'Error'", 10));
+
+        Assert.True((await store.CompactAsync(policy, Now, MaxRows, Ct)).Paused);
+        var retention = await store.ApplyRetentionAsync(policy, Now, Ct);
+
+        Assert.Equal((1, 0), (retention.SegmentsDeleted, retention.SegmentsRewritten));
+        var segments = await store.ListSegmentsAsync(Ct);
+        Assert.Equal(2, segments.Count);
+        Assert.Contains(segments, s => s.Id == straddling.Id);
+
+        allowed = true;
+        var compacted = await store.CompactAsync(policy, Now, MaxRows, Ct);
+        Assert.Equal((2, 1, 2L, false), (compacted.SegmentsMerged, compacted.SegmentsWritten, compacted.RowsDropped, compacted.Paused));
+    }
+
+    [Fact]
+    public async Task Rewrite_refused_at_commit_leaves_no_file_behind()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, Now.AddDays(-2), 3);
+        await Seal(store, Now.AddDays(-2).AddMinutes(1), 3);
+        var segments = await store.ListSegmentsAsync(Ct);
+
+        // Allowed when the pass starts, refused right before the swap (a migration started meanwhile).
+        var asked = 0;
+        store.RewritesAllowed = () => ++asked <= 2;
+
+        Assert.True((await store.CompactAsync(RetentionPolicy.KeepForever, Now, MaxRows, Ct)).Paused);
+        Assert.Equal(segments.Select(s => s.Id), (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
+        AssertFilesMatchCatalog(segments);
+    }
+
+    /// <summary>Midnight UTC, <paramref name="days"/> from <see cref="Now"/>'s day.</summary>
+    private static DateTimeOffset Day(int days) => new(Now.UtcDateTime.Date.AddDays(days), TimeSpan.Zero);
+
+    private static RetentionPolicy Policy(int? eventsDays, params (string Filter, int Days)[] rules) =>
+        new(eventsDays is { } d ? TimeSpan.FromDays(d) : null, null)
+        {
+            EventRules = [.. rules.Select(r => new RetentionRule(TqlParser.Parse(r.Filter), TimeSpan.FromDays(r.Days)))],
+        };
+
+    private static (int, int, long) Summary(RetentionResult result) => (result.SegmentsDeleted, result.SegmentsRewritten, result.RowsDeleted);
+
+    private void AssertFilesMatchCatalog(IReadOnlyList<SegmentInfo> segments)
+    {
+        var files = Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*", SearchOption.AllDirectories)
+            .Select(f => Path.GetRelativePath(_dataPath, f).Replace('\\', '/'));
+        Assert.Equal(segments.Select(s => s.Path).Order(), files.Order());
+        Assert.All(segments, s => Assert.Equal(new FileInfo(Path.Combine(_dataPath, s.Path)).Length, s.Bytes));
+    }
+
+    private long SegmentFolderBytes() =>
+        Directory.EnumerateFiles(Path.Combine(_dataPath, DuckDbEventStore.SegmentsFolder), "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
+
+    private static async Task<List<Guid>> Ids(DuckDbEventStore store) =>
+        [.. (await store.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, Ct)).Select(e => e.Id).Order()];
+
+    /// <summary>Seals <paramref name="count"/> events a second apart from <paramref name="start"/>, every fifth an error.</summary>
+    private static async Task<SegmentInfo> Seal(DuckDbEventStore store, DateTimeOffset start, int count)
+    {
+        await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Event(start.AddSeconds(i), i % 5 == 4 ? LogLevels.Error : LogLevels.Information))], Ct);
+        return (await store.SealAsync(Ct))!;
+    }
+
+    private static async Task SealGroup(DuckDbEventStore store, string group, DateTimeOffset start, int count)
+    {
+        await store.AppendAsync([.. Enumerable.Range(0, count).Select(i => Event(start.AddSeconds(i), LogLevels.Information, group))], Ct);
+        await store.SealAsync(Ct);
+    }
+
+    private static LogEvent Event(DateTimeOffset timestamp, string level, string service = "svc") => new()
+    {
+        Id = Guid.CreateVersion7(timestamp),
+        Timestamp = timestamp,
+        IngestedAt = Now,
+        Level = level,
+        MessageTemplate = "Hello {N}",
+        Message = $"Hello {timestamp:O}",
+        TemplateHash = 1,
+        Service = service,
+        Attributes = new Dictionary<string, System.Text.Json.JsonElement> { ["N"] = System.Text.Json.JsonDocument.Parse("1").RootElement },
+    };
+}
+
+/// <summary>The background compactor in a running server.</summary>
+public sealed class SegmentCompactorTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Merges_segments_in_the_background_while_queries_run()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string>
+        {
+            ["Storage:Compaction:Enabled"] = "true",
+            ["Storage:Compaction:Interval"] = "00:00:00.200",
+        });
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var yesterday = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-1).AddHours(12), TimeSpan.Zero);
+        for (var i = 0; i < 5; i++)
+        {
+            var batch = Enumerable.Range(0, 4).Select(j => new { message = $"m{i}.{j}", timestamp = yesterday.AddMinutes(i).AddSeconds(j) });
+            (await client.PostAsJsonAsync("/api/ingest/json", batch, Ct)).EnsureSuccessStatusCode();
+            await store.SealAsync(Ct);
+        }
+
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while ((await store.ListSegmentsAsync(Ct)).Count > 1)
+        {
+            Assert.Equal(20, (await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Count);
+            Assert.True(DateTime.UtcNow < deadline, "Segments were not compacted.");
+            await Task.Delay(50, Ct);
+        }
+
+        Assert.Equal(20, (await store.ListSegmentsAsync(Ct)).Single().Rows);
+        Assert.Equal(20, (await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Count);
+    }
+}
