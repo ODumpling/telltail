@@ -13,7 +13,7 @@ namespace TellTail.Storage.Embedded;
 public sealed partial class DuckDbEventStore
 {
     /// <summary>Retired segment files whose delete is still waiting for a query or kept failing.</summary>
-    public int PendingSegmentDeletes => _reaper.PendingCount;
+    internal int PendingSegmentDeletes => _reaper.PendingCount;
 
     /// <summary>
     /// Deletes every segment whose newest event is older than <c>now - policy.Events</c>, catalog row

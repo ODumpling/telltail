@@ -269,6 +269,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasKey("Id");
 
                     b.ToTable("RetentionSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1
+                        });
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>

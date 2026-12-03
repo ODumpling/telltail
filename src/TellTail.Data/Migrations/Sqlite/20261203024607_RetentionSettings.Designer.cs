@@ -11,7 +11,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261203023746_RetentionSettings")]
+    [Migration("20261203024607_RetentionSettings")]
     partial class RetentionSettings
     {
         /// <inheritdoc />
@@ -272,6 +272,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasKey("Id");
 
                     b.ToTable("RetentionSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1
+                        });
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>

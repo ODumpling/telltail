@@ -22,6 +22,11 @@ namespace TellTail.Data.Migrations.Sqlite
                 {
                     table.PrimaryKey("PK_RetentionSettings", x => x.Id);
                 });
+
+            migrationBuilder.InsertData(
+                table: "RetentionSettings",
+                columns: new[] { "Id", "EventsDays", "SpansDays" },
+                values: new object[] { 1, null, null });
         }
 
         /// <inheritdoc />

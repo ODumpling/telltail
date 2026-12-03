@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Play } from 'lucide-react'
 import { RetentionRunSummary } from '@/components/retention-run'
 import { Button } from '@/components/ui/button'
@@ -8,6 +8,8 @@ import { Label } from '@/components/ui/label'
 import { ApiError, retentionQuery, runRetention, saveRetention, storageQuery, type Retention } from '@/lib/api'
 
 const maxDays = 36_500
+
+const saveKey = ['retention', 'save']
 
 export function RetentionPage() {
   const { data, isPending, isError } = useQuery(retentionQuery)
@@ -58,6 +60,7 @@ function RetentionForm({ retention }: { retention: Retention }) {
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const save = useMutation({
+    mutationKey: saveKey,
     mutationFn: saveRetention,
     onSuccess: (saved) => queryClient.setQueryData(retentionQuery.queryKey, saved),
     onError: (error) => {
@@ -139,6 +142,8 @@ function RetentionForm({ retention }: { retention: Retention }) {
 
 function LastRun({ retention }: { retention: Retention }) {
   const queryClient = useQueryClient()
+  // A run during a save could still apply the old, possibly shorter, limit.
+  const saving = useIsMutating({ mutationKey: saveKey }) > 0
   const run = useMutation({
     mutationFn: runRetention,
     onSuccess: (lastRun) => {
@@ -151,7 +156,7 @@ function LastRun({ retention }: { retention: Retention }) {
     <div className="flex max-w-xl flex-col gap-2">
       <div className="flex items-center justify-between gap-4">
         <h3 className="text-base font-semibold tracking-tight">Last run</h3>
-        <Button variant="outline" size="sm" onClick={() => run.mutate()} disabled={run.isPending}>
+        <Button variant="outline" size="sm" onClick={() => run.mutate()} disabled={run.isPending || saving}>
           <Play aria-hidden />
           {run.isPending ? 'Running…' : 'Run now'}
         </Button>

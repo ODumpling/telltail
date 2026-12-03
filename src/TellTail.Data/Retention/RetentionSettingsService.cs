@@ -2,24 +2,17 @@ using Microsoft.EntityFrameworkCore;
 
 namespace TellTail.Data.Retention;
 
-/// <summary>Reads and saves the default retention policy. Until it is first saved, everything is kept.</summary>
+/// <summary>Reads and saves the default retention policy (one seeded row; everything is kept until it is set).</summary>
 public sealed class RetentionSettingsService(MetadataDbContext db)
 {
     public async Task<RetentionSettings> GetAsync(CancellationToken cancellationToken = default) =>
-        await db.RetentionSettings.AsNoTracking().SingleOrDefaultAsync(cancellationToken) ?? new RetentionSettings();
+        await db.RetentionSettings.AsNoTracking().SingleAsync(cancellationToken);
 
+    /// <summary>Replaces both limits in one statement, so concurrent saves can't mix their values.</summary>
     public async Task<RetentionSettings> SaveAsync(int? eventsDays, int? spansDays, CancellationToken cancellationToken = default)
     {
-        var settings = await db.RetentionSettings.SingleOrDefaultAsync(cancellationToken);
-        if (settings is null)
-        {
-            settings = new RetentionSettings();
-            db.RetentionSettings.Add(settings);
-        }
-
-        settings.EventsDays = eventsDays;
-        settings.SpansDays = spansDays;
-        await db.SaveChangesAsync(cancellationToken);
-        return settings;
+        await db.RetentionSettings.ExecuteUpdateAsync(
+            set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays), cancellationToken);
+        return new RetentionSettings { EventsDays = eventsDays, SpansDays = spansDays };
     }
 }

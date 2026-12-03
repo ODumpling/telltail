@@ -23,7 +23,9 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     {
         base.OnModelCreating(modelBuilder);
 
-        modelBuilder.Entity<RetentionSettings>().Property(r => r.Id).ValueGeneratedNever();
+        var retention = modelBuilder.Entity<RetentionSettings>();
+        retention.Property(r => r.Id).ValueGeneratedNever();
+        retention.HasData(new RetentionSettings());
 
         var apiKey = modelBuilder.Entity<ApiKey>();
         apiKey.Property(k => k.Title).HasMaxLength(ApiKey.MaxTitleLength);

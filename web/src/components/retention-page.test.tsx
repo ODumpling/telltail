@@ -14,7 +14,7 @@ const run: RetentionRun = {
   error: null,
 }
 
-function stubRetention(initial: Retention, handlers: { put?: (body: unknown) => Response } = {}) {
+function stubRetention(initial: Retention, handlers: { put?: (body: unknown) => Response | Promise<Response> } = {}) {
   let current = initial
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input)
@@ -113,6 +113,26 @@ describe('Settings > Retention', () => {
 
     expect(await screen.findByText(/deleted 1 segment \(250 events, 4\.0 KB\)/)).toBeInTheDocument()
     expect(calls(fetchMock, 'POST', '/api/retention/run')).toHaveLength(1)
+  })
+
+  it('disables Run now while a save is pending', async () => {
+    const user = userEvent.setup()
+    let finishSave: (response: Response) => void = () => {}
+    stubRetention(
+      { eventsDays: 7, spansDays: null, lastRun: null },
+      { put: () => new Promise<Response>((resolve) => (finishSave = resolve)) },
+    )
+
+    renderApp('/settings/retention')
+
+    await user.type(await screen.findByLabelText('Spans'), '3')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(await screen.findByRole('button', { name: 'Saving…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Run now' })).toBeDisabled()
+    finishSave(Response.json({ eventsDays: 7, spansDays: 3, lastRun: null }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Saved.')
+    expect(screen.getByRole('button', { name: 'Run now' })).toBeEnabled()
   })
 
   it('shows a failed run as an error', async () => {

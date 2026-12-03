@@ -211,7 +211,8 @@ public sealed partial class DuckDbEventStore
 
     /// <summary>
     /// Deletes segment files left by a seal that never committed: temp files and Parquet files with
-    /// no catalog row. Their events are still in hot. Runs on open, before any seal can start.
+    /// no catalog row (their events are still in hot) or whose
+    /// catalog row retention deleted. Runs on open, before any seal can start.
     /// </summary>
     private static void RemoveUncommittedSegmentFiles(DuckDBConnection connection, string dataPath)
     {
@@ -238,7 +239,8 @@ public sealed partial class DuckDbEventStore
             if (file.EndsWith(TempSuffix, StringComparison.Ordinal)
                 || (file.EndsWith(".parquet", StringComparison.Ordinal) && !cataloged.Contains(relative)))
             {
-                File.Delete(file);
+                // A file something else still holds open stays until a later open.
+                TryDelete(file);
             }
         }
     }
