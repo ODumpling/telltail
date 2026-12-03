@@ -55,7 +55,8 @@ public static class PinEndpoints
             return TypedResults.ValidationProblem(errors, title: "Invalid pin");
         }
 
-        if (await pins.GetAsync(eventId, cancellationToken) is not null)
+        // Before the storage lookup, which can be slow.
+        if (await pins.IsPinnedAsync(eventId, cancellationToken))
         {
             return AlreadyPinned();
         }

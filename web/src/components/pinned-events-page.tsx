@@ -20,8 +20,8 @@ export function PinnedEventsPage() {
           Pinned events
         </h2>
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-          Pinned events are copies that retention never deletes, so their links keep working. Pin an event from its
-          details on the Events page.
+          Pinned events are copies that retention never deletes, so their links keep working.
+          {canEdit && ' Pin an event from its details on the Events page.'}
         </p>
       </div>
       {isPending ? (
@@ -101,7 +101,7 @@ function PinRow({ pin, canEdit }: { pin: Pin; canEdit: boolean }) {
             variant="outline"
             size="xs"
             disabled={unpin.isPending}
-            aria-label={`Unpin ${pin.message}`}
+            aria-label={`Unpin ${pin.message.length > 80 ? `${pin.message.slice(0, 79)}…` : pin.message}`}
             onClick={() => {
               if (window.confirm('Unpin this event? Its pinned copy is deleted. If retention has removed the original, the event is gone for good.'))
                 unpin.mutate()

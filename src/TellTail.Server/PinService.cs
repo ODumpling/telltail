@@ -38,6 +38,9 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time)
             .ToListAsync(cancellationToken))
             .OrderByDescending(p => p.PinnedAt).ThenByDescending(p => p.Timestamp).ToList();
 
+    public Task<bool> IsPinnedAsync(Guid eventId, CancellationToken cancellationToken = default) =>
+        db.PinnedEvents.AnyAsync(p => p.EventId == eventId, cancellationToken);
+
     public Task<PinnedEvent?> GetAsync(Guid eventId, CancellationToken cancellationToken = default) =>
         db.PinnedEvents.AsNoTracking().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
 
@@ -53,7 +56,7 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time)
     /// <summary>Pins a copy of <paramref name="e"/>; null if it's already pinned.</summary>
     public async Task<PinnedEvent?> PinAsync(LogEvent e, string? note, PinAuthor author, CancellationToken cancellationToken = default)
     {
-        if (await db.PinnedEvents.AnyAsync(p => p.EventId == e.Id, cancellationToken))
+        if (await IsPinnedAsync(e.Id, cancellationToken))
         {
             return null;
         }
