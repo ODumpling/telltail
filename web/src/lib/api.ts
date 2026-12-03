@@ -178,8 +178,15 @@ export type ResultColumn = { name: string; type: ColumnType; kind: 'group' | 'ag
  */
 export type AggregateResult = { columns: ResultColumn[]; rows: unknown[][]; truncated: boolean }
 
-/** Same rule as the server: `select` followed by a name (so `select = 1` stays a filter on an attribute). */
-export const isAggregateQuery = (text: string) => /^\s*select(?![\p{L}\p{N}_.])\s*[@\p{L}_]/iu.test(text)
+/**
+ * Same rule as the server: `select` followed by a name other than `like`/`ci_contains` (so `select = 1` and
+ * `select like 'x'` stay filters on an attribute called select).
+ */
+export const isAggregateQuery = (text: string) =>
+  /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
+
+/** Server maximum (`EventAggregation.MaxLimit`). */
+export const aggregateRowLimit = 10_000
 
 /** A loaded aggregate result plus the concrete bounds it ran over. */
 export type AggregateQueryResult = AggregateResult & { from?: string; to?: string }
@@ -195,7 +202,8 @@ export const aggregateQuery = ({ query, range = {} }: { query: string; range?: T
       const response = await fetch('/api/query', {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
-        body: JSON.stringify({ query, ...bounds }),
+        // The most the server returns: charts need every bucket.
+        body: JSON.stringify({ query, ...bounds, limit: aggregateRowLimit }),
       })
       if (response.status === 401) throw new UnauthorizedError('/api/query failed: 401')
       if (response.status === 403) throw new ForbiddenError('/api/query failed: 403')

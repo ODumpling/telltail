@@ -64,7 +64,7 @@ public sealed partial class DuckDbEventStore
                 {
                     ColumnType.Time => reader.GetFieldValue<DateTimeOffset>(i),
                     ColumnType.String => reader.GetString(i),
-                    ColumnType.Number => Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture),
+                    ColumnType.Number => Finite(Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture)),
                     _ => JsonElement.Parse(reader.GetString(i)),
                 };
             }
@@ -74,4 +74,7 @@ public sealed partial class DuckDbEventStore
 
         return new AggregateResult(columns, rows, Truncated: false);
     }
+
+    // JSON has no infinity (a sum can overflow); report it as no value.
+    private static double? Finite(double value) => double.IsFinite(value) ? value : null;
 }

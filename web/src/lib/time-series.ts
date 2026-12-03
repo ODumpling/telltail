@@ -16,8 +16,8 @@ export type TimeSeries = { times: number[]; series: Series[]; hidden: number }
 /** Series beyond this many (smallest totals first) are left to the table. */
 export const maxSeries = 8
 
-/** Gap-filling stops past this many buckets; the chart then plots only buckets with data. */
-const maxPoints = 5_000
+/** Gap-filling stops past this many buckets; the chart then plots buckets with data and their empty neighbours. */
+const maxPoints = 10_000
 
 /** A group key value as text: null is "(none)", strings as is, other JSON as JSON. */
 export const formatValue = (value: unknown) =>
@@ -25,11 +25,12 @@ export const formatValue = (value: unknown) =>
 
 /**
  * One series per combination of the non-time group keys and aggregate, over every bucket in the query's range
- * (empty buckets count 0 for count aggregates and are gaps otherwise). Null when there's no time column to plot.
+ * (empty buckets count 0 for count aggregates and are gaps otherwise). Null when there's no time column to plot,
+ * or the result was truncated (missing rows would read as empty buckets).
  */
 export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
   const timeIndex = result.columns.findIndex((c) => c.type === 'time')
-  if (timeIndex < 0 || result.rows.length === 0) return null
+  if (timeIndex < 0 || result.rows.length === 0 || result.truncated) return null
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' && i !== timeIndex ? [i] : []))
   const aggregates = result.columns.flatMap((c, i) => (c.kind === 'aggregate' ? [i] : []))
 
@@ -37,12 +38,15 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
   for (const row of result.rows) {
     const time = Date.parse(String(row[timeIndex]))
     const groupLabel = groups.map((i) => formatValue(row[i])).join(' · ')
+    // Keyed by the typed values: 200 and "200" are different groups even though they print alike.
+    const groupKey = JSON.stringify(groups.map((i) => row[i] ?? null))
     for (const a of aggregates) {
       const name = result.columns[a].name
       const label = !groupLabel ? name : aggregates.length > 1 ? `${groupLabel} · ${name}` : groupLabel
-      const series = found.get(label) ?? { label, aggregate: a, points: new Map() }
+      const key = `${groupKey}|${a}`
+      const series = found.get(key) ?? { label, aggregate: a, points: new Map() }
       series.points.set(time, typeof row[a] === 'number' ? row[a] : null)
-      found.set(label, series)
+      found.set(key, series)
     }
   }
 
@@ -73,6 +77,8 @@ function bucketTimes(result: AggregateQueryResult, timeIndex: number, dataTimes:
   const start = from < first ? first - Math.ceil((first - from) / width) * width : first
   const end = to > last ? last + Math.floor((to - 1 - last) / width) * width : last
   const count = (end - start) / width + 1
-  if (count > maxPoints) return unique
-  return Array.from({ length: count }, (_, i) => start + i * width)
+  if (count <= maxPoints) return Array.from({ length: count }, (_, i) => start + i * width)
+  // Too many to fill: keep the empty buckets next to data, so lines drop to 0 (or break) instead of bridging gaps.
+  const withNeighbours = new Set(unique.flatMap((t) => [t - width, t, t + width].filter((n) => n >= start && n <= end)))
+  return [...withNeighbours].sort((a, b) => a - b)
 }

@@ -80,3 +80,38 @@ describe('toTimeSeries', () => {
     ).toBeNull()
   })
 })
+
+describe('toTimeSeries edge cases', () => {
+  const columns = [
+    { name: 'time(1m)', type: 'time', kind: 'group' },
+    { name: 'Status', type: 'json', kind: 'group' },
+    { name: 'count(*)', type: 'number', kind: 'aggregate' },
+  ] as const
+
+  it('keeps groups apart that print alike', () => {
+    const series = toTimeSeries({ columns: [...columns], rows: [[iso(t0), 200, 1], [iso(t0), '200', 2]], truncated: false })!
+
+    expect(series.series).toEqual([
+      { label: '200', values: [1] },
+      { label: '200', values: [2] },
+    ])
+  })
+
+  it('is null for a truncated result, whose missing rows would read as empty buckets', () => {
+    expect(toTimeSeries({ columns: [...columns], rows: [[iso(t0), 200, 1]], truncated: true })).toBeNull()
+  })
+
+  it('keeps empty neighbour buckets when the range has too many buckets to fill', () => {
+    const late = t0 + 20_000 * minute
+    const series = toTimeSeries({
+      columns: [...columns],
+      rows: [[iso(t0), 200, 1], [iso(late), 200, 2]],
+      truncated: false,
+      from: iso(t0 - 5 * minute),
+      to: iso(late + 5 * minute),
+    })!
+
+    expect(series.times).toEqual([t0 - minute, t0, t0 + minute, late - minute, late, late + minute])
+    expect(series.series[0].values).toEqual([0, 1, 0, 0, 2, 0])
+  })
+})

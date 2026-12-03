@@ -222,6 +222,19 @@ public sealed class AggregatePruningTests : IAsyncDisposable
         Assert.Equal("[[1]]", (await response.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("rows").GetRawText());
     }
 
+    [Fact]
+    public async Task An_overflowing_sum_is_null_not_an_error()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var client = _server.CreateAuthenticatedClient();
+        (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { message = "a", big = 1e308 }, new { message = "b", big = 1e308 } }, ct)).EnsureSuccessStatusCode();
+
+        var response = await client.PostAsJsonAsync("/api/query", new { query = "select sum(big), max(big)" }, ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("[[null,1E+308]]", (await response.Content.ReadFromJsonAsync<JsonElement>(ct)).GetProperty("rows").GetRawText());
+    }
+
     private static async Task<SegmentInfo> Seal(HttpClient client, DuckDbEventStore store, string timestamp, CancellationToken ct)
     {
         (await client.PostAsJsonAsync("/api/ingest/json", new[] { new { timestamp, message = "x" } }, ct)).EnsureSuccessStatusCode();

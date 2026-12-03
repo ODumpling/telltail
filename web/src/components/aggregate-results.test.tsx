@@ -61,7 +61,7 @@ describe('Aggregate queries', () => {
     const call = fetchMock.mock.calls.find(([url]) => url === '/api/query')!
     expect(call[1]?.method).toBe('POST')
     expect(call[1]?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
-    expect(JSON.parse(String(call[1]?.body))).toEqual({ query: 'select count(*) group by time(1h), @Service' })
+    expect(JSON.parse(String(call[1]?.body))).toEqual({ query: 'select count(*) group by time(1h), @Service', limit: 10_000 })
     expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('/api/events'))).toBe(false)
 
     const plot = plots.at(-1)!
@@ -142,6 +142,9 @@ describe('Aggregate queries', () => {
     ['  SELECT avg(x) group by @Level', true],
     ['select @Level', true],
     ['select = 1', false],
+    ["select like 'ok'", false],
+    ["select CI_CONTAINS 'ok'", false],
+    ['select likes(x)', true],
     ['select.x = 1', false],
     ['selected = 1', false],
     ["'select count(*)'", false],

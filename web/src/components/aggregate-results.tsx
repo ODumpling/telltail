@@ -39,7 +39,10 @@ export function AggregateResults({ result }: { result: AggregateQueryResult }) {
 
 const chartHeight = 320
 
-/** uPlot line chart; colors come from the `--series-n` CSS variables, the hover legend shows each value. */
+/**
+ * uPlot line chart; colors come from the `--series-n` CSS variables, the hover legend shows each value. Points use
+ * uPlot's default (shown when sparse), so a series with a single value is still visible.
+ */
 function TimeSeriesChart({ data }: { data: TimeSeries }) {
   const ref = useRef<HTMLDivElement>(null)
 
@@ -62,7 +65,6 @@ function TimeSeriesChart({ data }: { data: TimeSeries }) {
           label: s.label,
           stroke: style.getPropertyValue(`--series-${i + 1}`).trim() || ink,
           width: 2,
-          points: { show: false },
         })),
       ],
     }

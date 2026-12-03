@@ -32,6 +32,8 @@ public sealed class AggregateTests
 
     [Theory]
     [InlineData("select = 1")]
+    [InlineData("select like 'ok'")]
+    [InlineData("select CI_CONTAINS 'ok'")]
     [InlineData("select")]
     [InlineData("selected = 1")]
     [InlineData("@Level = 'Error'")]
@@ -45,6 +47,7 @@ public sealed class AggregateTests
     public void Filters_still_parse_names_like_select_and_durations_are_rejected()
     {
         Assert.Equal("(select = 1)", TqlParser.Parse("select = 1").ToString());
+        Assert.Equal("(select like 'ok')", TqlParser.Parse("select like 'ok'").ToString());
         Assert.Equal("((where = 1) and (group = 2))", TqlParser.Parse("where = 1 and group = 2").ToString());
         Assert.Contains("Unexpected '5m'", Assert.Throws<TqlException>(() => TqlParser.Parse("a = 5m")).Message, StringComparison.Ordinal);
     }

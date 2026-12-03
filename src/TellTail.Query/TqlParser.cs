@@ -38,7 +38,7 @@ public static partial class TqlParser
 
     /// <summary>
     /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
-    /// (so <c>select = 1</c> is still a filter on an attribute called select).
+    /// other than <c>like</c>/<c>ci_contains</c> (so <c>select = 1</c> is still a filter on an attribute called select).
     /// </summary>
     public static bool IsAggregate(string text)
     {
@@ -46,7 +46,9 @@ public static partial class TqlParser
         try
         {
             var lexer = new TqlLexer(text);
-            return IsSelect(lexer.Next()) && lexer.Next().Kind is TokenKind.Identifier or TokenKind.BuiltIn;
+            // select like 'x' / select ci_contains 'x' are filters on an attribute called select.
+            return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next
+                && !IsWord(next, "like") && !IsWord(next, "ci_contains");
         }
         catch (TqlException)
         {
