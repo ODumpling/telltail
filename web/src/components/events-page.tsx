@@ -81,7 +81,7 @@ function FilterForm({
         <Input
           aria-label="Filter"
           className="font-mono"
-          placeholder="@Level = 'Error' and Elapsed > 500"
+          placeholder="@Level >= 'Warning' and 'timeout'"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           spellCheck={false}

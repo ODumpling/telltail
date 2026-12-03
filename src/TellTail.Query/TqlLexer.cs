@@ -16,6 +16,8 @@ internal enum TokenKind
     True,
     False,
     Null,
+    Like,
+    CiContains,
     LeftParen,
     RightParen,
     Minus,
@@ -41,6 +43,8 @@ internal sealed class TqlLexer(string text)
         ["true"] = TokenKind.True,
         ["false"] = TokenKind.False,
         ["null"] = TokenKind.Null,
+        ["like"] = TokenKind.Like,
+        ["ci_contains"] = TokenKind.CiContains,
     };
 
     private int _position;
@@ -85,8 +89,8 @@ internal sealed class TqlLexer(string text)
                 };
             case '>':
                 return Peek(1) == '=' ? Double(TokenKind.GreaterOrEqual) : Single(TokenKind.Greater);
-            case '\'':
-                return ReadString();
+            case '\'' or '"':
+                return ReadString(c);
             case '@':
                 _position++;
                 if (!IsIdentifierStart(Peek(0)))
@@ -121,7 +125,8 @@ internal sealed class TqlLexer(string text)
         return new Token(kind, new TextSpan(_position - 2, 2));
     }
 
-    private Token ReadString()
+    // 'text' or "text"; the quote is escaped by doubling it.
+    private Token ReadString(char quote)
     {
         var start = _position++;
         var value = new StringBuilder();
@@ -129,7 +134,9 @@ internal sealed class TqlLexer(string text)
         {
             if (_position >= text.Length)
             {
-                throw new TqlException("Unterminated string; close it with a single quote (write '' for a quote inside it).", new TextSpan(start, text.Length - start));
+                throw new TqlException(
+                    $"Unterminated string; close it with {quote} (write {quote}{quote} for a {quote} inside it).",
+                    new TextSpan(start, text.Length - start));
             }
 
             var c = text[_position++];
@@ -138,9 +145,9 @@ internal sealed class TqlLexer(string text)
                 throw new TqlException("Strings can't contain NUL characters.", new TextSpan(_position - 1, 1));
             }
 
-            if (c == '\'')
+            if (c == quote)
             {
-                if (Peek(0) != '\'')
+                if (Peek(0) != quote)
                 {
                     return new Token(TokenKind.String, new TextSpan(start, _position - start), value.ToString());
                 }

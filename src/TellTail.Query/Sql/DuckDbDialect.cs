@@ -1,6 +1,9 @@
 namespace TellTail.Query.Sql;
 
-/// <summary>DuckDB: <c>$name</c> parameters, JSON paths as JSON Pointers (RFC 6901).</summary>
+/// <summary>
+/// DuckDB: <c>$name</c> parameters, JSON paths as JSON Pointers (RFC 6901), <c>LIKE</c> with a backslash escape,
+/// case-insensitive contains as a substring test on <c>lower()</c> of both sides (a columnar scan; no index yet).
+/// </summary>
 public sealed class DuckDbDialect : ISqlDialect
 {
     public static readonly DuckDbDialect Instance = new();
@@ -24,4 +27,16 @@ public sealed class DuckDbDialect : ISqlDialect
     }
 
     public string JsonIsNull(string column, string path) => $"coalesce(json_type({column}, {path}), 'NULL') = 'NULL'";
+
+    public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
+
+    public string Like(string expression, string pattern) => $"{expression} LIKE {pattern} ESCAPE '\\'";
+
+    public string ContainsIgnoreCase(string expression, string text) => $"contains(lower({expression}), lower({text}))";
+
+    // Makes every character literal in a LIKE ... ESCAPE '\' pattern.
+    private static string EscapeLike(string text) => text
+        .Replace("\\", "\\\\", StringComparison.Ordinal)
+        .Replace("%", "\\%", StringComparison.Ordinal)
+        .Replace("_", "\\_", StringComparison.Ordinal);
 }

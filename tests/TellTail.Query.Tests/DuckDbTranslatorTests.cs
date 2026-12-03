@@ -7,6 +7,7 @@ public sealed class DuckDbTranslatorTests
 {
     private const string Num = "CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN CAST(json_extract_string(attributes, $tql0) AS DOUBLE) END";
     private const string Str = "CASE WHEN json_type(attributes, $tql0) = 'VARCHAR' THEN json_extract_string(attributes, $tql0) END";
+    private const string Rank = "CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END";
     private const string Bool = "CASE WHEN json_type(attributes, $tql0) = 'BOOLEAN' THEN CAST(json_extract_string(attributes, $tql0) AS BOOLEAN) END";
 
     public static TheoryData<string, string, object[]> Golden => new()
@@ -34,6 +35,28 @@ public sealed class DuckDbTranslatorTests
         { "Missing = null", "(coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL')", ["/Missing"] },
         { "Missing != null", "(NOT (coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL'))", ["/Missing"] },
         { "Http.Request.Path = '/x'", $"coalesce({Str} = $tql1, false)", ["/Http/Request/Path", "/x"] },
+        { "'timeout'", "(contains(lower(message), lower($tql0)))", ["timeout"] },
+        { "\"50%_off\"", "(contains(lower(message), lower($tql0)))", ["50%_off"] },
+        { "@Message ci_contains 'x'", "(contains(lower(message), lower($tql0)))", ["x"] },
+        { "@Exception ci_contains 'io'", "coalesce(contains(lower(exception), lower($tql0)), false)", ["io"] },
+        { "@Message like 'GET /api/%'", "(message LIKE $tql0 ESCAPE '\\')", ["GET /api/%"] },
+        { "@Service like '%-api'", "coalesce(service LIKE $tql0 ESCAPE '\\', false)", ["%-api"] },
+        { "Path like '/a_b/%'", $"coalesce({Str} LIKE $tql1 ESCAPE '\\', false)", ["/Path", "/a\\_b/%"] },
+        { "Path ci_contains 'Ab'", $"coalesce(contains(lower({Str}), lower($tql1)), false)", ["/Path", "Ab"] },
+        { "has(@Exception)", "(NOT (exception IS NULL))", [] },
+        { "has(@Level)", "(NOT (level IS NULL))", [] },
+        { "has(Customer.Tier)", "(NOT (coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL'))", ["/Customer/Tier"] },
+        { "@Level >= 'Warning'", $"coalesce({Rank} >= $tql0, false)", [3] },
+        { "@Level < 'debug'", $"coalesce({Rank} < $tql0, false)", [1] },
+        { "@Service = 'api'", "coalesce(service = $tql0, false)", ["api"] },
+        { "@Environment != 'prod'", "(NOT coalesce(environment = $tql0, false))", ["prod"] },
+        { "@SpanId = null", "(span_id IS NULL)", [] },
+        { "@MessageTemplate = 'Hi {Name}'", "(message_template = $tql0)", ["Hi {Name}"] },
+        { "@EventType = 3735928559", "(template_hash = $tql0)", [3735928559.0] },
+        {
+            "@Id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'", "(id = $tql0)",
+            [Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abc")]
+        },
         {
             "@Level = 'Error' and Elapsed > 500",
             $"((level = $tql0) AND coalesce({Num.Replace("tql0", "tql1")} > $tql2, false))",
