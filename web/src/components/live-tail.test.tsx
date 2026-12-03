@@ -189,6 +189,27 @@ describe('Events live mode', () => {
     await screen.findByText(/new events appear at the top/)
   })
 
+  it('catches up when Resume is clicked as the new stream starts', async () => {
+    let stored = [event('old')]
+    stubEvents(() => stored)
+    renderApp('/events')
+    await screen.findByText('old')
+    const user = await goLive()
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+    act(() => hub.state.reconnecting())
+    act(() => hub.state.reconnected())
+    await waitFor(() => expect(hub.state.streams).toHaveLength(2))
+    stored = [event('stored while down'), event('old')]
+
+    // The subscription and the click land before a re-render.
+    act(() => {
+      hub.state.push({ events: [], dropped: 0 })
+      screen.getByRole('button', { name: 'Resume' }).click()
+    })
+
+    await waitFor(() => expect(messages()).toEqual(['stored while down', 'old']))
+  })
+
   it('waits for the reconnect before streaming a new filter', async () => {
     stubEvents((filter) => [event(`old ${filter}`)])
     const { router } = renderApp('/events?filter=boom')

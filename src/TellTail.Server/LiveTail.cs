@@ -299,8 +299,10 @@ public sealed class TailHub(
             while (true)
             {
                 // Wait no longer than the next re-check is due, so it runs even while nothing matches (nothing to send).
-                var due = options.Value.RecheckInterval - time.GetElapsedTime(Volatile.Read(ref check.At));
-                var batch = await ReadAsync(subscription, Math.Clamp(due.Ticks, MinRecheckWait.Ticks, MaxRecheckWait.Ticks), cancellationToken);
+                var interval = options.Value.RecheckInterval;
+                var due = interval - time.GetElapsedTime(Volatile.Read(ref check.At));
+                var min = interval > TimeSpan.Zero ? 0 : IdleRecheckWait.Ticks;
+                var batch = await ReadAsync(subscription, Math.Clamp(due.Ticks, min, MaxRecheckWait.Ticks), cancellationToken);
                 if (!await SignInHoldsAsync(check))
                 {
                     Context.Abort();
@@ -340,9 +342,9 @@ public sealed class TailHub(
         return true;
     }
 
-    // Shortest wait between re-checks while nothing is sent (with RecheckInterval zero, which re-checks before every
-    // message), and longest one timer takes (a timer can't wait 50 days; a longer interval just wakes up idle).
-    private static readonly TimeSpan MinRecheckWait = TimeSpan.FromSeconds(1);
+    // The wait between re-checks while nothing is sent with RecheckInterval zero (which re-checks before every message),
+    // and the longest one timer takes (a timer can't wait 50 days; a longer interval just wakes up idle now and then).
+    private static readonly TimeSpan IdleRecheckWait = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan MaxRecheckWait = TimeSpan.FromDays(1);
 
     // The next batch, or null once wait (ticks) has passed without one.

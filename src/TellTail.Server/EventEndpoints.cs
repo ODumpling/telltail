@@ -57,11 +57,6 @@ public static class EventEndpoints
         IEventQuery query, int? limit, DateTimeOffset? from, DateTimeOffset? to, string? filter, string? after, string? signals,
         SignalService signalService, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
-        if (limits.Value.CheckRange(from, to, time) is { } tooWide)
-        {
-            return tooWide;
-        }
-
         EventCursor? cursor = null;
         if (after is not null && !EventCursor.TryParse(after, out cursor))
         {
@@ -88,6 +83,12 @@ public static class EventEndpoints
                     title: "Invalid filter",
                     extensions: new Dictionary<string, object?> { ["position"] = ex.Span.Start, ["length"] = ex.Span.Length });
             }
+        }
+
+        // After the filter: an invalid filter is reported first, whatever the range (live mode relies on it).
+        if (limits.Value.CheckRange(from, to, time) is { } tooWide)
+        {
+            return tooWide;
         }
 
         var (combined, signalError) = await signalService.CombineAsync(signalIds, predicate, cancellationToken);

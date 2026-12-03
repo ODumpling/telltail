@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { HubConnection, ISubscription } from '@microsoft/signalr'
 import { noSignals, type LogEvent, type SelectedSignals } from '@/lib/api'
 
@@ -151,6 +151,12 @@ export function useLiveEvents(
   const [waiting, setWaiting] = useState(0)
   const [dropped, setDropped] = useState(0)
   const [behind, setBehind] = useState(false)
+  // Read by callbacks and the timer, which may run before `behind` re-renders.
+  const behindRef = useRef(false)
+  const markBehind = (value: boolean) => {
+    behindRef.current = value
+    setBehind(value)
+  }
   const pending = useRef<LogEvent[]>([])
   const arrived = useRef(0)
   const droppedTotal = useRef(0)
@@ -160,21 +166,22 @@ export function useLiveEvents(
   })
 
   // History is reloaded from here on, so earlier streamed rows would only duplicate it.
-  const reload = () => {
+  const reload = useCallback(() => {
     pending.current = []
     arrived.current = 0
+    behindRef.current = false
     setRows([])
     setWaiting(0)
     setBehind(false)
     latest.current.onSubscribed()
-  }
+  }, [])
 
   const status = useLiveTail(
     enabled,
     filter,
     signals,
     {
-      onSubscribed: () => (latest.current.paused ? setBehind(true) : reload()),
+      onSubscribed: () => (latest.current.paused ? markBehind(true) : reload()),
       onBatch: (batch) => {
         pending.current.push(...batch.events)
         if (pending.current.length > liveRowCap) pending.current = pending.current.slice(-liveRowCap)
@@ -193,6 +200,8 @@ export function useLiveEvents(
         setWaiting(arrived.current)
         return
       }
+      // Resumed after a (re)subscription while paused (in case resume() ran before it was known).
+      if (behindRef.current) return reload()
       if (pending.current.length === 0) return
       // Arrival order; the newest goes on top.
       const incoming = pending.current.reverse()
@@ -202,7 +211,7 @@ export function useLiveEvents(
       setRows((current) => mergeNewestFirst(incoming, current))
     }, liveFlushMs)
     return () => clearInterval(timer)
-  }, [enabled, paused])
+  }, [enabled, paused, reload])
 
   useEffect(
     () => () => {
@@ -212,14 +221,14 @@ export function useLiveEvents(
       setRows([])
       setWaiting(0)
       setDropped(0)
-      setBehind(false)
+      markBehind(false)
     },
     [enabled, filter, signals.key],
   )
 
   // Call when unpausing: catches up after a (re)subscription while paused.
   const resume = () => {
-    if (behind) reload()
+    if (behindRef.current) reload()
   }
 
   return { status, rows, waiting, dropped, behind, resume }
