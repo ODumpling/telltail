@@ -38,6 +38,8 @@ public sealed class AggregateTests
     [InlineData("select like 'ok'")]
     [InlineData("select CI_CONTAINS 'ok'")]
     [InlineData("select matches 'ok'")]
+    [InlineData("select IN ['ok']")]
+    [InlineData("select not in ['ok']")]
     [InlineData("select")]
     [InlineData("selected = 1")]
     [InlineData("@Level = 'Error'")]

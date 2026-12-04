@@ -17,8 +17,8 @@ export type TokenType =
   | 'keyword' // and, or, not
   | 'atom' // true, false, null
   | 'operator'
-  | 'open'
-  | 'close'
+  | 'open' // ( or [
+  | 'close' // ) or ]
   | 'comma'
   | 'star'
   | 'error'
@@ -87,8 +87,8 @@ function readToken(text: string, pos: number): { type: TokenType; end: number } 
   }
   if (['!=', '<>', '<=', '>='].includes(two)) return { type: 'operator', end: pos + 2 }
   if (c === '=' || c === '<' || c === '>' || c === '-') return { type: 'operator', end: pos + 1 }
-  if (c === '(') return { type: 'open', end: pos + 1 }
-  if (c === ')') return { type: 'close', end: pos + 1 }
+  if (c === '(' || c === '[') return { type: 'open', end: pos + 1 }
+  if (c === ')' || c === ']') return { type: 'close', end: pos + 1 }
   if (c === ',') return { type: 'comma', end: pos + 1 }
   if (c === '*') return { type: 'star', end: pos + 1 }
   return { type: 'error', end: pos + (text.codePointAt(pos)! > 0xffff ? 2 : 1) }
@@ -128,12 +128,12 @@ const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percenti
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
 
-type HighlightState = { prev: TokenType | null; prevWord: string; select: boolean; first: boolean }
+type HighlightState = { prev: TokenType | null; prevWord: string; select: boolean; first: boolean; infixNot: boolean }
 
 /** Highlighting: keywords, contextual words (like, select ... where ... group by), functions, properties, values. */
 export const tqlLanguage = StreamLanguage.define<HighlightState>({
   name: 'tql',
-  startState: () => ({ prev: null, prevWord: '', select: false, first: true }),
+  startState: () => ({ prev: null, prevWord: '', select: false, first: true, infixNot: false }),
   copyState: (state) => ({ ...state }),
   token(stream, state) {
     if (stream.eatSpace()) return null
@@ -147,7 +147,8 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
     let style: string
     if (type === 'name') {
       const after = state.prev
-      if (textOperators.has(word) && isOperand(after)) style = 'keyword'
+      if ((textOperators.has(word) || word === 'in') && isOperand(after)) style = 'keyword'
+      else if (word === 'in' && state.infixNot) style = 'keyword' // property not in [...]
       else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next)) {
         style = 'keyword'
         state.select = true
@@ -159,6 +160,7 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
     } else {
       style = { builtin: 'builtin', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
     }
+    state.infixNot = type === 'keyword' && word === 'not' && isOperand(state.prev)
     state.prev = type
     state.prevWord = style === 'keyword' ? word : ''
     state.first = false
@@ -236,6 +238,14 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     const select = tokens[0]?.text.toLowerCase() === 'select' && tokens.length > 1 && tokens[1].type !== 'operator'
     const data = catalog()
 
+    // property in [|  or  property not in ['a', |
+    const list = listSubject(before)
+    if (list) {
+      if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
+      const options = valuesFor(list, data)
+      return options.length > 0 ? { from, to, options } : null
+    }
+
     // property = |  or  property like |
     const valueSlot =
       prev && subject && (subject.type === 'name' || subject.type === 'builtin') &&
@@ -256,7 +266,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by)$/i.test(prev.text))) {
       const property = prev.type === 'name' || prev.type === 'builtin'
       const options: Completion[] = [
-        ...(property ? [...textOperators].map((label) => ({ label, type: 'keyword' })) : []),
+        ...(property ? [...textOperators, 'in', 'not in'].map((label) => ({ label, type: 'keyword' })) : []),
         ...['and', 'or'].map((label) => ({ label, type: 'keyword' })),
         ...(select ? ['where', 'group by'].map((label) => ({ label, type: 'keyword' })) : []),
       ]
@@ -283,6 +293,21 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     ]
     return { from, to, options }
   }
+}
+
+/** The property of the `in [...]` list being written at the end of `tokens` (after `[` or a comma), if any. */
+function listSubject(tokens: Token[]): Token | undefined {
+  let i = tokens.length - 1
+  if (tokens[i]?.type !== 'comma' && tokens[i]?.text !== '[') return undefined
+  while (i >= 0 && tokens[i].text !== '[') {
+    const type = tokens[i].type
+    if (type !== 'comma' && type !== 'string' && type !== 'number' && type !== 'atom' && !(type === 'operator' && tokens[i].text === '-')) return undefined
+    i--
+  }
+  const op = tokens[i - 1]
+  if (op?.type !== 'name' || op.text.toLowerCase() !== 'in') return undefined
+  const subject = tokens[i - 2]?.type === 'keyword' && tokens[i - 2].text.toLowerCase() === 'not' ? tokens[i - 3] : tokens[i - 2]
+  return subject && (subject.type === 'name' || subject.type === 'builtin') ? subject : undefined
 }
 
 function sample(values: readonly unknown[]): string | undefined {

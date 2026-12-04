@@ -50,6 +50,17 @@ describe('QueryEditor', () => {
     expect(text('.tql-function')).toEqual(['has'])
   })
 
+  it('highlights in and not in only as operators after an operand', async () => {
+    renderEditor({ value: "a in [1, 'x'] or b not in [null] or not in = 2" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-keyword')).toEqual(['in', 'or', 'not', 'in', 'or', 'not']))
+    expect(text('.tql-property')).toEqual(['a', 'b', 'in'])
+    expect(text('.tql-number')).toEqual(['1', '2'])
+    expect(text('.tql-atom')).toEqual(['null'])
+  })
+
   it('runs the query on Enter and reports edits', async () => {
     const { onChange, onSubmit } = renderEditor({ value: 'a = 1' })
 

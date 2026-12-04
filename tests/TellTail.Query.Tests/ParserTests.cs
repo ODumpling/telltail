@@ -58,6 +58,16 @@ public sealed class ParserTests
     [InlineData("@Message MATCHES '(?i)timeout' and b = 1", "((@Message matches '(?i)timeout') and (b = 1))")]
     [InlineData("matches matches 'x' or has(matches)", "((matches matches 'x') or has(matches))")]
     [InlineData("@Resource.host.name matches 'web-[0-9]+'", "(@Resource.host.name matches 'web-[0-9]+')")]
+    [InlineData("@Level in ['Error', \"Fatal\"]", "(@Level in ['Error', 'Fatal'])")]
+    [InlineData("a IN ['x', 3, -1.5, true, null] and b = 1", "((a in ['x', 3, -1.5, true, null]) and (b = 1))")]
+    [InlineData("StatusCode NOT in [200,204]", "(StatusCode not in [200, 204])")]
+    [InlineData("not a in [1]", "(not (a in [1]))")]
+    [InlineData("not a not in [1] or b in ['x']", "((not (a not in [1])) or (b in ['x']))")]
+    [InlineData("in in [1] or has(in) or in = 2", "(((in in [1]) or has(in)) or (in = 2))")]
+    [InlineData("@Resource.host.name in ['web-1', 'web-2']", "(@Resource.host.name in ['web-1', 'web-2'])")]
+    [InlineData("@Level in ['error', null]", "(@Level in ['error', null])")]
+    [InlineData("@Timestamp in ['2026-12-03T10:00:00+01:00']", "(@Timestamp in ['2026-12-03T09:00:00.0000000Z'])")]
+    [InlineData("@Id not in ['0193A5C2-7D1E-7C3A-8F00-123456789ABC']", "(@Id not in ['0193a5c2-7d1e-7c3a-8f00-123456789abc'])")]
     [InlineData("@Level >= 'warning'", "(@Level >= 'Warning')")]
     [InlineData("'Debug' < @Level", "(@Level > 'Debug')")]
     [InlineData("@Level = 'warning'", "(@Level = 'warning')")]
@@ -161,6 +171,25 @@ public sealed class ParserTests
     [InlineData("a matches 'x{1001}'", "Bad repeat count", 12, 6)]
     [InlineData("a matches 'it''s(\\1)'", "Backreferences", 17, 2)]
     [InlineData("a matches \"x\"\"*+\"", "can't follow another repeat", 15, 1)]
+    [InlineData("a in []", "Empty list", 5, 2)]
+    [InlineData("a in [1", "Missing ']'", 5, 1)]
+    [InlineData("a in [1 2]", "Expected a comma or ']'", 8, 1)]
+    [InlineData("a in [1,]", "A list holds values", 8, 1)]
+    [InlineData("a in [b]", "A list holds values", 6, 1)]
+    [InlineData("a in [(1)]", "A list holds values", 6, 1)]
+    [InlineData("a in [1,", "expected a value", 8, 0)]
+    [InlineData("a in 1", "Expected '[' after in", 5, 1)]
+    [InlineData("a not in 'x'", "Expected '[' after not in", 9, 3)]
+    [InlineData("'x' in ['x']", "Put a property before in", 0, 6)]
+    [InlineData("1 not in [1]", "Put a property before not in", 0, 8)]
+    [InlineData("a = 1 in [1]", "can't be chained", 6, 2)]
+    [InlineData("a in [1] not in [2]", "can't be chained", 9, 3)]
+    [InlineData("a = [1]", "A list goes after in", 4, 1)]
+    [InlineData("a not like 'x'", "Expected a comparison for a", 0, 1)]
+    [InlineData("@Level in [3]", "@Level is text", 11, 1)]
+    [InlineData("@Id in ['nope']", "Compare @Id with a UUID", 8, 6)]
+    [InlineData("@Timestamp in ['10:00']", "Compare @Timestamp", 15, 7)]
+    [InlineData("@EventType not in [1, 'x']", "@EventType is a number", 22, 3)]
     [InlineData("has()", "has() takes one property", 4, 1)]
     [InlineData("has('x')", "has() takes one property", 4, 3)]
     [InlineData("has(a b)", "expected ')'", 6, 1)]
@@ -250,6 +279,30 @@ public sealed class ParserTests
         var tql = new string('(', depth) + "a = 1" + new string(')', depth);
 
         Assert.Equal("(a = 1)", TqlParser.Parse(tql).ToString());
+    }
+
+    [Fact]
+    public void Lists_are_limited_in_length()
+    {
+        var values = string.Join(",", Enumerable.Repeat("1", TqlParser.MaxListLength));
+        var list = Assert.IsType<InList>(TqlParser.Parse($"a in [{values}]"));
+        Assert.Equal(TqlParser.MaxListLength, list.Values.Count);
+
+        var tql = $"a in [{values},2]";
+        var error = Assert.Throws<TqlException>(() => TqlParser.Parse(tql));
+        Assert.Contains($"over {TqlParser.MaxListLength}", error.Message, StringComparison.Ordinal);
+        Assert.Equal(new TextSpan(tql.Length - 2, 1), error.Span);
+    }
+
+    [Fact]
+    public void List_nodes_carry_their_source_spans()
+    {
+        var list = Assert.IsType<InList>(TqlParser.Parse("x not in [ 'a', -2 ] "));
+
+        Assert.Equal(new TextSpan(0, 20), list.Span);
+        Assert.True(list.Negated);
+        Assert.Equal([new TextSpan(11, 3), new TextSpan(16, 2)], list.Values.Select(v => v.Span));
+        Assert.All(list.Comparisons, c => Assert.Equal(ComparisonOperator.Equal, c.Operator));
     }
 
     [Fact]

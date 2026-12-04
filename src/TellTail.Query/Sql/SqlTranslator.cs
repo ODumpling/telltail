@@ -166,6 +166,9 @@ public static class SqlTranslator
                 case TextMatch match:
                     sql.Append(TextMatch(match));
                     break;
+                case InList list:
+                    sql.Append(InList(list));
+                    break;
                 case HasPredicate has:
                     sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
                     break;
@@ -276,6 +279,36 @@ public static class SqlTranslator
 
             var comparison = $"{expression} {Symbol(c.Operator)} {bound}";
             return nullable ? $"coalesce({comparison}, false)" : $"({comparison})";
+        }
+
+        // Exactly the OR of property = value for each value: values of one type share one IN list over the same
+        // expression (one JSON extraction for an attribute); a type with one value, and null, are plain comparisons.
+        private string InList(InList list)
+        {
+            var terms = new List<string>();
+            foreach (var group in list.Values.GroupBy(v => v is NullLiteral ? null : (SqlType?)Value(v).Type))
+            {
+                var values = group.ToList();
+                if (group.Key is not { } type || values.Count == 1 || (list.Property is ResourceProperty && type != SqlType.String))
+                {
+                    terms.Add(Comparison(new Comparison(list.Property, ComparisonOperator.Equal, values[0], values[0].Span)));
+                    continue;
+                }
+
+                var (expression, nullable) = list.Property switch
+                {
+                    BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
+                    AttributeProperty a => (Attribute(a, type), true),
+                    ResourceProperty r => (Resource(r), true),
+                    _ => throw Unsupported(list.Property),
+                };
+
+                var bound = string.Join(", ", values.Select(v => Bind(Value(v).Value, type)));
+                terms.Add(nullable ? $"coalesce({expression} IN ({bound}), false)" : $"({expression} IN ({bound}))");
+            }
+
+            var any = terms.Count == 1 ? terms[0] : $"({string.Join(" OR ", terms)})";
+            return list.Negated ? $"(NOT {any})" : any;
         }
 
         private string TextMatch(TextMatch m)

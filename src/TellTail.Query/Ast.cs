@@ -68,6 +68,21 @@ public sealed record TextMatch(Property Property, TextMatchOperator Operator, St
     public override string ToString() => $"({Property} {Operator.Keyword()} {Pattern})";
 }
 
+/// <summary>
+/// <c>property in [value, ...]</c> or <c>property not in [value, ...]</c>: exactly
+/// <c>property = value or property = ...</c>, negated for <c>not in</c>, so each value follows <see cref="Comparison"/>'s
+/// rules for <c>=</c> (a missing or differently typed value never equals one; <c>null</c> matches a missing or null
+/// property). The parser types each value for the property as it would for <c>=</c> and allows at most
+/// <see cref="TqlParser.MaxListLength"/> of them.
+/// </summary>
+public sealed record InList(Property Property, IReadOnlyList<Literal> Values, bool Negated, TextSpan Span) : Predicate(Span)
+{
+    /// <summary>The equality each value stands for; the list is true when any of them is (false when <see cref="Negated"/>).</summary>
+    public IEnumerable<Comparison> Comparisons => Values.Select(v => new Comparison(Property, ComparisonOperator.Equal, v, v.Span));
+
+    public override string ToString() => $"({Property} {(Negated ? "not in" : "in")} [{string.Join(", ", Values)}])";
+}
+
 public enum TextMatchOperator
 {
     Like,

@@ -10,7 +10,7 @@ TQL (TellTail query language) has two forms:
 select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by time(5m)
 ```
 
-Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `has`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
 
 ## Properties
 
@@ -93,6 +93,8 @@ Resource values are always text and follow the usual rules: comparing with a num
 | `=` | Equal |
 | `!=`, `<>` | Not equal: exactly `not (... = ...)` |
 | `<`, `<=`, `>`, `>=` | Ordering (numbers, text, dates; `@Level` by severity) |
+| `p in [v1, v2, ...]` | Equal to any of the values: exactly `p = v1 or p = v2 or ...`; see [Lists](#lists) |
+| `p not in [v1, v2, ...]` | Equal to none of them: exactly `not (p in [...])` |
 
 The property can be on either side (`500 < Elapsed` is `Elapsed > 500`). Comparing two properties, or chaining comparisons (`1 < a < 5`), is an error.
 
@@ -103,6 +105,19 @@ Rules shared by every storage backend:
 - `= null` matches a missing or null property; `!= null` matches a present, non-null one. `null` and booleans only work with `=` and `!=`.
 - `@Level = 'Error'` is an exact, case-sensitive match on the stored level. `@Level >= 'Warning'` compares severity (Verbose < Debug < Information < Warning < Error < Fatal); its value must be one of those six names (any case), and a stored level outside that scale never satisfies an ordering.
 - With `=` and `!=`, known `@Status` and `@Kind` names match in any case (`@Status = 'error'` works). Ordering compares the stored names as text, and text operators keep their usual case rules.
+
+### Lists
+
+```tql
+@Level in ['Error', 'Fatal']
+StatusCode not in [200, 204, 304]
+UserId in ['42', 42, null]
+@Status in ['error', 'unset']
+```
+
+Each value follows the rules of `=` above: a missing property or a value of another type doesn't match it (`StatusCode in [200]` doesn't match the text `'200'`, so mix types to match both), `null` matches a missing or null property, and built-ins take the same values as with `=` (`@Timestamp` a date string, `@Id` a UUID string, `@Status` and `@Kind` names in any case; `@Level` is exact). So `not in` also matches events without the property, unless the list has `null`.
+
+Values are strings, numbers, `true`, `false` and `null`, separated by commas; not properties. A list has at least one value and at most 256. `in` is only an operator after a property, so attributes can still be called `in`.
 
 ## Text matching
 
@@ -230,6 +245,7 @@ A word like `select`, `where`, `group`, `by` or `time` is only a keyword where t
 | Aggregates in one `select` | 16 |
 | `group by` keys | 8 |
 | `time()` bucket width | 1s to 366d |
+| Values in one `in [...]` list | 256 |
 | `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
 | Aggregate rows (`POST /api/query` `limit`) | default 1000, max 10000 |

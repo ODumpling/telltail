@@ -24,6 +24,8 @@ public sealed class InjectionTests
     [InlineData("\"Error') OR ('1'='1\"", "Error') OR ('1'='1")]
     [InlineData("@Message like '%'' OR ''1''=''1'", "%' OR '1'='1")]
     [InlineData("@Message matches '''|x'' OR 1=1 --'", "('|x' OR 1=1 --)")]
+    [InlineData("@Service in ['a', 'b'') OR 1=1 --']", "b') OR 1=1 --")]
+    [InlineData("Name not in [1, ''') OR (''1''=''1']", "') OR ('1'='1")]
     public void Text_search_values_and_patterns_become_parameters(string tql, string value)
     {
         var result = SqlTranslator.Translate(TqlParser.Parse(tql), DuckDbDialect.Instance);

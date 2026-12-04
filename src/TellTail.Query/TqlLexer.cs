@@ -18,6 +18,8 @@ internal enum TokenKind
     Null,
     LeftParen,
     RightParen,
+    LeftBracket,
+    RightBracket,
     Minus,
     Comma,
     Star,
@@ -55,6 +57,20 @@ internal sealed class TqlLexer(string text)
 
     private int _position;
 
+    /// <summary>What <see cref="Next"/> would return, without consuming it.</summary>
+    public Token Peek()
+    {
+        var position = _position;
+        try
+        {
+            return Next();
+        }
+        finally
+        {
+            _position = position;
+        }
+    }
+
     public Token Next()
     {
         while (_position < text.Length && char.IsWhiteSpace(text[_position]))
@@ -75,6 +91,10 @@ internal sealed class TqlLexer(string text)
                 return Single(TokenKind.LeftParen);
             case ')':
                 return Single(TokenKind.RightParen);
+            case '[':
+                return Single(TokenKind.LeftBracket);
+            case ']':
+                return Single(TokenKind.RightBracket);
             case '-':
                 return Single(TokenKind.Minus);
             case ',':

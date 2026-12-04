@@ -55,6 +55,23 @@ public sealed class DuckDbTranslatorTests
         { "Path ci_contains 'Ab'", $"coalesce(contains(lower({Str}), lower($tql1)), false)", ["/Path", "Ab"] },
         { @"@Message matches '^GET /api/v\d+'", "(regexp_matches(message, $tql0))", [@"(^GET /api/v\d+)"] },
         { "Path matches '(?i)a.b'", $"coalesce(regexp_matches({Str}, $tql1), false)", ["/Path", "((?i)a.b)"] },
+        // in: one IN per value type, plain comparisons for a single value and null; not in is NOT of the whole.
+        { "@Level in ['Error', 'Fatal']", "(level IN ($tql0, $tql1))", ["Error", "Fatal"] },
+        { "@Level in ['Error']", "(level = $tql0)", ["Error"] },
+        { "@Service not in ['a', 'b']", "(NOT coalesce(service IN ($tql0, $tql1), false))", ["a", "b"] },
+        { "@Service in ['a', null]", "(coalesce(service = $tql0, false) OR (service IS NULL))", ["a"] },
+        { "StatusCode in [200, 204]", $"coalesce({Num} IN ($tql1, $tql2), false)", ["/StatusCode", 200.0, 204.0] },
+        {
+            "Code not in [1, 'x', 2, null, true]",
+            "(NOT (coalesce(" + Num + " IN ($tql1, $tql2), false) OR coalesce(" + Str.Replace("$tql0", "$tql3") + " = $tql4, false)"
+            + " OR (coalesce(json_type(attributes, $tql5), 'NULL') = 'NULL') OR coalesce(" + Bool.Replace("$tql0", "$tql6") + " = $tql7, false)))",
+            ["/Code", 1.0, 2.0, "/Code", "x", "/Code", "/Code", true]
+        },
+        { "@Resource.x in ['a', 'b', 1, 2]", "(coalesce(map_extract_value(resource, $tql0) IN ($tql1, $tql2), false) OR false)", ["x", "a", "b"] },
+        {
+            "@Id in ['0193a5c2-7d1e-7c3a-8f00-123456789abc', '0193a5c2-7d1e-7c3a-8f00-123456789abd']", "(id IN ($tql0, $tql1))",
+            [Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abc"), Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abd")]
+        },
         { "has(@Exception)", "(NOT (exception IS NULL))", [] },
         { "has(@Level)", "(NOT (level IS NULL))", [] },
         { "has(Customer.Tier)", "(NOT (coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL'))", ["/Customer/Tier"] },

@@ -64,6 +64,14 @@ public static class EventPredicate
 
             case TextMatch m:
                 return TextMatch(m);
+            case InList list:
+                {
+                    // Exactly the OR of property = value for each value.
+                    var tests = list.Comparisons.Select(Comparison).ToArray();
+                    var negated = list.Negated;
+                    return e => Array.Exists(tests, test => test(e)) != negated;
+                }
+
             default:
                 throw new NotSupportedException($"Unsupported predicate {predicate.GetType().Name}.");
         }

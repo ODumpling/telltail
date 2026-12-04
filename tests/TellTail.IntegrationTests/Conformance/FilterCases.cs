@@ -151,6 +151,29 @@ public static class FilterCases
         { "@Id >= '80000000-0000-0000-0000-000000000000'", ["e2", "e3"] },
         { "@Id < '00000000-0001-0000-0000-000000000000'", ["e6", "e7"] },
         { "@Id < '00000000-0000-0001-0000-000000000000'", ["e7"] },
+
+        // in: exactly an or of = (types, nulls and built-in values as with =); not in negates it, so it matches missing.
+        { "@Level in ['Error', 'Fatal']", ["e2", "e5"] },
+        { "@Level in ['error', 'Fatal']", ["e5"] },
+        { "@Level not in ['Error', 'Fatal']", ["e1", "e3", "e4", "e6", "e7"] },
+        { "Elapsed in [12, '500']", ["e1", "e2"] },
+        { "Elapsed in [500, true]", ["e3", "e5"] },
+        { "Elapsed not in [12, 500]", ["e2", "e4", "e5", "e6", "e7"] },
+        { "Elapsed in [null, -3]", ["e4", "e6", "e7"] },
+        { "Elapsed not in [null]", ["e1", "e2", "e3", "e4", "e5"] },
+        { "StatusCode in [200, '200']", ["e1", "e4"] },
+        { "ok in [true, false]", ["e1", "e3"] },
+        { "arr.`0` in ['x', 10, 20]", ["e1", "e2"] },
+        { "s in ['😀', '～']", ["e5", "e7"] },
+        { "@Service in ['orders-api', '']", ["e1", "e2", "e6"] },
+        { "@Service not in ['orders-api']", ["e3", "e4", "e5", "e6", "e7"] },
+        { "@Service not in ['billing', null]", ["e1", "e2", "e6"] },
+        { "@Resource.service.version in ['1.2.0', '1.10.0', 1]", ["e1", "e2"] },
+        { "@Resource.service.version not in [1, 2]", All },
+        { "@EventType in [3735928559, 5, 4]", ["e4", "e5"] },
+        { "@Id in ['80000000-0000-0000-0000-000000000003', '00000000-0000-0000-ff00-000000000007']", ["e3", "e7"] },
+        { "@Timestamp in ['2026-01-01T10:00:02.0000005Z', '2026-01-01T11:00:00+01:00']", ["e1", "e3"] },
+        { "not @Level in ['Error'] and @Service in ['orders-api']", ["e1"] },
     };
 
     // Text search data set: messages.
