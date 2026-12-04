@@ -32,7 +32,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 ### Fixed
 
 - Trace durations no longer overflow for spans after the year 2262.
-- A dashboard, alert rule or signal change and its audit log entry are saved together: a change is never saved without its entry.
+- A dashboard, alert rule, signal or notification channel change and its audit log entry are saved together: a change is never saved without its entry.
 - The event histogram draws at most 120 bars, also for a time range that doesn't start on a bar boundary.
 - `migrate metadata` refuses a PostgreSQL target whose only metadata is a changed setting (such as a retention policy) unless `--overwrite` is passed.
 - ClickHouse TTL merges that a crash left stopped during a retention change are restarted by the next retention pass.

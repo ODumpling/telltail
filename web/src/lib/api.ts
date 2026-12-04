@@ -471,8 +471,10 @@ export const eventHistogramQuery = ({
       let histogram = toHistogram(result, bucket.ms, start, end)
       // Data outside the expected range (e.g. events dated after now) widened the bars past the maximum: once more,
       // sized to everything drawn.
-      if (histogram.times.length > maxBuckets) {
-        bucket = bucketFor(histogram.times[0], histogram.times[histogram.times.length - 1] + bucket.ms)
+      // Over ~120 years even the widest bar can't fit; the same query again wouldn't help.
+      const wider = histogram.times.length > maxBuckets ? bucketFor(histogram.times[0], histogram.times[histogram.times.length - 1] + bucket.ms) : bucket
+      if (wider.tql !== bucket.tql) {
+        bucket = wider
         result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
         histogram = toHistogram(result, bucket.ms, start, end)
       }
