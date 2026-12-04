@@ -107,6 +107,12 @@ public sealed partial class RetentionRunner(
         try
         {
             await connection.OpenAsync(cancellationToken);
+            // No server-side limit on the wait either (a role's statement or lock timeout would fail it).
+            await using (var unlimited = new NpgsqlCommand("SET statement_timeout = 0; SET lock_timeout = 0", connection))
+            {
+                await unlimited.ExecuteNonQueryAsync(cancellationToken);
+            }
+
             await using (var keep = new NpgsqlCommand("SET idle_session_timeout = 0", connection))
             {
                 try

@@ -189,7 +189,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// Each pass ends by making sure TTL merges run on a table the policy gives a TTL (after its own TTL change, so they
     /// never resume under expiries the new TTL hasn't recalculated): a process that crashed while changing a TTL
     /// (<see cref="SetTtlAsync"/>) leaves them stopped until ClickHouse restarts. Skipped unless the table's TTL is
-    /// already the policy's and no mutation is in progress (another node's TTL change may be pending).
+    /// already the policy's and no TTL materialize is pending (another node's TTL change may be pending).
     /// </remarks>
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
@@ -241,8 +241,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     private const int AccessDenied = 497;
 
-    // Only once the table's TTL is the policy's and no change (mutation) is running on it: the expiries are then the
-    // policy's, so resumed merges drop only what it expires. Otherwise a TTL change is pending (this pass's ALTER the
+    // Only once the table's TTL is the policy's and no TTL materialize (the mutation a TTL change runs) is pending on it:
+    // the expiries are then the policy's, so resumed merges drop only what it expires. Other mutations don't matter. Otherwise a TTL change is pending (this pass's ALTER the
     // client gave up on, or another node's that hasn't been sent or materialized yet; a manual run isn't limited to the
     // leader) and the restart waits for a later pass. A change that keeps failing holds it off too, erring on keeping data.
     private async Task StartTtlMergesAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
@@ -256,7 +256,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         parameters.AddParameter("table", table);
         var running = Convert.ToInt64(
             await _client.ExecuteScalarAsync(
-                "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = {table:String} AND NOT is_done",
+                "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = {table:String} AND NOT is_done AND command LIKE '%MATERIALIZE TTL%'",
                 parameters, null, cancellationToken),
             CultureInfo.InvariantCulture);
         if (running == 0)
@@ -316,7 +316,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         try
         {
             await _client.ExecuteNonQueryAsync($"SYSTEM STOP TTL MERGES {table}", null, null, CancellationToken.None);
-            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS mutations_sync = 1, alter_sync = 1", null, null, CancellationToken.None);
+            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS materialize_ttl_after_modify = 1, mutations_sync = 1, alter_sync = 1", null, null, CancellationToken.None);
             altered = true;
         }
         finally
