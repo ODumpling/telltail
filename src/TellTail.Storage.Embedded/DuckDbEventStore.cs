@@ -25,6 +25,9 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     /// <summary>Held (exclusively locked) by the open store; the file itself stays.</summary>
     public const string LockFileName = "store.lock";
 
+    // Data folders (full paths) with a store open in this process.
+    private static readonly HashSet<string> OpenFolders = new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+
     // Columns in the shared logical event schema order.
     private const string Columns =
         "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, " +
@@ -114,15 +117,26 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         Directory.CreateDirectory(dataPath);
         var connectionString = new DuckDBConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ConnectionString;
 
+        // In this process by path (a lock file can fail open: some network filesystems, file locking turned off), across
+        // processes by the lock file.
+        lock (OpenFolders)
+        {
+            if (!OpenFolders.Add(dataPath))
+            {
+                throw new DataFolderInUseException(dataPath, new IOException("This process already has a store open on it."));
+            }
+        }
+
         FileStream @lock;
         try
         {
             // Not deleted on close: another opener could then lock a new file while this one is still held.
             @lock = new FileStream(Path.Combine(dataPath, LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1);
         }
-        catch (IOException e) when (e is not FileNotFoundException and not DirectoryNotFoundException)
+        catch (Exception e)
         {
-            throw new DataFolderInUseException(dataPath, e);
+            ReleaseFolder(dataPath);
+            throw e is IOException and not FileNotFoundException and not DirectoryNotFoundException ? new DataFolderInUseException(dataPath, e) : e;
         }
 
         var keepAlive = new DuckDBConnection(connectionString);
@@ -145,6 +159,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         {
             keepAlive.Dispose();
             @lock.Dispose();
+            ReleaseFolder(dataPath);
             throw;
         }
     }
@@ -384,6 +399,15 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _maintenanceLock.Dispose();
         _reaper.DeleteUnreferenced();
         _lock.Dispose();
+        ReleaseFolder(_dataPath);
+    }
+
+    private static void ReleaseFolder(string dataPath)
+    {
+        lock (OpenFolders)
+        {
+            OpenFolders.Remove(dataPath);
+        }
     }
 
     private async Task<DuckDBConnection> OpenConnectionAsync(CancellationToken cancellationToken)

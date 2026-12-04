@@ -35,6 +35,18 @@ public sealed class SegmentTests : IDisposable
     }
 
     [Fact]
+    public void A_folder_whose_lock_file_is_held_elsewhere_is_refused()
+    {
+        // Stands in for another process holding the lock.
+        using (new FileStream(Path.Combine(_dataPath, DuckDbEventStore.LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Throws<DataFolderInUseException>(() => DuckDbEventStore.Open(_dataPath));
+        }
+
+        using var store = DuckDbEventStore.Open(_dataPath);
+    }
+
+    [Fact]
     public async Task Seal_moves_hot_events_into_a_sorted_zstd_segment_without_changing_results()
     {
         using var store = DuckDbEventStore.Open(_dataPath);

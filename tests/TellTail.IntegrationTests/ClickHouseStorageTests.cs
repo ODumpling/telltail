@@ -219,7 +219,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
 
         // Minutes of work; dropping the HTTP request alone leaves it running.
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ClickHouseEventStore.ReadAsync(
-            client, "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(cancel.Token), cancel.Token, queryId));
+            client, client, "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(cancel.Token), cancel.Token, queryId));
 
         await AssertStoppedAsync(queryId);
     }
@@ -233,6 +233,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
 
         // One row per block, half a second each: the response starts long before the query ends.
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ClickHouseEventStore.ReadAsync(
+            client,
             client,
             "SELECT sleepEachRow(0.5) FROM numbers(120) SETTINGS max_block_size = 1, output_format_parallel_formatting = 0",
             null,
@@ -251,14 +252,20 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     [Fact]
     public async Task A_query_the_connection_timeout_cuts_off_is_killed_on_the_server()
     {
-        // The connection string's own timeout, shorter than Query:Timeout: the request token never cancels.
+        // The connection string's own timeout, shorter than Query:Timeout: the request token never cancels. The kill
+        // goes through a client of its own, as the store's does.
         using var client = new ClickHouseClient(new ClickHouseClientSettings(fixture.ConnectionString("default")) { Timeout = TimeSpan.FromSeconds(1) });
+        using var killer = fixture.Client("default");
         var queryId = Guid.NewGuid().ToString();
 
-        await Assert.ThrowsAnyAsync<Exception>(() => ClickHouseEventStore.ReadAsync(
-            client, "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(Ct), Ct, queryId));
+        var failure = await Assert.ThrowsAnyAsync<Exception>(() => ClickHouseEventStore.ReadAsync(
+            client, killer, "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(Ct), Ct, queryId));
 
+        Assert.IsNotType<ClickHouseServerException>(failure);
         await AssertStoppedAsync(queryId);
+        using var ch = fixture.Client("default");
+        await ch.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, Ct);
+        Assert.Equal("1", (await Row(ch, $"SELECT count() FROM system.query_log WHERE query_id = '{queryId}' AND type = 'QueryStart'"))[0]!.ToString());
     }
 
     [Fact]

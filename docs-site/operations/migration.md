@@ -54,7 +54,7 @@ Then **stop the server** and run the same command with `--cutover`. It seals and
 
 The UI and the command line share the same state file, so you can start in one and finish in the other.
 
-The server keeps compacting and rewriting segments (retention rules) until the command records its start; there is no lock between the two processes, so one such rewrite may commit just after the command lists the segments to copy. That is safe: the copy skips the segments the rewrite replaced, the cutover copies the new segment (every cataloged segment not copied yet), rows already in ClickHouse aren't inserted twice, and the per-day verification has the final word. After that, rewrites wait until the cutover.
+The server keeps compacting and rewriting segments (retention rules) until the command records its start; there is no lock between the two processes, so one such rewrite may commit just after the command lists the segments to copy. That is safe: the copy skips the segments the rewrite replaced (unless a search still holds one open, then it copies it), the cutover copies the new segment (every cataloged segment not copied yet), rows already in ClickHouse aren't inserted twice, and the per-day verification has the final word. At worst, events a retention rule had just removed end up in ClickHouse too; the verification then notes more rows in ClickHouse for their days. After that, rewrites wait until the cutover.
 
 The embedded store locks its data folder (`store.lock`), so `--cutover` refuses to start while a server has the folder open.
 

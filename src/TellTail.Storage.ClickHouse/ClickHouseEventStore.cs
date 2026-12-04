@@ -32,15 +32,25 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // Ties on timestamp page in the same id order as the embedded store and `@Id` ranges.
     private static readonly string IdOrder = ClickHouseDialect.Instance.UuidOrder("id");
 
-    private readonly ClickHouseClient _client;
+    // How long a kill may take, whatever the connection string's Timeout (a short one may be what cut the query off).
+    private static readonly TimeSpan KillTimeout = TimeSpan.FromSeconds(10);
 
-    private ClickHouseEventStore(ClickHouseClient client) => _client = client;
+    private readonly ClickHouseClient _client;
+    private readonly ClickHouseClient _killer;
+
+    private ClickHouseEventStore(ClickHouseClient client, ClickHouseClient killer)
+    {
+        _client = client;
+        _killer = killer;
+    }
 
     /// <summary>Migrates the schema (creating the database and tables if needed) and returns a store on it.</summary>
     public static async Task<ClickHouseEventStore> OpenAsync(ClickHouseOptions options, CancellationToken cancellationToken = default)
     {
         await ClickHouseSchema.MigrateAsync(options, cancellationToken);
-        return new ClickHouseEventStore(new ClickHouseClient(options.ConnectionString));
+        return new ClickHouseEventStore(
+            new ClickHouseClient(options.ConnectionString),
+            new ClickHouseClient(new ClickHouseClientSettings(options.ConnectionString) { Timeout = KillTimeout }));
     }
 
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
@@ -97,7 +107,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + $" ORDER BY timestamp DESC, {IdOrder} DESC LIMIT {{limit:UInt32}}";
 
-        return await ReadAsync(_client, sql, parameters, async reader =>
+        return await ReadAsync(_client, _killer, sql, parameters, async reader =>
         {
             var results = new List<LogEvent>(search.Limit);
             while (await reader.ReadAsync(cancellationToken))
@@ -135,7 +145,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         parameters.AddParameter("limit", aggregation.Limit + 1);
 
         var columns = aggregation.Query.Columns;
-        return await ReadAsync(_client, statement.Sql, parameters, async reader =>
+        return await ReadAsync(_client, _killer, statement.Sql, parameters, async reader =>
         {
             var rows = new List<object?[]>();
             while (await reader.ReadAsync(cancellationToken))
@@ -195,6 +205,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         };
     }
 
+    private const int AccessDenied = 497;
+
     private async Task StartTtlMergesAsync(string table, TimeSpan? age, CancellationToken cancellationToken)
     {
         // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
@@ -212,7 +224,14 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             CultureInfo.InvariantCulture);
         if (running == 0)
         {
-            await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, cancellationToken);
+            try
+            {
+                await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, cancellationToken);
+            }
+            catch (ClickHouseServerException e) when (e.ErrorCode == AccessDenied)
+            {
+                // Without the grant TellTail can't have stopped them either (a TTL change needs it), so they run.
+            }
         }
     }
 
@@ -318,20 +337,25 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         return (Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture), Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture));
     }
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose()
+    {
+        _client.Dispose();
+        _killer.Dispose();
+    }
 
     /// <summary>
     /// Runs a read under its own query id (<paramref name="queryId"/>, default a new one) and hands its rows to
     /// <paramref name="read"/>. If <paramref name="cancellationToken"/> cancels, or the read fails on the client for any
     /// other reason (the connection string's own <c>Timeout</c> may be shorter than <c>Query:Timeout</c>; the
-    /// connection may drop), the server is told to stop the query: dropping the HTTP request alone leaves it running.
+    /// connection may drop), the server is told to stop the query through <paramref name="killer"/> (a client whose own
+    /// timeout leaves the kill time): dropping the HTTP request alone leaves it running.
     /// </summary>
     internal static async Task<T> ReadAsync<T>(
-        ClickHouseClient client, string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read,
-        CancellationToken cancellationToken, string? queryId = null)
+        ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters,
+        Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null)
     {
         var id = queryId ?? Guid.NewGuid().ToString();
-        using var kill = cancellationToken.Register(() => _ = KillAsync(client, id));
+        using var kill = cancellationToken.Register(() => _ = KillAsync(killer, id));
         try
         {
             using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id }, cancellationToken);
@@ -340,7 +364,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             // A server-side error has already ended the query; the kill is then a no-op.
-            _ = KillAsync(client, id);
+            _ = KillAsync(killer, id);
             throw;
         }
     }
@@ -349,7 +373,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var timeout = new CancellationTokenSource(KillTimeout);
             var parameters = new ClickHouseParameterCollection();
             parameters.AddParameter("id", queryId);
             // Outside any session: a session busy with the query would refuse the kill.
