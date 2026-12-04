@@ -59,8 +59,11 @@ const singleLine = EditorState.transactionFilter.of((tr) => {
 /** Marks text put in by recalling a recent query, so it doesn't count as an edit. */
 const recalled = Annotation.define<boolean>()
 
-/** Recent queries the editor can recall (newest first), and how to forget them (`clearDisabled` while runs are saved). */
-export type QueryHistory = { queries: readonly string[]; onClear: () => void; clearDisabled?: boolean }
+/**
+ * Recent queries the editor can recall (newest first), and how to forget them (`clearDisabled` while runs are saved).
+ * `hasStored`: there are stored queries to clear even if none can be recalled.
+ */
+export type QueryHistory = { queries: readonly string[]; onClear: () => void; clearDisabled?: boolean; hasStored?: boolean }
 
 /**
  * When, and on which page, a query was last run from the recent-queries menu. Running one usually remounts the query box
@@ -289,12 +292,14 @@ function RecentQueries({ history, onRun, onClose }: { history: QueryHistory; onR
         {history.queries.length === 0 ? (
           <DropdownMenuItem disabled>Queries you run appear here.</DropdownMenuItem>
         ) : (
+          history.queries.map((query) => (
+            <DropdownMenuItem key={query} title={query} onSelect={() => onRun(query)}>
+              <span className="truncate font-mono text-xs">{query}</span>
+            </DropdownMenuItem>
+          ))
+        )}
+        {(history.queries.length > 0 || history.hasStored) && (
           <>
-            {history.queries.map((query) => (
-              <DropdownMenuItem key={query} title={query} onSelect={() => onRun(query)}>
-                <span className="truncate font-mono text-xs">{query}</span>
-              </DropdownMenuItem>
-            ))}
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={history.onClear} disabled={history.clearDisabled}>
               Clear history

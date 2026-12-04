@@ -255,6 +255,18 @@ describe('QueryEditor', () => {
     expect(screen.queryByRole('button', { name: 'Recent queries' })).not.toBeInTheDocument()
   })
 
+  it('can clear stored queries that can’t be recalled', async () => {
+    const onClear = vi.fn<() => void>()
+    renderEditor({ history: { queries: [], onClear, hasStored: true } })
+    const user = userEvent.setup()
+
+    await user.click(screen.getByRole('button', { name: 'Recent queries' }))
+    expect(screen.getByText('Queries you run appear here.')).toBeInTheDocument()
+    await user.click(screen.getByRole('menuitem', { name: 'Clear history' }))
+
+    expect(onClear).toHaveBeenCalled()
+  })
+
   it('runs the query on Enter and reports edits', async () => {
     const { onChange, onSubmit } = renderEditor({ value: 'a = 1' })
 

@@ -42,6 +42,7 @@ export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistor
     // The query box is one line: a query with a line break (recorded through the API) can't be shown as it is, and
     // recalling it with spaces could change a quoted value, so it isn't offered.
     queries: data?.map((entry) => entry.query).filter((query) => !/[\r\n]/.test(query)) ?? [],
+    hasStored: (data?.length ?? 0) > 0,
     clearDisabled: recording || clear.isPending,
     clearFailed: clear.isError,
     onClear: () => clear.mutate(),
