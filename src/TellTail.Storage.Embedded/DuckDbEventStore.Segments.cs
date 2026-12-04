@@ -72,6 +72,9 @@ public sealed partial class DuckDbEventStore
 
     private readonly SemaphoreSlim _sealLock = new(1, 1);
 
+    /// <summary>For tests: holding it stops a retention pass partway (it deletes under this lock).</summary>
+    internal SemaphoreSlim SealLock => _sealLock;
+
     /// <summary>
     /// Moves every event currently in the hot table into a new Parquet segment
     /// (<c>segments/events/yyyy/MM/dd/seg-&lt;uuidv7&gt;.parquet</c>, zstd, sorted by service, timestamp)

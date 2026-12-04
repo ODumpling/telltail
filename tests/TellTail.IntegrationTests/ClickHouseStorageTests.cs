@@ -306,6 +306,32 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         Assert.Empty(await store.SearchAsync(new EventSearch(), Ct));
     }
 
+    [Fact]
+    public async Task A_retention_pass_leaves_ttl_merges_stopped_while_a_change_is_running()
+    {
+        var options = new ClickHouseOptions { ConnectionString = fixture.ConnectionString("r" + Guid.NewGuid().ToString("N")) };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+        using var ch = new ClickHouseClient(options.ConnectionString);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events MODIFY SETTING merge_with_ttl_timeout = 0", null, null, Ct);
+        var policy = new RetentionPolicy(TimeSpan.FromHours(1), null);
+        var at = new DateTimeOffset(DateTimeOffset.UtcNow.AddHours(-3).UtcDateTime.Date, TimeSpan.Zero);
+        await store.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
+
+        // Stands in for a TTL change (this node's or another's) that stopped the merges and is still running.
+        await ch.ExecuteNonQueryAsync("SYSTEM STOP TTL MERGES events", null, null, Ct);
+        await store.AppendAsync([Event(at)], Ct);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events UPDATE message = toString(throwIf(1)) WHERE 1", null, null, Ct);
+        await store.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
+        await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
+        Assert.Single(await store.SearchAsync(new EventSearch(), Ct));
+
+        // Once it's done, the next pass starts them.
+        await ch.ExecuteNonQueryAsync("KILL MUTATION WHERE database = currentDatabase() AND table = 'events' SYNC", null, null, Ct);
+        await store.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
+        await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
+        Assert.Empty(await store.SearchAsync(new EventSearch(), Ct));
+    }
+
     private async Task AssertStoppedAsync(string queryId)
     {
         using var ch = fixture.Client("default");

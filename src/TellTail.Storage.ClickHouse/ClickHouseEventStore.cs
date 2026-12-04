@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Data.Common;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
@@ -194,18 +195,26 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         var events = await DropExpiredPartitionsAsync("events", now - policy.Events, cancellationToken);
         var spans = await DropExpiredPartitionsAsync("spans", now - policy.Spans, cancellationToken);
-        await SetTtlAsync("events", "timestamp", policy.Events, cancellationToken);
-        await SetTtlAsync("spans", "start", policy.Spans, cancellationToken);
-        // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
-        if (policy.Events is not null)
+        // Each table on its own: one whose TTL change keeps failing doesn't hold off the other's restart.
+        ExceptionDispatchInfo? failure = null;
+        foreach (var (table, column, age) in new[] { ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans) })
         {
-            await StartTtlMergesAsync("events", "timestamp", policy.Events, cancellationToken);
+            try
+            {
+                await SetTtlAsync(table, column, age, cancellationToken);
+                // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
+                if (age is not null)
+                {
+                    await StartTtlMergesAsync(table, column, age, cancellationToken);
+                }
+            }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(e);
+            }
         }
 
-        if (policy.Spans is not null)
-        {
-            await StartTtlMergesAsync("spans", "start", policy.Spans, cancellationToken);
-        }
+        failure?.Throw();
         return new RetentionResult(
             now - policy.Events, events.Partitions + spans.Partitions, events.Rows + spans.Rows, events.Bytes + spans.Bytes, now - policy.Spans)
         {
@@ -300,7 +309,14 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             }
             else
             {
-                await StartTtlMergesAsync(table, column, age, CancellationToken.None);
+                try
+                {
+                    await StartTtlMergesAsync(table, column, age, CancellationToken.None);
+                }
+                catch (Exception)
+                {
+                    // The ALTER's failure is the one to report; a later pass restarts them.
+                }
             }
         }
     }

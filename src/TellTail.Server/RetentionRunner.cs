@@ -1,7 +1,9 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
+using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Retention;
 using TellTail.Query;
@@ -26,7 +28,9 @@ public sealed record RetentionRun(
 
 /// <summary>
 /// Applies the saved retention policy to the event store and the audit log, one pass at a time, and remembers the
-/// last pass (in memory; a pass runs at startup).
+/// last pass (in memory; a pass runs at startup). With Postgres metadata, one pass at a time across nodes too (a
+/// manual run isn't limited to the leader): ClickHouse TTL changes stop TTL merges, and a pass that restarts them
+/// must not run in the middle of another node's change.
 /// </summary>
 public sealed partial class RetentionRunner(
     IEventStore store, IServiceScopeFactory scopes, TimeProvider time, ILogger<RetentionRunner> logger)
@@ -45,6 +49,8 @@ public sealed partial class RetentionRunner(
             RetentionRun run;
             try
             {
+                using var lockScope = scopes.CreateScope();
+                await using var crossNode = await LockAcrossNodesAsync(lockScope.ServiceProvider.GetRequiredService<MetadataDbContext>(), cancellationToken);
                 RetentionSettings settings;
                 var auditDeleted = 0;
                 using (var scope = scopes.CreateScope())
@@ -84,6 +90,27 @@ public sealed partial class RetentionRunner(
         finally
         {
             _gate.Release();
+        }
+    }
+
+    // A transaction-scoped advisory lock, held until the transaction is disposed (rolled back; nothing is written in it).
+    private static async Task<IAsyncDisposable?> LockAcrossNodesAsync(MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsNpgsql())
+        {
+            return null;
+        }
+
+        var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({Cluster.RetentionLockKey})", cancellationToken);
+            return transaction;
+        }
+        catch
+        {
+            await transaction.DisposeAsync();
+            throw;
         }
     }
 

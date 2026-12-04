@@ -191,6 +191,33 @@ public sealed class ClusterTests(ClusterFixture cluster) : IClassFixture<Cluster
         Assert.False(filtered.TryRead(out _));
     }
 
+    [Fact]
+    public async Task Retention_passes_run_one_at_a_time_across_nodes()
+    {
+        var settings = cluster.ClusterSettings();
+        await using var node = TellTailFactory.With(settings);
+        using var client = node.CreateAuthenticatedClient();
+
+        // Stands in for another node's pass (Cluster.RetentionLockKey).
+        await using var other = new NpgsqlConnection(settings["Metadata:ConnectionString"]);
+        await other.OpenAsync(Ct);
+        await using (var take = new NpgsqlCommand("SELECT pg_advisory_lock(0x54544C4541440004)", other))
+        {
+            await take.ExecuteNonQueryAsync(Ct);
+        }
+
+        var run = client.PostAsync("/api/retention/run", null, Ct);
+        await Task.Delay(1000, Ct);
+        Assert.False(run.IsCompleted);
+
+        await using (var release = new NpgsqlCommand("SELECT pg_advisory_unlock(0x54544C4541440004)", other))
+        {
+            await release.ExecuteNonQueryAsync(Ct);
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await run.WaitAsync(Timeout, Ct)).StatusCode);
+    }
+
     private static async Task<List<string>> Read(System.Threading.Channels.ChannelReader<LiveTailBatch> batches, int count)
     {
         var received = new List<string>();

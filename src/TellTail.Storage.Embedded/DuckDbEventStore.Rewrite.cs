@@ -20,6 +20,9 @@ public sealed partial class DuckDbEventStore
     // Serializes the passes that replace or delete segments (retention, compaction); seals don't wait for them.
     private readonly SemaphoreSlim _maintenanceLock = new(1, 1);
 
+    /// <summary>For tests: held while a retention pass (or compaction) runs.</summary>
+    internal bool MaintenanceRunning => _maintenanceLock.CurrentCount == 0;
+
     /// <summary>
     /// Asked before a pass rewrites segments and again right before each rewrite commits; <c>false</c> skips rewrites
     /// (compaction and per-filter retention; whole expired segments are still deleted). The server says <c>false</c>
