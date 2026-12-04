@@ -54,6 +54,7 @@ const actionLabels: Record<string, string> = {
   'storage.cutover': 'Cut over to ClickHouse',
   'event.pin': 'Event pinned',
   'event.unpin': 'Event unpinned',
+  'query_history.clear': 'Query history cleared',
 }
 
 const actorKinds: Record<AuditEntry['actor']['type'], string | null> = {

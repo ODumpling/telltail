@@ -146,6 +146,36 @@ describe('Events filter', () => {
     expect(screen.getByText(/Matching events, newest first/)).toBeInTheDocument()
   })
 
+  it('records applied queries by kind and runs one picked from recent queries', async () => {
+    const fetchMock = stubApi({
+      '/api/version': version,
+      '/api/events': () => Response.json({ events: [] }),
+      '/api/query-history?kind=events&kind=aggregates': () =>
+        Response.json([{ kind: 'events', query: "@Level = 'Error'", ranAt: '2026-12-03T10:00:00Z' }]),
+      '/api/query-history': () => Response.json({ kind: 'events', query: 'x', ranAt: '2026-12-03T10:00:00Z' }),
+      '/api/query': () => Response.json({ columns: [], rows: [], truncated: false }),
+    })
+    const user = userEvent.setup()
+    const { router } = renderApp('/events')
+    await screen.findByText(/No events yet/)
+    const recorded = () =>
+      fetchMock.mock.calls
+        .filter(([input, init]) => String(input) === '/api/query-history' && init?.method === 'POST')
+        .map(([, init]) => JSON.parse(String(init!.body)) as unknown)
+
+    setEditorText("'timeout'")
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(recorded()).toEqual([{ kind: 'events', query: "'timeout'" }]))
+    setEditorText(' select count(*) ')
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(recorded()).toContainEqual({ kind: 'aggregates', query: 'select count(*)' }))
+
+    await user.click(screen.getByRole('button', { name: 'Recent queries' }))
+    await user.click(await screen.findByRole('menuitem', { name: "@Level = 'Error'" }))
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ filter: "@Level = 'Error'" }))
+    expect(editorText()).toBe("@Level = 'Error'")
+  })
+
   it('loads the filter from the URL and says when nothing matches', async () => {
     const fetchMock = stubApi({ '/api/version': version, '/api/events': () => Response.json({ events: [] }) })
 

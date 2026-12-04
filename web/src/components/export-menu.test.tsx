@@ -69,7 +69,7 @@ function stubApi(routes: Record<string, Handler>) {
     if (url === '/api/auth/state') return signedIn()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
     if (url === '/api/properties') return Response.json({ sampled: 0, attributes: [], resource: [] })
-    if (url === '/api/signals') return Response.json([])
+    if (url === '/api/signals' || url.startsWith('/api/query-history')) return Response.json([])
     const match = Object.keys(routes)
       .sort((a, b) => b.length - a.length)
       .find((path) => url.startsWith(path))

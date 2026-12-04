@@ -106,4 +106,33 @@ describe('Traces page', () => {
     await user.click(screen.getByRole('button', { name: 'Apply' }))
     await waitFor(() => expect(router.state.location.pathname).toBe(`/traces/${fast.traceId}`))
   })
+
+  it('recalls trace queries, but doesn’t record a pasted trace id', async () => {
+    const fetchMock = stubApi(() => Response.json({ traces: [slow], truncated: false }))
+    const user = userEvent.setup()
+    const { router } = renderApp('/traces')
+    await screen.findByRole('link', { name: 'GET /orders/{id}' })
+    const recorded = () =>
+      fetchMock.mock.calls.filter(([input, init]) => String(input) === '/api/query-history' && init?.method === 'POST').map(([, init]) => JSON.parse(String(init!.body)))
+
+    setEditorText(fast.traceId)
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/traces/${fast.traceId}`))
+    expect(recorded()).toEqual([])
+    expect(fetchMock).toHaveBeenCalledWith('/api/query-history?kind=traces', expect.anything())
+  })
+
+  it('records an applied span filter', async () => {
+    const fetchMock = stubApi(() => Response.json({ traces: [slow], truncated: false }))
+    const user = userEvent.setup()
+    renderApp('/traces')
+    await screen.findByRole('link', { name: 'GET /orders/{id}' })
+
+    setEditorText(' @Duration > 500 ')
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith('/api/query-history', expect.objectContaining({ method: 'POST', body: JSON.stringify({ kind: 'traces', query: '@Duration > 500' }) })),
+    )
+  })
 })

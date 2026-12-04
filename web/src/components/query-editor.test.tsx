@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import { currentCompletions, startCompletion } from '@codemirror/autocomplete'
 import { QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
-import { QueryEditor, type QueryError } from '@/components/query-editor'
+import { QueryEditor, type QueryError, type QueryHistory } from '@/components/query-editor'
 import { createQueryClient } from '@/lib/query-client'
 import type { PropertyCatalog } from '@/lib/api'
 import { editorBox, editorText, editorView, setEditorText } from '@/test/editor'
@@ -15,13 +15,18 @@ const catalog: PropertyCatalog = {
   resource: [],
 }
 
-function renderEditor({ value = '', error = null as QueryError | null, onSubmit = vi.fn<(text: string) => void>() } = {}) {
+function renderEditor({
+  value = '',
+  error = null as QueryError | null,
+  onSubmit = vi.fn<(text: string) => void>(),
+  history = undefined as QueryHistory | undefined,
+} = {}) {
   const fetchMock = vi.fn<typeof fetch>(async () => Response.json(catalog))
   vi.stubGlobal('fetch', fetchMock)
   const onChange = vi.fn<(text: string) => void>()
   function Host() {
     const [current] = useState(error)
-    return <QueryEditor label="Filter" value={value} onChange={onChange} onSubmit={onSubmit} error={current} />
+    return <QueryEditor label="Filter" value={value} onChange={onChange} onSubmit={onSubmit} error={current} history={history} />
   }
   render(
     <QueryClientProvider client={createQueryClient({ onUnauthorized: () => {}, retry: false })}>
@@ -103,6 +108,74 @@ describe('QueryEditor', () => {
     const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
     await waitFor(() => expect(text('.tql-property')).toEqual(['in']))
     expect(text('.tql-keyword')).toEqual(['select', 'where', 'not', 'in'])
+  })
+
+  it('steps through recent queries with up and down, back to the typed text', async () => {
+    const { onChange, onSubmit } = renderEditor({ value: 'draft', history: { queries: ['b = 2', 'draft', 'a = 1'], onClear: vi.fn<() => void>() } })
+    const user = userEvent.setup()
+    editorView().focus()
+
+    // The recent query equal to the shown text is skipped.
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe('b = 2')
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe('a = 1')
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe('a = 1')
+    expect(onChange).toHaveBeenLastCalledWith('a = 1')
+    await user.keyboard('{ArrowDown}')
+    expect(editorText()).toBe('b = 2')
+    await user.keyboard('{ArrowDown}')
+    expect(editorText()).toBe('draft')
+    await user.keyboard('{ArrowDown}')
+    expect(editorText()).toBe('draft')
+
+    // Enter runs the recalled query; editing it starts over from the edited text.
+    await user.keyboard('{ArrowUp}{Enter}')
+    expect(onSubmit).toHaveBeenLastCalledWith('b = 2')
+    editorView().dispatch({ changes: { from: 5, insert: '0' } })
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe('b = 2')
+    await user.keyboard('{ArrowDown}')
+    expect(editorText()).toBe('b = 20')
+  })
+
+  it('leaves up and down alone without recent queries', async () => {
+    renderEditor({ value: 'x = 1', history: { queries: [], onClear: vi.fn<() => void>() } })
+    editorView().focus()
+
+    await userEvent.setup().keyboard('{ArrowUp}{ArrowDown}')
+
+    expect(editorText()).toBe('x = 1')
+  })
+
+  it('runs a recent query picked from the menu, and clears them', async () => {
+    const onClear = vi.fn<() => void>()
+    const { onSubmit } = renderEditor({ value: 'draft', history: { queries: ["@Level = 'Error'", 'select count(*)'], onClear } })
+    const user = userEvent.setup()
+
+    await user.click(screen.getByRole('button', { name: 'Recent queries' }))
+    expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual(["@Level = 'Error'", 'select count(*)', 'Clear history'])
+    await user.click(screen.getByRole('menuitem', { name: 'select count(*)' }))
+
+    expect(onSubmit).toHaveBeenCalledWith('select count(*)')
+    expect(editorText()).toBe('select count(*)')
+
+    await user.click(screen.getByRole('button', { name: 'Recent queries' }))
+    await user.click(screen.getByRole('menuitem', { name: 'Clear history' }))
+    expect(onClear).toHaveBeenCalled()
+  })
+
+  it('says where recent queries come from before there are any, and has no menu without history', async () => {
+    renderEditor({ history: { queries: [], onClear: vi.fn<() => void>() } })
+
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Recent queries' }))
+
+    expect(screen.getByText('Queries you run appear here.')).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: 'Clear history' })).not.toBeInTheDocument()
+    cleanup()
+    renderEditor()
+    expect(screen.queryByRole('button', { name: 'Recent queries' })).not.toBeInTheDocument()
   })
 
   it('runs the query on Enter and reports edits', async () => {

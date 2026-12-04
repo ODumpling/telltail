@@ -28,6 +28,7 @@ import { saveFile, type ExportOption } from '@/lib/export'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { firstLine, formatTimestamp } from '@/lib/format'
 import { appendFilter } from '@/lib/property-filter'
+import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -111,7 +112,9 @@ export function EventsPage() {
     if (!aggregate) void queryClient.resetQueries({ queryKey: ['histogram'] })
   }
 
+  const recordQuery = useRecordQuery()
   const applyFilter = (next: string) => {
+    recordQuery(isAggregateQuery(next) ? 'aggregates' : 'events', next)
     if (next.trim() === filter.trim()) reload()
     else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
   }
@@ -370,6 +373,7 @@ export function FilterForm({
 }) {
   const [draft, setDraft] = useState(filter)
   const errorId = useId()
+  const history = useQueryHistory(target === 'spans' ? traceHistoryKinds : eventHistoryKinds)
 
   return (
     <form
@@ -390,6 +394,7 @@ export function FilterForm({
           onSubmit={onApply}
           error={error}
           describedBy={error ? errorId : undefined}
+          history={history}
         />
         <Button type="submit">Apply</Button>
       </div>

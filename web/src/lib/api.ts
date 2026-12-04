@@ -1179,6 +1179,31 @@ export async function unpinEvent(eventId: string): Promise<void> {
   await send('DELETE', `/api/pins/${encodeURIComponent(eventId)}`)
 }
 
+/** What a recorded query searched: event filters, `select` queries, or trace (span) filters. */
+export type QueryHistoryKind = 'events' | 'aggregates' | 'traces'
+
+/** A query the signed-in user ran (one history shared by everyone while sign-in is off). */
+export type QueryHistoryEntry = { kind: QueryHistoryKind; query: string; ranAt: string }
+
+const kindParams = (kinds: readonly QueryHistoryKind[]) => kinds.map((kind) => `kind=${kind}`).join('&')
+
+/** The user's recent queries of these kinds, most recently run first. */
+export const queryHistoryQuery = (kinds: readonly QueryHistoryKind[]) =>
+  queryOptions({
+    queryKey: ['query-history', ...kinds],
+    queryFn: () => getJson<QueryHistoryEntry[]>(`/api/query-history?${kindParams(kinds)}`),
+  })
+
+/** Adds a run query to the user's history (moving it to the top). Fails (`ApiError`) unless it's valid TQL of `kind`. */
+export async function recordQuery(kind: QueryHistoryKind, query: string): Promise<void> {
+  await send('POST', '/api/query-history', { kind, query })
+}
+
+/** Deletes the user's recent queries of these kinds. */
+export async function clearQueryHistory(kinds: readonly QueryHistoryKind[]): Promise<void> {
+  await send('DELETE', `/api/query-history?${kindParams(kinds)}`)
+}
+
 /**
  * An event id as the server writes it (lower case, hyphenated) when `id` is any UUID form the server accepts
  * (upper case, no hyphens, braces, surrounding spaces), so links and cache keys agree; other text unchanged.

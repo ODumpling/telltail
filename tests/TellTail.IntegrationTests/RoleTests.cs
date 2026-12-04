@@ -65,6 +65,9 @@ public sealed class RoleTests : IAsyncDisposable
         { "POST", "/api/dashboards", 401, 403, 201, 201 },
         { "PUT", "/api/dashboards/999", 401, 403, 404, 404 },
         { "DELETE", "/api/dashboards/999", 401, 403, 404, 404 },
+        { "GET", "/api/query-history", 401, 200, 200, 200 },
+        { "POST", "/api/query-history", 401, 200, 200, 200 },
+        { "DELETE", "/api/query-history", 401, 204, 204, 204 },
     };
 
     [Theory]
@@ -92,6 +95,7 @@ public sealed class RoleTests : IAsyncDisposable
                     "/api/retention" => new { eventsDays = 30 },
                     "/api/retention/run" => new { },
                     "/api/query" => new { query = "select count(*)" },
+                    "/api/query-history" => new { kind = "events", query = "'timeout'" },
                     "/api/alerts" or "/api/alerts/999" => new { title = "t", query = "", @operator = ">", threshold = 1, window = "5m", interval = "1m", suppressFor = "0s" },
                     "/api/alerts/999/muted" => new { muted = true },
                     "/api/dashboards" or "/api/dashboards/999" => new { title = "t", panels = new[] { new { title = "p", query = "select count(*)", visualization = "chart", width = 6, height = 2 } } },

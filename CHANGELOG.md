@@ -6,6 +6,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Added
 
+- **Query history:** the query box on the Events and Traces pages remembers the queries you run. Press <kbd>↑</kbd>/<kbd>↓</kbd> in the box to step through them, or pick one from the clock menu to run it again; **Clear history** deletes them. History is per user (shared while sign-in is off) and keeps your 50 most recent event filters, aggregate queries and trace filters. API: `GET`/`POST`/`DELETE /api/query-history`.
 - TQL arithmetic (`+ - * / %` on numbers, null on missing or non-numeric operands and on division by zero), comparisons of two properties or expressions (`Retries > MaxRetries`, `Bytes / 1024 > 10`) and `if <condition> then <a> else <b>`. Aggregates and `group by` take expressions: `select sum(if @Level = 'Error' then 1 else 0) group by Bytes / 1024`. Live tail matches the same events.
 - **Surrounding events:** **Show context** in the event details opens the events just before and after an event by timestamp, ignoring the search filter. The event is highlighted, more can be loaded on either side, and the list can be narrowed to the same service, resource or trace. API: `GET /api/events/{id}/context`.
 

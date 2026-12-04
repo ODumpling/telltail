@@ -9,6 +9,7 @@ import { FilterForm } from '@/components/events-page'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { InvalidFilterError, isTraceId, queryErrorMessage, tracesQuery, type TraceSort } from '@/lib/api'
 import type { TimeRange } from '@/lib/time-range'
+import { useRecordQuery } from '@/lib/query-history'
 import { formatDuration, formatTime } from '@/lib/trace'
 
 /** Recent traces, filtered with span TQL (a trace matches if any of its spans does); a row opens its waterfall. */
@@ -26,10 +27,12 @@ export function TracesPage() {
   const narrowed = Boolean(filter || preset || from || to)
 
   const reload = () => void queryClient.resetQueries({ queryKey: query.queryKey, exact: true })
+  const recordQuery = useRecordQuery()
   const applyFilter = (next: string) => {
-    // A pasted trace id opens that trace.
-    if (isTraceId(next.trim())) void navigate({ to: '/traces/$traceId', params: { traceId: next.trim().toLowerCase() } })
-    else if (next.trim() === filter.trim()) reload()
+    // A pasted trace id opens that trace (and isn't a query to recall).
+    if (isTraceId(next.trim())) return void navigate({ to: '/traces/$traceId', params: { traceId: next.trim().toLowerCase() } })
+    recordQuery('traces', next)
+    if (next.trim() === filter.trim()) reload()
     else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
   }
   const applyRange = (next: TimeRange) =>

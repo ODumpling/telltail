@@ -12,6 +12,7 @@ using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
 using TellTail.Data.Pins;
+using TellTail.Data.QueryHistory;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
 using TellTail.Data.Signals;
@@ -45,6 +46,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<Signal> Signals => Set<Signal>();
 
     public DbSet<PinnedEvent> PinnedEvents => Set<PinnedEvent>();
+
+    public DbSet<QueryHistoryEntry> QueryHistory => Set<QueryHistoryEntry>();
 
     /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
@@ -129,6 +132,14 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         pin.Property(p => p.Note).HasMaxLength(PinnedEvent.MaxNoteLength);
         pin.Property(p => p.PinnedById).HasMaxLength(PinnedEvent.MaxNameLength);
         pin.Property(p => p.PinnedByName).HasMaxLength(PinnedEvent.MaxNameLength);
+
+        // Deleting a user deletes their query history.
+        var queryHistory = modelBuilder.Entity<QueryHistoryEntry>();
+        queryHistory.ToTable("QueryHistory");
+        queryHistory.Property(q => q.Kind).HasConversion<string>().HasMaxLength(16);
+        queryHistory.Property(q => q.Query).HasMaxLength(QueryHistoryEntry.MaxQueryLength);
+        queryHistory.HasIndex(q => new { q.UserId, q.Kind, q.Id });
+        queryHistory.HasOne<TellTailUser>().WithMany().HasForeignKey(q => q.UserId).OnDelete(DeleteBehavior.Cascade);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

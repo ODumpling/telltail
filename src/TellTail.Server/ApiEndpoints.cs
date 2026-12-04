@@ -31,6 +31,7 @@ public static class ApiEndpoints
         api.MapDashboardEndpoints();
         api.MapSignalEndpoints();
         api.MapPinEndpoints();
+        api.MapQueryHistoryEndpoints();
         api.MapAuditEndpoints();
         app.MapClefIngest();
         app.MapOtlpHttp();
