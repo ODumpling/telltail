@@ -96,7 +96,7 @@ Resource values are always text and follow the usual rules: comparing with a num
 | `p in [v1, v2, ...]` | Equal to any of the values: exactly `p = v1 or p = v2 or ...`; see [Lists](#lists) |
 | `p not in [v1, v2, ...]` | Equal to none of them: exactly `not (p in [...])` |
 
-The property can be on either side (`500 < Elapsed` is `Elapsed > 500`). Comparing two properties, or chaining comparisons (`1 < a < 5`), is an error.
+In `=`, `!=` and ordering comparisons the property can be on either side (`500 < Elapsed` is `Elapsed > 500`); `in` takes the property first. Comparing two properties, or chaining comparisons (`1 < a < 5`), is an error.
 
 Rules shared by every storage backend:
 

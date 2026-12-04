@@ -303,7 +303,8 @@ public static class SqlTranslator
                     _ => throw Unsupported(list.Property),
                 };
 
-                var bound = string.Join(", ", values.Select(v => Bind(Value(v).Value, type)));
+                // ClickHouse's IN sets tell -0 from 0, which = doesn't; bind -0 as 0.
+                var bound = string.Join(", ", values.Select(v => Value(v).Value).Select(x => Bind(x is 0.0 ? 0.0 : x, type)));
                 terms.Add(nullable ? $"coalesce({expression} IN ({bound}), false)" : $"({expression} IN ({bound}))");
             }
 

@@ -61,6 +61,15 @@ describe('QueryEditor', () => {
     expect(text('.tql-atom')).toEqual(['null'])
   })
 
+  it('keeps attributes named in or like as properties after where and by', async () => {
+    renderEditor({ value: "select count(*) where in in [1] and like like 'x' group by in" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-property')).toEqual(['in', 'like', 'in']))
+    expect(text('.tql-keyword')).toEqual(['select', 'where', 'in', 'and', 'like', 'group', 'by'])
+  })
+
   it('runs the query on Enter and reports edits', async () => {
     const { onChange, onSubmit } = renderEditor({ value: 'a = 1' })
 

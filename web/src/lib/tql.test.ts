@@ -99,6 +99,8 @@ describe('tqlCompletions', () => {
     expect(labels("`http.method` in ['G|")).toEqual(["'GET'", "'POST'"])
     expect(labels('Elapsed in [(|')).toEqual([])
     expect(labels('Elapsed = [|')).toEqual([])
+    expect(labels('Elapsed in [-|', true)).toEqual([])
+    expect(labels('Elapsed in [1, -2|', true)).toEqual([])
   })
 
   it('replaces the whole value being typed, including a closing quote', () => {

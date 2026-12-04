@@ -147,7 +147,8 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
     let style: string
     if (type === 'name') {
       const after = state.prev
-      if ((textOperators.has(word) || word === 'in') && isOperand(after)) style = 'keyword'
+      // After an operand, not after a contextual keyword (where in in [1] group by in).
+      if ((textOperators.has(word) || word === 'in') && isOperand(after) && !state.prevWord) style = 'keyword'
       else if (word === 'in' && state.infixNot) style = 'keyword' // property not in [...]
       else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next)) {
         style = 'keyword'
@@ -241,6 +242,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // property in [|  or  property not in ['a', |
     const list = listSubject(before)
     if (list) {
+      if (prev?.text === '-') return null // a negative number is being written
       if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
       const options = valuesFor(list, data)
       return options.length > 0 ? { from, to, options } : null
@@ -298,7 +300,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
 /** The property of the `in [...]` list being written at the end of `tokens` (after `[` or a comma), if any. */
 function listSubject(tokens: Token[]): Token | undefined {
   let i = tokens.length - 1
-  if (tokens[i]?.type !== 'comma' && tokens[i]?.text !== '[') return undefined
+  if (tokens[i]?.type !== 'comma' && tokens[i]?.text !== '[' && tokens[i]?.text !== '-') return undefined
   while (i >= 0 && tokens[i].text !== '[') {
     const type = tokens[i].type
     if (type !== 'comma' && type !== 'string' && type !== 'number' && type !== 'atom' && !(type === 'operator' && tokens[i].text === '-')) return undefined

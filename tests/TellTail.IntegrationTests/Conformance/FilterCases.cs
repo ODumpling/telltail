@@ -23,13 +23,13 @@ public static class FilterCases
         Event("80000000-0000-0000-0000-000000000003", T0.AddSeconds(2).AddTicks(5), LogLevels.Warning, "Straße gesperrt İstanbul ΟΔΟΣ", 3,
             """{"Elapsed":500.0,"big":123456789012345678901234567890,"inf":1e400,"ok":false}""", service: "billing"),
         Event("7fffffff-0000-0000-0000-000000000004", T0.AddSeconds(3), "Custom", "ǅemo KELVIN K", 3735928559,
-            """{"Elapsed":-3,"StatusCode":"200"}"""),
+            """{"Elapsed":-3,"StatusCode":"200","z":-0.0}"""),
         Event("00000000-ffff-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Fatal, "emoji 😀 and ～", 5,
             """{"s":"😀","Elapsed":true}""", exception: "boom"),
         Event("00000000-0000-ffff-0000-000000000006", T0.AddSeconds(5), LogLevels.Debug, "", 0, "{}", template: "", exception: "",
             service: "", environment: "", traceId: "", spanId: ""),
         Event("00000000-0000-0000-ff00-000000000007", T0.AddSeconds(6), LogLevels.Verbose, @"percent 100% _under_ back\slash", 7,
-            """{"path":"/api/orders/%","s":"～"}"""),
+            """{"path":"/api/orders/%","s":"～","z":0}"""),
     ];
 
     private static readonly string[] All = ["e1", "e2", "e3", "e4", "e5", "e6", "e7"];
@@ -174,6 +174,11 @@ public static class FilterCases
         { "@Id in ['80000000-0000-0000-0000-000000000003', '00000000-0000-0000-ff00-000000000007']", ["e3", "e7"] },
         { "@Timestamp in ['2026-01-01T10:00:02.0000005Z', '2026-01-01T11:00:00+01:00']", ["e1", "e3"] },
         { "not @Level in ['Error'] and @Service in ['orders-api']", ["e1"] },
+        { "z = 0", ["e4", "e7"] },
+        { "z = -0", ["e4", "e7"] },
+        { "z in [0, 7]", ["e4", "e7"] },
+        { "z in [-0, 7]", ["e4", "e7"] },
+        { "z not in [-0, 7]", ["e1", "e2", "e3", "e5", "e6"] },
     };
 
     // Text search data set: messages.
