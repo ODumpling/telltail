@@ -131,6 +131,7 @@ public sealed class EventContextTests : IAsyncDisposable
 
         var context = await ContextAsync(client, $"{target}/context");
 
+        Assert.Equal(TimeSpan.FromMinutes(1), context.To - context.Event.Timestamp);
         Assert.Equal(["r-30"], context.Older!.Events.Select(e => e.Message));
         Assert.Equal(["r30"], context.Newer!.Events.Select(e => e.Message));
     }
@@ -145,6 +146,8 @@ public sealed class EventContextTests : IAsyncDisposable
         var target = await IdAsync(client, "d0");
 
         var context = await ContextAsync(client, $"{target}/context?limit=10");
+        var at = context.Event.Timestamp;
+        Assert.Equal((at.AddDays(-1), at.AddDays(1)), (context.From, context.To));
         Assert.Equal(["d-1", "d-2"], context.Older!.Events.Select(e => e.Message));
         Assert.Equal(["d1", "d2"], context.Newer!.Events.Select(e => e.Message));
 
@@ -245,5 +248,5 @@ public sealed class EventContextTests : IAsyncDisposable
     private static async Task<string?> ErrorAsync(HttpResponseMessage response, string field) =>
         (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty(field)[0].GetString();
 
-    private sealed record EventContextDto(EventDto Event, EventPageDto? Older, EventPageDto? Newer);
+    private sealed record EventContextDto(EventDto Event, EventPageDto? Older, EventPageDto? Newer, DateTimeOffset From, DateTimeOffset To);
 }

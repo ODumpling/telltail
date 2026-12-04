@@ -27,6 +27,10 @@ const event = (n: number, overrides: Partial<LogEvent> = {}): LogEvent => ({
 
 const target: LogEvent = { ...event(50), id, level: 'Error', message: 'Payment failed' }
 const page = (events: LogEvent[], next: string | null = null) => ({ events, next })
+/** The window the sides stay within: a day either side of the event. */
+const bounds = { from: '2026-12-02T10:00:50.000Z', to: '2026-12-04T10:00:50.000Z' }
+const since = `No older events since ${new Date(bounds.from).toLocaleString()}.`
+const upTo = `No newer events up to ${new Date(bounds.to).toLocaleString()}.`
 
 type Handler = (url: URL) => Response | Promise<Response>
 
@@ -64,7 +68,7 @@ afterEach(() => vi.unstubAllGlobals())
 
 describe('Surrounding events', () => {
   it('opens from the event panel, without the search filter', async () => {
-    const fetchMock = stubApi(() => Response.json({ event: target, older: page([]), newer: page([]) } satisfies EventContext))
+    const fetchMock = stubApi(() => Response.json({ event: target, ...bounds, older: page([]), newer: page([]) } satisfies EventContext))
     const { router } = renderApp(`/events?filter=${encodeURIComponent("@Level = 'Error'")}&event=${id}`)
     const panel = await screen.findByRole('complementary', { name: 'Event details' })
 
@@ -80,11 +84,12 @@ describe('Surrounding events', () => {
   it('shows newer events above the highlighted event and older below, and loads more both ways', async () => {
     const fetchMock = stubApi((url) => {
       const direction = url.searchParams.get('direction')
-      if (direction === 'older') return Response.json({ event: target, older: page([event(47)]), newer: null })
-      if (direction === 'newer') return Response.json({ event: target, older: null, newer: page([event(53), event(54)]) })
+      if (direction === 'older') return Response.json({ event: target, ...bounds, older: page([event(47)]), newer: null })
+      if (direction === 'newer') return Response.json({ event: target, ...bounds, older: null, newer: page([event(53), event(54)]) })
       // Nearest first on both sides.
       return Response.json({
         event: target,
+        ...bounds,
         older: page([event(49), event(48)], 'older-cursor'),
         newer: page([event(51), event(52)], 'newer-cursor'),
       } satisfies EventContext)
@@ -98,9 +103,9 @@ describe('Surrounding events', () => {
     expect(within(current as HTMLElement).getByText('This event')).toBeInTheDocument()
 
     await userEvent.click(screen.getByRole('button', { name: 'Load older events' }))
-    await screen.findByText('No older events.')
+    await screen.findByText(since)
     await userEvent.click(screen.getByRole('button', { name: 'Load newer events' }))
-    await screen.findByText('No newer events.')
+    await screen.findByText(upTo)
 
     expect(messages()).toEqual(['m54', 'm53', 'm52', 'm51', 'Payment failed', 'm49', 'm48', 'm47'])
     const [, older, newer] = contextCalls(fetchMock)
@@ -109,7 +114,7 @@ describe('Surrounding events', () => {
   })
 
   it('narrows to the same service or resource, and offers only what the event has', async () => {
-    const fetchMock = stubApi(() => Response.json({ event: target, older: page([event(49)]), newer: page([]) } satisfies EventContext))
+    const fetchMock = stubApi(() => Response.json({ event: target, ...bounds, older: page([event(49)]), newer: page([]) } satisfies EventContext))
     const { router } = renderApp(`/events/${id}/context`)
     await screen.findByText('Payment failed')
 
@@ -127,8 +132,8 @@ describe('Surrounding events', () => {
     let newest = 51
     const fetchMock = stubApi((url) => {
       if (url.searchParams.get('direction') === 'older')
-        return olderFails ? new Response(null, { status: 500 }) : Response.json({ event: target, older: page([event(48)]), newer: null })
-      return Response.json({ event: target, older: page([event(49)], 'older-cursor'), newer: page([event(newest)]) })
+        return olderFails ? new Response(null, { status: 500 }) : Response.json({ event: target, ...bounds, older: page([event(48)]), newer: null })
+      return Response.json({ event: target, ...bounds, older: page([event(49)], 'older-cursor'), newer: page([event(newest)]) })
     })
     renderApp(`/events/${id}/context`)
     await screen.findByText('Payment failed')
@@ -137,7 +142,7 @@ describe('Surrounding events', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t load more events.')
     olderFails = false
     await userEvent.click(screen.getByRole('button', { name: 'Load older events: try again' }))
-    await screen.findByText('No older events.')
+    await screen.findByText(since)
     expect(messages()).toEqual(['m51', 'Payment failed', 'm49', 'm48'])
 
     // An event stored since shows after a refresh, which starts over from the event.
@@ -152,9 +157,9 @@ describe('Surrounding events', () => {
     stubApi(async (url) => {
       if (url.searchParams.get('direction') === 'older') {
         await new Promise<void>((resolve) => (release = resolve))
-        return Response.json({ event: target, older: page([event(48)]), newer: null })
+        return Response.json({ event: target, ...bounds, older: page([event(48)]), newer: null })
       }
-      return Response.json({ event: target, older: page([event(49)], 'older-cursor'), newer: page([event(51)], 'newer-cursor') })
+      return Response.json({ event: target, ...bounds, older: page([event(49)], 'older-cursor'), newer: page([event(51)], 'newer-cursor') })
     })
     renderApp(`/events/${id}/context`)
     await screen.findByText('Payment failed')

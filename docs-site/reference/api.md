@@ -47,7 +47,7 @@ See [Sending data](/ingest/).
 | `GET` | `/api/events` | Read | Search: `filter` (TQL), `from`, `to`, `limit` (default 100, max 1000), `after` (cursor), `signals` (`1,4`) → `{ events, next }` |
 | `GET` | `/api/events/export` | Read | Download a search: `format` (`csv`, `json`, `clef`), `filter`, `from`, `to`, `signals`, `limit` (default and max `Query:MaxRows`); streamed newest first ([formats](/query/#export)) |
 | `GET` | `/api/events/{id}` | Read | One event by UUID: the [pinned](/features/pinned-events) copy if pinned, else the stored event (`404` if neither) |
-| `GET` | `/api/events/{id}/context` | Read | [Surrounding events](/query/#surrounding-events): `limit` per side (default 25, max 1000), `same` (`service`, `resource`, `trace`), `direction` (`both`, `older`, `newer`), `after` (cursor, with `older` or `newer`); each side within a day of the event → `{ event, older, newer }` |
+| `GET` | `/api/events/{id}/context` | Read | [Surrounding events](/query/#surrounding-events): `limit` per side (default 25, max 1000), `same` (`service`, `resource`, `trace`), `direction` (`both`, `older`, `newer`), `after` (cursor, with `older` or `newer`); each side within a day of the event → `{ event, older, newer, from, to }` (`from`/`to`: that window) |
 | `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default 1000, max 10000) → `{ columns, rows, truncated }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
 | `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |

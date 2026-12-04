@@ -308,9 +308,9 @@ export const canNarrowContext = (event: LogEvent, narrowing: ContextNarrowing) =
 
 /**
  * An event and its neighbours by timestamp, nearest first: `older` newest first, `newer` oldest first. A side is null
- * when the page didn't ask for it.
+ * when the page didn't ask for it. The sides stay within `from` (inclusive) and `to` (exclusive).
  */
-export type EventContext = { event: LogEvent; older: EventPage | null; newer: EventPage | null }
+export type EventContext = { event: LogEvent; older: EventPage | null; newer: EventPage | null; from: string; to: string }
 
 export const contextPageSize = 25
 

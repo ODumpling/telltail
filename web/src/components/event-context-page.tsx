@@ -15,7 +15,7 @@ import {
   type ContextNarrowing,
   type LogEvent,
 } from '@/lib/api'
-import { firstLine, formatTimestamp } from '@/lib/format'
+import { firstLine, formatDateTime, formatTimestamp } from '@/lib/format'
 
 const narrowingLabels: Record<ContextNarrowing, string> = {
   service: 'Same service',
@@ -71,10 +71,12 @@ export function EventContextPage({
 
   // Bring the event into view once it loads, so it starts in the middle of its context.
   const targetRef = useRef<HTMLDivElement>(null)
-  const loaded = Boolean(target)
+  // Again once a new narrowing's rows replace the old ones.
+  const loaded = Boolean(target) && !isPlaceholderData
+  const narrowing = same.join(',')
   useEffect(() => {
     if (loaded) targetRef.current?.scrollIntoView?.({ block: 'center' })
-  }, [loaded, id])
+  }, [loaded, id, narrowing])
 
   const toggle = (narrowing: ContextNarrowing) =>
     void navigate({
@@ -157,7 +159,7 @@ export function EventContextPage({
               <div role="rowgroup" className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
                 <LoadMore
                   label="Load newer events"
-                  none="No newer events."
+                  none={data?.pages[0] ? `No newer events up to ${formatDateTime(data.pages[0].to)}.` : 'No newer events.'}
                   hasMore={hasPreviousPage}
                   loading={isFetchingPreviousPage}
                   busy={busy}
@@ -176,7 +178,7 @@ export function EventContextPage({
                 ))}
                 <LoadMore
                   label="Load older events"
-                  none="No older events."
+                  none={data?.pages[0] ? `No older events since ${formatDateTime(data.pages[0].from)}.` : 'No older events.'}
                   hasMore={hasNextPage}
                   loading={isFetchingNextPage}
                   busy={busy}

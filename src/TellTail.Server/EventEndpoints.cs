@@ -232,6 +232,7 @@ public static class EventEndpoints
     /// Ignores any search filter; <c>same</c> (<c>service</c>, <c>resource</c>, <c>trace</c>, comma-separated) narrows both
     /// sides to events sharing the event's service, all its resource attributes, or its trace id. <c>direction</c>
     /// (<c>older</c> or <c>newer</c>) with <c>after</c> (that side's <c>next</c>) loads more on one side only.
+    /// <c>from</c> and <c>to</c> in the response are the window the sides stay within.
     /// The event is found like <see cref="Get"/>, so a pinned event has context while its neighbours are stored.
     /// Each side reaches at most <see cref="ContextWindow"/> from the event, or <c>Query:MaxRange</c> if smaller.
     /// </summary>
@@ -312,7 +313,7 @@ public static class EventEndpoints
         var newerTask = newer ? query.SearchAsync(search with { Order = EventOrder.OldestFirst, To = to }, cancellationToken) : null;
         // Both observed, so a failure on one side never leaves the other's exception unobserved.
         await Task.WhenAll(new[] { olderTask, newerTask }.OfType<Task>());
-        return TypedResults.Ok(new EventContext(target, Page(olderTask?.Result, search.Limit), Page(newerTask?.Result, search.Limit)));
+        return TypedResults.Ok(new EventContext(target, Page(olderTask?.Result, search.Limit), Page(newerTask?.Result, search.Limit), from, to));
     }
 
     /// <summary>Keyset order of two positions, oldest first; ids compare as the stores order them (by their text).</summary>
@@ -425,9 +426,10 @@ public static class EventEndpoints
 
     /// <summary>
     /// An event and its neighbours, nearest first: <c>Older</c> newest first, <c>Newer</c> oldest first. A side is null
-    /// when the request didn't ask for it.
+    /// when the request didn't ask for it. <c>From</c> (inclusive) and <c>To</c> (exclusive) bound the sides, so a side
+    /// that ends without a <c>next</c> has no more events within them.
     /// </summary>
-    public sealed record EventContext(LogEvent Event, EventPage? Older, EventPage? Newer);
+    public sealed record EventContext(LogEvent Event, EventPage? Older, EventPage? Newer, DateTimeOffset From, DateTimeOffset To);
 
     /// <summary>A page of events; <c>Next</c> is the cursor for the following page, null when this one wasn't full.</summary>
     public sealed record EventPage(IReadOnlyList<LogEvent> Events, string? Next);
