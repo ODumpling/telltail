@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -158,6 +160,38 @@ public sealed class EventContextTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Events_tied_with_the_event_page_out_whatever_the_max_range()
+    {
+        // A window under a microsecond still reaches a microsecond, so ties with the event page out on both sides.
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRange"] = "00:00:00.0000005" });
+        var client = server.CreateAuthenticatedClient();
+        var at = new DateTimeOffset(T0.UtcTicks - (T0.UtcTicks % TimeSpan.TicksPerMicrosecond), TimeSpan.Zero);
+        await IngestAsync(client, Enumerable.Range(0, 3).Select(i => new { timestamp = at, message = $"tie{i}" }));
+        // The store directly: a search over the API can't cover the tie under so short a MaxRange.
+        var stored = await server.Services.GetRequiredService<IEventQuery>().SearchAsync(new EventSearch(), Ct);
+        var ids = stored.Select(e => e.Id).Order().ToList();
+        Assert.Equal(3, ids.Count);
+
+        async Task<List<Guid>> PageOut(Guid target, string direction)
+        {
+            var seen = new List<Guid>();
+            var context = await ContextAsync(client, $"{target}/context?limit=1&direction={direction}");
+            var page = (direction == "older" ? context.Older : context.Newer)!;
+            seen.AddRange(page.Events.Select(e => e.Id));
+            while (page.Next is { } next)
+            {
+                page = await PageAsync(client, target, direction, next, limit: 1);
+                seen.AddRange(page.Events.Select(e => e.Id));
+            }
+
+            return seen;
+        }
+
+        Assert.Equal([ids[1], ids[0]], await PageOut(ids[2], "older"));
+        Assert.Equal([ids[1], ids[2]], await PageOut(ids[0], "newer"));
+    }
+
+    [Fact]
     public async Task Bad_requests_are_400_and_unknown_events_404()
     {
         var client = _server.CreateAuthenticatedClient();
@@ -198,7 +232,7 @@ public sealed class EventContextTests : IAsyncDisposable
         Assert.Equal("The cursor isn't newer than this event within its window; use that side's next value.", await ErrorAsync(back, "after"));
 
         // Nor reach outside the day either side (a cursor far in the future would overflow some stores).
-        var far = new TellTail.Core.Events.EventCursor(DateTimeOffset.MaxValue.AddDays(-1), Guid.Empty).ToString();
+        var far = new EventCursor(DateTimeOffset.MaxValue.AddDays(-1), Guid.Empty).ToString();
         var outside = await client.GetAsync($"/api/events/{target}/context?direction=newer&after={far}", Ct);
         Assert.Equal(HttpStatusCode.BadRequest, outside.StatusCode);
         Assert.Equal("The cursor isn't newer than this event within its window; use that side's next value.", await ErrorAsync(outside, "after"));

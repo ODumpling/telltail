@@ -298,14 +298,18 @@ public static class EventEndpoints
         };
         // A side that never fills (a narrow trace) stops at the window instead of reading all history.
         var window = limits.Value.MaxRange is { } max && max < ContextWindow ? max : ContextWindow;
-        // Whole microseconds, as the stores keep timestamps, so a bound never rounds to let in an event outside it.
-        window = TimeSpan.FromTicks(window.Ticks - (window.Ticks % TimeSpan.TicksPerMicrosecond));
-        var from = target.Timestamp.UtcTicks - DateTimeOffset.MinValue.UtcTicks > window.Ticks ? target.Timestamp - window : DateTimeOffset.MinValue;
-        var to = DateTimeOffset.MaxValue.UtcTicks - target.Timestamp.UtcTicks > window.Ticks ? target.Timestamp + window : DateTimeOffset.MaxValue;
+        // In whole microseconds, as the stores keep (and bind) timestamps, so the query uses exactly the advertised
+        // bounds; and at least one either side, so events tied with this one stay in reach.
+        var ticks = Math.Max(window.Ticks - (window.Ticks % TimeSpan.TicksPerMicrosecond), TimeSpan.TicksPerMicrosecond);
+        var fromTicks = Math.Max(target.Timestamp.UtcTicks - ticks, DateTimeOffset.MinValue.UtcTicks);
+        var toTicks = Math.Min(target.Timestamp.UtcTicks + ticks, DateTimeOffset.MaxValue.UtcTicks);
+        var from = new DateTimeOffset(fromTicks - (fromTicks % TimeSpan.TicksPerMicrosecond), TimeSpan.Zero);
+        var to = new DateTimeOffset(Math.Min(toTicks + ((TimeSpan.TicksPerMicrosecond - (toTicks % TimeSpan.TicksPerMicrosecond)) % TimeSpan.TicksPerMicrosecond), DateTimeOffset.MaxValue.UtcTicks), TimeSpan.Zero);
+
         // A cursor only ever moves a side away from the event, within its window: one from the other side (or another
         // event) can't cross the event or reach outside the window.
         if (cursor is { } position && (Math.Sign(Compare(position, EventCursor.From(target))) != (older ? -1 : 1)
-            || position.Timestamp < from || position.Timestamp >= to))
+            || (older ? position.Timestamp < from : position.Timestamp >= to)))
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]>
             {

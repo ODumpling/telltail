@@ -347,7 +347,7 @@ function ContextRow({
           title={event.message}
         >
           {/* A bodyless event (OTLP) has no message: say so, so the button has a name. */}
-          {event.message ? firstLine(event.message) : <span className="text-muted-foreground italic">(no message)</span>}
+          {event.message.trim() ? firstLine(event.message) : <span className="text-muted-foreground italic">(no message)</span>}
         </button>
         {/* Narrow, the left bar marks the row and the label is for screen readers only. */}
         {target && (
