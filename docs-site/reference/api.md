@@ -137,7 +137,7 @@ See [Pinned events](/features/pinned-events).
 | `GET` | `/api/dashboards` | Viewer | List dashboards |
 | `GET` | `/api/dashboards/{id}` | Viewer | One dashboard with its panels and `version` (goes up on every save) |
 | `POST` | `/api/dashboards` | Editor | `{ title, timeRange, refreshInterval, panels: [{ title, query, visualization, width, height }] }` |
-| `PUT` | `/api/dashboards/{id}` | Editor | Replace a dashboard (same body, plus optional `version`: the `version` the edit started from). `409` if it was saved since, so two editors can't overwrite each other |
+| `PUT` | `/api/dashboards/{id}` | Editor | Replace a dashboard (same body, plus optional `version`: the `version` the edit started from). `409` if it was saved since, so two editors can't overwrite each other (also, with or without `version`, if another save of it committed while this one ran) |
 | `DELETE` | `/api/dashboards/{id}` | Editor | Delete |
 
 ## Alerts

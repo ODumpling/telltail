@@ -27,7 +27,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 - Saving a dashboard that someone else saved since you started editing it is refused (`409`) instead of overwriting their changes. Dashboards carry a `version`; API clients can send it back with `PUT /api/dashboards/{id}` to get the same check.
 - Clicking a dashboard panel's chart, table or value opens its query in Events, like its title.
 - The Signals sidebar stops at 50 selected signals, the most one search combines, and says so.
-- User names are limited to 256 characters.
+- New user names are limited to 256 characters (the column's length; SQLite didn't enforce it). Existing longer names keep working, and `migrate metadata` names them instead of failing partway.
 
 ### Fixed
 

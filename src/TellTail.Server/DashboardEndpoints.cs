@@ -53,7 +53,7 @@ public static class DashboardEndpoints
         {
             return TypedResults.Problem(
                 statusCode: StatusCodes.Status409Conflict,
-                title: "Someone else saved this dashboard meanwhile. Reload it to see their changes, then edit again.");
+                title: "Someone else saved this dashboard since this edit started. Load their version, then edit again.");
         }
 
         if (errors is not null)

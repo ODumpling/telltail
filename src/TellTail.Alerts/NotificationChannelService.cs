@@ -46,24 +46,38 @@ public sealed class NotificationChannelService(
         return (channel, null);
     }
 
-    /// <summary>(null, null) if it doesn't exist.</summary>
-    public async Task<(NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> UpdateAsync(
+    /// <summary>
+    /// The channel as read for this update (for the audit entry) and as saved, or the field errors; all null if it
+    /// doesn't exist. Runs in the caller's transaction if one is open.
+    /// </summary>
+    public async Task<(NotificationChannel? Before, NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> UpdateAsync(
         int id, NotificationChannelInput input, CancellationToken cancellationToken = default)
     {
         var channel = await db.NotificationChannels.Include(c => c.Rules).SingleOrDefaultAsync(c => c.Id == id, cancellationToken);
         if (channel is null)
         {
-            return (null, null);
+            return (null, null, null);
         }
 
+        var before = new NotificationChannel
+        {
+            Id = channel.Id,
+            Name = channel.Name,
+            Kind = channel.Kind,
+            Url = channel.Url,
+            Secret = channel.Secret,
+            Recipients = channel.Recipients,
+            CreatedAt = channel.CreatedAt,
+            UpdatedAt = channel.UpdatedAt,
+        };
         var (kind, url, recipients) = (channel.Kind, channel.Url, channel.Recipients);
         if (Apply(input, channel) is { } errors)
         {
-            return (null, errors);
+            return (null, null, errors);
         }
 
         channel.UpdatedAt = time.GetUtcNow();
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await using var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         await db.SaveChangesAsync(cancellationToken);
         if (channel.Kind != kind || channel.Url != url || channel.Recipients != recipients)
         {
@@ -79,8 +93,12 @@ public sealed class NotificationChannelService(
                 cancellationToken);
         }
 
-        await transaction.CommitAsync(cancellationToken);
-        return (channel, null);
+        if (transaction is not null)
+        {
+            await transaction.CommitAsync(cancellationToken);
+        }
+
+        return (before, channel, null);
     }
 
     /// <summary>

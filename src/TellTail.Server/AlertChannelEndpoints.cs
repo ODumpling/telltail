@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using TellTail.Alerts;
+using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
 
@@ -35,8 +36,10 @@ public static class AlertChannelEndpoints
     }
 
     private static async Task<IResult> Create(
-        NotificationChannelInput request, NotificationChannelService channels, IAuditLog audit, CancellationToken cancellationToken)
+        NotificationChannelInput request, NotificationChannelService channels, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var (channel, errors) = await channels.CreateAsync(request, cancellationToken);
         if (errors is not null)
         {
@@ -44,14 +47,16 @@ public static class AlertChannelEndpoints
         }
 
         await audit.RecordAsync(AuditActions.ChannelCreate, Target(channel!), $"Kind: {NotificationChannelService.KindName(channel!.Kind)}", cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created($"/api/alerts/channels/{channel.Id}", ToDto(channel, editor: true));
     }
 
     private static async Task<IResult> Update(
-        int id, NotificationChannelInput request, NotificationChannelService channels, IAuditLog audit, CancellationToken cancellationToken)
+        int id, NotificationChannelInput request, NotificationChannelService channels, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
-        var before = await channels.GetAsync(id, cancellationToken);
-        var (channel, errors) = await channels.UpdateAsync(id, request, cancellationToken);
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var (before, channel, errors) = await channels.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
@@ -63,12 +68,16 @@ public static class AlertChannelEndpoints
         }
 
         await audit.RecordAsync(AuditActions.ChannelUpdate, Target(channel), Changes(before, channel), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(channel, editor: true));
     }
 
     /// <summary>409 with the rules that use it if any do.</summary>
-    private static async Task<IResult> Delete(int id, NotificationChannelService channels, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(
+        int id, NotificationChannelService channels, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var channel = await channels.GetAsync(id, cancellationToken);
         if (channel is null || await channels.DeleteAsync(id, cancellationToken) is not { } result)
         {
@@ -84,6 +93,7 @@ public static class AlertChannelEndpoints
         }
 
         await audit.RecordAsync(AuditActions.ChannelDelete, Target(channel), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
 

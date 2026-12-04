@@ -309,7 +309,7 @@ describe('Dashboard editing', () => {
     const fetchMock = stubApi('Editor', {
       'GET /api/dashboards/7': () => Response.json(saved),
       'PUT /api/dashboards/7': () =>
-        Response.json({ title: 'Someone else saved this dashboard meanwhile. Reload it to see their changes, then edit again.' }, { status: 409 }),
+        Response.json({ title: 'Someone else saved this dashboard since this edit started. Load their version, then edit again.' }, { status: 409 }),
     })
 
     renderApp('/dashboards/7')
@@ -321,7 +321,7 @@ describe('Dashboard editing', () => {
     await actor.type(within(form).getByLabelText('Dashboard title'), 'Mine')
     await actor.click(within(form).getByRole('button', { name: 'Save' }))
 
-    expect(await within(form).findByText(/Someone else saved this dashboard while you were editing it/)).toBeInTheDocument()
+    expect(await within(form).findByText(/Someone else saved this dashboard since this edit started. Cancel to load their version/)).toBeInTheDocument()
     expect(within(form).getByLabelText('Dashboard title')).toHaveValue('Mine')
     // Their version is fetched for Cancel; saving again still says which version the edit started from.
     await waitFor(() => expect(fetchMock.mock.calls.filter(([u, init]) => String(u) === '/api/dashboards/7' && !init?.method)).toHaveLength(2))

@@ -302,7 +302,7 @@ function validate(draft: Draft): Record<string, string> {
 /** Field errors from a failed save (keys like `panels[0].query`), or `form` with a fallback message. */
 function errorsFrom(error: Error): Record<string, string> {
   if (error instanceof ApiError && error.status === 409)
-    return { form: 'Someone else saved this dashboard while you were editing it. Cancel to see their version, then edit again.' }
+    return { form: 'Someone else saved this dashboard since this edit started. Cancel to load their version, then edit again.' }
   const fieldErrors = error instanceof ApiError ? error.errors : {}
   return Object.keys(fieldErrors).length > 0
     ? Object.fromEntries(Object.entries(fieldErrors).map(([field, messages]) => [field, messages.join(' ')]))

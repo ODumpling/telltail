@@ -35,6 +35,7 @@ public sealed class AuditAtomicityTests : IAsyncDisposable
     [InlineData("/api/dashboards")]
     [InlineData("/api/alerts")]
     [InlineData("/api/signals")]
+    [InlineData("/api/alerts/channels")]
     public async Task A_change_whose_audit_entry_fails_is_not_saved(string path)
     {
         var client = _server.CreateAuthenticatedClient();
@@ -45,6 +46,8 @@ public sealed class AuditAtomicityTests : IAsyncDisposable
                 title,
                 panels = new[] { new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 } },
             },
+            // A new URL also resets the rules' delivery state for it, in the same transaction.
+            "/api/alerts/channels" => new { name = title, kind = "webhook", url = $"https://hooks.example.com/{title}" },
             "/api/alerts" => new { title, query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m" },
             _ => new { title, filter = "@Level = 'Error'" },
         };
@@ -68,7 +71,7 @@ public sealed class AuditAtomicityTests : IAsyncDisposable
         var list = await client.GetFromJsonAsync<List<JsonElement>>(path, Ct);
         var only = Assert.Single(list!);
         Assert.Equal(id, only.GetProperty("id").GetInt32());
-        Assert.Equal("Kept", only.GetProperty("title").GetString());
+        Assert.Equal("Kept", only.GetProperty(path == "/api/alerts/channels" ? "name" : "title").GetString());
         if (path == "/api/alerts")
         {
             Assert.False(only.GetProperty("muted").GetBoolean());

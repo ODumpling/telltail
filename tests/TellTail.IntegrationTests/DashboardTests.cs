@@ -95,7 +95,7 @@ public sealed class DashboardTests : IAsyncDisposable
 
         var second = await bob.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", Edit("Bob's", dashboard.Version), Ct);
         Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
-        Assert.Contains("saved this dashboard meanwhile", (await second.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
+        Assert.Contains("saved this dashboard since this edit started", (await second.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
         Assert.Equal("Alice's", (await bob.GetFromJsonAsync<DashboardDto>($"/api/dashboards/{dashboard.Id}", Ct))!.Title);
 
         // From the current version it goes through; without one there is no check (API clients that don't send it).
