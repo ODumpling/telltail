@@ -1058,7 +1058,7 @@ export const pinQuery = (eventId: string) =>
     queryKey: ['pins', eventId],
     queryFn: async (): Promise<Pin | null> => {
       try {
-        return (await getJson<{ pin: Pin }>(`/api/pins/${encodeURIComponent(eventId)}`)).pin
+        return await getJson<Pin>(`/api/pins/${encodeURIComponent(eventId)}`)
       } catch (error) {
         if (error instanceof NotFoundError) return null
         throw error
@@ -1068,7 +1068,7 @@ export const pinQuery = (eventId: string) =>
 
 /** Copies a stored event into the pin store. Fails (`ApiError`) if it isn't stored or is already pinned. */
 export async function pinEvent(eventId: string, note: string): Promise<Pin> {
-  return ((await (await send('POST', '/api/pins', { eventId, note })).json()) as { pin: Pin }).pin
+  return (await (await send('POST', '/api/pins', { eventId, note })).json()) as Pin
 }
 
 /** Deletes the pinned copy; once retention has removed the original, the event is gone. */

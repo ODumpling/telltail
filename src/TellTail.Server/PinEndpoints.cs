@@ -27,10 +27,9 @@ public static class PinEndpoints
     private static async Task<IResult> List(PinService pins, CancellationToken cancellationToken) =>
         TypedResults.Ok((await pins.ListAsync(cancellationToken)).Select(ToDto));
 
+    /// <summary>The pin without its copy of the event, which <c>GET /api/events/{id}</c> serves.</summary>
     private static async Task<IResult> Get(Guid eventId, PinService pins, CancellationToken cancellationToken) =>
-        await pins.GetAsync(eventId, cancellationToken) is { } pin
-            ? TypedResults.Ok(new PinDetailDto(ToDto(pin), PinService.ReadEvent(pin.Event)))
-            : TypedResults.NotFound();
+        await pins.GetSummaryAsync(eventId, cancellationToken) is { } pin ? TypedResults.Ok(ToDto(pin)) : TypedResults.NotFound();
 
     /// <summary>
     /// Copies a stored event into the pin store. 400 on a bad id or note, 404 if the event isn't stored, 409 if it's
@@ -77,7 +76,7 @@ public static class PinEndpoints
 
         // The note stays out of the audit log: it is free text, and the log outlives the pin.
         await audit.RecordAsync(AuditActions.EventPin, Target(pin), cancellationToken: cancellationToken);
-        return TypedResults.Created($"/api/pins/{pin.EventId}", new PinDetailDto(ToDto(pin), stored));
+        return TypedResults.Created($"/api/pins/{pin.EventId}", ToDto(pin));
     }
 
     private static async Task<IResult> Unpin(Guid eventId, PinService pins, IAuditLog audit, CancellationToken cancellationToken)
@@ -126,7 +125,4 @@ public static class PinEndpoints
         string? Note,
         DateTimeOffset PinnedAt,
         string? PinnedBy);
-
-    /// <summary>A pin with the pinned copy of its event.</summary>
-    public sealed record PinDetailDto(PinDto Pin, LogEvent Event);
 }

@@ -54,13 +54,13 @@ function stubApi(role: Role, { pinned = null as Pin | null, event = true, routes
     if (url === '/api/pins' && method === 'POST') {
       const { note } = JSON.parse(String(init?.body)) as { note: string }
       current = { ...pin, note: note.trim() || null, pinnedBy: role.toLowerCase() }
-      return Response.json({ pin: current, event: stored }, { status: 201 })
+      return Response.json(current, { status: 201 })
     }
     if (url === `/api/pins/${id}` && method === 'DELETE') {
       current = null
       return new Response(null, { status: 204 })
     }
-    if (url === `/api/pins/${id}`) return current ? Response.json({ pin: current, event: stored }) : new Response(null, { status: 404 })
+    if (url === `/api/pins/${id}`) return current ? Response.json(current) : new Response(null, { status: 404 })
     if (url === `/api/events/${id}`) return event || current ? Response.json(stored) : new Response(null, { status: 404 })
     if (url.startsWith('/api/events')) return Response.json({ events: event ? [stored] : [] })
     return new Response(null, { status: 404 })
@@ -107,6 +107,28 @@ describe('Pinning from the event panel', () => {
     await user.click(details.getByRole('button', { name: 'Pin event' }))
 
     expect(await details.findByRole('alert')).toHaveTextContent('This event isn’t stored, so it can’t be pinned.')
+  })
+
+  it('shows the current pin when someone else pinned the event first', async () => {
+    let pinnedElsewhere = false
+    stubApi('Editor', {
+      routes: {
+        'POST /api/pins': () => {
+          pinnedElsewhere = true
+          return Response.json({ title: 'This event is already pinned.' }, { status: 409 })
+        },
+        [`GET /api/pins/${id}`]: () => (pinnedElsewhere ? Response.json(pin) : new Response(null, { status: 404 })),
+      },
+    })
+    const user = userEvent.setup()
+    renderApp(`/events?event=${id}`)
+
+    const details = within(await panel())
+    await user.click(await details.findByRole('button', { name: 'Pin' }))
+    await user.click(details.getByRole('button', { name: 'Pin event' }))
+
+    expect(await details.findByText(/Pinned by alice/)).toBeInTheDocument()
+    expect(details.queryByRole('button', { name: 'Pin event' })).not.toBeInTheDocument()
   })
 
   it('Viewers see a pin but cannot pin or unpin', async () => {
@@ -185,6 +207,14 @@ describe('Event permalink page', () => {
       from: '2026-12-03T09:55:00.000Z',
       to: '2026-12-03T10:05:00.000Z',
     })
+  })
+
+  it('opens a link with an upper-case id', async () => {
+    stubApi('Viewer', { pinned: pin })
+    renderApp(`/events/${id.toUpperCase()}`)
+
+    expect(await screen.findByText(/Pinned by alice/)).toBeInTheDocument()
+    expect(screen.getByText('checkout')).toBeInTheDocument()
   })
 
   it('says when the event is neither stored nor pinned', async () => {

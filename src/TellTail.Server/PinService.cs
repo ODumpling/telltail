@@ -45,17 +45,12 @@ public sealed class PinService(MetadataDbContext db, TimeProvider time)
     public Task<bool> IsPinnedAsync(Guid eventId, CancellationToken cancellationToken = default) =>
         db.PinnedEvents.AnyAsync(p => p.EventId == eventId, cancellationToken);
 
-    public Task<PinnedEvent?> GetAsync(Guid eventId, CancellationToken cancellationToken = default) =>
-        db.PinnedEvents.AsNoTracking().SingleOrDefaultAsync(p => p.EventId == eventId, cancellationToken);
-
     /// <summary>The pinned copy of the event, or null if it isn't pinned.</summary>
     public async Task<LogEvent?> GetEventAsync(Guid eventId, CancellationToken cancellationToken = default)
     {
         var json = await db.PinnedEvents.AsNoTracking().Where(p => p.EventId == eventId).Select(p => p.Event).SingleOrDefaultAsync(cancellationToken);
-        return json is null ? null : ReadEvent(json);
+        return json is null ? null : JsonSerializer.Deserialize<LogEvent>(json, Json)!;
     }
-
-    public static LogEvent ReadEvent(string json) => JsonSerializer.Deserialize<LogEvent>(json, Json)!;
 
     /// <summary>Pins a copy of <paramref name="e"/>; null if it's already pinned.</summary>
     public async Task<PinnedEvent?> PinAsync(LogEvent e, string? note, PinAuthor author, CancellationToken cancellationToken = default)

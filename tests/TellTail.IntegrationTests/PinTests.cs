@@ -69,8 +69,8 @@ public sealed class PinTests : IAsyncDisposable
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
         Assert.True(JsonNode.DeepEquals(original, JsonNode.Parse(await viewer.GetStringAsync($"/api/events/{pinnedId}", Ct))));
         var detail = (await viewer.GetFromJsonAsync<JsonObject>($"/api/pins/{pinnedId}", Ct))!;
-        Assert.True(JsonNode.DeepEquals(original, detail["event"]));
-        Assert.Equal("alice", detail["pin"]!["pinnedBy"]!.GetValue<string>());
+        Assert.Equal("alice", detail["pinnedBy"]!.GetValue<string>());
+        Assert.Null(detail["event"]);
 
         // Unpinning deletes the copy: the event is gone for good.
         Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/pins/{pinnedId}", Ct)).StatusCode);

@@ -18,7 +18,7 @@ export const Route = createFileRoute('/events/')({
           ? String(filter)
           : undefined,
       signals: parseSignalsParam(signals),
-      event: typeof event === 'string' && event ? event : undefined,
+      event: typeof event === 'string' && event ? event.toLowerCase() : undefined,
       range,
       from,
       to,

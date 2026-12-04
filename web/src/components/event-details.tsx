@@ -28,9 +28,15 @@ export function EventDetails({
   onFilter: OnFilter
   onClose: () => void
 }) {
-  const { data, error } = useQuery({ ...eventQuery(id), placeholderData: placeholder && { event: placeholder } })
-  const event = data?.event
-  const copy = useEventCopy(id, data?.json)
+  // Rechecked on open: the event may have been unpinned, or removed by retention, since it was cached.
+  const { data, error } = useQuery({
+    ...eventQuery(id),
+    refetchOnMount: 'always',
+    placeholderData: placeholder && { event: placeholder },
+  })
+  const gone = error instanceof NotFoundError
+  const event = gone ? undefined : data?.event
+  const copy = useEventCopy(id, gone ? undefined : data?.json)
   const panelRef = useRef<HTMLElement>(null)
 
   // Move focus into the panel when another event opens, so keyboard users land on its details.
@@ -54,13 +60,13 @@ export function EventDetails({
         </div>
       </div>
       {copy.fallback}
-      {event ? (
+      {gone ? (
+        <p className="mt-2 text-muted-foreground">This event isn’t stored or pinned. Retention may have removed it.</p>
+      ) : event ? (
         <>
           <PinControl eventId={id} />
           <EventBody event={event} onFilter={onFilter} />
         </>
-      ) : error instanceof NotFoundError ? (
-        <p className="mt-2 text-muted-foreground">This event isn’t stored or pinned. Retention may have removed it.</p>
       ) : error ? (
         <p role="alert" className="mt-2 text-destructive">
           {queryErrorMessage(error, 'Couldn’t load this event. Check that the server is running, then try again.')}

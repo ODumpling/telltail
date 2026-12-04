@@ -125,8 +125,8 @@ See [Pinned events](/features/pinned-events).
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/pins` | Viewer | Pins, most recently pinned first → `[{ eventId, timestamp, level, message, service, note, pinnedAt, pinnedBy }]` (`message` cut to 500 characters) |
-| `GET` | `/api/pins/{eventId}` | Viewer | One pin with its copy of the event → `{ pin, event }` |
-| `POST` | `/api/pins` | Editor | Pin a stored event: `{ eventId, note? }` (note up to 2000 characters) → `201 { pin, event }`; `404` if the event isn't stored, `409` if already pinned |
+| `GET` | `/api/pins/{eventId}` | Viewer | One pin (same fields; the event itself is `GET /api/events/{id}`) |
+| `POST` | `/api/pins` | Editor | Pin a stored event: `{ eventId, note? }` (note up to 2000 characters) → `201` with the pin; `404` if the event isn't stored, `409` if already pinned |
 | `DELETE` | `/api/pins/{eventId}` | Editor | Unpin, deleting the copy |
 
 ## Dashboards

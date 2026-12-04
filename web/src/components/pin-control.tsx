@@ -30,7 +30,9 @@ export function PinControl({ eventId }: { eventId: string }) {
 function useRefreshPin(eventId: string) {
   const queryClient = useQueryClient()
   return (pin?: PinInfo | null) => {
+    // Known after a pin or unpin; after a failure (pinned or unpinned elsewhere meanwhile) ask the server.
     if (pin !== undefined) queryClient.setQueryData(pinQuery(eventId).queryKey, pin)
+    else void queryClient.invalidateQueries({ queryKey: pinQuery(eventId).queryKey, exact: true })
     void queryClient.invalidateQueries({ queryKey: pinsQuery.queryKey, exact: true })
     // After an unpin the event may be gone: drop the shown copy rather than keep it on a failed refetch.
     if (pin === null) void queryClient.resetQueries({ queryKey: ['event', eventId] })
