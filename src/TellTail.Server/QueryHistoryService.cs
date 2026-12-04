@@ -28,16 +28,15 @@ public sealed class QueryHistoryService(MetadataDbContext db, TimeProvider time)
     /// <summary>Records a run of <paramref name="query"/> (trimmed, non-empty), moving it to the top and dropping the oldest past the cap.</summary>
     public async Task<QueryHistoryEntry> RecordAsync(string? userId, QueryKind kind, string query, CancellationToken cancellationToken = default)
     {
-        // Separate short statements rather than one transaction: concurrent runs then never hold row locks across
-        // statements (no deadlocks); at worst they leave a duplicate or an extra row, which listing hides and the next
-        // run trims.
+        // Inserted first, so a failure never loses the query, then trimmed: separate short statements rather than one
+        // transaction, so concurrent runs never hold row locks across statements (no deadlocks). At worst they leave a
+        // duplicate or an extra row, which listing hides and the next run trims.
         var entry = new QueryHistoryEntry { UserId = userId, Kind = kind, Query = query, RanAt = time.GetUtcNow() };
-        await Of(userId, [kind]).Where(q => q.Query == query).ExecuteDeleteAsync(cancellationToken);
         db.QueryHistory.Add(entry);
         await db.SaveChangesAsync(cancellationToken);
 
-        // Keeps the newest row of the newest distinct queries: a duplicate left by a concurrent run is dropped rather than
-        // counted, so it never pushes out a distinct query.
+        // Keeps the newest row of the newest distinct queries: the earlier run of this query, and duplicates left by
+        // concurrent runs, are dropped rather than counted, so they never push out a distinct query.
         var rows = await Of(userId, [kind])
             .OrderByDescending(q => q.Id)
             .Select(q => new { q.Id, q.Query })

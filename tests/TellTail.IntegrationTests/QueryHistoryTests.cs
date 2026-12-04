@@ -75,6 +75,10 @@ public sealed class QueryHistoryTests : IAsyncDisposable
     }
 
     [Fact]
+    public void The_stored_query_column_holds_the_longest_query_the_parser_accepts() =>
+        Assert.Equal(TellTail.Query.TqlParser.MaxLength, QueryHistoryEntry.MaxQueryLength);
+
+    [Fact]
     public async Task Each_kind_keeps_only_the_most_recent_queries()
     {
         var admin = _server.CreateAuthenticatedClient();
