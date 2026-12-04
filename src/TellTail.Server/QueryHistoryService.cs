@@ -28,8 +28,10 @@ public sealed class QueryHistoryService(MetadataDbContext db, TimeProvider time)
     /// <summary>Records a run of <paramref name="query"/> (trimmed, non-empty), moving it to the top and dropping the oldest past the cap.</summary>
     public async Task<QueryHistoryEntry> RecordAsync(string? userId, QueryKind kind, string query, CancellationToken cancellationToken = default)
     {
+        // Separate short statements rather than one transaction: concurrent runs then never hold row locks across
+        // statements (no deadlocks); at worst they leave a duplicate or an extra row, which listing hides and the next
+        // run trims.
         var entry = new QueryHistoryEntry { UserId = userId, Kind = kind, Query = query, RanAt = time.GetUtcNow() };
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         await Of(userId, [kind]).Where(q => q.Query == query).ExecuteDeleteAsync(cancellationToken);
         db.QueryHistory.Add(entry);
         await db.SaveChangesAsync(cancellationToken);
@@ -55,7 +57,6 @@ public sealed class QueryHistoryService(MetadataDbContext db, TimeProvider time)
             await db.QueryHistory.Where(q => dropped.Contains(q.Id)).ExecuteDeleteAsync(cancellationToken);
         }
 
-        await transaction.CommitAsync(cancellationToken);
         db.Entry(entry).State = EntityState.Detached;
         return entry;
     }

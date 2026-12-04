@@ -7,23 +7,16 @@ import type { QueryHistory } from '@/components/query-editor'
 export const eventHistoryKinds: readonly QueryHistoryKind[] = ['events', 'aggregates']
 export const traceHistoryKinds: readonly QueryHistoryKind[] = ['traces']
 
-/**
- * Records still in flight from this tab. A clear waits for them (up to a few seconds), so a run recorded just before
- * can't come back after the clear. Records themselves are sent at once, never queued: a queued request would carry
- * whichever user's cookie is current when it finally goes out.
- */
-const recording = new Set<Promise<unknown>>()
-const clearWaitMs = 5000
-
 /** The user's recent queries of `kinds` for a query editor, newest first; empty until loaded or if they can't be. */
 export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistory {
   const queryClient = useQueryClient()
   const { data } = useQuery(queryHistoryQuery(kinds))
   return {
     queries: data?.map((entry) => entry.query) ?? [],
+    // Sent at once, like records: a request held back would go out under whoever is signed in by then. A run recorded
+    // just before can still land after the clear and stay listed.
     onClear: () =>
-      void Promise.race([Promise.allSettled([...recording]), new Promise((resolve) => setTimeout(resolve, clearWaitMs))])
-        .then(() => clearQueryHistory(kinds))
+      void clearQueryHistory(kinds)
         .catch(() => undefined)
         .finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] })),
   }
@@ -38,12 +31,9 @@ export function useRecordQuery(): (kind: QueryHistoryKind, query: string) => voi
   return useCallback(
     (kind, query) => {
       if (!query.trim()) return
-      const sent = recordQuery(kind, query.trim()).catch(() => undefined)
-      recording.add(sent)
-      void sent.finally(() => {
-        recording.delete(sent)
-        void queryClient.invalidateQueries({ queryKey: ['query-history'] })
-      })
+      void recordQuery(kind, query.trim())
+        .catch(() => undefined)
+        .finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] }))
     },
     [queryClient],
   )
