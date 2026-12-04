@@ -47,26 +47,39 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     }
 
     /// <summary>
-    /// The updated dashboard, or the field errors; <c>Conflict</c> if it was saved meanwhile (since
-    /// <see cref="DashboardInput.Version"/>, or by a concurrent save); (null, null, false) if it doesn't exist.
+    /// The dashboard as read for this update (for the audit entry) and as saved, or the field errors; <c>Conflict</c> if
+    /// it was saved meanwhile (since <see cref="DashboardInput.Version"/>, or by a concurrent save); all null (and no
+    /// conflict) if it doesn't exist.
     /// </summary>
-    public async Task<(Dashboard? Dashboard, Dictionary<string, string[]>? Errors, bool Conflict)> UpdateAsync(
+    public async Task<(Dashboard? Before, Dashboard? Dashboard, Dictionary<string, string[]>? Errors, bool Conflict)> UpdateAsync(
         int id, DashboardInput input, CancellationToken cancellationToken = default)
     {
         var dashboard = await db.Dashboards.SingleOrDefaultAsync(d => d.Id == id, cancellationToken);
         if (dashboard is null)
         {
-            return (null, null, false);
+            return (null, null, null, false);
         }
 
         if (input.Version is { } version && version != dashboard.Version)
         {
-            return (null, null, true);
+            return (null, null, null, true);
         }
 
+        // As read for this update, for the audit entry (Apply replaces the panel list, it doesn't change it).
+        var before = new Dashboard
+        {
+            Id = dashboard.Id,
+            Title = dashboard.Title,
+            TimeRange = dashboard.TimeRange,
+            RefreshInterval = dashboard.RefreshInterval,
+            Panels = dashboard.Panels,
+            CreatedAt = dashboard.CreatedAt,
+            UpdatedAt = dashboard.UpdatedAt,
+            Version = dashboard.Version,
+        };
         if (Apply(input, dashboard) is { } errors)
         {
-            return (null, errors, false);
+            return (null, null, errors, false);
         }
 
         // Saved only where the version is still the one read above.
@@ -79,10 +92,10 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         catch (DbUpdateConcurrencyException)
         {
             db.ChangeTracker.Clear();
-            return (null, null, true);
+            return (null, null, null, true);
         }
 
-        return (dashboard, null, false);
+        return (before, dashboard, null, false);
     }
 
     /// <summary>False if it doesn't exist.</summary>

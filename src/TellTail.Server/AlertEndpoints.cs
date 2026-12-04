@@ -78,8 +78,7 @@ public static class AlertEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var before = await rules.GetAsync(id, cancellationToken);
-        var (rule, errors) = await rules.UpdateAsync(id, request, cancellationToken);
+        var (before, rule, errors) = await rules.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);

@@ -141,6 +141,31 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     }
 
     [Fact]
+    public async Task Migrate_names_values_too_long_for_postgres_and_changes_nothing()
+    {
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            server.CreateAuthenticatedClient();
+
+            // A user saved before user names were capped (SQLite doesn't enforce the column's length).
+            using var scope = server.Services.CreateScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+            Assert.True((await users.CreateAsync(new TellTailUser(new string('x', TellTailUser.MaxUserNameLength + 1)), TellTailFactory.AdminPassword)).Succeeded);
+        }
+
+        SqliteConnection.ClearAllPools();
+        var connection = NewDatabase();
+
+        var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", connection]);
+
+        Assert.Equal(1, code);
+        Assert.Contains("AspNetUsers.UserName value over 256 characters", output);
+        Assert.Contains("AspNetUsers.NormalizedUserName value over 256 characters", output);
+        await using var target = Postgres(connection);
+        Assert.False(await target.Database.CanConnectAsync(Ct));
+    }
+
+    [Fact]
     public async Task Migrate_refuses_a_data_folder_without_metadata()
     {
         var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", "Host=localhost;Database=x"]);

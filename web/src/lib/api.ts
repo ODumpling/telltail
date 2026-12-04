@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
-import { bucketFor, extentBucket, histogramQuery, toHistogram, type Histogram } from '@/lib/histogram'
+import { bucketFor, extentBucket, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
 import { isRawJson, parseJson } from '@/lib/json'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
@@ -466,9 +466,17 @@ export const eventHistogramQuery = ({
         start = Math.min(...times)
         if (!days.truncated) end = Math.min(Math.max(...times) + extentBucket.ms, end)
       }
-      const bucket = bucketFor(start, end)
-      const result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
-      return { ...toHistogram(result, bucket.ms, start, end), bucket: bucket.tql, truncated: result.truncated }
+      let bucket = bucketFor(start, end)
+      let result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
+      let histogram = toHistogram(result, bucket.ms, start, end)
+      // Data outside the expected range (e.g. events dated after now) widened the bars past the maximum: once more,
+      // sized to everything drawn.
+      if (histogram.times.length > maxBuckets) {
+        bucket = bucketFor(histogram.times[0], histogram.times[histogram.times.length - 1] + bucket.ms)
+        result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
+        histogram = toHistogram(result, bucket.ms, start, end)
+      }
+      return { ...histogram, bucket: bucket.tql, truncated: result.truncated }
     },
     staleTime: Infinity,
     gcTime: 0,

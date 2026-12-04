@@ -139,6 +139,33 @@ public sealed class RoleTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_user_with_a_name_over_the_new_cap_still_signs_in_and_is_managed()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+
+        // Saved before the cap (SQLite doesn't enforce the column's length).
+        var longName = new string('x', TellTailUser.MaxUserNameLength + 1);
+        string id;
+        using (var scope = _server.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+            var user = new TellTailUser(longName);
+            Assert.True((await users.CreateAsync(user, Password)).Succeeded);
+            Assert.True((await users.AddToRoleAsync(user, Role.Viewer)).Succeeded);
+            id = user.Id;
+        }
+
+        // A failed attempt (saves the failure count), then the right password.
+        var browser = _server.CreateClient();
+        browser.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await browser.PostAsJsonAsync("/api/auth/login", new { userName = longName, password = "wrong password!!" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await browser.PostAsJsonAsync("/api/auth/login", new { userName = longName, password = Password }, Ct)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PatchAsJsonAsync($"/api/users/{id}", new { disabled = true }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.DeleteAsync($"/api/users/{id}", Ct)).StatusCode);
+    }
+
+    [Fact]
     public async Task Admin_creates_lists_and_validates_users()
     {
         var admin = _server.CreateAuthenticatedClient();

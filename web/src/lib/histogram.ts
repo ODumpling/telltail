@@ -21,7 +21,8 @@ export const bucketCount = (width: number, start: number, end: number) => Math.c
 
 /**
  * The narrowest step that covers [`start`, `end`) ms in at most {@link maxBuckets} buckets, counting the partial
- * buckets at either end (bars start at `start` aligned down to the step, as {@link toHistogram} draws them).
+ * buckets at either end (bars start at `start` aligned down to the step, as {@link toHistogram} draws them). Data
+ * spread over more than 120 years can't fit: the widest step is TQL's widest `time()`, 366 days.
  */
 export function bucketFor(start: number, end: number) {
   return steps.find((s) => bucketCount(s.ms, start, end) <= maxBuckets) ?? steps[steps.length - 1]

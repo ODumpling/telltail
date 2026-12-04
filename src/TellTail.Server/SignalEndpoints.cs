@@ -48,8 +48,7 @@ public static class SignalEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var before = await signals.GetAsync(id, cancellationToken);
-        var (signal, errors) = await signals.UpdateAsync(id, request, cancellationToken);
+        var (before, signal, errors) = await signals.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);

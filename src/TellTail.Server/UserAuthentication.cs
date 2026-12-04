@@ -75,7 +75,6 @@ public static class UserAuthentication
                 identity.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(5);
             })
             .AddRoles<IdentityRole>()
-            .AddUserValidator<UserNameLengthValidator>()
             .AddEntityFrameworkStores<MetadataDbContext>()
             .AddSignInManager<TellTailSignInManager>();
 

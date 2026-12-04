@@ -48,8 +48,7 @@ public static class DashboardEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var before = await dashboards.GetAsync(id, cancellationToken);
-        var (dashboard, errors, conflict) = await dashboards.UpdateAsync(id, request, cancellationToken);
+        var (before, dashboard, errors, conflict) = await dashboards.UpdateAsync(id, request, cancellationToken);
         if (conflict)
         {
             return TypedResults.Problem(

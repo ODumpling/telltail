@@ -209,6 +209,26 @@ describe('Event histogram', () => {
     ])
   })
 
+  it('re-sizes the buckets once when data outside the expected range would draw more than 120 bars', async () => {
+    // The day pass is cut short (so the end is now), and the count finds an event dated days ahead.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T12:00:00Z'))
+    const { queries } = stubApi(({ query }) =>
+      query.includes('time(1d)')
+        ? Response.json({ columns: [], rows: [['2026-12-03T00:00:00Z', 4]], truncated: true })
+        : Response.json(counts([['2026-12-03T06:00:00Z', 'Debug', 3], ['2026-12-10T00:00:00Z', 'Debug', 1]])),
+    )
+
+    renderApp('/events')
+
+    expect(await screen.findByText(/4 events, 2h per bar/)).toBeInTheDocument()
+    expect(queries.map((q) => q.query)).toEqual([
+      'select count(*) group by time(1d)',
+      'select count(*) group by time(10m), @Level',
+      'select count(*) group by time(2h), @Level',
+    ])
+  })
+
   it('says so instead of showing a partial count when the server cut the rows short', async () => {
     stubApi(({ from }) => Response.json({ ...counts([[from, 'Information', 2]]), truncated: true }))
 

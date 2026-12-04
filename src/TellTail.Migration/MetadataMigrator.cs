@@ -19,6 +19,16 @@ public sealed class TargetNotEmptyException(IReadOnlyList<string> tables)
 }
 
 /// <summary>
+/// The source holds values longer than their PostgreSQL column (SQLite doesn't enforce lengths), e.g. a user name saved
+/// before user names were capped.
+/// </summary>
+public sealed class SourceValueTooLongException(IReadOnlyList<string> columns)
+    : Exception($"The metadata has values too long for PostgreSQL: {string.Join("; ", columns)}. Shorten them (for a user, delete and add them again with a shorter name), then run the migration again.")
+{
+    public IReadOnlyList<string> Columns { get; } = columns;
+}
+
+/// <summary>
 /// Copies the metadata store (SQLite) into PostgreSQL. Every table in the EF model is copied (enumerated from the
 /// model, so new entities are included without changes here), ids preserved, in one transaction on the target.
 /// </summary>
@@ -41,6 +51,7 @@ public static class MetadataMigrator
         MetadataDbContext source, PostgresMetadataDbContext target, bool overwrite, CancellationToken cancellationToken = default)
     {
         await source.Database.MigrateAsync(cancellationToken);
+        await CheckLengthsAsync(source, cancellationToken);
         await target.Database.MigrateAsync(cancellationToken);
 
         var types = CopyOrder(DesignModel(source));
@@ -172,6 +183,34 @@ public static class MetadataMigrator
         }
 
         return false;
+    }
+
+    /// <summary>Refuses (<see cref="SourceValueTooLongException"/>) source text longer than its column's maximum length.</summary>
+    private static async Task CheckLengthsAsync(DbContext source, CancellationToken cancellationToken)
+    {
+        var tooLong = new List<string>();
+        foreach (var type in Tables(DesignModel(source)))
+        {
+            var table = StoreObjectIdentifier.Table(type.GetTableName()!, type.GetSchema());
+            var limited = type.GetDerivedTypesInclusive().SelectMany(t => t.GetDeclaredProperties())
+                .Where(p => p.ClrType == typeof(string) && p.GetMaxLength() is not null && p.GetColumnName(table) is not null);
+            foreach (var property in limited)
+            {
+                var column = property.GetColumnName(table)!;
+                var max = property.GetMaxLength()!.Value;
+                var count = $"SELECT COUNT(*) AS \"Value\" FROM {Delimit(source, table.Name, table.Schema)} WHERE length({Delimit(source, column)}) > {max}";
+                var rows = await source.Database.SqlQueryRaw<long>(count).SingleAsync(cancellationToken);
+                if (rows > 0)
+                {
+                    tooLong.Add($"{rows} {table.Name}.{column} value{(rows == 1 ? "" : "s")} over {max} characters");
+                }
+            }
+        }
+
+        if (tooLong.Count > 0)
+        {
+            throw new SourceValueTooLongException(tooLong);
+        }
     }
 
     /// <summary>Explicit ids don't advance identity sequences; move each one past the largest copied id.</summary>
