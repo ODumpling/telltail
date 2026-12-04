@@ -180,6 +180,14 @@ public static class FilterCases
         { "z in [0, 7]", ["e4", "e7"] },
         { "z in [-0, 7]", ["e4", "e7"] },
         { "z not in [-0, 7]", ["e1", "e2", "e3", "e5", "e6"] },
+        { "z in [-0, 7, 8]", ["e4", "e7"] },
+        { "z in [0, 7, 8]", ["e4", "e7"] },
+        { "z = -0 or z = 7 or z = 8", ["e4", "e7"] },
+        { "z not in [-0, 7, 8]", ["e1", "e2", "e3", "e5", "e6"] },
+
+        // Lists at the length limit stay small enough for every store.
+        { $"Elapsed in [{string.Join(", ", Enumerable.Range(-3, TqlParser.MaxListLength))}]", ["e1", "e4"] },
+        { $"s not in [{string.Join(", ", Enumerable.Range(1, TqlParser.MaxListLength - 1).Select(i => $"'v{i}'"))}, '😀']", ["e1", "e2", "e3", "e4", "e6", "e7"] },
     };
 
     // Text search data set: messages.

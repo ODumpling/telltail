@@ -70,6 +70,24 @@ describe('QueryEditor', () => {
     expect(text('.tql-keyword')).toEqual(['select', 'where', 'in', 'and', 'like', 'group', 'by'])
   })
 
+  it('highlights a filter on an attribute called select as one', async () => {
+    renderEditor({ value: "select like 'x' or not in in [1]" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-property')).toEqual(['select', 'in']))
+    expect(text('.tql-keyword')).toEqual(['like', 'or', 'not', 'in'])
+  })
+
+  it('keeps an attribute called in after where not as one', async () => {
+    renderEditor({ value: 'select count(*) where not in in [1]' })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-property')).toEqual(['in']))
+    expect(text('.tql-keyword')).toEqual(['select', 'where', 'not', 'in'])
+  })
+
   it('runs the query on Enter and reports edits', async () => {
     const { onChange, onSubmit } = renderEditor({ value: 'a = 1' })
 

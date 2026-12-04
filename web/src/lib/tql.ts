@@ -128,6 +128,9 @@ const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percenti
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
 
+// select like 'x', select in [...], select not in [...]: filters on an attribute called select (as isAggregateQuery).
+const filterAfterSelect = (rest: string) => /^\s*(?:like|ci_contains|matches|in|not)(?![\p{L}\p{N}_.])/iu.test(rest)
+
 type HighlightState = { prev: TokenType | null; prevWord: string; select: boolean; first: boolean; infixNot: boolean }
 
 /** Highlighting: keywords, contextual words (like, select ... where ... group by), functions, properties, values. */
@@ -150,7 +153,7 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
       // After an operand, not after a contextual keyword (where in in [1] group by in).
       if ((textOperators.has(word) || word === 'in') && isOperand(after) && !state.prevWord) style = 'keyword'
       else if (word === 'in' && state.infixNot) style = 'keyword' // property not in [...]
-      else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next)) {
+      else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next) && !filterAfterSelect(text.slice(end))) {
         style = 'keyword'
         state.select = true
       } else if (state.select && (word === 'where' || word === 'group') && isOperand(after)) style = 'keyword'
@@ -161,7 +164,7 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
     } else {
       style = { builtin: 'builtin', keyword: 'keyword', atom: 'atom', string: 'string', number: 'number', operator: 'operator', star: 'operator', open: 'paren', close: 'paren', comma: 'punctuation', error: 'invalid' }[type]
     }
-    state.infixNot = type === 'keyword' && word === 'not' && isOperand(state.prev)
+    state.infixNot = type === 'keyword' && word === 'not' && isOperand(state.prev) && !state.prevWord
     state.prev = type
     state.prevWord = style === 'keyword' ? word : ''
     state.first = false

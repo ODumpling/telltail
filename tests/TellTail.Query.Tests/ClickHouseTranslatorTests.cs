@@ -36,8 +36,8 @@ public sealed class ClickHouseTranslatorTests
         },
         { "@Message like 'a_b%'", "(message LIKE {tql0:String})", ["a\\_b%"] },
         { "@Level not in ['Error', 'Fatal']", "(NOT (level IN ({tql0:String}, {tql1:String})))", ["Error", "Fatal"] },
-        { "Service in ['a', 'b', null]", $"(coalesce({Str} IN ({{tql1:String}}, {{tql2:String}}), false) OR (JSONType({Raw.Replace("tql0", "tql3")}) = 'Null'))", ["[\"Service\"]", "a", "b", "[\"Service\"]"] },
-        { "@EventType in [-1, 4]", "((template_hash = {tql0:Float64}) OR (template_hash = {tql1:Float64}))", [-1.0, 4.0] },
+        { "Service in ['a', 'b', null]", $"(coalesce({Str} IN ({{tql1:String}}, {{tql2:String}}), false) OR (JSONType({Raw}) = 'Null' AND NOT match({Raw}, '^-?[0-9]+$')))", ["[\"Service\"]", "a", "b"] },
+        { "@EventType in [-1, 4]", "((template_hash + 0) IN ({tql0:Float64}, {tql1:Float64}))", [-1.0, 4.0] },
         {
             "'Boom'",
             "(position(lowerUTF8(replaceAll(replaceAll(message, 'İ', 'I'), 'Σ', 'σ')), lowerUTF8(replaceAll(replaceAll({tql0:String}, 'İ', 'I'), 'Σ', 'σ'))) > 0)",
