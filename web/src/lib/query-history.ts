@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import { clearQueryHistory, queryHistoryQuery, recordQuery, type QueryHistoryKind } from '@/lib/api'
+import { clearQueryHistory, queryHistoryQuery, recordQuery, type QueryHistoryEntry, type QueryHistoryKind } from '@/lib/api'
 import type { QueryHistory } from '@/components/query-editor'
 
 /** What each query box recalls: the Events page runs filters and `select` queries, the Traces page span filters. */
@@ -29,12 +29,19 @@ export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistor
   const recording = useIsMutating({ mutationKey: recordKey }) > 0
   const clear = useMutation({
     mutationFn: () => clearQueryHistory(kinds),
+    // Gone from every list at once, even if the reload below is slow or fails.
+    onSuccess: () =>
+      queryClient.setQueriesData<QueryHistoryEntry[]>({ queryKey: ['query-history'] }, (entries) =>
+        entries?.filter((entry) => !kinds.includes(entry.kind)),
+      ),
     onSettled: () => void reload(queryClient),
     retry: false,
     networkMode: 'always',
   })
   return {
-    queries: data?.map((entry) => entry.query) ?? [],
+    // The query box is one line: a query with a line break (recorded through the API) can't be shown as it is, and
+    // recalling it with spaces could change a quoted value, so it isn't offered.
+    queries: data?.map((entry) => entry.query).filter((query) => !/[\r\n]/.test(query)) ?? [],
     clearDisabled: recording || clear.isPending,
     clearFailed: clear.isError,
     onClear: () => clear.mutate(),

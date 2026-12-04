@@ -83,6 +83,29 @@ describe('query history', () => {
     await waitFor(() => expect(result.current.history.clearDisabled).toBe(false))
   })
 
+  it('forgets cleared queries at once, even if the reload stalls', async () => {
+    let loads = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (_input, init) => {
+        if (init?.method === 'DELETE') return new Response(null, { status: 204 })
+        loads += 1
+        if (loads > 1) return new Promise<Response>(() => {})
+        return Response.json([
+          { kind: 'events', query: "'a'", ranAt: '2026-12-04T00:00:00Z' },
+          { kind: 'events', query: "'multi\nline'", ranAt: '2026-12-04T00:00:00Z' },
+        ])
+      }),
+    )
+    const result = renderHistory()
+    // A query with a line break isn't offered: the one-line box would change it.
+    await waitFor(() => expect(result.current.history.queries).toEqual(["'a'"]))
+
+    act(() => result.current.history.onClear())
+
+    await waitFor(() => expect(result.current.history.queries).toEqual([]))
+  })
+
   it('says when clearing failed', async () => {
     vi.stubGlobal(
       'fetch',

@@ -26,7 +26,7 @@ Each query you run is kept in your query history, so you don't have to type it a
 
 - History is per user and follows you across browsers. While sign-in is off, everyone shares one history.
 - The Events page recalls event filters and aggregate queries; the Traces page recalls trace filters. Each kind keeps your 50 most recent queries.
-- Only queries you run from the query box are kept (not ones built with include/exclude), and only ones that parse; running one again moves it to the top.
+- Only queries you run from the query box are kept (not ones built with include/exclude), and only ones that parse; running one again moves it to the top. A query recorded through the API with a line break isn't offered, since the one-line box can't show it as it is.
 - Deleting a user deletes their history. The shared history from while sign-in was off stays in the metadata database after sign-in is turned on; nobody sees it then.
 
 ## Time range
