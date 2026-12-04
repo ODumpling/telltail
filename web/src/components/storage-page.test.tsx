@@ -144,7 +144,8 @@ describe('Settings > Storage', () => {
       auditEntriesDeleted: 0,
       error: null,
     }
-    stubStorage({ ...usage, lastRetentionRun: run }, { ...usage, lastRetentionRun: { ...run, segmentsDeleted: 0, rowsDeleted: 0, spansDeleted: 0, paused: true } })
+    const skipped = { ...run, segmentsDeleted: 0, rowsDeleted: 0, spansDeleted: 0, paused: true }
+    stubStorage({ ...usage, lastRetentionRun: run }, { ...usage, lastRetentionRun: skipped })
     const user = userEvent.setup()
 
     renderApp('/settings/storage')
