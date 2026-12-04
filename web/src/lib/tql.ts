@@ -239,7 +239,8 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // Replace the whole token under the cursor, e.g. the closing quote closeBrackets added.
     const to = typing ? (tokenize(context.state.doc.toString()).find((t) => t.from === from)?.to ?? context.pos) : context.pos
     const word = typing?.text ?? ''
-    const select = tokens[0]?.text.toLowerCase() === 'select' && tokens.length > 1 && tokens[1].type !== 'operator'
+    const select =
+      tokens[0]?.text.toLowerCase() === 'select' && tokens.length > 1 && tokens[1].type !== 'operator' && !filterAfterSelect(text.slice(tokens[0].to))
     const data = catalog()
 
     // property in [|  or  property not in ['a', |

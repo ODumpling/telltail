@@ -110,6 +110,8 @@ describe('tqlCompletions', () => {
   it('offers operators and joins after an operand', () => {
     expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'matches', 'in', 'not in', 'and', 'or'])
     expect(labels("a in ['x'] |", true)).toEqual(['and', 'or'])
+    expect(labels("select in ['x'] |", true)).toEqual(['and', 'or'])
+    expect(labels("select not in ['x'] |", true)).toEqual(['and', 'or'])
     expect(labels("Elapsed > 5 a|")).toEqual(['and', 'or'])
     expect(labels('select count(*) w|')).toEqual(['and', 'or', 'where', 'group by'])
   })

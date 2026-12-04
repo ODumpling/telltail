@@ -322,10 +322,10 @@ public static class SqlTranslator
                     _ => throw Unsupported(list.Property),
                 };
 
-                if (type == SqlType.Number)
+                if (type == SqlType.Number && list.Property is not BuiltInProperty { Field: BuiltIn.EventType })
                 {
                     // ClickHouse's IN sets (and the IN it makes of an or of =) tell -0 from 0, which = doesn't; adding 0
-                    // turns -0 into 0, and -0 is bound as 0.
+                    // turns a stored -0 into 0, and -0 is bound as 0. (@EventType is an integer column: no -0.)
                     expression = $"({expression} + 0)";
                 }
 

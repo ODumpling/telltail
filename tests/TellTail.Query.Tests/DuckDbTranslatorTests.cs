@@ -62,7 +62,7 @@ public sealed class DuckDbTranslatorTests
         { "@Service in ['a', null]", "(coalesce(service = $tql0, false) OR (service IS NULL))", ["a"] },
         // Numbers: + 0 and binding -0 as 0 make signed zeros equal, as with = (ClickHouse's IN tells them apart).
         { "StatusCode in [200, -0]", $"coalesce(({Num} + 0) IN ($tql1, $tql2), false)", ["/StatusCode", 200.0, 0.0] },
-        { "@EventType in [1, 2]", "((template_hash + 0) IN ($tql0, $tql1))", [1.0, 2.0] },
+        { "@EventType in [1, -0]", "(template_hash IN ($tql0, $tql1))", [1.0, 0.0] },
         { "a in ['x', 'y', null, null]", $"(coalesce({Str} IN ($tql1, $tql2), false) OR (coalesce(json_type(attributes, $tql0), 'NULL') = 'NULL'))", ["/a", "x", "y"] },
         { "@Resource.x in ['a', null] and @Resource.x = 'b'", "((coalesce(map_extract_value(resource, $tql0) = $tql1, false) OR (map_extract_value(resource, $tql0) IS NULL)) AND coalesce(map_extract_value(resource, $tql2) = $tql3, false))", ["x", "a", "x", "b"] },
         {
