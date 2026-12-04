@@ -193,14 +193,23 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// </remarks>
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        var events = await DropExpiredPartitionsAsync("events", now - policy.Events, cancellationToken);
-        var spans = await DropExpiredPartitionsAsync("spans", now - policy.Spans, cancellationToken);
-        // Each table on its own: one whose TTL change keeps failing doesn't hold off the other's restart.
+        // Each table on its own: one whose drop or TTL change keeps failing doesn't hold off the other's restart.
+        (int Partitions, long Rows, long Bytes) events = default, spans = default;
         ExceptionDispatchInfo? failure = null;
         foreach (var (table, column, age) in new[] { ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans) })
         {
             try
             {
+                var dropped = await DropExpiredPartitionsAsync(table, now - age, cancellationToken);
+                if (table == "events")
+                {
+                    events = dropped;
+                }
+                else
+                {
+                    spans = dropped;
+                }
+
                 await SetTtlAsync(table, column, age, cancellationToken);
                 // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
                 if (age is not null)
@@ -246,7 +255,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         {
             try
             {
-                await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, cancellationToken);
+                // Not cancelled once sent: the server could still run it after the pass (and its cross-node lock) ended.
+                await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, CancellationToken.None);
             }
             catch (ClickHouseServerException e) when (e.ErrorCode == AccessDenied)
             {

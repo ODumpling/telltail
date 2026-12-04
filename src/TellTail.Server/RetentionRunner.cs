@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
@@ -93,7 +94,8 @@ public sealed partial class RetentionRunner(
         }
     }
 
-    // A transaction-scoped advisory lock, held until the transaction is disposed (rolled back; nothing is written in it).
+    // A session advisory lock on a connection of its own (unpooled: it doesn't take one of the pass's), held until the
+    // connection is closed. Waits as long as the other pass takes (a TTL change on a large table can take minutes).
     private static async Task<IAsyncDisposable?> LockAcrossNodesAsync(MetadataDbContext db, CancellationToken cancellationToken)
     {
         if (!db.Database.IsNpgsql())
@@ -101,15 +103,18 @@ public sealed partial class RetentionRunner(
             return null;
         }
 
-        var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var connection = new NpgsqlConnection(PostgresLeaderElection.Dedicated(db.Database.GetConnectionString()!));
         try
         {
-            await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({Cluster.RetentionLockKey})", cancellationToken);
-            return transaction;
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", connection) { CommandTimeout = 0 };
+            command.Parameters.AddWithValue("key", Cluster.RetentionLockKey);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            return connection;
         }
         catch
         {
-            await transaction.DisposeAsync();
+            await connection.DisposeAsync();
             throw;
         }
     }
