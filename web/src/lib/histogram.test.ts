@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bucketFor, histogramQuery, maxBuckets, stack, toHistogram, zoomRange } from '@/lib/histogram'
+import { bucketCount, bucketFor, histogramQuery, maxBuckets, stack, toHistogram, zoomRange } from '@/lib/histogram'
 
 const minute = 60_000
 const hour = 60 * minute
@@ -17,9 +17,27 @@ describe('histogram', () => {
     [400 * day, '7d'],
     [1e6 * day, '366d'],
   ])('picks a nice bucket for a %d ms range: %s', (span, bucket) => {
-    expect(bucketFor(span).tql).toBe(bucket)
+    expect(bucketFor(0, span).tql).toBe(bucket)
     // The widest bucket is the fallback for ranges too long to fit.
-    expect(bucket === '366d' || span / bucketFor(span).ms <= maxBuckets).toBe(true)
+    expect(bucket === '366d' || span / bucketFor(0, span).ms <= maxBuckets).toBe(true)
+  })
+
+  it('counts the partial buckets at both ends: an unaligned range never draws more than the maximum', () => {
+    // An hour from 10:00:15: in 30s buckets that is 10:00:00 to 11:00:30, 121 bars.
+    const start = Date.parse('2026-12-03T10:00:15Z')
+    const end = start + hour
+    expect(bucketCount(30_000, start, end)).toBe(maxBuckets + 1)
+    const bucket = bucketFor(start, end)
+    expect(bucket.tql).toBe('1m')
+    expect(toHistogram({ columns: [], rows: [], truncated: false }, bucket.ms, start, end).times).toHaveLength(61)
+
+    for (let offset = 0; offset < 10 * minute; offset += 7_919) {
+      for (const span of [5 * minute, hour, 4 * hour, day, 7 * day]) {
+        const from = start + offset
+        const { ms } = bucketFor(from, from + span)
+        expect(toHistogram({ columns: [], rows: [], truncated: false }, ms, from, from + span).times.length).toBeLessThanOrEqual(maxBuckets)
+      }
+    }
   })
 
   it('wraps the filter so its or-clauses stay together, and groups by level', () => {

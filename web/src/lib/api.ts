@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
-import { bucketFor, extentBucket, histogramQuery, toHistogram, type Histogram } from '@/lib/histogram'
+import { bucketCount, bucketFor, extentBucket, histogramExtent, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
 import { isRawJson, parseJson } from '@/lib/json'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
@@ -466,9 +466,19 @@ export const eventHistogramQuery = ({
         start = Math.min(...times)
         if (!days.truncated) end = Math.min(Math.max(...times) + extentBucket.ms, end)
       }
-      const bucket = bucketFor(end - start)
-      const result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
-      return { ...toHistogram(result, bucket.ms, start, end), bucket: bucket.tql, truncated: result.truncated }
+      let bucket = bucketFor(start, end)
+      let result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
+      // Data outside the expected range (e.g. events dated after now) would draw more than the maximum bars: once more,
+      // sized to all of it, before drawing any. Over ~120 years even the widest bar can't fit; the same query again
+      // wouldn't help.
+      const [low, high] = histogramExtent(result, bucket.ms, start, end)
+      const wider = bucketCount(bucket.ms, low, high) > maxBuckets ? bucketFor(low, high) : bucket
+      if (wider.tql !== bucket.tql) {
+        bucket = wider
+        result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
+      }
+      const histogram = toHistogram(result, bucket.ms, start, end)
+      return { ...histogram, bucket: bucket.tql, truncated: result.truncated }
     },
     staleTime: Infinity,
     gcTime: 0,
@@ -520,11 +530,13 @@ export type CreatedApiKey = { apiKey: ApiKey; token: string }
 export class ApiError extends Error {
   readonly errors: Record<string, string[]>
   readonly title: string | undefined
+  readonly status: number | undefined
 
-  constructor(message: string, errors: Record<string, string[]> = {}, title?: string) {
+  constructor(message: string, errors: Record<string, string[]> = {}, title?: string, status?: number) {
     super(message)
     this.errors = errors
     this.title = title
+    this.status = status
   }
 }
 
@@ -550,7 +562,7 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
   if (response.status === 401) throw new UnauthorizedError(`${method} ${path} failed: 401`)
   if (response.status === 403) throw new ForbiddenError(`${method} ${path} failed: 403`)
   const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
-  throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors, problem?.title)
+  throw new ApiError(`${method} ${path} failed: ${response.status}`, problem?.errors, problem?.title, response.status)
 }
 
 export const apiKeysQuery = queryOptions({
@@ -1003,7 +1015,8 @@ export type DashboardPanel = { title: string; query: string; visualization: Pane
 /** `timeRange` is the default relative range (`1h`; null = all time); `refreshInterval` is null when off. */
 export type DashboardInput = { title: string; timeRange: RangePreset | null; refreshInterval: string | null; panels: DashboardPanel[] }
 
-export type Dashboard = DashboardInput & { id: number; createdAt: string; updatedAt: string }
+/** `version` goes up on every save; an update sends the one it started from, and a newer save refuses it (409). */
+export type Dashboard = DashboardInput & { id: number; createdAt: string; updatedAt: string; version: number }
 
 /** Server limits (`DashboardPanel.Columns` / `MaxHeight`). */
 export const panelColumns = 12
@@ -1057,8 +1070,11 @@ export async function createDashboard(dashboard: DashboardInput): Promise<Dashbo
   return (await (await send('POST', '/api/dashboards', dashboard)).json()) as Dashboard
 }
 
-/** Replaces the dashboard's settings and panels (in order). */
-export async function updateDashboard(id: number, dashboard: DashboardInput): Promise<Dashboard> {
+/**
+ * Replaces the dashboard's settings and panels (in order). Fails with 409 (`ApiError.status`) if it was saved since
+ * `version`.
+ */
+export async function updateDashboard(id: number, dashboard: DashboardInput & { version: number }): Promise<Dashboard> {
   return (await (await send('PUT', `/api/dashboards/${id}`, dashboard)).json()) as Dashboard
 }
 

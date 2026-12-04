@@ -95,6 +95,11 @@ public static class MigrateCommand
             await error.WriteLineAsync($"{e.Message} Pass --overwrite to replace it.");
             return 1;
         }
+        catch (SourceValueTooLongException e)
+        {
+            await error.WriteLineAsync($"{e.Message} Nothing was changed in the target.");
+            return 1;
+        }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             await error.WriteLineAsync($"Migration failed, nothing was changed in the target: {e.GetBaseException().Message}");

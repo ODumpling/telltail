@@ -38,6 +38,20 @@ public sealed class OidcTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Auto_provisioned_user_names_fit_the_column_with_room_for_a_suffix()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        var longName = new string('n', 300);
+
+        await SignInAsync(server, Identity("long-1", "one@corp.test", verified: false, userName: longName));
+        await SignInAsync(server, Identity("long-2", "two@corp.test", verified: false, userName: longName));
+
+        var names = (await Users(admin)).Select(u => u.UserName).Where(n => n.StartsWith('n')).Order().ToList();
+        Assert.Equal([new string('n', 244), new string('n', 244) + "-2"], names);
+    }
+
+    [Fact]
     public async Task Auto_provisions_a_new_user_with_the_default_role_and_reuses_it_next_time()
     {
         var server = Server(("AutoProvision", "true"));

@@ -179,6 +179,7 @@ function CreateUserForm({ onCancel, onCreated }: { onCancel: () => void; onCreat
           id={`${id}-name`}
           value={userName}
           onChange={(e) => setUserName(e.target.value)}
+          maxLength={256}
           autoComplete="off"
           autoFocus
           aria-invalid={!!errors.userName}

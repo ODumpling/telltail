@@ -16,9 +16,16 @@ const steps: { ms: number; tql: string }[] = [
 /** At most this many bars across the range. */
 export const maxBuckets = 120
 
-/** The narrowest step that splits `spanMs` into at most {@link maxBuckets} buckets. */
-export function bucketFor(spanMs: number) {
-  return steps.find((s) => spanMs / s.ms <= maxBuckets) ?? steps[steps.length - 1]
+/** How many buckets of `width` ms cover [start, end): the first starts at `start` aligned down. */
+export const bucketCount = (width: number, start: number, end: number) => Math.ceil(end / width) - Math.floor(start / width)
+
+/**
+ * The narrowest step that covers [`start`, `end`) ms in at most {@link maxBuckets} buckets, counting the partial
+ * buckets at either end (bars start at `start` aligned down to the step, as {@link toHistogram} draws them). Data
+ * spread over more than 120 years can't fit: the widest step is TQL's widest `time()`, 366 days.
+ */
+export function bucketFor(start: number, end: number) {
+  return steps.find((s) => bucketCount(s.ms, start, end) <= maxBuckets) ?? steps[steps.length - 1]
 }
 
 /** One day: the coarse first pass that finds where all-time data lies. */
@@ -46,11 +53,20 @@ export type Histogram = {
 }
 
 /** Rows of `time(...), @Level, count(*)` as per-level counts over every bucket in [start, end). */
-export function toHistogram(result: AggregateResult, width: number, start: number, end: number): Histogram {
-  const first = Math.floor(start / width) * width
-  const counts = new Map<string, Map<number, number>>()
-  let low = first
+/** The span the bars cover: the range, widened to show data outside it (an open end, or all time). */
+export function histogramExtent(result: AggregateResult, width: number, start: number, end: number): [low: number, high: number] {
+  let low = Math.floor(start / width) * width
   let high = end
+  for (const [time] of result.rows) {
+    const t = Date.parse(String(time))
+    low = Math.min(low, t)
+    high = Math.max(high, t + width)
+  }
+  return [low, high]
+}
+
+export function toHistogram(result: AggregateResult, width: number, start: number, end: number): Histogram {
+  const counts = new Map<string, Map<number, number>>()
   let total = 0
   for (const [time, level, count] of result.rows) {
     const t = Date.parse(String(time))
@@ -60,10 +76,8 @@ export function toHistogram(result: AggregateResult, width: number, start: numbe
     byTime.set(t, (byTime.get(t) ?? 0) + n)
     counts.set(name, byTime)
     total += n
-    // Data outside the range (an open end, or all time): widen to show it.
-    low = Math.min(low, t)
-    high = Math.max(high, t + width)
   }
+  const [low, high] = histogramExtent(result, width, start, end)
   const times: number[] = []
   for (let t = low; t < high; t += width) times.push(t)
   const known = levelOrder.filter((l) => counts.has(l))

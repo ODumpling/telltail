@@ -21,7 +21,7 @@ sudo -u telltail env Storage__DataPath=/var/lib/telltail \
   /opt/telltail/TellTail.Server migrate metadata --to postgres
 ```
 
-It refuses a database that already has metadata unless you pass `--overwrite`. Then set `Metadata__Provider=Postgres` and `Metadata__ConnectionString` for the server and start it; the schema is kept up to date on every start.
+It refuses a database that already has metadata (including settings saved over the defaults, such as a retention policy) unless you pass `--overwrite`. Then set `Metadata__Provider=Postgres` and `Metadata__ConnectionString` for the server and start it; the schema is kept up to date on every start.
 
 To start fresh on PostgreSQL instead, just set those two settings on a new install.
 

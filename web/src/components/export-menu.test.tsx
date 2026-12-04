@@ -197,6 +197,7 @@ describe('Export', () => {
       panels: [{ title: 'By service', query: 'select count(*) group by Service', visualization: 'table', width: 6, height: 2 }],
       createdAt: '2026-12-03T10:00:00Z',
       updatedAt: '2026-12-03T10:00:00Z',
+      version: 0,
     }
     stubApi({ '/api/dashboards/7': () => Response.json(dashboard), '/api/query': () => Response.json(byService) })
 

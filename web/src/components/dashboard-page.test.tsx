@@ -9,8 +9,10 @@ import type { AggregateResult, Dashboard, Role } from '@/lib/api'
 const plots = vi.hoisted(() => [] as unknown[])
 vi.mock('uplot', () => ({
   default: class {
-    constructor(options: unknown) {
+    constructor(options: unknown, _data: unknown, element: HTMLElement) {
       plots.push(options)
+      // uPlot's legend markup: a click on a series row toggles it.
+      element.insertAdjacentHTML('beforeend', '<table class="u-legend"><tr class="u-series"><th><div class="u-marker"></div><div class="u-label">count</div></th></tr></table>')
     }
     setSize() {}
     destroy() {}
@@ -63,6 +65,7 @@ const dashboard = (overrides: Partial<Dashboard> = {}): Dashboard => ({
   ],
   createdAt: '2026-12-03T10:00:00Z',
   updatedAt: '2026-12-03T10:00:00Z',
+  version: 3,
   ...overrides,
 })
 
@@ -148,6 +151,57 @@ describe('Dashboard', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toMatchObject({ filter: 'select count(*) group by @Service', range: '24h' })
+  })
+
+  it.each([
+    ['chart', 'Errors over time', 'select count(*) group by time(5m)'],
+    ['table', 'By service', 'select count(*) group by @Service'],
+    ['value', 'Latency', 'select avg(Elapsed)'],
+  ])('opens the query in Events from a click on the %s, not only the title', async (_kind, title, query) => {
+    const actor = userEvent.setup()
+    stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })
+
+    const { router } = renderApp('/dashboards/7?range=24h')
+    const panel = await screen.findByRole('region', { name: title })
+    const body =
+      title === 'Errors over time'
+        ? await within(panel).findByRole('img', { name: `Chart: ${title}` })
+        : title === 'By service'
+          ? within(await within(panel).findByRole('table', { name: title })).getByText('api')
+          : await within(panel).findByText('1,234.568')
+    await actor.click(body)
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toMatchObject({ filter: query, range: '24h' })
+  })
+
+  it('stays put after a drag across the chart (zooming it), not a click', async () => {
+    const actor = userEvent.setup()
+    stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })
+
+    const { router } = renderApp('/dashboards/7')
+    const chart = await screen.findByRole('img', { name: 'Chart: Errors over time' })
+    await actor.pointer([
+      { keys: '[MouseLeft>]', target: chart, coords: { clientX: 10, clientY: 10 } },
+      { target: chart, coords: { clientX: 120, clientY: 10 } },
+      { keys: '[/MouseLeft]', target: chart, coords: { clientX: 120, clientY: 10 } },
+    ])
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(router.state.location.pathname).toBe('/dashboards/7')
+  })
+
+  it('stays put after a click on the chart legend, which toggles a series', async () => {
+    const actor = userEvent.setup()
+    stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })
+
+    const { router } = renderApp('/dashboards/7')
+    const chart = await screen.findByRole('img', { name: 'Chart: Errors over time' })
+    await waitFor(() => expect(within(chart).getByText('count')).toBeInTheDocument())
+    await actor.click(within(chart).getByText('count'))
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(router.state.location.pathname).toBe('/dashboards/7')
   })
 
   it('changes the shared time range in the URL and reruns every panel', async () => {
@@ -260,7 +314,38 @@ describe('Dashboard editing', () => {
         { title: 'Slowest', query: 'select max(Elapsed)', visualization: 'value', width: 12, height: 1 },
         { title: 'By service', query: 'select count(*) group by @Service', visualization: 'table', width: 4, height: 2 },
       ],
+      version: 3,
     })
+  })
+
+  it('refuses to overwrite someone else’s save: says so, keeps the draft, and stays on the version it started from', async () => {
+    const actor = userEvent.setup()
+    let saved = dashboard()
+    const fetchMock = stubApi('Editor', {
+      'GET /api/dashboards/7': () => Response.json(saved),
+      'PUT /api/dashboards/7': () =>
+        Response.json({ title: 'Someone else saved this dashboard since this edit started. Load their version, then edit again.' }, { status: 409 }),
+    })
+
+    renderApp('/dashboards/7')
+    await actor.click(await screen.findByRole('button', { name: 'Edit' }))
+    const form = screen.getByRole('form', { name: 'Edit Service health' })
+    // Someone else saves while this edit is open.
+    saved = dashboard({ title: 'Their title', version: 4 })
+    await actor.clear(within(form).getByLabelText('Dashboard title'))
+    await actor.type(within(form).getByLabelText('Dashboard title'), 'Mine')
+    await actor.click(within(form).getByRole('button', { name: 'Save' }))
+
+    expect(await within(form).findByText(/Someone else saved this dashboard since this edit started. Cancel to load their version/)).toBeInTheDocument()
+    expect(within(form).getByLabelText('Dashboard title')).toHaveValue('Mine')
+    // Their version is fetched for Cancel; saving again still says which version the edit started from.
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([u, init]) => String(u) === '/api/dashboards/7' && !init?.method)).toHaveLength(2))
+    await actor.click(within(form).getByRole('button', { name: 'Save' }))
+    const puts = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT')
+    expect(puts.map(([, init]) => (JSON.parse(String(init?.body)) as { version: number }).version)).toEqual([3, 3])
+
+    await actor.click(within(form).getByRole('button', { name: 'Cancel' }))
+    expect(await screen.findByRole('heading', { name: 'Their title' })).toBeInTheDocument()
   })
 
   it('shows field errors: a filter is not a panel query, and the server’s parse errors land on their panel', async () => {

@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.Configuration;
@@ -100,12 +101,131 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     }
 
     [Fact]
+    public async Task Migrate_refuses_a_target_whose_only_metadata_is_a_changed_seed_row()
+    {
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            server.CreateAuthenticatedClient();
+        }
+
+        SqliteConnection.ClearAllPools();
+        var connection = NewDatabase();
+
+        // A server that ran on the target saved a retention policy and nothing else: same row count as the seed.
+        await using (var target = Postgres(connection))
+        {
+            await target.Database.MigrateAsync(Ct);
+            var retention = await target.RetentionSettings.SingleAsync(Ct);
+            retention.EventsDays = 14;
+            await target.SaveChangesAsync(Ct);
+        }
+
+        var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", connection]);
+
+        Assert.Equal(1, code);
+        Assert.Contains("RetentionSettings", output);
+        Assert.Contains("--overwrite", output);
+        await using (var target = Postgres(connection))
+        {
+            Assert.Equal(14, (await target.RetentionSettings.SingleAsync(Ct)).EventsDays);
+        }
+
+        // An untouched seed row is not data: a freshly migrated target is still accepted.
+        var fresh = NewDatabase();
+        await using (var target = Postgres(fresh))
+        {
+            await target.Database.MigrateAsync(Ct);
+        }
+
+        (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", fresh]);
+        Assert.True(code == 0, output);
+    }
+
+    [Fact]
+    public async Task Migrate_names_values_too_long_for_postgres_and_changes_nothing()
+    {
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            server.CreateAuthenticatedClient();
+
+            // A user saved before user names were capped (SQLite doesn't enforce the column's length).
+            using var scope = server.Services.CreateScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+            Assert.True((await users.CreateAsync(new TellTailUser(new string('x', TellTailUser.MaxUserNameLength + 1)), TellTailFactory.AdminPassword)).Succeeded);
+        }
+
+        SqliteConnection.ClearAllPools();
+        var connection = NewDatabase();
+
+        var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", connection]);
+
+        Assert.Equal(1, code);
+        Assert.Contains("AspNetUsers.UserName value over 256 characters", output);
+        Assert.Contains("AspNetUsers.NormalizedUserName value over 256 characters", output);
+        await using var target = Postgres(connection);
+        Assert.False(await target.Database.CanConnectAsync(Ct));
+    }
+
+    [Fact]
     public async Task Migrate_refuses_a_data_folder_without_metadata()
     {
         var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", "Host=localhost;Database=x"]);
 
         Assert.Equal(1, code);
         Assert.Contains("No metadata database", output);
+    }
+
+    [Fact]
+    public async Task A_dashboard_saved_by_another_request_mid_save_is_a_conflict_on_postgres()
+    {
+        var connection = NewDatabase();
+        var race = new RaceOnSave("Dashboards");
+        await using var server = TellTailFactory.WithDataPath(
+            _dataPath, PostgresSettings(connection), services: services => services.ConfigureDbContext<PostgresMetadataDbContext>(o => o.AddInterceptors(race)));
+        var admin = server.CreateAuthenticatedClient();
+        var id = await CreateDashboard(admin, "Ops");
+        var version = (await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{id}", Ct)).GetProperty("version").GetInt32();
+        object Edit(string title) => new
+        {
+            title,
+            panels = new[] { new { title = "Errors", query = "select count(*)", visualization = "value", width = 3, height = 1 } },
+            version,
+        };
+
+        // Another request commits a save after this one read the dashboard (READ COMMITTED: nothing held it back).
+        race.Arm(connection, db => db.Dashboards.Where(d => d.Id == id)
+            .ExecuteUpdateAsync(set => set.SetProperty(d => d.Title, "Theirs").SetProperty(d => d.Version, d => d.Version + 1), Ct));
+        var response = await admin.PutAsJsonAsync($"/api/dashboards/{id}", Edit("Mine"), Ct);
+
+        Assert.Equal(1, race.Changed);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var saved = await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{id}", Ct);
+        Assert.Equal(("Theirs", version + 1), (saved.GetProperty("title").GetString(), saved.GetProperty("version").GetInt32()));
+        var audit = await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=dashboard.update", Ct);
+        Assert.Empty(audit.GetProperty("entries").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task An_alert_rule_whose_channel_is_deleted_mid_save_is_a_conflict_on_postgres()
+    {
+        var connection = NewDatabase();
+        var race = new RaceOnSave("AlertRuleChannels");
+        await using var server = TellTailFactory.WithDataPath(
+            _dataPath, PostgresSettings(connection), services: services => services.ConfigureDbContext<PostgresMetadataDbContext>(o => o.AddInterceptors(race)));
+        var admin = server.CreateAuthenticatedClient();
+        var channel = await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Hook", kind = "webhook", url = "https://example.com/hook" }, Ct);
+        var channelId = (await channel.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+
+        // The insert fails on the foreign key; the request's transaction must still answer the "which channel" query.
+        race.Arm(connection, db => db.NotificationChannels.Where(c => c.Id == channelId).ExecuteDeleteAsync(Ct));
+        var response = await admin.PostAsJsonAsync("/api/alerts", Alert(channelId), Ct);
+
+        Assert.Equal(1, race.Changed);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("A chosen channel no longer exists; reload and choose again.", problem.GetProperty("errors").GetProperty("channelIds")[0].GetString());
+        Assert.Empty((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/alerts", Alert(), Ct)).StatusCode);
     }
 
     [Fact]
@@ -320,6 +440,32 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     {
         var rows = await (type.HasSharedClrType ? db.Set<T>(type.Name) : db.Set<T>()).AsNoTracking().ToListAsync(Ct);
         return [.. rows.Select(r => JsonSerializer.Serialize(r, DumpOptions)).Order(StringComparer.Ordinal)];
+    }
+
+    /// <summary>Once armed, commits an action on its own connection just before the next save that touches <c>table</c>.</summary>
+    private sealed class RaceOnSave(string table) : SaveChangesInterceptor
+    {
+        private Func<PostgresMetadataDbContext, Task<int>>? _action;
+        private string? _connection;
+
+        /// <summary>Rows the action changed; -1 until it ran.</summary>
+        public int Changed { get; private set; } = -1;
+
+        public void Arm(string connection, Func<PostgresMetadataDbContext, Task<int>> action) => (_connection, _action) = (connection, action);
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (_action is { } action && eventData.Context!.ChangeTracker.Entries()
+                .Any(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted && e.Metadata.GetTableName() == table))
+            {
+                _action = null;
+                await using var other = Postgres(_connection!);
+                Changed = await action(other);
+            }
+
+            return result;
+        }
     }
 
     private sealed class UtcConverter : JsonConverter<DateTimeOffset>

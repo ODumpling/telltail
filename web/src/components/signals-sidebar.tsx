@@ -7,10 +7,12 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { authStateQuery, createSignal, deleteSignal, errorsFrom, signalsQuery, updateSignal, type Signal } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
+import { maxSelectedSignals } from '@/lib/signals'
 
 /**
  * Saved, shared filters beside the Events list. Checking several narrows the list to events matching all of them (and
- * the filter box). Editors create, edit and delete them; a new one starts from the current filter.
+ * the filter box), up to {@link maxSelectedSignals}. Editors create, edit and delete them; a new one starts from the
+ * current filter.
  */
 export function SignalsSidebar({
   className,
@@ -30,6 +32,7 @@ export function SignalsSidebar({
   const [editingState, setEditing] = useState<'new' | number | null>(null)
   // A signal deleted meanwhile (by someone else) is no longer being edited.
   const editing = typeof editingState === 'number' && signals && !signals.some((s) => s.id === editingState) ? null : editingState
+  const full = selected.length >= maxSelectedSignals
   const queryClient = useQueryClient()
   const remove = useMutation({
     mutationFn: (id: number) => deleteSignal(id),
@@ -48,6 +51,17 @@ export function SignalsSidebar({
           </Button>
         )}
       </div>
+      {selected.length > maxSelectedSignals ? (
+        <p role="alert" className="text-sm text-destructive">
+          {selected.length} signals are selected; at most {maxSelectedSignals} combine into one search. Clear some to search again.
+        </p>
+      ) : (
+        full && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {maxSelectedSignals} signals selected, the most one search combines. Clear one to choose another.
+          </p>
+        )
+      )}
       {editing === 'new' && (
         <SignalForm initial={{ title: '', filter: currentFilter }} onDone={() => setEditing(null)} />
       )}
@@ -71,6 +85,7 @@ export function SignalsSidebar({
                 key={signal.id}
                 signal={signal}
                 checked={selected.includes(signal.id)}
+                disabled={full && !selected.includes(signal.id)}
                 canEdit={canEdit && editing === null}
                 onToggle={() => onToggle(signal.id)}
                 onEdit={() => setEditing(signal.id)}
@@ -94,6 +109,7 @@ export function SignalsSidebar({
 function SignalItem({
   signal,
   checked,
+  disabled,
   canEdit,
   onToggle,
   onEdit,
@@ -101,6 +117,7 @@ function SignalItem({
 }: {
   signal: Signal
   checked: boolean
+  disabled: boolean
   canEdit: boolean
   onToggle: () => void
   onEdit: () => void
@@ -109,8 +126,12 @@ function SignalItem({
   const id = useId()
   return (
     <li className={`group flex items-center gap-1 rounded-md pr-1 hover:bg-muted/50 ${checked ? 'bg-muted' : ''}`}>
-      <label htmlFor={id} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 px-2 py-1.5 text-sm" title={signal.filter}>
-        <input id={id} type="checkbox" className="size-4 shrink-0 accent-primary" checked={checked} onChange={onToggle} />
+      <label
+        htmlFor={id}
+        className={`flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-sm ${disabled ? 'cursor-not-allowed text-muted-foreground' : 'cursor-pointer'}`}
+        title={signal.filter}
+      >
+        <input id={id} type="checkbox" className="size-4 shrink-0 accent-primary" checked={checked} disabled={disabled} onChange={onToggle} />
         <span className="truncate">{signal.title}</span>
       </label>
       {canEdit && (

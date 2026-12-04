@@ -19,6 +19,16 @@ public sealed class TargetNotEmptyException(IReadOnlyList<string> tables)
 }
 
 /// <summary>
+/// The source holds values longer than their PostgreSQL column (SQLite doesn't enforce lengths), e.g. a user name saved
+/// before user names were capped.
+/// </summary>
+public sealed class SourceValueTooLongException(IReadOnlyList<string> columns)
+    : Exception($"The metadata has values too long for PostgreSQL: {string.Join("; ", columns)}. Shorten them (for a user, delete and add them again with a shorter name), then run the migration again.")
+{
+    public IReadOnlyList<string> Columns { get; } = columns;
+}
+
+/// <summary>
 /// Copies the metadata store (SQLite) into PostgreSQL. Every table in the EF model is copied (enumerated from the
 /// model, so new entities are included without changes here), ids preserved, in one transaction on the target.
 /// </summary>
@@ -29,6 +39,9 @@ public static class MetadataMigrator
     private static readonly MethodInfo CopyTableMethod =
         typeof(MetadataMigrator).GetMethod(nameof(CopyTableAsync), BindingFlags.NonPublic | BindingFlags.Static)!;
 
+    private static readonly MethodInfo ChangedSeedMethod =
+        typeof(MetadataMigrator).GetMethod(nameof(DiffersFromSeedAsync), BindingFlags.NonPublic | BindingFlags.Static)!;
+
     /// <summary>
     /// Brings both databases to the current migration, then replaces the target's rows with the source's and moves the
     /// target's identity sequences past the copied ids. Refuses (<see cref="TargetNotEmptyException"/>) a target that
@@ -38,6 +51,7 @@ public static class MetadataMigrator
         MetadataDbContext source, PostgresMetadataDbContext target, bool overwrite, CancellationToken cancellationToken = default)
     {
         await source.Database.MigrateAsync(cancellationToken);
+        await CheckLengthsAsync(source, cancellationToken);
         await target.Database.MigrateAsync(cancellationToken);
 
         var types = CopyOrder(DesignModel(source));
@@ -128,7 +142,10 @@ public static class MetadataMigrator
         return count;
     }
 
-    /// <summary>Tables with more rows than the seed data the migrations put there.</summary>
+    /// <summary>
+    /// Tables with rows other than the seed data the migrations put there: more rows, or a seed row that was changed
+    /// (e.g. the retention policy saved by a server that already ran on this database).
+    /// </summary>
     private static async Task<IReadOnlyList<string>> TablesWithDataAsync(DbContext target, CancellationToken cancellationToken)
     {
         var used = new List<string>();
@@ -137,14 +154,63 @@ public static class MetadataMigrator
             var table = Delimit(target, type.GetTableName()!, type.GetSchema());
             var count = $"SELECT COUNT(*) AS \"Value\" FROM {table}";
             var rows = await target.Database.SqlQueryRaw<long>(count).SingleAsync(cancellationToken);
-            var seeded = type.GetDerivedTypesInclusive().Sum(t => t.GetSeedData().Count());
-            if (rows > seeded)
+            var seeds = type.GetDerivedTypesInclusive().SelectMany(t => t.GetSeedData()).ToList();
+            if (rows > seeds.Count
+                || (rows > 0 && await (Task<bool>)ChangedSeedMethod.MakeGenericMethod(type.ClrType).Invoke(null, [target, type, seeds, cancellationToken])!))
             {
                 used.Add(type.GetTableName()!);
             }
         }
 
         return used;
+    }
+
+    /// <summary>True if a row of <paramref name="type"/> isn't one of <paramref name="seeds"/> exactly (every seeded value, by the model's comparers).</summary>
+    private static async Task<bool> DiffersFromSeedAsync<T>(
+        DbContext target, IEntityType type, IReadOnlyList<IDictionary<string, object?>> seeds, CancellationToken cancellationToken)
+        where T : class
+    {
+        // Values are read through the runtime model (the design-time one has no getters).
+        var properties = target.Model.FindEntityType(type.Name)!.GetProperties().ToList();
+        var rows = type.HasSharedClrType ? target.Set<T>(type.Name) : target.Set<T>();
+        await foreach (var row in rows.AsNoTracking().AsAsyncEnumerable().WithCancellation(cancellationToken))
+        {
+            if (!seeds.Any(seed => properties.All(p =>
+                    !seed.TryGetValue(p.Name, out var value) || p.GetValueComparer().Equals(p.GetGetter().GetClrValue(row), value))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Refuses (<see cref="SourceValueTooLongException"/>) source text longer than its column's maximum length.</summary>
+    private static async Task CheckLengthsAsync(DbContext source, CancellationToken cancellationToken)
+    {
+        var tooLong = new List<string>();
+        foreach (var type in Tables(DesignModel(source)))
+        {
+            var table = StoreObjectIdentifier.Table(type.GetTableName()!, type.GetSchema());
+            var limited = type.GetDerivedTypesInclusive().SelectMany(t => t.GetDeclaredProperties())
+                .Where(p => p.ClrType == typeof(string) && p.GetMaxLength() is not null && p.GetColumnName(table) is not null);
+            foreach (var property in limited)
+            {
+                var column = property.GetColumnName(table)!;
+                var max = property.GetMaxLength()!.Value;
+                var count = $"SELECT COUNT(*) AS \"Value\" FROM {Delimit(source, table.Name, table.Schema)} WHERE length({Delimit(source, column)}) > {max}";
+                var rows = await source.Database.SqlQueryRaw<long>(count).SingleAsync(cancellationToken);
+                if (rows > 0)
+                {
+                    tooLong.Add($"{rows} {table.Name}.{column} value{(rows == 1 ? "" : "s")} over {max} characters");
+                }
+            }
+        }
+
+        if (tooLong.Count > 0)
+        {
+            throw new SourceValueTooLongException(tooLong);
+        }
     }
 
     /// <summary>Explicit ids don't advance identity sequences; move each one past the largest copied id.</summary>

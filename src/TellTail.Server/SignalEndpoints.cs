@@ -1,4 +1,5 @@
 using System.Globalization;
+using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Signals;
 
@@ -26,8 +27,11 @@ public static class SignalEndpoints
     private static async Task<IResult> Get(int id, SignalService signals, CancellationToken cancellationToken) =>
         await signals.GetAsync(id, cancellationToken) is { } signal ? TypedResults.Ok(ToDto(signal)) : TypedResults.NotFound();
 
-    private static async Task<IResult> Create(SignalInput request, SignalService signals, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Create(
+        SignalInput request, SignalService signals, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var (signal, errors) = await signals.CreateAsync(request, cancellationToken);
         if (errors is not null)
         {
@@ -35,14 +39,16 @@ public static class SignalEndpoints
         }
 
         await audit.RecordAsync(AuditActions.SignalCreate, Target(signal!), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created($"/api/signals/{signal!.Id}", ToDto(signal));
     }
 
     private static async Task<IResult> Update(
-        int id, SignalInput request, SignalService signals, IAuditLog audit, CancellationToken cancellationToken)
+        int id, SignalInput request, SignalService signals, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
-        var before = await signals.GetAsync(id, cancellationToken);
-        var (signal, errors) = await signals.UpdateAsync(id, request, cancellationToken);
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var (before, signal, errors) = await signals.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
@@ -54,11 +60,14 @@ public static class SignalEndpoints
         }
 
         await audit.RecordAsync(AuditActions.SignalUpdate, Target(signal), Changes(before, signal), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(signal));
     }
 
-    private static async Task<IResult> Delete(int id, SignalService signals, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(int id, SignalService signals, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var signal = await signals.GetAsync(id, cancellationToken);
         if (signal is null || !await signals.DeleteAsync(id, cancellationToken))
         {
@@ -66,6 +75,7 @@ public static class SignalEndpoints
         }
 
         await audit.RecordAsync(AuditActions.SignalDelete, Target(signal), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
 

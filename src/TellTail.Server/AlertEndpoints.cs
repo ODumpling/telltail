@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using TellTail.Alerts;
+using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
 
@@ -56,8 +57,11 @@ public static class AlertEndpoints
         return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, cancellationToken)).Select(e => ToDto(e, editor)));
     }
 
-    private static async Task<IResult> Create(AlertRuleInput request, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Create(
+        AlertRuleInput request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var (rule, errors) = await rules.CreateAsync(request, cancellationToken);
         if (errors is not null)
         {
@@ -65,14 +69,16 @@ public static class AlertEndpoints
         }
 
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule!), $"Query: {rule!.Query}", cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true));
     }
 
     private static async Task<IResult> Update(
-        int id, AlertRuleInput request, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
+        int id, AlertRuleInput request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
-        var before = await rules.GetAsync(id, cancellationToken);
-        var (rule, errors) = await rules.UpdateAsync(id, request, cancellationToken);
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var (before, rule, errors) = await rules.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
@@ -84,22 +90,29 @@ public static class AlertEndpoints
         }
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(rule, editor: true));
     }
 
-    private static async Task<IResult> Mute(int id, MuteRequest request, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Mute(
+        int id, MuteRequest request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await rules.SetMutedAsync(id, request.Muted, cancellationToken) is not { } rule)
         {
             return TypedResults.NotFound();
         }
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(rule, editor: true));
     }
 
-    private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var rule = await rules.GetAsync(id, cancellationToken);
         if (rule is null || !await rules.DeleteAsync(id, cancellationToken))
         {
@@ -107,6 +120,7 @@ public static class AlertEndpoints
         }
 
         await audit.RecordAsync(AuditActions.AlertDelete, Target(rule), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
 

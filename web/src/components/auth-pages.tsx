@@ -171,6 +171,8 @@ function CredentialsForm({
         <Input
           id={`${id}-user`}
           autoComplete="username"
+          // New accounts only: an existing longer name must still sign in.
+          maxLength={confirmPassword ? 256 : undefined}
           autoFocus={autoFocus}
           required
           value={userName}

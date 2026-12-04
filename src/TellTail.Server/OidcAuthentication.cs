@@ -320,11 +320,12 @@ public static class OidcAuthentication
             return ok ? user : null;
         }
 
-        /// <summary>Keeps only characters Identity accepts in user names.</summary>
+        /// <summary>Keeps only characters Identity accepts in user names, short enough to take a <c>-N</c> suffix.</summary>
         private string UserNameFrom(string value)
         {
             var allowed = users.Options.User.AllowedUserNameCharacters;
             var name = new string([.. value.Trim().Where(c => string.IsNullOrEmpty(allowed) || allowed.Contains(c))]);
+            name = name[..Math.Min(name.Length, TellTailUser.MaxUserNameLength - 12)];
             return name.Length > 0 ? name : "user";
         }
 

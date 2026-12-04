@@ -15,6 +15,9 @@ export function formatSignalIds(ids: number[]): string | undefined {
   return valid.length > 0 ? valid.join(',') : undefined
 }
 
+/** At most this many signals combine into one search (`SignalService.MaxSelected` on the server). */
+export const maxSelectedSignals = 50
+
 export const signalIds = (param: string | undefined): number[] => (param ? param.split(',').map(Number) : [])
 
 /** `ids` with `id` added, or removed if it was there. */

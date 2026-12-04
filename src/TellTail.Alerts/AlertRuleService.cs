@@ -66,28 +66,44 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     }
 
     /// <summary>
-    /// Replaces the rule's settings (its state is kept; it is evaluated again on the next scheduler pass).
-    /// (null, null) if it doesn't exist.
+    /// Replaces the rule's settings (its state is kept; it is evaluated again on the next scheduler pass). Also returns
+    /// the rule as read for this update (for the audit entry). All null if it doesn't exist.
     /// </summary>
-    public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(int id, AlertRuleInput input, CancellationToken cancellationToken = default)
+    public async Task<(AlertRule? Before, AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(
+        int id, AlertRuleInput input, CancellationToken cancellationToken = default)
     {
         var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
         if (rule is null)
         {
-            return (null, null);
+            return (null, null, null);
         }
 
+        // As read for this update, for the audit entry: its settings and channels (ApplyAsync changes the list in place).
+        var before = new AlertRule
+        {
+            Id = rule.Id,
+            Title = rule.Title,
+            Query = rule.Query,
+            Operator = rule.Operator,
+            Threshold = rule.Threshold,
+            Window = rule.Window,
+            Interval = rule.Interval,
+            SuppressFor = rule.SuppressFor,
+            Muted = rule.Muted,
+            Channels = [.. rule.Channels],
+        };
         if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
         {
-            return (null, errors);
+            return (null, null, errors);
         }
 
         // A new channel gets a link of its own that hasn't seen the current firing: the scheduler sends it just to
         // that channel. The others keep their state.
         rule.UpdatedAt = time.GetUtcNow();
         rule.LastEvaluatedAt = null;
-        return await SaveAsync(rule, cancellationToken);
+        var (saved, saveErrors) = await SaveAsync(rule, cancellationToken);
+        return saveErrors is null ? (before, saved, null) : (null, null, saveErrors);
     }
 
     /// <summary>

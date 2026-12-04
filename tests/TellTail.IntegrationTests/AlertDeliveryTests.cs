@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
@@ -300,7 +301,7 @@ public sealed class AlertDeliveryTests
         var doomed = await AlertTests.CreateChannel(client, "Doomed", "webhook", "https://hooks.example.com/doomed");
         var id = method == "PUT" ? await CreateRule(client, kept) : 0;
 
-        race.Arm(SqliteMetadataDbContext.ConnectionString(server.DataPath), db => db.NotificationChannels.Where(c => c.Id == doomed).ExecuteDeleteAsync(Ct));
+        race.Arm(db => db.NotificationChannels.Where(c => c.Id == doomed).ExecuteDeleteAsync(Ct));
         var rule = new { title = "Errors", query = "", @operator = ">", threshold = 1, window = "1m", interval = "10s", suppressFor = "0s", channelIds = new[] { kept, doomed } };
         var response = method == "PUT" ? await client.PutAsJsonAsync($"/api/alerts/{id}", rule, Ct) : await client.PostAsJsonAsync("/api/alerts", rule, Ct);
 
@@ -327,7 +328,7 @@ public sealed class AlertDeliveryTests
         var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
 
         // The channel's receiver changes (bumping its links' revision) just before the rule drops it.
-        race.Arm(SqliteMetadataDbContext.ConnectionString(server.DataPath), db => db.Set<AlertRuleChannel>()
+        race.Arm(db => db.Set<AlertRuleChannel>()
             .Where(l => l.ChannelId == moved).ExecuteUpdateAsync(set => set.SetProperty(l => l.Revision, l => l.Revision + 1), Ct));
         var response = await client.PutAsJsonAsync(
             $"/api/alerts/{id}",
@@ -413,28 +414,33 @@ public sealed class AlertDeliveryTests
     }
 
     /// <summary>
-    /// Once armed, runs an action on a separate connection just before the next save that adds or removes a rule ↔
-    /// channel link (as if another request committed in between).
+    /// Once armed, runs an action just before the next save that adds or removes a rule ↔ channel link, as if another
+    /// request committed in between. The save runs in the request's write transaction (on SQLite it holds the write
+    /// lock, so a second connection would only wait for it; on PostgreSQL another request can commit meanwhile), so the
+    /// action runs inside that transaction: the save then meets the change exactly as it would meet a concurrent commit.
     /// </summary>
     private sealed class RaceOnSave : SaveChangesInterceptor
     {
         private Func<SqliteMetadataDbContext, Task<int>>? _action;
-        private string? _connectionString;
 
         /// <summary>Rows the action changed; -1 until it ran.</summary>
         public int Changed { get; private set; } = -1;
 
-        public void Arm(string connectionString, Func<SqliteMetadataDbContext, Task<int>> action) => (_connectionString, _action) = (connectionString, action);
+        public void Arm(Func<SqliteMetadataDbContext, Task<int>> action) => _action = action;
 
         public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            if (_action is { } action && eventData.Context!.ChangeTracker.Entries()
+            var context = eventData.Context!;
+            if (_action is { } action && context.ChangeTracker.Entries()
                 .Any(e => e.State is EntityState.Added or EntityState.Deleted && e.Metadata.GetTableName() == "AlertRuleChannels"))
             {
                 _action = null;
-                var options = new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(_connectionString).Options;
+                var transaction = context.Database.CurrentTransaction?.GetDbTransaction()
+                    ?? throw new InvalidOperationException("Expected the save to run in the request's transaction.");
+                var options = new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(context.Database.GetDbConnection()).Options;
                 await using var other = new SqliteMetadataDbContext(options);
+                await other.Database.UseTransactionAsync(transaction, cancellationToken);
                 Changed = await action(other);
             }
 

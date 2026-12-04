@@ -42,24 +42,28 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         return (signal, null);
     }
 
-    /// <summary>The updated signal, or the field errors; (null, null) if it doesn't exist.</summary>
-    public async Task<(Signal? Signal, Dictionary<string, string[]>? Errors)> UpdateAsync(
+    /// <summary>
+    /// The signal as read for this update (for the audit entry) and as saved, or the field errors; all null if it
+    /// doesn't exist.
+    /// </summary>
+    public async Task<(Signal? Before, Signal? Signal, Dictionary<string, string[]>? Errors)> UpdateAsync(
         int id, SignalInput input, CancellationToken cancellationToken = default)
     {
         var signal = await db.Signals.SingleOrDefaultAsync(s => s.Id == id, cancellationToken);
         if (signal is null)
         {
-            return (null, null);
+            return (null, null, null);
         }
 
+        var before = new Signal { Id = signal.Id, Title = signal.Title, Filter = signal.Filter, CreatedAt = signal.CreatedAt, UpdatedAt = signal.UpdatedAt };
         if (Apply(input, signal) is { } errors)
         {
-            return (null, errors);
+            return (null, null, errors);
         }
 
         signal.UpdatedAt = time.GetUtcNow();
         await db.SaveChangesAsync(cancellationToken);
-        return (signal, null);
+        return (before, signal, null);
     }
 
     /// <summary>False if it doesn't exist.</summary>

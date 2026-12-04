@@ -103,6 +103,32 @@ describe('Signals sidebar', () => {
     expect(router.state.location.href).toBe('/events?signals=4%2C11')
   })
 
+  it('stops at 50 signals: the rest can’t be checked, and the sidebar says why', async () => {
+    const many = Array.from({ length: 52 }, (_, i) => signal(i + 1, `Signal ${i + 1}`, `n = ${i + 1}`))
+    stubApi({ signals: many })
+    const user = userEvent.setup()
+    renderApp(`/events?signals=${many.slice(0, 49).map((s) => s.id).join(',')}`)
+
+    expect(await screen.findByRole('checkbox', { name: 'Signal 51' })).toBeEnabled()
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('checkbox', { name: 'Signal 50' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('50 signals selected, the most one search combines.')
+    expect(screen.getByRole('checkbox', { name: 'Signal 51' })).toBeDisabled()
+    expect(screen.getByRole('checkbox', { name: 'Signal 50' })).toBeEnabled()
+    await user.click(screen.getByRole('checkbox', { name: 'Signal 1' }))
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Signal 51' })).toBeEnabled())
+  })
+
+  it('warns in the sidebar when the URL selects more than 50 signals', async () => {
+    const many = Array.from({ length: 52 }, (_, i) => signal(i + 1, `Signal ${i + 1}`, `n = ${i + 1}`))
+    stubApi({ signals: many })
+    renderApp(`/events?signals=${many.map((s) => s.id).join(',')}`)
+
+    const sidebar = await screen.findByRole('complementary', { name: 'Signals' })
+    expect(await within(sidebar).findByRole('alert')).toHaveTextContent('52 signals are selected; at most 50 combine into one search.')
+  })
+
   it('sends the selected signals with a select query', async () => {
     const fetchMock = stubApi({ signals: [signal(4, 'Api', "@Service = 'api'")] })
     renderApp(`/events?signals=4&filter=${encodeURIComponent('select count(*)')}`)

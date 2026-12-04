@@ -42,6 +42,17 @@ public static class UserEndpoints
             return (null, ValidationProblem(IdentityResult.Failed(new IdentityError { Code = "InvalidUserName", Description = "A user name is required." })));
         }
 
+        // The column's length, which PostgreSQL enforces and SQLite doesn't. Checked here, for new users only: an existing
+        // longer name (saved before this check) must still sign in and be managed.
+        if (user.UserName.Length > TellTailUser.MaxUserNameLength)
+        {
+            return (null, ValidationProblem(IdentityResult.Failed(new IdentityError
+            {
+                Code = "InvalidUserNameLength",
+                Description = $"Use a user name of at most {TellTailUser.MaxUserNameLength} characters.",
+            })));
+        }
+
         var created = await users.CreateAsync(user, password ?? "");
         if (created.Succeeded)
         {

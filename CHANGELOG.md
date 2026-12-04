@@ -24,10 +24,17 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 - Retention skips its passes while a cutover to ClickHouse runs, and runs one pass at a time across nodes in scaled mode, manual runs included.
 - The last retention run and `POST /api/retention/run` count deleted spans apart from events (`spansDeleted`); a skipped pass is marked `paused`.
 - Settings › Storage and `GET /api/storage` show span segments and hot spans apart from events (`spans`).
+- Saving a dashboard that someone else saved since you started editing it is refused (`409`) instead of overwriting their changes. Dashboards carry a `version`; API clients can send it back with `PUT /api/dashboards/{id}` to get the same check.
+- Clicking a dashboard panel's chart, table or value opens its query in Events, like its title.
+- The Signals sidebar stops at 50 selected signals, the most one search combines, and says so.
+- New user names are limited to 256 characters (the column's length; SQLite didn't enforce it). Existing longer names keep working, and `migrate metadata` names them instead of failing partway.
 
 ### Fixed
 
 - Trace durations no longer overflow for spans after the year 2262.
+- A dashboard, alert rule, signal or notification channel change and its audit log entry are saved together: a change is never saved without its entry.
+- The event histogram draws at most 120 bars, also for a time range that doesn't start on a bar boundary.
+- `migrate metadata` refuses a PostgreSQL target whose only metadata is a changed setting (such as a retention policy) unless `--overwrite` is passed.
 - ClickHouse TTL merges that a crash left stopped during a retention change are restarted by the next retention pass.
 - A ClickHouse query cut off by the connection string's own `Timeout` is now killed on the server too.
 - Sealing with bloom sidecars is about twice as fast.

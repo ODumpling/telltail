@@ -116,6 +116,9 @@ const counts = (rows: unknown[][]): AggregateResult => ({
 
 describe('Event histogram', () => {
   it('counts the list’s filter over the exact bounds the list searched, stacked by level', async () => {
+    // An hour ending on a bucket boundary: 120 bars of 30s.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
     // The server's bucket starts are aligned to the bucket width.
     const bucket = (from?: string) => new Date(Math.floor(Date.parse(from!) / 30_000) * 30_000).toISOString()
     const { queries, searches } = stubApi(({ from }) =>
@@ -130,7 +133,7 @@ describe('Event histogram', () => {
 
     renderApp(`/events?range=1h&filter=${encodeURIComponent("@Level = 'Error' or 'x'")}`)
 
-    expect(await screen.findByText(/6 events, 30s per bar/)).toBeInTheDocument()
+    expect(await screen.findByText(/6 events, 30s per bar/, undefined, { timeout: 5000 })).toBeInTheDocument()
     expect(queries).toHaveLength(1)
     expect(queries[0].query).toBe("select count(*) where (@Level = 'Error' or 'x') group by time(30s), @Level")
     expect(queries[0].from).toBe(searches[0].get('from'))
@@ -143,6 +146,17 @@ describe('Event histogram', () => {
     expect(plots[0].data.slice(1).map((values) => values[first])).toEqual([6, 5, 3])
     expect(series.map((s) => s.value!(null, null, 0, first))).toEqual(['1', '2', '3'])
     expect(screen.getByRole('img', { name: /Information 3, Warning 2, Error 1/ })).toBeInTheDocument()
+  })
+
+  it('widens the bars rather than draw more than 120 across an hour that starts mid-bucket', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:15Z'))
+    const { queries } = stubApi(() => Response.json(counts([])))
+
+    renderApp('/events?range=1h')
+
+    await waitFor(() => expect(queries).toHaveLength(1))
+    expect(queries[0].query).toBe('select count(*) group by time(1m), @Level')
   })
 
   it('narrows by the selected signals, like the list', async () => {
@@ -193,6 +207,42 @@ describe('Event histogram', () => {
       ['select count(*) group by time(1d)', undefined, undefined],
       ['select count(*) group by time(30m), @Level', undefined, undefined],
     ])
+  })
+
+  it('re-sizes the buckets once when data outside the expected range would draw more than 120 bars', async () => {
+    // The day pass is cut short (so the end is now), and the count finds an event dated days ahead.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T12:00:00Z'))
+    const { queries } = stubApi(({ query }) =>
+      query.includes('time(1d)')
+        ? Response.json({ columns: [], rows: [['2026-12-03T00:00:00Z', 4]], truncated: true })
+        : Response.json(counts([['2026-12-03T06:00:00Z', 'Debug', 3], ['2026-12-10T00:00:00Z', 'Debug', 1]])),
+    )
+
+    renderApp('/events')
+
+    expect(await screen.findByText(/4 events, 2h per bar/)).toBeInTheDocument()
+    expect(queries.map((q) => q.query)).toEqual([
+      'select count(*) group by time(1d)',
+      'select count(*) group by time(10m), @Level',
+      'select count(*) group by time(2h), @Level',
+    ])
+  })
+
+  it('sizes the bars to far-off data before drawing any (an event dated decades ahead)', async () => {
+    // A minute's 1s bars, drawn out to 2076, would be over a billion of them.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    const { queries } = stubApi(({ query }) =>
+      query.includes('time(1s)')
+        ? Response.json(counts([['2026-12-03T10:00:30Z', 'Debug', 2], ['2076-01-01T00:00:00Z', 'Debug', 1]]))
+        : Response.json(counts([['2026-01-01T00:00:00Z', 'Debug', 2], ['2076-01-01T00:00:00Z', 'Debug', 1]])),
+    )
+
+    renderApp('/events?from=2026-12-03T10%3A00%3A00.000Z&to=2026-12-03T10%3A01%3A00.000Z')
+
+    expect(await screen.findByText(/3 events, 180d per bar/, {}, { timeout: 5000 })).toBeInTheDocument()
+    expect(queries.map((q) => q.query)).toEqual(['select count(*) group by time(1s), @Level', 'select count(*) group by time(180d), @Level'])
   })
 
   it('says so instead of showing a partial count when the server cut the rows short', async () => {

@@ -139,6 +139,33 @@ public sealed class RoleTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_user_with_a_name_over_the_new_cap_still_signs_in_and_is_managed()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+
+        // Saved before the cap (SQLite doesn't enforce the column's length).
+        var longName = new string('x', TellTailUser.MaxUserNameLength + 1);
+        string id;
+        using (var scope = _server.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+            var user = new TellTailUser(longName);
+            Assert.True((await users.CreateAsync(user, Password)).Succeeded);
+            Assert.True((await users.AddToRoleAsync(user, Role.Viewer)).Succeeded);
+            id = user.Id;
+        }
+
+        // A failed attempt (saves the failure count), then the right password.
+        var browser = _server.CreateClient();
+        browser.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await browser.PostAsJsonAsync("/api/auth/login", new { userName = longName, password = "wrong password!!" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await browser.PostAsJsonAsync("/api/auth/login", new { userName = longName, password = Password }, Ct)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await admin.PatchAsJsonAsync($"/api/users/{id}", new { disabled = true }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.DeleteAsync($"/api/users/{id}", Ct)).StatusCode);
+    }
+
+    [Fact]
     public async Task Admin_creates_lists_and_validates_users()
     {
         var admin = _server.CreateAuthenticatedClient();
@@ -152,10 +179,15 @@ public sealed class RoleTests : IAsyncDisposable
         await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = "carol", password = "short", role = "Viewer" }, Ct), "password");
         await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = "carol", password = Password, role = "Owner" }, Ct), "role");
         await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = "", password = Password, role = "Viewer" }, Ct), "userName");
+        // The user name column holds 256 characters; PostgreSQL enforces it, SQLite wouldn't.
+        await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = new string('c', 257), password = Password, role = "Viewer" }, Ct), "userName");
+        Assert.Equal(
+            HttpStatusCode.Created,
+            (await admin.PostAsJsonAsync("/api/users", new { userName = new string('d', 256), password = Password, role = "Viewer" }, Ct)).StatusCode);
         await AssertValidationError(admin.PatchAsJsonAsync($"/api/users/{bob.Id}", new { role = "Owner" }, Ct), "role");
 
         var users = (await admin.GetFromJsonAsync<List<UserSummary>>("/api/users", Ct))!;
-        Assert.Equal([("admin", "Admin"), ("bob", "Editor")], users.Select(u => (u.UserName, u.Role)));
+        Assert.Equal([("admin", "Admin"), ("bob", "Editor"), (new string('d', 256), "Viewer")], users.Select(u => (u.UserName, u.Role)));
     }
 
     [Fact]
