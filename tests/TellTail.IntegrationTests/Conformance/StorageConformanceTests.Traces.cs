@@ -125,6 +125,11 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("@TraceId = '0af7651916cd43dd8448eb211c80319c'", "fast")]
     [InlineData("@SpanId = '0000000000000002' and @Timestamp > '2026-12-03T12:00:00Z'", "slow")]
     [InlineData("not has(@Environment) and @Duration < 3", "fast")]
+    [InlineData("@Duration * 1000 > 50000", "slow")]
+    [InlineData("@Duration % 50 = 0 and @Duration / 2 = 50", "slow")]
+    [InlineData("@Resource.host != @Service and @Duration < 10", "fast")]
+    [InlineData("if @Kind = 'client' then @Duration else 0 > 50", "slow")]
+    [InlineData("@Duration - 2 = 0 and `http.route` = '/health'", "fast")]
     public async Task Trace_filters_match_traces_with_any_matching_span(string filter, string expected)
     {
         var data = await Backend.DatasetAsync("trace-filters",

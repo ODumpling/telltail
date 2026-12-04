@@ -130,7 +130,7 @@ const isOperand = (type: TokenType | null) =>
 
 /**
  * Whether `if` at `pos` (just after it) starts a conditional rather than naming an attribute, as the server's parser
- * decides: the next token has to start its condition (`if = 1`, `if in [1]` and `if - 1` are the attribute `if`).
+ * decides: the next token has to start its condition (`if = 1` and `if in [1]` are the attribute `if`).
  */
 function startsCondition(text: string, pos: number): boolean {
   let i = pos
@@ -140,6 +140,7 @@ function startsCondition(text: string, pos: number): boolean {
   const word = text.slice(i, end).toLowerCase()
   if (type === 'keyword') return word === 'not' && !/^\s*in(?![\p{L}\p{N}_.])/iu.test(text.slice(end))
   if (type === 'name') return !textOperators.has(word) && !['in', 'then', 'else'].includes(word)
+  if (type === 'operator') return text[i] === '-'
   return type === 'open' ? text[i] === '(' : type === 'builtin' || type === 'string' || type === 'number' || type === 'atom'
 }
 
@@ -306,7 +307,9 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     const valueSlot =
       prev && subject && (subject.type === 'name' || subject.type === 'builtin') &&
       ((prev.type === 'operator' && comparison.has(prev.text)) || (prev.type === 'name' && textOperators.has(prev.text.toLowerCase())))
-    if (valueSlot) {
+    // A name after a comparison operator is the other property (a = b): property completion below.
+    const otherProperty = typing && (typing.type === 'name' || typing.type === 'builtin') && prev?.type === 'operator'
+    if (valueSlot && !otherProperty) {
       if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
       // A regular expression isn't a value; stored values would need escaping to work as one.
       if (prev.text.toLowerCase() === 'matches') return null
@@ -319,10 +322,9 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     if (typing?.type === 'string' || typing?.type === 'number') return null
 
     // After an operand: operators and joins.
-    const keywords = conditionalKeywords(text, before).keywords
+    const { keywords, pending } = conditionalKeywords(text, before)
     if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by)$/i.test(prev.text)) && !keywords.has(before.length - 1)) {
       const property = prev.type === 'name' || prev.type === 'builtin'
-      const pending = conditionalKeywords(text, before).pending
       const options: Completion[] = [
         ...(property ? [...textOperators, 'in', 'not in'].map((label) => ({ label, type: 'keyword' })) : []),
         ...['and', 'or'].map((label) => ({ label, type: 'keyword' })),

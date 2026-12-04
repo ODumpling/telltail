@@ -105,6 +105,18 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task Infinite_and_missing_results_group_and_count_as_null()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, """[{ "message": "a", "n": 1e300 }, { "message": "b", "n": -1e300 }, { "message": "c" }, { "message": "d", "n": 2 }]""");
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*), count(n * 1e300 / 1e300), count(distinct n * 1e300 / 1e300) group by n * 1e300 / 1e300" }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("[[null,3,0,0],[2,1,1,1]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+    }
+
+    [Fact]
     public async Task Interpolates_percentiles_between_values()
     {
         var result = await QueryAsync(new { query = "select percentile(Elapsed, 25), percentile(Elapsed, 90), percentile(Elapsed, 0)" });

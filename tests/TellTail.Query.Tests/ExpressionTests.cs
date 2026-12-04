@@ -32,9 +32,11 @@ public sealed class ExpressionTests
     [InlineData("if not a = 1 then 1 else 0 = b", "((if (not (a = 1)) then 1 else 0) = b)")]
     [InlineData("if (a = 1 or b = 2) then x else null > 3", "((if ((a = 1) or (b = 2)) then x else null) > 3)")]
     [InlineData("if a = 1 then if b = 2 then 1 else 2 else 3 = c", "((if (a = 1) then (if (b = 2) then 1 else 2) else 3) = c)")]
-    [InlineData("if = 1", "(if = 1)")]
-    [InlineData("if in [1]", "(if in [1])")]
-    [InlineData("if - 1 = 0", "((if - 1) = 0)")]
+    [InlineData("if = 1", "(`if` = 1)")]
+    [InlineData("if in [1]", "(`if` in [1])")]
+    [InlineData("`if` - 1 = 0", "((`if` - 1) = 0)")]
+    [InlineData("if -a > 1 then 1 else 0 = b", "((if ((-a) > 1) then 1 else 0) = b)")]
+    [InlineData("if -1 < a then 1 else 0 = b", "((if (a > -1) then 1 else 0) = b)")]
     [InlineData("then = 1 and else = 2", "((then = 1) and (else = 2))")]
     [InlineData("if a = 1 then true else false = Flag", "((if (a = 1) then true else false) = Flag)")]
     public void Parses_expressions(string tql, string expected) => Assert.Equal(expected, TqlParser.Parse(tql).ToString());
@@ -54,6 +56,7 @@ public sealed class ExpressionTests
     [InlineData("a + 1 = true", "Booleans can only be compared", 0, 12)]
     [InlineData("@Service > 1 + 1", "@Service is text and 1 + 1 is a number", 0, 16)]
     [InlineData("@Level > Other", "@Level > compares severity", 7, 1)]
+    [InlineData("if a = 1 then @Level else 'x' > b", "@Level > compares severity", 30, 1)]
     [InlineData("a + 1 > null", "null can only be compared with = or !=", 6, 1)]
     [InlineData("1 + 1 = 2", "", -1, 0)] // constants are allowed
     [InlineData("if a = 1 then 'x' else 2 = b", "different types (text and a number)", 14, 10)]
@@ -92,8 +95,12 @@ public sealed class ExpressionTests
     [InlineData("select count(*) group by Bytes / 1024, if Code >= 500 then 'error' else 'ok'", "select count(*) group by Bytes / 1024, if (Code >= 500) then 'error' else 'ok'")]
     [InlineData("select count(*) where a + 1 > b group by (a)", "select count(*) where ((a + 1) > b) group by a")]
     [InlineData("select sum((a))", "select sum(a)")]
-    public void Parses_expressions_in_aggregates_and_group_by(string tql, string canonical) =>
+    [InlineData("select count(`distinct` + 1), count(distinct `distinct` * 2)", "select count(`distinct` + 1), count(distinct distinct * 2)")]
+    public void Parses_expressions_in_aggregates_and_group_by(string tql, string canonical)
+    {
         Assert.Equal(canonical, TqlParser.ParseAggregate(tql).ToString());
+        Assert.Equal(canonical, TqlParser.ParseAggregate(canonical).ToString());
+    }
 
     [Fact]
     public void Expression_columns_are_typed_and_named_by_their_text()
@@ -112,7 +119,7 @@ public sealed class ExpressionTests
     [Theory]
     [InlineData("select sum(1)", "sum() takes a property or an expression such as Bytes / 1024, not a value", 11, 1)]
     [InlineData("select sum((a > 1))", "not a condition", 12, 5)]
-    [InlineData("select sum(a > 1)", "Expected ')' to close sum(", 13, 1)]
+    [InlineData("select sum(a > 1)", "Expected ')' to close sum(; to aggregate a condition, use if ... then 1 else 0.", 13, 1)]
     [InlineData("select sum(if a = 1 then 'x' else 'y')", "sum() works on numbers", 11, 26)]
     [InlineData("select sum(@EventType + 1)", "", -1, 0)]
     [InlineData("select count(if a = 1 then x else y)", "Can't tell whether this if gives", 13, 22)]
@@ -174,16 +181,24 @@ public sealed class ExpressionTests
 
     private static string NaN(string x) => $"list_filter([{x}], lambda v: NOT isnan(v))[1]";
 
+    private static string Rem(string l, string r) => $"list_transform([[{l}, {r}]], lambda p: p[1] - p[2] * trunc(p[1] / p[2]))[1]";
+
+    private static string Fin(string x) => $"list_filter([{x}], lambda v: isfinite(v))[1]";
+
     private static string NonZero(string x) => $"list_filter([{x}], lambda v: v <> 0)[1]";
 
     public static TheoryData<string, string, object[]> DuckDb => new()
     {
-        { "Bytes / 1024 > 10", $"coalesce({NaN($"({N(0)} / {D(1)})")} > {D(2)}, false)", ["/Bytes", 1024.0, 10.0] },
+        { "Bytes / 1024 > 10", $"coalesce(({N(0)} / {D(1)}) > {D(2)}, false)", ["/Bytes", 1024.0, 10.0] },
         { "a / b = 1", $"coalesce({NaN($"({N(0)} / {NonZero(N(1))})")} = {D(2)}, false)", ["/a", "/b", 1.0] },
-        { "a % 0 = 1", $"coalesce({NaN($"({N(0)} % {NonZero(D(1))})")} = {D(2)}, false)", ["/a", 0.0, 1.0] },
+        { "a % 0 = 1", $"coalesce({NaN(Rem(N(0), D(1)))} = {D(2)}, false)", ["/a", 0.0, 1.0] },
+        { "@EventType % 2 = 1", $"coalesce({Rem("CAST(template_hash AS DOUBLE)", D(0))} = {D(1)}, false)", [2.0, 1.0] },
+        { "a * 2 > 1", $"coalesce(({N(0)} * {D(1)}) > {D(2)}, false)", ["/a", 2.0, 1.0] },
+        { "a * 0 > 1", $"coalesce({NaN($"({N(0)} * {D(1)})")} > {D(2)}, false)", ["/a", 0.0, 1.0] },
+        { "a - b > 1", $"coalesce({NaN($"({N(0)} - {N(1)})")} > {D(2)}, false)", ["/a", "/b", 1.0] },
         { "-a > 1", $"coalesce((- {N(0)}) > {D(1)}, false)", ["/a", 1.0] },
         { "a = -b", $"coalesce({N(0)} = (- {N(1)}), false)", ["/a", "/b"] },
-        { "@EventType + 1 = 2", $"coalesce({NaN($"(CAST(template_hash AS DOUBLE) + {D(0)})")} = {D(1)}, false)", [1.0, 2.0] },
+        { "@EventType + 1 = 2", $"coalesce((CAST(template_hash AS DOUBLE) + {D(0)}) = {D(1)}, false)", [1.0, 2.0] },
         {
             "Retries > MaxRetries",
             $"(coalesce({S(0)} > {S(1)}, false) OR coalesce({N(2)} > {N(3)}, false))",
@@ -194,10 +209,10 @@ public sealed class ExpressionTests
             $"(coalesce({S(0)} = {S(1)}, false) OR coalesce({N(2)} = {N(3)}, false) OR coalesce({B(4)} = {B(5)}, false))",
             ["/a", "/b", "/a", "/b", "/a", "/b"]
         },
-        { "a != b + 1", $"(NOT coalesce({N(0)} = {NaN($"({N(1)} + {D(2)})")}, false))", ["/a", "/b", 1.0] },
+        { "a != b + 1", $"(NOT coalesce({N(0)} = ({N(1)} + {D(2)}), false))", ["/a", "/b", 1.0] },
         { "@Service = Service", $"coalesce(service = {S(0)}, false)", ["/Service"] },
         { "@Resource.x = @Service", "coalesce(map_extract_value(resource, $tql0) = service, false)", ["x"] },
-        { "a + 1 = null", $"({NaN($"({N(0)} + {D(1)})")} IS NULL)", ["/a", 1.0] },
+        { "a + 1 = null", $"(({N(0)} + {D(1)}) IS NULL)", ["/a", 1.0] },
         {
             "if @Level = 'Error' then 'bad' else 'ok' = Status",
             $"coalesce(CASE WHEN (level = $tql0) THEN $tql1 ELSE $tql2 END = {S(3)}, false)",
@@ -230,7 +245,7 @@ public sealed class ExpressionTests
         var result = SqlTranslator.Translate(TqlParser.Parse("a / b % 2 > 1"), ClickHouseDialect.Instance);
 
         Assert.Equal(
-            $"coalesce(arrayFilter(v -> NOT isNaN(v), [toNullable((({number} / nullIf({number.Replace("tql0", "tql1")}, 0)) % toFloat64({{tql2:Float64}})))])[1] > toFloat64({{tql3:Float64}}), false)",
+            $"coalesce(arrayFilter(v -> NOT isNaN(v), [toNullable(arrayMap((a, b) -> a - b * trunc(a / b), [toNullable(({number} / nullIf({number.Replace("tql0", "tql1")}, 0)))], [toNullable(toFloat64({{tql2:Float64}}))])[1])])[1] > toFloat64({{tql3:Float64}}), false)",
             result.Sql);
         Assert.Equal(["[\"a\"]", "[\"b\"]", 2.0, 1.0], result.Parameters.Select(p => p.Value));
     }
@@ -243,8 +258,8 @@ public sealed class ExpressionTests
             DuckDbDialect.Instance, "events", [], "$limit");
 
         Assert.Equal(
-            $"SELECT ({NaN($"({N(0)} / {D(1)})")} + 0) AS g0, sum(CASE WHEN (level = $tql2) THEN {D(3)} ELSE {D(4)} END) AS a0, "
-            + $"count(DISTINCT ({NaN($"({N(5)} * {D(6)})")} + 0)) AS a1 FROM events GROUP BY g0 ORDER BY a0 DESC NULLS LAST, g0 ASC NULLS LAST LIMIT $limit",
+            $"SELECT ({Fin($"({N(0)} / {D(1)})")} + 0) AS g0, sum(CASE WHEN (level = $tql2) THEN {D(3)} ELSE {D(4)} END) AS a0, "
+            + $"count(DISTINCT ({Fin($"({N(5)} * {D(6)})")} + 0)) AS a1 FROM events GROUP BY g0 ORDER BY a0 DESC NULLS LAST, g0 ASC NULLS LAST LIMIT $limit",
             result.Sql);
         Assert.Equal(["/Bytes", 1024.0, "Error", 1.0, 0.0, "/a", 2.0], result.Parameters.Select(p => p.Value));
     }
@@ -254,6 +269,8 @@ public sealed class ExpressionTests
     [InlineData("a = b")]
     [InlineData("if a > 1 then 'x' else 'y' = b")]
     [InlineData("a / b != c % d")]
+    [InlineData("`if` - 1 > 0")]
+    [InlineData("if -a > 0 then -a else a > 1")]
     public void Expressions_print_back_to_the_same_tree(string tql)
     {
         var parsed = TqlParser.Parse(tql);

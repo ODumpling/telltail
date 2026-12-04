@@ -200,6 +200,12 @@ public static class FilterCases
         { "Elapsed + 1 != null", ["e1", "e3", "e4"] },
         { "Elapsed / 0 = null", All },
         { "Elapsed % 0 = null", All },
+
+        // a % b is a - b * trunc(a / b) everywhere (fmod would give 1 % 0.1 = 0.0999...); an infinite divisor is null.
+        { "Elapsed = 12 and (Elapsed - 11) % 0.1 = 0", ["e1"] },
+        { "(Elapsed - 4.5) % 2 = -1.5", ["e4"] },
+        { "Elapsed = 500 and Elapsed % (big * 1e300) = null", ["e3"] },
+        { "Elapsed % -5 = 2", ["e1"] },
         { "Elapsed / z = null", All },
         { "1 / z > 0 or 1 / z < 0", [] },
         { "-Elapsed > 0", ["e4"] },

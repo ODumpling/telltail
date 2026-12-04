@@ -188,8 +188,24 @@ public static class EventPredicate
             tests.Add(e => left(e) is { } l && right(e) is { } r && Holds(l.CompareTo(r), op));
         }
 
+        if (tests.Count == 1)
+        {
+            return tests[0];
+        }
+
         var all = tests.ToArray();
-        return e => Array.Exists(all, test => test(e));
+        return e =>
+        {
+            foreach (var test in all)
+            {
+                if (test(e))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        };
     }
 
     /// <summary>The operand's number; null when it has none (missing, null, another type, a zero divisor, NaN).</summary>

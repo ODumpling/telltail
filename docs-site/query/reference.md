@@ -129,7 +129,9 @@ Bytes / 1024 > 10
 Elapsed > Timeout * 2
 ```
 
-Two properties, or a property and an expression, compare when both hold a value of the **same type**: numbers as numbers, text by code point, booleans with `=` and `!=` only. As with a value, a missing or null side, or values of different types (`Retries = '3'` against the number `3`), is false, and `!=` is exactly `not (... = ...)`. `@Level` compares as text with `=` and `!=` (its severity order needs a level name); `@Timestamp` and `@Id` only compare with their strings.
+Two properties, or a property and an expression, compare when both hold a value of the **same type**: numbers as numbers, text by code point, booleans with `=` and `!=` only. As with a value, a missing or null side, or values of different types (`Retries = '3'` against the number `3`), is false, and `!=` is exactly `not (... = ...)`. `@Level` compares as its exact, case-sensitive text with `=` and `!=` (its severity order needs a level name, so ordering it, or an `if` that can give it, is an error); `@Timestamp` and `@Id` only compare with their strings.
+
+Numbers compare as 64-bit floating point here, so integers beyond 2^53 that differ can compare equal.
 
 `expression = null` is true when the expression has no value (`Bytes / 1024 = null` for an event without a numeric `Bytes`). Comparing a value with something that can never hold its type, such as `Bytes / 1024 > 'x'` or `@Service = 1 + 1`, is an error.
 
@@ -141,7 +143,7 @@ Two properties, or a property and an expression, compare when both hold a value 
 | `-` | Subtract; before a value, negate (`-Elapsed`) |
 | `*` | Multiply |
 | `/` | Divide |
-| `%` | Remainder of truncated division; its sign is the left side's (`-7 % 3` is `-1`, `5.5 % 2` is `1.5`) |
+| `%` | Remainder: `a % b` is `a - b * trunc(a / b)`, so its sign is the left side's (`-7 % 3` is `-1`, `5.5 % 2` is `1.5`, `1 % 0.1` is `0`). Approximate when `a / b` is beyond 2^53 |
 
 ```tql
 Bytes / 1024 > 10
@@ -149,7 +151,7 @@ Bytes / 1024 > 10
 @EventType % 2 = 1
 ```
 
-Arithmetic works on numbers, as 64-bit floating point. Its result is **null** when either side isn't a number (a missing or null property, text, a boolean), when dividing by zero with `/` or `%`, and when the result is not a number (infinity minus infinity); a result too large for a double is infinity. A comparison with null is false, so `Bytes / 0 > 1` matches nothing, and `Bytes / 0 = null` everything. Attributes, `@EventType`, `@Duration`, numbers and `if` can be operands; text built-ins, resource attributes and other literals are an error.
+Arithmetic works on numbers, as 64-bit floating point. Its result is **null** when either side isn't a number (a missing or null property, text, a boolean), when dividing by zero with `/` or `%`, and when the result is not a number (infinity minus infinity, or `%` with an infinite side); a result too large for a double is infinity. A comparison with null is false, so `Bytes / 0 > 1` matches nothing, and `Bytes / 0 = null` everything. Attributes, `@EventType`, `@Duration`, numbers and `if` can be operands; text built-ins, resource attributes and other literals are an error.
 
 `*`, `/` and `%` bind tighter than `+` and `-`, and all are left-associative: `a - b - c` is `(a - b) - c`.
 
@@ -165,7 +167,7 @@ if Retries > 0 then Retries * Delay else 0 > 5000
 
 The condition is any filter. The branches are values (properties, literals, arithmetic or another `if`), not conditions. Both branches have **one type**: the type of the branches that have a fixed one (a literal other than `null`, arithmetic, a built-in), so `if x then 'a' else 1` is an error, and an attribute branch is read as that type (`if c then Elapsed else 0` is null where `Elapsed` is text). An `if` whose branches are only attributes or `null` takes its type from where it is used: a number in arithmetic and numeric aggregates, or the other side's type in a comparison with a value. Compared with an attribute, counted or grouped by, it is an error; make one branch a value or arithmetic (`then Retries + 0`).
 
-The branches extend over arithmetic but not comparisons: `if c then 1 else 2 > 1` compares the whole `if` with 1, and `if c then 1 else 2 + 3` adds 3 to the else branch only. Put an `if` in parentheses to add to it. `if` is only a keyword where a value starts and a condition follows, so attributes can still be called `if`, `then` or `else` (`if = 1`).
+The branches extend over arithmetic but not comparisons: `if c then 1 else 2 > 1` compares the whole `if` with 1, and `if c then 1 else 2 + 3` adds 3 to the else branch only. Put an `if` in parentheses to add to it. `if` is only a keyword where a value starts and a condition follows, so attributes can still be called `if`, `then` or `else` (`if = 1`, `` `if` - 1 > 0 ``); quote `then` and `else` with backticks inside a condition (`` if `then` = 1 then ... ``).
 
 ## Text matching
 
@@ -247,7 +249,7 @@ select <aggregate>, ... [where <filter>] [group by <key>, ...]
 
 `count` takes any property, built-ins included. `sum`, `avg`, `min`, `max` and `percentile` take an attribute (not a built-in) and only see its numeric values (strings and other types are skipped); they are null when there are none.
 
-Every aggregate also takes an [expression](#arithmetic): numeric aggregates a number expression, `count` and `count(distinct ...)` a number or text one. Events where it is null are skipped.
+Every aggregate also takes an [expression](#arithmetic): numeric aggregates a number expression, `count` and `count(distinct ...)` a number or text one. Events where it is null are skipped, and so, for counts, are infinite ones. To aggregate a condition, make it a number: `sum(if Status >= 500 then 1 else 0)`.
 
 ```tql
 select sum(Bytes / 1024), avg(Elapsed - QueueTime) group by @Service
@@ -265,7 +267,7 @@ An ordinary [filter](#comparisons) that selects the events to aggregate. Without
 | --- | --- |
 | `time(<width>)` | Fixed-width buckets of `@Timestamp`. Width is a whole number with a unit: `s`, `m`, `h` or `d` (`30s`, `5m`, `1h`, `7d`), from 1 second to 366 days. One `time()` per query |
 | a property | Its value. Events without it form one group whose key is null |
-| an expression | Its value, a number or text: `Bytes / 1024`, `if Status >= 500 then 'error' else 'ok'`. Events where it is null form one group whose key is null |
+| an expression | Its value, a number or text: `Bytes / 1024`, `if Status >= 500 then 'error' else 'ok'`. Events where it is null or infinite form one group whose key is null; `-0` groups with `0` |
 
 Equal numbers form one group, `count(distinct ...)` counts them once, and their key is the same on every storage backend: `1`, `1.0` and `1e0` are all `1`. An integer in the 64-bit range keeps all its digits (`9007199254740993` and `9007199254740992` are two groups). Any other number, a larger integer included, is keyed by its 64-bit floating-point value (`1.50` is `1.5`, `1e300` is `1E+300`). A number and a string are different keys (`1` and `'1'`).
 

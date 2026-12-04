@@ -4,7 +4,7 @@ namespace TellTail.Query.Sql;
 /// DuckDB: <c>$name</c> parameters, JSON paths as JSON Pointers (RFC 6901), <c>LIKE</c> with a backslash escape,
 /// case-insensitive contains as a substring test on <c>lower()</c> of both sides (a columnar scan; no index yet),
 /// regular expressions with <c>regexp_matches</c> (RE2 with its default options); doubles follow IEEE 754
-/// (<c>x / 0</c> is infinity, <c>%</c> is <c>fmod</c>).
+/// (<c>x / 0</c> is infinity).
 /// </summary>
 public sealed class DuckDbDialect : ISqlDialect
 {
@@ -61,6 +61,10 @@ public sealed class DuckDbDialect : ISqlDialect
 
     // DuckDB orders NaN above every number and equal to itself; isnan(NULL) is NULL, which the filter drops too.
     public string NullIfNaN(string expression) => $"list_filter([{expression}], lambda v: NOT isnan(v))[1]";
+
+    public string NullIfNotFinite(string expression) => $"list_filter([{expression}], lambda v: isfinite(v))[1]";
+
+    public string Remainder(string left, string right) => $"list_transform([[{left}, {right}]], lambda p: p[1] - p[2] * trunc(p[1] / p[2]))[1]";
 
     // DuckDB compares UUIDs by their bytes.
     public string UuidOrder(string expression) => expression;

@@ -186,7 +186,10 @@ public sealed record BuiltInProperty(BuiltIn Field, TextSpan Span) : Property(Sp
 /// </summary>
 public sealed record AttributeProperty(IReadOnlyList<string> Path, TextSpan Span) : Property(Span)
 {
-    public override string ToString() => string.Join('.', Path.Select((key, i) => TqlNames.Quote(key, first: i == 0)));
+    // A bare if followed by - would start a conditional (if -1 > 0 then ...), so the attribute if is always quoted.
+    public override string ToString() => Path is [var key] && key.Equals("if", StringComparison.OrdinalIgnoreCase)
+        ? "`" + key + "`"
+        : string.Join('.', Path.Select((key, i) => TqlNames.Quote(key, first: i == 0)));
 }
 
 /// <summary>
@@ -307,7 +310,8 @@ public static class BuiltInExtensions
 /// <summary>
 /// <c>left op right</c> on numbers (<c>+ - * / %</c>) as 64-bit floating point: null when either side is not a
 /// number (missing, null or another type), when dividing by zero (<c>/</c> and <c>%</c>), and when the result is not
-/// a number (<c>inf - inf</c>). <c>%</c> is the remainder of truncated division (its sign is the left side's).
+/// a number (<c>inf - inf</c>). <c>a % b</c> is <c>a - b * trunc(a / b)</c>, the remainder of truncated division
+/// (its sign is the left side's), computed in that order on every backend.
 /// </summary>
 public sealed record Arithmetic(Operand Left, ArithmeticOperator Operator, Operand Right, TextSpan Span) : Operand(Span)
 {
@@ -353,7 +357,7 @@ public static class ArithmeticOperatorExtensions
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 
-    /// <summary>The operation on doubles; null for a zero divisor or a result that is not a number.</summary>
+    /// <summary>The operation on doubles; null for a zero divisor or a result that is not a number (stores compute the same steps).</summary>
     public static double? Apply(this ArithmeticOperator op, double left, double right)
     {
         var result = op switch
@@ -361,9 +365,10 @@ public static class ArithmeticOperatorExtensions
             ArithmeticOperator.Add => left + right,
             ArithmeticOperator.Subtract => left - right,
             ArithmeticOperator.Multiply => left * right,
-            ArithmeticOperator.Divide when right != 0 => left / right,
-            ArithmeticOperator.Modulo when right != 0 => left % right,
-            ArithmeticOperator.Divide or ArithmeticOperator.Modulo => double.NaN,
+            ArithmeticOperator.Divide => right != 0 ? left / right : double.NaN,
+
+            // Not fmod (.NET's %): ClickHouse has none, and this is the same steps everywhere. A zero divisor gives NaN.
+            ArithmeticOperator.Modulo => left - (right * Math.Truncate(left / right)),
             _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
         };
         return double.IsNaN(result) ? null : result;
@@ -517,11 +522,26 @@ public sealed record Aggregate(AggregateFunction Function, Operand? Argument, do
 {
     public override string ToString() => Function switch
     {
-        AggregateFunction.Count => $"count({(Argument is null ? "*" : Argument.ToColumnText())})",
+        AggregateFunction.Count => $"count({(Argument is null ? "*" : CountArgument(Argument))})",
         AggregateFunction.CountDistinct => $"count(distinct {Argument!.ToColumnText()})",
         AggregateFunction.Percentile => $"percentile({Argument!.ToColumnText()}, {Percentile!.Value.ToString("R", CultureInfo.InvariantCulture)})",
         _ => $"{Function.ToString().ToLowerInvariant()}({Argument!.ToColumnText()})",
     };
+
+    // count(distinct + 1) would read as count(distinct ...): quote an attribute called distinct that starts an expression.
+    private static string CountArgument(Operand argument)
+    {
+        var text = argument.ToColumnText();
+        var first = argument;
+        while (first is Arithmetic arithmetic)
+        {
+            first = arithmetic.Left;
+        }
+
+        return first != argument && first is AttributeProperty { Path: [var key] } && key.Equals("distinct", StringComparison.OrdinalIgnoreCase)
+            ? "`" + key + "`" + text[key.Length..]
+            : text;
+    }
 }
 
 /// <summary>A <c>group by</c> key. <see cref="object.ToString"/> is the result column's name.</summary>

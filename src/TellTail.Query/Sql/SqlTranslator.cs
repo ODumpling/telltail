@@ -225,11 +225,12 @@ public static class SqlTranslator
             _ => throw Unsupported(property),
         };
 
-        // A property's value or an expression's (a number with -0 as 0, or text), to group, count or count distinct by.
+        // A property's value or an expression's (a finite number with -0 as 0, or text), to group, count or count
+        // distinct by. A non-finite number is NULL, as results hold no infinity.
         private string KeyValue(Operand operand) => operand switch
         {
             Property property => Value(property),
-            _ when operand.Types() == ValueTypes.Number => $"({Number(operand)} + 0)",
+            _ when operand.Types() == ValueTypes.Number => $"({dialect.NullIfNotFinite(Typed(operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)")} + 0)",
             _ => Typed(operand, SqlType.String) ?? throw new NotSupportedException($"Can't group by {operand}."),
         };
 
@@ -273,20 +274,48 @@ public static class SqlTranslator
         }
 
         // The operand as a number, NULL when it has none: arithmetic that isn't a number (inf - inf) is NULL here, at
-        // its use, rather than at each step, where checking would read every step twice.
+        // its use, rather than at each step, where checking would read every step twice. Skipped when NaN can't arise.
         private string Number(Operand operand)
         {
             var value = Typed(operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
             return MayBeNaN(operand) ? dialect.NullIfNaN(value) : value;
-
-            static bool MayBeNaN(Operand operand) => operand switch
-            {
-                Arithmetic => true,
-                Negation n => MayBeNaN(n.Operand),
-                Conditional c => MayBeNaN(c.Then) || MayBeNaN(c.Else),
-                _ => false,
-            };
         }
+
+        // Whether the number operand can be NaN. Attributes can be infinite (1e400) but never NaN; columns are finite.
+        private static bool MayBeNaN(Operand operand) => operand switch
+        {
+            Arithmetic x => MayBeNaN(x.Left) || MayBeNaN(x.Right) || x.Operator switch
+            {
+                ArithmeticOperator.Add or ArithmeticOperator.Subtract => MayBeInfinite(x.Left) && MayBeInfinite(x.Right),
+                ArithmeticOperator.Multiply => (MayBeZero(x.Left) && MayBeInfinite(x.Right)) || (MayBeInfinite(x.Left) && MayBeZero(x.Right)),
+
+                // A zero divisor is NULL (see Typed), so only inf / inf.
+                ArithmeticOperator.Divide => MayBeInfinite(x.Left) && MayBeInfinite(x.Right),
+                _ => MayBeInfinite(x.Left) || MayBeInfinite(x.Right) || MayBeZero(x.Right),
+            },
+            Negation n => MayBeNaN(n.Operand),
+            Conditional c => MayBeNaN(c.Then) || MayBeNaN(c.Else),
+            _ => false,
+        };
+
+        private static bool MayBeInfinite(Operand operand) => operand switch
+        {
+            NumberLiteral or BuiltInProperty => false,
+            Negation n => MayBeInfinite(n.Operand),
+            Conditional c => MayBeInfinite(c.Then) || MayBeInfinite(c.Else),
+
+            // A remainder is smaller than its divisor, or NaN. Anything else can overflow.
+            Arithmetic { Operator: ArithmeticOperator.Modulo } => false,
+            _ => true,
+        };
+
+        private static bool MayBeZero(Operand operand) => operand switch
+        {
+            NumberLiteral n => n.Value == 0,
+            Negation n => MayBeZero(n.Operand),
+            Conditional c => MayBeZero(c.Then) || MayBeZero(c.Else),
+            _ => true,
+        };
 
         // The operand's value as `type` (NULL when missing, null or of another type); null when it can never be one.
         private string? Typed(Operand operand, SqlType type)
@@ -310,7 +339,12 @@ public static class SqlTranslator
                     {
                         var left = Typed(x.Left, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
                         var right = Typed(x.Right, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
-                        if (x.Operator is ArithmeticOperator.Divide or ArithmeticOperator.Modulo && x.Right is not NumberLiteral { Value: not 0.0 })
+                        if (x.Operator == ArithmeticOperator.Modulo)
+                        {
+                            return dialect.Remainder(left, right);
+                        }
+
+                        if (x.Operator == ArithmeticOperator.Divide && x.Right is not NumberLiteral { Value: not 0.0 })
                         {
                             right = dialect.NullIfZero(right);
                         }

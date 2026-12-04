@@ -260,7 +260,9 @@ public static partial class TqlParser
             {
                 throw _current.Kind == TokenKind.End
                     ? new TqlException("Missing ')' to close this '('.", open.Span)
-                    : Unexpected($"Expected ')' to close {name.Text}(.");
+                    : Unexpected(InfixPrecedence(_current) == ComparisonPrecedence
+                        ? $"Expected ')' to close {name.Text}(; to aggregate a condition, use if ... then 1 else 0."
+                        : $"Expected ')' to close {name.Text}(.");
             }
 
             var close = Advance();
@@ -581,10 +583,11 @@ public static partial class TqlParser
             return RequireValueOperand(RequireValue(ParseExpression(ComparisonPrecedence)));
         }
 
-        // Whether the token after if starts its condition, rather than if being an attribute (if = 1, if in [1], if - 1).
+        // Whether the token after if starts its condition, rather than if being an attribute (if = 1, if in [1]).
         private bool StartsCondition(Token next) => next.Kind switch
         {
-            TokenKind.LeftParen or TokenKind.BuiltIn or TokenKind.String or TokenKind.Number or TokenKind.True or TokenKind.False or TokenKind.Null => true,
+            TokenKind.LeftParen or TokenKind.BuiltIn or TokenKind.String or TokenKind.Number or TokenKind.Minus
+                or TokenKind.True or TokenKind.False or TokenKind.Null => true,
             TokenKind.Not => !IsWord(_lexer.Peek(), "in"),
             TokenKind.Identifier => TextOperator(next) is null && !IsWord(next, "in") && !IsWord(next, "then") && !IsWord(next, "else"),
             _ => false,
@@ -683,7 +686,7 @@ public static partial class TqlParser
             RequireValueOperand(right);
             foreach (var side in new[] { left, right })
             {
-                if (side is BuiltInProperty { Field: Query.BuiltIn.Level } && op.IsOrdering())
+                if (op.IsOrdering() && ReadsLevel(side))
                 {
                     throw new TqlException($"@Level {op.Symbol()} compares severity; compare it with a level name such as 'Warning'.", opToken.Span);
                 }
@@ -724,6 +727,14 @@ public static partial class TqlParser
             return comparison;
 
             static string Side(Operand operand) => operand is Literal ? operand.ToString()! : operand.ToColumnText();
+
+            // @Level, or an if that can give it.
+            static bool ReadsLevel(Operand operand) => operand switch
+            {
+                BuiltInProperty { Field: Query.BuiltIn.Level } => true,
+                Conditional c => ReadsLevel(c.Then) || ReadsLevel(c.Else),
+                _ => false,
+            };
         }
 
         // property in [value, ...] / property not in [...]; the caller has consumed in (or not, with in current).

@@ -126,6 +126,8 @@ describe('tqlCompletions', () => {
     expect(labels('Elapsed > 5 and i|')).toContain('if')
     expect(labels('if Elapsed > 5 then E|')).toContain('Elapsed')
     expect(labels('Elapsed + |', true)).toContain('Elapsed')
+    expect(labels('if -Elapsed > 5 |', true)).toEqual(['and', 'or', 'then'])
+    expect(labels('Elapsed > Ela|')).toContain('Elapsed')
   })
 
   it('offers aggregates in select and time buckets in group by', () => {
