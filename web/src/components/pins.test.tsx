@@ -209,12 +209,25 @@ describe('Event permalink page', () => {
     })
   })
 
-  it.each([id.toUpperCase(), id.replaceAll('-', ''), `{${id}}`])('opens a link with the id written as %s', async (alias) => {
+  it.each([id.toUpperCase(), id.replaceAll('-', ''), `{${id}}`, ` ${id} `])('opens a link with the id written as %s', async (alias) => {
     stubApi('Viewer', { pinned: pin })
     renderApp(`/events/${encodeURIComponent(alias)}`)
 
     expect(await screen.findByText(/Pinned by alice/)).toBeInTheDocument()
     expect(screen.getByText('checkout')).toBeInTheDocument()
+  })
+
+  it('unpins from a link with a padded id and shows the event is gone', async () => {
+    stubApi('Editor', { pinned: pin, event: false })
+    const user = userEvent.setup()
+    renderApp(`/events/${encodeURIComponent(` ${id.toUpperCase()} `)}`)
+
+    const notice = within(await screen.findByRole('region', { name: 'Pinned' }))
+    await user.click(notice.getByRole('button', { name: 'Unpin' }))
+    await user.click(notice.getByRole('button', { name: 'Unpin event' }))
+
+    expect(await screen.findByText(/isn’t stored or pinned/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Copy JSON' })).not.toBeInTheDocument()
   })
 
   it('says when the event is neither stored nor pinned', async () => {

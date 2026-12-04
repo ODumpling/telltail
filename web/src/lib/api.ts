@@ -1078,10 +1078,10 @@ export async function unpinEvent(eventId: string): Promise<void> {
 
 /**
  * An event id as the server writes it (lower case, hyphenated) when `id` is any UUID form the server accepts
- * (upper case, no hyphens, braces), so links and cache keys agree; other text unchanged.
+ * (upper case, no hyphens, braces, surrounding spaces), so links and cache keys agree; other text unchanged.
  */
 export function canonicalEventId(id: string): string {
-  const hex = id.replace(/^[{(]|[})]$/g, '').replaceAll('-', '')
+  const hex = id.trim().replace(/^[{(]|[})]$/g, '').replaceAll('-', '')
   if (!/^[0-9a-f]{32}$/i.test(hex)) return id
   const h = hex.toLowerCase()
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`

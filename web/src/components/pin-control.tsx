@@ -22,7 +22,7 @@ export function PinControl({ eventId }: { eventId: string }) {
 
   if (isError) return <p className="mt-3 text-sm text-muted-foreground">Couldn’t check whether this event is pinned.</p>
   if (pin === undefined) return null
-  if (pin) return <PinnedNotice pin={pin} canEdit={canEdit} />
+  if (pin) return <PinnedNotice eventId={eventId} pin={pin} canEdit={canEdit} />
   return canEdit ? <PinForm eventId={eventId} /> : null
 }
 
@@ -44,13 +44,14 @@ function useRefreshPin(eventId: string) {
   }
 }
 
-function PinnedNotice({ pin, canEdit }: { pin: PinInfo; canEdit: boolean }) {
-  const refresh = useRefreshPin(pin.eventId)
+/** `eventId` is the id the page loaded (its cache key), which `pin.eventId` should equal. */
+function PinnedNotice({ eventId, pin, canEdit }: { eventId: string; pin: PinInfo; canEdit: boolean }) {
+  const refresh = useRefreshPin(eventId)
   const [confirming, setConfirming] = useState(false)
   // Focus returns to Unpin after Cancel (the buttons swap, so focus would otherwise drop to the page).
   const [cancelled, setCancelled] = useState(false)
   const unpin = useMutation({
-    mutationFn: () => unpinEvent(pin.eventId),
+    mutationFn: () => unpinEvent(eventId),
     onSuccess: () => {
       setConfirming(false)
       void refresh(null)
