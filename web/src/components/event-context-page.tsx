@@ -10,6 +10,7 @@ import {
   canNarrowContext,
   contextNarrowings,
   eventContextQuery,
+  maxContextResourceAttributes,
   NotFoundError,
   queryErrorMessage,
   type ContextNarrowing,
@@ -129,7 +130,7 @@ export function EventContextPage({
               aria-pressed={pressed}
               // Kept enabled when pressed, so a narrowing the event lacks (from an edited URL) can be turned off.
               disabled={!available && !pressed}
-              title={available ? narrowingTitle(narrowing, target) : `This event has no ${narrowingNoun[narrowing]}.`}
+              title={available ? narrowingTitle(narrowing, target) : unavailableTitle(narrowing, target)}
               onClick={() => toggle(narrowing)}
             >
               {pressed && <Check aria-hidden />}
@@ -214,6 +215,13 @@ export function EventContextPage({
   )
 }
 
+function unavailableTitle(narrowing: ContextNarrowing, target: LogEvent | undefined) {
+  const count = target ? Object.keys(target.resource).length : 0
+  return narrowing === 'resource' && count > maxContextResourceAttributes
+    ? `This event has more than ${maxContextResourceAttributes} resource attributes, too many to match on.`
+    : `This event has no ${narrowingNoun[narrowing]}.`
+}
+
 const narrowingNoun: Record<ContextNarrowing, string> = {
   service: 'service',
   resource: 'resource attributes',
@@ -247,12 +255,32 @@ function LoadMore({
   failed: boolean
   onLoad: () => void
 }) {
+  // Focus stays put for keyboard users: the button is only aria-disabled while busy (a disabled one drops focus), and
+  // when it gives way to the note, the note takes focus.
+  const pressed = useRef(false)
+  const noteRef = useRef<HTMLSpanElement>(null)
+  const ended = !hasMore && !failed
+  useEffect(() => {
+    if (ended && pressed.current) noteRef.current?.focus()
+    pressed.current = false
+  }, [ended])
   return (
     <div role="row" className="flex min-h-10 items-center border-b px-3">
       <div role="cell" aria-colspan={3} className="flex items-center gap-2 text-muted-foreground">
-        {hasMore || failed ? (
+        {!ended ? (
           <>
-            <Button variant="outline" size="sm" disabled={busy} onClick={onLoad}>
+            <Button
+              variant="outline"
+              size="sm"
+              aria-disabled={busy}
+              className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+              onClick={() => {
+                if (busy) return
+                pressed.current = true
+                onLoad()
+              }}
+              onBlur={() => (pressed.current = false)}
+            >
               {loading ? 'Loading…' : failed ? `${label}: try again` : label}
             </Button>
             {failed && !loading && (
@@ -262,7 +290,9 @@ function LoadMore({
             )}
           </>
         ) : (
-          none
+          <span ref={noteRef} tabIndex={-1} className="outline-none">
+            {none}
+          </span>
         )}
       </div>
     </div>

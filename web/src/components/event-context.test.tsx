@@ -154,7 +154,7 @@ describe('Surrounding events', () => {
 
   it('loads one side at a time', async () => {
     let release = () => {}
-    stubApi(async (url) => {
+    const fetchMock = stubApi(async (url) => {
       if (url.searchParams.get('direction') === 'older') {
         await new Promise<void>((resolve) => (release = resolve))
         return Response.json({ event: target, ...bounds, older: page([event(48)]), newer: null })
@@ -167,11 +167,21 @@ describe('Surrounding events', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Load older events' }))
 
     // Starting the other side now would cancel this load.
-    expect(await screen.findByRole('button', { name: 'Loading…' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Load newer events' })).toBeDisabled()
+    // aria-disabled rather than disabled, so the pressed button keeps keyboard focus.
+    const loading = await screen.findByRole('button', { name: 'Loading…' })
+    expect(loading).toHaveAttribute('aria-disabled', 'true')
+    expect(loading).toHaveFocus()
+    const newer = screen.getByRole('button', { name: 'Load newer events' })
+    expect(newer).toHaveAttribute('aria-disabled', 'true')
+    // A click (without moving focus) does nothing while the other side loads.
+    newer.click()
     release()
     await screen.findByText('m48')
-    expect(screen.getByRole('button', { name: 'Load newer events' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Load newer events' })).toHaveAttribute('aria-disabled', 'false')
+    // Ignored while busy: only the older side was asked for.
+    expect(contextCalls(fetchMock).map((u) => u.searchParams.get('direction'))).toEqual([null, 'older'])
+    // That side ended, so its note takes the focus the button had.
+    expect(screen.getByText(since)).toHaveFocus()
   })
 
   it('opens an event in the panel and puts focus back on its row when closed', async () => {
