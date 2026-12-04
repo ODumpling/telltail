@@ -3,7 +3,10 @@ using TellTail.Core.Events;
 
 namespace TellTail.IntegrationTests;
 
-/// <summary>Newest-first keyset paging: <c>(timestamp DESC, id DESC)</c>, ids ordered by their bytes.</summary>
+/// <summary>
+/// Keyset paging, newest first <c>(timestamp DESC, id DESC)</c> and oldest first <c>(timestamp ASC, id ASC)</c>, ids
+/// ordered by their bytes.
+/// </summary>
 public abstract partial class StorageConformanceTests<TBackend>
 {
     private static readonly DateTimeOffset P0 = DateTimeOffset.Parse("2026-12-03T10:00:00Z");
@@ -16,6 +19,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         await Backend.SeedAsync(data, events);
 
         Assert.Equal(events.Select(e => e.Id).OrderDescending(), (await data.AllAsync()).Select(e => e.Id));
+        var oldestFirst = new EventSearch { Limit = EventSearch.MaxLimit, Order = EventOrder.OldestFirst };
+        Assert.Equal(events.Select(e => e.Id).Order(), (await data.Query.SearchAsync(oldestFirst, Ct)).Select(e => e.Id));
     }
 
     [Fact]
@@ -45,6 +50,76 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(
             NewestFirst(all.Where(e => string.CompareOrdinal(e.Id.ToString(), "8") < 0)),
             await PageThroughAsync(data, new EventSearch { Limit = 9, Filter = filter }));
+    }
+
+    [Fact]
+    public async Task Oldest_first_pages_cover_every_batch_without_dupes_or_gaps()
+    {
+        // As above, read the other way: segments must be visited by their oldest event, not their newest.
+        var random = new Random(26);
+        var batches = Enumerable.Range(0, 6)
+            .Select(_ => Enumerable.Range(0, 40).Select(_ => PagingEvent(P0.AddSeconds(random.Next(8)), Guid.NewGuid())).ToArray())
+            .ToArray();
+        var data = Backend.New();
+        await Backend.SeedAsync(data, [.. batches.Select(b => (Batch)b)]);
+        var all = batches.SelectMany(b => b).ToList();
+
+        foreach (var limit in new[] { 1, 7, 40, 239, 240 })
+        {
+            Assert.Equal(OldestFirst(all), await PageThroughAsync(data, new EventSearch { Limit = limit, Order = EventOrder.OldestFirst }));
+        }
+
+        var from = P0.AddSeconds(2);
+        var to = P0.AddSeconds(6);
+        Assert.Equal(
+            OldestFirst(all.Where(e => e.Timestamp >= from && e.Timestamp < to)),
+            await PageThroughAsync(data, new EventSearch { Limit = 9, From = from, To = to, Order = EventOrder.OldestFirst }));
+
+        var filter = Query.TqlParser.Parse("@Id < '80000000-0000-0000-0000-000000000000'");
+        Assert.Equal(
+            OldestFirst(all.Where(e => string.CompareOrdinal(e.Id.ToString(), "8") < 0)),
+            await PageThroughAsync(data, new EventSearch { Limit = 9, Filter = filter, Order = EventOrder.OldestFirst }));
+
+        // Both ways from one event: everything after it oldest first, everything before it newest first.
+        var pivot = all[random.Next(all.Count)];
+        var cursor = EventCursor.From(pivot);
+        var ordered = OldestFirst(all);
+        var at = ordered.IndexOf(pivot.Id);
+        Assert.Equal(ordered[(at + 1)..], await PageThroughAsync(data, new EventSearch { Limit = 11, After = cursor, Order = EventOrder.OldestFirst }));
+        Assert.Equal(
+            Enumerable.Reverse(ordered[..at]).ToList(),
+            await PageThroughAsync(data, new EventSearch { Limit = 11, After = cursor }));
+    }
+
+    [Fact]
+    public async Task Oldest_first_paging_is_stable_while_older_events_are_ingested()
+    {
+        var data = Backend.New();
+        var original = Enumerable.Range(0, 50).Select(i => PagingEvent(P0.AddSeconds(i / 5), Guid.NewGuid())).ToArray();
+        await Backend.SeedAsync(data, original[..25], original[25..]);
+
+        var seen = new List<Guid>();
+        var search = new EventSearch { Limit = 8, Order = EventOrder.OldestFirst };
+        for (var page = 0; ; page++)
+        {
+            var events = await data.Query.SearchAsync(search, Ct);
+            seen.AddRange(events.Select(e => e.Id));
+            if (events.Count < search.Limit)
+            {
+                break;
+            }
+
+            // Late events older than the cursor arrive between pages, and never show up on a later one.
+            await data.Store.AppendAsync([PagingEvent(P0.AddMinutes(-1 - page), Guid.NewGuid())], Ct);
+            if (page % 2 == 0)
+            {
+                await Backend.CheckpointAsync(data.Server);
+            }
+
+            search = search with { After = EventCursor.From(events[^1]) };
+        }
+
+        Assert.Equal(OldestFirst(original), seen);
     }
 
     [Fact]
@@ -119,6 +194,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static List<Guid> NewestFirst(IEnumerable<LogEvent> events) =>
         events.OrderByDescending(e => e.Timestamp).ThenByDescending(e => e.Id).Select(e => e.Id).ToList();
+
+    private static List<Guid> OldestFirst(IEnumerable<LogEvent> events) =>
+        events.OrderBy(e => e.Timestamp).ThenBy(e => e.Id).Select(e => e.Id).ToList();
 
     private static LogEvent PagingEvent(DateTimeOffset timestamp, Guid id) => new()
     {

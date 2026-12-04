@@ -15,6 +15,7 @@ public static class EventEndpoints
         api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         api.MapGet("/events/export", Export).WithName("ExportEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/events/{id}/context", Context).WithName("GetEventContext").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         return api;
     }
 
@@ -219,6 +220,165 @@ public static class EventEndpoints
         return found is null ? TypedResults.NotFound() : TypedResults.Ok(found);
     }
 
+    /// <summary>Events per side <see cref="Context"/> returns by default.</summary>
+    public const int DefaultContextLimit = 25;
+
+    /// <summary>
+    /// The events around one event, by timestamp: up to <c>limit</c> (default 25, capped like a search) on each side,
+    /// nearest first: <c>older</c> newest first, <c>newer</c> oldest first, each a page with its own <c>next</c> cursor.
+    /// Ignores any search filter; <c>same</c> (<c>service</c>, <c>resource</c>, <c>trace</c>, comma-separated) narrows both
+    /// sides to events sharing the event's service, all its resource attributes, or its trace id. <c>direction</c>
+    /// (<c>older</c> or <c>newer</c>) with <c>after</c> (that side's <c>next</c>) loads more on one side only.
+    /// The event is found like <see cref="Get"/>, so a pinned event has context while its neighbours are stored.
+    /// With <c>Query:MaxRange</c> set, each side reaches at most that far from the event.
+    /// </summary>
+    private static async Task<IResult> Context(
+        string id, int? limit, string? same, string? direction, string? after, IEventQuery query, PinService pins,
+        IOptions<QueryLimitOptions> limits, CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(id, out var guid))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["id"] = ["An event id is a UUID."] });
+        }
+
+        var (older, newer) = (direction ?? "both").ToLowerInvariant() switch
+        {
+            "both" => (true, true),
+            "older" => (true, false),
+            "newer" => (false, true),
+            _ => (false, false),
+        };
+        if (!older && !newer)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["direction"] = ["Use both, older or newer."] });
+        }
+
+        EventCursor? cursor = null;
+        if (after is not null && (older == newer || !EventCursor.TryParse(after, out cursor)))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["after"] = [older == newer
+                    ? "A cursor pages one side: set direction to older or newer."
+                    : "Invalid cursor; use the next value from a previous page."],
+            });
+        }
+
+        if (!TryParseSame(same, out var narrow))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["same"] = ["Use service, resource or trace, comma-separated."] });
+        }
+
+        if (limit is < 1)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["limit"] = ["The limit must be at least 1."] });
+        }
+
+        var target = await pins.GetEventAsync(guid, cancellationToken) ?? await FindAsync(query, guid, cancellationToken);
+        if (target is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        var (filter, missing) = SameAs(target, narrow);
+        if (missing is not null)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["same"] = [$"This event has no {missing}."] });
+        }
+
+        var search = new EventSearch
+        {
+            Limit = limits.Value.CapRows(limit ?? DefaultContextLimit),
+            After = cursor ?? EventCursor.From(target),
+            Filter = filter,
+        };
+        var range = limits.Value.MaxRange;
+        var olderSearch = search with { From = target.Timestamp - range };
+        var newerSearch = search with { Order = EventOrder.OldestFirst, To = target.Timestamp + range };
+        var olderTask = older ? query.SearchAsync(olderSearch, cancellationToken) : null;
+        var newerTask = newer ? query.SearchAsync(newerSearch, cancellationToken) : null;
+        var olderEvents = olderTask is null ? null : await olderTask;
+        var newerEvents = newerTask is null ? null : await newerTask;
+        return TypedResults.Ok(new EventContext(target, Page(olderEvents, search.Limit), Page(newerEvents, search.Limit)));
+    }
+
+    private static EventPage? Page(IReadOnlyList<LogEvent>? events, int limit) =>
+        events is null ? null : new EventPage(events, events.Count == limit ? EventCursor.From(events[^1]).ToString() : null);
+
+    /// <summary>What the context's <c>same</c> narrows on.</summary>
+    [Flags]
+    private enum Same
+    {
+        None = 0,
+        Service = 1,
+        Resource = 2,
+        Trace = 4,
+    }
+
+    private static bool TryParseSame(string? text, out Same same)
+    {
+        same = Same.None;
+        foreach (var part in (text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            switch (part.ToLowerInvariant())
+            {
+                case "service": same |= Same.Service; break;
+                case "resource": same |= Same.Resource; break;
+                case "trace": same |= Same.Trace; break;
+                default: return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// The filter matching events that share <paramref name="target"/>'s <paramref name="same"/> fields (null for none), or
+    /// the name of a field the event doesn't have. Values are literals, so they're bound as parameters like any TQL value.
+    /// </summary>
+    private static (Predicate? Filter, string? Missing) SameAs(LogEvent target, Same same)
+    {
+        var span = new TextSpan(0, 0);
+        Predicate? filter = null;
+        void And(Predicate p) => filter = filter is null ? p : new AndPredicate(filter, p, span);
+        Comparison Equal(Property property, string value) => new(property, ComparisonOperator.Equal, new StringLiteral(value, span), span);
+
+        if (same.HasFlag(Same.Service))
+        {
+            if (string.IsNullOrEmpty(target.Service))
+            {
+                return (null, "service");
+            }
+
+            And(Equal(new BuiltInProperty(BuiltIn.Service, span), target.Service));
+        }
+
+        if (same.HasFlag(Same.Resource))
+        {
+            if (target.Resource.Count == 0)
+            {
+                return (null, "resource attributes");
+            }
+
+            foreach (var (key, value) in target.Resource.OrderBy(r => r.Key, StringComparer.Ordinal))
+            {
+                And(Equal(new ResourceProperty(key, span), value));
+            }
+        }
+
+        if (same.HasFlag(Same.Trace))
+        {
+            if (string.IsNullOrEmpty(target.TraceId))
+            {
+                return (null, "trace id");
+            }
+
+            And(Equal(new BuiltInProperty(BuiltIn.TraceId, span), target.TraceId));
+        }
+
+        return (filter, null);
+    }
+
     /// <summary>The stored event with this id (hot or sealed), or null.</summary>
     public static async Task<LogEvent?> FindAsync(IEventQuery query, Guid id, CancellationToken cancellationToken)
     {
@@ -234,6 +394,12 @@ public static class EventEndpoints
     }
 
     public sealed record IngestResult(int Ingested);
+
+    /// <summary>
+    /// An event and its neighbours, nearest first: <c>Older</c> newest first, <c>Newer</c> oldest first. A side is null
+    /// when the request didn't ask for it.
+    /// </summary>
+    public sealed record EventContext(LogEvent Event, EventPage? Older, EventPage? Newer);
 
     /// <summary>A page of events; <c>Next</c> is the cursor for the following page, null when this one wasn't full.</summary>
     public sealed record EventPage(IReadOnlyList<LogEvent> Events, string? Next);

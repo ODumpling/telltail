@@ -1,0 +1,133 @@
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { renderApp, signedIn } from '@/test/render-app'
+import type { EventContext, LogEvent } from '@/lib/api'
+
+const id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'
+
+const event = (n: number, overrides: Partial<LogEvent> = {}): LogEvent => ({
+  id: `0193a5c2-7d1e-7c3a-8f00-${String(n).padStart(12, '0')}`,
+  timestamp: new Date(Date.UTC(2026, 11, 3, 10, 0, n)).toISOString(),
+  ingestedAt: '2026-12-03T10:00:00Z',
+  level: 'Information',
+  messageTemplate: `m${n}`,
+  message: `m${n}`,
+  templateHash: 1,
+  exception: null,
+  service: 'checkout',
+  environment: null,
+  traceId: null,
+  spanId: null,
+  attributes: {},
+  resource: { 'host.name': 'h1' },
+  apiKeyId: null,
+  ...overrides,
+})
+
+const target: LogEvent = { ...event(50), id, level: 'Error', message: 'Payment failed' }
+const page = (events: LogEvent[], next: string | null = null) => ({ events, next })
+
+type Handler = (url: URL) => Response | Promise<Response>
+
+/** A server with `target` and the context answers `context` gives for each request (by its query string). */
+function stubApi(context: Handler) {
+  const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    const url = new URL(String(input), 'http://localhost')
+    if (url.pathname === '/api/auth/state') return signedIn()
+    if (url.pathname === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
+    if (url.pathname === `/api/events/${id}/context`) return context(url)
+    if (url.pathname === `/api/events/${id}`) return Response.json(target)
+    if (url.pathname.startsWith('/api/pins')) return new Response(null, { status: 404 })
+    if (url.pathname === '/api/events') return Response.json(page([target]))
+    if (url.pathname === '/api/signals') return Response.json([])
+    if (url.pathname === '/api/properties') return Response.json({ sampled: 0, attributes: [], resource: [] })
+    return new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+const contextCalls = (fetchMock: ReturnType<typeof stubApi>) =>
+  fetchMock.mock.calls
+    .map(([input]) => new URL(String(input), 'http://localhost'))
+    .filter((url) => url.pathname.endsWith('/context'))
+
+/** Message cells of the context table, top to bottom. */
+const messages = () =>
+  within(screen.getByRole('table', { name: 'Surrounding events' }))
+    .getAllByRole('row')
+    .filter((row) => row.querySelector('time'))
+    .map((row) => row.querySelector('button')?.textContent)
+
+afterEach(() => vi.unstubAllGlobals())
+
+describe('Surrounding events', () => {
+  it('opens from the event panel, without the search filter', async () => {
+    const fetchMock = stubApi(() => Response.json({ event: target, older: page([]), newer: page([]) } satisfies EventContext))
+    const { router } = renderApp(`/events?filter=${encodeURIComponent("@Level = 'Error'")}&event=${id}`)
+    const panel = await screen.findByRole('complementary', { name: 'Event details' })
+
+    await userEvent.click(await within(panel).findByRole('link', { name: 'Show context' }))
+
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/events/${id}/context`))
+    expect(await screen.findByRole('heading', { name: 'Surrounding events' })).toBeInTheDocument()
+    const [request] = contextCalls(fetchMock)
+    expect(request.searchParams.get('filter')).toBeNull()
+    expect(request.searchParams.has('same')).toBe(false)
+  })
+
+  it('shows newer events above the highlighted event and older below, and loads more both ways', async () => {
+    const fetchMock = stubApi((url) => {
+      const direction = url.searchParams.get('direction')
+      if (direction === 'older') return Response.json({ event: target, older: page([event(47)]), newer: null })
+      if (direction === 'newer') return Response.json({ event: target, older: null, newer: page([event(53), event(54)]) })
+      // Nearest first on both sides.
+      return Response.json({
+        event: target,
+        older: page([event(49), event(48)], 'older-cursor'),
+        newer: page([event(51), event(52)], 'newer-cursor'),
+      } satisfies EventContext)
+    })
+    renderApp(`/events/${id}/context`)
+
+    await screen.findByText('Payment failed')
+    expect(messages()).toEqual(['m52', 'm51', 'Payment failed', 'm49', 'm48'])
+    const current = screen.getByText('Payment failed').closest('[role="row"]')
+    expect(current).toHaveAttribute('aria-current', 'true')
+    expect(within(current as HTMLElement).getByText('This event')).toBeInTheDocument()
+
+    await userEvent.click(screen.getByRole('button', { name: 'Load older events' }))
+    await screen.findByText('No older events.')
+    await userEvent.click(screen.getByRole('button', { name: 'Load newer events' }))
+    await screen.findByText('No newer events.')
+
+    expect(messages()).toEqual(['m54', 'm53', 'm52', 'm51', 'Payment failed', 'm49', 'm48', 'm47'])
+    const [, older, newer] = contextCalls(fetchMock)
+    expect([older.searchParams.get('direction'), older.searchParams.get('after')]).toEqual(['older', 'older-cursor'])
+    expect([newer.searchParams.get('direction'), newer.searchParams.get('after')]).toEqual(['newer', 'newer-cursor'])
+  })
+
+  it('narrows to the same service or resource, and offers only what the event has', async () => {
+    const fetchMock = stubApi(() => Response.json({ event: target, older: page([event(49)]), newer: page([]) } satisfies EventContext))
+    const { router } = renderApp(`/events/${id}/context`)
+    await screen.findByText('Payment failed')
+
+    expect(screen.getByRole('button', { name: 'Same trace' })).toBeDisabled()
+    await userEvent.click(screen.getByRole('button', { name: 'Same resource' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Same service' }))
+
+    await waitFor(() => expect(router.state.location.search).toEqual({ same: 'service,resource' }))
+    expect(screen.getByRole('button', { name: 'Same service' })).toHaveAttribute('aria-pressed', 'true')
+    await waitFor(() => expect(contextCalls(fetchMock).at(-1)?.searchParams.get('same')).toBe('service,resource'))
+  })
+
+  it("says why a narrowing the event can't have failed", async () => {
+    stubApi(() => Response.json({ errors: { same: ['This event has no trace id.'] } }, { status: 400 }))
+    renderApp(`/events/${id}/context?same=trace`)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('This event has no trace id.')
+    // Still pressed and enabled, so it can be turned off.
+    expect(screen.getByRole('button', { name: 'Same trace' })).toBeEnabled()
+  })
+})

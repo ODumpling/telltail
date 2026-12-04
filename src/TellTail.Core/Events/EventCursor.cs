@@ -4,8 +4,8 @@ using System.Diagnostics.CodeAnalysis;
 namespace TellTail.Core.Events;
 
 /// <summary>
-/// Keyset position in the newest-first event order <c>(timestamp DESC, id DESC)</c>: the last event of a page.
-/// The next page holds the events strictly after it in that order.
+/// Keyset position in an event order (<see cref="EventOrder"/>, by <c>(timestamp, id)</c>): the last event of a page.
+/// The next page holds the events strictly after it in the same order.
 /// </summary>
 /// <remarks>
 /// Serialized as an opaque base64url token (version byte, UTC ticks, id). A token is a position, not a grant:

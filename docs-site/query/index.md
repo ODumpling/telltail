@@ -28,6 +28,20 @@ The range picker offers relative ranges (last 5 minutes to last 30 days) and an 
 
 Click an event to open its details (`?event=<id>` in the URL): the message, level, timestamp, exception, trace link and a tree of every property and resource attribute. Each value has **include** and **exclude** actions that append `and Name = 'value'` (or `!=`) to the query, quoting names with backticks where needed and using `@Resource.<key>` for resource attributes. An event with a trace id links to its trace.
 
+## Surrounding events
+
+When you find an error, the events just before and after it often explain it. **Show context** in the event details opens `/events/<id>/context`: the 25 events either side of it by timestamp, newest at the top, with the event itself highlighted. It ignores the query box, the signals and the time range. **Load newer events** and **Load older events** add 25 more on either side.
+
+To cut out the noise from other services, narrow both sides to the event's:
+
+- **Same service**: events from the same service.
+- **Same resource**: events with all of the event's resource attributes (host, process, ...), with the same values.
+- **Same trace**: events with the same trace id.
+
+They combine (`?same=service,trace`), and only the ones the event has are offered. Events with the same timestamp are ordered by id, so paging never skips or repeats one. With `Query:MaxRange` set, each side reaches at most that far from the event.
+
+The API is `GET /api/events/{id}/context`. It returns `{ event, older, newer }`, each side a page of events nearest first: `older` newest first, `newer` oldest first. To load more on one side, pass `direction=older` (or `newer`) and that side's `next` as `after`. Narrowing on something the event doesn't have is a `400`.
+
 ## Signals
 
 The sidebar lists [signals](/features/live-tail-signals#signals): saved filters shared by everyone. Selecting signals ANDs them with the query box (`?signals=1,4`).

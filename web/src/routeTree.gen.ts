@@ -29,6 +29,7 @@ import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
 import { Route as SettingsUsersRouteImport } from './routes/settings.users'
 import { Route as TracesIndexRouteImport } from './routes/traces.index'
 import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
+import { Route as EventsEventIdContextRouteImport } from './routes/events.$eventId_.context'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -130,6 +131,11 @@ const TracesTraceIdRoute = TracesTraceIdRouteImport.update({
   path: '/traces/$traceId',
   getParentRoute: () => rootRouteImport,
 } as any)
+const EventsEventIdContextRoute = EventsEventIdContextRouteImport.update({
+  id: '/events/$eventId_/context',
+  path: '/events/$eventId/context',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -152,6 +158,7 @@ export interface FileRoutesByFullPath {
   '/events/': typeof EventsIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/traces/': typeof TracesIndexRoute
+  '/events/$eventId/context': typeof EventsEventIdContextRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -173,6 +180,7 @@ export interface FileRoutesByTo {
   '/events': typeof EventsIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/traces': typeof TracesIndexRoute
+  '/events/$eventId/context': typeof EventsEventIdContextRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -196,6 +204,7 @@ export interface FileRoutesById {
   '/events/': typeof EventsIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/traces/': typeof TracesIndexRoute
+  '/events/$eventId_/context': typeof EventsEventIdContextRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -220,6 +229,7 @@ export interface FileRouteTypes {
     | '/events/'
     | '/settings/'
     | '/traces/'
+    | '/events/$eventId/context'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -241,6 +251,7 @@ export interface FileRouteTypes {
     | '/events'
     | '/settings'
     | '/traces'
+    | '/events/$eventId/context'
   id:
     | '__root__'
     | '/'
@@ -263,6 +274,7 @@ export interface FileRouteTypes {
     | '/events/'
     | '/settings/'
     | '/traces/'
+    | '/events/$eventId_/context'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -278,6 +290,7 @@ export interface RootRouteChildren {
   DashboardsIndexRoute: typeof DashboardsIndexRoute
   EventsIndexRoute: typeof EventsIndexRoute
   TracesIndexRoute: typeof TracesIndexRoute
+  EventsEventIdContextRoute: typeof EventsEventIdContextRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -422,6 +435,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof TracesTraceIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/events/$eventId_/context': {
+      id: '/events/$eventId_/context'
+      path: '/events/$eventId/context'
+      fullPath: '/events/$eventId/context'
+      preLoaderRoute: typeof EventsEventIdContextRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -464,6 +484,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardsIndexRoute: DashboardsIndexRoute,
   EventsIndexRoute: EventsIndexRoute,
   TracesIndexRoute: TracesIndexRoute,
+  EventsEventIdContextRoute: EventsEventIdContextRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

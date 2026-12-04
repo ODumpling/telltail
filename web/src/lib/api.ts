@@ -290,6 +290,71 @@ export const eventQuery = (id: string) =>
     structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
 
+/** What surrounding events can be narrowed to: the event's service, all its resource attributes, or its trace. */
+export type ContextNarrowing = 'service' | 'resource' | 'trace'
+
+export const contextNarrowings: readonly ContextNarrowing[] = ['service', 'resource', 'trace']
+
+/** Whether `event` has what `narrowing` matches on (the server refuses it otherwise). */
+export const canNarrowContext = (event: LogEvent, narrowing: ContextNarrowing) =>
+  narrowing === 'service'
+    ? Boolean(event.service)
+    : narrowing === 'resource'
+      ? Object.keys(event.resource).length > 0
+      : Boolean(event.traceId)
+
+/**
+ * An event and its neighbours by timestamp, nearest first: `older` newest first, `newer` oldest first. A side is null
+ * when the page didn't ask for it.
+ */
+export type EventContext = { event: LogEvent; older: EventPage | null; newer: EventPage | null }
+
+export const contextPageSize = 25
+
+type ContextPageParam = { direction: 'older' | 'newer'; after: string } | null
+
+async function fetchEventContext(id: string, same: readonly ContextNarrowing[], page: ContextPageParam): Promise<EventContext> {
+  const params = new URLSearchParams({ limit: String(contextPageSize) })
+  if (same.length) params.set('same', same.join(','))
+  if (page) {
+    params.set('direction', page.direction)
+    params.set('after', page.after)
+  }
+  const path = `/api/events/${encodeURIComponent(id)}/context`
+  const response = await fetch(`${path}?${params}`, { headers: { Accept: 'application/json' } })
+  if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
+  if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
+  if (response.status === 404) throw new NotFoundError(`${path} failed: 404`)
+  const limited = await queryLimitError(response)
+  if (limited) throw limited
+  if (response.status === 400) {
+    const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
+    throw new ApiError(`${path} failed: 400`, problem?.errors, problem?.title)
+  }
+  if (!response.ok) throw new Error(`${path} failed: ${response.status}`)
+  return parseJson<EventContext>(await response.text())
+}
+
+/**
+ * The events around one event, whatever the search filter: the first page holds both sides; later pages extend one
+ * side each, older ones as next pages and newer ones as previous pages. `same` narrows both sides.
+ */
+export const eventContextQuery = (id: string, same: readonly ContextNarrowing[]) =>
+  infiniteQueryOptions({
+    queryKey: ['event-context', id, same.join(',')],
+    initialPageParam: null as ContextPageParam,
+    queryFn: ({ pageParam }) => fetchEventContext(id, same, pageParam),
+    // Previous pages are prepended and next pages appended, so the first page is the newest side's farthest and the
+    // last the oldest side's farthest.
+    getNextPageParam: (last): ContextPageParam | undefined =>
+      last.older?.next ? { direction: 'older', after: last.older.next } : undefined,
+    getPreviousPageParam: (first): ContextPageParam | undefined =>
+      first.newer?.next ? { direction: 'newer', after: first.newer.next } : undefined,
+    staleTime: Infinity,
+    gcTime: 0,
+    structuralSharing: false, // it would copy raw JSON numbers into plain objects
+  })
+
 export type ColumnType = 'time' | 'string' | 'number' | 'json'
 
 /** A result column: a `group by` key or an aggregate, named by its TQL text (`time(5m)`, `count(*)`). */
