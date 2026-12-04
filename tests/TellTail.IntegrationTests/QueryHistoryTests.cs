@@ -105,6 +105,17 @@ public sealed class QueryHistoryTests : IAsyncDisposable
         Assert.Equal(QueryHistoryEntry.MaxPerKind, events.Count);
         Assert.Equal(["extra", $"n = {QueryHistoryEntry.MaxPerKind + 4}"], events.Take(2).Select(e => e.Query));
         Assert.Equal("n = 6", events[^1].Query);
+
+        // The next run trims storage back to the newest 50 distinct queries; the duplicate doesn't cost a distinct one.
+        await RecordAsync(admin, "events", "next = 1");
+        events = await ListAsync(admin, "?kind=events");
+        Assert.Equal(["next = 1", "extra"], events.Take(2).Select(e => e.Query));
+        Assert.Equal("n = 7", events[^1].Query);
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            Assert.Equal(QueryHistoryEntry.MaxPerKind, await db.QueryHistory.CountAsync(q => q.Kind == QueryKind.Events, Ct));
+        }
     }
 
     [Fact]

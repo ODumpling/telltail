@@ -183,9 +183,16 @@ describe('QueryEditor', () => {
     setEditorText('htt')
     startCompletion(editorView())
     await waitFor(() => expect(currentCompletions(editorView().state).length).toBeGreaterThan(0))
-    await settle()
+    const user = userEvent.setup()
 
-    await userEvent.setup().keyboard('{ArrowDown}')
+    // Right after the list opens the completion keymap ignores keys, and history must too.
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe('htt')
+    setEditorText('htt')
+    startCompletion(editorView())
+    await waitFor(() => expect(currentCompletions(editorView().state).length).toBeGreaterThan(0))
+    await settle()
+    await user.keyboard('{ArrowDown}')
 
     expect(editorText()).toBe('htt')
     expect(editorView().dom.querySelector('.cm-tooltip-autocomplete li[aria-selected]')).not.toBeNull()

@@ -8,11 +8,12 @@ export const eventHistoryKinds: readonly QueryHistoryKind[] = ['events', 'aggreg
 export const traceHistoryKinds: readonly QueryHistoryKind[] = ['traces']
 
 /**
- * History writes from this tab, one after another: a clear sent while a run is still being recorded waits for it, so the
- * recorded query can't come back after the clear. Failures are ignored (see `useRecordQuery`).
+ * Records still in flight from this tab. A clear waits for them (up to a few seconds), so a run recorded just before
+ * can't come back after the clear. Records themselves are sent at once, never queued: a queued request would carry
+ * whichever user's cookie is current when it finally goes out.
  */
-let writes: Promise<unknown> = Promise.resolve()
-const write = (send: () => Promise<void>) => (writes = writes.then(send).catch(() => undefined))
+const recording = new Set<Promise<unknown>>()
+const clearWaitMs = 5000
 
 /** The user's recent queries of `kinds` for a query editor, newest first; empty until loaded or if they can't be. */
 export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistory {
@@ -21,7 +22,10 @@ export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistor
   return {
     queries: data?.map((entry) => entry.query) ?? [],
     onClear: () =>
-      void write(() => clearQueryHistory(kinds)).finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] })),
+      void Promise.race([Promise.allSettled([...recording]), new Promise((resolve) => setTimeout(resolve, clearWaitMs))])
+        .then(() => clearQueryHistory(kinds))
+        .catch(() => undefined)
+        .finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] })),
   }
 }
 
@@ -34,7 +38,12 @@ export function useRecordQuery(): (kind: QueryHistoryKind, query: string) => voi
   return useCallback(
     (kind, query) => {
       if (!query.trim()) return
-      void write(() => recordQuery(kind, query.trim())).finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] }))
+      const sent = recordQuery(kind, query.trim()).catch(() => undefined)
+      recording.add(sent)
+      void sent.finally(() => {
+        recording.delete(sent)
+        void queryClient.invalidateQueries({ queryKey: ['query-history'] })
+      })
     },
     [queryClient],
   )

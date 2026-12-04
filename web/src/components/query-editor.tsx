@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { autocompletion, closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete'
+import { autocompletion, closeBrackets, closeBracketsKeymap, completionStatus } from '@codemirror/autocomplete'
 import { defaultKeymap, history as undoHistory, historyKeymap } from '@codemirror/commands'
 import { syntaxHighlighting } from '@codemirror/language'
 import { Annotation, EditorState, StateEffect, StateField, type ChangeSpec } from '@codemirror/state'
@@ -147,6 +147,8 @@ export function QueryEditor({
 
     /** ↑ (`older`) or ↓: the next recent query, other than the typed text; false leaves the key alone. */
     const step = (editor: EditorView, older: boolean) => {
+      // Suggestions showing (even in the moment the completion keymap still ignores keys): the arrows aren't for history.
+      if (completionStatus(editor.state) !== null) return false
       const state = recall.current
       const draft = state.index === -1 ? editor.state.doc.toString() : state.draft
       // Recent queries are stored trimmed.

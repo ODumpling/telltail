@@ -34,11 +34,22 @@ public sealed class QueryHistoryService(MetadataDbContext db, TimeProvider time)
         db.QueryHistory.Add(entry);
         await db.SaveChangesAsync(cancellationToken);
 
-        var dropped = await Of(userId, [kind])
+        // Keeps the newest row of the newest distinct queries: a duplicate left by a concurrent run is dropped rather than
+        // counted, so it never pushes out a distinct query.
+        var rows = await Of(userId, [kind])
             .OrderByDescending(q => q.Id)
-            .Skip(QueryHistoryEntry.MaxPerKind)
-            .Select(q => q.Id)
+            .Select(q => new { q.Id, q.Query })
             .ToListAsync(cancellationToken);
+        var kept = new HashSet<string>(StringComparer.Ordinal);
+        var dropped = new List<long>();
+        foreach (var row in rows)
+        {
+            if (kept.Count == QueryHistoryEntry.MaxPerKind || !kept.Add(row.Query))
+            {
+                dropped.Add(row.Id);
+            }
+        }
+
         if (dropped.Count > 0)
         {
             await db.QueryHistory.Where(q => dropped.Contains(q.Id)).ExecuteDeleteAsync(cancellationToken);
