@@ -114,7 +114,6 @@ export function EventsPage() {
 
   const recordQuery = useRecordQuery()
   const applyFilter = (next: string) => {
-    recordQuery(isAggregateQuery(next) ? 'aggregates' : 'events', next)
     if (next.trim() === filter.trim()) reload()
     else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
   }
@@ -240,7 +239,16 @@ export function EventsPage() {
         </div>
       </div>
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
-      <FilterForm key={filter} filter={filter} error={filterError} onApply={applyFilter} />
+      <FilterForm
+        key={filter}
+        filter={filter}
+        error={filterError}
+        // Only queries run from the query box are recalled, not ones built by include/exclude clicks.
+        onApply={(next) => {
+          recordQuery(isAggregateQuery(next) ? 'aggregates' : 'events', next)
+          applyFilter(next)
+        }}
+      />
       {/* Over the bounds the list's first page used; live mode adds rows past them, so it hides. */}
       {!aggregate && !live && data && data.pages[0].events.length > 0 && (
         <EventHistogram

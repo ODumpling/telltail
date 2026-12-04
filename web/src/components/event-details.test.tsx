@@ -151,6 +151,8 @@ describe('Event details', () => {
         expect.anything(),
       ),
     )
+    // Only queries run from the query box go into the query history.
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/query-history', expect.objectContaining({ method: 'POST' }))
   })
 
   it('copies the event as JSON', async () => {

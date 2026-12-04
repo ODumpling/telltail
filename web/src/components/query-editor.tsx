@@ -140,7 +140,8 @@ export function QueryEditor({
     const step = (editor: EditorView, older: boolean) => {
       const state = recall.current
       const draft = state.index === -1 ? editor.state.doc.toString() : state.draft
-      const queries = (latest.current.history?.queries ?? []).filter((query) => query !== draft)
+      // Recent queries are stored trimmed.
+      const queries = (latest.current.history?.queries ?? []).filter((query) => query !== draft.trim())
       if (older) {
         if (queries.length === 0) return false
         if (state.index + 1 >= queries.length) return true
@@ -172,7 +173,15 @@ export function QueryEditor({
           autocompletion({ override: [tqlCompletions(() => latest.current.catalog, target === 'spans' ? spanBuiltIns : builtIns)], icons: false, selectOnOpen: false }),
           keymap.of([
             ...closeBracketsKeymap,
-            { key: 'Enter', run: (v) => (latest.current.onSubmit(v.state.doc.toString()), true) },
+            {
+              key: 'Enter',
+              run: (v) => {
+                // The run reorders the recent queries: ↑ starts over from the newest.
+                recall.current.index = -1
+                latest.current.onSubmit(v.state.doc.toString())
+                return true
+              },
+            },
             // The completion keymap runs first, so ↑/↓ pick suggestions while that list is open.
             { key: 'ArrowUp', run: (v) => step(v, true) },
             { key: 'ArrowDown', run: (v) => step(v, false) },

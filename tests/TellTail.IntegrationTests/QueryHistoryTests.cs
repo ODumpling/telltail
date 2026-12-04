@@ -39,10 +39,13 @@ public sealed class QueryHistoryTests : IAsyncDisposable
         await RecordAsync(admin, "events", "  'timeout'  ");
         await RecordAsync(viewer, "events", "@Service = 'checkout'");
 
-        // Running a query again moves it to the top without a second copy.
+        // Running a query again moves it to the top without a second copy, with its new run time.
+        var first = (await ListAsync(admin)).Single(e => e.Query == "@Level = 'Error'");
         var again = await RecordAsync(admin, "events", "@Level = 'Error'");
         Assert.Equal("events", again.Kind);
         Assert.Equal("@Level = 'Error'", again.Query);
+        Assert.True(again.RanAt >= first.RanAt);
+        Assert.Equal(again.RanAt, (await ListAsync(admin))[0].RanAt);
 
         Assert.Equal(
             ["events: @Level = 'Error'", "events: 'timeout'", "traces: @Duration > 500", "aggregates: select count(*) group by time(5m)"],

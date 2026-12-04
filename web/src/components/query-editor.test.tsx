@@ -166,6 +166,30 @@ describe('QueryEditor', () => {
     expect(editorText()).toBe('draft')
   })
 
+  it('leaves up and down to the suggestions while they are open', async () => {
+    renderEditor({ history: { queries: ['a = 1'], onClear: vi.fn<() => void>() } })
+    await screen.findByRole('textbox', { name: 'Filter' })
+    await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled())
+    setEditorText('htt')
+    startCompletion(editorView())
+    await waitFor(() => expect(currentCompletions(editorView().state).length).toBeGreaterThan(0))
+    await settle()
+
+    await userEvent.setup().keyboard('{ArrowDown}')
+
+    expect(editorText()).toBe('htt')
+    expect(editorView().dom.querySelector('.cm-tooltip-autocomplete li[aria-selected]')).not.toBeNull()
+  })
+
+  it('skips the recent query equal to the typed text, ignoring surrounding spaces', async () => {
+    renderEditor({ value: ' x = 1 ', history: { queries: ['x = 1', 'y = 2'], onClear: vi.fn<() => void>() } })
+    editorView().focus()
+
+    await userEvent.setup().keyboard('{ArrowUp}')
+
+    expect(editorText()).toBe('y = 2')
+  })
+
   it('leaves up and down alone without recent queries', async () => {
     renderEditor({ value: 'x = 1', history: { queries: [], onClear: vi.fn<() => void>() } })
     editorView().focus()
