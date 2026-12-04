@@ -227,10 +227,20 @@ describe('QueryEditor', () => {
 
     expect(onSubmit).toHaveBeenCalledWith('select count(*)')
     expect(editorText()).toBe('select count(*)')
+    // Back in the query box, so ↑/↓ and Enter work straight away.
+    await waitFor(() => expect(editorView().hasFocus).toBe(true))
 
     await user.click(screen.getByRole('button', { name: 'Recent queries' }))
     await user.click(screen.getByRole('menuitem', { name: 'Clear history' }))
     expect(onClear).toHaveBeenCalled()
+  })
+
+  it('can’t clear while runs are still being saved', async () => {
+    renderEditor({ history: { queries: ['a = 1'], onClear: vi.fn<() => void>(), clearDisabled: true } })
+
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Recent queries' }))
+
+    expect(screen.getByRole('menuitem', { name: 'Clear history' })).toHaveAttribute('aria-disabled', 'true')
   })
 
   it('says where recent queries come from before there are any, and has no menu without history', async () => {

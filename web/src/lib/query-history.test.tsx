@@ -5,35 +5,70 @@ import { describe, expect, it, vi } from 'vitest'
 import { createQueryClient } from '@/lib/query-client'
 import { eventHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
 
+function renderHistory() {
+  const client = createQueryClient({ onUnauthorized: () => {}, retry: false })
+  const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  return renderHook(() => ({ record: useRecordQuery(), history: useQueryHistory(eventHistoryKinds) }), { wrapper }).result
+}
+
 describe('query history', () => {
-  it('sends records and clears at once, never held back for another request', async () => {
+  it('sends runs at once and disables clearing until they are recorded', async () => {
     const sent: string[] = []
+    const pending: (() => void)[] = []
     vi.stubGlobal(
       'fetch',
       vi.fn<typeof fetch>(async (input, init) => {
         const method = init?.method ?? 'GET'
         if (method === 'GET') return Response.json([])
         sent.push(`${method} ${String(input)} ${String(init?.body ?? '')}`.trim())
-        // Records never answer: nothing else may wait for them (it would go out under whoever is signed in by then).
-        if (method === 'POST') return new Promise<Response>(() => {})
-        return new Response(null, { status: 204 })
+        if (method === 'POST') await new Promise<void>((resolve) => pending.push(resolve))
+        return method === 'POST' ? Response.json({}) : new Response(null, { status: 204 })
       }),
     )
-    const client = createQueryClient({ onUnauthorized: () => {}, retry: false })
-    const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>
-    const { result } = renderHook(() => ({ record: useRecordQuery(), history: useQueryHistory(eventHistoryKinds) }), { wrapper })
+    const result = renderHistory()
 
     result.current.record('events', "  'timeout'  ")
     result.current.record('events', '   ')
     result.current.record('aggregates', 'select count(*)')
-    result.current.history.onClear()
 
+    // Neither waits for the other (a held request would go out under whoever is signed in by then).
     await waitFor(() =>
       expect(sent).toEqual([
         `POST /api/query-history {"kind":"events","query":"'timeout'"}`,
         'POST /api/query-history {"kind":"aggregates","query":"select count(*)"}',
-        'DELETE /api/query-history?kind=events&kind=aggregates',
       ]),
     )
+    expect(result.current.history.clearDisabled).toBe(true)
+
+    pending.forEach((finish) => finish())
+    await waitFor(() => expect(result.current.history.clearDisabled).toBe(false))
+    result.current.history.onClear()
+    await waitFor(() => expect(sent.at(-1)).toBe('DELETE /api/query-history?kind=events&kind=aggregates'))
+  })
+
+  it('shows a run recorded while the first load was still on its way', async () => {
+    let stored: string[] = []
+    let firstLoad: (() => void) | null = null
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (_input, init) => {
+        if (init?.method === 'POST') {
+          stored = ["'timeout'"]
+          return Response.json({})
+        }
+        // The first load reads the list before the run is stored, and answers after it is.
+        const snapshot = stored.map((query) => ({ kind: 'events', query, ranAt: '2026-12-04T00:00:00Z' }))
+        if (!firstLoad) await new Promise<void>((resolve) => (firstLoad = resolve))
+        return Response.json(snapshot)
+      }),
+    )
+    const result = renderHistory()
+    await waitFor(() => expect(firstLoad).not.toBeNull())
+
+    result.current.record('events', "'timeout'")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    firstLoad!()
+
+    await waitFor(() => expect(result.current.history.queries).toEqual(["'timeout'"]))
   })
 })

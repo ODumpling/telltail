@@ -1,5 +1,5 @@
 import { useCallback } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { clearQueryHistory, queryHistoryQuery, recordQuery, type QueryHistoryKind } from '@/lib/api'
 import type { QueryHistory } from '@/components/query-editor'
 
@@ -7,18 +7,33 @@ import type { QueryHistory } from '@/components/query-editor'
 export const eventHistoryKinds: readonly QueryHistoryKind[] = ['events', 'aggregates']
 export const traceHistoryKinds: readonly QueryHistoryKind[] = ['traces']
 
-/** The user's recent queries of `kinds` for a query editor, newest first; empty until loaded or if they can't be. */
+const recordKey = ['query-history', 'record']
+
+/**
+ * Reloads the lists after a write. A load still running may have read the list before the write (and, on first load,
+ * would otherwise be reused as is), so it is cancelled first.
+ */
+async function reload(queryClient: QueryClient) {
+  await queryClient.cancelQueries({ queryKey: ['query-history'] })
+  await queryClient.invalidateQueries({ queryKey: ['query-history'] })
+}
+
+/**
+ * The user's recent queries of `kinds` for a query editor, newest first; empty until loaded or if they can't be.
+ * Clearing waits until this tab's runs are recorded (it is disabled meanwhile, never held back: a held request would go
+ * out under whoever is signed in by then), so a run can't land after the clear.
+ */
 export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistory {
   const queryClient = useQueryClient()
   const { data } = useQuery(queryHistoryQuery(kinds))
+  const recording = useIsMutating({ mutationKey: recordKey }) > 0
   return {
     queries: data?.map((entry) => entry.query) ?? [],
-    // Sent at once, like records: a request held back would go out under whoever is signed in by then. A run recorded
-    // just before can still land after the clear and stay listed.
+    clearDisabled: recording,
     onClear: () =>
       void clearQueryHistory(kinds)
         .catch(() => undefined)
-        .finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] })),
+        .finally(() => void reload(queryClient)),
   }
 }
 
@@ -28,13 +43,16 @@ export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistor
  */
 export function useRecordQuery(): (kind: QueryHistoryKind, query: string) => void {
   const queryClient = useQueryClient()
+  const { mutate } = useMutation({
+    mutationKey: recordKey,
+    mutationFn: ({ kind, query }: { kind: QueryHistoryKind; query: string }) => recordQuery(kind, query),
+    onSettled: () => reload(queryClient),
+    retry: false,
+  })
   return useCallback(
     (kind, query) => {
-      if (!query.trim()) return
-      void recordQuery(kind, query.trim())
-        .catch(() => undefined)
-        .finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] }))
+      if (query.trim()) mutate({ kind, query: query.trim() })
     },
-    [queryClient],
+    [mutate],
   )
 }

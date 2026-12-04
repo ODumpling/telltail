@@ -59,8 +59,14 @@ const singleLine = EditorState.transactionFilter.of((tr) => {
 /** Marks text put in by recalling a recent query, so it doesn't count as an edit. */
 const recalled = Annotation.define<boolean>()
 
-/** Recent queries the editor can recall (newest first), and how to forget them. */
-export type QueryHistory = { queries: readonly string[]; onClear: () => void }
+/** Recent queries the editor can recall (newest first), and how to forget them (`clearDisabled` while runs are saved). */
+export type QueryHistory = { queries: readonly string[]; onClear: () => void; clearDisabled?: boolean }
+
+/**
+ * When a query was last run from the recent-queries menu. Running one usually remounts the query box (pages key it by
+ * filter), so the new editor takes the focus the menu would have returned to its button.
+ */
+let ranFromMenuAt = 0
 
 const theme = EditorView.theme({
   '&': { backgroundColor: 'transparent', minWidth: '0', flex: '1' },
@@ -218,7 +224,12 @@ export function QueryEditor({
       }),
     })
     view.current = editor
+    if (Date.now() - ranFromMenuAt < 1000) {
+      ranFromMenuAt = 0
+      editor.focus()
+    }
     runRecent.current = (query: string) => {
+      ranFromMenuAt = Date.now()
       recall.current.index = -1
       latest.current.onSubmit(replace(editor, query, false))
     }
@@ -248,13 +259,13 @@ export function QueryEditor({
       className="flex h-9 min-w-0 flex-1 items-center rounded-md border border-input bg-transparent text-base shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 data-invalid:border-destructive data-invalid:ring-destructive/20 md:text-sm dark:bg-input/30 dark:data-invalid:ring-destructive/40"
     >
       <div ref={host} className="flex h-full min-w-0 flex-1 items-center" />
-      {history && <RecentQueries history={history} onRun={(query) => runRecent.current(query)} />}
+      {history && <RecentQueries history={history} onRun={(query) => runRecent.current(query)} onClose={() => view.current?.focus()} />}
     </div>
   )
 }
 
 /** The recent-queries menu at the end of the query box: pick one to run it, or clear them. */
-function RecentQueries({ history, onRun }: { history: QueryHistory; onRun: (query: string) => void }) {
+function RecentQueries({ history, onRun, onClose }: { history: QueryHistory; onRun: (query: string) => void; onClose: () => void }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -262,7 +273,15 @@ function RecentQueries({ history, onRun }: { history: QueryHistory; onRun: (quer
           <History aria-hidden />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-[min(36rem,calc(100vw-2rem))]">
+      <DropdownMenuContent
+        align="end"
+        className="w-[min(36rem,calc(100vw-2rem))]"
+        // Back to the query box rather than the button, so ↑/↓ and Enter work straight away.
+        onCloseAutoFocus={(event) => {
+          event.preventDefault()
+          onClose()
+        }}
+      >
         <DropdownMenuLabel className="flex items-baseline justify-between gap-4">
           Recent queries
           <span className="text-xs font-normal text-muted-foreground">↑ ↓ in the query box</span>
@@ -277,7 +296,9 @@ function RecentQueries({ history, onRun }: { history: QueryHistory; onRun: (quer
               </DropdownMenuItem>
             ))}
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={history.onClear}>Clear history</DropdownMenuItem>
+            <DropdownMenuItem onSelect={history.onClear} disabled={history.clearDisabled}>
+              Clear history
+            </DropdownMenuItem>
           </>
         )}
       </DropdownMenuContent>

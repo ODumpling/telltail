@@ -174,6 +174,8 @@ describe('Events filter', () => {
     await user.click(await screen.findByRole('menuitem', { name: "@Level = 'Error'" }))
     await waitFor(() => expect(router.state.location.search).toMatchObject({ filter: "@Level = 'Error'" }))
     expect(editorText()).toBe("@Level = 'Error'")
+    // The box remounted with the new filter, and has the focus back.
+    await waitFor(() => expect(editorBox()).toHaveFocus())
   })
 
   it('loads the filter from the URL and says when nothing matches', async () => {
