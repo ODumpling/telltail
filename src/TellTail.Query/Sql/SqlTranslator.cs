@@ -166,6 +166,9 @@ public static class SqlTranslator
                 case TextMatch match:
                     sql.Append(TextMatch(match));
                     break;
+                case InList list:
+                    sql.Append(InList(list));
+                    break;
                 case HasPredicate has:
                     sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
                     break;
@@ -278,6 +281,67 @@ public static class SqlTranslator
             return nullable ? $"coalesce({comparison}, false)" : $"({comparison})";
         }
 
+        // Exactly the OR of property = value for each value: values of one type share one IN list over the same
+        // expression (one JSON extraction for an attribute, and short SQL for a long list); null and a type with one
+        // value are plain comparisons. Resource values are text, so other types can't match.
+        private string InList(InList list)
+        {
+            _listKeys = [];
+            try
+            {
+                return InListTerms(list);
+            }
+            finally
+            {
+                _listKeys = null;
+            }
+        }
+
+        private string InListTerms(InList list)
+        {
+            var terms = new List<string>();
+            foreach (var group in list.Values.GroupBy(v => v is NullLiteral ? null : (SqlType?)Value(v).Type))
+            {
+                var values = group.ToList();
+                if (list.Property is ResourceProperty && group.Key is { } other && other != SqlType.String)
+                {
+                    continue;
+                }
+
+                if (group.Key is not { } type || values.Count == 1)
+                {
+                    terms.Add(Comparison(new Comparison(list.Property, ComparisonOperator.Equal, values[0], values[0].Span)));
+                    continue;
+                }
+
+                var (expression, nullable) = list.Property switch
+                {
+                    BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
+                    AttributeProperty a => (Attribute(a, type), true),
+                    ResourceProperty r => (Resource(r), true),
+                    _ => throw Unsupported(list.Property),
+                };
+
+                if (type == SqlType.Number && list.Property is not BuiltInProperty { Field: BuiltIn.EventType })
+                {
+                    // ClickHouse's IN sets (and the IN it makes of an or of =) tell -0 from 0, which = doesn't; adding 0
+                    // turns a stored -0 into 0, and -0 is bound as 0. (@EventType is an integer column: no -0.)
+                    expression = $"({expression} + 0)";
+                }
+
+                var bound = string.Join(", ", values.Select(v => Value(v).Value).Select(x => Bind(x is 0.0 ? 0.0 : x, type)));
+                terms.Add(nullable ? $"coalesce({expression} IN ({bound}), false)" : $"({expression} IN ({bound}))");
+            }
+
+            var any = terms.Count switch
+            {
+                0 => "false",
+                1 => terms[0],
+                _ => $"({string.Join(" OR ", terms)})",
+            };
+            return list.Negated ? $"(NOT {any})" : any;
+        }
+
         private string TextMatch(TextMatch m)
         {
             var (expression, nullable) = m.Property switch
@@ -316,9 +380,28 @@ public static class SqlTranslator
             (attribute.Path.Count == 1 ? columns?.Invoke(attribute.Path[0], type) : null)
             ?? dialect.JsonValue(AttributesColumn, Path(attribute), type);
 
-        private string Path(AttributeProperty attribute) => Bind(dialect.JsonPath(attribute.Path), SqlType.String);
+        private string Path(AttributeProperty attribute) => Key(dialect.JsonPath(attribute.Path));
 
-        private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Bind(resource.Key, SqlType.String));
+        private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Key(resource.Key));
+
+        // In an in list, each value's comparison reads the property through the same parameter, so the SQL repeats one
+        // expression (which the backend can compute once) rather than as many as there are values.
+        private Dictionary<string, string>? _listKeys;
+
+        private string Key(string key)
+        {
+            if (_listKeys is null)
+            {
+                return Bind(key, SqlType.String);
+            }
+
+            if (!_listKeys.TryGetValue(key, out var parameter))
+            {
+                _listKeys[key] = parameter = Bind(key, SqlType.String);
+            }
+
+            return parameter;
+        }
 
         private string Bind(object value, SqlType type)
         {

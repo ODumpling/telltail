@@ -36,6 +36,7 @@ describe('tokenize', () => {
     ['`not` and Customer.', ['name:`not`', 'keyword:and', 'name:Customer.']],
     ['select count(*) group by time(5m)', ['name:select', 'name:count', 'open:(', 'star:*', 'close:)', 'name:group', 'name:by', 'name:time', 'open:(', 'number:5m', 'close:)']],
     ['a & `unterminated', ['name:a', 'error:&', 'name:`unterminated']],
+    ["a not in ['x', -1]", ['name:a', 'keyword:not', 'name:in', 'open:[', "string:'x'", 'comma:,', 'operator:-', 'number:1', 'close:]']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
@@ -90,12 +91,27 @@ describe('tqlCompletions', () => {
     expect(complete('`http.method` matches |', true)).toBeNull()
   })
 
+  it('offers values inside an in list, of any type', () => {
+    expect(labels('`http.method` in [|')).toEqual(["'GET'", "'POST'"])
+    expect(labels("`http.method` not in ['GET', |")).toEqual(["'GET'", "'POST'"])
+    expect(labels('Elapsed in [1, -2, null, |')).toEqual(['1.5', '20'])
+    expect(labels('@Level IN [|')).toEqual(expect.arrayContaining(["'Error'", "'Fatal'"]))
+    expect(labels("`http.method` in ['G|")).toEqual(["'GET'", "'POST'"])
+    expect(labels('Elapsed in [(|')).toEqual([])
+    expect(labels('Elapsed = [|')).toEqual([])
+    expect(labels('Elapsed in [-|', true)).toEqual([])
+    expect(labels('Elapsed in [1, -2|', true)).toEqual([])
+  })
+
   it('replaces the whole value being typed, including a closing quote', () => {
     expect(complete("`http.method` = 'G|'")).toMatchObject({ from: 16, to: 19 })
   })
 
   it('offers operators and joins after an operand', () => {
-    expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'matches', 'and', 'or'])
+    expect(labels('Elapsed |', true)).toEqual(['like', 'ci_contains', 'matches', 'in', 'not in', 'and', 'or'])
+    expect(labels("a in ['x'] |", true)).toEqual(['and', 'or'])
+    expect(labels("select in ['x'] |", true)).toEqual(['and', 'or'])
+    expect(labels("select not in ['x'] |", true)).toEqual(['and', 'or'])
     expect(labels("Elapsed > 5 a|")).toEqual(['and', 'or'])
     expect(labels('select count(*) w|')).toEqual(['and', 'or', 'where', 'group by'])
   })

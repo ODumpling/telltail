@@ -6,7 +6,7 @@ namespace TellTail.Query;
 /// <summary>
 /// Parses TQL filters into a typed <see cref="Predicate"/> tree (Pratt parser). Precedence, loosest first:
 /// <c>or</c>, <c>and</c>, prefix <c>not</c>, comparisons (<c>= != &lt;&gt; &lt; &lt;= &gt; &gt;= like ci_contains
-/// matches</c>, not chainable). Strings are single- or double-quoted. A string standing alone as a condition is a
+/// matches in</c> and <c>not in</c>, not chainable). Strings are single- or double-quoted. A string standing alone as a condition is a
 /// message search (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
 /// <see cref="ParseAggregate"/> parses <c>select aggregate, ... [where filter] [group by key, ...]</c>.
 /// </summary>
@@ -19,6 +19,9 @@ public static partial class TqlParser
 
     /// <summary>Most aggregates in one <c>select</c>.</summary>
     public const int MaxAggregates = 16;
+
+    /// <summary>Most values in one <c>in [...]</c> list.</summary>
+    public const int MaxListLength = 256;
 
     /// <summary>Most <c>group by</c> keys.</summary>
     public const int MaxGroupKeys = 8;
@@ -41,7 +44,7 @@ public static partial class TqlParser
 
     /// <summary>
     /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
-    /// other than <c>like</c>/<c>ci_contains</c>/<c>matches</c> (so <c>select = 1</c> is still a filter on an attribute called select).
+    /// other than <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>in</c> (so <c>select = 1</c> is still a filter on an attribute called select).
     /// </summary>
     public static bool IsAggregate(string text)
     {
@@ -49,9 +52,9 @@ public static partial class TqlParser
         try
         {
             var lexer = new TqlLexer(text);
-            // select like 'x' / select ci_contains 'x' / select matches 'x' are filters on an attribute called select.
+            // select like 'x' / select ci_contains 'x' / select matches 'x' / select in [...] are filters on an attribute called select.
             return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next
-                && !IsWord(next, "like") && !IsWord(next, "ci_contains") && !IsWord(next, "matches");
+                && !IsWord(next, "like") && !IsWord(next, "ci_contains") && !IsWord(next, "matches") && !IsWord(next, "in");
         }
         catch (TqlException)
         {
@@ -364,6 +367,12 @@ public static partial class TqlParser
                         throw new TqlException("Comparisons can't be chained; join them with and/or.", op.Span);
                     }
 
+                    if (op.Kind == TokenKind.Not || IsWord(op, "in"))
+                    {
+                        left = ParseInList(left, op);
+                        continue;
+                    }
+
                     var operand = ParseExpression(precedence);
                     left = TextOperator(op) is { } textOperator
                         ? BindTextMatch(left, op, textOperator, operand, text)
@@ -428,6 +437,8 @@ public static partial class TqlParser
                     return new BooleanLiteral(token.Kind == TokenKind.True, token.Span);
                 case TokenKind.Null:
                     return new NullLiteral(token.Span);
+                case TokenKind.LeftBracket:
+                    throw new TqlException("A list goes after in, such as @Level in ['Error', 'Fatal'].", token.Span);
                 case TokenKind.End:
                     throw new TqlException("Query ends too early; expected a property, value, not or '('.", token.Span);
                 default:
@@ -455,6 +466,79 @@ public static partial class TqlParser
 
             var close = Advance();
             return new HasPredicate(property, TextSpan.Between(has.Span, close.Span));
+        }
+
+        // property in [value, ...] / property not in [...]; the caller has consumed in (or not, with in current).
+        private InList ParseInList(TqlNode left, Token op)
+        {
+            var negated = op.Kind == TokenKind.Not;
+            if (negated)
+            {
+                op = Advance();
+            }
+
+            var name = negated ? "not in" : "in";
+            if (left is not Property property)
+            {
+                throw new TqlException($"Put a property before {name} and a list after it, such as @Level {name} ['Error', 'Fatal'].", TextSpan.Between(left.Span, op.Span));
+            }
+
+            if (_current.Kind != TokenKind.LeftBracket)
+            {
+                throw Unexpected($"Expected '[' after {name}, such as @Level {name} ['Error', 'Fatal'].");
+            }
+
+            var open = Advance();
+            if (_current.Kind == TokenKind.RightBracket)
+            {
+                throw new TqlException("Empty list; put at least one value inside it.", TextSpan.Between(open.Span, _current.Span));
+            }
+
+            var values = new List<Literal>();
+            do
+            {
+                if (values.Count == MaxListLength)
+                {
+                    throw new TqlException($"Too many values in the list (over {MaxListLength}).", _current.Span);
+                }
+
+                // Each value is typed as it would be for property = value.
+                values.Add(Typed(property, ComparisonOperator.Equal, ParseListValue()));
+            }
+            while (TrySkip(TokenKind.Comma));
+
+            if (_current.Kind != TokenKind.RightBracket)
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Missing ']' to close this '['.", open.Span)
+                    : Unexpected("Expected a comma or ']'.");
+            }
+
+            var close = Advance();
+            return new InList(property, values, negated, TextSpan.Between(left.Span, close.Span));
+        }
+
+        private Literal ParseListValue()
+        {
+            var token = Advance();
+            switch (token.Kind)
+            {
+                case TokenKind.String:
+                    return new StringLiteral(token.Text, token.Span);
+                case TokenKind.Number:
+                    return new NumberLiteral(token.Number, token.Span);
+                case TokenKind.Minus when _current.Kind == TokenKind.Number:
+                    var number = Advance();
+                    return new NumberLiteral(-number.Number, TextSpan.Between(token.Span, number.Span));
+                case TokenKind.True or TokenKind.False:
+                    return new BooleanLiteral(token.Kind == TokenKind.True, token.Span);
+                case TokenKind.Null:
+                    return new NullLiteral(token.Span);
+                case TokenKind.End:
+                    throw new TqlException("Query ends too early; expected a value.", token.Span);
+                default:
+                    throw Unexpected("A list holds values: quoted strings, numbers, true, false or null.", token);
+            }
         }
 
         private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string source)
@@ -628,17 +712,18 @@ public static partial class TqlParser
             _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
         };
 
-        private static int InfixPrecedence(Token token) => token.Kind switch
+        private int InfixPrecedence(Token token) => token.Kind switch
         {
             TokenKind.Or => OrPrecedence,
             TokenKind.And => AndPrecedence,
             TokenKind.Equal or TokenKind.NotEqual or TokenKind.Less or TokenKind.LessOrEqual
                 or TokenKind.Greater or TokenKind.GreaterOrEqual => ComparisonPrecedence,
-            _ when TextOperator(token) is not null => ComparisonPrecedence,
+            _ when TextOperator(token) is not null || IsWord(token, "in") => ComparisonPrecedence,
+            TokenKind.Not when IsWord(_lexer.Peek(), "in") => ComparisonPrecedence, // not in
             _ => 0,
         };
 
-        // like / ci_contains / matches are operators only after an operand, so attributes may still be named Like.
+        // like / ci_contains / matches / in are operators only after an operand, so attributes may still be named Like.
         private static TextMatchOperator? TextOperator(Token token) => token.Kind != TokenKind.Identifier ? null
             : token.Text.Equals("like", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.Like
             : token.Text.Equals("ci_contains", StringComparison.OrdinalIgnoreCase) ? TextMatchOperator.CiContains

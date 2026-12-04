@@ -23,13 +23,13 @@ public static class FilterCases
         Event("80000000-0000-0000-0000-000000000003", T0.AddSeconds(2).AddTicks(5), LogLevels.Warning, "Straße gesperrt İstanbul ΟΔΟΣ", 3,
             """{"Elapsed":500.0,"big":123456789012345678901234567890,"inf":1e400,"ok":false}""", service: "billing"),
         Event("7fffffff-0000-0000-0000-000000000004", T0.AddSeconds(3), "Custom", "ǅemo KELVIN K", 3735928559,
-            """{"Elapsed":-3,"StatusCode":"200"}"""),
+            """{"Elapsed":-3,"StatusCode":"200","z":-0.0}"""),
         Event("00000000-ffff-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Fatal, "emoji 😀 and ～", 5,
             """{"s":"😀","Elapsed":true}""", exception: "boom"),
         Event("00000000-0000-ffff-0000-000000000006", T0.AddSeconds(5), LogLevels.Debug, "", 0, "{}", template: "", exception: "",
             service: "", environment: "", traceId: "", spanId: ""),
         Event("00000000-0000-0000-ff00-000000000007", T0.AddSeconds(6), LogLevels.Verbose, @"percent 100% _under_ back\slash", 7,
-            """{"path":"/api/orders/%","s":"～"}"""),
+            """{"path":"/api/orders/%","s":"～","z":0}"""),
     ];
 
     private static readonly string[] All = ["e1", "e2", "e3", "e4", "e5", "e6", "e7"];
@@ -151,6 +151,43 @@ public static class FilterCases
         { "@Id >= '80000000-0000-0000-0000-000000000000'", ["e2", "e3"] },
         { "@Id < '00000000-0001-0000-0000-000000000000'", ["e6", "e7"] },
         { "@Id < '00000000-0000-0001-0000-000000000000'", ["e7"] },
+
+        // in: exactly an or of = (types, nulls and built-in values as with =); not in negates it, so it matches missing.
+        { "@Level in ['Error', 'Fatal']", ["e2", "e5"] },
+        { "@Level in ['error', 'Fatal']", ["e5"] },
+        { "@Level not in ['Error', 'Fatal']", ["e1", "e3", "e4", "e6", "e7"] },
+        { "Elapsed in [12, '500']", ["e1", "e2"] },
+        { "Elapsed in [500, true]", ["e3", "e5"] },
+        { "Elapsed not in [12, 500]", ["e2", "e4", "e5", "e6", "e7"] },
+        { "Elapsed in [null, -3]", ["e4", "e6", "e7"] },
+        { "Elapsed not in [null]", ["e1", "e2", "e3", "e4", "e5"] },
+        { "StatusCode in [200, '200']", ["e1", "e4"] },
+        { "ok in [true, false]", ["e1", "e3"] },
+        { "arr.`0` in ['x', 10, 20]", ["e1", "e2"] },
+        { "s in ['😀', '～']", ["e5", "e7"] },
+        { "@Service in ['orders-api', '']", ["e1", "e2", "e6"] },
+        { "@Service not in ['orders-api']", ["e3", "e4", "e5", "e6", "e7"] },
+        { "@Service not in ['billing', null]", ["e1", "e2", "e6"] },
+        { "@Resource.service.version in ['1.2.0', '1.10.0', 1]", ["e1", "e2"] },
+        { "@Resource.service.version not in [1, 2]", All },
+        { "@EventType in [3735928559, 5, 4]", ["e4", "e5"] },
+        { "@Id in ['80000000-0000-0000-0000-000000000003', '00000000-0000-0000-ff00-000000000007']", ["e3", "e7"] },
+        { "@Timestamp in ['2026-01-01T10:00:02.0000005Z', '2026-01-01T11:00:00+01:00']", ["e1", "e3"] },
+        { "not @Level in ['Error'] and @Service in ['orders-api']", ["e1"] },
+        { "@EventType in [-0, 2]", ["e2", "e6"] },
+        { "z = 0", ["e4", "e7"] },
+        { "z = -0", ["e4", "e7"] },
+        { "z in [0, 7]", ["e4", "e7"] },
+        { "z in [-0, 7]", ["e4", "e7"] },
+        { "z not in [-0, 7]", ["e1", "e2", "e3", "e5", "e6"] },
+        { "z in [-0, 7, 8]", ["e4", "e7"] },
+        { "z in [0, 7, 8]", ["e4", "e7"] },
+        { "z = -0 or z = 7 or z = 8", ["e4", "e7"] },
+        { "z not in [-0, 7, 8]", ["e1", "e2", "e3", "e5", "e6"] },
+
+        // Lists at the length limit stay small enough for every store.
+        { $"Elapsed in [{string.Join(", ", Enumerable.Range(-3, TqlParser.MaxListLength))}]", ["e1", "e4"] },
+        { $"s not in [{string.Join(", ", Enumerable.Range(1, TqlParser.MaxListLength - 1).Select(i => $"'v{i}'"))}, '😀']", ["e1", "e2", "e3", "e4", "e6", "e7"] },
     };
 
     // Text search data set: messages.

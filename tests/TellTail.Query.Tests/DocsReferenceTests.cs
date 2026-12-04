@@ -62,10 +62,12 @@ public sealed class DocsReferenceTests
         Assert.Contains("p like 'pattern'", operators);
         Assert.Contains("p ci_contains 'text'", operators);
         Assert.Contains("p matches 'regex'", operators);
+        Assert.Contains("p in [v1, v2, ...]", operators);
+        Assert.Contains("p not in [v1, v2, ...]", operators);
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "has", "select", "where", "group", "by", "time", "distinct"]))
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "in", "has", "select", "where", "group", "by", "time", "distinct"]))
         {
             Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
         }
@@ -88,6 +90,7 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses and `not`"]);
         Assert.Equal($"{TqlParser.MaxAggregates}", limits["Aggregates in one `select`"]);
         Assert.Equal($"{TqlParser.MaxGroupKeys}", limits["`group by` keys"]);
+        Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);
         Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);
     }
 

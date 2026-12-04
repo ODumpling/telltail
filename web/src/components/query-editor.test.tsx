@@ -50,6 +50,44 @@ describe('QueryEditor', () => {
     expect(text('.tql-function')).toEqual(['has'])
   })
 
+  it('highlights in and not in only as operators after an operand', async () => {
+    renderEditor({ value: "a in [1, 'x'] or b not in [null] or not in = 2" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-keyword')).toEqual(['in', 'or', 'not', 'in', 'or', 'not']))
+    expect(text('.tql-property')).toEqual(['a', 'b', 'in'])
+    expect(text('.tql-number')).toEqual(['1', '2'])
+    expect(text('.tql-atom')).toEqual(['null'])
+  })
+
+  it('keeps attributes named in or like as properties after where and by', async () => {
+    renderEditor({ value: "select count(*) where in in [1] and like like 'x' group by in" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-property')).toEqual(['in', 'like', 'in']))
+    expect(text('.tql-keyword')).toEqual(['select', 'where', 'in', 'and', 'like', 'group', 'by'])
+  })
+
+  it('highlights a filter on an attribute called select as one', async () => {
+    renderEditor({ value: "select like 'x' or not in in [1]" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-property')).toEqual(['select', 'in']))
+    expect(text('.tql-keyword')).toEqual(['like', 'or', 'not', 'in'])
+  })
+
+  it('keeps an attribute called in after where not as one', async () => {
+    renderEditor({ value: 'select count(*) where not in in [1]' })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-property')).toEqual(['in']))
+    expect(text('.tql-keyword')).toEqual(['select', 'where', 'not', 'in'])
+  })
+
   it('runs the query on Enter and reports edits', async () => {
     const { onChange, onSubmit } = renderEditor({ value: 'a = 1' })
 
