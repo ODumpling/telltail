@@ -206,6 +206,7 @@ public static class FilterCases
         { "(Elapsed - 4.5) % 2 = -1.5", ["e4"] },
         { "Elapsed = 500 and Elapsed % (big * 1e300) = null", ["e3"] },
         { "Elapsed % -5 = 2", ["e1"] },
+        { "(1e300 % 1e-300) - (1e300 % 1e-300) = null", All },
         { "Elapsed / z = null", All },
         { "1 / z > 0 or 1 / z < 0", [] },
         { "-Elapsed > 0", ["e4"] },

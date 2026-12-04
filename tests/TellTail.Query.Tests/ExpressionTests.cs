@@ -96,6 +96,7 @@ public sealed class ExpressionTests
     [InlineData("select count(*) where a + 1 > b group by (a)", "select count(*) where ((a + 1) > b) group by a")]
     [InlineData("select sum((a))", "select sum(a)")]
     [InlineData("select count(`distinct` + 1), count(distinct `distinct` * 2)", "select count(`distinct` + 1), count(distinct distinct * 2)")]
+    [InlineData("select count((distinct + 1) * 2)", "select count((distinct + 1) * 2)")]
     public void Parses_expressions_in_aggregates_and_group_by(string tql, string canonical)
     {
         Assert.Equal(canonical, TqlParser.ParseAggregate(tql).ToString());

@@ -304,8 +304,7 @@ public static class SqlTranslator
             Negation n => MayBeInfinite(n.Operand),
             Conditional c => MayBeInfinite(c.Then) || MayBeInfinite(c.Else),
 
-            // A remainder is smaller than its divisor, or NaN. Anything else can overflow.
-            Arithmetic { Operator: ArithmeticOperator.Modulo } => false,
+            // Arithmetic can overflow, a remainder too: 1e300 % 1e-300 overflows a / b.
             _ => true,
         };
 

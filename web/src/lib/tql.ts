@@ -151,7 +151,9 @@ function conditionalKeywords(text: string, tokens: Token[]): { keywords: Set<num
   tokens.forEach((token, i) => {
     const word = token.text.toLowerCase()
     const prev = tokens[i - 1]
-    const afterOperand = prev && isOperand(prev.type) && !keywords.has(i - 1) && !/^(where|by|select)$/i.test(prev.text)
+    // count(distinct if ...): distinct after ( is a keyword.
+    const keywordBefore = /^(where|by|select)$/i.test(prev?.text ?? '') || (/^distinct$/i.test(prev?.text ?? '') && tokens[i - 2]?.text === '(')
+    const afterOperand = prev && isOperand(prev.type) && !keywords.has(i - 1) && !keywordBefore
     if (token.type !== 'name') return
     if (word === 'if' && !afterOperand && startsCondition(text, token.to)) {
       keywords.add(i)

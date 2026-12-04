@@ -538,7 +538,9 @@ public sealed record Aggregate(AggregateFunction Function, Operand? Argument, do
             first = arithmetic.Left;
         }
 
+        // (distinct + 1) * 2 starts with a parenthesis, where distinct is a name already.
         return first != argument && first is AttributeProperty { Path: [var key] } && key.Equals("distinct", StringComparison.OrdinalIgnoreCase)
+            && text.StartsWith(key, StringComparison.Ordinal)
             ? "`" + key + "`" + text[key.Length..]
             : text;
     }

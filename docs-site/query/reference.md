@@ -143,7 +143,7 @@ Numbers compare as 64-bit floating point here, so integers beyond 2^53 that diff
 | `-` | Subtract; before a value, negate (`-Elapsed`) |
 | `*` | Multiply |
 | `/` | Divide |
-| `%` | Remainder: `a % b` is `a - b * trunc(a / b)`, so its sign is the left side's (`-7 % 3` is `-1`, `5.5 % 2` is `1.5`, `1 % 0.1` is `0`). Approximate when `a / b` is beyond 2^53 |
+| `%` | Remainder: `a % b` is `a - b * trunc(a / b)` in floating point, so its sign is the left side's (`-7 % 3` is `-1`, `5.5 % 2` is `1.5`, `1 % 0.1` is `0`). Rounding can make it slightly off, or even of the other sign, for fractions (`0.7 % 0.01` is just below 0) and when `a / b` is beyond 2^53 |
 
 ```tql
 Bytes / 1024 > 10
