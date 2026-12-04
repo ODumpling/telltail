@@ -107,6 +107,19 @@ public sealed partial class RetentionRunner(
         try
         {
             await connection.OpenAsync(cancellationToken);
+            await using (var keep = new NpgsqlCommand("SET idle_session_timeout = 0", connection))
+            {
+                try
+                {
+                    // Idle for the whole pass: a server-wide idle timeout would end the session and free the lock.
+                    await keep.ExecuteNonQueryAsync(cancellationToken);
+                }
+                catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.UndefinedObject)
+                {
+                    // Before Postgres 14 there is no such timeout.
+                }
+            }
+
             await using var command = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", connection) { CommandTimeout = 0 };
             command.Parameters.AddWithValue("key", Cluster.RetentionLockKey);
             await command.ExecuteNonQueryAsync(cancellationToken);

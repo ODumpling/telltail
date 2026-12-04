@@ -200,14 +200,22 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         {
             try
             {
-                var dropped = await DropExpiredPartitionsAsync(table, now - age, cancellationToken);
-                if (table == "events")
+                try
                 {
-                    events = dropped;
+                    var dropped = await DropExpiredPartitionsAsync(table, now - age, cancellationToken);
+                    if (table == "events")
+                    {
+                        events = dropped;
+                    }
+                    else
+                    {
+                        spans = dropped;
+                    }
                 }
-                else
+                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
                 {
-                    spans = dropped;
+                    // E.g. a partition over max_partition_size_to_drop: the TTL still applies, and merges still restart.
+                    failure ??= ExceptionDispatchInfo.Capture(e);
                 }
 
                 await SetTtlAsync(table, column, age, cancellationToken);
@@ -308,7 +316,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         try
         {
             await _client.ExecuteNonQueryAsync($"SYSTEM STOP TTL MERGES {table}", null, null, CancellationToken.None);
-            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS mutations_sync = 1", null, null, CancellationToken.None);
+            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS mutations_sync = 1, alter_sync = 1", null, null, CancellationToken.None);
             altered = true;
         }
         finally
