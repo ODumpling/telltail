@@ -65,6 +65,8 @@ function PinRow({ pin, canEdit }: { pin: Pin; canEdit: boolean }) {
       queryClient.setQueryData(pinQuery(pin.eventId).queryKey, null)
       void queryClient.resetQueries({ queryKey: ['event', pin.eventId] })
     },
+    // Unpinned elsewhere meanwhile, say: an open event panel shouldn't keep showing the pin.
+    onError: () => void queryClient.invalidateQueries({ queryKey: pinQuery(pin.eventId).queryKey, exact: true }),
     onSettled: () => void queryClient.invalidateQueries({ queryKey: pinsQuery.queryKey, exact: true }),
   })
 
@@ -101,7 +103,7 @@ function PinRow({ pin, canEdit }: { pin: Pin; canEdit: boolean }) {
             variant="outline"
             size="xs"
             disabled={unpin.isPending}
-            aria-label={`Unpin ${pin.message.length > 80 ? `${pin.message.slice(0, 79)}…` : pin.message}`}
+            aria-label={`Unpin ${!pin.message ? '(no message)' : pin.message.length > 80 ? `${pin.message.slice(0, 79)}…` : pin.message}`}
             onClick={() => {
               if (window.confirm('Unpin this event? Its pinned copy is deleted. If retention has removed the original, the event is gone for good.'))
                 unpin.mutate()
