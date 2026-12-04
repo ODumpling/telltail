@@ -174,6 +174,18 @@ describe('Surrounding events', () => {
     expect(screen.getByRole('button', { name: 'Load newer events' })).toBeEnabled()
   })
 
+  it('opens an event in the panel and puts focus back on its row when closed', async () => {
+    stubApi(() => Response.json({ event: target, ...bounds, older: page([event(49)]), newer: page([]) } satisfies EventContext))
+    renderApp(`/events/${id}/context`)
+    const row = await screen.findByRole('button', { name: 'm49' })
+
+    await userEvent.click(row)
+    const panel = await screen.findByRole('complementary', { name: 'Event details' })
+    await userEvent.click(within(panel).getByRole('button', { name: 'Close event details' }))
+
+    await waitFor(() => expect(row).toHaveFocus())
+  })
+
   it("says why a narrowing the event can't have failed", async () => {
     stubApi(() => Response.json({ errors: { same: ['This event has no trace id.'] } }, { status: 400 }))
     renderApp(`/events/${id}/context?same=trace`)

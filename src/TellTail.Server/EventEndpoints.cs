@@ -284,15 +284,6 @@ public static class EventEndpoints
             return TypedResults.NotFound();
         }
 
-        // A cursor only ever moves a side away from the event: one from the other side (or another event) can't cross it.
-        if (cursor is { } position && Math.Sign(Compare(position, EventCursor.From(target))) != (older ? -1 : 1))
-        {
-            return TypedResults.ValidationProblem(new Dictionary<string, string[]>
-            {
-                ["after"] = [$"The cursor isn't {(older ? "older" : "newer")} than this event; use that side's next value."],
-            });
-        }
-
         var (filter, narrowError) = SameAs(target, narrow);
         if (narrowError is not null)
         {
@@ -309,6 +300,17 @@ public static class EventEndpoints
         var window = limits.Value.MaxRange is { } max && max < ContextWindow ? max : ContextWindow;
         var from = target.Timestamp.UtcTicks - DateTimeOffset.MinValue.UtcTicks > window.Ticks ? target.Timestamp - window : DateTimeOffset.MinValue;
         var to = DateTimeOffset.MaxValue.UtcTicks - target.Timestamp.UtcTicks > window.Ticks ? target.Timestamp + window : DateTimeOffset.MaxValue;
+        // A cursor only ever moves a side away from the event, within its window: one from the other side (or another
+        // event) can't cross the event or reach outside the window.
+        if (cursor is { } position && (Math.Sign(Compare(position, EventCursor.From(target))) != (older ? -1 : 1)
+            || position.Timestamp < from || position.Timestamp >= to))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["after"] = [$"The cursor isn't {(older ? "older" : "newer")} than this event within its window; use that side's next value."],
+            });
+        }
+
         var olderTask = older ? query.SearchAsync(search with { From = from }, cancellationToken) : null;
         var newerTask = newer ? query.SearchAsync(search with { Order = EventOrder.OldestFirst, To = to }, cancellationToken) : null;
         // Both observed, so a failure on one side never leaves the other's exception unobserved.

@@ -192,9 +192,15 @@ public sealed class EventContextTests : IAsyncDisposable
         // The newer side's cursor sent as older (and vice versa) would page back over the event.
         var crossed = await client.GetAsync($"/api/events/{target}/context?direction=older&after={context.Newer!.Next}", Ct);
         Assert.Equal(HttpStatusCode.BadRequest, crossed.StatusCode);
-        Assert.Equal("The cursor isn't older than this event; use that side's next value.", await ErrorAsync(crossed, "after"));
+        Assert.Equal("The cursor isn't older than this event within its window; use that side's next value.", await ErrorAsync(crossed, "after"));
         var back = await client.GetAsync($"/api/events/{target}/context?direction=newer&after={context.Older!.Next}", Ct);
-        Assert.Equal("The cursor isn't newer than this event; use that side's next value.", await ErrorAsync(back, "after"));
+        Assert.Equal("The cursor isn't newer than this event within its window; use that side's next value.", await ErrorAsync(back, "after"));
+
+        // Nor reach outside the day either side (a cursor far in the future would overflow some stores).
+        var far = new TellTail.Core.Events.EventCursor(DateTimeOffset.MaxValue.AddDays(-1), Guid.Empty).ToString();
+        var outside = await client.GetAsync($"/api/events/{target}/context?direction=newer&after={far}", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, outside.StatusCode);
+        Assert.Equal("The cursor isn't newer than this event within its window; use that side's next value.", await ErrorAsync(outside, "after"));
     }
 
     [Fact]
