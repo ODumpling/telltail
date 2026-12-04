@@ -164,6 +164,16 @@ describe('QueryEditor', () => {
     act(() => setQueries([]))
     await user.keyboard('{ArrowDown}')
     expect(editorText()).toBe('draft')
+
+    // A reordered list (after running the shown query with Apply) keeps the place of the query shown.
+    act(() => setQueries(['c = 1', 'd = 2', 'e = 3']))
+    await user.keyboard('{ArrowUp}{ArrowUp}')
+    expect(editorText()).toBe('d = 2')
+    act(() => setQueries(['d = 2', 'c = 1', 'e = 3']))
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe('c = 1')
+    await user.keyboard('{ArrowDown}{ArrowDown}')
+    expect(editorText()).toBe('draft')
   })
 
   it('leaves up and down to the suggestions while they are open', async () => {

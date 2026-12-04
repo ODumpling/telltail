@@ -119,6 +119,15 @@ export function QueryEditor({
   })
   // Which recent query ↑/↓ shows (-1: the typed text, kept in `draft`). Any edit starts over from the typed text.
   const recall = useRef({ index: -1, draft: '' })
+  // A run elsewhere (Apply, the menu) reorders the recent queries: keep ↑/↓ at the query shown, in its new place.
+  const recentKey = history?.queries.join('\n')
+  useEffect(() => {
+    const state = recall.current
+    if (state.index === -1 || !view.current) return
+    const queries = (latest.current.history?.queries ?? []).filter((query) => query !== state.draft.trim())
+    const shown = queries.indexOf(view.current.state.doc.toString())
+    if (shown !== -1) state.index = shown
+  }, [recentKey])
   // Shows a query picked from the menu and runs it.
   const runRecent = useRef<(query: string) => void>(() => undefined)
 
