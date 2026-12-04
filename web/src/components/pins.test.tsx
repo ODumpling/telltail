@@ -209,9 +209,9 @@ describe('Event permalink page', () => {
     })
   })
 
-  it('opens a link with an upper-case id', async () => {
+  it.each([id.toUpperCase(), id.replaceAll('-', ''), `{${id}}`])('opens a link with the id written as %s', async (alias) => {
     stubApi('Viewer', { pinned: pin })
-    renderApp(`/events/${id.toUpperCase()}`)
+    renderApp(`/events/${encodeURIComponent(alias)}`)
 
     expect(await screen.findByText(/Pinned by alice/)).toBeInTheDocument()
     expect(screen.getByText('checkout')).toBeInTheDocument()

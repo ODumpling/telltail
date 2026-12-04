@@ -61,7 +61,9 @@ function PinRow({ pin, canEdit }: { pin: Pin; canEdit: boolean }) {
   const queryClient = useQueryClient()
   const unpin = useMutation({
     mutationFn: () => unpinEvent(pin.eventId),
-    onSuccess: () => {
+    onSuccess: async () => {
+      // Stop any lookup still in flight, so its older answer can't overwrite this one.
+      await queryClient.cancelQueries({ queryKey: pinQuery(pin.eventId).queryKey, exact: true })
       queryClient.setQueryData(pinQuery(pin.eventId).queryKey, null)
       void queryClient.resetQueries({ queryKey: ['event', pin.eventId] })
     },

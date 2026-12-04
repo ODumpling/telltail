@@ -68,14 +68,16 @@ public static class PinEndpoints
                 statusCode: StatusCodes.Status404NotFound, title: "This event isn’t stored, so it can’t be pinned. Retention may have removed it.");
         }
 
-        var pin = await pins.PinAsync(stored, note, Author(http.User), cancellationToken);
+        // Only the lookup runs under Query:Timeout (and stops if the client leaves): the pin and its audit entry are quick
+        // writes that must not be cut apart, so a timeout can't leave a pin unaudited or report a stored pin as failed.
+        var pin = await pins.PinAsync(stored, note, Author(http.User), CancellationToken.None);
         if (pin is null)
         {
             return AlreadyPinned();
         }
 
         // The note stays out of the audit log: it is free text, and the log outlives the pin.
-        await audit.RecordAsync(AuditActions.EventPin, Target(pin), cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.EventPin, Target(pin), cancellationToken: CancellationToken.None);
         return TypedResults.Created($"/api/pins/{pin.EventId}", ToDto(pin));
     }
 

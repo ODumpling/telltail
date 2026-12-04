@@ -1,5 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { EventsPage } from '@/components/events-page'
+import { canonicalEventId } from '@/lib/api'
 import { parseSignalsParam } from '@/lib/signals'
 import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -18,7 +19,7 @@ export const Route = createFileRoute('/events/')({
           ? String(filter)
           : undefined,
       signals: parseSignalsParam(signals),
-      event: typeof event === 'string' && event ? event.toLowerCase() : undefined,
+      event: typeof event === 'string' && event ? canonicalEventId(event) : undefined,
       range,
       from,
       to,

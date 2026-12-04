@@ -29,10 +29,14 @@ export function PinControl({ eventId }: { eventId: string }) {
 /** Refreshes this event's pin, the pin list and the event (which may be served from its pinned copy). */
 function useRefreshPin(eventId: string) {
   const queryClient = useQueryClient()
-  return (pin?: PinInfo | null) => {
-    // Known after a pin or unpin; after a failure (pinned or unpinned elsewhere meanwhile) ask the server.
-    if (pin !== undefined) queryClient.setQueryData(pinQuery(eventId).queryKey, pin)
-    else void queryClient.invalidateQueries({ queryKey: pinQuery(eventId).queryKey, exact: true })
+  return async (pin?: PinInfo | null) => {
+    const key = pinQuery(eventId).queryKey
+    // Known after a pin or unpin (stop any lookup still in flight, so its older answer can't win); after a failure
+    // (pinned or unpinned elsewhere meanwhile) ask the server.
+    if (pin !== undefined) {
+      await queryClient.cancelQueries({ queryKey: key, exact: true })
+      queryClient.setQueryData(key, pin)
+    } else void queryClient.invalidateQueries({ queryKey: key, exact: true })
     void queryClient.invalidateQueries({ queryKey: pinsQuery.queryKey, exact: true })
     // After an unpin the event may be gone: drop the shown copy rather than keep it on a failed refetch.
     if (pin === null) void queryClient.resetQueries({ queryKey: ['event', eventId] })
@@ -49,9 +53,9 @@ function PinnedNotice({ pin, canEdit }: { pin: PinInfo; canEdit: boolean }) {
     mutationFn: () => unpinEvent(pin.eventId),
     onSuccess: () => {
       setConfirming(false)
-      refresh(null)
+      void refresh(null)
     },
-    onError: () => refresh(),
+    onError: () => void refresh(),
   })
 
   return (
@@ -84,6 +88,7 @@ function PinnedNotice({ pin, canEdit }: { pin: PinInfo; canEdit: boolean }) {
             <Button
               variant="ghost"
               size="sm"
+              disabled={unpin.isPending}
               onClick={() => {
                 setConfirming(false)
                 setCancelled(true)
@@ -115,10 +120,10 @@ function PinForm({ eventId }: { eventId: string }) {
     onSuccess: (created) => {
       setOpen(false)
       setNote('')
-      refresh(created)
+      void refresh(created)
     },
     // Already pinned by someone else, say: show the current pin.
-    onError: () => refresh(),
+    onError: () => void refresh(),
   })
   const errors = pin.error ? errorsFrom(pin.error, 'Couldn’t pin this event. Try again.') : {}
 
@@ -168,6 +173,7 @@ function PinForm({ eventId }: { eventId: string }) {
           type="button"
           variant="ghost"
           size="sm"
+          disabled={pin.isPending}
           onClick={() => {
             setOpen(false)
             setCancelled(true)
