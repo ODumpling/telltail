@@ -196,6 +196,28 @@ describe('Surrounding events', () => {
     await waitFor(() => expect(row).toHaveFocus())
   })
 
+  it('names an event with no message, and refocuses the event when the closed one was narrowed away', async () => {
+    const empty = event(49, { message: '', service: 'other' })
+    stubApi((url) =>
+      Response.json({
+        event: target,
+        ...bounds,
+        older: page(url.searchParams.get('same') ? [] : [empty]),
+        newer: page([]),
+      } satisfies EventContext),
+    )
+    renderApp(`/events/${id}/context`)
+    const row = await screen.findByRole('button', { name: '(no message)' })
+
+    await userEvent.click(row)
+    const panel = await screen.findByRole('complementary', { name: 'Event details' })
+    await userEvent.click(screen.getByRole('button', { name: 'Same service' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '(no message)' })).not.toBeInTheDocument())
+    await userEvent.click(within(panel).getByRole('button', { name: 'Close event details' }))
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /Payment failed/ })).toHaveFocus())
+  })
+
   it("says why a narrowing the event can't have failed", async () => {
     stubApi(() => Response.json({ errors: { same: ['This event has no trace id.'] } }, { status: 400 }))
     renderApp(`/events/${id}/context?same=trace`)

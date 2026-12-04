@@ -123,7 +123,8 @@ public sealed class EventContextTests : IAsyncDisposable
     [Fact]
     public async Task Query_max_range_bounds_each_side()
     {
-        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRange"] = "00:01:00" });
+        // Stores keep whole microseconds, so the window is cut to them (no bound rounds to let an event in).
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRange"] = "00:01:00.0000005" });
         var client = server.CreateAuthenticatedClient();
         await IngestAsync(client, new[] { -120, -30, 0, 30, 120 }.Select(s => new { timestamp = T0.AddSeconds(s), message = $"r{s}" }));
         var range = $"&from={Uri.EscapeDataString(T0.AddSeconds(-1).ToString("O"))}&to={Uri.EscapeDataString(T0.AddSeconds(1).ToString("O"))}";

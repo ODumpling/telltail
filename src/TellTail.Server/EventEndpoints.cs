@@ -298,6 +298,8 @@ public static class EventEndpoints
         };
         // A side that never fills (a narrow trace) stops at the window instead of reading all history.
         var window = limits.Value.MaxRange is { } max && max < ContextWindow ? max : ContextWindow;
+        // Whole microseconds, as the stores keep timestamps, so a bound never rounds to let in an event outside it.
+        window = TimeSpan.FromTicks(window.Ticks - (window.Ticks % TimeSpan.TicksPerMicrosecond));
         var from = target.Timestamp.UtcTicks - DateTimeOffset.MinValue.UtcTicks > window.Ticks ? target.Timestamp - window : DateTimeOffset.MinValue;
         var to = DateTimeOffset.MaxValue.UtcTicks - target.Timestamp.UtcTicks > window.Ticks ? target.Timestamp + window : DateTimeOffset.MaxValue;
         // A cursor only ever moves a side away from the event, within its window: one from the other side (or another

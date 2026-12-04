@@ -27,7 +27,7 @@ const narrowingLabels: Record<ContextNarrowing, string> = {
 // Narrow (the details panel open on a small screen): the time without the date, and narrower still without the level
 // (still read out), so the message keeps its room.
 const columns =
-  'grid grid-cols-[13rem_7rem_minmax(0,1fr)] @max-xl:grid-cols-[6.5rem_6.5rem_minmax(0,1fr)] @max-sm:grid-cols-[6.5rem_minmax(0,1fr)] items-center gap-4 @max-xl:gap-2 px-3'
+  'grid grid-cols-[13rem_7rem_minmax(0,1fr)] @max-xl:grid-cols-[6.5rem_6.5rem_minmax(0,1fr)] @max-sm:grid-cols-[6.5rem_minmax(0,1fr)] @max-3xs:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] items-center gap-4 @max-xl:gap-2 px-3'
 
 /**
  * The events just before and after one event, by timestamp, whatever the search filter: newest at the top, the event
@@ -95,7 +95,9 @@ export function EventContextPage({
   useEffect(() => {
     const closed = lastOpen.current
     lastOpen.current = openId
-    if (closed && !openId) document.querySelector<HTMLElement>(`[data-event-id="${CSS.escape(closed)}"] button`)?.focus()
+    // Its row may be gone (narrowed away): the event in the middle then.
+    if (closed && !openId)
+      (document.querySelector<HTMLElement>(`[data-event-id="${CSS.escape(closed)}"] button`) ?? targetRef.current?.querySelector('button'))?.focus()
   }, [openId])
   // Only during the first load: later pages say so on their own buttons.
   const firstError = !data && error
@@ -161,11 +163,15 @@ export function EventContextPage({
             <div role="table" aria-label="Surrounding events" aria-rowcount={-1} className="@container flex min-h-0 flex-1 flex-col rounded-md border text-sm">
               <div role="rowgroup" className="overflow-hidden border-b [scrollbar-gutter:stable]">
                 <div role="row" className={`${columns} h-10 font-medium text-muted-foreground`}>
-                  <div role="columnheader">Timestamp</div>
-                  <div role="columnheader" className="@max-sm:sr-only">
+                  <div role="columnheader" className="truncate">
+                    Timestamp
+                  </div>
+                  <div role="columnheader" className="truncate @max-sm:sr-only">
                     Level
                   </div>
-                  <div role="columnheader">Message</div>
+                  <div role="columnheader" className="truncate">
+                    Message
+                  </div>
                 </div>
               </div>
               <div role="rowgroup" className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
@@ -324,7 +330,7 @@ function ContextRow({
         target ? 'bg-amber-500/15 shadow-[inset_3px_0_0_var(--color-amber-500)] hover:bg-amber-500/20' : open ? 'bg-muted' : ''
       }`}
     >
-      <div role="cell" className="font-mono text-xs text-muted-foreground tabular-nums">
+      <div role="cell" className="truncate font-mono text-xs text-muted-foreground tabular-nums">
         <time dateTime={event.timestamp} title={event.timestamp}>
           <span className="@max-xl:hidden">{formatTimestamp(event.timestamp).slice(0, 11)}</span>
           {formatTimestamp(event.timestamp).slice(11)}
@@ -340,7 +346,8 @@ function ContextRow({
           className="min-w-0 flex-1 overflow-hidden text-left text-ellipsis whitespace-pre rounded-sm outline-ring focus-visible:outline-2"
           title={event.message}
         >
-          {firstLine(event.message)}
+          {/* A bodyless event (OTLP) has no message: say so, so the button has a name. */}
+          {event.message ? firstLine(event.message) : <span className="text-muted-foreground italic">(no message)</span>}
         </button>
         {/* Narrow, the left bar marks the row and the label is for screen readers only. */}
         {target && (
