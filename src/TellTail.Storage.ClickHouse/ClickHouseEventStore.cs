@@ -87,10 +87,13 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(search.From, search.To, parameters, "timestamp");
+        var oldestFirst = search.Order == EventOrder.OldestFirst;
         if (search.After is { } after)
         {
-            // The plain `<=` lets the timestamp minmax indexes prune.
-            conditions.Add($"timestamp <= {{after_ts:DateTime64(9, 'UTC')}} AND (timestamp < {{after_ts:DateTime64(9, 'UTC')}} OR {IdOrder} < {{after_id:String}})");
+            // The plain `<=` / `>=` lets the timestamp minmax indexes prune.
+            conditions.Add(oldestFirst
+                ? $"timestamp >= {{after_ts:DateTime64(9, 'UTC')}} AND (timestamp > {{after_ts:DateTime64(9, 'UTC')}} OR {IdOrder} > {{after_id:String}})"
+                : $"timestamp <= {{after_ts:DateTime64(9, 'UTC')}} AND (timestamp < {{after_ts:DateTime64(9, 'UTC')}} OR {IdOrder} < {{after_id:String}})");
             // Exact, not truncated: rows stored before timestamps were truncated keep 100 ns precision.
             parameters.AddParameter("after_ts", after.Timestamp.UtcDateTime);
             parameters.AddParameter("after_id", after.Id.ToString());
@@ -106,7 +109,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         parameters.AddParameter("limit", search.Limit);
         var sql = $"SELECT {Columns} FROM events"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
-            + $" ORDER BY timestamp DESC, {IdOrder} DESC LIMIT {{limit:UInt32}}";
+            + (oldestFirst ? $" ORDER BY timestamp, {IdOrder} LIMIT {{limit:UInt32}}" : $" ORDER BY timestamp DESC, {IdOrder} DESC LIMIT {{limit:UInt32}}");
 
         return await ReadAsync(sql, parameters, async reader =>
         {

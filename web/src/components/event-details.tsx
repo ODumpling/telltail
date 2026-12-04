@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Minus, Plus, X } from 'lucide-react'
+import { AlignVerticalSpaceAround, Minus, Plus, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { useEventCopy } from '@/components/event-copy'
 import { PinControl } from '@/components/pin-control'
@@ -119,6 +119,12 @@ export function EventBody({ event, onFilter }: { event: LogEvent; onFilter: OnFi
         {field('Event type', { builtIn: 'EventType' }, event.templateHash)}
         {field('Template', { builtIn: 'MessageTemplate' }, event.messageTemplate)}
       </dl>
+      <Button asChild variant="outline" size="sm" className="mt-3 self-start">
+        <Link to="/events/$eventId/context" params={{ eventId: event.id }} title="The events just before and after this one, whatever the filter">
+          <AlignVerticalSpaceAround aria-hidden />
+          Show context
+        </Link>
+      </Button>
       {event.exception && (
         <Section title="Exception">
           {/* Stack traces keep their line breaks and indentation; long lines scroll. */}

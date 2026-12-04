@@ -24,3 +24,17 @@ export function formatDuration(seconds: number): string {
 
 /** An instant in the viewer's locale and time zone. */
 export const formatDateTime = (iso: string) => new Date(iso).toLocaleString()
+
+/** A message's first line, with ` …` when there are more. */
+export function firstLine(message: string) {
+  const end = message.search(/[\n\r\u2028\u2029]/)
+  return end < 0 ? message : `${message.slice(0, end)} …`
+}
+
+const pad = (n: number, width = 2) => String(n).padStart(width, '0')
+
+/** Local time as `YYYY-MM-DD HH:mm:ss.SSS`. */
+export function formatTimestamp(iso: string) {
+  const d = new Date(iso)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
+}

@@ -6,7 +6,10 @@ namespace TellTail.Core.Events;
 /// <summary>Read side of an event storage backend.</summary>
 public interface IEventQuery
 {
-    /// <summary>Returns matching events, newest first: <c>(timestamp DESC, id DESC)</c>.</summary>
+    /// <summary>
+    /// Returns matching events in <see cref="EventSearch.Order"/>: newest first <c>(timestamp DESC, id DESC)</c> by default,
+    /// or oldest first <c>(timestamp ASC, id ASC)</c>.
+    /// </summary>
     Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default);
 
     /// <summary>Runs a TQL aggregate query (<c>select ... group by ...</c>) over the events in a time range.</summary>
@@ -79,9 +82,25 @@ public sealed record EventSearch
     /// <summary>Only events before this time.</summary>
     public DateTimeOffset? To { get; init; }
 
-    /// <summary>Only events after this keyset position (strictly older, or same time with a smaller id).</summary>
+    /// <summary>
+    /// Only events after this keyset position in <see cref="Order"/>: newest first, strictly older (or the same time with a
+    /// smaller id); oldest first, strictly newer (or the same time with a larger id).
+    /// </summary>
     public EventCursor? After { get; init; }
+
+    /// <summary>The order of the results, and the direction <see cref="After"/> pages in.</summary>
+    public EventOrder Order { get; init; } = EventOrder.NewestFirst;
 
     /// <summary>Only events matching this parsed TQL filter.</summary>
     public Predicate? Filter { get; init; }
+}
+
+/// <summary>The order <see cref="IEventQuery.SearchAsync"/> returns events in; ties on timestamp break by id.</summary>
+public enum EventOrder
+{
+    /// <summary><c>(timestamp DESC, id DESC)</c>.</summary>
+    NewestFirst,
+
+    /// <summary><c>(timestamp ASC, id ASC)</c>.</summary>
+    OldestFirst,
 }

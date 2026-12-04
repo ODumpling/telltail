@@ -210,14 +210,15 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     }
 
     /// <summary>
-    /// Newest-first keyset search over the hot table and the cataloged segments overlapping the time range.
+    /// Keyset search over the hot table and the cataloged segments overlapping the time range, newest or oldest first.
     /// </summary>
     /// <remarks>
-    /// Reads hot first, then segments in descending <c>max_ts</c> order, in batches of 1, 2, 4, ... files.
-    /// Once the page is full, a segment whose newest event is older than the page's oldest can't contribute,
-    /// and neither can any after it, so the scan stops: a tail query touches a few segments however much
-    /// history there is. Each batch only returns rows at or after the page's oldest timestamp so far. A segment whose bloom
-    /// sidecar rules out the filter's message terms is dropped from its batch unread (sidecars load only as batches reach them).
+    /// Reads hot first, then segments in search order (newest first: descending <c>max_ts</c>; oldest first: ascending
+    /// <c>min_ts</c>), in batches of 1, 2, 4, ... files. Once the page is full, a segment that lies wholly beyond the page's
+    /// last event (newest first: its newest event is older; oldest first: its oldest is newer) can't contribute, and
+    /// neither can any after it, so the scan stops: a tail query touches a few segments however much history there is.
+    /// Each batch only returns rows up to the page's last timestamp so far. A segment whose bloom sidecar rules out the
+    /// filter's message terms is dropped from its batch unread (sidecars load only as batches reach them).
     /// </remarks>
     public async Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default)
     {
@@ -233,20 +234,24 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance);
         var read = search.Filter is not { } filter ? [] : AttributesRead(columns => SqlTranslator.Translate(filter, DuckDbDialect.Instance, columns: columns));
 
-        var page = await ReadPageAsync(connection, "events", [], search, tql, floor: null, cancellationToken);
+        var oldestFirst = search.Order == EventOrder.OldestFirst;
+        bool Reaches(SegmentFile segment, DateTimeOffset? bound) =>
+            bound is not { } b || (oldestFirst ? segment.MinTimestamp <= b : segment.MaxTimestamp >= b);
+
+        var page = await ReadPageAsync(connection, "events", [], search, tql, bound: null, cancellationToken);
         var next = 0;
         for (var batch = 1; next < segments.Count; batch *= 2)
         {
-            DateTimeOffset? floor = page.Count == search.Limit ? page[^1].Timestamp : null;
-            if (floor is not null && segments[next].MaxTimestamp < floor)
+            DateTimeOffset? bound = page.Count == search.Limit ? page[^1].Timestamp : null;
+            if (!Reaches(segments[next], bound))
             {
                 break;
             }
 
-            // Sorted by max_ts: the batch ends at the first segment that can't reach the page. Segments the sidecars
-            // rule out don't count towards it.
+            // Sorted in search order: the batch ends at the first segment that can't reach the page. Segments the
+            // sidecars rule out don't count towards it.
             var take = new List<SegmentFile>(batch);
-            while (take.Count < batch && next < segments.Count && (floor is null || segments[next].MaxTimestamp >= floor))
+            while (take.Count < batch && next < segments.Count && Reaches(segments[next], bound))
             {
                 var segment = segments[next++];
                 if (mayMatch?.Invoke(segment.Path) != false)
@@ -263,8 +268,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             var source = new QuerySource(read, take);
             var (relation, parameters) = source.Relation(this, hot: false, take);
             var batchTql = source.IsEmpty ? tql : SqlTranslator.Translate(search.Filter!, DuckDbDialect.Instance, columns: source.Column);
-            var rows = await ReadPageAsync(connection, relation, parameters, search, batchTql, floor, cancellationToken);
-            page = Merge(page, rows, search.Limit);
+            var rows = await ReadPageAsync(connection, relation, parameters, search, batchTql, bound, cancellationToken);
+            page = Merge(page, rows, search.Limit, oldestFirst);
         }
 
         return page;
@@ -275,10 +280,15 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     public async Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
         PropertyCatalog.FromEvents(await SearchAsync(new EventSearch { Limit = sampleSize }, cancellationToken));
 
+    /// <summary>
+    /// One page of <paramref name="search"/> from <paramref name="source"/>; <paramref name="bound"/> is the last timestamp
+    /// the page so far reaches (rows beyond it in search order can't make the page).
+    /// </summary>
     private static async Task<List<LogEvent>> ReadPageAsync(
         DuckDBConnection connection, string source, IReadOnlyList<DuckDBParameter> sourceParameters, EventSearch search, SqlFilter? tql,
-        DateTimeOffset? floor, CancellationToken cancellationToken)
+        DateTimeOffset? bound, CancellationToken cancellationToken)
     {
+        var oldestFirst = search.Order == EventOrder.OldestFirst;
         var conditions = new List<string>(5);
         if (search.From is not null)
         {
@@ -292,13 +302,15 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
 
         if (search.After is not null)
         {
-            // The plain `<=` lets DuckDB prune Parquet row groups on timestamp min/max.
-            conditions.Add("timestamp <= $after_ts AND (timestamp < $after_ts OR id < $after_id)");
+            // The plain `<=` / `>=` lets DuckDB prune Parquet row groups on timestamp min/max.
+            conditions.Add(oldestFirst
+                ? "timestamp >= $after_ts AND (timestamp > $after_ts OR id > $after_id)"
+                : "timestamp <= $after_ts AND (timestamp < $after_ts OR id < $after_id)");
         }
 
-        if (floor is not null)
+        if (bound is not null)
         {
-            conditions.Add("timestamp >= $floor");
+            conditions.Add(oldestFirst ? "timestamp <= $bound" : "timestamp >= $bound");
         }
 
         if (tql is not null)
@@ -309,7 +321,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         await using var command = connection.CreateCommand();
         command.CommandText = $"SELECT {Columns} FROM {source}"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
-            + " ORDER BY timestamp DESC, id DESC LIMIT $limit";
+            + (oldestFirst ? " ORDER BY timestamp, id LIMIT $limit" : " ORDER BY timestamp DESC, id DESC LIMIT $limit");
         command.Parameters.Add(new DuckDBParameter("limit", search.Limit));
         AddTimeParameters(command, search.From, search.To);
         if (search.After is { } after)
@@ -318,9 +330,9 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             command.Parameters.Add(new DuckDBParameter("after_id", after.Id));
         }
 
-        if (floor is not null)
+        if (bound is not null)
         {
-            command.Parameters.Add(new DuckDBParameter("floor", floor.Value));
+            command.Parameters.Add(new DuckDBParameter("bound", bound.Value));
         }
 
         foreach (var parameter in tql?.Parameters ?? [])
@@ -360,8 +372,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         return results;
     }
 
-    /// <summary>Merges two newest-first lists, keeping the first <paramref name="limit"/>.</summary>
-    private static List<LogEvent> Merge(List<LogEvent> a, List<LogEvent> b, int limit)
+    /// <summary>Merges two lists in the same order (oldest or newest first), keeping the first <paramref name="limit"/>.</summary>
+    private static List<LogEvent> Merge(List<LogEvent> a, List<LogEvent> b, int limit, bool oldestFirst)
     {
         if (b.Count == 0)
         {
@@ -372,7 +384,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         int i = 0, j = 0;
         while (merged.Count < limit && (i < a.Count || j < b.Count))
         {
-            merged.Add(j == b.Count || (i < a.Count && NewestFirst(a[i], b[j]) <= 0) ? a[i++] : b[j++]);
+            merged.Add(j == b.Count || (i < a.Count && (oldestFirst ? -NewestFirst(a[i], b[j]) : NewestFirst(a[i], b[j])) <= 0) ? a[i++] : b[j++]);
         }
 
         return merged;

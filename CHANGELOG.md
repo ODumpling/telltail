@@ -4,6 +4,10 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ## Unreleased
 
+### Added
+
+- **Surrounding events:** **Show context** in the event details opens the events just before and after an event by timestamp, ignoring the search filter. The event is highlighted, more can be loaded on either side, and the list can be narrowed to the same service, resource or trace. API: `GET /api/events/{id}/context`.
+
 ### Changed
 
 - **Breaking:** the ingest counters `telltail.ingest.events.committed` and `telltail.ingest.events.failed` are now `telltail.ingest.records.committed` and `telltail.ingest.records.failed`. They count log events and spans (split by the `signal` tag, `logs` or `traces`), so the old names were misleading. Update dashboards and alerts that use them.

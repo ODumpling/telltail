@@ -26,6 +26,7 @@ import {
 } from '@/lib/api'
 import { saveFile, type ExportOption } from '@/lib/export'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
+import { firstLine, formatTimestamp } from '@/lib/format'
 import { appendFilter } from '@/lib/property-filter'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
@@ -559,17 +560,4 @@ function EventRow({
       </div>
     </div>
   )
-}
-
-function firstLine(message: string) {
-  const end = message.search(/[\n\r\u2028\u2029]/)
-  return end < 0 ? message : `${message.slice(0, end)} …`
-}
-
-const pad = (n: number, width = 2) => String(n).padStart(width, '0')
-
-/** Local time as `YYYY-MM-DD HH:mm:ss.SSS`. */
-function formatTimestamp(iso: string) {
-  const d = new Date(iso)
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
 }
