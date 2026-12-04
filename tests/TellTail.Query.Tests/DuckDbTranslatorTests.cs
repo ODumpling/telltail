@@ -60,14 +60,23 @@ public sealed class DuckDbTranslatorTests
         { "@Level in ['Error']", "(level = $tql0)", ["Error"] },
         { "@Service not in ['a', 'b']", "(NOT coalesce(service IN ($tql0, $tql1), false))", ["a", "b"] },
         { "@Service in ['a', null]", "(coalesce(service = $tql0, false) OR (service IS NULL))", ["a"] },
-        { "StatusCode in [200, 204]", $"coalesce({Num} IN ($tql1, $tql2), false)", ["/StatusCode", 200.0, 204.0] },
+        // Numbers compare one by one: IN converts its values to the column's type, which = doesn't.
+        {
+            "StatusCode in [200, 204]", $"(coalesce({Num} = $tql1, false) OR coalesce({Num.Replace("$tql0", "$tql2")} = $tql3, false))",
+            ["/StatusCode", 200.0, "/StatusCode", 204.0]
+        },
+        { "@EventType in [1, 2]", "((template_hash = $tql0) OR (template_hash = $tql1))", [1.0, 2.0] },
+        { "a in ['x', 'y', null, null]", $"(coalesce({Str} IN ($tql1, $tql2), false) OR (coalesce(json_type(attributes, $tql3), 'NULL') = 'NULL'))", ["/a", "x", "y", "/a"] },
         {
             "Code not in [1, 'x', 2, null, true]",
-            "(NOT (coalesce(" + Num + " IN ($tql1, $tql2), false) OR coalesce(" + Str.Replace("$tql0", "$tql3") + " = $tql4, false)"
-            + " OR (coalesce(json_type(attributes, $tql5), 'NULL') = 'NULL') OR coalesce(" + Bool.Replace("$tql0", "$tql6") + " = $tql7, false)))",
-            ["/Code", 1.0, 2.0, "/Code", "x", "/Code", "/Code", true]
+            "(NOT (coalesce(" + Num + " = $tql1, false) OR coalesce(" + Num.Replace("$tql0", "$tql2") + " = $tql3, false)"
+            + " OR coalesce(" + Str.Replace("$tql0", "$tql4") + " = $tql5, false)"
+            + " OR (coalesce(json_type(attributes, $tql6), 'NULL') = 'NULL') OR coalesce(" + Bool.Replace("$tql0", "$tql7") + " = $tql8, false)))",
+            ["/Code", 1.0, "/Code", 2.0, "/Code", "x", "/Code", "/Code", true]
         },
-        { "@Resource.x in ['a', 'b', 1, 2]", "(coalesce(map_extract_value(resource, $tql0) IN ($tql1, $tql2), false) OR false)", ["x", "a", "b"] },
+        { "@Resource.x in ['a', 'b', 1, 2]", "coalesce(map_extract_value(resource, $tql0) IN ($tql1, $tql2), false)", ["x", "a", "b"] },
+        { "@Resource.x not in [1, true]", "(NOT false)", [] },
+        { "@Resource.x in [1, null]", "(map_extract_value(resource, $tql0) IS NULL)", ["x"] },
         {
             "@Id in ['0193a5c2-7d1e-7c3a-8f00-123456789abc', '0193a5c2-7d1e-7c3a-8f00-123456789abd']", "(id IN ($tql0, $tql1))",
             [Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abc"), Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abd")]

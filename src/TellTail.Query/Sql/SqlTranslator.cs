@@ -282,16 +282,24 @@ public static class SqlTranslator
         }
 
         // Exactly the OR of property = value for each value: values of one type share one IN list over the same
-        // expression (one JSON extraction for an attribute); a type with one value, and null, are plain comparisons.
+        // expression (one JSON extraction for an attribute); null, a type with one value, and numbers are plain
+        // comparisons (IN compares numbers by the list's or column's type, not as = does: ClickHouse's sets tell -0
+        // from 0). Resource values are text, so other types can't match.
         private string InList(InList list)
         {
             var terms = new List<string>();
             foreach (var group in list.Values.GroupBy(v => v is NullLiteral ? null : (SqlType?)Value(v).Type))
             {
                 var values = group.ToList();
-                if (group.Key is not { } type || values.Count == 1 || (list.Property is ResourceProperty && type != SqlType.String))
+                if (list.Property is ResourceProperty && group.Key is { } other && other != SqlType.String)
                 {
-                    terms.Add(Comparison(new Comparison(list.Property, ComparisonOperator.Equal, values[0], values[0].Span)));
+                    continue;
+                }
+
+                if (group.Key is not { } type || values.Count == 1 || type == SqlType.Number)
+                {
+                    terms.AddRange((group.Key is null ? values.Take(1) : values)
+                        .Select(v => Comparison(new Comparison(list.Property, ComparisonOperator.Equal, v, v.Span))));
                     continue;
                 }
 
@@ -303,12 +311,16 @@ public static class SqlTranslator
                     _ => throw Unsupported(list.Property),
                 };
 
-                // ClickHouse's IN sets tell -0 from 0, which = doesn't; bind -0 as 0.
-                var bound = string.Join(", ", values.Select(v => Value(v).Value).Select(x => Bind(x is 0.0 ? 0.0 : x, type)));
+                var bound = string.Join(", ", values.Select(v => Bind(Value(v).Value, type)));
                 terms.Add(nullable ? $"coalesce({expression} IN ({bound}), false)" : $"({expression} IN ({bound}))");
             }
 
-            var any = terms.Count == 1 ? terms[0] : $"({string.Join(" OR ", terms)})";
+            var any = terms.Count switch
+            {
+                0 => "false",
+                1 => terms[0],
+                _ => $"({string.Join(" OR ", terms)})",
+            };
             return list.Negated ? $"(NOT {any})" : any;
         }
 

@@ -16,7 +16,7 @@ public sealed class SpanFilterTests
         { "'orders'", "(contains(lower(name), lower($tql0)))", ["orders"] },
         { "@Name matches '^GET /api/'", "(regexp_matches(name, $tql0))", ["(^GET /api/)"] },
         { "@Status in ['error', 'OK', 'nope']", "(status IN ($tql0, $tql1, $tql2))", ["Error", "Ok", "nope"] },
-        { "@Duration not in [1, 2.5]", "(NOT ((duration_ns / 1000000.0) IN ($tql0, $tql1)))", [1.0, 2.5] },
+        { "@Duration not in [1, 2.5]", "(NOT (((duration_ns / 1000000.0) = $tql0) OR ((duration_ns / 1000000.0) = $tql1)))", [1.0, 2.5] },
     };
 
     [Theory]

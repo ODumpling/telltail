@@ -36,7 +36,8 @@ public sealed class ClickHouseTranslatorTests
         },
         { "@Message like 'a_b%'", "(message LIKE {tql0:String})", ["a\\_b%"] },
         { "@Level not in ['Error', 'Fatal']", "(NOT (level IN ({tql0:String}, {tql1:String})))", ["Error", "Fatal"] },
-        { "StatusCode in [200, 204, null]", $"(coalesce({Num} IN ({{tql1:Float64}}, {{tql2:Float64}}), false) OR (JSONType({Raw.Replace("tql0", "tql3")}) = 'Null'))", ["[\"StatusCode\"]", 200.0, 204.0, "[\"StatusCode\"]"] },
+        { "Service in ['a', 'b', null]", $"(coalesce({Str} IN ({{tql1:String}}, {{tql2:String}}), false) OR (JSONType({Raw.Replace("tql0", "tql3")}) = 'Null'))", ["[\"Service\"]", "a", "b", "[\"Service\"]"] },
+        { "@EventType in [-1, 4]", "((template_hash = {tql0:Float64}) OR (template_hash = {tql1:Float64}))", [-1.0, 4.0] },
         {
             "'Boom'",
             "(position(lowerUTF8(replaceAll(replaceAll(message, 'İ', 'I'), 'Σ', 'σ')), lowerUTF8(replaceAll(replaceAll({tql0:String}, 'İ', 'I'), 'Σ', 'σ'))) > 0)",
