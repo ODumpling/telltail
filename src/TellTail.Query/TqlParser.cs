@@ -503,7 +503,11 @@ public static partial class TqlParser
 
                     var negated = RequireNumber(RequireValue(ParseExpression(PrefixPrecedence)), "-");
                     _depth--;
-                    return CheckDepth(new Negation(negated, TextSpan.Between(token.Span, negated.Span)));
+
+                    // -(5) is the number -5, which prints back as one.
+                    return negated is NumberLiteral literal
+                        ? new NumberLiteral(-literal.Value, TextSpan.Between(token.Span, negated.Span))
+                        : CheckDepth(new Negation(negated, TextSpan.Between(token.Span, negated.Span)));
                 case TokenKind.True or TokenKind.False:
                     return new BooleanLiteral(token.Kind == TokenKind.True, token.Span);
                 case TokenKind.Null:

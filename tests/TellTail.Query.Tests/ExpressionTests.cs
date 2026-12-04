@@ -271,6 +271,8 @@ public sealed class ExpressionTests
     [InlineData("if a > 1 then 'x' else 'y' = b")]
     [InlineData("a / b != c % d")]
     [InlineData("`if` - 1 > 0")]
+    [InlineData("-(5) = a")]
+    [InlineData("- -a = -(-(5))")]
     [InlineData("if -a > 0 then -a else a > 1")]
     public void Expressions_print_back_to_the_same_tree(string tql)
     {

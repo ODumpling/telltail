@@ -207,6 +207,8 @@ public static class FilterCases
         { "Elapsed = 500 and Elapsed % (big * 1e300) = null", ["e3"] },
         { "Elapsed % -5 = 2", ["e1"] },
         { "(1e300 % 1e-300) - (1e300 % 1e-300) = null", All },
+        { "(1e308 % 1e-300) * 0 = null", All },
+        { "@EventType % 1e-320 * 0 > 1 or (1e308 % 0.5) * 0 > 1", [] },
         { "Elapsed / z = null", All },
         { "1 / z > 0 or 1 / z < 0", [] },
         { "-Elapsed > 0", ["e4"] },

@@ -60,6 +60,13 @@ describe('QueryEditor', () => {
     expect(text('.tql-property')).toEqual(['Bytes', 'Size', 'if', 'Then.x', 'a', 'b', 'a'])
   })
 
+  it('highlights an if that ends a line as a keyword', async () => {
+    renderEditor({ value: 'if\nBytes > 1 then 1 else 0 = 1' })
+
+    const box = editorBox()
+    await waitFor(() => expect([...box.querySelectorAll('.tql-keyword')].map((e) => e.textContent)).toEqual(['if', 'then', 'else']))
+  })
+
   it('highlights in and not in only as operators after an operand', async () => {
     renderEditor({ value: "a in [1, 'x'] or b not in [null] or not in = 2" })
 

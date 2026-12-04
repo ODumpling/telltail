@@ -198,7 +198,8 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
       const after = state.prev
       // After an operand, not after a contextual keyword (where in in [1] group by in).
       if ((textOperators.has(word) || word === 'in') && isOperand(after) && !state.prevWord) style = 'keyword'
-      else if (word === 'if' && !(isOperand(after) && !state.prevWord) && startsCondition(text, end)) {
+      // The line is all the highlighter sees: an if that ends one starts a conditional on the next.
+      else if (word === 'if' && !(isOperand(after) && !state.prevWord) && (startsCondition(text, end) || /^\s*$/.test(text.slice(end)))) {
         style = 'keyword'
         state.ifs.push('then')
       } else if (word === state.ifs.at(-1) && isOperand(after) && !state.prevWord) {
