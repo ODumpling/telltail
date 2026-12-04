@@ -348,16 +348,16 @@ public sealed partial class StorageMigration(
         }
 
         using var migration = opened.Migration!;
-
-        // Retention deleting a segment the cutover copies or counts would fail it; the pause waits for a pass running now.
-        using var retentionPause = await store.PauseRetentionAsync(cancellationToken);
-        _cuttingOver = true;
         _stopRequested = false;
         _error = null;
         StartRun();
         var progress = new SyncProgress(p => OnCopied(p, pausable: false));
         try
         {
+            // Retention deleting a segment the cutover copies or counts would fail it; the pause waits for a pass running now.
+            using var retentionPause = await store.PauseRetentionAsync(cancellationToken);
+            _cuttingOver = true;
+
             // Outside the hold, so it only covers what is sealed from here on (see CopyAsync for the barrier).
             var sealedSince = await ListSegmentsAsync(cancellationToken);
             using (await writes.HoldWritesAsync(cancellationToken))

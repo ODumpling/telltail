@@ -252,14 +252,15 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     [Fact]
     public async Task A_query_the_connection_timeout_cuts_off_is_killed_on_the_server()
     {
-        // The connection string's own timeout, shorter than Query:Timeout: the request token never cancels. The kill
-        // goes through a client of its own, as the store's does.
-        using var client = new ClickHouseClient(new ClickHouseClientSettings(fixture.ConnectionString("default")) { Timeout = TimeSpan.FromSeconds(1) });
-        using var killer = fixture.Client("default");
+        // The connection string's own timeout, shorter than Query:Timeout: the request token never cancels. The store's
+        // kill client keeps a timeout of its own.
+        var connectionString = fixture.ConnectionString("default") + ";Timeout=1";
+        Assert.Equal(TimeSpan.FromSeconds(1), new ClickHouseClientSettings(connectionString).Timeout);
+        using var store = await ClickHouseEventStore.OpenAsync(new ClickHouseOptions { ConnectionString = connectionString }, Ct);
         var queryId = Guid.NewGuid().ToString();
 
-        var failure = await Assert.ThrowsAnyAsync<Exception>(() => ClickHouseEventStore.ReadAsync(
-            client, killer, "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(Ct), Ct, queryId));
+        var failure = await Assert.ThrowsAnyAsync<Exception>(() => store.ReadAsync(
+            "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(Ct), Ct, queryId));
 
         Assert.IsNotType<ClickHouseServerException>(failure);
         await AssertStoppedAsync(queryId);

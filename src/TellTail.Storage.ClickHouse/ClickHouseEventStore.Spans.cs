@@ -71,7 +71,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        return await ReadAsync(_client, _killer, sql, parameters, async reader =>
+        return await ReadAsync(sql, parameters, async reader =>
         {
             var spans = new List<Span>();
             while (await reader.ReadAsync(cancellationToken))
@@ -158,7 +158,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        return await ReadAsync(_client, _killer, sql, parameters, async reader =>
+        return await ReadAsync(sql, parameters, async reader =>
         {
             var traces = new List<TraceSummary>();
             while (await reader.ReadAsync(cancellationToken))

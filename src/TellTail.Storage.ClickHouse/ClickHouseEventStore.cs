@@ -107,7 +107,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + $" ORDER BY timestamp DESC, {IdOrder} DESC LIMIT {{limit:UInt32}}";
 
-        return await ReadAsync(_client, _killer, sql, parameters, async reader =>
+        return await ReadAsync(sql, parameters, async reader =>
         {
             var results = new List<LogEvent>(search.Limit);
             while (await reader.ReadAsync(cancellationToken))
@@ -145,7 +145,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         parameters.AddParameter("limit", aggregation.Limit + 1);
 
         var columns = aggregation.Query.Columns;
-        return await ReadAsync(_client, _killer, statement.Sql, parameters, async reader =>
+        return await ReadAsync(statement.Sql, parameters, async reader =>
         {
             var rows = new List<object?[]>();
             while (await reader.ReadAsync(cancellationToken))
@@ -187,8 +187,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// <remarks>
     /// Each pass ends by making sure TTL merges run on a table the policy gives a TTL (after its own TTL change, so they
     /// never resume under expiries the new TTL hasn't recalculated): a process that crashed while changing a TTL
-    /// (<see cref="SetTtlAsync"/>) leaves them stopped until ClickHouse restarts. Skipped while the table has a mutation
-    /// in progress, which may be another node's TTL change (a manual run isn't limited to the leader).
+    /// (<see cref="SetTtlAsync"/>) leaves them stopped until ClickHouse restarts. Skipped unless the table's TTL is
+    /// already the policy's and no mutation is in progress (another node's TTL change may be pending).
     /// </remarks>
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
@@ -196,8 +196,16 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         var spans = await DropExpiredPartitionsAsync("spans", now - policy.Spans, cancellationToken);
         await SetTtlAsync("events", "timestamp", policy.Events, cancellationToken);
         await SetTtlAsync("spans", "start", policy.Spans, cancellationToken);
-        await StartTtlMergesAsync("events", policy.Events, cancellationToken);
-        await StartTtlMergesAsync("spans", policy.Spans, cancellationToken);
+        // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
+        if (policy.Events is not null)
+        {
+            await StartTtlMergesAsync("events", "timestamp", policy.Events, cancellationToken);
+        }
+
+        if (policy.Spans is not null)
+        {
+            await StartTtlMergesAsync("spans", "start", policy.Spans, cancellationToken);
+        }
         return new RetentionResult(
             now - policy.Events, events.Partitions + spans.Partitions, events.Rows + spans.Rows, events.Bytes + spans.Bytes, now - policy.Spans)
         {
@@ -207,10 +215,13 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     private const int AccessDenied = 497;
 
-    private async Task StartTtlMergesAsync(string table, TimeSpan? age, CancellationToken cancellationToken)
+    // Only once the table's TTL is the policy's and no change (mutation) is running on it: the expiries are then the
+    // policy's, so resumed merges drop only what it expires. Otherwise a TTL change is pending (this pass's ALTER the
+    // client gave up on, or another node's that hasn't been sent or materialized yet; a manual run isn't limited to the
+    // leader) and the restart waits for a later pass. A change that keeps failing holds it off too, erring on keeping data.
+    private async Task StartTtlMergesAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
     {
-        // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
-        if (age is null)
+        if (!HasTtl(await CreateTableQueryAsync(table, cancellationToken), TtlClause(column, age)))
         {
             return;
         }
@@ -235,46 +246,62 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
     }
 
-    // Only when it differs (ClickHouse prints the TTL as written here). A new TTL is materialized before TTL merges
+    private static string? TtlClause(string column, TimeSpan? age) => age switch
+    {
+        null => null,
+        { } a when a.Ticks % TimeSpan.TicksPerDay == 0 => $"TTL toDateTime({column}) + toIntervalDay({(long)a.TotalDays})",
+        { } a => $"TTL toDateTime({column}) + toIntervalSecond({(long)a.TotalSeconds})",
+    };
+
+    // ClickHouse prints the TTL as written by TtlClause.
+    private static bool HasTtl(string createTableQuery, string? ttl) => ttl is null
+        ? !createTableQuery.Contains(" TTL ", StringComparison.Ordinal)
+        : createTableQuery.Contains(ttl + " ", StringComparison.Ordinal) || createTableQuery.EndsWith(ttl, StringComparison.Ordinal);
+
+    private async Task<string> CreateTableQueryAsync(string table, CancellationToken cancellationToken)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("table", table);
+        using var reader = await _client.ExecuteReaderAsync(
+            "SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = {table:String}",
+            parameters, null, cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return reader.GetString(0);
+    }
+
+    // Only when it differs. A new TTL is materialized before TTL merges
     // resume: parts keep the expiry computed under the old TTL until then, and a TTL merge would drop a part whose old
     // expiry has passed even if the new limit keeps it. The tables only recalculate expiries on materialize (schema).
     private async Task SetTtlAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
     {
-        var ttl = age switch
-        {
-            null => null,
-            { } a when a.Ticks % TimeSpan.TicksPerDay == 0 => $"TTL toDateTime({column}) + toIntervalDay({(long)a.TotalDays})",
-            { } a => $"TTL toDateTime({column}) + toIntervalSecond({(long)a.TotalSeconds})",
-        };
-        var parameters = new ClickHouseParameterCollection();
-        parameters.AddParameter("table", table);
-        string current;
-        using (var reader = await _client.ExecuteReaderAsync(
-            "SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = {table:String}",
-            parameters, null, cancellationToken))
-        {
-            await reader.ReadAsync(cancellationToken);
-            current = reader.GetString(0);
-        }
-
-        var alter = ttl is null
-            ? current.Contains(" TTL ", StringComparison.Ordinal) ? "REMOVE TTL" : null
-            : current.Contains(ttl + " ", StringComparison.Ordinal) || current.EndsWith(ttl, StringComparison.Ordinal) ? null : "MODIFY " + ttl;
+        var ttl = TtlClause(column, age);
+        var alter = HasTtl(await CreateTableQueryAsync(table, cancellationToken), ttl) ? null : ttl is null ? "REMOVE TTL" : "MODIFY " + ttl;
         if (alter is null)
         {
             return;
         }
 
-        // Not cancelled midway: merges must neither stay paused nor resume before the expiries are recalculated.
+        // Not cancelled midway: merges must neither stay paused nor resume before the expiries are recalculated. If the
+        // ALTER fails on the client (e.g. a short connection Timeout) it may still be running: merges then resume only
+        // once no change is running (this or a later pass).
         cancellationToken.ThrowIfCancellationRequested();
+        var altered = false;
         try
         {
             await _client.ExecuteNonQueryAsync($"SYSTEM STOP TTL MERGES {table}", null, null, CancellationToken.None);
             await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS mutations_sync = 1", null, null, CancellationToken.None);
+            altered = true;
         }
         finally
         {
-            await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, CancellationToken.None);
+            if (altered)
+            {
+                await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, CancellationToken.None);
+            }
+            else
+            {
+                await StartTtlMergesAsync(table, column, age, CancellationToken.None);
+            }
         }
     }
 
@@ -355,19 +382,35 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null)
     {
         var id = queryId ?? Guid.NewGuid().ToString();
-        using var kill = cancellationToken.Register(() => _ = KillAsync(killer, id));
+        var killed = 0;
+        void Kill()
+        {
+            if (Interlocked.Exchange(ref killed, 1) == 0)
+            {
+                _ = KillAsync(killer, id);
+            }
+        }
+
+        // Both paths: a cancellation can end the read (the driver's own callback runs first) before this callback has
+        // run, and disposing the registration then drops it.
+        using var registration = cancellationToken.Register(Kill);
         try
         {
             using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id }, cancellationToken);
             return await read(reader);
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch
         {
-            // A server-side error has already ended the query; the kill is then a no-op.
-            _ = KillAsync(killer, id);
+            // After a server-side error the query has already ended; the kill is then a no-op.
+            Kill();
             throw;
         }
     }
+
+    /// <summary><see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?)"/> with this store's clients.</summary>
+    internal Task<T> ReadAsync<T>(
+        string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null) =>
+        ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId);
 
     private static async Task KillAsync(ClickHouseClient client, string queryId)
     {

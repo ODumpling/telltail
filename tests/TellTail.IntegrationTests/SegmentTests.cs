@@ -28,6 +28,10 @@ public sealed class SegmentTests : IDisposable
         Assert.Contains(_dataPath, refused.Message);
         Assert.Equal(1, store.HotRowCount);
 
+        // Caught by the in-process guard, not just the lock file (which some file systems don't enforce).
+        var trailing = Assert.Throws<DataFolderInUseException>(() => DuckDbEventStore.Open(_dataPath + Path.DirectorySeparatorChar));
+        Assert.Contains("this process already has a store open", trailing.Message);
+
         store.Dispose();
         using var reopened = DuckDbEventStore.Open(_dataPath);
         Assert.Equal(1, reopened.HotRowCount);
