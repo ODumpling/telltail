@@ -66,6 +66,57 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task Aggregates_expressions()
+    {
+        // Elapsed + Status: 300, 800, 250, 400 ("slow", a missing Elapsed and a missing Status are null).
+        var result = await QueryAsync(new
+        {
+            query = "select sum(Elapsed / 10), sum(if @Level = 'Error' then 1 else 0), count(Elapsed * 1), max(-Elapsed), "
+                + "avg(Elapsed + Status), sum(Elapsed / (Status - 200)), count(distinct Elapsed % 100), percentile(Elapsed * 2, 50)",
+        });
+
+        Assert.Equal("[[105,2,5,-50,437.5,1,2,400]]", result.GetProperty("rows").GetRawText());
+        Assert.Equal("sum(if (@Level = 'Error') then 1 else 0)", result.GetProperty("columns")[1].GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task Groups_by_expressions()
+    {
+        var numbers = await QueryAsync(new { query = "select count(*) group by Status / 100" });
+        var text = await QueryAsync(new { query = "select count(*), sum(Elapsed) group by if Status >= 500 then 'error' else 'ok'" });
+        var compared = await QueryAsync(new { query = "select count(*) where Elapsed > Status / 2" });
+
+        Assert.Equal("""[{"name":"Status / 100","type":"number","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}]""", numbers.GetProperty("columns").GetRawText());
+        Assert.Equal("[[2,3],[5,2],[4.04,1],[null,1]]", numbers.GetProperty("rows").GetRawText());
+        Assert.Equal("""[["ok",5,750],["error",2,300]]""", text.GetProperty("rows").GetRawText());
+        Assert.Equal("[[2]]", compared.GetProperty("rows").GetRawText());
+    }
+
+    [Fact]
+    public async Task Zero_and_negative_zero_results_group_and_count_as_one()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, """[{ "message": "a", "n": 1 }, { "message": "b", "n": -1 }, { "message": "c", "n": 0 }, { "message": "d", "n": -0.0 }]""");
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*), count(distinct n * 0) group by n * 0" }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("[[0,4,1]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+    }
+
+    [Fact]
+    public async Task Infinite_and_missing_results_group_and_count_as_null()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, """[{ "message": "a", "n": 1e300 }, { "message": "b", "n": -1e300 }, { "message": "c" }, { "message": "d", "n": 2 }]""");
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*), count(n * 1e300 / 1e300), count(distinct n * 1e300 / 1e300) group by n * 1e300 / 1e300" }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("[[null,3,0,0],[2,1,1,1]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+    }
+
+    [Fact]
     public async Task Interpolates_percentiles_between_values()
     {
         var result = await QueryAsync(new { query = "select percentile(Elapsed, 25), percentile(Elapsed, 90), percentile(Elapsed, 0)" });

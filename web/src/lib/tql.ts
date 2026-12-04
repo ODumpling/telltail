@@ -16,7 +16,7 @@ export type TokenType =
   | 'builtin' // @Level, @Resource.key
   | 'keyword' // and, or, not
   | 'atom' // true, false, null
-  | 'operator'
+  | 'operator' // comparisons and + - / % (* is 'star')
   | 'open' // ( or [
   | 'close' // ) or ]
   | 'comma'
@@ -86,7 +86,7 @@ function readToken(text: string, pos: number): { type: TokenType; end: number } 
     return { type: keywords.has(word) ? 'keyword' : atoms.has(word) ? 'atom' : 'name', end }
   }
   if (['!=', '<>', '<=', '>='].includes(two)) return { type: 'operator', end: pos + 2 }
-  if (c === '=' || c === '<' || c === '>' || c === '-') return { type: 'operator', end: pos + 1 }
+  if (c === '=' || c === '<' || c === '>' || c === '-' || c === '+' || c === '/' || c === '%') return { type: 'operator', end: pos + 1 }
   if (c === '(' || c === '[') return { type: 'open', end: pos + 1 }
   if (c === ')' || c === ']') return { type: 'close', end: pos + 1 }
   if (c === ',') return { type: 'comma', end: pos + 1 }
@@ -128,16 +128,62 @@ const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percenti
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
 
+/**
+ * Whether `if` at `pos` (just after it) starts a conditional rather than naming an attribute, as the server's parser
+ * decides: the next token has to start its condition (`if = 1` and `if in [1]` are the attribute `if`).
+ */
+function startsCondition(text: string, pos: number): boolean {
+  let i = pos
+  while (i < text.length && /\s/.test(text[i])) i++
+  if (i >= text.length) return false
+  const { type, end } = readToken(text, i)
+  const word = text.slice(i, end).toLowerCase()
+  if (type === 'keyword') return word === 'not' && !/^\s*in(?![\p{L}\p{N}_.])/iu.test(text.slice(end))
+  if (type === 'name') return !textOperators.has(word) && !['in', 'then', 'else'].includes(word)
+  if (type === 'operator') return text[i] === '-'
+  return type === 'open' ? text[i] === '(' : type === 'builtin' || type === 'string' || type === 'number' || type === 'atom'
+}
+
+/** The `if`, `then` and `else` keywords among `tokens` of `text`: if opens a conditional, then and else follow an operand. */
+function conditionalKeywords(text: string, tokens: Token[]): { keywords: Set<number>; pending: 'then' | 'else' | null } {
+  const keywords = new Set<number>()
+  const open: ('then' | 'else')[] = []
+  tokens.forEach((token, i) => {
+    const word = token.text.toLowerCase()
+    const prev = tokens[i - 1]
+    // count(distinct if ...): distinct after ( is a keyword.
+    const keywordBefore = /^(where|by|select)$/i.test(prev?.text ?? '') || (/^distinct$/i.test(prev?.text ?? '') && tokens[i - 2]?.text === '(')
+    const afterOperand = prev && isOperand(prev.type) && !keywords.has(i - 1) && !keywordBefore
+    if (token.type !== 'name') return
+    if (word === 'if' && !afterOperand && startsCondition(text, token.to)) {
+      keywords.add(i)
+      open.push('then')
+    } else if (word === open.at(-1) && afterOperand) {
+      keywords.add(i)
+      if (open.pop() === 'then') open.push('else')
+    }
+  })
+  return { keywords, pending: open.at(-1) ?? null }
+}
+
 // select like 'x', select in [...], select not in [...]: filters on an attribute called select (as isAggregateQuery).
 const filterAfterSelect = (rest: string) => /^\s*(?:like|ci_contains|matches|in|not)(?![\p{L}\p{N}_.])/iu.test(rest)
 
-type HighlightState = { prev: TokenType | null; prevWord: string; select: boolean; first: boolean; infixNot: boolean }
+type HighlightState = {
+  prev: TokenType | null
+  prevWord: string
+  select: boolean
+  first: boolean
+  infixNot: boolean
+  /** The keywords open conditionals wait for, innermost last. */
+  ifs: ('then' | 'else')[]
+}
 
 /** Highlighting: keywords, contextual words (like, select ... where ... group by), functions, properties, values. */
 export const tqlLanguage = StreamLanguage.define<HighlightState>({
   name: 'tql',
-  startState: () => ({ prev: null, prevWord: '', select: false, first: true, infixNot: false }),
-  copyState: (state) => ({ ...state }),
+  startState: () => ({ prev: null, prevWord: '', select: false, first: true, infixNot: false, ifs: [] }),
+  copyState: (state) => ({ ...state, ifs: [...state.ifs] }),
   token(stream, state) {
     if (stream.eatSpace()) return null
     const text = stream.string
@@ -152,6 +198,14 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
       const after = state.prev
       // After an operand, not after a contextual keyword (where in in [1] group by in).
       if ((textOperators.has(word) || word === 'in') && isOperand(after) && !state.prevWord) style = 'keyword'
+      // The line is all the highlighter sees: an if that ends one starts a conditional on the next.
+      else if (word === 'if' && !(isOperand(after) && !state.prevWord) && (startsCondition(text, end) || /^\s*$/.test(text.slice(end)))) {
+        style = 'keyword'
+        state.ifs.push('then')
+      } else if (word === state.ifs.at(-1) && isOperand(after) && !state.prevWord) {
+        style = 'keyword'
+        if (state.ifs.pop() === 'then') state.ifs.push('else')
+      }
       else if (word === 'in' && state.infixNot) style = 'keyword' // property not in [...]
       else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next) && !filterAfterSelect(text.slice(end))) {
         style = 'keyword'
@@ -256,7 +310,9 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     const valueSlot =
       prev && subject && (subject.type === 'name' || subject.type === 'builtin') &&
       ((prev.type === 'operator' && comparison.has(prev.text)) || (prev.type === 'name' && textOperators.has(prev.text.toLowerCase())))
-    if (valueSlot) {
+    // A name after a comparison operator is the other property (a = b): property completion below.
+    const otherProperty = typing && (typing.type === 'name' || typing.type === 'builtin') && prev?.type === 'operator'
+    if (valueSlot && !otherProperty) {
       if (typing && typing.type !== 'string' && typing.type !== 'number' && typing.type !== 'atom') return null
       // A regular expression isn't a value; stored values would need escaping to work as one.
       if (prev.text.toLowerCase() === 'matches') return null
@@ -269,11 +325,13 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     if (typing?.type === 'string' || typing?.type === 'number') return null
 
     // After an operand: operators and joins.
-    if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by)$/i.test(prev.text))) {
+    const { keywords, pending } = conditionalKeywords(text, before)
+    if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by)$/i.test(prev.text)) && !keywords.has(before.length - 1)) {
       const property = prev.type === 'name' || prev.type === 'builtin'
       const options: Completion[] = [
         ...(property ? [...textOperators, 'in', 'not in'].map((label) => ({ label, type: 'keyword' })) : []),
         ...['and', 'or'].map((label) => ({ label, type: 'keyword' })),
+        ...(pending ? [{ label: pending, type: 'keyword' }] : []),
         ...(select ? ['where', 'group by'].map((label) => ({ label, type: 'keyword' })) : []),
       ]
       return { from, to, options }
@@ -294,6 +352,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
       }),
       { label: 'not', type: 'keyword' },
       { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
+      { label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' },
       ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
     ]

@@ -83,6 +83,28 @@ public sealed record InList(Property Property, IReadOnlyList<Literal> Values, bo
     public override string ToString() => $"({Property} {(Negated ? "not in" : "in")} [{string.Join(", ", Values)}])";
 }
 
+/// <summary>
+/// <c>left op right</c> where at least one side is more than a property compared with a value: two properties
+/// (<c>Retries &gt; MaxRetries</c>), arithmetic (<c>Bytes / 1024 &gt; 10</c>) or an <see cref="Conditional"/>.
+/// (A property and a literal are always a <see cref="Comparison"/>.)
+/// </summary>
+/// <remarks>
+/// True when both sides hold a value of the same type and the comparison holds for it: numbers as 64-bit floating
+/// point, text by code point, booleans only with <c>=</c> and <c>!=</c>. A missing or null value, values of different
+/// types and a non-number arithmetic result are false, as in <see cref="Comparison"/>; <c>!=</c> is exactly
+/// <c>not (... = ...)</c>. <c>expression = null</c> is true when the expression has no value of its type.
+/// <see cref="Types"/> are the types both sides can hold; the parser only builds comparisons that have one.
+/// </remarks>
+public sealed record ValueComparison(Operand Left, ComparisonOperator Operator, Operand Right, TextSpan Span) : Predicate(Span)
+{
+    /// <summary>The value types to compare the sides as; <see cref="ValueTypes.None"/> when one side is <c>null</c>.</summary>
+    public ValueTypes Types =>
+        Left is NullLiteral || Right is NullLiteral ? ValueTypes.None
+        : Left.Types() & Right.Types() & (Operator.IsOrdering() ? ~ValueTypes.Boolean : ValueTypes.Any);
+
+    public override string ToString() => $"({Left} {Operator.Symbol()} {Right})";
+}
+
 public enum TextMatchOperator
 {
     Like,
@@ -144,7 +166,7 @@ public static class ComparisonOperatorExtensions
     public static bool IsOrdering(this ComparisonOperator op) => op is not (ComparisonOperator.Equal or ComparisonOperator.NotEqual);
 }
 
-/// <summary>Something compared: a property or a literal.</summary>
+/// <summary>A value: a property, a literal, arithmetic or an <c>if</c>.</summary>
 public abstract record Operand(TextSpan Span) : TqlNode(Span);
 
 /// <summary>
@@ -164,7 +186,10 @@ public sealed record BuiltInProperty(BuiltIn Field, TextSpan Span) : Property(Sp
 /// </summary>
 public sealed record AttributeProperty(IReadOnlyList<string> Path, TextSpan Span) : Property(Span)
 {
-    public override string ToString() => string.Join('.', Path.Select((key, i) => TqlNames.Quote(key, first: i == 0)));
+    // A bare if followed by - would start a conditional (if -1 > 0 then ...), so the attribute if is always quoted.
+    public override string ToString() => Path is [var key] && key.Equals("if", StringComparison.OrdinalIgnoreCase)
+        ? "`" + key + "`"
+        : string.Join('.', Path.Select((key, i) => TqlNames.Quote(key, first: i == 0)));
 }
 
 /// <summary>
@@ -282,6 +307,132 @@ public static class BuiltInExtensions
     public static IReadOnlyList<string> SpanKinds { get; } = ["Unspecified", "Internal", "Server", "Client", "Producer", "Consumer"];
 }
 
+/// <summary>
+/// <c>left op right</c> on numbers (<c>+ - * / %</c>) as 64-bit floating point: null when either side is not a
+/// number (missing, null or another type), when dividing by zero (<c>/</c> and <c>%</c>), and when the result is not
+/// a number (<c>inf - inf</c>). <c>a % b</c> is <c>a - b * trunc(a / b)</c>, the remainder of truncated division
+/// (its sign is the left side's), computed in that order on every backend.
+/// </summary>
+public sealed record Arithmetic(Operand Left, ArithmeticOperator Operator, Operand Right, TextSpan Span) : Operand(Span)
+{
+    public override string ToString() => $"({Left} {Operator.Symbol()} {Right})";
+}
+
+/// <summary><c>-operand</c> on a number (null when the operand is not one). <c>-5</c> is a <see cref="NumberLiteral"/>.</summary>
+public sealed record Negation(Operand Operand, TextSpan Span) : Operand(Span)
+{
+    public override string ToString() => $"(-{Operand})";
+}
+
+/// <summary>
+/// <c>if condition then a else b</c>: <c>a</c> for an event the condition matches, else <c>b</c>. Its type is that of
+/// the branches that have a fixed type (literals other than <c>null</c>, arithmetic, built-ins); an attribute branch
+/// is read as that type (<c>if c then Elapsed else 0</c> is null for a string <c>Elapsed</c>). With no such branch,
+/// the type comes from where it is used (a number in arithmetic and numeric aggregates, the other side's type in a
+/// comparison); <see cref="OperandExtensions.Types"/> is then <see cref="ValueTypes.Any"/>.
+/// </summary>
+public sealed record Conditional(Predicate Condition, Operand Then, Operand Else, TextSpan Span) : Operand(Span)
+{
+    public override string ToString() => $"(if {Condition} then {Then} else {Else})";
+}
+
+public enum ArithmeticOperator
+{
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+}
+
+public static class ArithmeticOperatorExtensions
+{
+    public static string Symbol(this ArithmeticOperator op) => op switch
+    {
+        ArithmeticOperator.Add => "+",
+        ArithmeticOperator.Subtract => "-",
+        ArithmeticOperator.Multiply => "*",
+        ArithmeticOperator.Divide => "/",
+        ArithmeticOperator.Modulo => "%",
+        _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
+    };
+
+    /// <summary>The operation on doubles; null for a zero divisor or a result that is not a number (stores compute the same steps).</summary>
+    public static double? Apply(this ArithmeticOperator op, double left, double right)
+    {
+        var result = op switch
+        {
+            ArithmeticOperator.Add => left + right,
+            ArithmeticOperator.Subtract => left - right,
+            ArithmeticOperator.Multiply => left * right,
+            ArithmeticOperator.Divide => right != 0 ? left / right : double.NaN,
+
+            // Not fmod (.NET's %): ClickHouse has none, and this is the same steps everywhere. A zero divisor gives NaN.
+            ArithmeticOperator.Modulo => left - (right * Math.Truncate(left / right)),
+            _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
+        };
+        return double.IsNaN(result) ? null : result;
+    }
+}
+
+/// <summary>The types of value an operand can hold.</summary>
+[Flags]
+public enum ValueTypes
+{
+    None = 0,
+    String = 1,
+    Number = 2,
+    Boolean = 4,
+    Timestamp = 8,
+    Uuid = 16,
+
+    /// <summary>Any JSON value an attribute holds (objects and arrays never compare).</summary>
+    Any = String | Number | Boolean,
+}
+
+public static class OperandExtensions
+{
+    /// <summary>
+    /// The types of value <paramref name="operand"/> can hold: one for literals, built-ins, resource attributes and
+    /// arithmetic; <see cref="ValueTypes.Any"/> for attributes; <see cref="ValueTypes.None"/> for <c>null</c>.
+    /// </summary>
+    public static ValueTypes Types(this Operand operand) => operand switch
+    {
+        NullLiteral => ValueTypes.None,
+        StringLiteral => ValueTypes.String,
+        NumberLiteral or Arithmetic or Negation => ValueTypes.Number,
+        BooleanLiteral => ValueTypes.Boolean,
+        TimestampLiteral => ValueTypes.Timestamp,
+        UuidLiteral => ValueTypes.Uuid,
+        AttributeProperty => ValueTypes.Any,
+        ResourceProperty => ValueTypes.String,
+        BuiltInProperty b => b.Field switch
+        {
+            BuiltIn.EventType or BuiltIn.Duration => ValueTypes.Number,
+            BuiltIn.Timestamp => ValueTypes.Timestamp,
+            BuiltIn.Id => ValueTypes.Uuid,
+            _ => ValueTypes.String,
+        },
+        Conditional c => (c.Then.Types(), c.Else.Types()) switch
+        {
+            (ValueTypes.None or ValueTypes.Any, ValueTypes.None or ValueTypes.Any) => ValueTypes.Any,
+            (ValueTypes.None or ValueTypes.Any, var type) => type,
+            (var type, _) => type,
+        },
+        _ => throw new NotSupportedException($"Unsupported operand {operand.GetType().Name}."),
+    };
+
+    /// <summary>
+    /// The operand as written in a result column's name: without the outer parentheses <see cref="object.ToString"/>
+    /// puts around arithmetic and <c>if</c> (<c>Bytes / 1024</c>, not <c>(Bytes / 1024)</c>).
+    /// </summary>
+    public static string ToColumnText(this Operand operand)
+    {
+        var text = operand.ToString()!;
+        return operand is Arithmetic or Negation or Conditional ? text[1..^1] : text;
+    }
+}
+
 public abstract record Literal(TextSpan Span) : Operand(Span);
 
 public sealed record StringLiteral(string Value, TextSpan Span) : Literal(Span)
@@ -361,17 +512,38 @@ public enum AggregateFunction
 /// numeric values of their attribute (strings and other types are skipped, as in <see cref="Comparison"/>) and are
 /// null when there are none. <see cref="object.ToString"/> is the result column's name.
 /// </summary>
-/// <param name="Argument">The property; null for <c>count(*)</c>.</param>
+/// <param name="Argument">
+/// The property or expression; null for <c>count(*)</c>. Numeric aggregates take an attribute or a number expression
+/// (<c>sum(Bytes / 1024)</c>, <c>sum(if @Level = 'Error' then 1 else 0)</c>); <c>count</c> a property or a number or
+/// text expression.
+/// </param>
 /// <param name="Percentile">For <see cref="AggregateFunction.Percentile"/>: 0-100.</param>
-public sealed record Aggregate(AggregateFunction Function, Property? Argument, double? Percentile, TextSpan Span) : TqlNode(Span)
+public sealed record Aggregate(AggregateFunction Function, Operand? Argument, double? Percentile, TextSpan Span) : TqlNode(Span)
 {
     public override string ToString() => Function switch
     {
-        AggregateFunction.Count => $"count({(Argument is null ? "*" : Argument.ToString())})",
-        AggregateFunction.CountDistinct => $"count(distinct {Argument})",
-        AggregateFunction.Percentile => $"percentile({Argument}, {Percentile!.Value.ToString("R", CultureInfo.InvariantCulture)})",
-        _ => $"{Function.ToString().ToLowerInvariant()}({Argument})",
+        AggregateFunction.Count => $"count({(Argument is null ? "*" : CountArgument(Argument))})",
+        AggregateFunction.CountDistinct => $"count(distinct {Argument!.ToColumnText()})",
+        AggregateFunction.Percentile => $"percentile({Argument!.ToColumnText()}, {Percentile!.Value.ToString("R", CultureInfo.InvariantCulture)})",
+        _ => $"{Function.ToString().ToLowerInvariant()}({Argument!.ToColumnText()})",
     };
+
+    // count(distinct + 1) would read as count(distinct ...): quote an attribute called distinct that starts an expression.
+    private static string CountArgument(Operand argument)
+    {
+        var text = argument.ToColumnText();
+        var first = argument;
+        while (first is Arithmetic arithmetic)
+        {
+            first = arithmetic.Left;
+        }
+
+        // (distinct + 1) * 2 starts with a parenthesis, where distinct is a name already.
+        return first != argument && first is AttributeProperty { Path: [var key] } && key.Equals("distinct", StringComparison.OrdinalIgnoreCase)
+            && text.StartsWith(key, StringComparison.Ordinal)
+            ? "`" + key + "`" + text[key.Length..]
+            : text;
+    }
 }
 
 /// <summary>A <c>group by</c> key. <see cref="object.ToString"/> is the result column's name.</summary>
@@ -450,4 +622,15 @@ public sealed record PropertyGroup(Property Property, TextSpan Span) : GroupKey(
     };
 
     public override string ToString() => Property.ToString()!;
+}
+
+/// <summary>
+/// Groups by the value of a number or text expression (<c>group by Bytes / 1024</c>,
+/// <c>group by if Code &gt;= 500 then 'error' else 'ok'</c>); events where it has no value form one group whose key is null.
+/// </summary>
+public sealed record ExpressionGroup(Operand Expression, TextSpan Span) : GroupKey(Span)
+{
+    public override ColumnType Type => Expression.Types() == ValueTypes.Number ? ColumnType.Number : ColumnType.String;
+
+    public override string ToString() => Expression.ToColumnText();
 }

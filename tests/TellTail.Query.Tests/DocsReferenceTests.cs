@@ -58,6 +58,11 @@ public sealed class DocsReferenceTests
             Assert.True(operators.Contains(op.Symbol()), $"{Page}: no comparisons row for {op.Symbol()}.");
         }
 
+        foreach (var op in Enum.GetValues<ArithmeticOperator>())
+        {
+            Assert.True(operators.Contains(op.Symbol()), $"{Page}: no arithmetic row for {op.Symbol()}.");
+        }
+
         Assert.Contains("<>", operators);
         Assert.Contains("p like 'pattern'", operators);
         Assert.Contains("p ci_contains 'text'", operators);
@@ -67,7 +72,7 @@ public sealed class DocsReferenceTests
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "in", "has", "select", "where", "group", "by", "time", "distinct"]))
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct"]))
         {
             Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
         }
@@ -87,7 +92,8 @@ public sealed class DocsReferenceTests
     {
         var limits = Rows.Where(r => r.Length == 2).ToDictionary(r => r[0], r => r[1]);
         Assert.Equal($"{TqlParser.MaxLength} characters", limits["Query length"]);
-        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses and `not`"]);
+        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses, `not`, `if` and a leading `-`"]);
+        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of arithmetic and `if` (`a + b + c` is two levels)"]);
         Assert.Equal($"{TqlParser.MaxAggregates}", limits["Aggregates in one `select`"]);
         Assert.Equal($"{TqlParser.MaxGroupKeys}", limits["`group by` keys"]);
         Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);

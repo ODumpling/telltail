@@ -433,7 +433,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         using var registration = cancellationToken.Register(Kill);
         try
         {
-            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id }, cancellationToken);
+            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = ReadSettings() }, cancellationToken);
             return await read(reader);
         }
         catch
@@ -448,6 +448,16 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     internal Task<T> ReadAsync<T>(
         string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null) =>
         ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId);
+
+    // A filter at the length limit can name an attribute hundreds of times (a + a + ...), and each one is a long JSON
+    // walk in SQL, so reads allow more query text and syntax tree than ClickHouse's defaults. A new dictionary per
+    // query: the client may keep or change the one it is given.
+    private static Dictionary<string, object> ReadSettings() => new()
+    {
+        ["max_query_size"] = 16 * 1024 * 1024,
+        ["max_ast_elements"] = 1_000_000,
+        ["max_expanded_ast_elements"] = 10_000_000,
+    };
 
     private static async Task KillAsync(ClickHouseClient client, string queryId)
     {

@@ -64,6 +64,14 @@ public static class EventPredicate
 
             case TextMatch m:
                 return TextMatch(m);
+            case ValueComparison { Operator: ComparisonOperator.NotEqual } c:
+                {
+                    var equal = ValueComparison(c with { Operator = ComparisonOperator.Equal });
+                    return e => !equal(e);
+                }
+
+            case ValueComparison c:
+                return ValueComparison(c);
             case InList list:
                 {
                     // Exactly the OR of property = value for each value.
@@ -135,6 +143,151 @@ public static class EventPredicate
                 return AttributeComparison(attribute.Path, op, c.Value);
             default:
                 throw Unsupported(c.Property);
+        }
+    }
+
+    // Both sides as each type they can share: true when one of them compares true (see SqlTranslator).
+    private static Func<LogEvent, bool> ValueComparison(ValueComparison c)
+    {
+        var op = c.Operator;
+        if (c.Left is NullLiteral || c.Right is NullLiteral)
+        {
+            var other = c.Left is NullLiteral ? c.Right : c.Left;
+            switch (other.Types())
+            {
+                case ValueTypes.Number:
+                    var number = Number(other);
+                    return e => number(e) is null;
+                case ValueTypes.String:
+                    var text = Text(other);
+                    return e => text(e) is null;
+                case ValueTypes.Boolean:
+                    var boolean = Boolean(other);
+                    return e => boolean(e) is null;
+                default:
+                    return _ => true;
+            }
+        }
+
+        var tests = new List<Func<LogEvent, bool>>();
+        if ((c.Types & ValueTypes.String) != 0)
+        {
+            var (left, right) = (Text(c.Left), Text(c.Right));
+            tests.Add(e => left(e) is { } l && right(e) is { } r && Holds(CompareCodePoints(l, r), op));
+        }
+
+        if ((c.Types & ValueTypes.Number) != 0)
+        {
+            var (left, right) = (Number(c.Left), Number(c.Right));
+            tests.Add(e => left(e) is { } l && right(e) is { } r && Holds(l.CompareTo(r), op));
+        }
+
+        if ((c.Types & ValueTypes.Boolean) != 0)
+        {
+            var (left, right) = (Boolean(c.Left), Boolean(c.Right));
+            tests.Add(e => left(e) is { } l && right(e) is { } r && Holds(l.CompareTo(r), op));
+        }
+
+        if (tests.Count == 1)
+        {
+            return tests[0];
+        }
+
+        var all = tests.ToArray();
+        return e =>
+        {
+            foreach (var test in all)
+            {
+                if (test(e))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+    }
+
+    /// <summary>The operand's number; null when it has none (missing, null, another type, a zero divisor, NaN).</summary>
+    private static Func<LogEvent, double?> Number(Operand operand)
+    {
+        switch (operand)
+        {
+            case NumberLiteral { Value: var value }:
+                return _ => value;
+            case AttributeProperty { Path: var path }:
+                return e => Resolve(e, path) is { ValueKind: JsonValueKind.Number } n ? Number(n) : null;
+            case BuiltInProperty { Field: BuiltIn.EventType }:
+                return e => e.TemplateHash;
+            case Arithmetic x:
+                {
+                    var (left, right, op) = (Number(x.Left), Number(x.Right), x.Operator);
+                    return e => left(e) is { } l && right(e) is { } r ? op.Apply(l, r) : null;
+                }
+
+            case Negation x:
+                {
+                    var inner = Number(x.Operand);
+                    return e => -inner(e);
+                }
+
+            case Conditional c when (c.Types() & ValueTypes.Number) != 0:
+                {
+                    var (condition, then, otherwise) = (Build(c.Condition), Number(c.Then), Number(c.Else));
+                    return e => condition(e) ? then(e) : otherwise(e);
+                }
+
+            default:
+                return _ => null;
+        }
+    }
+
+    /// <summary>The operand's text; null when it has none.</summary>
+    private static Func<LogEvent, string?> Text(Operand operand)
+    {
+        switch (operand)
+        {
+            case StringLiteral { Value: var value }:
+                return _ => value;
+            case AttributeProperty { Path: var path }:
+                return e => Resolve(e, path) is { ValueKind: JsonValueKind.String } s ? s.GetString() : null;
+            case BuiltInProperty b when b.Field.IsText():
+                return Text(b.Field);
+            case ResourceProperty { Key: var key }:
+                return e => e.Resource.TryGetValue(key, out var s) ? s : null;
+            case Conditional c when (c.Types() & ValueTypes.String) != 0:
+                {
+                    var (condition, then, otherwise) = (Build(c.Condition), Text(c.Then), Text(c.Else));
+                    return e => condition(e) ? then(e) : otherwise(e);
+                }
+
+            default:
+                return _ => null;
+        }
+    }
+
+    /// <summary>The operand's boolean; null when it has none.</summary>
+    private static Func<LogEvent, bool?> Boolean(Operand operand)
+    {
+        switch (operand)
+        {
+            case BooleanLiteral { Value: var value }:
+                return _ => value;
+            case AttributeProperty { Path: var path }:
+                return e => Resolve(e, path) switch
+                {
+                    { ValueKind: JsonValueKind.True } => true,
+                    { ValueKind: JsonValueKind.False } => false,
+                    _ => null,
+                };
+            case Conditional c when (c.Types() & ValueTypes.Boolean) != 0:
+                {
+                    var (condition, then, otherwise) = (Build(c.Condition), Boolean(c.Then), Boolean(c.Else));
+                    return e => condition(e) ? then(e) : otherwise(e);
+                }
+
+            default:
+                return _ => null;
         }
     }
 

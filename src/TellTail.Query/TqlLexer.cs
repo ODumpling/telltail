@@ -21,6 +21,9 @@ internal enum TokenKind
     LeftBracket,
     RightBracket,
     Minus,
+    Plus,
+    Slash,
+    Percent,
     Comma,
     Star,
     Duration,
@@ -97,6 +100,12 @@ internal sealed class TqlLexer(string text)
                 return Single(TokenKind.RightBracket);
             case '-':
                 return Single(TokenKind.Minus);
+            case '+':
+                return Single(TokenKind.Plus);
+            case '/':
+                return Single(TokenKind.Slash);
+            case '%':
+                return Single(TokenKind.Percent);
             case ',':
                 return Single(TokenKind.Comma);
             case '*':

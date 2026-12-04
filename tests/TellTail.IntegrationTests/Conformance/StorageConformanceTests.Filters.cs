@@ -34,6 +34,49 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed))));
     }
 
+    /// <summary>
+    /// Expressions at the length and nesting limits run on the store (their SQL grows linearly: nothing is read twice)
+    /// and match what live tail matches.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ExtremeExpressions))]
+    public async Task Expressions_at_the_limits_run_on_the_store(string filter)
+    {
+        Assert.True(filter.Length <= TqlParser.MaxLength);
+        var data = await Backend.DatasetAsync("live", LiveEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(Labels(LiveEvents.Where(EventPredicate.Compile(parsed))), Labels(stored));
+    }
+
+    public static TheoryData<string> ExtremeExpressions()
+    {
+        // 1 / (1 / (... Elapsed)): every divisor is checked for zero; if if if ... > 0 then Elapsed else -1 > 0 ...
+        var divisions = "Elapsed";
+        var conditions = "Elapsed";
+        var negations = "Elapsed";
+        for (var i = 0; i < TqlParser.MaxDepth - 1; i++)
+        {
+            divisions = $"1 / ({divisions})";
+            conditions = $"if {conditions} > 0 then Elapsed else -1";
+            negations = i < TqlParser.MaxDepth / 2 ? $"-({negations} * 2)" : negations;
+        }
+
+        return new()
+        {
+            string.Join(" + ", Enumerable.Repeat("Elapsed", TqlParser.MaxDepth + 1)) + " > 0",
+            string.Join(" / ", Enumerable.Repeat("StatusCode", TqlParser.MaxDepth + 1)) + " < Elapsed",
+            "Elapsed * " + divisions + " = Elapsed",
+            "-" + divisions + " < 0",
+            "if " + conditions + " > 0 then 1 else 0 = 1",
+            negations + " < 0",
+            string.Join(" or ", Enumerable.Repeat("Elapsed > StatusCode", 160)),
+            string.Join(" and ", Enumerable.Repeat("(Elapsed + StatusCode) * 2 > Elapsed", 100)),
+        };
+    }
+
     /// <summary>Patterns at the size limits still compile on the store.</summary>
     [Theory]
     [InlineData(@"\p{L}{100}")]

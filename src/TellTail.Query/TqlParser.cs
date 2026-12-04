@@ -6,7 +6,9 @@ namespace TellTail.Query;
 /// <summary>
 /// Parses TQL filters into a typed <see cref="Predicate"/> tree (Pratt parser). Precedence, loosest first:
 /// <c>or</c>, <c>and</c>, prefix <c>not</c>, comparisons (<c>= != &lt;&gt; &lt; &lt;= &gt; &gt;= like ci_contains
-/// matches in</c> and <c>not in</c>, not chainable). Strings are single- or double-quoted. A string standing alone as a condition is a
+/// matches in</c> and <c>not in</c>, not chainable), <c>+ -</c>, <c>* / %</c>, prefix <c>-</c>. Values are properties,
+/// literals, arithmetic and <c>if condition then a else b</c> (whose branches extend over arithmetic, not comparisons).
+/// Strings are single- or double-quoted. A string standing alone as a condition is a
 /// message search (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
 /// <see cref="ParseAggregate"/> parses <c>select aggregate, ... [where filter] [group by key, ...]</c>.
 /// </summary>
@@ -14,7 +16,10 @@ public static partial class TqlParser
 {
     public const int MaxLength = 4096;
 
-    /// <summary>Deepest nesting of parentheses and <c>not</c> accepted.</summary>
+    /// <summary>
+    /// Deepest nesting of parentheses, <c>not</c>, <c>if</c> and prefix <c>-</c> accepted; also the deepest arithmetic and
+    /// <c>if</c> may nest inside each other (<c>a + b + c</c> is two levels): stores only take expressions so deep.
+    /// </summary>
     public const int MaxDepth = 64;
 
     /// <summary>Most aggregates in one <c>select</c>.</summary>
@@ -84,6 +89,9 @@ public static partial class TqlParser
         private const int AndPrecedence = 2;
         private const int NotPrecedence = 3;
         private const int ComparisonPrecedence = 4;
+        private const int AdditivePrecedence = 5;
+        private const int MultiplicativePrecedence = 6;
+        private const int PrefixPrecedence = 7;
 
         private readonly TqlLexer _lexer = new(text);
         private Token _current;
@@ -213,7 +221,7 @@ public static partial class TqlParser
             }
 
             var open = Expect(TokenKind.LeftParen, $"Expected '(' after {name.Text}.");
-            Property? argument = null;
+            Operand? argument = null;
             double? percentile = null;
             if (function == AggregateFunction.Count && _current.Kind == TokenKind.Star)
             {
@@ -234,7 +242,7 @@ public static partial class TqlParser
                     }
                 }
 
-                argument ??= ParsePropertyArgument(function.Value);
+                argument ??= ParseAggregateArgument(function.Value);
                 if (function == AggregateFunction.Percentile)
                 {
                     Expect(TokenKind.Comma, "percentile() takes a property and a percentile, such as percentile(Elapsed, 95).");
@@ -252,27 +260,54 @@ public static partial class TqlParser
             {
                 throw _current.Kind == TokenKind.End
                     ? new TqlException("Missing ')' to close this '('.", open.Span)
-                    : Unexpected($"Expected ')' to close {name.Text}(.");
+                    : Unexpected(InfixPrecedence(_current) == ComparisonPrecedence
+                        ? $"Expected ')' to close {name.Text}(; to aggregate a condition, use if ... then 1 else 0."
+                        : $"Expected ')' to close {name.Text}(.");
             }
 
             var close = Advance();
             return new Aggregate(function.Value, argument, percentile, TextSpan.Between(name.Span, close.Span));
         }
 
-        private Property ParsePropertyArgument(AggregateFunction function)
+        // A property or an expression: numeric aggregates take an attribute or a number expression; count a property or a
+        // number or text expression.
+        private Operand ParseAggregateArgument(AggregateFunction function)
         {
-            var token = Advance();
-            var property = PropertyOf(token) ?? throw (token.Kind == TokenKind.End
-                ? new TqlException("Query ends too early; expected a property.", token.Span)
-                : Unexpected(function == AggregateFunction.Count ? "Expected *, distinct or a property." : "Expected a property.", token));
-            if (function is not (AggregateFunction.Count or AggregateFunction.CountDistinct) && property is not AttributeProperty)
+            if (!StartsValue(_current))
             {
-                var name = function.ToString().ToLowerInvariant();
-                throw new TqlException($"{name}() takes a numeric attribute, such as {name}(Elapsed); {property} isn't one.", token.Span);
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Query ends too early; expected a property.", _current.Span)
+                    : Unexpected(function == AggregateFunction.Count ? "Expected *, distinct or a property." : "Expected a property.");
             }
 
-            return property;
+            var name = function == AggregateFunction.CountDistinct ? "count(distinct ...)" : function.ToString().ToLowerInvariant() + "()";
+            var node = ParseExpression(ComparisonPrecedence);
+            if (node is not Operand argument || argument is Literal)
+            {
+                throw new TqlException($"{name} takes a property or an expression such as Bytes / 1024, not {(node is Literal ? "a value" : "a condition")}.", node.Span);
+            }
+
+            if (function is AggregateFunction.Count or AggregateFunction.CountDistinct)
+            {
+                return argument is Property ? argument : RequireKeyType(argument, name);
+            }
+
+            if (argument is Property and not AttributeProperty)
+            {
+                var plain = function.ToString().ToLowerInvariant();
+                throw new TqlException($"{plain}() takes a numeric attribute, such as {plain}(Elapsed); {argument} isn't one.", argument.Span);
+            }
+
+            return argument is AttributeProperty ? argument : RequireNumber(argument, name);
         }
+
+        // An expression grouped or counted by: its type has to be known, and be a number or text.
+        private static Operand RequireKeyType(Operand expression, string what) => expression.Types() switch
+        {
+            ValueTypes.Number or ValueTypes.String => expression,
+            ValueTypes.Any => throw UnknownType(expression),
+            _ => throw new TqlException($"{what} takes a number or text expression; this one is {Describe(expression.Types())}.", expression.Span),
+        };
 
         private GroupKey ParseGroupKey()
         {
@@ -309,9 +344,24 @@ public static partial class TqlParser
                 return new TimeBucket(TimeSpan.FromTicks((long)(duration.Number * width.Ticks)), TextSpan.Between(token.Span, close.Span));
             }
 
-            var property = PropertyOf(token) ?? throw (token.Kind == TokenKind.End
-                ? new TqlException("Query ends too early; expected time(...) or a property to group by.", token.Span)
-                : Unexpected("Group by time(...) or a property, such as group by time(5m), @Service.", token));
+            if (!StartsValue(token))
+            {
+                throw token.Kind == TokenKind.End
+                    ? new TqlException("Query ends too early; expected time(...) or a property to group by.", token.Span)
+                    : Unexpected("Group by time(...) or a property, such as group by time(5m), @Service.", token);
+            }
+
+            var node = ParseExpression(ComparisonPrecedence, token);
+            if (node is Literal or Predicate)
+            {
+                throw new TqlException("Group by time(...) or a property or expression, such as group by time(5m), @Service.", node.Span);
+            }
+
+            if (node is not Property property)
+            {
+                return new ExpressionGroup(RequireKeyType((Operand)node, "group by"), node.Span);
+            }
+
             if (property is BuiltInProperty { Field: Query.BuiltIn.Timestamp or Query.BuiltIn.Id } builtIn)
             {
                 throw new TqlException(
@@ -319,7 +369,7 @@ public static partial class TqlParser
                     token.Span);
             }
 
-            return new PropertyGroup(property, token.Span);
+            return new PropertyGroup(property, property.Span);
         }
 
         private Property? PropertyOf(Token token) => token.Kind switch
@@ -354,12 +404,19 @@ public static partial class TqlParser
         private Token Expect(TokenKind kind, string hint) =>
             _current.Kind == kind ? Advance() : throw Unexpected(hint);
 
-        private TqlNode ParseExpression(int minPrecedence)
+        // first: the prefix's token when the caller has already consumed it.
+        private TqlNode ParseExpression(int minPrecedence, Token? first = null)
         {
-            var left = ParsePrefix();
+            var left = ParsePrefix(first ?? Advance());
             while (InfixPrecedence(_current) is var precedence && precedence > minPrecedence)
             {
                 var op = Advance();
+                if (precedence is AdditivePrecedence or MultiplicativePrecedence)
+                {
+                    left = BindArithmetic(left, op, ParseExpression(precedence));
+                    continue;
+                }
+
                 if (precedence == ComparisonPrecedence)
                 {
                     if (left is Predicate)
@@ -391,10 +448,11 @@ public static partial class TqlParser
             return left;
         }
 
-        private TqlNode ParsePrefix()
+        private TqlNode ParsePrefix(Token token)
         {
-            var token = Advance();
-            if (token.Kind is TokenKind.Not or TokenKind.LeftParen && ++_depth > MaxDepth)
+            var conditional = IsWord(token, "if") && StartsCondition(_current);
+            var negation = token.Kind == TokenKind.Minus && _current.Kind != TokenKind.Number;
+            if ((token.Kind is TokenKind.Not or TokenKind.LeftParen || conditional || negation) && ++_depth > MaxDepth)
             {
                 throw new TqlException($"Query is nested too deeply (over {MaxDepth} levels).", token.Span);
             }
@@ -424,6 +482,10 @@ public static partial class TqlParser
                     return inner;
                 case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text.Equals("has", StringComparison.OrdinalIgnoreCase):
                     return ParseHas(token);
+                case TokenKind.Identifier when conditional:
+                    var result = ParseConditional(token);
+                    _depth--;
+                    return result;
                 case TokenKind.Identifier or TokenKind.BuiltIn:
                     return PropertyOf(token)!;
                 case TokenKind.String:
@@ -433,6 +495,19 @@ public static partial class TqlParser
                 case TokenKind.Minus when _current.Kind == TokenKind.Number:
                     var number = Advance();
                     return new NumberLiteral(-number.Number, TextSpan.Between(token.Span, number.Span));
+                case TokenKind.Minus:
+                    if (_current.Kind == TokenKind.End)
+                    {
+                        throw new TqlException("Query ends too early; expected a value after '-'.", _current.Span);
+                    }
+
+                    var negated = RequireNumber(RequireValue(ParseExpression(PrefixPrecedence)), "-");
+                    _depth--;
+
+                    // -(5) is the number -5, which prints back as one.
+                    return negated is NumberLiteral literal
+                        ? new NumberLiteral(-literal.Value, TextSpan.Between(token.Span, negated.Span))
+                        : CheckDepth(new Negation(negated, TextSpan.Between(token.Span, negated.Span)));
                 case TokenKind.True or TokenKind.False:
                     return new BooleanLiteral(token.Kind == TokenKind.True, token.Span);
                 case TokenKind.Null:
@@ -466,6 +541,204 @@ public static partial class TqlParser
 
             var close = Advance();
             return new HasPredicate(property, TextSpan.Between(has.Span, close.Span));
+        }
+
+        // if condition then a else b; the caller has consumed if. Branches extend over arithmetic, so a comparison after
+        // the else branch compares the whole if (if c then 1 else 2 > 1 is (if c then 1 else 2) > 1).
+        private Conditional ParseConditional(Token start)
+        {
+            var condition = RequirePredicate(ParseExpression(0));
+            if (!IsWord(_current, "then"))
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Query ends too early; expected then, such as if Elapsed > 500 then 1 else 0.", _current.Span)
+                    : Unexpected("Expected and/or or then, such as if Elapsed > 500 then 1 else 0.");
+            }
+
+            Advance();
+            var then = ParseBranch();
+            if (!IsWord(_current, "else"))
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Query ends too early; expected else, such as if Elapsed > 500 then 1 else 0.", _current.Span)
+                    : Unexpected("Expected else, such as if Elapsed > 500 then 1 else 0.");
+            }
+
+            Advance();
+            var otherwise = ParseBranch();
+            var (thenType, elseType) = (then.Types(), otherwise.Types());
+            if (thenType is not (ValueTypes.None or ValueTypes.Any) && elseType is not (ValueTypes.None or ValueTypes.Any) && thenType != elseType)
+            {
+                throw new TqlException(
+                    $"The branches of if have different types ({Describe(thenType)} and {Describe(elseType)}); give them the same type.",
+                    TextSpan.Between(then.Span, otherwise.Span));
+            }
+
+            return CheckDepth(new Conditional(condition, then, otherwise, TextSpan.Between(start.Span, otherwise.Span)));
+        }
+
+        private Operand ParseBranch()
+        {
+            if (_current.Kind == TokenKind.End)
+            {
+                throw new TqlException("Query ends too early; expected a value.", _current.Span);
+            }
+
+            return RequireValueOperand(RequireValue(ParseExpression(ComparisonPrecedence)));
+        }
+
+        // Whether the token after if starts its condition, rather than if being an attribute (if = 1, if in [1]).
+        private bool StartsCondition(Token next) => next.Kind switch
+        {
+            TokenKind.LeftParen or TokenKind.BuiltIn or TokenKind.String or TokenKind.Number or TokenKind.Minus
+                or TokenKind.True or TokenKind.False or TokenKind.Null => true,
+            TokenKind.Not => !IsWord(_lexer.Peek(), "in"),
+            TokenKind.Identifier => TextOperator(next) is null && !IsWord(next, "in") && !IsWord(next, "then") && !IsWord(next, "else"),
+            _ => false,
+        };
+
+        // Whether the token can start a value (a property, literal, arithmetic, if or a parenthesized expression).
+        private static bool StartsValue(Token token) => token.Kind is TokenKind.Identifier or TokenKind.BuiltIn or TokenKind.String
+            or TokenKind.Number or TokenKind.Minus or TokenKind.True or TokenKind.False or TokenKind.Null or TokenKind.LeftParen;
+
+        private static Operand RequireValue(TqlNode node) => node as Operand
+            ?? throw new TqlException("Expected a value here, not a condition; use if ... then ... else ... to choose between values.", node.Span);
+
+        // @Timestamp and @Id only compare with their literals; everything else can be a value in an expression.
+        private static Operand RequireValueOperand(Operand operand) => operand switch
+        {
+            BuiltInProperty { Field: Query.BuiltIn.Timestamp } => throw new TqlException("@Timestamp can only be compared with a date/time string, such as @Timestamp > '2026-12-03T10:00:00Z'.", operand.Span),
+            BuiltInProperty { Field: Query.BuiltIn.Id } => throw new TqlException("@Id can only be compared with a UUID string.", operand.Span),
+            _ => operand,
+        };
+
+        private static Operand RequireNumber(Operand operand, string what)
+        {
+            RequireValueOperand(operand);
+            var types = operand.Types();
+            if ((types & ValueTypes.Number) != 0)
+            {
+                return operand;
+            }
+
+            throw new TqlException(
+                operand is NullLiteral
+                    ? $"{what} on null is always null; use a number."
+                    : $"{what} works on numbers; {(operand is Literal ? operand.ToString() : operand.ToColumnText())} is {Describe(types)}.",
+                operand.Span);
+        }
+
+        private static TqlNode BindArithmetic(TqlNode left, Token opToken, TqlNode right)
+        {
+            var symbol = opToken.Kind switch
+            {
+                TokenKind.Plus => ArithmeticOperator.Add,
+                TokenKind.Minus => ArithmeticOperator.Subtract,
+                TokenKind.Star => ArithmeticOperator.Multiply,
+                TokenKind.Slash => ArithmeticOperator.Divide,
+                _ => ArithmeticOperator.Modulo,
+            };
+            if (left is Predicate || right is Predicate)
+            {
+                throw new TqlException(
+                    $"{symbol.Symbol()} works on numbers, not conditions; use if ... then 1 else 0 to count a condition.",
+                    (left as Predicate ?? (Predicate)right).Span);
+            }
+
+            var l = RequireNumber((Operand)left, symbol.Symbol());
+            var r = RequireNumber((Operand)right, symbol.Symbol());
+            return CheckDepth(new Arithmetic(l, symbol, r, TextSpan.Between(l.Span, r.Span)));
+        }
+
+        private static T CheckDepth<T>(T expression)
+            where T : Operand => Depth(expression) > MaxDepth
+            ? throw new TqlException($"Expression is nested too deeply (over {MaxDepth} levels of arithmetic and if).", expression.Span)
+            : expression;
+
+        // How deeply arithmetic, - and if nest, through if conditions (and/or/not don't count: stores flatten them).
+        private static int Depth(TqlNode node) => node switch
+        {
+            Arithmetic a => 1 + Math.Max(Depth(a.Left), Depth(a.Right)),
+            Negation n => 1 + Depth(n.Operand),
+            Conditional c => 1 + Math.Max(Depth(c.Condition), Math.Max(Depth(c.Then), Depth(c.Else))),
+            AndPredicate a => Math.Max(Depth(a.Left), Depth(a.Right)),
+            OrPredicate o => Math.Max(Depth(o.Left), Depth(o.Right)),
+            NotPredicate n => Depth(n.Operand),
+            ValueComparison v => Math.Max(Depth(v.Left), Depth(v.Right)),
+            _ => 0,
+        };
+
+        private static string Describe(ValueTypes types) => types switch
+        {
+            ValueTypes.String => "text",
+            ValueTypes.Number => "a number",
+            ValueTypes.Boolean => "a boolean",
+            ValueTypes.Timestamp => "a date/time",
+            ValueTypes.Uuid => "a UUID",
+            ValueTypes.None => "null",
+            _ => "of any type",
+        };
+
+        private static TqlException UnknownType(Operand expression) => new(
+            "Can't tell whether this if gives a number, text or a boolean; make one branch a value or arithmetic, such as if c then Retries else 0.",
+            expression.Span);
+
+        // Two values compared: both sides have to be able to hold a value of the same type.
+        private static ValueComparison BindValueComparison(Operand left, ComparisonOperator op, Operand right, Token opToken, TextSpan span)
+        {
+            RequireValueOperand(left);
+            RequireValueOperand(right);
+            foreach (var side in new[] { left, right })
+            {
+                if (op.IsOrdering() && ReadsLevel(side))
+                {
+                    throw new TqlException($"@Level {op.Symbol()} compares severity; compare it with a level name such as 'Warning'.", opToken.Span);
+                }
+            }
+
+            if (left is NullLiteral || right is NullLiteral)
+            {
+                var other = left is NullLiteral ? right : left;
+                if (op.IsOrdering())
+                {
+                    throw new TqlException("null can only be compared with = or !=.", opToken.Span);
+                }
+
+                if (other is Conditional && other.Types() == ValueTypes.Any)
+                {
+                    throw UnknownType(other);
+                }
+
+                return new ValueComparison(left, op, right, span);
+            }
+
+            if ((left is Conditional && left.Types() == ValueTypes.Any && right.Types() == ValueTypes.Any)
+                || (right is Conditional && right.Types() == ValueTypes.Any && left.Types() == ValueTypes.Any))
+            {
+                throw UnknownType(left is Conditional && left.Types() == ValueTypes.Any ? left : right);
+            }
+
+            var comparison = new ValueComparison(left, op, right, span);
+            if (comparison.Types == ValueTypes.None)
+            {
+                throw new TqlException(
+                    left.Types() == ValueTypes.Boolean || right.Types() == ValueTypes.Boolean
+                        ? "Booleans can only be compared with = or !=."
+                        : $"{Side(left)} is {Describe(left.Types())} and {Side(right)} is {Describe(right.Types())}, so they can't be compared.",
+                    span);
+            }
+
+            return comparison;
+
+            static string Side(Operand operand) => operand is Literal ? operand.ToString()! : operand.ToColumnText();
+
+            // @Level, or an if that can give it.
+            static bool ReadsLevel(Operand operand) => operand switch
+            {
+                BuiltInProperty { Field: Query.BuiltIn.Level } => true,
+                Conditional c => ReadsLevel(c.Then) || ReadsLevel(c.Else),
+                _ => false,
+            };
         }
 
         // property in [value, ...] / property not in [...]; the caller has consumed in (or not, with in current).
@@ -620,7 +893,7 @@ public static partial class TqlParser
                 : new BuiltInProperty(field, token.Span);
         }
 
-        private static Comparison BindComparison(TqlNode left, Token opToken, TqlNode right)
+        private static Predicate BindComparison(TqlNode left, Token opToken, TqlNode right)
         {
             if (right is Predicate)
             {
@@ -633,9 +906,14 @@ public static partial class TqlParser
             {
                 (Property p, Literal l) => (p, l),
                 (Literal l, Property p) => (p, Flip(l, ref op)),
-                (Property, Property) => throw new TqlException("Compare a property with a value, not with another property.", span),
-                _ => throw new TqlException("Compare a property with a value, such as Elapsed > 500.", span),
+                (Literal, Literal) => throw new TqlException("Compare a property with a value, such as Elapsed > 500.", span),
+                _ => (null, null),
             };
+
+            if (property is null || literal is null)
+            {
+                return BindValueComparison((Operand)left, op, (Operand)right, opToken, span);
+            }
 
             if (op.IsOrdering() && literal is NullLiteral or BooleanLiteral)
             {
@@ -718,6 +996,8 @@ public static partial class TqlParser
             TokenKind.And => AndPrecedence,
             TokenKind.Equal or TokenKind.NotEqual or TokenKind.Less or TokenKind.LessOrEqual
                 or TokenKind.Greater or TokenKind.GreaterOrEqual => ComparisonPrecedence,
+            TokenKind.Plus or TokenKind.Minus => AdditivePrecedence,
+            TokenKind.Star or TokenKind.Slash or TokenKind.Percent => MultiplicativePrecedence,
             _ when TextOperator(token) is not null || IsWord(token, "in") => ComparisonPrecedence,
             TokenKind.Not when IsWord(_lexer.Peek(), "in") => ComparisonPrecedence, // not in
             _ => 0,

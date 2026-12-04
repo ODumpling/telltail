@@ -8,9 +8,10 @@ TQL (TellTail query language) has two forms:
 ```tql
 @Level >= 'Warning' and @Service = 'checkout' and Elapsed > 500
 select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by time(5m)
+Bytes / 1024 > 10 and Retries > MaxRetries
 ```
 
-Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
 
 ## Properties
 
@@ -96,7 +97,7 @@ Resource values are always text and follow the usual rules: comparing with a num
 | `p in [v1, v2, ...]` | Equal to any of the values: exactly `p = v1 or p = v2 or ...`; see [Lists](#lists) |
 | `p not in [v1, v2, ...]` | Equal to none of them: exactly `not (p in [...])` |
 
-In `=`, `!=` and ordering comparisons the property can be on either side (`500 < Elapsed` is `Elapsed > 500`); `in` takes the property first. Comparing two properties, or chaining comparisons (`1 < a < 5`), is an error.
+In `=`, `!=` and ordering comparisons the property can be on either side (`500 < Elapsed` is `Elapsed > 500`); `in` takes the property first. Either side can also be another property or an expression; see [Comparing two values](#comparing-two-values). Chaining comparisons (`1 < a < 5`) is an error.
 
 Rules shared by every storage backend:
 
@@ -118,6 +119,55 @@ UserId in ['42', 42, null]
 Each value follows the rules of `=` above: a missing property or a value of another type doesn't match it (`StatusCode in [200]` doesn't match the text `'200'`, so mix types to match both), `null` matches a missing or null property, and built-ins take the same values as with `=` (`@Timestamp` a date string, `@Id` a UUID string, `@Status` and `@Kind` names in any case; `@Level` is exact). So `not in` also matches events without the property, unless the list has `null`.
 
 Values are strings, numbers, `true`, `false` and `null`, separated by commas; not properties. A list has at least one value and at most 256. `in` is only an operator after a property, so attributes can still be called `in`.
+
+### Comparing two values
+
+```tql
+Retries > MaxRetries
+@Service != @Resource.service.name
+Bytes / 1024 > 10
+Elapsed > Timeout * 2
+```
+
+Two properties, or a property and an expression, compare when both hold a value of the **same type**: numbers as numbers, text by code point, booleans with `=` and `!=` only. As with a value, a missing or null side, or values of different types (`Retries = '3'` against the number `3`), is false, and `!=` is exactly `not (... = ...)`. `@Level` compares as its exact, case-sensitive text with `=` and `!=` (its severity order needs a level name, so ordering it, or an `if` that can give it, is an error); `@Timestamp` and `@Id` only compare with their strings.
+
+Numbers compare as 64-bit floating point here, so integers beyond 2^53 that differ can compare equal.
+
+`expression = null` is true when the expression has no value (`Bytes / 1024 = null` for an event without a numeric `Bytes`). Comparing a value with something that can never hold its type, such as `Bytes / 1024 > 'x'` or `@Service = 1 + 1`, is an error.
+
+## Arithmetic
+
+| Operator | Meaning |
+| --- | --- |
+| `+` | Add |
+| `-` | Subtract; before a value, negate (`-Elapsed`) |
+| `*` | Multiply |
+| `/` | Divide |
+| `%` | Remainder: `a % b` is `a - b * trunc(a / b)` in floating point, so its sign is the left side's (`-7 % 3` is `-1`, `5.5 % 2` is `1.5`, `1 % 0.1` is `0`). Rounding can make it slightly off, or even of the other sign, for fractions (`0.7 % 0.01` is just below 0) and when `a / b` is beyond 2^53; it is infinite when `a / b` overflows (`1e300 % 1e-300`) |
+
+```tql
+Bytes / 1024 > 10
+(Elapsed - QueueTime) * 2 > 1000
+@EventType % 2 = 1
+```
+
+Arithmetic works on numbers, as 64-bit floating point. Its result is **null** when either side isn't a number (a missing or null property, text, a boolean), when dividing by zero with `/` or `%`, and when the result is not a number (infinity minus infinity, or `%` with an infinite side); a result too large for a double is infinity. A comparison with null is false, so `Bytes / 0 > 1` matches nothing, and `Bytes / 0 = null` everything. Attributes, `@EventType`, `@Duration`, numbers and `if` can be operands; text built-ins, resource attributes and other literals are an error.
+
+`*`, `/` and `%` bind tighter than `+` and `-`, and all are left-associative: `a - b - c` is `(a - b) - c`.
+
+## Conditionals
+
+`if <condition> then <a> else <b>` is `a` for an event the condition matches and `b` for any other:
+
+```tql
+if @Level = 'Error' then 1 else 0 = 1
+(if has(Region) then Region else 'unknown') = 'eu'
+if Retries > 0 then Retries * Delay else 0 > 5000
+```
+
+The condition is any filter. The branches are values (properties, literals, arithmetic or another `if`), not conditions. Both branches have **one type**: the type of the branches that have a fixed one (a literal other than `null`, arithmetic, a built-in), so `if x then 'a' else 1` is an error, and an attribute branch is read as that type (`if c then Elapsed else 0` is null where `Elapsed` is text). An `if` whose branches are only attributes or `null` takes its type from where it is used: a number in arithmetic and numeric aggregates, or the other side's type in a comparison with a value. Compared with an attribute, counted or grouped by, it is an error; make one branch a value or arithmetic (`then Retries + 0`).
+
+The branches extend over arithmetic but not comparisons: `if c then 1 else 2 > 1` compares the whole `if` with 1, and `if c then 1 else 2 + 3` adds 3 to the else branch only. Put an `if` in parentheses to add to it. `if` is only a keyword where a value starts and a condition follows, so attributes can still be called `if`, `then` or `else` (`if = 1`, `` `if` - 1 > 0 ``); quote `then` and `else` with backticks inside a condition (`` if `then` = 1 then ... ``).
 
 ## Text matching
 
@@ -168,7 +218,7 @@ not has(UserId)
 
 ## Combining conditions
 
-`and`, `or`, `not` and parentheses. Precedence, loosest first: `or`, `and`, `not`, comparisons.
+`and`, `or`, `not` and parentheses. Precedence, loosest first: `or`, `and`, `not`, comparisons, `+` and `-`, `*`, `/` and `%`, a leading `-`.
 
 ```tql
 @Level = 'Fatal' or @Level = 'Error' and @Service = 'api'
@@ -199,6 +249,14 @@ select <aggregate>, ... [where <filter>] [group by <key>, ...]
 
 `count` takes any property, built-ins included. `sum`, `avg`, `min`, `max` and `percentile` take an attribute (not a built-in) and only see its numeric values (strings and other types are skipped); they are null when there are none.
 
+Every aggregate also takes an [expression](#arithmetic): numeric aggregates a number expression, `count` and `count(distinct ...)` a number or text one. Events where it is null are skipped, and so, for counts, are infinite ones. To aggregate a condition, make it a number: `sum(if Status >= 500 then 1 else 0)`.
+
+```tql
+select sum(Bytes / 1024), avg(Elapsed - QueueTime) group by @Service
+select sum(if @Level = 'Error' then 1 else 0), count(*) group by time(5m)
+select count(distinct if Status >= 500 then @Service else null)
+```
+
 ### where
 
 An ordinary [filter](#comparisons) that selects the events to aggregate. Without it, every event in the time range counts.
@@ -209,6 +267,7 @@ An ordinary [filter](#comparisons) that selects the events to aggregate. Without
 | --- | --- |
 | `time(<width>)` | Fixed-width buckets of `@Timestamp`. Width is a whole number with a unit: `s`, `m`, `h` or `d` (`30s`, `5m`, `1h`, `7d`), from 1 second to 366 days. One `time()` per query |
 | a property | Its value. Events without it form one group whose key is null |
+| an expression | Its value, a number or text: `Bytes / 1024`, `if Status >= 500 then 'error' else 'ok'`. Events where it is null or infinite form one group whose key is null; `-0` groups with `0` |
 
 Equal numbers form one group, `count(distinct ...)` counts them once, and their key is the same on every storage backend: `1`, `1.0` and `1e0` are all `1`. An integer in the 64-bit range keeps all its digits (`9007199254740993` and `9007199254740992` are two groups). Any other number, a larger integer included, is keyed by its 64-bit floating-point value (`1.50` is `1.5`, `1e300` is `1E+300`). A number and a string are different keys (`1` and `'1'`).
 
@@ -216,13 +275,13 @@ Equal numbers form one group, `count(distinct ...)` counts them once, and their 
 
 ### Results
 
-One column per group key (in order), then one per aggregate (in order), named by their TQL text (`time(5m)`, `@Service`, `count(*)`, `percentile(Elapsed, 95)`). A name may not appear twice. Column types:
+One column per group key (in order), then one per aggregate (in order), named by their TQL text (`time(5m)`, `@Service`, `count(*)`, `percentile(Elapsed, 95)`). Expressions are named in a canonical form with conditions in parentheses: `select sum(Bytes/1024)` gives `sum(Bytes / 1024)`, and `if @Level = 'Error' then 1 else 0` gives `if (@Level = 'Error') then 1 else 0`. A name may not appear twice. Column types:
 
 | Type | Holds |
 | --- | --- |
 | `time` | A bucket's start (UTC) |
-| `string` | A text built-in or resource attribute; null when missing |
-| `number` | An aggregate, or `@EventType`; null when there is nothing to aggregate |
+| `string` | A text built-in, resource attribute or text expression; null when missing |
+| `number` | An aggregate, `@EventType` or a number expression; null when there is nothing to aggregate |
 | `json` | An attribute's JSON value; null when missing or null |
 
 Rows are ordered by time bucket (oldest first), then by the first aggregate (largest first), then by the other keys. Results are capped (see [limits](#limits)); `truncated` says when more rows matched.
@@ -232,6 +291,7 @@ select count(*) group by time(1h), @Level
 select count(distinct UserId) where @Service = 'web'
 select avg(Elapsed), max(Elapsed) where has(Elapsed) group by `http.route`
 select percentile(Elapsed, 99) group by time(5m), @Resource.service.version
+select count(*) group by if Status >= 500 then 'error' else 'ok'
 ```
 
 A word like `select`, `where`, `group`, `by` or `time` is only a keyword where the aggregate syntax expects it, so filters can still name attributes called `select` or `time` (and `select = 1` is a filter on an attribute named `select`).
@@ -241,7 +301,8 @@ A word like `select`, `where`, `group`, `by` or `time` is only a keyword where t
 | Limit | Value |
 | --- | --- |
 | Query length | 4096 characters |
-| Nesting of parentheses and `not` | 64 levels |
+| Nesting of parentheses, `not`, `if` and a leading `-` | 64 levels |
+| Nesting of arithmetic and `if` (`a + b + c` is two levels) | 64 levels |
 | Aggregates in one `select` | 16 |
 | `group by` keys | 8 |
 | `time()` bucket width | 1s to 366d |
