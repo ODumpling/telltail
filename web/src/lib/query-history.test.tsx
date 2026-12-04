@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
-import { QueryClientProvider } from '@tanstack/react-query'
-import { renderHook, waitFor } from '@testing-library/react'
+import { QueryClientProvider, onlineManager } from '@tanstack/react-query'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { createQueryClient } from '@/lib/query-client'
 import { eventHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
@@ -42,8 +42,57 @@ describe('query history', () => {
 
     pending.forEach((finish) => finish())
     await waitFor(() => expect(result.current.history.clearDisabled).toBe(false))
-    result.current.history.onClear()
+    act(() => result.current.history.onClear())
     await waitFor(() => expect(sent.at(-1)).toBe('DELETE /api/query-history?kind=events&kind=aggregates'))
+  })
+
+  it('sends a run even while offline, never later under another session', async () => {
+    const sent: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input, init) => {
+        if (init?.method === 'POST') sent.push(String(input))
+        return Response.json([])
+      }),
+    )
+    const result = renderHistory()
+    onlineManager.setOnline(false)
+    try {
+      result.current.record('events', "'timeout'")
+      await waitFor(() => expect(sent).toEqual(['/api/query-history']))
+    } finally {
+      onlineManager.setOnline(true)
+    }
+  })
+
+  it('can clear again once a run is saved, even while the list is still reloading', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (_input, init) => {
+        if (init?.method === 'POST') return Response.json({})
+        // The reload after the run never answers.
+        if (vi.mocked(fetch).mock.calls.filter(([, i]) => !i?.method).length > 1) return new Promise<Response>(() => {})
+        return Response.json([])
+      }),
+    )
+    const result = renderHistory()
+    await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled())
+
+    result.current.record('events', "'timeout'")
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([, i]) => !i?.method)).toHaveLength(2))
+    await waitFor(() => expect(result.current.history.clearDisabled).toBe(false))
+  })
+
+  it('says when clearing failed', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (_input, init) => (init?.method === 'DELETE' ? new Response(null, { status: 500 }) : Response.json([]))),
+    )
+    const result = renderHistory()
+
+    act(() => result.current.history.onClear())
+
+    await waitFor(() => expect(result.current.history.clearFailed).toBe(true))
   })
 
   it('shows a run recorded while the first load was still on its way', async () => {

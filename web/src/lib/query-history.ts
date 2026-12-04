@@ -23,17 +23,21 @@ async function reload(queryClient: QueryClient) {
  * Clearing waits until this tab's runs are recorded (it is disabled meanwhile, never held back: a held request would go
  * out under whoever is signed in by then), so a run can't land after the clear.
  */
-export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistory {
+export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistory & { clearFailed: boolean } {
   const queryClient = useQueryClient()
   const { data } = useQuery(queryHistoryQuery(kinds))
   const recording = useIsMutating({ mutationKey: recordKey }) > 0
+  const clear = useMutation({
+    mutationFn: () => clearQueryHistory(kinds),
+    onSettled: () => void reload(queryClient),
+    retry: false,
+    networkMode: 'always',
+  })
   return {
     queries: data?.map((entry) => entry.query) ?? [],
-    clearDisabled: recording,
-    onClear: () =>
-      void clearQueryHistory(kinds)
-        .catch(() => undefined)
-        .finally(() => void reload(queryClient)),
+    clearDisabled: recording || clear.isPending,
+    clearFailed: clear.isError,
+    onClear: () => clear.mutate(),
   }
 }
 
@@ -46,8 +50,12 @@ export function useRecordQuery(): (kind: QueryHistoryKind, query: string) => voi
   const { mutate } = useMutation({
     mutationKey: recordKey,
     mutationFn: ({ kind, query }: { kind: QueryHistoryKind; query: string }) => recordQuery(kind, query),
-    onSettled: () => reload(queryClient),
+    // Not awaited, so Clear is usable again as soon as the run is saved.
+    onSettled: () => void reload(queryClient),
     retry: false,
+    // Sent when run, even offline: a request paused until the network is back would go out under whoever is signed in
+    // by then.
+    networkMode: 'always',
   })
   return useCallback(
     (kind, query) => {

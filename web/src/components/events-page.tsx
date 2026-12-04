@@ -407,6 +407,11 @@ export function FilterForm({
         <Button type="submit">Apply</Button>
       </div>
       {error && <FilterErrorMessage id={errorId} filter={filter} error={error} />}
+      {history.clearFailed && (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t clear your recent queries. Try again.
+        </p>
+      )}
     </form>
   )
 }

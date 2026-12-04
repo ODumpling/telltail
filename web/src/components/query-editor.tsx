@@ -63,10 +63,10 @@ const recalled = Annotation.define<boolean>()
 export type QueryHistory = { queries: readonly string[]; onClear: () => void; clearDisabled?: boolean }
 
 /**
- * When a query was last run from the recent-queries menu. Running one usually remounts the query box (pages key it by
- * filter), so the new editor takes the focus the menu would have returned to its button.
+ * When, and on which page, a query was last run from the recent-queries menu. Running one usually remounts the query box
+ * (pages key it by filter), so the new editor on that page takes the focus the menu would have returned to its button.
  */
-let ranFromMenuAt = 0
+let ranFromMenu = { at: 0, path: '' }
 
 const theme = EditorView.theme({
   '&': { backgroundColor: 'transparent', minWidth: '0', flex: '1' },
@@ -224,12 +224,12 @@ export function QueryEditor({
       }),
     })
     view.current = editor
-    if (Date.now() - ranFromMenuAt < 1000) {
-      ranFromMenuAt = 0
+    if (Date.now() - ranFromMenu.at < 1000 && ranFromMenu.path === window.location.pathname) {
+      ranFromMenu = { at: 0, path: '' }
       editor.focus()
     }
     runRecent.current = (query: string) => {
-      ranFromMenuAt = Date.now()
+      ranFromMenu = { at: Date.now(), path: window.location.pathname }
       recall.current.index = -1
       latest.current.onSubmit(replace(editor, query, false))
     }
@@ -287,7 +287,7 @@ function RecentQueries({ history, onRun, onClose }: { history: QueryHistory; onR
           <span className="text-xs font-normal text-muted-foreground">↑ ↓ in the query box</span>
         </DropdownMenuLabel>
         {history.queries.length === 0 ? (
-          <p className="px-2 py-1.5 text-sm text-muted-foreground">Queries you run appear here.</p>
+          <DropdownMenuItem disabled>Queries you run appear here.</DropdownMenuItem>
         ) : (
           <>
             {history.queries.map((query) => (
