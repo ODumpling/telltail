@@ -79,6 +79,50 @@ public sealed class DashboardTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_save_based_on_an_older_version_is_refused_instead_of_overwriting()
+    {
+        var alice = _server.CreateAuthenticatedClient("Editor", "alice");
+        var bob = _server.CreateAuthenticatedClient("Editor", "bob");
+        var created = await alice.PostAsJsonAsync("/api/dashboards", Board("Ops", panels: Panel("Total", "select count(*)", "value")), Ct);
+        var dashboard = (await created.Content.ReadFromJsonAsync<DashboardDto>(Ct))!;
+
+        // Both opened the same version; Alice saves first.
+        object Edit(string title, int? version) => new { title, panels = new[] { Panel("Total", "select count(*)", "value") }, version };
+        var first = await alice.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", Edit("Alice's", dashboard.Version), Ct);
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var saved = (await first.Content.ReadFromJsonAsync<DashboardDto>(Ct))!;
+        Assert.Equal(dashboard.Version + 1, saved.Version);
+
+        var second = await bob.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", Edit("Bob's", dashboard.Version), Ct);
+        Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
+        Assert.Contains("saved this dashboard meanwhile", (await second.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
+        Assert.Equal("Alice's", (await bob.GetFromJsonAsync<DashboardDto>($"/api/dashboards/{dashboard.Id}", Ct))!.Title);
+
+        // From the current version it goes through; without one there is no check (API clients that don't send it).
+        Assert.Equal(HttpStatusCode.OK, (await bob.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", Edit("Bob's", saved.Version), Ct)).StatusCode);
+        var noVersion = await alice.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", Edit("Script's", null), Ct);
+        Assert.Equal(HttpStatusCode.OK, noVersion.StatusCode);
+        Assert.Equal(saved.Version + 2, (await noVersion.Content.ReadFromJsonAsync<DashboardDto>(Ct))!.Version);
+    }
+
+    [Fact]
+    public async Task Concurrent_saves_of_the_same_version_let_exactly_one_through()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        var created = await editor.PostAsJsonAsync("/api/dashboards", Board("Ops", panels: Panel("Total", "select count(*)", "value")), Ct);
+        var dashboard = (await created.Content.ReadFromJsonAsync<DashboardDto>(Ct))!;
+
+        var saves = await Task.WhenAll(Enumerable.Range(0, 8).Select(i => editor.PutAsJsonAsync(
+            $"/api/dashboards/{dashboard.Id}",
+            new { title = $"Edit {i}", panels = new[] { Panel("Total", "select count(*)", "value") }, version = dashboard.Version },
+            Ct)));
+
+        Assert.Single(saves, r => r.StatusCode == HttpStatusCode.OK);
+        Assert.All(saves.Where(r => r.StatusCode != HttpStatusCode.OK), r => Assert.Equal(HttpStatusCode.Conflict, r.StatusCode));
+        Assert.Equal(dashboard.Version + 1, (await editor.GetFromJsonAsync<DashboardDto>($"/api/dashboards/{dashboard.Id}", Ct))!.Version);
+    }
+
+    [Fact]
     public async Task Invalid_dashboards_are_rejected_field_by_field()
     {
         var editor = _server.CreateAuthenticatedClient("Editor");

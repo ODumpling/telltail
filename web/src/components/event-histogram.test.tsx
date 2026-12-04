@@ -116,6 +116,9 @@ const counts = (rows: unknown[][]): AggregateResult => ({
 
 describe('Event histogram', () => {
   it('counts the list’s filter over the exact bounds the list searched, stacked by level', async () => {
+    // An hour ending on a bucket boundary: 120 bars of 30s.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
     // The server's bucket starts are aligned to the bucket width.
     const bucket = (from?: string) => new Date(Math.floor(Date.parse(from!) / 30_000) * 30_000).toISOString()
     const { queries, searches } = stubApi(({ from }) =>
@@ -143,6 +146,17 @@ describe('Event histogram', () => {
     expect(plots[0].data.slice(1).map((values) => values[first])).toEqual([6, 5, 3])
     expect(series.map((s) => s.value!(null, null, 0, first))).toEqual(['1', '2', '3'])
     expect(screen.getByRole('img', { name: /Information 3, Warning 2, Error 1/ })).toBeInTheDocument()
+  })
+
+  it('widens the bars rather than draw more than 120 across an hour that starts mid-bucket', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:15Z'))
+    const { queries } = stubApi(() => Response.json(counts([])))
+
+    renderApp('/events?range=1h')
+
+    await waitFor(() => expect(queries).toHaveLength(1))
+    expect(queries[0].query).toBe('select count(*) group by time(1m), @Level')
   })
 
   it('narrows by the selected signals, like the list', async () => {

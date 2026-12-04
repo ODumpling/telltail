@@ -171,6 +171,7 @@ function CredentialsForm({
         <Input
           id={`${id}-user`}
           autoComplete="username"
+          maxLength={256}
           autoFocus={autoFocus}
           required
           value={userName}

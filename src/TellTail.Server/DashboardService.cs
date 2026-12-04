@@ -7,7 +7,9 @@ using TellTail.Query;
 namespace TellTail.Server;
 
 /// <summary>A dashboard as submitted for create or update; the panel list replaces the saved one, in order.</summary>
-public sealed record DashboardInput(string? Title, string? TimeRange, string? RefreshInterval, IReadOnlyList<PanelInput?>? Panels);
+/// <param name="Version">On update, the version the edit started from: a save over a newer one is refused (409). Null skips the check.</param>
+public sealed record DashboardInput(
+    string? Title, string? TimeRange, string? RefreshInterval, IReadOnlyList<PanelInput?>? Panels, int? Version = null);
 
 /// <param name="Visualization"><c>chart</c>, <c>table</c> or <c>value</c>.</param>
 public sealed record PanelInput(string? Title, string? Query, string? Visualization, int? Width, int? Height);
@@ -44,24 +46,43 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         return (dashboard, null);
     }
 
-    /// <summary>The updated dashboard, or the field errors; (null, null) if it doesn't exist.</summary>
-    public async Task<(Dashboard? Dashboard, Dictionary<string, string[]>? Errors)> UpdateAsync(
+    /// <summary>
+    /// The updated dashboard, or the field errors; <c>Conflict</c> if it was saved meanwhile (since
+    /// <see cref="DashboardInput.Version"/>, or by a concurrent save); (null, null, false) if it doesn't exist.
+    /// </summary>
+    public async Task<(Dashboard? Dashboard, Dictionary<string, string[]>? Errors, bool Conflict)> UpdateAsync(
         int id, DashboardInput input, CancellationToken cancellationToken = default)
     {
         var dashboard = await db.Dashboards.SingleOrDefaultAsync(d => d.Id == id, cancellationToken);
         if (dashboard is null)
         {
-            return (null, null);
+            return (null, null, false);
+        }
+
+        if (input.Version is { } version && version != dashboard.Version)
+        {
+            return (null, null, true);
         }
 
         if (Apply(input, dashboard) is { } errors)
         {
-            return (null, errors);
+            return (null, errors, false);
         }
 
+        // Saved only where the version is still the one read above.
         dashboard.UpdatedAt = time.GetUtcNow();
-        await db.SaveChangesAsync(cancellationToken);
-        return (dashboard, null);
+        dashboard.Version++;
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            db.ChangeTracker.Clear();
+            return (null, null, true);
+        }
+
+        return (dashboard, null, false);
     }
 
     /// <summary>False if it doesn't exist.</summary>

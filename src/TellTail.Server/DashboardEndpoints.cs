@@ -1,4 +1,5 @@
 using System.Globalization;
+using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
 
@@ -26,8 +27,11 @@ public static class DashboardEndpoints
     private static async Task<IResult> Get(int id, DashboardService dashboards, CancellationToken cancellationToken) =>
         await dashboards.GetAsync(id, cancellationToken) is { } dashboard ? TypedResults.Ok(ToDto(dashboard)) : TypedResults.NotFound();
 
-    private static async Task<IResult> Create(DashboardInput request, DashboardService dashboards, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Create(
+        DashboardInput request, DashboardService dashboards, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var (dashboard, errors) = await dashboards.CreateAsync(request, cancellationToken);
         if (errors is not null)
         {
@@ -35,14 +39,24 @@ public static class DashboardEndpoints
         }
 
         await audit.RecordAsync(AuditActions.DashboardCreate, Target(dashboard!), Summary(dashboard!), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created($"/api/dashboards/{dashboard!.Id}", ToDto(dashboard));
     }
 
     private static async Task<IResult> Update(
-        int id, DashboardInput request, DashboardService dashboards, IAuditLog audit, CancellationToken cancellationToken)
+        int id, DashboardInput request, DashboardService dashboards, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var before = await dashboards.GetAsync(id, cancellationToken);
-        var (dashboard, errors) = await dashboards.UpdateAsync(id, request, cancellationToken);
+        var (dashboard, errors, conflict) = await dashboards.UpdateAsync(id, request, cancellationToken);
+        if (conflict)
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Someone else saved this dashboard meanwhile. Reload it to see their changes, then edit again.");
+        }
+
         if (errors is not null)
         {
             return Invalid(errors);
@@ -54,11 +68,14 @@ public static class DashboardEndpoints
         }
 
         await audit.RecordAsync(AuditActions.DashboardUpdate, Target(dashboard), Changes(before, dashboard), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(dashboard));
     }
 
-    private static async Task<IResult> Delete(int id, DashboardService dashboards, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Delete(int id, DashboardService dashboards, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var dashboard = await dashboards.GetAsync(id, cancellationToken);
         if (dashboard is null || !await dashboards.DeleteAsync(id, cancellationToken))
         {
@@ -66,6 +83,7 @@ public static class DashboardEndpoints
         }
 
         await audit.RecordAsync(AuditActions.DashboardDelete, Target(dashboard), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
 
@@ -97,10 +115,12 @@ public static class DashboardEndpoints
         dashboard.RefreshInterval,
         dashboard.Panels.Select(PanelDto.From).ToList(),
         dashboard.CreatedAt,
-        dashboard.UpdatedAt);
+        dashboard.UpdatedAt,
+        dashboard.Version);
 
     /// <param name="TimeRange">Default relative range (<c>1h</c>); null = all time.</param>
     /// <param name="RefreshInterval">Auto-refresh (<c>30s</c>); null = off.</param>
+    /// <param name="Version">Goes up on every save; send it back with an update to refuse overwriting a newer save.</param>
     public sealed record DashboardDto(
         int Id,
         string Title,
@@ -108,7 +128,8 @@ public static class DashboardEndpoints
         string? RefreshInterval,
         IReadOnlyList<PanelDto> Panels,
         DateTimeOffset CreatedAt,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt,
+        int Version);
 
     /// <param name="Visualization"><c>chart</c>, <c>table</c> or <c>value</c>.</param>
     public sealed record PanelDto(string Title, string Query, string Visualization, int Width, int Height)

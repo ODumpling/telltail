@@ -109,6 +109,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         dashboard.Property(d => d.Title).HasMaxLength(Dashboard.MaxTitleLength);
         dashboard.Property(d => d.TimeRange).HasMaxLength(16);
         dashboard.Property(d => d.RefreshInterval).HasMaxLength(16);
+        dashboard.Property(d => d.Version).IsConcurrencyToken();
         dashboard.OwnsMany(d => d.Panels, panel =>
         {
             panel.ToJson();

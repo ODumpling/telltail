@@ -16,9 +16,15 @@ const steps: { ms: number; tql: string }[] = [
 /** At most this many bars across the range. */
 export const maxBuckets = 120
 
-/** The narrowest step that splits `spanMs` into at most {@link maxBuckets} buckets. */
-export function bucketFor(spanMs: number) {
-  return steps.find((s) => spanMs / s.ms <= maxBuckets) ?? steps[steps.length - 1]
+/** How many buckets of `width` ms cover [start, end): the first starts at `start` aligned down. */
+export const bucketCount = (width: number, start: number, end: number) => Math.ceil(end / width) - Math.floor(start / width)
+
+/**
+ * The narrowest step that covers [`start`, `end`) ms in at most {@link maxBuckets} buckets, counting the partial
+ * buckets at either end (bars start at `start` aligned down to the step, as {@link toHistogram} draws them).
+ */
+export function bucketFor(start: number, end: number) {
+  return steps.find((s) => bucketCount(s.ms, start, end) <= maxBuckets) ?? steps[steps.length - 1]
 }
 
 /** One day: the coarse first pass that finds where all-time data lies. */

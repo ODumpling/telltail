@@ -1,6 +1,6 @@
-import { useId, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useId, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
 import { ExportMenu } from '@/components/export-menu'
@@ -160,18 +160,34 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
   )
 }
 
-/** Runs its own query: a failing panel shows its error and the others still load. The title opens the query in Events. */
+/**
+ * Runs its own query: a failing panel shows its error and the others still load. The title, and a click on the chart,
+ * table or value, open the query in Events (the title is the keyboard and screen reader route).
+ */
 function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: TimeRange; refreshMs?: number }) {
   const { data, error, isPending } = useQuery({ ...aggregateQuery({ query: panel.query, range }), refetchInterval: refreshMs ?? false })
   const height = panel.height * rowHeight + (panel.height - 1) * rowGap - chartChrome
+  const events = { to: '/events', search: { filter: panel.query, range: range.range, from: range.from, to: range.to } } as const
+  const navigate = useNavigate()
+  const router = useRouter()
+  // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.
+  const down = useRef<{ x: number; y: number } | null>(null)
+
+  function openEvents(event: MouseEvent) {
+    const start = down.current
+    if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return
+    // Not when selecting text to copy, or clicking something interactive of its own.
+    if (window.getSelection()?.type === 'Range' || (event.target as Element).closest('a, button, input, select, textarea')) return
+    if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
+    else void navigate(events)
+  }
 
   return (
     <section aria-label={panel.title} style={panelStyle(panel)} className={`${panelClass} overflow-hidden`}>
       <div className="flex items-center justify-between gap-2">
         <h2 className="min-w-0 truncate text-sm font-medium">
           <Link
-            to="/events"
-            search={{ filter: panel.query, range: range.range, from: range.from, to: range.to }}
+            {...events}
             className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline"
             title={`Open in Events: ${panel.query}`}
           >
@@ -190,7 +206,11 @@ function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: 
           />
         )}
       </div>
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div
+        className="flex min-h-0 flex-1 cursor-pointer flex-col"
+        onMouseDown={(e) => (down.current = { x: e.clientX, y: e.clientY })}
+        onClick={openEvents}
+      >
         {isPending ? (
           <p className="text-sm text-muted-foreground">Running query…</p>
         ) : error ? (
@@ -281,6 +301,8 @@ function validate(draft: Draft): Record<string, string> {
 
 /** Field errors from a failed save (keys like `panels[0].query`), or `form` with a fallback message. */
 function errorsFrom(error: Error): Record<string, string> {
+  if (error instanceof ApiError && error.status === 409)
+    return { form: 'Someone else saved this dashboard while you were editing it. Cancel to see their version, then edit again.' }
   const fieldErrors = error instanceof ApiError ? error.errors : {}
   return Object.keys(fieldErrors).length > 0
     ? Object.fromEntries(Object.entries(fieldErrors).map(([field, messages]) => [field, messages.join(' ')]))
@@ -299,16 +321,24 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
     panels: dashboard.panels.map((panel, key) => ({ ...panel, key })),
   }))
   const [nextKey, setNextKey] = useState(dashboard.panels.length)
+  // The version this edit started from, kept when the dashboard is refetched meanwhile.
+  const [version] = useState(dashboard.version)
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const save = useMutation({
-    mutationFn: (input: DashboardInput) => updateDashboard(dashboard.id, input),
+    // From the version this edit started from: someone else's save in between is refused, not overwritten.
+    mutationFn: (input: DashboardInput) => updateDashboard(dashboard.id, { ...input, version }),
     onSuccess: (saved) => {
       queryClient.setQueryData(dashboardQuery(dashboard.id).queryKey, saved)
       void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey, exact: true })
       onDone()
     },
-    onError: (error) => setErrors(errorsFrom(error)),
+    onError: (error) => {
+      setErrors(errorsFrom(error))
+      // Saved meanwhile: fetch their version, shown on Cancel (the draft is kept).
+      if (error instanceof ApiError && error.status === 409)
+        void queryClient.invalidateQueries({ queryKey: dashboardQuery(dashboard.id).queryKey, exact: true })
+    },
   })
   const remove = useMutation({
     mutationFn: () => deleteDashboard(dashboard.id),

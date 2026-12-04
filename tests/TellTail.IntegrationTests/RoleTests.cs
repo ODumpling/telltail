@@ -152,10 +152,15 @@ public sealed class RoleTests : IAsyncDisposable
         await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = "carol", password = "short", role = "Viewer" }, Ct), "password");
         await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = "carol", password = Password, role = "Owner" }, Ct), "role");
         await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = "", password = Password, role = "Viewer" }, Ct), "userName");
+        // The user name column holds 256 characters; PostgreSQL enforces it, SQLite wouldn't.
+        await AssertValidationError(admin.PostAsJsonAsync("/api/users", new { userName = new string('c', 257), password = Password, role = "Viewer" }, Ct), "userName");
+        Assert.Equal(
+            HttpStatusCode.Created,
+            (await admin.PostAsJsonAsync("/api/users", new { userName = new string('d', 256), password = Password, role = "Viewer" }, Ct)).StatusCode);
         await AssertValidationError(admin.PatchAsJsonAsync($"/api/users/{bob.Id}", new { role = "Owner" }, Ct), "role");
 
         var users = (await admin.GetFromJsonAsync<List<UserSummary>>("/api/users", Ct))!;
-        Assert.Equal([("admin", "Admin"), ("bob", "Editor")], users.Select(u => (u.UserName, u.Role)));
+        Assert.Equal([("admin", "Admin"), ("bob", "Editor"), (new string('d', 256), "Viewer")], users.Select(u => (u.UserName, u.Role)));
     }
 
     [Fact]

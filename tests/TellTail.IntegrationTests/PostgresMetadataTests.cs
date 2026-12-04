@@ -100,6 +100,47 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     }
 
     [Fact]
+    public async Task Migrate_refuses_a_target_whose_only_metadata_is_a_changed_seed_row()
+    {
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            server.CreateAuthenticatedClient();
+        }
+
+        SqliteConnection.ClearAllPools();
+        var connection = NewDatabase();
+
+        // A server that ran on the target saved a retention policy and nothing else: same row count as the seed.
+        await using (var target = Postgres(connection))
+        {
+            await target.Database.MigrateAsync(Ct);
+            var retention = await target.RetentionSettings.SingleAsync(Ct);
+            retention.EventsDays = 14;
+            await target.SaveChangesAsync(Ct);
+        }
+
+        var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", connection]);
+
+        Assert.Equal(1, code);
+        Assert.Contains("RetentionSettings", output);
+        Assert.Contains("--overwrite", output);
+        await using (var target = Postgres(connection))
+        {
+            Assert.Equal(14, (await target.RetentionSettings.SingleAsync(Ct)).EventsDays);
+        }
+
+        // An untouched seed row is not data: a freshly migrated target is still accepted.
+        var fresh = NewDatabase();
+        await using (var target = Postgres(fresh))
+        {
+            await target.Database.MigrateAsync(Ct);
+        }
+
+        (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", fresh]);
+        Assert.True(code == 0, output);
+    }
+
+    [Fact]
     public async Task Migrate_refuses_a_data_folder_without_metadata()
     {
         var (code, output) = await RunMigrate(["migrate", "metadata", "--to", "postgres", "--connection", "Host=localhost;Database=x"]);

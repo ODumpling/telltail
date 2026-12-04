@@ -75,7 +75,7 @@ See [Sending data](/ingest/).
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/users` | Admin | List users |
-| `POST` | `/api/users` | Admin | `{ userName, password, role }` |
+| `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters |
 | `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }` |
 | `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions |
 | `DELETE` | `/api/users/{id}` | Admin | Delete a user |
@@ -135,9 +135,9 @@ See [Pinned events](/features/pinned-events).
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/dashboards` | Viewer | List dashboards |
-| `GET` | `/api/dashboards/{id}` | Viewer | One dashboard with its panels |
+| `GET` | `/api/dashboards/{id}` | Viewer | One dashboard with its panels and `version` (goes up on every save) |
 | `POST` | `/api/dashboards` | Editor | `{ title, timeRange, refreshInterval, panels: [{ title, query, visualization, width, height }] }` |
-| `PUT` | `/api/dashboards/{id}` | Editor | Replace a dashboard (same body) |
+| `PUT` | `/api/dashboards/{id}` | Editor | Replace a dashboard (same body, plus optional `version`: the `version` the edit started from). `409` if it was saved since, so two editors can't overwrite each other |
 | `DELETE` | `/api/dashboards/{id}` | Editor | Delete |
 
 ## Alerts

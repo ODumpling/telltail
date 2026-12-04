@@ -24,6 +24,12 @@ public sealed class Dashboard
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
+
+    /// <summary>
+    /// Goes up by one on every save (a concurrency token): a save based on an older version is refused, so two editors
+    /// can't silently overwrite each other.
+    /// </summary>
+    public int Version { get; set; }
 }
 
 /// <summary>One query-backed panel; its place is its index in <see cref="Dashboard.Panels"/>.</summary>
