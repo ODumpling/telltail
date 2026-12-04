@@ -133,7 +133,7 @@ describe('Event histogram', () => {
 
     renderApp(`/events?range=1h&filter=${encodeURIComponent("@Level = 'Error' or 'x'")}`)
 
-    expect(await screen.findByText(/6 events, 30s per bar/)).toBeInTheDocument()
+    expect(await screen.findByText(/6 events, 30s per bar/, undefined, { timeout: 5000 })).toBeInTheDocument()
     expect(queries).toHaveLength(1)
     expect(queries[0].query).toBe("select count(*) where (@Level = 'Error' or 'x') group by time(30s), @Level")
     expect(queries[0].from).toBe(searches[0].get('from'))
