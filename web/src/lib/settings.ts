@@ -2,7 +2,7 @@ import type { Role } from '@/lib/api'
 
 /** Settings sections in nav order, each shown only to users whose role can use it. */
 export const settingsSections: readonly {
-  to: '/settings/api-keys' | '/settings/users' | '/settings/redaction' | '/settings/retention' | '/settings/audit-log' | '/settings/storage'
+  to: '/settings/api-keys' | '/settings/users' | '/settings/redaction' | '/settings/retention' | '/settings/audit-log' | '/settings/storage' | '/settings/pinned-events'
   label: string
   minimum: Role
 }[] = [
@@ -12,4 +12,5 @@ export const settingsSections: readonly {
   { to: '/settings/retention', label: 'Retention', minimum: 'Admin' },
   { to: '/settings/audit-log', label: 'Audit log', minimum: 'Admin' },
   { to: '/settings/storage', label: 'Storage', minimum: 'Viewer' },
+  { to: '/settings/pinned-events', label: 'Pinned events', minimum: 'Viewer' },
 ]

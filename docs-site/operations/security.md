@@ -17,8 +17,8 @@ Each user has exactly one role. Admins manage users under **Settings › Users**
 | | Viewer | Editor | Admin |
 | --- | :---: | :---: | :---: |
 | Search events and traces, run queries, live tail | ✓ | ✓ | ✓ |
-| View signals, dashboards, alert rules and channel names; storage usage | ✓ | ✓ | ✓ |
-| Create, edit and delete signals, dashboards, alert rules and channels |  | ✓ | ✓ |
+| View signals, dashboards, alert rules and channel names, pinned events; storage usage | ✓ | ✓ | ✓ |
+| Create, edit and delete signals, dashboards, alert rules and channels; pin and unpin events |  | ✓ | ✓ |
 | Users, API keys, redaction, retention, storage migration, audit log |  |  | ✓ |
 
 The UI hides what a role can't do, and the server enforces it. Admins can't change their own role or disable or delete themselves, and at least one enabled Admin always remains.
@@ -86,6 +86,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity linked to a user)
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`
+- Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)
 - Storage migration: `storage.migration_test`, `storage.migration_start`, `storage.migration_pause`, `storage.migration_resume`, `storage.cutover`
 
 Admins browse it under **Settings › Audit log**, filtering by action, actor, target, outcome and time, or via `GET /api/audit`. Entries are kept 365 days by default ([Retention](/operations/retention)).

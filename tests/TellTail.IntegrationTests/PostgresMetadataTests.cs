@@ -162,6 +162,9 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
             dashboardId = await CreateDashboard(admin, "Ops");
             (await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+            await Ingest(server.CreateClient(), token);
+            var eventId = (await admin.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Single().Id;
+            Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "kept" }, Ct)).StatusCode);
 
             // Rows nothing above creates (external logins, claims, tokens, alert history), so every table has some.
             using var scope = server.Services.CreateScope();

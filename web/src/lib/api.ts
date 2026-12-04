@@ -1033,3 +1033,56 @@ export async function deleteChannel(id: number): Promise<void> {
 export async function testChannel(id: number): Promise<{ delivered: boolean; error: string | null }> {
   return (await (await send('POST', `/api/alerts/channels/${id}/test`)).json()) as { delivered: boolean; error: string | null }
 }
+
+/** A pinned event, without its copy (`message` is cut to 500 characters). `pinnedBy` is null when sign-in was off. */
+export type Pin = {
+  eventId: string
+  timestamp: string
+  level: string
+  message: string
+  service: string | null
+  note: string | null
+  pinnedAt: string
+  pinnedBy: string | null
+}
+
+/** Most recently pinned first. */
+export const pinsQuery = queryOptions({
+  queryKey: ['pins'],
+  queryFn: () => getJson<Pin[]>('/api/pins'),
+})
+
+/** The event's pin, or null if it isn't pinned. */
+export const pinQuery = (eventId: string) =>
+  queryOptions({
+    queryKey: ['pins', eventId],
+    queryFn: async (): Promise<Pin | null> => {
+      try {
+        return await getJson<Pin>(`/api/pins/${encodeURIComponent(eventId)}`)
+      } catch (error) {
+        if (error instanceof NotFoundError) return null
+        throw error
+      }
+    },
+  })
+
+/** Copies a stored event into the pin store. Fails (`ApiError`) if it isn't stored or is already pinned. */
+export async function pinEvent(eventId: string, note: string): Promise<Pin> {
+  return (await (await send('POST', '/api/pins', { eventId, note })).json()) as Pin
+}
+
+/** Deletes the pinned copy; once retention has removed the original, the event is gone. */
+export async function unpinEvent(eventId: string): Promise<void> {
+  await send('DELETE', `/api/pins/${encodeURIComponent(eventId)}`)
+}
+
+/**
+ * An event id as the server writes it (lower case, hyphenated) when `id` is any UUID form the server accepts
+ * (upper case, no hyphens, braces, surrounding spaces), so links and cache keys agree; other text unchanged.
+ */
+export function canonicalEventId(id: string): string {
+  const hex = id.trim().replace(/^[{(]|[})]$/g, '').replaceAll('-', '')
+  if (!/^[0-9a-f]{32}$/i.test(hex)) return id
+  const h = hex.toLowerCase()
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}

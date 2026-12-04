@@ -46,7 +46,7 @@ See [Sending data](/ingest/).
 | --- | --- | --- | --- |
 | `GET` | `/api/events` | Read | Search: `filter` (TQL), `from`, `to`, `limit` (default 100, max 1000), `after` (cursor), `signals` (`1,4`) → `{ events, next }` |
 | `GET` | `/api/events/export` | Read | Download a search: `format` (`csv`, `json`, `clef`), `filter`, `from`, `to`, `signals`, `limit` (default and max `Query:MaxRows`); streamed newest first ([formats](/query/#export)) |
-| `GET` | `/api/events/{id}` | Read | One event by UUID (`404` if not stored) |
+| `GET` | `/api/events/{id}` | Read | One event by UUID: the [pinned](/features/pinned-events) copy if pinned, else the stored event (`404` if neither) |
 | `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default 1000, max 10000) → `{ columns, rows, truncated }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
 | `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |
@@ -117,6 +117,17 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | `POST` | `/api/signals` | Editor | `{ title, filter }` |
 | `PUT` | `/api/signals/{id}` | Editor | `{ title, filter }` |
 | `DELETE` | `/api/signals/{id}` | Editor | Delete |
+
+## Pinned events
+
+See [Pinned events](/features/pinned-events).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/pins` | Viewer | Pins, most recently pinned first → `[{ eventId, timestamp, level, message, service, note, pinnedAt, pinnedBy }]` (`message` cut to 500 characters) |
+| `GET` | `/api/pins/{eventId}` | Viewer | One pin (same fields; the event itself is `GET /api/events/{id}`) |
+| `POST` | `/api/pins` | Editor | Pin a stored event: `{ eventId, note? }` (note up to 2000 characters) → `201` with the pin; `404` if the event isn't stored, `409` if already pinned |
+| `DELETE` | `/api/pins/{eventId}` | Editor | Unpin, deleting the copy |
 
 ## Dashboards
 

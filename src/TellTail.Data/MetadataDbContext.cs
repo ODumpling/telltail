@@ -11,6 +11,7 @@ using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
+using TellTail.Data.Pins;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
 using TellTail.Data.Signals;
@@ -42,6 +43,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<Dashboard> Dashboards => Set<Dashboard>();
 
     public DbSet<Signal> Signals => Set<Signal>();
+
+    public DbSet<PinnedEvent> PinnedEvents => Set<PinnedEvent>();
 
     /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
@@ -115,6 +118,16 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         var signal = modelBuilder.Entity<Signal>();
         signal.Property(s => s.Title).HasMaxLength(Signal.MaxTitleLength);
         signal.Property(s => s.Filter).HasMaxLength(Signal.MaxFilterLength);
+
+        var pin = modelBuilder.Entity<PinnedEvent>();
+        pin.HasKey(p => p.EventId);
+        pin.Property(p => p.EventId).ValueGeneratedNever();
+        pin.Property(p => p.Level).HasMaxLength(16);
+        pin.Property(p => p.Summary).HasMaxLength(PinnedEvent.MaxSummaryLength);
+        pin.Property(p => p.Service).HasMaxLength(PinnedEvent.MaxNameLength);
+        pin.Property(p => p.Note).HasMaxLength(PinnedEvent.MaxNoteLength);
+        pin.Property(p => p.PinnedById).HasMaxLength(PinnedEvent.MaxNameLength);
+        pin.Property(p => p.PinnedByName).HasMaxLength(PinnedEvent.MaxNameLength);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

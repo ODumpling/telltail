@@ -19,6 +19,7 @@ const actionFilters: readonly { value: string; label: string }[] = [
   { value: 'alert', label: 'Alert rule changes' },
   { value: 'channel', label: 'Notification channel changes' },
   { value: 'storage', label: 'Storage migration' },
+  { value: 'event', label: 'Pinned events' },
 ]
 
 const actionLabels: Record<string, string> = {
@@ -51,6 +52,8 @@ const actionLabels: Record<string, string> = {
   'storage.migration_pause': 'Migration paused',
   'storage.migration_resume': 'Migration resumed',
   'storage.cutover': 'Cut over to ClickHouse',
+  'event.pin': 'Event pinned',
+  'event.unpin': 'Event unpinned',
 }
 
 const actorKinds: Record<AuditEntry['actor']['type'], string | null> = {

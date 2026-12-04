@@ -21,3 +21,6 @@ export function formatDuration(seconds: number): string {
   if (minutes < 60) return `${minutes} min`
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
 }
+
+/** An instant in the viewer's locale and time zone. */
+export const formatDateTime = (iso: string) => new Date(iso).toLocaleString()
