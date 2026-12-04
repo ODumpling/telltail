@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
-import { useInfiniteQuery } from '@tanstack/react-query'
+import { keepPreviousData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { ArrowLeft, Check } from 'lucide-react'
+import { ArrowLeft, Check, RefreshCw } from 'lucide-react'
 import { EventDetails } from '@/components/event-details'
 import { LevelBadge } from '@/components/level-badge'
 import { Button } from '@/components/ui/button'
@@ -39,8 +39,12 @@ export function EventContextPage({
   openId: string | undefined
 }) {
   const navigate = useNavigate({ from: '/events/$eventId/context' })
+  const queryClient = useQueryClient()
+  const query = eventContextQuery(id, same)
+  // A new narrowing keeps the current rows on screen (placeholder, not loadable further) until its own arrive.
   const {
     data,
+    isPlaceholderData,
     error,
     isPending,
     isFetching,
@@ -52,7 +56,9 @@ export function EventContextPage({
     isFetchingPreviousPage,
     fetchNextPage,
     fetchPreviousPage,
-  } = useInfiniteQuery(eventContextQuery(id, same))
+  } = useInfiniteQuery({ ...query, placeholderData: keepPreviousData })
+  // From scratch, picking up events stored since: a refetch in place would re-run only the first page's direction.
+  const refresh = () => void queryClient.resetQueries({ queryKey: query.queryKey, exact: true })
   const target = data?.pages[0]?.event
   // Newest at the top: each page's newer side (oldest first) reversed, pages in order (farthest newer page first),
   // then each page's older side (newest first).
@@ -120,6 +126,10 @@ export function EventContextPage({
         {isFetching && !isFetchingNextPage && !isFetchingPreviousPage && data && (
           <span className="text-sm text-muted-foreground">Loading…</span>
         )}
+        <Button variant="outline" size="sm" className="ml-auto" disabled={isFetching} onClick={refresh}>
+          <RefreshCw className={isFetching && !isFetchingNextPage && !isFetchingPreviousPage ? 'animate-spin' : undefined} aria-hidden />
+          Refresh
+        </Button>
       </div>
       <div className="flex min-h-0 flex-1 gap-4">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -146,7 +156,7 @@ export function EventContextPage({
                   label="Load newer events"
                   none="No newer events."
                   hasMore={hasPreviousPage}
-                  loading={isFetchingPreviousPage}
+                  loading={isFetchingPreviousPage || isPlaceholderData}
                   failed={isFetchPreviousPageError}
                   onLoad={() => void fetchPreviousPage()}
                 />
@@ -164,7 +174,7 @@ export function EventContextPage({
                   label="Load older events"
                   none="No older events."
                   hasMore={hasNextPage}
-                  loading={isFetchingNextPage}
+                  loading={isFetchingNextPage || isPlaceholderData}
                   failed={isFetchNextPageError}
                   onLoad={() => void fetchNextPage()}
                 />
@@ -219,7 +229,7 @@ function LoadMore({
 }) {
   return (
     <div role="row" className="flex min-h-10 items-center border-b px-3">
-      <div role="cell" className="flex items-center gap-2 text-muted-foreground">
+      <div role="cell" aria-colspan={3} className="flex items-center gap-2 text-muted-foreground">
         {hasMore || failed ? (
           <>
             <Button variant="outline" size="sm" disabled={loading} onClick={onLoad}>

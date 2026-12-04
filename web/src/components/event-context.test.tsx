@@ -122,6 +122,31 @@ describe('Surrounding events', () => {
     await waitFor(() => expect(contextCalls(fetchMock).at(-1)?.searchParams.get('same')).toBe('service,resource'))
   })
 
+  it('retries a side that failed to load, and refreshes from scratch', async () => {
+    let olderFails = true
+    let newest = 51
+    const fetchMock = stubApi((url) => {
+      if (url.searchParams.get('direction') === 'older')
+        return olderFails ? new Response(null, { status: 500 }) : Response.json({ event: target, older: page([event(48)]), newer: null })
+      return Response.json({ event: target, older: page([event(49)], 'older-cursor'), newer: page([event(newest)]) })
+    })
+    renderApp(`/events/${id}/context`)
+    await screen.findByText('Payment failed')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Load older events' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t load more events.')
+    olderFails = false
+    await userEvent.click(screen.getByRole('button', { name: 'Load older events: try again' }))
+    await screen.findByText('No older events.')
+    expect(messages()).toEqual(['m51', 'Payment failed', 'm49', 'm48'])
+
+    // An event stored since shows after a refresh, which starts over from the event.
+    newest = 52
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(messages()).toEqual(['m52', 'Payment failed', 'm49']))
+    expect(contextCalls(fetchMock).at(-1)?.searchParams.has('direction')).toBe(false)
+  })
+
   it("says why a narrowing the event can't have failed", async () => {
     stubApi(() => Response.json({ errors: { same: ['This event has no trace id.'] } }, { status: 400 }))
     renderApp(`/events/${id}/context?same=trace`)

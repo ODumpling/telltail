@@ -223,6 +223,9 @@ public static class EventEndpoints
     /// <summary>Events per side <see cref="Context"/> returns by default.</summary>
     public const int DefaultContextLimit = 25;
 
+    /// <summary>How far each side of <see cref="Context"/> reaches from the event (less when <c>Query:MaxRange</c> is smaller).</summary>
+    public static readonly TimeSpan ContextWindow = TimeSpan.FromDays(1);
+
     /// <summary>
     /// The events around one event, by timestamp: up to <c>limit</c> (default 25, capped like a search) on each side,
     /// nearest first: <c>older</c> newest first, <c>newer</c> oldest first, each a page with its own <c>next</c> cursor.
@@ -230,7 +233,7 @@ public static class EventEndpoints
     /// sides to events sharing the event's service, all its resource attributes, or its trace id. <c>direction</c>
     /// (<c>older</c> or <c>newer</c>) with <c>after</c> (that side's <c>next</c>) loads more on one side only.
     /// The event is found like <see cref="Get"/>, so a pinned event has context while its neighbours are stored.
-    /// With <c>Query:MaxRange</c> set, each side reaches at most that far from the event.
+    /// Each side reaches at most <see cref="ContextWindow"/> from the event, or <c>Query:MaxRange</c> if smaller.
     /// </summary>
     private static async Task<IResult> Context(
         string id, int? limit, string? same, string? direction, string? after, IEventQuery query, PinService pins,
@@ -292,14 +295,15 @@ public static class EventEndpoints
             After = cursor ?? EventCursor.From(target),
             Filter = filter,
         };
-        var range = limits.Value.MaxRange;
-        var olderSearch = search with { From = target.Timestamp - range };
-        var newerSearch = search with { Order = EventOrder.OldestFirst, To = target.Timestamp + range };
-        var olderTask = older ? query.SearchAsync(olderSearch, cancellationToken) : null;
-        var newerTask = newer ? query.SearchAsync(newerSearch, cancellationToken) : null;
-        var olderEvents = olderTask is null ? null : await olderTask;
-        var newerEvents = newerTask is null ? null : await newerTask;
-        return TypedResults.Ok(new EventContext(target, Page(olderEvents, search.Limit), Page(newerEvents, search.Limit)));
+        // A side that never fills (a narrow trace) stops at the window instead of reading all history.
+        var window = limits.Value.MaxRange is { } max && max < ContextWindow ? max : ContextWindow;
+        var from = target.Timestamp.UtcTicks - DateTimeOffset.MinValue.UtcTicks > window.Ticks ? target.Timestamp - window : DateTimeOffset.MinValue;
+        var to = DateTimeOffset.MaxValue.UtcTicks - target.Timestamp.UtcTicks > window.Ticks ? target.Timestamp + window : DateTimeOffset.MaxValue;
+        var olderTask = older ? query.SearchAsync(search with { From = from }, cancellationToken) : null;
+        var newerTask = newer ? query.SearchAsync(search with { Order = EventOrder.OldestFirst, To = to }, cancellationToken) : null;
+        // Both observed, so a failure on one side never leaves the other's exception unobserved.
+        await Task.WhenAll(new[] { olderTask, newerTask }.OfType<Task>());
+        return TypedResults.Ok(new EventContext(target, Page(olderTask?.Result, search.Limit), Page(newerTask?.Result, search.Limit)));
     }
 
     private static EventPage? Page(IReadOnlyList<LogEvent>? events, int limit) =>

@@ -337,7 +337,8 @@ async function fetchEventContext(id: string, same: readonly ContextNarrowing[], 
 
 /**
  * The events around one event, whatever the search filter: the first page holds both sides; later pages extend one
- * side each, older ones as next pages and newer ones as previous pages. `same` narrows both sides.
+ * side each, older ones as next pages and newer ones as previous pages. `same` narrows both sides. Never refetch it in
+ * place (it would re-run pages only forward from the first, dropping the rest): reset it to reload.
  */
 export const eventContextQuery = (id: string, same: readonly ContextNarrowing[]) =>
   infiniteQueryOptions({

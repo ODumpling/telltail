@@ -136,6 +136,24 @@ public sealed class EventContextTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Each_side_reaches_a_day_at_most_and_the_limit_is_capped_by_max_rows()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:MaxRows"] = "2" });
+        var client = server.CreateAuthenticatedClient();
+        var hours = new[] { -25, -23, -2, -1, 0, 1, 2, 23, 25 };
+        await IngestAsync(client, hours.Select(h => new { timestamp = T0.AddHours(h), message = $"d{h}" }));
+        var target = await IdAsync(client, "d0");
+
+        var context = await ContextAsync(client, $"{target}/context?limit=10");
+        Assert.Equal(["d-1", "d-2"], context.Older!.Events.Select(e => e.Message));
+        Assert.Equal(["d1", "d2"], context.Newer!.Events.Select(e => e.Message));
+
+        // A day either side, not further.
+        Assert.Equal(["d-23"], (await PageAsync(client, target, "older", context.Older.Next!, limit: 10)).Events.Select(e => e.Message));
+        Assert.Equal(["d23"], (await PageAsync(client, target, "newer", context.Newer.Next!, limit: 10)).Events.Select(e => e.Message));
+    }
+
+    [Fact]
     public async Task Bad_requests_are_400_and_unknown_events_404()
     {
         var client = _server.CreateAuthenticatedClient();
@@ -176,7 +194,8 @@ public sealed class EventContextTests : IAsyncDisposable
 
     private static async Task<Guid> IdAsync(HttpClient client, string message, string range = "")
     {
-        var page = await client.GetFromJsonAsync<EventPageDto>("/api/events?limit=1000" + range, Ct);
+        var filter = Uri.EscapeDataString($"@Message = '{message}'");
+        var page = await client.GetFromJsonAsync<EventPageDto>($"/api/events?filter={filter}" + range, Ct);
         return page!.Events.Single(e => e.Message == message).Id;
     }
 
