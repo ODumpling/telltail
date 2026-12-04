@@ -179,6 +179,35 @@ public sealed class EventContextTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_cursor_never_crosses_the_event()
+    {
+        var client = _server.CreateAuthenticatedClient();
+        await IngestAsync(client, Enumerable.Range(0, 5).Select(i => new { timestamp = T0.AddSeconds(i), message = $"c{i}" }));
+        var target = await IdAsync(client, "c2");
+        var context = await ContextAsync(client, $"{target}/context?limit=1");
+
+        // The newer side's cursor sent as older (and vice versa) would page back over the event.
+        var crossed = await client.GetAsync($"/api/events/{target}/context?direction=older&after={context.Newer!.Next}", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, crossed.StatusCode);
+        Assert.Equal("The cursor isn't older than this event; use that side's next value.", await ErrorAsync(crossed, "after"));
+        var back = await client.GetAsync($"/api/events/{target}/context?direction=newer&after={context.Older!.Next}", Ct);
+        Assert.Equal("The cursor isn't newer than this event; use that side's next value.", await ErrorAsync(back, "after"));
+    }
+
+    [Fact]
+    public async Task Same_resource_is_refused_for_an_event_with_too_many_resource_attributes()
+    {
+        var client = _server.CreateAuthenticatedClient();
+        var resource = Enumerable.Range(0, 65).ToDictionary(i => $"k{i}", i => $"v{i}");
+        await IngestAsync(client, [new { message = "wide", resource }]);
+
+        var response = await client.GetAsync($"/api/events/{await IdAsync(client, "wide")}/context?same=resource", Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("This event has more than 64 resource attributes, too many to match on.", await ErrorAsync(response, "same"));
+    }
+
+    [Fact]
     public async Task Needs_a_signed_in_user_or_a_read_key()
     {
         var admin = _server.CreateAuthenticatedClient();

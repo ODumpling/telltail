@@ -35,12 +35,12 @@ When you find an error, the events just before and after it often explain it. **
 To cut out the noise from other services, narrow both sides to the event's:
 
 - **Same service**: events from the same service.
-- **Same resource**: events with all of the event's resource attributes (host, process, ...), with the same values.
+- **Same resource**: events with all of the event's resource attributes (host, process, ...), with the same values. Not offered for an event with more than 64 resource attributes.
 - **Same trace**: events with the same trace id.
 
 They combine (`?same=service,trace`), and only the ones the event has are offered. Events with the same timestamp are ordered by id, so paging never skips or repeats one. Each side reaches at most a day from the event (less if `Query:MaxRange` is shorter), so a narrow trace never scans all history. **Refresh** reloads from the event, picking up events stored since the page opened.
 
-The API is `GET /api/events/{id}/context`. It returns `{ event, older, newer }`, each side a page of events nearest first: `older` newest first, `newer` oldest first. To load more on one side, pass `direction=older` (or `newer`) and that side's `next` as `after`. Narrowing on something the event doesn't have is a `400`.
+The API is `GET /api/events/{id}/context`. It returns `{ event, older, newer }`, each side a page of events nearest first: `older` newest first, `newer` oldest first. To load more on one side, pass `direction=older` (or `newer`) and that side's `next` as `after`; a cursor from the other side is a `400`. Narrowing on something the event doesn't have is a `400`.
 
 ## Signals
 

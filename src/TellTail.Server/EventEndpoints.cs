@@ -283,10 +283,19 @@ public static class EventEndpoints
             return TypedResults.NotFound();
         }
 
-        var (filter, missing) = SameAs(target, narrow);
-        if (missing is not null)
+        // A cursor only ever moves a side away from the event: one from the other side (or another event) can't cross it.
+        if (cursor is { } position && Math.Sign(Compare(position, EventCursor.From(target))) != (older ? -1 : 1))
         {
-            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["same"] = [$"This event has no {missing}."] });
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["after"] = [$"The cursor isn't {(older ? "older" : "newer")} than this event; use that side's next value."],
+            });
+        }
+
+        var (filter, narrowError) = SameAs(target, narrow);
+        if (narrowError is not null)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["same"] = [narrowError] });
         }
 
         var search = new EventSearch
@@ -304,6 +313,13 @@ public static class EventEndpoints
         // Both observed, so a failure on one side never leaves the other's exception unobserved.
         await Task.WhenAll(new[] { olderTask, newerTask }.OfType<Task>());
         return TypedResults.Ok(new EventContext(target, Page(olderTask?.Result, search.Limit), Page(newerTask?.Result, search.Limit)));
+    }
+
+    /// <summary>Keyset order of two positions, oldest first; ids compare as the stores order them (by their text).</summary>
+    private static int Compare(EventCursor x, EventCursor y)
+    {
+        var byTime = x.Timestamp.CompareTo(y.Timestamp);
+        return byTime != 0 ? byTime : x.Id.CompareTo(y.Id);
     }
 
     private static EventPage? Page(IReadOnlyList<LogEvent>? events, int limit) =>
@@ -336,11 +352,14 @@ public static class EventEndpoints
         return true;
     }
 
+    /// <summary>Most resource attributes <c>same=resource</c> matches on (one comparison each).</summary>
+    public const int MaxContextResourceAttributes = 64;
+
     /// <summary>
     /// The filter matching events that share <paramref name="target"/>'s <paramref name="same"/> fields (null for none), or
-    /// the name of a field the event doesn't have. Values are literals, so they're bound as parameters like any TQL value.
+    /// why it can't be built. Values are literals, so they're bound as parameters like any TQL value.
     /// </summary>
-    private static (Predicate? Filter, string? Missing) SameAs(LogEvent target, Same same)
+    private static (Predicate? Filter, string? Error) SameAs(LogEvent target, Same same)
     {
         var span = new TextSpan(0, 0);
         Predicate? filter = null;
@@ -351,7 +370,7 @@ public static class EventEndpoints
         {
             if (string.IsNullOrEmpty(target.Service))
             {
-                return (null, "service");
+                return (null, "This event has no service.");
             }
 
             And(Equal(new BuiltInProperty(BuiltIn.Service, span), target.Service));
@@ -361,7 +380,12 @@ public static class EventEndpoints
         {
             if (target.Resource.Count == 0)
             {
-                return (null, "resource attributes");
+                return (null, "This event has no resource attributes.");
+            }
+
+            if (target.Resource.Count > MaxContextResourceAttributes)
+            {
+                return (null, $"This event has more than {MaxContextResourceAttributes} resource attributes, too many to match on.");
             }
 
             foreach (var (key, value) in target.Resource.OrderBy(r => r.Key, StringComparer.Ordinal))
@@ -374,7 +398,7 @@ public static class EventEndpoints
         {
             if (string.IsNullOrEmpty(target.TraceId))
             {
-                return (null, "trace id");
+                return (null, "This event has no trace id.");
             }
 
             And(Equal(new BuiltInProperty(BuiltIn.TraceId, span), target.TraceId));

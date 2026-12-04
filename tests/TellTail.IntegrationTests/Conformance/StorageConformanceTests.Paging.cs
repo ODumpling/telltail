@@ -92,6 +92,28 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task Oldest_first_reads_a_segment_spanning_the_others_and_stops_past_a_full_page()
+    {
+        // Embedded: one segment per batch but the last (hot). The first spans everything (earliest min, latest max), so
+        // ordering segments by max_ts instead of min_ts would read it last; the third lies wholly past a full page.
+        var wide = new[] { PagingEvent(P0, Guid.NewGuid()), PagingEvent(P0.AddSeconds(100), Guid.NewGuid()) };
+        var middle = Enumerable.Range(0, 10).Select(i => PagingEvent(P0.AddSeconds(10 + i), Guid.NewGuid())).ToArray();
+        var late = Enumerable.Range(0, 3).Select(i => PagingEvent(P0.AddSeconds(60 + i), Guid.NewGuid())).ToArray();
+        var hot = Enumerable.Range(0, 4).Select(i => PagingEvent(P0.AddSeconds(1 + i), Guid.NewGuid())).ToArray();
+        var data = Backend.New();
+        await Backend.SeedAsync(data, wide, middle, late, hot);
+        var all = OldestFirst([.. wide, .. middle, .. late, .. hot]);
+
+        foreach (var limit in new[] { 1, 3, 5, 6, 15, 18, 19 })
+        {
+            var page = await data.Query.SearchAsync(new EventSearch { Limit = limit, Order = EventOrder.OldestFirst }, Ct);
+            Assert.Equal(all.Take(limit), page.Select(e => e.Id));
+        }
+
+        Assert.Equal(all, await PageThroughAsync(data, new EventSearch { Limit = 4, Order = EventOrder.OldestFirst }));
+    }
+
+    [Fact]
     public async Task Oldest_first_paging_is_stable_while_older_events_are_ingested()
     {
         var data = Backend.New();

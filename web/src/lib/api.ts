@@ -295,12 +295,15 @@ export type ContextNarrowing = 'service' | 'resource' | 'trace'
 
 export const contextNarrowings: readonly ContextNarrowing[] = ['service', 'resource', 'trace']
 
+/** Most resource attributes the server narrows on (one comparison each). */
+const maxContextResourceAttributes = 64
+
 /** Whether `event` has what `narrowing` matches on (the server refuses it otherwise). */
 export const canNarrowContext = (event: LogEvent, narrowing: ContextNarrowing) =>
   narrowing === 'service'
     ? Boolean(event.service)
     : narrowing === 'resource'
-      ? Object.keys(event.resource).length > 0
+      ? Object.keys(event.resource).length > 0 && Object.keys(event.resource).length <= maxContextResourceAttributes
       : Boolean(event.traceId)
 
 /**

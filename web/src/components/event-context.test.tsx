@@ -147,6 +147,28 @@ describe('Surrounding events', () => {
     expect(contextCalls(fetchMock).at(-1)?.searchParams.has('direction')).toBe(false)
   })
 
+  it('loads one side at a time', async () => {
+    let release = () => {}
+    stubApi(async (url) => {
+      if (url.searchParams.get('direction') === 'older') {
+        await new Promise<void>((resolve) => (release = resolve))
+        return Response.json({ event: target, older: page([event(48)]), newer: null })
+      }
+      return Response.json({ event: target, older: page([event(49)], 'older-cursor'), newer: page([event(51)], 'newer-cursor') })
+    })
+    renderApp(`/events/${id}/context`)
+    await screen.findByText('Payment failed')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Load older events' }))
+
+    // Starting the other side now would cancel this load.
+    expect(await screen.findByRole('button', { name: 'Loading…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Load newer events' })).toBeDisabled()
+    release()
+    await screen.findByText('m48')
+    expect(screen.getByRole('button', { name: 'Load newer events' })).toBeEnabled()
+  })
+
   it("says why a narrowing the event can't have failed", async () => {
     stubApi(() => Response.json({ errors: { same: ['This event has no trace id.'] } }, { status: 400 }))
     renderApp(`/events/${id}/context?same=trace`)

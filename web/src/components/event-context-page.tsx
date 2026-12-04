@@ -23,7 +23,8 @@ const narrowingLabels: Record<ContextNarrowing, string> = {
   trace: 'Same trace',
 }
 
-const columns = 'grid grid-cols-[13rem_7rem_minmax(0,1fr)] items-center gap-4 px-3'
+// Narrow (the details panel open on a small screen): the time without the date, so the message keeps its room.
+const columns = 'grid grid-cols-[13rem_7rem_minmax(0,1fr)] @max-xl:grid-cols-[6.5rem_6.5rem_minmax(0,1fr)] items-center gap-4 @max-xl:gap-2 px-3'
 
 /**
  * The events just before and after one event, by timestamp, whatever the search filter: newest at the top, the event
@@ -57,6 +58,8 @@ export function EventContextPage({
     fetchNextPage,
     fetchPreviousPage,
   } = useInfiniteQuery({ ...query, placeholderData: keepPreviousData })
+  // One query holds both sides, so one load at a time: a second would cancel the first.
+  const busy = isFetchingNextPage || isFetchingPreviousPage || isPlaceholderData
   // From scratch, picking up events stored since: a refetch in place would re-run only the first page's direction.
   const refresh = () => void queryClient.resetQueries({ queryKey: query.queryKey, exact: true })
   const target = data?.pages[0]?.event
@@ -143,7 +146,7 @@ export function EventContextPage({
                 queryErrorMessage(firstError, 'Couldn’t load the surrounding events. Check that the server is running, then try again.')}
             </p>
           ) : (
-            <div role="table" aria-label="Surrounding events" aria-rowcount={-1} className="flex min-h-0 flex-1 flex-col rounded-md border text-sm">
+            <div role="table" aria-label="Surrounding events" aria-rowcount={-1} className="@container flex min-h-0 flex-1 flex-col rounded-md border text-sm">
               <div role="rowgroup" className="overflow-hidden border-b [scrollbar-gutter:stable]">
                 <div role="row" className={`${columns} h-10 font-medium text-muted-foreground`}>
                   <div role="columnheader">Timestamp</div>
@@ -156,7 +159,8 @@ export function EventContextPage({
                   label="Load newer events"
                   none="No newer events."
                   hasMore={hasPreviousPage}
-                  loading={isFetchingPreviousPage || isPlaceholderData}
+                  loading={isFetchingPreviousPage}
+                  busy={busy}
                   failed={isFetchPreviousPageError}
                   onLoad={() => void fetchPreviousPage()}
                 />
@@ -174,7 +178,8 @@ export function EventContextPage({
                   label="Load older events"
                   none="No older events."
                   hasMore={hasNextPage}
-                  loading={isFetchingNextPage || isPlaceholderData}
+                  loading={isFetchingNextPage}
+                  busy={busy}
                   failed={isFetchNextPageError}
                   onLoad={() => void fetchNextPage()}
                 />
@@ -217,6 +222,7 @@ function LoadMore({
   none,
   hasMore,
   loading,
+  busy,
   failed,
   onLoad,
 }: {
@@ -224,6 +230,7 @@ function LoadMore({
   none: string
   hasMore: boolean
   loading: boolean
+  busy: boolean
   failed: boolean
   onLoad: () => void
 }) {
@@ -232,7 +239,7 @@ function LoadMore({
       <div role="cell" aria-colspan={3} className="flex items-center gap-2 text-muted-foreground">
         {hasMore || failed ? (
           <>
-            <Button variant="outline" size="sm" disabled={loading} onClick={onLoad}>
+            <Button variant="outline" size="sm" disabled={busy} onClick={onLoad}>
               {loading ? 'Loading…' : failed ? `${label}: try again` : label}
             </Button>
             {failed && !loading && (
@@ -275,7 +282,8 @@ function ContextRow({
     >
       <div role="cell" className="font-mono text-xs text-muted-foreground tabular-nums">
         <time dateTime={event.timestamp} title={event.timestamp}>
-          {formatTimestamp(event.timestamp)}
+          <span className="@max-xl:hidden">{formatTimestamp(event.timestamp).slice(0, 11)}</span>
+          {formatTimestamp(event.timestamp).slice(11)}
         </time>
       </div>
       <div role="cell">
@@ -290,7 +298,10 @@ function ContextRow({
         >
           {firstLine(event.message)}
         </button>
-        {target && <span className="shrink-0 text-xs font-medium text-amber-700 dark:text-amber-400">This event</span>}
+        {/* Narrow, the left bar marks the row and the label is for screen readers only. */}
+        {target && (
+          <span className="shrink-0 text-xs font-medium text-amber-700 @max-xl:sr-only dark:text-amber-400">This event</span>
+        )}
       </div>
     </div>
   )
