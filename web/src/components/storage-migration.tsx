@@ -388,17 +388,29 @@ function CutOver({ status }: { status: MigrationStatus }) {
 }
 
 function Done({ status, overridden }: { status: MigrationStatus; overridden: boolean }) {
+  const at = status.cutOverAt && ` at ${new Date(status.cutOverAt).toLocaleString()}`
+  if (status.restartRequired) {
+    return (
+      <Notice tone="warning">
+        <p className="font-medium">Cut over{at}. Restart the server to finish.</p>
+        <p className="mt-1">
+          New events and spans are written to ClickHouse now. Until the server restarts, searches, traces, dashboards and
+          alerts still read the embedded store, which gets a best-effort copy of new data: anything it fails to store shows
+          up only after the restart. Restart{overridden ? ' after removing the Storage:Provider setting' : ''} to read from
+          ClickHouse.
+        </p>
+        <p className="mt-1">
+          {overridden
+            ? 'The server still uses the embedded files (hot.duckdb, segments/); keep them.'
+            : 'Keep the embedded files (hot.duckdb, segments/) until the server runs on ClickHouse; after that it no longer uses them.'}
+        </p>
+      </Notice>
+    )
+  }
+
   return (
     <Notice tone="success">
-      {status.restartRequired ? (
-        <>
-          Cut over{status.cutOverAt && ` at ${new Date(status.cutOverAt).toLocaleString()}`}. New events are written to
-          ClickHouse now. <strong>Restart the server</strong> to search them there
-          {overridden ? ' (after removing the Storage:Provider setting)' : ''}.
-        </>
-      ) : (
-        <>Cut over{status.cutOverAt && ` at ${new Date(status.cutOverAt).toLocaleString()}`}.</>
-      )}{' '}
+      Cut over{at}.{' '}
       {overridden
         ? 'The server still uses the embedded files (hot.duckdb, segments/); keep them.'
         : 'Keep the embedded files (hot.duckdb, segments/) until the server runs on ClickHouse; after that it no longer uses them.'}

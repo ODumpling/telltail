@@ -14,10 +14,16 @@ namespace TellTail.Storage.Embedded;
 /// <remarks>
 /// Each operation opens its own connection; DuckDB.NET shares one database instance per file path.
 /// A keep-alive connection held for the store's lifetime keeps that instance open between operations.
+/// One store per data folder: <see cref="Open"/> takes an exclusive lock on <see cref="LockFileName"/> for the store's
+/// lifetime. DuckDB itself refuses a second process, but not a second store in the same process, which would share
+/// the database yet not the seal and reaper bookkeeping (it could delete a segment file another store is sealing).
 /// </remarks>
 public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDisposable
 {
     public const string FileName = "hot.duckdb";
+
+    /// <summary>Held (exclusively locked) by the open store; the file itself stays.</summary>
+    public const string LockFileName = "store.lock";
 
     // Columns in the shared logical event schema order.
     private const string Columns =
@@ -81,15 +87,17 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     private readonly string _dataPath;
     private readonly string _connectionString;
     private readonly DuckDBConnection _keepAlive;
+    private readonly FileStream _lock;
     private readonly SegmentFileReaper _reaper;
     private long _hotRows;
     private bool _disposed;
 
-    private DuckDbEventStore(string dataPath, string connectionString, DuckDBConnection keepAlive, long hotRows, long hotSpanRows)
+    private DuckDbEventStore(string dataPath, string connectionString, DuckDBConnection keepAlive, FileStream @lock, long hotRows, long hotSpanRows)
     {
         _dataPath = dataPath;
         _connectionString = connectionString;
         _keepAlive = keepAlive;
+        _lock = @lock;
         _reaper = new SegmentFileReaper(dataPath);
         _hotRows = hotRows;
         _hotSpanRows = hotSpanRows;
@@ -99,11 +107,23 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     public long HotRowCount => Interlocked.Read(ref _hotRows);
 
     /// <summary>Opens (creating if needed) the hot database in <paramref name="dataPath"/>.</summary>
+    /// <exception cref="DataFolderInUseException">Another store (in this or another process) has the folder open.</exception>
     public static DuckDbEventStore Open(string dataPath)
     {
         dataPath = Path.GetFullPath(dataPath);
         Directory.CreateDirectory(dataPath);
         var connectionString = new DuckDBConnectionStringBuilder { DataSource = Path.Combine(dataPath, FileName) }.ConnectionString;
+
+        FileStream @lock;
+        try
+        {
+            // Not deleted on close: another opener could then lock a new file while this one is still held.
+            @lock = new FileStream(Path.Combine(dataPath, LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1);
+        }
+        catch (IOException e) when (e is not FileNotFoundException and not DirectoryNotFoundException)
+        {
+            throw new DataFolderInUseException(dataPath, e);
+        }
 
         var keepAlive = new DuckDBConnection(connectionString);
         try
@@ -119,11 +139,12 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             var hotRows = Convert.ToInt64(command.ExecuteScalar());
             command.CommandText = "SELECT count(*) FROM spans";
             var hotSpanRows = Convert.ToInt64(command.ExecuteScalar());
-            return new DuckDbEventStore(dataPath, connectionString, keepAlive, hotRows, hotSpanRows);
+            return new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows);
         }
         catch
         {
             keepAlive.Dispose();
+            @lock.Dispose();
             throw;
         }
     }
@@ -362,6 +383,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _sealLock.Dispose();
         _maintenanceLock.Dispose();
         _reaper.DeleteUnreferenced();
+        _lock.Dispose();
     }
 
     private async Task<DuckDBConnection> OpenConnectionAsync(CancellationToken cancellationToken)
@@ -382,3 +404,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     private static string? GetNullableString(DbDataReader reader, int ordinal) =>
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
 }
+
+/// <summary>The data folder is already open in another embedded store, in this process or another (e.g. a running server).</summary>
+public sealed class DataFolderInUseException(string dataPath, Exception inner)
+    : IOException($"The data folder {dataPath} is already in use by another TellTail store (a running server, or a command on the same folder).", inner);

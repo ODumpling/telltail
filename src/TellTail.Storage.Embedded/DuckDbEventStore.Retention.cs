@@ -14,8 +14,33 @@ namespace TellTail.Storage.Embedded;
 // moves them into a segment that expires on a later pass.
 public sealed partial class DuckDbEventStore
 {
+    private int _retentionPauses;
+
     /// <summary>Retired segment files whose delete is still waiting for a query or kept failing.</summary>
     internal int PendingSegmentDeletes => _reaper.PendingCount;
+
+    /// <summary>
+    /// Pauses retention until the result is disposed: passes return <see cref="RetentionResult.PausedResult"/> without
+    /// deleting or rewriting anything. Returns once a pass already running has finished. For a ClickHouse cutover,
+    /// which copies and verifies the cataloged segments: retention deleting one midway would fail it.
+    /// </summary>
+    public async Task<IDisposable> PauseRetentionAsync(CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _retentionPauses);
+        try
+        {
+            // A barrier: a pass holding the lock finishes first; any later one sees the pause.
+            await _maintenanceLock.WaitAsync(cancellationToken);
+            _maintenanceLock.Release();
+        }
+        catch
+        {
+            Interlocked.Decrement(ref _retentionPauses);
+            throw;
+        }
+
+        return new RetentionPause(this);
+    }
 
     /// <summary>
     /// Deletes every event segment whose newest event is older than every age the policy could keep it for (the events
@@ -38,9 +63,17 @@ public sealed partial class DuckDbEventStore
         await _maintenanceLock.WaitAsync(cancellationToken);
         try
         {
+            if (Volatile.Read(ref _retentionPauses) > 0)
+            {
+                return RetentionResult.PausedResult;
+            }
+
             var expired = await DeleteExpiredSegmentsAsync(eventsDropBefore, spansCutoff, cancellationToken);
             var result = new RetentionResult(
-                eventsCutoff, expired.Count, expired.Sum(s => s.Rows), expired.Sum(s => s.Bytes), spansCutoff);
+                eventsCutoff, expired.Count, expired.Sum(s => s.Rows), expired.Sum(s => s.Bytes), spansCutoff)
+            {
+                SpansDeleted = expired.Where(s => s.Signal == SpanSignal).Sum(s => s.Rows),
+            };
             if (policy.EventRules.Count == 0)
             {
                 return result;
@@ -65,10 +98,10 @@ public sealed partial class DuckDbEventStore
         }
     }
 
-    private async Task<List<(string Path, long Rows, long Bytes)>> DeleteExpiredSegmentsAsync(
+    private async Task<List<(Signal Signal, long Rows, long Bytes)>> DeleteExpiredSegmentsAsync(
         DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff, CancellationToken cancellationToken)
     {
-        var expired = new List<(string Path, long Rows, long Bytes)>();
+        var expired = new List<(Signal Signal, long Rows, long Bytes)>();
         var files = new List<string>();
 
         // Serialized with seals so the catalog has one writer at a time.
@@ -90,7 +123,7 @@ public sealed partial class DuckDbEventStore
                 await using var reader = await delete.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    expired.Add((reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2)));
+                    expired.Add((signal, reader.GetInt64(1), reader.GetInt64(2)));
                     files.Add(reader.GetString(0));
                     if (!reader.IsDBNull(3))
                     {
@@ -166,5 +199,18 @@ public sealed partial class DuckDbEventStore
         }
 
         return rewrites;
+    }
+
+    private sealed class RetentionPause(DuckDbEventStore store) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                Interlocked.Decrement(ref store._retentionPauses);
+            }
+        }
     }
 }

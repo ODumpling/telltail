@@ -239,6 +239,9 @@ public sealed partial class DuckDbEventStore
         try
         {
             var shredded = await ChooseShreddedAsync(connection, signal, source, where, parameters, cancellationToken);
+
+            // DuckDB (1.5) marks every column OPTIONAL in the Parquet schema, NOT NULL ones too, and has no option to
+            // mark them REQUIRED. Readers here (DuckDB, the ClickHouse migration's typed staging table) don't depend on it.
             await using (var copy = connection.CreateCommand())
             {
                 var shredColumns = ShredColumns(shredded);

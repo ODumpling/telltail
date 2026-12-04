@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
+using ClickHouse.Driver.ADO;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
@@ -178,11 +179,14 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         // Spans go by their own cutoff: the day of 12-07 only.
         result = await store.ApplyRetentionAsync(new RetentionPolicy(null, TimeSpan.FromDays(2)), now, Ct);
         Assert.Equal(((DateTimeOffset?)null, 1, 1L, now.AddDays(-2)), (result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.SpansCutoff));
+        Assert.Equal((0L, 1L), (result.EventsDeleted, result.SpansDeleted));
         Assert.Equal(["0000000000000002", "0000000000000003"], (await store.GetTraceAsync(TraceId, cancellationToken: Ct)).Select(s => s.SpanId));
         Assert.Equal(RetentionResult.Nothing, await store.ApplyRetentionAsync(RetentionPolicy.KeepForever, now, Ct));
 
         var storage = await server.CreateAuthenticatedClient().GetFromJsonAsync<StorageDto>("/api/admin/storage", Ct);
         Assert.Equal((2L, 0L, 0), (storage!.TotalRows, storage.HotRows, storage.SegmentCount));
+        Assert.Equal((2L, 0L, 0), (storage.Spans.TotalRows, storage.Spans.HotRows, storage.Spans.SegmentCount));
+        Assert.True(storage.Spans.TotalBytes > 0);
     }
 
     private static async Task PostAsync(HttpClient client, string json)
@@ -210,14 +214,14 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     {
         using var client = fixture.Client("default");
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        using var kill = ClickHouseEventStore.KillOnCancel(client, cancel.Token, out var query);
+        var queryId = Guid.NewGuid().ToString();
         cancel.CancelAfter(TimeSpan.FromMilliseconds(500));
 
         // Minutes of work; dropping the HTTP request alone leaves it running.
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ExecuteReaderAsync(
-            "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, query, cancel.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ClickHouseEventStore.ReadAsync(
+            client, "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(cancel.Token), cancel.Token, queryId));
 
-        await AssertStoppedAsync(query.QueryId!);
+        await AssertStoppedAsync(queryId);
     }
 
     [Fact]
@@ -225,16 +229,66 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     {
         using var client = fixture.Client("default");
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        using var kill = ClickHouseEventStore.KillOnCancel(client, cancel.Token, out var query);
+        var queryId = Guid.NewGuid().ToString();
 
         // One row per block, half a second each: the response starts long before the query ends.
-        using var reader = await client.ExecuteReaderAsync(
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ClickHouseEventStore.ReadAsync(
+            client,
             "SELECT sleepEachRow(0.5) FROM numbers(120) SETTINGS max_block_size = 1, output_format_parallel_formatting = 0",
-            null, query, cancel.Token);
-        Assert.True(await reader.ReadAsync(cancel.Token));
-        await cancel.CancelAsync();
+            null,
+            async reader =>
+            {
+                Assert.True(await reader.ReadAsync(cancel.Token));
+                await cancel.CancelAsync();
+                return await reader.ReadAsync(cancel.Token);
+            },
+            cancel.Token,
+            queryId));
 
-        await AssertStoppedAsync(query.QueryId!);
+        await AssertStoppedAsync(queryId);
+    }
+
+    [Fact]
+    public async Task A_query_the_connection_timeout_cuts_off_is_killed_on_the_server()
+    {
+        // The connection string's own timeout, shorter than Query:Timeout: the request token never cancels.
+        using var client = new ClickHouseClient(new ClickHouseClientSettings(fixture.ConnectionString("default")) { Timeout = TimeSpan.FromSeconds(1) });
+        var queryId = Guid.NewGuid().ToString();
+
+        await Assert.ThrowsAnyAsync<Exception>(() => ClickHouseEventStore.ReadAsync(
+            client, "SELECT count() FROM numbers(100000000000) WHERE sipHash64(number) = 0", null, r => r.ReadAsync(Ct), Ct, queryId));
+
+        await AssertStoppedAsync(queryId);
+    }
+
+    [Fact]
+    public async Task The_first_retention_pass_restarts_ttl_merges_a_crash_left_stopped()
+    {
+        // Stores without a server, whose startup retention pass would change the TTL.
+        var options = new ClickHouseOptions { ConnectionString = fixture.ConnectionString("r" + Guid.NewGuid().ToString("N")) };
+        using var store = await ClickHouseEventStore.OpenAsync(options, Ct);
+        using var ch = new ClickHouseClient(options.ConnectionString);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events MODIFY SETTING merge_with_ttl_timeout = 0", null, null, Ct);
+
+        // One hour's TTL; the row is past it, on the same day as the cutoff passed in, so no partition is dropped.
+        var policy = new RetentionPolicy(TimeSpan.FromHours(1), null);
+        var day = DateTimeOffset.UtcNow.AddHours(-3).UtcDateTime.Date;
+        var at = new DateTimeOffset(day, TimeSpan.Zero);
+        await store.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
+
+        // A process that crashed while changing the TTL: merges stay stopped until ClickHouse restarts.
+        await ch.ExecuteNonQueryAsync("SYSTEM STOP TTL MERGES events", null, null, Ct);
+        await store.AppendAsync([Event(at), Event(at.AddMinutes(1))], Ct);
+        await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
+        Assert.Equal(2, (await store.SearchAsync(new EventSearch(), Ct)).Count);
+
+        // The restarted process: its first pass changes no TTL, but starts the merges.
+        using var restarted = await ClickHouseEventStore.OpenAsync(options, Ct);
+        var result = await restarted.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
+        Assert.Equal(0, result.SegmentsDeleted);
+        await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
+
+        Assert.Empty(await restarted.SearchAsync(new EventSearch(), Ct));
     }
 
     private async Task AssertStoppedAsync(string queryId)

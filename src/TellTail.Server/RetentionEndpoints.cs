@@ -61,9 +61,9 @@ public static class RetentionEndpoints
         await audit.RecordAsync(
             AuditActions.RetentionRun,
             RetentionTarget,
-            run.Error is null
-                ? $"Deleted {run.SegmentsDeleted} segments, rewrote {run.SegmentsRewritten}, deleted {run.AuditEntriesDeleted} audit entries"
-                : "The run failed; see the server log.",
+            run.Error is not null ? "The run failed; see the server log."
+                : run.Paused ? $"Skipped: a ClickHouse cutover was running; deleted {run.AuditEntriesDeleted} audit entries"
+                : $"Deleted {run.SegmentsDeleted} segments, rewrote {run.SegmentsRewritten}, deleted {run.AuditEntriesDeleted} audit entries",
             run.Error is null ? AuditOutcome.Success : AuditOutcome.Failure,
             cancellationToken: cancellationToken);
         return TypedResults.Ok(run);

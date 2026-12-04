@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Traces;
 using TellTail.Storage.Embedded;
 using static TellTail.Server.StorageAdminEndpoints;
 
@@ -27,6 +28,30 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Empty(storage.Segments);
         Assert.Equal(HotFileBytes(), storage.HotBytes);
         Assert.Equal(storage.HotBytes, storage.TotalBytes);
+        Assert.Equal((0L, 0L, 0), (storage.Spans.TotalRows, storage.Spans.HotRows, storage.Spans.SegmentCount));
+        Assert.Empty(storage.Spans.Segments);
+    }
+
+    [Fact]
+    public async Task Reports_span_segments_and_hot_spans_apart_from_events()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+
+        await Ingest(client, "2026-12-03T10:00:00Z", 2);
+        await store.SealAsync(Ct);
+        await store.AppendAsync([Span("0000000000000001"), Span("0000000000000002"), Span("0000000000000003")], Ct);
+        var spanSegment = (await store.SealSpansAsync(Ct))!;
+        await store.AppendAsync([Span("0000000000000004")], Ct);
+
+        var storage = await Get(client);
+
+        Assert.Equal((2L, 0L, 1), (storage.TotalRows, storage.HotRows, storage.SegmentCount));
+        Assert.Equal((4L, 1L, 1, 3L), (storage.Spans.TotalRows, storage.Spans.HotRows, storage.Spans.SegmentCount, storage.Spans.SegmentRows));
+        Assert.Equal([spanSegment.Id], storage.Spans.Segments.Select(s => s.Id));
+        Assert.Equal(new FileInfo(Path.Combine(_dataPath, spanSegment.Path)).Length, storage.Spans.SegmentBytes);
+        Assert.Equal(storage.HotBytes + storage.SegmentBytes + storage.Spans.SegmentBytes, storage.TotalBytes);
     }
 
     [Fact]
@@ -66,6 +91,18 @@ public sealed class StorageAdminTests : IDisposable
         Assert.Equal(HotFileBytes(), storage.HotBytes);
         Assert.Equal(storage.HotBytes + storage.SegmentBytes, storage.TotalBytes);
     }
+
+    private static Span Span(string spanId) => new()
+    {
+        TraceId = "4bf92f3577b34da6a3ce929d0e0e4736",
+        SpanId = spanId,
+        Name = "work",
+        Kind = SpanKinds.Internal,
+        Start = DateTimeOffset.Parse("2026-12-03T10:00:00Z"),
+        DurationNs = 1000,
+        Status = SpanStatuses.Unset,
+        IngestedAt = DateTimeOffset.Parse("2026-12-03T10:00:00Z"),
+    };
 
     private long HotFileBytes() =>
         new[] { DuckDbEventStore.FileName, DuckDbEventStore.FileName + ".wal" }

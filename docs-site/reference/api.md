@@ -93,7 +93,7 @@ See [Sending data](/ingest/).
 | `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays }` (null = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |
 | `GET` | `/api/audit` | Admin | `action`, `actor`, `target`, `outcome`, `from`, `to`, `before`, `limit` (default 100, max 500) → `{ entries, next }` |
-| `GET` | `/api/admin/storage` | Viewer | Storage usage and the last retention run |
+| `GET` | `/api/admin/storage` | Viewer | Storage usage (events, and spans under `spans`) and the last retention run |
 
 ## Storage migration
 

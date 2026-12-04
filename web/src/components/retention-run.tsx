@@ -18,7 +18,21 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
     )
   }
 
+  if (run.paused) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        Last run {when}: skipped while a ClickHouse cutover was running. The next run catches up.
+      </p>
+    )
+  }
+
   const rewritten = run.segmentsRewritten ?? 0
+  const spans = run.spansDeleted ?? 0
+  const counts = [
+    `${formatCount(run.rowsDeleted - spans)} ${run.rowsDeleted - spans === 1 ? 'event' : 'events'}`,
+    ...(spans > 0 ? [`${formatCount(spans)} ${spans === 1 ? 'span' : 'spans'}`] : []),
+    formatBytes(run.bytesDeleted),
+  ]
   const segments = (count: number) => `${formatCount(count)} ${count === 1 ? 'segment' : 'segments'}`
   return (
     <p className="text-sm text-muted-foreground">
@@ -33,7 +47,7 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
         <span className="text-foreground tabular-nums">
           {run.segmentsDeleted > 0 && `deleted ${segments(run.segmentsDeleted)}`}
           {run.segmentsDeleted > 0 && rewritten > 0 && ', '}
-          {rewritten > 0 && `rewrote ${segments(rewritten)}`} ({formatCount(run.rowsDeleted)} events, {formatBytes(run.bytesDeleted)}).
+          {rewritten > 0 && `rewrote ${segments(rewritten)}`} ({counts.join(', ')}).
         </span>
       )}
     </p>

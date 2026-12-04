@@ -68,6 +68,47 @@ public sealed class RetentionStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task A_pause_skips_passes_once_the_running_one_finishes_and_ends_when_disposed()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var expired = await Seal(store, Now.AddDays(-30), Now.AddDays(-8));
+
+        using (await store.PauseRetentionAsync(Ct))
+        {
+            var paused = await store.ApplyRetentionAsync(SevenDays, Now, Ct);
+            Assert.True(paused.Paused);
+            Assert.Equal((0, 0L), (paused.SegmentsDeleted, paused.RowsDeleted));
+            Assert.True(File.Exists(SegmentFile(expired)));
+        }
+
+        var result = await store.ApplyRetentionAsync(SevenDays, Now, Ct);
+        Assert.False(result.Paused);
+        Assert.Equal(1, result.SegmentsDeleted);
+        Assert.False(File.Exists(SegmentFile(expired)));
+    }
+
+    [Fact]
+    public async Task A_pause_waits_for_a_pass_already_running()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        for (var i = 0; i < 20; i++)
+        {
+            await Seal(store, Now.AddDays(-30 + i), Now.AddDays(-29 + i));
+        }
+
+        // Whichever wins the race, no segment is deleted once the pause has returned: either the pass ran first and
+        // finished (all 20 expired), or it sees the pause and deletes nothing.
+        var pass = Task.Run(() => store.ApplyRetentionAsync(SevenDays, Now, Ct), Ct);
+        using (await store.PauseRetentionAsync(Ct))
+        {
+            var segmentsWhenPaused = (await store.ListSegmentsAsync(Ct)).Count;
+            var result = await pass;
+            Assert.Equal(segmentsWhenPaused, (await store.ListSegmentsAsync(Ct)).Count);
+            Assert.Equal(result.Paused ? (20, 0) : (0, 20), (segmentsWhenPaused, result.SegmentsDeleted));
+        }
+    }
+
+    [Fact]
     public async Task A_query_that_listed_a_segment_keeps_its_file_until_it_finishes()
     {
         var file = Path.Combine(_dataPath, "seg.parquet");

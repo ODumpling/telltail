@@ -532,6 +532,18 @@ export type Segment = {
   sealedAt: string
 }
 
+/** Spans: `hotRows` not yet sealed (their bytes count in the hot database), span segments, newest data first. */
+export type SpanStorage = {
+  totalRows: number
+  totalBytes: number
+  hotRows: number
+  segmentCount: number
+  segmentRows: number
+  segmentBytes: number
+  segments: Segment[]
+}
+
+/** `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events and spans. */
 export type StorageUsage = {
   totalRows: number
   totalBytes: number
@@ -542,6 +554,7 @@ export type StorageUsage = {
   segmentBytes: number
   /** Newest data first. */
   segments: Segment[]
+  spans: SpanStorage
   /** Since the server started; `null` until the first pass. */
   lastRetentionRun: RetentionRun | null
 }
@@ -625,13 +638,18 @@ export async function changeStorageMigration(action: 'pause' | 'resume' | 'cutov
   await send('POST', `/api/admin/storage/migration/${action}`)
 }
 
-/** One retention pass. `eventsCutoff` is `null` when events are kept forever; `error` is set if it failed. */
+/**
+ * One retention pass. `eventsCutoff` is `null` when events are kept forever; `error` is set if it failed. `rowsDeleted`
+ * counts events and spans; `spansDeleted` of them were spans. `paused`: skipped while a ClickHouse cutover ran.
+ */
 export type RetentionRun = {
   startedAt: string
   finishedAt: string
   eventsCutoff: string | null
   segmentsDeleted: number
   rowsDeleted: number
+  spansDeleted?: number
+  paused?: boolean
   bytesDeleted: number
   auditEntriesDeleted: number
   error: string | null

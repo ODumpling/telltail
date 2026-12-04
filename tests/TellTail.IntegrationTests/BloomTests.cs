@@ -39,6 +39,43 @@ public sealed class BloomTests : IDisposable
     public void Dispose() => Directory.Delete(_dataPath, recursive: true);
 
     [Fact]
+    public void The_recent_gram_cache_only_skips_a_hash_it_holds()
+    {
+        var recent = new RecentGrams();
+        const ulong A = 0x0123_4567_89ab_cdefUL;
+        const ulong SameSlot = 0x0123_4000_0000_0001UL; // same top bits: the same slot as A
+
+        Assert.True(recent.Add(A));
+        Assert.False(recent.Add(A));
+        Assert.True(recent.Add(SameSlot));
+        Assert.True(recent.Add(A)); // evicted by SameSlot, so added again
+        // 0 is what an empty slot holds: never taken as seen.
+        Assert.True(recent.Add(0));
+        Assert.True(recent.Add(0));
+    }
+
+    [Fact]
+    public async Task A_sidecar_built_through_the_recent_gram_cache_holds_every_gram()
+    {
+        // Many messages sharing most grams (the cache skips repeats), plus random ids (cache misses and evictions).
+        var random = new Random(7);
+        var messages = Enumerable.Range(0, 5_000)
+            .Select(i => $"order {i % 37} for customer {random.Next(1000)} took {random.NextDouble():0.0000} ms {Guid.NewGuid():N}")
+            .ToList();
+        using var store = DuckDbEventStore.Open(_dataPath);
+        await Seal(store, T0, [.. messages]);
+
+        foreach (var message in messages.Where((_, i) => i % 97 == 0))
+        {
+            var term = message[^32..];
+            var found = await store.SearchAsync(new EventSearch { Filter = TqlParser.Parse($"'{term}'") }, Ct);
+            Assert.Equal(message, Assert.Single(found).Message);
+        }
+
+        Assert.Equal(0, store.SegmentsSkippedByBloom);
+    }
+
+    [Fact]
     public async Task Text_search_skips_segments_whose_sidecar_rules_the_term_out()
     {
         using var store = DuckDbEventStore.Open(_dataPath);

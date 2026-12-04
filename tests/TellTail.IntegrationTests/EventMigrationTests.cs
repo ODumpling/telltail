@@ -198,6 +198,49 @@ public sealed class EventMigrationTests(ClickHouseBackend clickHouse) : IClassFi
     }
 
     [Fact]
+    public async Task A_rewrite_committing_just_after_the_command_lists_the_segments_still_cuts_over_and_the_server_blocks_cutover()
+    {
+        // No lock spans the server and the command: a compaction that checked before the command wrote its state can
+        // commit after the command listed (snapshotted) the segments. The copy skips what it replaced; the cutover
+        // copies the merged segment.
+        var connection = clickHouse.ConnectionString("m" + Guid.NewGuid().ToString("N"));
+        using var ch = clickHouse.Client(new ClickHouseClientSettings(connection).Database);
+        await using (var server = TellTailFactory.WithDataPath(_dataPath))
+        {
+            var store = server.Services.GetRequiredService<DuckDbEventStore>();
+            for (var i = 0; i < 3; i++)
+            {
+                var at = T0.AddMinutes(i);
+                await PostAsync(server, $$"""[{ "timestamp": "{{at:O}}", "message": "a {{i}}" }, { "timestamp": "{{at:O}}", "message": "b {{i}}" }]""");
+                await store.SealAsync(Ct);
+            }
+
+            var rewritesAllowed = store.RewritesAllowed;
+            store.RewritesAllowed = () => true; // as checked before the state file existed
+            using (var migration = await ClickHouseMigration.OpenAsync(_dataPath, connection, Ct))
+            {
+                Assert.Equal(3, migration.State.Snapshot.Count);
+                var compaction = await server.Services.GetRequiredService<SegmentCompactor>().RunAsync(Ct);
+                Assert.Equal((3, 1), (compaction.SegmentsMerged, compaction.SegmentsWritten));
+                store.RewritesAllowed = rewritesAllowed;
+
+                Assert.Equal(0, await migration.BackfillAsync(cancellationToken: Ct));
+                Assert.DoesNotContain(Assert.Single(await store.ListSegmentsAsync(Ct)).Path, migration.State.Snapshot);
+            }
+
+            // A server holds the data folder: the command's cutover is refused, not run alongside it.
+            var (code, output) = await RunAsync("migrate", "events", "--to", "clickhouse", "--cutover");
+            Assert.Equal(1, code);
+            Assert.Contains("stop the server before --cutover", output);
+        }
+
+        var (cutCode, cutOutput) = await RunAsync("migrate", "events", "--to", "clickhouse", "--cutover");
+        Assert.True(cutCode == 0, cutOutput);
+        Assert.DoesNotContain("MISSING", cutOutput);
+        Assert.Equal(new long[] { 6, 6 }, await Counts(ch, "SELECT count(), uniqExact(id) FROM events"));
+    }
+
+    [Fact]
     public async Task A_copy_cut_off_mid_segment_is_stopped_in_ClickHouse_before_the_segment_is_redone()
     {
         var database = "m" + Guid.NewGuid().ToString("N");

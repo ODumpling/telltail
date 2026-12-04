@@ -1,6 +1,6 @@
 # Install
 
-TellTail is one server process. In its default (embedded) mode it keeps everything in one data folder: events and spans in DuckDB and Parquet files, and users, keys and settings in SQLite. Pick one way to run it:
+TellTail is one server process. In its default (embedded) mode it keeps everything in one data folder: events and spans in DuckDB and Parquet files, and users, keys and settings in SQLite. One server per data folder: a second one on the same folder refuses to start (`store.lock`). Pick one way to run it:
 
 | Method | Good for |
 | --- | --- |

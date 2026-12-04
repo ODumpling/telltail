@@ -44,7 +44,8 @@ public sealed record MigrationTarget(string Host, int Port, bool Secure, string 
 /// barrier, so none of their rows is still being dual-written). Restarted with the server unless paused; the pause
 /// is a marker file next to the state, so it survives restarts too. A pause takes effect once the segment in progress
 /// is checkpointed (shown as pausing until then).</item>
-/// <item>Cutover: first, with ingest flowing, copies what was sealed since and counts ClickHouse per day. Then it needs
+/// <item>Cutover: pauses retention on the embedded store for its whole run (a segment deleted midway would fail it).
+/// First, with ingest flowing, it copies what was sealed since and counts ClickHouse per day. Then it needs
 /// the embedded store to itself, which this process has: it holds ingest writes
 /// (<see cref="DualWriteStore.HoldWritesAsync"/>; requests wait in the ingest queue), seals the hot tables, copies
 /// what is left, verifies per segment and per day (recounting only days the new segments touch) and records the
@@ -347,6 +348,9 @@ public sealed partial class StorageMigration(
         }
 
         using var migration = opened.Migration!;
+
+        // Retention deleting a segment the cutover copies or counts would fail it; the pause waits for a pass running now.
+        using var retentionPause = await store.PauseRetentionAsync(cancellationToken);
         _cuttingOver = true;
         _stopRequested = false;
         _error = null;

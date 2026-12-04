@@ -13,6 +13,7 @@ const usage: StorageUsage = {
   segmentRows: 0,
   segmentBytes: 0,
   segments: [],
+  spans: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
   lastRetentionRun: null,
 }
 
@@ -173,7 +174,10 @@ describe('Settings > Storage > Move to ClickHouse', () => {
     await user.click(cutOver)
 
     expect(posted(calls, '/api/admin/storage/migration/cutover')).toHaveLength(1)
-    expect(await screen.findByText('Restart the server')).toBeInTheDocument()
+    const done = await screen.findByText(/Restart the server to finish/)
+    expect(done.closest('[role="alert"]')).toHaveTextContent(
+      'Until the server restarts, searches, traces, dashboards and alerts still read the embedded store',
+    )
     expect(screen.getByText('Every segment and every day matches.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Cut over to ClickHouse' })).not.toBeInTheDocument()
   })

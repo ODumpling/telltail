@@ -23,13 +23,13 @@ The first rule an event matches decides how long it is kept; events matching no 
 
 ## When data is deleted
 
-A retention pass runs at startup and then every `Storage:Retention:Interval` (default 1 hour). **Run now** on Settings › Retention (or `POST /api/retention/run`) runs one immediately. The last run's time and what it deleted show on **Settings › Storage**, next to storage usage.
+A retention pass runs at startup and then every `Storage:Retention:Interval` (default 1 hour). **Run now** on Settings › Retention (or `POST /api/retention/run`) runs one immediately. The last run's time and what it deleted (events and spans counted apart) show on **Settings › Storage**, next to storage usage. While a [cutover to ClickHouse](/operations/migration) runs, embedded retention skips its passes (the last run says so); the next pass after it catches up.
 
 Deletion is coarse, so data can outlive its cutoff for a while:
 
 - **Embedded storage** keeps recent data in a hot table and periodically seals it into compressed Parquet segment files (`Storage:Seal:Interval`, default 15 minutes, or `Storage:Seal:MaxRows`, default 1,000,000 rows). Retention deletes whole segments whose newest event is older than the cutoff; rows still in the hot table wait for the next seal. Files are removed once no running query can still be reading them.
   With rules set, a pass also rewrites segments that hold expired events, without them.
-- **ClickHouse** tables are partitioned by day. Each pass sets the tables' TTL from the policy and drops whole daily partitions past the cutoff.
+- **ClickHouse** tables are partitioned by day. Each pass sets the tables' TTL from the policy and drops whole daily partitions past the cutoff. Changing a TTL briefly stops ClickHouse's TTL merges; the first pass after a start (or after a node takes over) restarts them, in case a crash left them stopped.
 
 [Pinned events](/features/pinned-events) are copies kept in the metadata database, so retention never deletes them.
 
