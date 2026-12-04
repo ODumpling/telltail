@@ -16,8 +16,13 @@ public sealed class QueryHistoryService(MetadataDbContext db, TimeProvider time)
     {
         var entries = await Of(userId, kinds).OrderByDescending(q => q.Id).AsNoTracking().ToListAsync(cancellationToken);
 
-        // Two concurrent runs of one query can both insert it: list it once.
-        return entries.DistinctBy(q => (q.Kind, q.Query)).ToList();
+        // Concurrent runs can leave a query twice, or a few past the cap until the next run trims them: list each once,
+        // and at most the cap of each kind.
+        var listed = new Dictionary<QueryKind, int>();
+        return entries
+            .DistinctBy(q => (q.Kind, q.Query))
+            .Where(q => (listed[q.Kind] = listed.GetValueOrDefault(q.Kind) + 1) <= QueryHistoryEntry.MaxPerKind)
+            .ToList();
     }
 
     /// <summary>Records a run of <paramref name="query"/> (trimmed, non-empty), moving it to the top and dropping the oldest past the cap.</summary>

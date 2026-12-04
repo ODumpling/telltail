@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
 using TellTail.Data.Audit;
 using TellTail.Data.QueryHistory;
 using TellTail.Query;
@@ -23,14 +24,14 @@ public static class QueryHistoryEndpoints
 
     /// <summary>The caller's recent queries, most recently run first; <c>kind</c> (repeatable) narrows them.</summary>
     private static async Task<IResult> List(
-        [FromQuery(Name = "kind")] string[]? kinds, HttpContext http, QueryHistoryService history, CancellationToken cancellationToken)
+        [FromQuery(Name = "kind")] string[]? kinds, HttpContext http, IOptions<AuthOptions> auth, QueryHistoryService history, CancellationToken cancellationToken)
     {
         if (ParseKinds(kinds) is not { } parsed)
         {
             return InvalidKind();
         }
 
-        var entries = await history.ListAsync(UserId(http.User), parsed, cancellationToken);
+        var entries = await history.ListAsync(UserId(http.User, auth), parsed, cancellationToken);
         return TypedResults.Ok(entries.Select(ToDto));
     }
 
@@ -38,7 +39,8 @@ public static class QueryHistoryEndpoints
     /// Records a query the caller ran. Only valid TQL of its kind is kept (400 otherwise), so mistyped queries don't
     /// crowd out good ones. Not audited: like running the query itself, it changes nothing but the caller's own list.
     /// </summary>
-    private static async Task<IResult> Record(QueryInput request, HttpContext http, QueryHistoryService history, CancellationToken cancellationToken)
+    private static async Task<IResult> Record(
+        QueryInput request, HttpContext http, IOptions<AuthOptions> auth, QueryHistoryService history, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var kind = ParseKind(request.Kind);
@@ -62,20 +64,25 @@ public static class QueryHistoryEndpoints
             return TypedResults.ValidationProblem(errors, title: "Invalid query");
         }
 
-        var entry = await history.RecordAsync(UserId(http.User), kind!.Value, query, cancellationToken);
+        var entry = await history.RecordAsync(UserId(http.User, auth), kind!.Value, query, cancellationToken);
         return TypedResults.Ok(ToDto(entry));
     }
 
     /// <summary>Deletes the caller's recent queries; <c>kind</c> (repeatable) narrows what is deleted.</summary>
     private static async Task<IResult> Clear(
-        [FromQuery(Name = "kind")] string[]? kinds, HttpContext http, QueryHistoryService history, IAuditLog audit, CancellationToken cancellationToken)
+        [FromQuery(Name = "kind")] string[]? kinds,
+        HttpContext http,
+        IOptions<AuthOptions> auth,
+        QueryHistoryService history,
+        IAuditLog audit,
+        CancellationToken cancellationToken)
     {
         if (ParseKinds(kinds) is not { } parsed)
         {
             return InvalidKind();
         }
 
-        var userId = UserId(http.User);
+        var userId = UserId(http.User, auth);
         var count = await history.ClearAsync(userId, parsed, cancellationToken);
 
         // The queries themselves stay out of the audit log: they can hold sensitive search terms.
@@ -88,9 +95,9 @@ public static class QueryHistoryEndpoints
         return TypedResults.NoContent();
     }
 
-    /// <summary>The signed-in user's id; null while sign-in is off.</summary>
-    private static string? UserId(ClaimsPrincipal user) =>
-        user.GetRole() is not null ? user.FindFirstValue(ClaimTypes.NameIdentifier) : null;
+    /// <summary>The signed-in user's id; null while sign-in is off, even for a browser still holding a sign-in cookie.</summary>
+    private static string? UserId(ClaimsPrincipal user, IOptions<AuthOptions> auth) =>
+        auth.Value.Enabled && user.GetRole() is not null ? user.FindFirstValue(ClaimTypes.NameIdentifier) : null;
 
     /// <summary>Why <paramref name="query"/> isn't valid TQL of <paramref name="kind"/>, or null if it is.</summary>
     private static string? Validate(QueryKind kind, string query)

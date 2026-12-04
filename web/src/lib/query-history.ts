@@ -7,6 +7,13 @@ import type { QueryHistory } from '@/components/query-editor'
 export const eventHistoryKinds: readonly QueryHistoryKind[] = ['events', 'aggregates']
 export const traceHistoryKinds: readonly QueryHistoryKind[] = ['traces']
 
+/**
+ * History writes from this tab, one after another: a clear sent while a run is still being recorded waits for it, so the
+ * recorded query can't come back after the clear. Failures are ignored (see `useRecordQuery`).
+ */
+let writes: Promise<unknown> = Promise.resolve()
+const write = (send: () => Promise<void>) => (writes = writes.then(send).catch(() => undefined))
+
 /** The user's recent queries of `kinds` for a query editor, newest first; empty until loaded or if they can't be. */
 export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistory {
   const queryClient = useQueryClient()
@@ -14,9 +21,7 @@ export function useQueryHistory(kinds: readonly QueryHistoryKind[]): QueryHistor
   return {
     queries: data?.map((entry) => entry.query) ?? [],
     onClear: () =>
-      void clearQueryHistory(kinds)
-        .catch(() => undefined)
-        .finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] })),
+      void write(() => clearQueryHistory(kinds)).finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] })),
   }
 }
 
@@ -29,10 +34,7 @@ export function useRecordQuery(): (kind: QueryHistoryKind, query: string) => voi
   return useCallback(
     (kind, query) => {
       if (!query.trim()) return
-      void recordQuery(kind, query.trim()).then(
-        () => queryClient.invalidateQueries({ queryKey: ['query-history'] }),
-        () => undefined,
-      )
+      void write(() => recordQuery(kind, query.trim())).finally(() => void queryClient.invalidateQueries({ queryKey: ['query-history'] }))
     },
     [queryClient],
   )

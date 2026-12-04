@@ -124,13 +124,17 @@ export function QueryEditor({
 
   // Created once per mount; `value` only seeds it (see above).
   useEffect(() => {
-    const replace = (editor: EditorView, text: string, annotation = true) =>
+    /** Shows `text` (line breaks as spaces, as when seeded) with the cursor at the end; returns what is shown. */
+    const replace = (editor: EditorView, text: string, annotation = true) => {
+      const line = text.replace(/[\r\n]/g, ' ')
       editor.dispatch({
-        changes: { from: 0, to: editor.state.doc.length, insert: text },
-        selection: { anchor: text.length },
+        changes: { from: 0, to: editor.state.doc.length, insert: line },
+        selection: { anchor: line.length },
         scrollIntoView: true,
         ...(annotation && { annotations: recalled.of(true) }),
       })
+      return line
+    }
 
     /** ↑ (`older`) or ↓: the next recent query, other than the typed text; false leaves the key alone. */
     const step = (editor: EditorView, older: boolean) => {
@@ -146,7 +150,8 @@ export function QueryEditor({
         return true
       }
       if (state.index === -1) return false
-      state.index -= 1
+      // The list may have shrunk meanwhile (cleared, or refreshed after a run elsewhere).
+      state.index = Math.min(state.index, queries.length) - 1
       replace(editor, state.index === -1 ? state.draft : queries[state.index])
       return true
     }
@@ -195,8 +200,7 @@ export function QueryEditor({
     view.current = editor
     runRecent.current = (query: string) => {
       recall.current.index = -1
-      replace(editor, query, false)
-      latest.current.onSubmit(query)
+      latest.current.onSubmit(replace(editor, query, false))
     }
     return () => {
       editor.destroy()

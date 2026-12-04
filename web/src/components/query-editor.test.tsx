@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { currentCompletions, startCompletion } from '@codemirror/autocomplete'
 import { QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { QueryEditor, type QueryError, type QueryHistory } from '@/components/query-editor'
@@ -138,6 +138,32 @@ describe('QueryEditor', () => {
     expect(editorText()).toBe('b = 2')
     await user.keyboard('{ArrowDown}')
     expect(editorText()).toBe('b = 20')
+  })
+
+  it('recalls line breaks as spaces and copes with the list shrinking meanwhile', async () => {
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json(catalog)))
+    let setQueries: (queries: string[]) => void = () => {}
+    function Host() {
+      const [queries, set] = useState<string[]>(["'a\r\nb'", 'c = 1'])
+      setQueries = set
+      return <QueryEditor label="Filter" value="draft" onChange={() => {}} onSubmit={() => {}} error={null} history={{ queries, onClear: () => {} }} />
+    }
+    render(
+      <QueryClientProvider client={createQueryClient({ onUnauthorized: () => {}, retry: false })}>
+        <Host />
+      </QueryClientProvider>,
+    )
+    const user = userEvent.setup()
+    editorView().focus()
+
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe("'a  b'")
+    await user.keyboard('{ArrowUp}')
+    expect(editorText()).toBe('c = 1')
+
+    act(() => setQueries([]))
+    await user.keyboard('{ArrowDown}')
+    expect(editorText()).toBe('draft')
   })
 
   it('leaves up and down alone without recent queries', async () => {

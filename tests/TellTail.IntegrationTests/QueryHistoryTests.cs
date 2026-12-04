@@ -86,6 +86,22 @@ public sealed class QueryHistoryTests : IAsyncDisposable
         Assert.Equal($"n = {QueryHistoryEntry.MaxPerKind + 4}", events[0].Query);
         Assert.Equal("n = 5", events[^1].Query);
         Assert.Equal(["traces: @Status = 'Error'"], Describe(await ListAsync(admin, "?kind=traces")));
+
+        // Concurrent runs can leave a duplicate or a row past the cap until the next run: each is listed once, within the cap.
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var userId = await db.Users.Where(u => u.UserName == TellTailFactory.AdminUserName).Select(u => u.Id).SingleAsync(Ct);
+            db.QueryHistory.AddRange(
+                new QueryHistoryEntry { UserId = userId, Kind = QueryKind.Events, Query = "extra", RanAt = DateTimeOffset.UtcNow },
+                new QueryHistoryEntry { UserId = userId, Kind = QueryKind.Events, Query = "extra", RanAt = DateTimeOffset.UtcNow });
+            await db.SaveChangesAsync(Ct);
+        }
+
+        events = await ListAsync(admin, "?kind=events");
+        Assert.Equal(QueryHistoryEntry.MaxPerKind, events.Count);
+        Assert.Equal(["extra", $"n = {QueryHistoryEntry.MaxPerKind + 4}"], events.Take(2).Select(e => e.Query));
+        Assert.Equal("n = 6", events[^1].Query);
     }
 
     [Fact]
@@ -142,6 +158,46 @@ public sealed class QueryHistoryTests : IAsyncDisposable
         await RecordAsync(first, "events", "'shared'");
 
         Assert.Equal(["events: 'shared'"], Describe(await ListAsync(second)));
+    }
+
+    [Fact]
+    public async Task With_sign_in_turned_off_a_leftover_sign_in_cookie_uses_the_shared_history()
+    {
+        var dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
+        try
+        {
+            string cookie;
+            await using (var first = TellTailFactory.WithDataPath(dataPath))
+            {
+                cookie = await first.SignInCookieAsync(Role.Viewer, "kept");
+                await RecordAsync(WithCookie(first, cookie), "events", "'private'");
+            }
+
+            SqliteConnection.ClearAllPools();
+            await using var server = TellTailFactory.WithDataPath(dataPath, new Dictionary<string, string> { ["Auth:Enabled"] = "false" });
+            var client = WithCookie(server, cookie);
+
+            Assert.Empty(await ListAsync(client));
+            await RecordAsync(client, "events", "'shared'");
+            Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync("/api/query-history", Ct)).StatusCode);
+
+            await using var scope = server.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            Assert.Equal(["'private'"], await db.QueryHistory.Select(q => q.Query).ToListAsync(Ct));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(dataPath, recursive: true);
+        }
+    }
+
+    private static HttpClient WithCookie(TellTailFactory server, string cookie)
+    {
+        var client = server.CreateClient(new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactoryClientOptions { HandleCookies = false });
+        client.DefaultRequestHeaders.Add("Cookie", cookie);
+        client.DefaultRequestHeaders.Add(TellTail.Server.UserAuthentication.CsrfHeader, "1");
+        return client;
     }
 
     private static async Task<QueryHistoryDto> RecordAsync(HttpClient client, string kind, string query)
