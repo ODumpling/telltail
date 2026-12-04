@@ -405,6 +405,12 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
 }
 
-/// <summary>The data folder is already open in another embedded store, in this process or another (e.g. a running server).</summary>
+/// <summary>
+/// The data folder's lock file couldn't be taken: most likely another embedded store has the folder open, in this
+/// process or another (e.g. a running server). The inner exception says what the system reported.
+/// </summary>
 public sealed class DataFolderInUseException(string dataPath, Exception inner)
-    : IOException($"The data folder {dataPath} is already in use by another TellTail store (a running server, or a command on the same folder).", inner);
+    : IOException(
+        $"The data folder {dataPath} is already in use by another TellTail store (a running server, or a command on the same folder); " +
+        $"its lock file {DuckDbEventStore.LockFileName} couldn't be taken: {inner.Message}",
+        inner);

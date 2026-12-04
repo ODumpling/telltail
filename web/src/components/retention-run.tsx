@@ -28,8 +28,9 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
 
   const rewritten = run.segmentsRewritten ?? 0
   const spans = run.spansDeleted ?? 0
+  const events = run.rowsDeleted - spans
   const counts = [
-    `${formatCount(run.rowsDeleted - spans)} ${run.rowsDeleted - spans === 1 ? 'event' : 'events'}`,
+    ...(events > 0 || spans === 0 ? [`${formatCount(events)} ${events === 1 ? 'event' : 'events'}`] : []),
     ...(spans > 0 ? [`${formatCount(spans)} ${spans === 1 ? 'span' : 'spans'}`] : []),
     formatBytes(run.bytesDeleted),
   ]

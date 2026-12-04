@@ -54,7 +54,7 @@ internal sealed class TokenBloom
     }
 
     /// <summary>
-    /// A filter holding <paramref name="grams"/> (from <see cref="AddGrams(HashSet{ulong}, string)"/>), sized for
+    /// A filter holding <paramref name="grams"/> (from <see cref="AddGrams(HashSet{ulong}, RecentGrams, string)"/>), sized for
     /// <paramref name="falsePositiveRate"/> at <paramref name="capacity"/> grams (default: just these).
     /// </summary>
     public static TokenBloom Create(IReadOnlyCollection<ulong> grams, double falsePositiveRate, long capacity = 0)

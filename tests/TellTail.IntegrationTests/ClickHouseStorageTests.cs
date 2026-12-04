@@ -262,7 +262,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
-    public async Task The_first_retention_pass_restarts_ttl_merges_a_crash_left_stopped()
+    public async Task A_retention_pass_restarts_ttl_merges_a_crash_left_stopped()
     {
         // Stores without a server, whose startup retention pass would change the TTL.
         var options = new ClickHouseOptions { ConnectionString = fixture.ConnectionString("r" + Guid.NewGuid().ToString("N")) };
@@ -270,25 +270,32 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         using var ch = new ClickHouseClient(options.ConnectionString);
         await ch.ExecuteNonQueryAsync("ALTER TABLE events MODIFY SETTING merge_with_ttl_timeout = 0", null, null, Ct);
 
-        // One hour's TTL; the row is past it, on the same day as the cutoff passed in, so no partition is dropped.
+        // One hour's TTL; the rows are past it, on the same day as the cutoff passed in, so no partition is dropped.
         var policy = new RetentionPolicy(TimeSpan.FromHours(1), null);
         var day = DateTimeOffset.UtcNow.AddHours(-3).UtcDateTime.Date;
         var at = new DateTimeOffset(day, TimeSpan.Zero);
         await store.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
 
-        // A process that crashed while changing the TTL: merges stay stopped until ClickHouse restarts.
+        // A process (this one before a restart, or another node) crashed while changing the TTL: merges stay stopped
+        // until ClickHouse restarts.
         await ch.ExecuteNonQueryAsync("SYSTEM STOP TTL MERGES events", null, null, Ct);
         await store.AppendAsync([Event(at), Event(at.AddMinutes(1))], Ct);
         await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
         Assert.Equal(2, (await store.SearchAsync(new EventSearch(), Ct)).Count);
 
-        // The restarted process: its first pass changes no TTL, but starts the merges.
+        // The next pass, by a restarted process or this one, changes no TTL but starts the merges.
         using var restarted = await ClickHouseEventStore.OpenAsync(options, Ct);
         var result = await restarted.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
         Assert.Equal(0, result.SegmentsDeleted);
         await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
-
         Assert.Empty(await restarted.SearchAsync(new EventSearch(), Ct));
+
+        // Again, with the store that already ran a pass (e.g. a node leading again after another crashed).
+        await ch.ExecuteNonQueryAsync("SYSTEM STOP TTL MERGES events", null, null, Ct);
+        await store.AppendAsync([Event(at.AddMinutes(2))], Ct);
+        await store.ApplyRetentionAsync(policy, at.AddHours(2), Ct);
+        await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
+        Assert.Empty(await store.SearchAsync(new EventSearch(), Ct));
     }
 
     private async Task AssertStoppedAsync(string queryId)

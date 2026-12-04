@@ -34,9 +34,6 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     private readonly ClickHouseClient _client;
 
-    // Set once a retention pass has made sure TTL merges run (see ApplyRetentionAsync).
-    private volatile bool _ttlMergesStarted;
-
     private ClickHouseEventStore(ClickHouseClient client) => _client = client;
 
     /// <summary>Migrates the schema (creating the database and tables if needed) and returns a store on it.</summary>
@@ -178,22 +175,19 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// <c>spans</c> by start; none when kept forever), so ClickHouse also removes expired rows on merges.
     /// </summary>
     /// <remarks>
-    /// The first pass of this store (at startup, or when this node becomes the leader) first restarts TTL merges: a
-    /// process that crashed while changing a TTL (<see cref="SetTtlAsync"/>) leaves them stopped until ClickHouse
-    /// restarts. Passes run one at a time across nodes (the retention job runs on the leader only).
+    /// Each pass ends by making sure TTL merges run on a table the policy gives a TTL (after its own TTL change, so they
+    /// never resume under expiries the new TTL hasn't recalculated): a process that crashed while changing a TTL
+    /// (<see cref="SetTtlAsync"/>) leaves them stopped until ClickHouse restarts. Skipped while the table has a mutation
+    /// in progress, which may be another node's TTL change (a manual run isn't limited to the leader).
     /// </remarks>
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        if (!_ttlMergesStarted)
-        {
-            await StartTtlMergesAsync(cancellationToken);
-            _ttlMergesStarted = true;
-        }
-
         var events = await DropExpiredPartitionsAsync("events", now - policy.Events, cancellationToken);
         var spans = await DropExpiredPartitionsAsync("spans", now - policy.Spans, cancellationToken);
         await SetTtlAsync("events", "timestamp", policy.Events, cancellationToken);
         await SetTtlAsync("spans", "start", policy.Spans, cancellationToken);
+        await StartTtlMergesAsync("events", policy.Events, cancellationToken);
+        await StartTtlMergesAsync("spans", policy.Spans, cancellationToken);
         return new RetentionResult(
             now - policy.Events, events.Partitions + spans.Partitions, events.Rows + spans.Rows, events.Bytes + spans.Bytes, now - policy.Spans)
         {
@@ -201,9 +195,22 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         };
     }
 
-    private async Task StartTtlMergesAsync(CancellationToken cancellationToken)
+    private async Task StartTtlMergesAsync(string table, TimeSpan? age, CancellationToken cancellationToken)
     {
-        foreach (var table in new[] { "events", "spans" })
+        // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
+        if (age is null)
+        {
+            return;
+        }
+
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("table", table);
+        var running = Convert.ToInt64(
+            await _client.ExecuteScalarAsync(
+                "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = {table:String} AND NOT is_done",
+                parameters, null, cancellationToken),
+            CultureInfo.InvariantCulture);
+        if (running == 0)
         {
             await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, cancellationToken);
         }
