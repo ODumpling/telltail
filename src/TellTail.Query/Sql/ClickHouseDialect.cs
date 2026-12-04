@@ -83,6 +83,13 @@ public sealed class ClickHouseDialect : ISqlDialect
         return $"arrayMap(s -> if(empty(s), NULL, {lo} + ({rank} - floor({rank})) * ({hi} - {lo})), [arraySort(groupArray({expression}))])[1]";
     }
 
+    public string Double(string expression) => $"toFloat64({expression})";
+
+    public string NullIfZero(string expression) => $"nullIf({expression}, 0)";
+
+    // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.
+    public string NullIfNaN(string expression) => $"arrayFilter(v -> NOT isNaN(v), [toNullable({expression})])[1]";
+
     // ClickHouse compares UUIDs by their two 64-bit halves in its internal byte order; the text orders by the bytes.
     public string UuidOrder(string expression) => $"toString({expression})";
 

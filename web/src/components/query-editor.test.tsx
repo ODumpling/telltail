@@ -50,6 +50,16 @@ describe('QueryEditor', () => {
     expect(text('.tql-function')).toEqual(['has'])
   })
 
+  it('highlights arithmetic and if, then, else only where they are keywords', async () => {
+    renderEditor({ value: "if Bytes / 1024 > 5 then 'big' else 'small' = Size or if = 1 or (if Then.x = 2 then a else b + 1) > 2" })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-keyword')).toEqual(['if', 'then', 'else', 'or', 'or', 'if', 'then', 'else']))
+    expect(text('.tql-operator')).toEqual(['/', '>', '=', '=', '=', '+', '>'])
+    expect(text('.tql-property')).toEqual(['Bytes', 'Size', 'if', 'Then.x', 'a', 'b'])
+  })
+
   it('highlights in and not in only as operators after an operand', async () => {
     renderEditor({ value: "a in [1, 'x'] or b not in [null] or not in = 2" })
 

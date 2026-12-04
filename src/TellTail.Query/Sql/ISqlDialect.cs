@@ -93,6 +93,21 @@ public interface ISqlDialect
     /// </summary>
     string Percentile(string expression, string fraction);
 
+    /// <summary>SQL expression: numeric <paramref name="expression"/> as a 64-bit float (DOUBLE / Float64).</summary>
+    string Double(string expression);
+
+    /// <summary>
+    /// SQL expression: the double <paramref name="expression"/>, or NULL when it is 0 (a divisor). It must read
+    /// <paramref name="expression"/> once: a repeated one grows exponentially with nesting.
+    /// </summary>
+    string NullIfZero(string expression);
+
+    /// <summary>
+    /// SQL expression: the double <paramref name="expression"/>, or NULL when it is NaN. It must read
+    /// <paramref name="expression"/> once (see <see cref="NullIfZero"/>).
+    /// </summary>
+    string NullIfNaN(string expression);
+
     /// <summary>
     /// SQL expression that orders like the UUID <paramref name="expression"/>'s bytes (its canonical text), for
     /// <c>@Id</c> ranges and keyset paging; the expression itself where the backend's UUID order already is that.

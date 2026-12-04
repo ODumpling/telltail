@@ -169,6 +169,9 @@ public static class SqlTranslator
                 case InList list:
                     sql.Append(InList(list));
                     break;
+                case ValueComparison comparison:
+                    sql.Append(ValueComparison(comparison));
+                    break;
                 case HasPredicate has:
                     sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
                     break;
@@ -181,6 +184,7 @@ public static class SqlTranslator
         {
             TimeBucket bucket => dialect.TimeBucket(Column(BuiltIn.Timestamp).Column, Bind((long)bucket.Width.TotalMilliseconds, SqlType.Integer)),
             PropertyGroup group => Value(group.Property),
+            ExpressionGroup group => KeyValue(group.Expression),
             _ => throw new NotSupportedException($"Unsupported group key {key.GetType().Name}."),
         };
 
@@ -194,14 +198,13 @@ public static class SqlTranslator
             switch (aggregate.Function)
             {
                 case AggregateFunction.Count:
-                    return $"count({Value(aggregate.Argument)})";
+                    return $"count({KeyValue(aggregate.Argument)})";
                 case AggregateFunction.CountDistinct:
-                    return $"count(DISTINCT {Value(aggregate.Argument)})";
+                    return $"count(DISTINCT {KeyValue(aggregate.Argument)})";
             }
 
-            // The parser only lets attributes through to numeric aggregates.
-            var attribute = (AttributeProperty)aggregate.Argument;
-            var number = Attribute(attribute, SqlType.Number);
+            // The parser only lets attributes and number expressions through to numeric aggregates.
+            var number = Number(aggregate.Argument);
             return aggregate.Function switch
             {
                 AggregateFunction.Sum => $"sum({number})",
@@ -221,6 +224,121 @@ public static class SqlTranslator
             ResourceProperty r => Resource(r),
             _ => throw Unsupported(property),
         };
+
+        // A property's value or an expression's (a number with -0 as 0, or text), to group, count or count distinct by.
+        private string KeyValue(Operand operand) => operand switch
+        {
+            Property property => Value(property),
+            _ when operand.Types() == ValueTypes.Number => $"({Number(operand)} + 0)",
+            _ => Typed(operand, SqlType.String) ?? throw new NotSupportedException($"Can't group by {operand}."),
+        };
+
+        // Both sides as each type they can share (numbers, text, booleans): true when one of them compares true.
+        private string ValueComparison(ValueComparison c)
+        {
+            if (c.Operator == ComparisonOperator.NotEqual)
+            {
+                return $"(NOT {ValueComparison(c with { Operator = ComparisonOperator.Equal })})";
+            }
+
+            if (c.Left is NullLiteral || c.Right is NullLiteral)
+            {
+                var other = c.Left is NullLiteral ? c.Right : c.Left;
+                var value = other.Types() switch
+                {
+                    ValueTypes.Number => Number(other),
+                    ValueTypes.String => Typed(other, SqlType.String),
+                    ValueTypes.Boolean => Typed(other, SqlType.Boolean),
+                    _ => null,
+                };
+                return value is null ? "true" : $"({value} IS NULL)";
+            }
+
+            var terms = new List<string>();
+            foreach (var (flag, type) in new[] { (ValueTypes.String, SqlType.String), (ValueTypes.Number, SqlType.Number), (ValueTypes.Boolean, SqlType.Boolean) })
+            {
+                if ((c.Types & flag) != 0)
+                {
+                    var (left, right) = type == SqlType.Number ? (Number(c.Left), Number(c.Right)) : (Typed(c.Left, type)!, Typed(c.Right, type)!);
+                    terms.Add($"coalesce({left} {Symbol(c.Operator)} {right}, false)");
+                }
+            }
+
+            return terms.Count switch
+            {
+                0 => "false",
+                1 => terms[0],
+                _ => $"({string.Join(" OR ", terms)})",
+            };
+        }
+
+        // The operand as a number, NULL when it has none: arithmetic that isn't a number (inf - inf) is NULL here, at
+        // its use, rather than at each step, where checking would read every step twice.
+        private string Number(Operand operand)
+        {
+            var value = Typed(operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
+            return MayBeNaN(operand) ? dialect.NullIfNaN(value) : value;
+
+            static bool MayBeNaN(Operand operand) => operand switch
+            {
+                Arithmetic => true,
+                Negation n => MayBeNaN(n.Operand),
+                Conditional c => MayBeNaN(c.Then) || MayBeNaN(c.Else),
+                _ => false,
+            };
+        }
+
+        // The operand's value as `type` (NULL when missing, null or of another type); null when it can never be one.
+        private string? Typed(Operand operand, SqlType type)
+        {
+            switch (operand)
+            {
+                case NumberLiteral n:
+                    return type == SqlType.Number ? dialect.Double(Bind(n.Value, SqlType.Number)) : null;
+                case StringLiteral s:
+                    return type == SqlType.String ? Bind(s.Value, SqlType.String) : null;
+                case BooleanLiteral b:
+                    return type == SqlType.Boolean ? Bind(b.Value, SqlType.Boolean) : null;
+                case AttributeProperty a:
+                    return type is SqlType.String or SqlType.Number or SqlType.Boolean ? Attribute(a, type) : null;
+                case ResourceProperty r:
+                    return type == SqlType.String ? Resource(r) : null;
+                case BuiltInProperty b:
+                    var (column, columnType, _) = Column(b.Field);
+                    return columnType != type ? null : type == SqlType.Number ? dialect.Double(column) : column;
+                case Arithmetic x when type == SqlType.Number:
+                    {
+                        var left = Typed(x.Left, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
+                        var right = Typed(x.Right, SqlType.Number) ?? "CAST(NULL AS DOUBLE)";
+                        if (x.Operator is ArithmeticOperator.Divide or ArithmeticOperator.Modulo && x.Right is not NumberLiteral { Value: not 0.0 })
+                        {
+                            right = dialect.NullIfZero(right);
+                        }
+
+                        return $"({left} {x.Operator.Symbol()} {right})";
+                    }
+
+                case Negation x when type == SqlType.Number:
+                    return $"(- {Typed(x.Operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)"})";
+                case Conditional c when (c.Types() & Flag(type)) != 0:
+                    {
+                        var condition = new StringBuilder();
+                        Write(c.Condition, condition);
+                        return $"CASE WHEN {condition} THEN {Typed(c.Then, type) ?? "NULL"} ELSE {Typed(c.Else, type) ?? "NULL"} END";
+                    }
+
+                default:
+                    return null;
+            }
+
+            static ValueTypes Flag(SqlType type) => type switch
+            {
+                SqlType.String => ValueTypes.String,
+                SqlType.Number => ValueTypes.Number,
+                SqlType.Boolean => ValueTypes.Boolean,
+                _ => ValueTypes.None,
+            };
+        }
 
         private void Binary(Predicate left, string op, Predicate right, StringBuilder sql)
         {

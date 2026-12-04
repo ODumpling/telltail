@@ -37,6 +37,7 @@ describe('tokenize', () => {
     ['select count(*) group by time(5m)', ['name:select', 'name:count', 'open:(', 'star:*', 'close:)', 'name:group', 'name:by', 'name:time', 'open:(', 'number:5m', 'close:)']],
     ['a & `unterminated', ['name:a', 'error:&', 'name:`unterminated']],
     ["a not in ['x', -1]", ['name:a', 'keyword:not', 'name:in', 'open:[', "string:'x'", 'comma:,', 'operator:-', 'number:1', 'close:]']],
+    ['Bytes/1024+a%2-b*3', ['name:Bytes', 'operator:/', 'number:1024', 'operator:+', 'name:a', 'operator:%', 'number:2', 'operator:-', 'name:b', 'star:*', 'number:3']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
@@ -114,6 +115,17 @@ describe('tqlCompletions', () => {
     expect(labels("select not in ['x'] |", true)).toEqual(['and', 'or'])
     expect(labels("Elapsed > 5 a|")).toEqual(['and', 'or'])
     expect(labels('select count(*) w|')).toEqual(['and', 'or', 'where', 'group by'])
+  })
+
+  it('offers then and else inside an if, and if where a value goes', () => {
+    expect(labels('if Elapsed > 5 |', true)).toEqual(['and', 'or', 'then'])
+    expect(labels('if Elapsed > 5 then 1 |', true)).toEqual(['and', 'or', 'else'])
+    expect(labels('if Elapsed > 5 then 1 else 0 |', true)).toEqual(['and', 'or'])
+    expect(labels('if a = 1 then if b = 2 then 1 else 2 |', true)).toEqual(['and', 'or', 'else'])
+    expect(labels('if = 1 |', true)).toEqual(['and', 'or'])
+    expect(labels('Elapsed > 5 and i|')).toContain('if')
+    expect(labels('if Elapsed > 5 then E|')).toContain('Elapsed')
+    expect(labels('Elapsed + |', true)).toContain('Elapsed')
   })
 
   it('offers aggregates in select and time buckets in group by', () => {
