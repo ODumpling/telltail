@@ -18,6 +18,39 @@ public sealed class SegmentTests : IDisposable
     public void Dispose() => Directory.Delete(_dataPath, recursive: true);
 
     [Fact]
+    public async Task A_second_store_on_the_same_folder_is_refused_until_the_first_is_disposed()
+    {
+        var store = DuckDbEventStore.Open(_dataPath);
+        await store.AppendAsync([Event(T0, "a")], Ct);
+
+        // DuckDB alone would share its database with a second store in this process.
+        var refused = Assert.Throws<DataFolderInUseException>(() => DuckDbEventStore.Open(_dataPath));
+        Assert.Contains(_dataPath, refused.Message);
+        Assert.Equal(1, store.HotRowCount);
+
+        // Caught by the in-process guard, not just the lock file (which some file systems don't enforce).
+        var trailing = Assert.Throws<DataFolderInUseException>(() => DuckDbEventStore.Open(_dataPath + Path.DirectorySeparatorChar));
+        Assert.Contains("this process already has a store open", trailing.Message);
+
+        store.Dispose();
+        using var reopened = DuckDbEventStore.Open(_dataPath);
+        Assert.Equal(1, reopened.HotRowCount);
+        Assert.True(File.Exists(Path.Combine(_dataPath, DuckDbEventStore.LockFileName)));
+    }
+
+    [Fact]
+    public void A_folder_whose_lock_file_is_held_elsewhere_is_refused()
+    {
+        // Stands in for another process holding the lock.
+        using (new FileStream(Path.Combine(_dataPath, DuckDbEventStore.LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.Throws<DataFolderInUseException>(() => DuckDbEventStore.Open(_dataPath));
+        }
+
+        using var store = DuckDbEventStore.Open(_dataPath);
+    }
+
+    [Fact]
     public async Task Seal_moves_hot_events_into_a_sorted_zstd_segment_without_changing_results()
     {
         using var store = DuckDbEventStore.Open(_dataPath);

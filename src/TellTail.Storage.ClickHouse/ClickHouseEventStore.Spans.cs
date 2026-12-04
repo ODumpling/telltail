@@ -71,34 +71,35 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        var spans = new List<Span>();
-        using var kill = KillOnCancel(_client, cancellationToken, out var query);
-        using var reader = await _client.ExecuteReaderAsync(sql, parameters, query, cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        return await ReadAsync(sql, parameters, async reader =>
         {
-            spans.Add(new Span
+            var spans = new List<Span>();
+            while (await reader.ReadAsync(cancellationToken))
             {
-                TraceId = reader.GetString(0),
-                SpanId = reader.GetString(1),
-                ParentSpanId = NullableString(reader, 2),
-                Name = reader.GetString(3),
-                Kind = reader.GetString(4),
-                Start = Utc(reader.GetValue(5)),
-                DurationNs = Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture),
-                Status = reader.GetString(7),
-                StatusMessage = NullableString(reader, 8),
-                Attributes = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(reader.GetString(9))!,
-                Events = JsonSerializer.Deserialize<List<SpanEvent>>(reader.GetString(10), SpanJson)!,
-                Links = JsonSerializer.Deserialize<List<SpanLink>>(reader.GetString(11), SpanJson)!,
-                Service = NullableString(reader, 12),
-                Environment = NullableString(reader, 13),
-                Resource = (Dictionary<string, string>)reader.GetValue(14),
-                IngestedAt = Utc(reader.GetValue(15)),
-                ApiKeyId = reader.IsDBNull(16) ? null : Convert.ToUInt32(reader.GetValue(16), CultureInfo.InvariantCulture),
-            });
-        }
+                spans.Add(new Span
+                {
+                    TraceId = reader.GetString(0),
+                    SpanId = reader.GetString(1),
+                    ParentSpanId = NullableString(reader, 2),
+                    Name = reader.GetString(3),
+                    Kind = reader.GetString(4),
+                    Start = Utc(reader.GetValue(5)),
+                    DurationNs = Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture),
+                    Status = reader.GetString(7),
+                    StatusMessage = NullableString(reader, 8),
+                    Attributes = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(reader.GetString(9))!,
+                    Events = JsonSerializer.Deserialize<List<SpanEvent>>(reader.GetString(10), SpanJson)!,
+                    Links = JsonSerializer.Deserialize<List<SpanLink>>(reader.GetString(11), SpanJson)!,
+                    Service = NullableString(reader, 12),
+                    Environment = NullableString(reader, 13),
+                    Resource = (Dictionary<string, string>)reader.GetValue(14),
+                    IngestedAt = Utc(reader.GetValue(15)),
+                    ApiKeyId = reader.IsDBNull(16) ? null : Convert.ToUInt32(reader.GetValue(16), CultureInfo.InvariantCulture),
+                });
+            }
 
-        return spans;
+            return spans;
+        }, cancellationToken);
     }
 
     // Which copy of a span stored more than once counts (the waterfall and the trace list agree): the first ingested;
@@ -157,23 +158,24 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             LIMIT {limit:UInt32}
             """;
 
-        var traces = new List<TraceSummary>();
-        using var kill = KillOnCancel(_client, cancellationToken, out var query);
-        using var reader = await _client.ExecuteReaderAsync(sql, parameters, query, cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        return await ReadAsync(sql, parameters, async reader =>
         {
-            var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);
-            traces.Add(new TraceSummary(
-                reader.GetString(0),
-                Utc(reader.GetValue(1)),
-                Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
-                (string)root[0]!,
-                root[1] as string,
-                Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
-                Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
-                Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture)));
-        }
+            var traces = new List<TraceSummary>();
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var root = (System.Runtime.CompilerServices.ITuple)reader.GetValue(3);
+                traces.Add(new TraceSummary(
+                    reader.GetString(0),
+                    Utc(reader.GetValue(1)),
+                    Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture),
+                    (string)root[0]!,
+                    root[1] as string,
+                    Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
+                    Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
+                    Convert.ToBoolean(reader.GetValue(6), CultureInfo.InvariantCulture)));
+            }
 
-        return traces;
+            return traces;
+        }, cancellationToken);
     }
 }

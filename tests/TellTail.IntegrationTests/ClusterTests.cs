@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Json;
 using DotNet.Testcontainers.Builders;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -189,6 +190,38 @@ public sealed class ClusterTests(ClusterFixture cluster) : IClassFixture<Cluster
         await Task.Delay(500, Ct);
         Assert.False(all.TryRead(out _));
         Assert.False(filtered.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task Retention_passes_run_one_at_a_time_across_nodes()
+    {
+        var settings = cluster.ClusterSettings();
+        var metadata = settings["Metadata:ConnectionString"];
+        // A short command timeout, which the wait outlasts: it waits as long as the other pass takes.
+        settings["Metadata:ConnectionString"] = metadata + ";Command Timeout=2";
+        await using var node = TellTailFactory.With(settings);
+        using var client = node.CreateAuthenticatedClient();
+
+        // Stands in for another node's pass (Cluster.RetentionLockKey).
+        await using var other = new NpgsqlConnection(metadata);
+        await other.OpenAsync(Ct);
+        await using (var take = new NpgsqlCommand("SELECT pg_advisory_lock(0x54544C4541440004)", other))
+        {
+            await take.ExecuteNonQueryAsync(Ct);
+        }
+
+        var run = client.PostAsync("/api/retention/run", null, Ct);
+        await Task.Delay(3000, Ct);
+        Assert.False(run.IsCompleted);
+
+        await using (var release = new NpgsqlCommand("SELECT pg_advisory_unlock(0x54544C4541440004)", other))
+        {
+            await release.ExecuteNonQueryAsync(Ct);
+        }
+
+        var response = await run.WaitAsync(Timeout, Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Null((await response.Content.ReadFromJsonAsync<RetentionRun>(Ct))!.Error);
     }
 
     private static async Task<List<string>> Read(System.Threading.Channels.ChannelReader<LiveTailBatch> batches, int count)

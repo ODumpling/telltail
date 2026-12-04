@@ -34,7 +34,7 @@ function stubStorage(...responses: (StorageUsage | Response)[]) {
 
 const usage: StorageUsage = {
   totalRows: 1_250_000,
-  totalBytes: 3 * 1024 * 1024,
+  totalBytes: 3.5 * 1024 * 1024,
   hotRows: 250_000,
   hotBytes: 1024 * 1024,
   segmentCount: 2,
@@ -44,6 +44,23 @@ const usage: StorageUsage = {
     segment({ id: 'b', rows: 600_000, bytes: 1536 * 1024, services: ['orders', 'payments'] }),
     segment({ id: 'a', rows: 400_000, bytes: 512 * 1024, services: [] }),
   ],
+  spans: {
+    totalRows: 7_000,
+    totalBytes: 512 * 1024,
+    hotRows: 2_000,
+    segmentCount: 1,
+    segmentRows: 5_000,
+    segmentBytes: 512 * 1024,
+    segments: [
+      segment({
+        id: 's',
+        path: 'segments/spans/2026/12/03/seg-s.parquet',
+        rows: 5_000,
+        bytes: 512 * 1024,
+        services: ['gateway'],
+      }),
+    ],
+  },
   lastRetentionRun: null,
 }
 
@@ -52,19 +69,25 @@ function stat(label: string) {
 }
 
 describe('Settings > Storage', () => {
-  it('shows totals, hot table, segment count and the segment list', async () => {
+  it('shows totals, hot table, segment counts and the event and span segment lists', async () => {
     stubStorage(usage)
 
     renderApp('/settings/storage')
 
-    const rows = await screen.findAllByRole('row')
+    const eventSegments = await screen.findByRole('table', { name: 'Event segments' })
+    const rows = within(eventSegments).getAllByRole('row')
     expect(screen.getByRole('link', { name: 'Storage' })).toHaveAttribute('aria-current', 'page')
     expect(stat('Total events')).toHaveTextContent((1_250_000).toLocaleString())
-    expect(stat('On disk')).toHaveTextContent('3.0 MB')
-    expect(stat('Hot table')).toHaveTextContent((250_000).toLocaleString())
-    expect(stat('Hot table')).toHaveTextContent('1.0 MB')
-    expect(stat('Segments')).toHaveTextContent(/^Segments2/)
-    expect(stat('Segments')).toHaveTextContent(`${(1_000_000).toLocaleString()} events · 2.0 MB`)
+    expect(stat('Total spans')).toHaveTextContent((7_000).toLocaleString())
+    expect(stat('On disk')).toHaveTextContent('3.5 MB')
+    expect(stat('Hot table')).toHaveTextContent((252_000).toLocaleString())
+    expect(stat('Hot table')).toHaveTextContent(
+      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans not yet sealed · 1.0 MB`,
+    )
+    expect(stat('Event segments')).toHaveTextContent(/^Event segments2/)
+    expect(stat('Event segments')).toHaveTextContent(`${(1_000_000).toLocaleString()} events · 2.0 MB`)
+    expect(stat('Span segments')).toHaveTextContent(/^Span segments1/)
+    expect(stat('Span segments')).toHaveTextContent(`${(5_000).toLocaleString()} spans · 512 KB`)
 
     expect(rows).toHaveLength(3)
     const newest = rows[1]
@@ -78,6 +101,12 @@ describe('Settings > Storage', () => {
     expect(size).toHaveTextContent('1.5 MB')
     expect(services).toHaveTextContent('orders, payments')
     expect(within(rows[2]).getAllByRole('cell')[3]).toHaveTextContent('—')
+
+    const spanSegments = screen.getByRole('table', { name: 'Span segments' })
+    expect(within(spanSegments).getByRole('columnheader', { name: 'Spans' })).toBeInTheDocument()
+    const [spanRow] = within(spanSegments).getAllByRole('row').slice(1)
+    expect(within(spanRow).getAllByRole('cell')[1]).toHaveTextContent((5_000).toLocaleString())
+    expect(within(spanRow).getAllByRole('cell')[3]).toHaveTextContent('gateway')
   })
 
   it('shows the last retention run', async () => {
@@ -103,17 +132,52 @@ describe('Settings > Storage', () => {
     expect(screen.getByRole('link', { name: 'Retention settings' })).toHaveAttribute('href', '/settings/retention')
   })
 
+  it('counts deleted spans apart from events, and says when a pass was skipped for a cutover', async () => {
+    const run = {
+      startedAt: '2026-12-03T11:00:00Z',
+      finishedAt: '2026-12-03T11:00:01Z',
+      eventsCutoff: '2026-11-03T11:00:00Z',
+      segmentsDeleted: 2,
+      rowsDeleted: 1_500,
+      spansDeleted: 400,
+      bytesDeleted: 3 * 1024 * 1024,
+      auditEntriesDeleted: 0,
+      error: null,
+    }
+    const skipped = { ...run, segmentsDeleted: 0, rowsDeleted: 0, spansDeleted: 0, paused: true }
+    stubStorage({ ...usage, lastRetentionRun: run }, { ...usage, lastRetentionRun: skipped })
+    const user = userEvent.setup()
+
+    renderApp('/settings/storage')
+
+    expect(await screen.findByText(/^Last run/)).toHaveTextContent(
+      `deleted 2 segments (${(1_100).toLocaleString()} events, 400 spans, 3.0 MB).`,
+    )
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText(/skipped while a ClickHouse cutover was running/)).toBeInTheDocument()
+  })
+
   it('says when nothing is sealed yet and refreshes on demand', async () => {
     const user = userEvent.setup()
-    const empty: StorageUsage = { ...usage, totalRows: 3, hotRows: 3, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
+    const empty: StorageUsage = {
+      ...usage,
+      totalRows: 3,
+      hotRows: 3,
+      segmentCount: 0,
+      segmentRows: 0,
+      segmentBytes: 0,
+      segments: [],
+      spans: { ...usage.spans, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+    }
     const fetchMock = stubStorage(empty, usage)
 
     renderApp('/settings/storage')
 
-    expect(await screen.findByText('No sealed segments yet.')).toBeInTheDocument()
+    expect(await screen.findByText('No sealed event segments yet.')).toBeInTheDocument()
+    expect(screen.getByText('No sealed span segments yet.')).toBeInTheDocument()
     expect(screen.getByText('Retention hasn’t run since the server started.')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
-    expect(await screen.findAllByRole('row')).toHaveLength(3)
+    expect(await screen.findAllByRole('row')).toHaveLength(5)
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/admin/storage')).toHaveLength(2)
   })
 

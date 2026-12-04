@@ -49,6 +49,7 @@ public sealed partial class DuckDbEventStore
 
         var falsePositiveRate = Math.Clamp(Bloom.FalsePositiveRate, 1e-9, 0.5);
         var grams = new HashSet<ulong>();
+        var recent = new RecentGrams();
         TokenBloom? large = null;
         await using (var command = connection.CreateCommand())
         {
@@ -59,11 +60,11 @@ public sealed partial class DuckDbEventStore
             {
                 if (large is not null)
                 {
-                    large.AddGrams(reader.GetString(0));
+                    large.AddGrams(recent, reader.GetString(0));
                     continue;
                 }
 
-                TokenBloom.AddGrams(grams, reader.GetString(0));
+                TokenBloom.AddGrams(grams, recent, reader.GetString(0));
                 if (grams.Count > MaxBloomGrams)
                 {
                     large = TokenBloom.Create(grams, falsePositiveRate, LargeBloomGrams);

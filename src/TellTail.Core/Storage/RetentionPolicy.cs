@@ -29,6 +29,7 @@ public sealed record RetentionRule(Predicate Filter, TimeSpan Age);
 
 /// <summary>What one retention pass removed (event and span segments together).</summary>
 /// <param name="EventsCutoff">Events older than this were eligible; <c>null</c> when events are kept forever.</param>
+/// <param name="RowsDeleted">Events and spans; <see cref="SpansDeleted"/> says how many were spans.</param>
 /// <param name="SpansCutoff">Spans older than this were eligible; <c>null</c> when spans are kept forever.</param>
 /// <param name="SegmentsRewritten">Segments rewritten without their expired rows (per-filter rules).</param>
 public sealed record RetentionResult(
@@ -36,4 +37,16 @@ public sealed record RetentionResult(
     int SegmentsRewritten = 0)
 {
     public static readonly RetentionResult Nothing = new(null, 0, 0, 0);
+
+    /// <summary>Nothing deleted: retention is paused (an embedded store while a ClickHouse cutover runs).</summary>
+    public static readonly RetentionResult PausedResult = new(null, 0, 0, 0) { Paused = true };
+
+    /// <summary>Spans among <see cref="RowsDeleted"/>.</summary>
+    public long SpansDeleted { get; init; }
+
+    /// <summary>The pass was skipped; see <see cref="PausedResult"/>.</summary>
+    public bool Paused { get; init; }
+
+    /// <summary>Events among <see cref="RowsDeleted"/>.</summary>
+    public long EventsDeleted => RowsDeleted - SpansDeleted;
 }

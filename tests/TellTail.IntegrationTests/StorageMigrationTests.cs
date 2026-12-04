@@ -219,7 +219,15 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
         await store.SealAsync(Ct);
         await IngestAsync(server, "hot", T0);
 
+        // The segments are past the events limit: retention during the cutover would delete what it copies and counts.
+        (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 1, spansDays = (int?)null, auditDays = 365 }, Ct)).EnsureSuccessStatusCode();
+        var segments = (await store.ListSegmentsAsync(Ct)).Select(s => s.Id).Order().ToList();
         var cutover = admin.PostAsync($"{Api}/cutover", null, Ct);
+        var retention = Task.Run(async () =>
+        {
+            await WaitForAsync(admin, MigrationPhases.CuttingOver);
+            return (await (await admin.PostAsync("/api/retention/run", null, Ct)).Content.ReadFromJsonAsync<RetentionRun>(Ct))!;
+        }, Ct);
         var acknowledged = new List<string>();
         var slowest = TimeSpan.Zero;
         for (var i = 0; !cutover.IsCompleted; i++)
@@ -232,6 +240,10 @@ public sealed class StorageMigrationTests(ClickHouseBackend clickHouse) : IClass
 
         Assert.Equal(HttpStatusCode.NoContent, (await cutover).StatusCode);
         Assert.True(slowest > TimeSpan.FromSeconds(1), $"No ingest request waited for the cutover (slowest {slowest}).");
+        var skipped = await retention;
+        Assert.True(skipped.Paused);
+        Assert.Equal(0, skipped.SegmentsDeleted);
+        Assert.Superset(segments.ToHashSet(), (await store.ListSegmentsAsync(Ct)).Select(s => s.Id).ToHashSet());
         var status = (await StatusAsync(admin)).Status;
         Assert.Equal(MigrationPhases.CutOver, status.Phase);
         Assert.All(status.Verification!.Days, d => Assert.Equal(d.Embedded, d.ClickHouse));

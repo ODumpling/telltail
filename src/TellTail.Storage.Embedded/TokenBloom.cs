@@ -36,24 +36,25 @@ internal sealed class TokenBloom
     public long Bytes => _words.Length * 8L;
 
     /// <summary>
-    /// Adds the hashes of the 4-grams of <paramref name="lowered"/> (already lower-cased by DuckDB) to <paramref name="grams"/>.
-    /// Hashed first: <see cref="ulong.GetHashCode"/> of packed grams collides badly.
+    /// Adds the hashes of the 4-grams of <paramref name="lowered"/> (already lower-cased by DuckDB) to <paramref name="grams"/>,
+    /// skipping those <paramref name="recent"/> has just seen. Hashed first: <see cref="ulong.GetHashCode"/> of packed
+    /// grams collides badly.
     /// </summary>
-    public static void AddGrams(HashSet<ulong> grams, string lowered)
+    public static void AddGrams(HashSet<ulong> grams, RecentGrams recent, string lowered)
     {
         ulong gram = 0;
         for (var i = 0; i < lowered.Length; i++)
         {
             gram = (gram << 16) | lowered[i];
-            if (i >= GramLength - 1)
+            if (i >= GramLength - 1 && Hash(gram) is var hash && recent.Add(hash))
             {
-                grams.Add(Hash(gram));
+                grams.Add(hash);
             }
         }
     }
 
     /// <summary>
-    /// A filter holding <paramref name="grams"/> (from <see cref="AddGrams(HashSet{ulong}, string)"/>), sized for
+    /// A filter holding <paramref name="grams"/> (from <see cref="AddGrams(HashSet{ulong}, RecentGrams, string)"/>), sized for
     /// <paramref name="falsePositiveRate"/> at <paramref name="capacity"/> grams (default: just these).
     /// </summary>
     public static TokenBloom Create(IReadOnlyCollection<ulong> grams, double falsePositiveRate, long capacity = 0)
@@ -71,16 +72,19 @@ internal sealed class TokenBloom
         return bloom;
     }
 
-    /// <summary>Adds the 4-grams of <paramref name="lowered"/> (already lower-cased by DuckDB) to the filter.</summary>
-    public void AddGrams(string lowered)
+    /// <summary>
+    /// Adds the 4-grams of <paramref name="lowered"/> (already lower-cased by DuckDB) to the filter, skipping those
+    /// <paramref name="recent"/> has just seen.
+    /// </summary>
+    public void AddGrams(RecentGrams recent, string lowered)
     {
         ulong gram = 0;
         for (var i = 0; i < lowered.Length; i++)
         {
             gram = (gram << 16) | lowered[i];
-            if (i >= GramLength - 1)
+            if (i >= GramLength - 1 && Hash(gram) is var hash && recent.Add(hash))
             {
-                Add(Hash(gram));
+                Add(hash);
             }
         }
     }
@@ -238,5 +242,31 @@ internal sealed class TokenBloom
         }
 
         return sum;
+    }
+}
+
+/// <summary>
+/// The gram hashes added most recently, one per slot (direct-mapped): most grams of a segment's messages repeat (shared
+/// words, templates), and checking a slot is far cheaper than a set or filter insert. Building a sidecar spent most of
+/// its time re-inserting grams already in the set. Only skips a gram it has seen, so a filter misses nothing.
+/// </summary>
+internal sealed class RecentGrams
+{
+    private const int SlotBits = 18;
+
+    // Hash 0 matches an empty slot, so it is never treated as seen.
+    private readonly ulong[] _slots = new ulong[1 << SlotBits];
+
+    /// <summary><c>false</c> when <paramref name="hash"/> was seen recently (no need to add it again).</summary>
+    public bool Add(ulong hash)
+    {
+        ref var slot = ref _slots[(int)(hash >> (64 - SlotBits))];
+        if (slot == hash && hash != 0)
+        {
+            return false;
+        }
+
+        slot = hash;
+        return true;
     }
 }

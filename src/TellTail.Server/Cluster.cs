@@ -45,6 +45,7 @@ public static class Cluster
     // Postgres advisory lock keys (bigint), unique to TellTail.
     internal const long LeaderLockKey = 0x5454_4C45_4144_0001; // background jobs
     internal const long StartupLockKey = 0x5454_4C45_4144_0002; // migrations + first key ring
+    internal const long RetentionLockKey = 0x5454_4C45_4144_0004; // retention passes (0003: UserGate)
 
     /// <summary>
     /// <c>Cluster:Enabled</c>: refuses node-local stores (embedded events, SQLite metadata), then registers Postgres

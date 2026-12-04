@@ -98,7 +98,26 @@ Queries: concurrency 1, 20 s each, p50 ms; second of two rounds (the first agree
 The common-term rows can't skip anything; their difference is within this machine's run-to-run noise (other work).
 Cost: sidecars 81 KB next to 1.61 GB of segments (the generator's messages have a small vocabulary; messages with a
 random 32-hex id each: 90 KB per 1M-event, 41 MB segment, 0.2%); a seal of 1M generator events 0.12 → 0.5 s (building
-the sidecar re-reads the messages); ingest 131,200 → 125,500 events/s (within noise).
+the sidecar re-reads the messages; since cut to ~0.3 s, see "Sidecar build cost on seal" below); ingest 131,200 → 125,500 events/s (within noise).
+
+### Sidecar build cost on seal (profiled)
+
+Recorded 2026-12-04, `main` (`7589a33`) vs #123, same machine, back to back (load average 8–11 from other work), so
+best of three. A scratch harness appended 1M generator-like events ("HTTP GET /api/orders responded 200 in 12.3456 ms")
+to a fresh store and timed one `SealAsync`, sidecars off and on; "random ids" appends a 32-hex id to each message.
+
+Profile of the sidecar step on `main` (1M messages, 14,707 distinct grams): reading `lower(message)` back from the new
+Parquet file ~60–115 ms; adding every 4-gram hash to a `HashSet<ulong>` (~50M adds, almost all repeats) ~270–400 ms;
+building and writing the filter < 10 ms. `SELECT DISTINCT lower(message)` didn't help (messages are nearly all
+distinct). Fix: a direct-mapped cache of recently seen gram hashes (`RecentGrams`, 2^18 slots) in front of the set
+skips repeats with one array check. Gram loop alone (in-memory, best of 5): 460 → 81 ms; with random ids 931 → 294 ms.
+
+| Seal of 1M events | Sidecars off | Sidecars on, `main` | Sidecars on, #123 |
+|---|--:|--:|--:|
+| Generator messages | 0.16–0.18 s | 0.54 s (+0.36) | **0.30 s (+0.14)** |
+| With random ids | 0.19 s | 1.00 s (+0.81) | **0.51 s (+0.22)** |
+
+What is left is mostly reading the messages back and hashing each gram once.
 
 ### Against the plan's targets
 

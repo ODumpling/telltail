@@ -22,7 +22,8 @@ export function StoragePage() {
             Storage
           </h2>
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-            New events land in the hot table, then get sealed into compressed Parquet segments in the data folder.
+            New events and spans land in the hot table, then get sealed into compressed Parquet segments in the data
+            folder.
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
@@ -52,11 +53,17 @@ export function StoragePage() {
             )}
           </div>
           {canChangeRetention && <StorageMigrationSection />}
-          <h3 className="mt-2 text-base font-semibold tracking-tight">Segments</h3>
+          <h3 className="mt-2 text-base font-semibold tracking-tight">Event segments</h3>
           {data.segments.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No sealed segments yet.</p>
+            <p className="text-sm text-muted-foreground">No sealed event segments yet.</p>
           ) : (
-            <SegmentsTable segments={data.segments} />
+            <SegmentsTable segments={data.segments} rowsLabel="Events" label="Event segments" />
+          )}
+          <h3 className="mt-2 text-base font-semibold tracking-tight">Span segments</h3>
+          {data.spans.segments.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No sealed span segments yet.</p>
+          ) : (
+            <SegmentsTable segments={data.spans.segments} rowsLabel="Spans" label="Span segments" />
           )}
         </>
       )}
@@ -65,23 +72,30 @@ export function StoragePage() {
 }
 
 function StorageStats({ usage }: { usage: StorageUsage }) {
+  const { spans } = usage
   const stats = [
     { label: 'Total events', value: formatCount(usage.totalRows), detail: 'Hot table and segments' },
+    { label: 'Total spans', value: formatCount(spans.totalRows), detail: 'Hot table and segments' },
     { label: 'On disk', value: formatBytes(usage.totalBytes), detail: 'Hot database and segment files' },
     {
       label: 'Hot table',
-      value: formatCount(usage.hotRows),
-      detail: `Events not yet sealed · ${formatBytes(usage.hotBytes)}`,
+      value: formatCount(usage.hotRows + spans.hotRows),
+      detail: `${formatCount(usage.hotRows)} events · ${formatCount(spans.hotRows)} spans not yet sealed · ${formatBytes(usage.hotBytes)}`,
     },
     {
-      label: 'Segments',
+      label: 'Event segments',
       value: formatCount(usage.segmentCount),
       detail: `${formatCount(usage.segmentRows)} events · ${formatBytes(usage.segmentBytes)}`,
+    },
+    {
+      label: 'Span segments',
+      value: formatCount(spans.segmentCount),
+      detail: `${formatCount(spans.segmentRows)} spans · ${formatBytes(spans.segmentBytes)}`,
     },
   ]
 
   return (
-    <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+    <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {stats.map(({ label, value, detail }) => (
         <div key={label} className="flex flex-col gap-1 rounded-md border p-4">
           <dt className="text-sm text-muted-foreground">{label}</dt>
@@ -93,13 +107,13 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
   )
 }
 
-function SegmentsTable({ segments }: { segments: Segment[] }) {
+function SegmentsTable({ segments, rowsLabel, label }: { segments: Segment[]; rowsLabel: string; label: string }) {
   return (
-    <Table>
+    <Table aria-label={label}>
       <TableHeader>
         <TableRow>
           <TableHead>Time range</TableHead>
-          <TableHead className="text-right">Events</TableHead>
+          <TableHead className="text-right">{rowsLabel}</TableHead>
           <TableHead className="text-right">Size</TableHead>
           <TableHead>Services</TableHead>
           <TableHead>Sealed</TableHead>

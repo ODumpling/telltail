@@ -14,10 +14,14 @@ namespace TellTail.IntegrationTests;
 public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEventQuery, ITraceQuery
 {
     private int _cancelled;
+    private int _started;
 
     public bool Stalled { get; set; } = true;
 
     public int Cancelled => Volatile.Read(ref _cancelled);
+
+    /// <summary>Queries that have reached the store (and stall there while <see cref="Stalled"/>).</summary>
+    public int Started => Volatile.Read(ref _started);
 
     /// <summary>
     /// Puts a <see cref="StalledQueries"/> in front of the store's <see cref="IEventQuery"/> and
@@ -52,6 +56,7 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces) : IEv
 
     private async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> query, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _started);
         if (Stalled)
         {
             try

@@ -141,12 +141,35 @@ public sealed class SpanSegmentTests : IDisposable
 
         var result = await store.ApplyRetentionAsync(new RetentionPolicy(null, TimeSpan.FromDays(7)), now, Ct);
 
-        Assert.Equal(new RetentionResult(null, 1, 1, old.Bytes, now.AddDays(-7)), result);
+        Assert.Equal(new RetentionResult(null, 1, 1, old.Bytes, now.AddDays(-7)) { SpansDeleted = 1 }, result);
+        Assert.Equal(0, result.EventsDeleted);
         Assert.False(File.Exists(Path.Combine(_dataPath, old.Path)));
         Assert.True(File.Exists(Path.Combine(_dataPath, recent.Path)));
         Assert.Equal([recent.Id], (await store.ListSpanSegmentsAsync(Ct)).Select(s => s.Id));
         Assert.Equal([oldEvents.Id], (await store.ListSegmentsAsync(Ct)).Select(s => s.Id));
         Assert.Equal(["0000000000000002"], (await store.GetTraceAsync(TraceA, cancellationToken: Ct)).Select(s => s.SpanId));
+    }
+
+    [Fact]
+    public async Task Retention_counts_deleted_events_and_spans_apart()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var now = T0.AddDays(30);
+        await store.AppendAsync([Span(TraceA, "0000000000000001", T0), Span(TraceA, "0000000000000002", T0), Span(TraceB, "0000000000000003", T0)], Ct);
+        await store.SealSpansAsync(Ct);
+        await store.AppendAsync(
+        [
+            .. Enumerable.Range(0, 2).Select(i => new LogEvent
+            {
+                Id = Guid.CreateVersion7(T0), Timestamp = T0.AddSeconds(i), IngestedAt = T0, Level = "Information",
+                MessageTemplate = "old", Message = "old", TemplateHash = 1,
+            }),
+        ], Ct);
+        await store.SealAsync(Ct);
+
+        var result = await store.ApplyRetentionAsync(new RetentionPolicy(TimeSpan.FromDays(7), TimeSpan.FromDays(7)), now, Ct);
+
+        Assert.Equal((2, 5L, 2L, 3L), (result.SegmentsDeleted, result.RowsDeleted, result.EventsDeleted, result.SpansDeleted));
     }
 
     private static Span Span(string traceId, string spanId, DateTimeOffset start, string? service = "checkout", string? parent = null) => new()

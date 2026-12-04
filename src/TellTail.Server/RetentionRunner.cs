@@ -1,7 +1,10 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using TellTail.Core.Cluster;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
+using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Retention;
 using TellTail.Query;
@@ -9,6 +12,8 @@ using TellTail.Query;
 namespace TellTail.Server;
 
 /// <summary>One retention pass: when it ran and what it removed (segments, audit log entries), or why it failed.</summary>
+/// <param name="RowsDeleted">Events and spans; <paramref name="SpansDeleted"/> of them were spans.</param>
+/// <param name="Paused">The store skipped the pass (a ClickHouse cutover was running); the audit log was still pruned.</param>
 public sealed record RetentionRun(
     DateTimeOffset StartedAt,
     DateTimeOffset FinishedAt,
@@ -18,11 +23,15 @@ public sealed record RetentionRun(
     long BytesDeleted,
     int AuditEntriesDeleted,
     string? Error,
-    int SegmentsRewritten = 0);
+    int SegmentsRewritten = 0,
+    long SpansDeleted = 0,
+    bool Paused = false);
 
 /// <summary>
 /// Applies the saved retention policy to the event store and the audit log, one pass at a time, and remembers the
-/// last pass (in memory; a pass runs at startup).
+/// last pass (in memory; a pass runs at startup). With Postgres metadata, one pass at a time across nodes too (a
+/// manual run isn't limited to the leader): ClickHouse TTL changes stop TTL merges, and a pass that restarts them
+/// must not run in the middle of another node's change.
 /// </summary>
 public sealed partial class RetentionRunner(
     IEventStore store, IServiceScopeFactory scopes, TimeProvider time, ILogger<RetentionRunner> logger)
@@ -41,6 +50,8 @@ public sealed partial class RetentionRunner(
             RetentionRun run;
             try
             {
+                using var lockScope = scopes.CreateScope();
+                await using var crossNode = await LockAcrossNodesAsync(lockScope.ServiceProvider.GetRequiredService<MetadataDbContext>(), cancellationToken);
                 RetentionSettings settings;
                 var auditDeleted = 0;
                 using (var scope = scopes.CreateScope())
@@ -56,11 +67,16 @@ public sealed partial class RetentionRunner(
                 var result = await store.ApplyRetentionAsync(ToPolicy(settings), startedAt, cancellationToken);
                 run = new RetentionRun(
                     startedAt, time.GetUtcNow(), result.EventsCutoff, result.SegmentsDeleted, result.RowsDeleted, result.BytesDeleted, auditDeleted,
-                    null, result.SegmentsRewritten);
-                if (result.SegmentsDeleted > 0 || result.SegmentsRewritten > 0)
+                    null, result.SegmentsRewritten, result.SpansDeleted, result.Paused);
+                if (result.Paused)
+                {
+                    LogPaused();
+                }
+                else if (result.SegmentsDeleted > 0 || result.SegmentsRewritten > 0)
                 {
                     LogDeleted(
-                        result.SegmentsDeleted, result.SegmentsRewritten, result.RowsDeleted, result.BytesDeleted, result.EventsCutoff, result.SpansCutoff);
+                        result.SegmentsDeleted, result.SegmentsRewritten, result.EventsDeleted, result.SpansDeleted, result.BytesDeleted,
+                        result.EventsCutoff, result.SpansCutoff);
                 }
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -78,6 +94,50 @@ public sealed partial class RetentionRunner(
         }
     }
 
+    // A session advisory lock on a connection of its own (unpooled: it doesn't take one of the pass's), held until the
+    // connection is closed. Waits as long as the other pass takes (a TTL change on a large table can take minutes).
+    private static async Task<IAsyncDisposable?> LockAcrossNodesAsync(MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        if (!db.Database.IsNpgsql())
+        {
+            return null;
+        }
+
+        var connection = new NpgsqlConnection(PostgresLeaderElection.Dedicated(db.Database.GetConnectionString()!));
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            // No server-side limit on the wait either (a role's statement or lock timeout would fail it).
+            await using (var unlimited = new NpgsqlCommand("SET statement_timeout = 0; SET lock_timeout = 0", connection))
+            {
+                await unlimited.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await using (var keep = new NpgsqlCommand("SET idle_session_timeout = 0", connection))
+            {
+                try
+                {
+                    // Idle for the whole pass: a server-wide idle timeout would end the session and free the lock.
+                    await keep.ExecuteNonQueryAsync(cancellationToken);
+                }
+                catch (PostgresException e) when (e.SqlState == PostgresErrorCodes.UndefinedObject)
+                {
+                    // Before Postgres 14 there is no such timeout.
+                }
+            }
+
+            await using var command = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", connection) { CommandTimeout = 0 };
+            command.Parameters.AddWithValue("key", Cluster.RetentionLockKey);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
     /// <summary>The policy the settings describe; event rules are TQL filters, validated when saved.</summary>
     public static RetentionPolicy ToPolicy(RetentionSettings settings) =>
         new(Days(settings.EventsDays), Days(settings.SpansDays))
@@ -87,8 +147,11 @@ public sealed partial class RetentionRunner(
 
     private static TimeSpan? Days(int? days) => days is { } d ? TimeSpan.FromDays(d) : null;
 
-    [LoggerMessage(LogLevel.Information, "Retention deleted {Segments} segments and rewrote {Rewritten} ({Rows} rows, {Bytes} bytes); events cutoff {EventsCutoff}, spans cutoff {SpansCutoff}")]
-    private partial void LogDeleted(int segments, int rewritten, long rows, long bytes, DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff);
+    [LoggerMessage(LogLevel.Information, "Retention deleted {Segments} segments and rewrote {Rewritten} ({Events} events, {Spans} spans, {Bytes} bytes); events cutoff {EventsCutoff}, spans cutoff {SpansCutoff}")]
+    private partial void LogDeleted(int segments, int rewritten, long events, long spans, long bytes, DateTimeOffset? eventsCutoff, DateTimeOffset? spansCutoff);
+
+    [LoggerMessage(LogLevel.Information, "Retention skipped this pass: a ClickHouse cutover is running")]
+    private partial void LogPaused();
 
     [LoggerMessage(LogLevel.Error, "Retention pass failed")]
     private partial void LogFailed(Exception exception);

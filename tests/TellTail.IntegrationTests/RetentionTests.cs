@@ -68,6 +68,53 @@ public sealed class RetentionStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task A_pause_skips_passes_once_the_running_one_finishes_and_ends_when_disposed()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var expired = await Seal(store, Now.AddDays(-30), Now.AddDays(-8));
+
+        using (await store.PauseRetentionAsync(Ct))
+        {
+            var paused = await store.ApplyRetentionAsync(SevenDays, Now, Ct);
+            Assert.True(paused.Paused);
+            Assert.Equal((0, 0L), (paused.SegmentsDeleted, paused.RowsDeleted));
+            Assert.True(File.Exists(SegmentFile(expired)));
+        }
+
+        var result = await store.ApplyRetentionAsync(SevenDays, Now, Ct);
+        Assert.False(result.Paused);
+        Assert.Equal(1, result.SegmentsDeleted);
+        Assert.False(File.Exists(SegmentFile(expired)));
+    }
+
+    [Fact]
+    public async Task A_pause_waits_for_a_pass_already_running()
+    {
+        using var store = DuckDbEventStore.Open(_dataPath);
+        var expired = await Seal(store, Now.AddDays(-30), Now.AddDays(-8));
+
+        // A pass that has started (holding the maintenance lock) and waits to delete.
+        await store.SealLock.WaitAsync(Ct);
+        var pass = Task.Run(() => store.ApplyRetentionAsync(SevenDays, Now, Ct), Ct);
+        while (!store.MaintenanceRunning)
+        {
+            await Task.Delay(10, Ct);
+        }
+
+        var pause = store.PauseRetentionAsync(Ct);
+        await Task.Delay(200, Ct);
+        Assert.False(pause.IsCompleted);
+
+        store.SealLock.Release();
+        using (await pause)
+        {
+            Assert.Equal(1, (await pass).SegmentsDeleted);
+            Assert.False(File.Exists(SegmentFile(expired)));
+            Assert.True((await store.ApplyRetentionAsync(SevenDays, Now, Ct)).Paused);
+        }
+    }
+
+    [Fact]
     public async Task A_query_that_listed_a_segment_keeps_its_file_until_it_finishes()
     {
         var file = Path.Combine(_dataPath, "seg.parquet");

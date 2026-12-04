@@ -35,8 +35,8 @@ Admins: **Settings › Storage › Move to ClickHouse**.
 
 1. Enter the ClickHouse server and database, and **test the connection**.
 2. Start the copy. It runs in the background with progress; **pause** and **resume** work, also across restarts. From the start of the copy, the server writes new events and spans to both stores.
-3. **Cut over** when the copy has caught up. The server doesn't stop: ingest waits (requests queue) while the rest is copied and the counts are verified, then new data goes to ClickHouse.
-4. **Restart** the server to read from ClickHouse.
+3. **Cut over** when the copy has caught up. The server doesn't stop: ingest waits (requests queue) while the rest is copied and the counts are verified, then new data goes to ClickHouse. Retention on the embedded store pauses while the cutover runs.
+4. **Restart** the server to read from ClickHouse. Until then, searches, traces, dashboards and alerts still read the embedded store, which gets a best-effort copy of new data; anything it fails to store shows up after the restart. Reads aren't switched live: every store and query service would have to change under running requests.
 
 The wizard is only offered while the server runs on the embedded store (not once it uses ClickHouse, and not in scaled mode).
 
@@ -53,6 +53,10 @@ sudo -u telltail env Storage__DataPath=/var/lib/telltail \
 Then **stop the server** and run the same command with `--cutover`. It seals and copies the rest, compares row counts per segment and per day, and only if they match records the switch. Start the server: it now uses ClickHouse (an explicit `Storage__Provider` still wins). With the server already stopped, `--cutover` alone does everything in one go.
 
 The UI and the command line share the same state file, so you can start in one and finish in the other.
+
+The server keeps compacting and rewriting segments (retention rules) until the command records its start; there is no lock between the two processes, so one such rewrite may commit just after the command lists the segments to copy. That is safe: the copy skips the segments the rewrite replaced (unless a search still holds one open, then it copies it), the cutover copies the new segment (every cataloged segment not copied yet), rows already in ClickHouse aren't inserted twice, and the per-day verification has the final word. At worst, events a retention rule had just removed end up in ClickHouse too; the verification then notes more rows in ClickHouse for their days. After that, rewrites wait until the cutover.
+
+The embedded store locks its data folder (`store.lock`), so `--cutover` refuses to start while a server has the folder open.
 
 ### Afterwards
 

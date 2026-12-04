@@ -69,11 +69,19 @@ public abstract partial class StorageConformanceTests<TBackend>
                 continue;
             }
 
-            var before = stalled.Cancelled;
+            var (before, started) = (stalled.Cancelled, stalled.Started);
             using var gone = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-            gone.CancelAfter(TimeSpan.FromMilliseconds(100));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => data.Client.SendAsync(request(), gone.Token));
+            var send = data.Client.SendAsync(request(), gone.Token);
+            // The client leaves once the query has reached the store (an event lookup checks pins first).
             var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (stalled.Started == started)
+            {
+                Assert.True(DateTime.UtcNow < deadline, $"{name}: the query didn't start.");
+                await Task.Delay(10, Ct);
+            }
+
+            await gone.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send);
             while (stalled.Cancelled == before)
             {
                 Assert.True(DateTime.UtcNow < deadline, $"{name}: the query wasn't cancelled.");

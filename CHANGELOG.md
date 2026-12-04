@@ -15,8 +15,15 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 - The trace list summarizes a span that was sent more than once from its first stored copy, like the trace view.
 - A span repeated within one OTLP request is stored once.
 - Redaction rules also apply to resource attributes, and to the service and environment taken from them.
+- The embedded store takes a lock file (`store.lock`) in its data folder and refuses to open a folder another server or command already uses. Run one server per data folder, on a file system with working file locks (not some NFS or SMB shares).
+- Retention skips its passes while a cutover to ClickHouse runs, and runs one pass at a time across nodes in scaled mode, manual runs included.
+- The last retention run and `POST /api/retention/run` count deleted spans apart from events (`spansDeleted`); a skipped pass is marked `paused`.
+- Settings › Storage and `GET /api/storage` show span segments and hot spans apart from events (`spans`).
 
 ### Fixed
 
 - Trace durations no longer overflow for spans after the year 2262.
+- ClickHouse TTL merges that a crash left stopped during a retention change are restarted by the next retention pass.
+- A ClickHouse query cut off by the connection string's own `Timeout` is now killed on the server too.
+- Sealing with bloom sidecars is about twice as fast.
 - The web app shows integers beyond 2^53 exactly in event properties and aggregate results, where the browser supports it.

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Data.Common;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using ClickHouse.Driver;
@@ -18,7 +19,8 @@ namespace TellTail.Storage.ClickHouse;
 /// Event and span store on ClickHouse: <c>events</c> and <c>spans</c> tables (MergeTree, daily partitions; see
 /// <see cref="ClickHouseSchema"/>). Each batch is one bulk RowBinary insert per table; searches are newest-first keyset
 /// queries; retention sets each table's TTL and drops whole expired days.
-/// A cancelled search, aggregate or trace query is killed on the server (<see cref="KillOnCancel"/>).
+/// A search, aggregate or trace query that is cancelled, or fails on the client (e.g. the connection string's own
+/// <c>Timeout</c> runs out first), is killed on the server (<see cref="ReadAsync{T}"/>).
 /// </summary>
 public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
 {
@@ -31,15 +33,25 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // Ties on timestamp page in the same id order as the embedded store and `@Id` ranges.
     private static readonly string IdOrder = ClickHouseDialect.Instance.UuidOrder("id");
 
-    private readonly ClickHouseClient _client;
+    // How long a kill may take, whatever the connection string's Timeout (a short one may be what cut the query off).
+    private static readonly TimeSpan KillTimeout = TimeSpan.FromSeconds(10);
 
-    private ClickHouseEventStore(ClickHouseClient client) => _client = client;
+    private readonly ClickHouseClient _client;
+    private readonly ClickHouseClient _killer;
+
+    private ClickHouseEventStore(ClickHouseClient client, ClickHouseClient killer)
+    {
+        _client = client;
+        _killer = killer;
+    }
 
     /// <summary>Migrates the schema (creating the database and tables if needed) and returns a store on it.</summary>
     public static async Task<ClickHouseEventStore> OpenAsync(ClickHouseOptions options, CancellationToken cancellationToken = default)
     {
         await ClickHouseSchema.MigrateAsync(options, cancellationToken);
-        return new ClickHouseEventStore(new ClickHouseClient(options.ConnectionString));
+        return new ClickHouseEventStore(
+            new ClickHouseClient(options.ConnectionString),
+            new ClickHouseClient(new ClickHouseClientSettings(options.ConnectionString) { Timeout = KillTimeout }));
     }
 
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
@@ -96,32 +108,33 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + $" ORDER BY timestamp DESC, {IdOrder} DESC LIMIT {{limit:UInt32}}";
 
-        var results = new List<LogEvent>(search.Limit);
-        using var kill = KillOnCancel(_client, cancellationToken, out var query);
-        using var reader = await _client.ExecuteReaderAsync(sql, parameters, query, cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        return await ReadAsync(sql, parameters, async reader =>
         {
-            results.Add(new LogEvent
+            var results = new List<LogEvent>(search.Limit);
+            while (await reader.ReadAsync(cancellationToken))
             {
-                Timestamp = Utc(reader.GetValue(0)),
-                IngestedAt = Utc(reader.GetValue(1)),
-                Id = reader.GetGuid(2),
-                Level = reader.GetString(3),
-                MessageTemplate = reader.GetString(4),
-                Message = reader.GetString(5),
-                TemplateHash = Convert.ToUInt32(reader.GetValue(6), CultureInfo.InvariantCulture),
-                Exception = NullableString(reader, 7),
-                Service = NullableString(reader, 8),
-                Environment = NullableString(reader, 9),
-                TraceId = NullableString(reader, 10),
-                SpanId = NullableString(reader, 11),
-                Attributes = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(reader.GetString(12))!,
-                Resource = (Dictionary<string, string>)reader.GetValue(13),
-                ApiKeyId = reader.IsDBNull(14) ? null : Convert.ToUInt32(reader.GetValue(14), CultureInfo.InvariantCulture),
-            });
-        }
+                results.Add(new LogEvent
+                {
+                    Timestamp = Utc(reader.GetValue(0)),
+                    IngestedAt = Utc(reader.GetValue(1)),
+                    Id = reader.GetGuid(2),
+                    Level = reader.GetString(3),
+                    MessageTemplate = reader.GetString(4),
+                    Message = reader.GetString(5),
+                    TemplateHash = Convert.ToUInt32(reader.GetValue(6), CultureInfo.InvariantCulture),
+                    Exception = NullableString(reader, 7),
+                    Service = NullableString(reader, 8),
+                    Environment = NullableString(reader, 9),
+                    TraceId = NullableString(reader, 10),
+                    SpanId = NullableString(reader, 11),
+                    Attributes = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(reader.GetString(12))!,
+                    Resource = (Dictionary<string, string>)reader.GetValue(13),
+                    ApiKeyId = reader.IsDBNull(14) ? null : Convert.ToUInt32(reader.GetValue(14), CultureInfo.InvariantCulture),
+                });
+            }
 
-        return results;
+            return results;
+        }, cancellationToken);
     }
 
     public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
@@ -133,32 +146,33 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         parameters.AddParameter("limit", aggregation.Limit + 1);
 
         var columns = aggregation.Query.Columns;
-        var rows = new List<object?[]>();
-        using var kill = KillOnCancel(_client, cancellationToken, out var query);
-        using var reader = await _client.ExecuteReaderAsync(statement.Sql, parameters, query, cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        return await ReadAsync(statement.Sql, parameters, async reader =>
         {
-            if (rows.Count == aggregation.Limit)
+            var rows = new List<object?[]>();
+            while (await reader.ReadAsync(cancellationToken))
             {
-                return new AggregateResult(columns, rows, Truncated: true);
-            }
-
-            var row = new object?[columns.Count];
-            for (var i = 0; i < row.Length; i++)
-            {
-                row[i] = reader.IsDBNull(i) ? null : columns[i].Type switch
+                if (rows.Count == aggregation.Limit)
                 {
-                    ColumnType.Time => Utc(reader.GetValue(i)),
-                    ColumnType.String => reader.GetString(i),
-                    ColumnType.Number => Finite(Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture)),
-                    _ => AggregateResult.JsonValue(reader.GetString(i)),
-                };
+                    return new AggregateResult(columns, rows, Truncated: true);
+                }
+
+                var row = new object?[columns.Count];
+                for (var i = 0; i < row.Length; i++)
+                {
+                    row[i] = reader.IsDBNull(i) ? null : columns[i].Type switch
+                    {
+                        ColumnType.Time => Utc(reader.GetValue(i)),
+                        ColumnType.String => reader.GetString(i),
+                        ColumnType.Number => Finite(Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture)),
+                        _ => AggregateResult.JsonValue(reader.GetString(i)),
+                    };
+                }
+
+                rows.Add(row);
             }
 
-            rows.Add(row);
-        }
-
-        return new AggregateResult(columns, rows, Truncated: false);
+            return new AggregateResult(columns, rows, Truncated: false);
+        }, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -171,56 +185,157 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// shorter limit takes effect at once, then maps the policy to each table's TTL (<c>events</c> by timestamp,
     /// <c>spans</c> by start; none when kept forever), so ClickHouse also removes expired rows on merges.
     /// </summary>
+    /// <remarks>
+    /// Each pass ends by making sure TTL merges run on a table the policy gives a TTL (after its own TTL change, so they
+    /// never resume under expiries the new TTL hasn't recalculated): a process that crashed while changing a TTL
+    /// (<see cref="SetTtlAsync"/>) leaves them stopped until ClickHouse restarts. Skipped unless the table's TTL is
+    /// already the policy's and no TTL materialize is pending (another node's TTL change may be pending).
+    /// </remarks>
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
-        var events = await DropExpiredPartitionsAsync("events", now - policy.Events, cancellationToken);
-        var spans = await DropExpiredPartitionsAsync("spans", now - policy.Spans, cancellationToken);
-        await SetTtlAsync("events", "timestamp", policy.Events, cancellationToken);
-        await SetTtlAsync("spans", "start", policy.Spans, cancellationToken);
+        // Each table on its own: one whose drop or TTL change keeps failing doesn't hold off the other's restart.
+        (int Partitions, long Rows, long Bytes) events = default, spans = default;
+        ExceptionDispatchInfo? failure = null;
+        foreach (var (table, column, age) in new[] { ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans) })
+        {
+            try
+            {
+                try
+                {
+                    var dropped = await DropExpiredPartitionsAsync(table, now - age, cancellationToken);
+                    if (table == "events")
+                    {
+                        events = dropped;
+                    }
+                    else
+                    {
+                        spans = dropped;
+                    }
+                }
+                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // E.g. a partition over max_partition_size_to_drop: the TTL still applies, and merges still restart.
+                    failure ??= ExceptionDispatchInfo.Capture(e);
+                }
+
+                await SetTtlAsync(table, column, age, cancellationToken);
+                // Without a TTL there is nothing for TTL merges to do (and no SYSTEM privilege is needed).
+                if (age is not null)
+                {
+                    await StartTtlMergesAsync(table, column, age, cancellationToken);
+                }
+            }
+            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(e);
+            }
+        }
+
+        failure?.Throw();
         return new RetentionResult(
-            now - policy.Events, events.Partitions + spans.Partitions, events.Rows + spans.Rows, events.Bytes + spans.Bytes, now - policy.Spans);
+            now - policy.Events, events.Partitions + spans.Partitions, events.Rows + spans.Rows, events.Bytes + spans.Bytes, now - policy.Spans)
+        {
+            SpansDeleted = spans.Rows,
+        };
     }
 
-    // Only when it differs (ClickHouse prints the TTL as written here). A new TTL is materialized before TTL merges
+    private const int AccessDenied = 497;
+
+    // Only once the table's TTL is the policy's and no TTL materialize (the mutation a TTL change runs) is pending on it:
+    // the expiries are then the policy's, so resumed merges drop only what it expires. Other mutations don't matter. Otherwise a TTL change is pending (this pass's ALTER the
+    // client gave up on, or another node's that hasn't been sent or materialized yet; a manual run isn't limited to the
+    // leader) and the restart waits for a later pass. A change that keeps failing holds it off too, erring on keeping data.
+    private async Task StartTtlMergesAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
+    {
+        if (!HasTtl(await CreateTableQueryAsync(table, cancellationToken), TtlClause(column, age)))
+        {
+            return;
+        }
+
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("table", table);
+        var running = Convert.ToInt64(
+            await _client.ExecuteScalarAsync(
+                "SELECT count() FROM system.mutations WHERE database = currentDatabase() AND table = {table:String} AND NOT is_done AND command LIKE '%MATERIALIZE TTL%'",
+                parameters, null, cancellationToken),
+            CultureInfo.InvariantCulture);
+        if (running == 0)
+        {
+            try
+            {
+                // Not cancelled once sent: the server could still run it after the pass (and its cross-node lock) ended.
+                await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, CancellationToken.None);
+            }
+            catch (ClickHouseServerException e) when (e.ErrorCode == AccessDenied)
+            {
+                // Without the grant TellTail can't have stopped them either (a TTL change needs it), so they run.
+            }
+        }
+    }
+
+    private static string? TtlClause(string column, TimeSpan? age) => age switch
+    {
+        null => null,
+        { } a when a.Ticks % TimeSpan.TicksPerDay == 0 => $"TTL toDateTime({column}) + toIntervalDay({(long)a.TotalDays})",
+        { } a => $"TTL toDateTime({column}) + toIntervalSecond({(long)a.TotalSeconds})",
+    };
+
+    // ClickHouse prints the TTL as written by TtlClause.
+    private static bool HasTtl(string createTableQuery, string? ttl) => ttl is null
+        ? !createTableQuery.Contains(" TTL ", StringComparison.Ordinal)
+        : createTableQuery.Contains(ttl + " ", StringComparison.Ordinal) || createTableQuery.EndsWith(ttl, StringComparison.Ordinal);
+
+    private async Task<string> CreateTableQueryAsync(string table, CancellationToken cancellationToken)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("table", table);
+        using var reader = await _client.ExecuteReaderAsync(
+            "SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = {table:String}",
+            parameters, null, cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return reader.GetString(0);
+    }
+
+    // Only when it differs. A new TTL is materialized before TTL merges
     // resume: parts keep the expiry computed under the old TTL until then, and a TTL merge would drop a part whose old
     // expiry has passed even if the new limit keeps it. The tables only recalculate expiries on materialize (schema).
     private async Task SetTtlAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
     {
-        var ttl = age switch
-        {
-            null => null,
-            { } a when a.Ticks % TimeSpan.TicksPerDay == 0 => $"TTL toDateTime({column}) + toIntervalDay({(long)a.TotalDays})",
-            { } a => $"TTL toDateTime({column}) + toIntervalSecond({(long)a.TotalSeconds})",
-        };
-        var parameters = new ClickHouseParameterCollection();
-        parameters.AddParameter("table", table);
-        string current;
-        using (var reader = await _client.ExecuteReaderAsync(
-            "SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = {table:String}",
-            parameters, null, cancellationToken))
-        {
-            await reader.ReadAsync(cancellationToken);
-            current = reader.GetString(0);
-        }
-
-        var alter = ttl is null
-            ? current.Contains(" TTL ", StringComparison.Ordinal) ? "REMOVE TTL" : null
-            : current.Contains(ttl + " ", StringComparison.Ordinal) || current.EndsWith(ttl, StringComparison.Ordinal) ? null : "MODIFY " + ttl;
+        var ttl = TtlClause(column, age);
+        var alter = HasTtl(await CreateTableQueryAsync(table, cancellationToken), ttl) ? null : ttl is null ? "REMOVE TTL" : "MODIFY " + ttl;
         if (alter is null)
         {
             return;
         }
 
-        // Not cancelled midway: merges must neither stay paused nor resume before the expiries are recalculated.
+        // Not cancelled midway: merges must neither stay paused nor resume before the expiries are recalculated. If the
+        // ALTER fails on the client (e.g. a short connection Timeout) it may still be running: merges then resume only
+        // once no change is running (this or a later pass).
         cancellationToken.ThrowIfCancellationRequested();
+        var altered = false;
         try
         {
             await _client.ExecuteNonQueryAsync($"SYSTEM STOP TTL MERGES {table}", null, null, CancellationToken.None);
-            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS mutations_sync = 1", null, null, CancellationToken.None);
+            await _client.ExecuteNonQueryAsync($"ALTER TABLE {table} {alter} SETTINGS materialize_ttl_after_modify = 1, mutations_sync = 1, alter_sync = 1", null, null, CancellationToken.None);
+            altered = true;
         }
         finally
         {
-            await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, CancellationToken.None);
+            if (altered)
+            {
+                await _client.ExecuteNonQueryAsync($"SYSTEM START TTL MERGES {table}", null, null, CancellationToken.None);
+            }
+            else
+            {
+                try
+                {
+                    await StartTtlMergesAsync(table, column, age, CancellationToken.None);
+                }
+                catch (Exception)
+                {
+                    // The ALTER's failure is the one to report; a later pass restarts them.
+                }
+            }
         }
     }
 
@@ -267,34 +382,75 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     }
 
     /// <summary>Rows and bytes on disk of the events table (active parts).</summary>
-    public async Task<(long Rows, long Bytes)> GetUsageAsync(CancellationToken cancellationToken = default)
+    public Task<(long Rows, long Bytes)> GetUsageAsync(CancellationToken cancellationToken = default) => GetUsageAsync("events", cancellationToken);
+
+    /// <summary>Rows and bytes on disk of the spans table (active parts).</summary>
+    public Task<(long Rows, long Bytes)> GetSpanUsageAsync(CancellationToken cancellationToken = default) => GetUsageAsync("spans", cancellationToken);
+
+    private async Task<(long Rows, long Bytes)> GetUsageAsync(string table, CancellationToken cancellationToken)
     {
+        var parameters = new ClickHouseParameterCollection();
+        parameters.AddParameter("table", table);
         using var reader = await _client.ExecuteReaderAsync(
-            "SELECT sum(rows), sum(bytes_on_disk) FROM system.parts WHERE database = currentDatabase() AND table = 'events' AND active",
-            null, null, cancellationToken);
+            "SELECT sum(rows), sum(bytes_on_disk) FROM system.parts WHERE database = currentDatabase() AND table = {table:String} AND active",
+            parameters, null, cancellationToken);
         await reader.ReadAsync(cancellationToken);
         return (Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture), Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture));
     }
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose()
+    {
+        _client.Dispose();
+        _killer.Dispose();
+    }
 
     /// <summary>
-    /// Gives a read its own query id (<paramref name="options"/>). If <paramref name="cancellationToken"/> cancels
-    /// before the returned registration is disposed, the server is told to stop the query: dropping the HTTP request
-    /// alone leaves it running.
+    /// Runs a read under its own query id (<paramref name="queryId"/>, default a new one) and hands its rows to
+    /// <paramref name="read"/>. If <paramref name="cancellationToken"/> cancels, or the read fails on the client for any
+    /// other reason (the connection string's own <c>Timeout</c> may be shorter than <c>Query:Timeout</c>; the
+    /// connection may drop), the server is told to stop the query through <paramref name="killer"/> (a client whose own
+    /// timeout leaves the kill time): dropping the HTTP request alone leaves it running.
     /// </summary>
-    internal static CancellationTokenRegistration KillOnCancel(ClickHouseClient client, CancellationToken cancellationToken, out QueryOptions options)
+    internal static async Task<T> ReadAsync<T>(
+        ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters,
+        Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null)
     {
-        var id = Guid.NewGuid().ToString();
-        options = new QueryOptions { QueryId = id };
-        return cancellationToken.Register(() => _ = KillAsync(client, id));
+        var id = queryId ?? Guid.NewGuid().ToString();
+        var killed = 0;
+        void Kill()
+        {
+            if (Interlocked.Exchange(ref killed, 1) == 0)
+            {
+                _ = KillAsync(killer, id);
+            }
+        }
+
+        // Both paths: a cancellation can end the read (the driver's own callback runs first) before this callback has
+        // run, and disposing the registration then drops it.
+        using var registration = cancellationToken.Register(Kill);
+        try
+        {
+            using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id }, cancellationToken);
+            return await read(reader);
+        }
+        catch
+        {
+            // After a server-side error the query has already ended; the kill is then a no-op.
+            Kill();
+            throw;
+        }
     }
+
+    /// <summary><see cref="ReadAsync{T}(ClickHouseClient, ClickHouseClient, string, ClickHouseParameterCollection?, Func{DbDataReader, Task{T}}, CancellationToken, string?)"/> with this store's clients.</summary>
+    internal Task<T> ReadAsync<T>(
+        string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null) =>
+        ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId);
 
     private static async Task KillAsync(ClickHouseClient client, string queryId)
     {
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var timeout = new CancellationTokenSource(KillTimeout);
             var parameters = new ClickHouseParameterCollection();
             parameters.AddParameter("id", queryId);
             // Outside any session: a session busy with the query would refuse the kill.

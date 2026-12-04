@@ -165,7 +165,7 @@ public static class MigrateCommand
             {
                 store = DuckDbEventStore.Open(dataPath);
             }
-            catch (DuckDBException)
+            catch (Exception e) when (e is DuckDBException or DataFolderInUseException)
             {
                 await error.WriteLineAsync("Can't open the embedded store; stop the server before --cutover.");
                 return 1;

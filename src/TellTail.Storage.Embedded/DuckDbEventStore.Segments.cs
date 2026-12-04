@@ -72,6 +72,9 @@ public sealed partial class DuckDbEventStore
 
     private readonly SemaphoreSlim _sealLock = new(1, 1);
 
+    /// <summary>For tests: holding it stops a retention pass partway (it deletes under this lock).</summary>
+    internal SemaphoreSlim SealLock => _sealLock;
+
     /// <summary>
     /// Moves every event currently in the hot table into a new Parquet segment
     /// (<c>segments/events/yyyy/MM/dd/seg-&lt;uuidv7&gt;.parquet</c>, zstd, sorted by service, timestamp)
@@ -131,7 +134,7 @@ public sealed partial class DuckDbEventStore
     }
 
     /// <summary>
-    /// Disk usage: exact hot row count and the segment catalog from one snapshot (a concurrent seal
+    /// Disk usage: exact hot row counts and the segment catalogs (events and spans) from one snapshot (a concurrent seal
     /// can't count rows twice or not at all), plus the current size of the hot database files.
     /// </summary>
     public async Task<StorageUsage> GetUsageAsync(CancellationToken cancellationToken = default)
@@ -139,17 +142,21 @@ public sealed partial class DuckDbEventStore
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        long hotRows;
+        long hotRows, hotSpanRows;
         await using (var count = connection.CreateCommand())
         {
-            count.CommandText = "SELECT count(*) FROM events";
-            hotRows = Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+            count.CommandText = $"SELECT (SELECT count(*) FROM {EventSignal.Table}), (SELECT count(*) FROM {SpanSignal.Table})";
+            await using var reader = await count.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            hotRows = reader.GetInt64(0);
+            hotSpanRows = reader.GetInt64(1);
         }
 
         var segments = await ReadSegmentsAsync(connection, EventSignal, id: null, cancellationToken);
+        var spanSegments = await ReadSegmentsAsync(connection, SpanSignal, id: null, cancellationToken);
         var hotFile = Path.Combine(_dataPath, FileName);
         var hotBytes = FileLength(hotFile) + FileLength(hotFile + ".wal");
-        return new StorageUsage(hotRows, hotBytes, segments);
+        return new StorageUsage(hotRows, hotBytes, segments, hotSpanRows, spanSegments);
     }
 
     private static long FileLength(string path)
