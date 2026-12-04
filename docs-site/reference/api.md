@@ -130,6 +130,16 @@ See [Pinned events](/features/pinned-events).
 | `POST` | `/api/pins` | Editor | Pin a stored event: `{ eventId, note? }` (note up to 2000 characters) → `201` with the pin; `404` if the event isn't stored, `409` if already pinned |
 | `DELETE` | `/api/pins/{eventId}` | Editor | Unpin, deleting the copy |
 
+## Query history
+
+The signed-in user's recently run queries; see [Recent queries](/query/#recent-queries). While sign-in is off, one history is shared. `kind` is `events` (a filter), `aggregates` (a `select` query) or `traces` (a span filter).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/query-history` | Viewer | Your queries, most recently run first → `[{ kind, query, ranAt }]`; `?kind=` (repeatable) narrows them |
+| `POST` | `/api/query-history` | Viewer | Record a run: `{ kind, query }` → the entry. A query run again moves to the top; each kind keeps the 50 most recent. `400` unless the query is valid TQL of that kind |
+| `DELETE` | `/api/query-history` | Viewer | Clear your history; `?kind=` (repeatable) clears only those kinds → `204` |
+
 ## Dashboards
 
 | Method | Path | Access | Description |

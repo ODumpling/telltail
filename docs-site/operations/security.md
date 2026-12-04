@@ -87,6 +87,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`
 - Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)
+- Query history: `query_history.clear` (how many queries and of which kinds; not the queries). Running a query and recording it in your history aren't audited.
 - Storage migration: `storage.migration_test`, `storage.migration_start`, `storage.migration_pause`, `storage.migration_resume`, `storage.cutover`
 
 Admins browse it under **Settings › Audit log**, filtering by action, actor, target, outcome and time, or via `GET /api/audit`. Entries are kept 365 days by default ([Retention](/operations/retention)).

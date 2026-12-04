@@ -20,6 +20,15 @@ A query that starts with `select` is an [aggregate query](/query/reference#aggre
 select count(*) group by time(5m), @Level
 ```
 
+### Recent queries
+
+Each query you run is kept in your query history, so you don't have to type it again. Open the clock button in the query box to pick a recent query and run it, or press <kbd>↑</kbd> and <kbd>↓</kbd> in the query box to step through them (Enter runs the one shown). **Clear history** at the bottom of the list deletes them.
+
+- History is per user and follows you across browsers. While sign-in is off, everyone shares one history.
+- The Events page recalls event filters and aggregate queries; the Traces page recalls trace filters. Each kind keeps your 50 most recent queries.
+- Only queries you run from the query box are kept (not ones built with include/exclude), and only ones that parse; running one again moves it to the top. A query recorded through the API with a line break isn't offered, since the one-line box can't show it as it is.
+- Deleting a user deletes their history. The shared history from while sign-in was off stays in the metadata database after sign-in is turned on; nobody sees it then.
+
 ## Time range
 
 The range picker offers relative ranges (last 5 minutes to last 30 days) and an absolute from/to range. With no range selected, the search covers all time. In the URL: `?range=1h`, or `?from=...&to=...` as ISO timestamps.

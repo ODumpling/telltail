@@ -580,6 +580,37 @@ namespace TellTail.Data.Migrations.Postgres
                     b.ToTable("PinnedEvents");
                 });
 
+            modelBuilder.Entity("TellTail.Data.QueryHistory.QueryHistoryEntry", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Query")
+                        .IsRequired()
+                        .HasMaxLength(4096)
+                        .HasColumnType("character varying(4096)");
+
+                    b.Property<DateTimeOffset>("RanAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("UserId")
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "Kind", "Id");
+
+                    b.ToTable("QueryHistory", (string)null);
+                });
+
             modelBuilder.Entity("TellTail.Data.Redaction.RedactionSettings", b =>
                 {
                     b.Property<int>("Id")
@@ -840,6 +871,14 @@ namespace TellTail.Data.Migrations.Postgres
                         });
 
                     b.Navigation("Panels");
+                });
+
+            modelBuilder.Entity("TellTail.Data.QueryHistory.QueryHistoryEntry", b =>
+                {
+                    b.HasOne("TellTail.Data.Users.TellTailUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade);
                 });
 
             modelBuilder.Entity("TellTail.Data.Alerts.AlertRule", b =>

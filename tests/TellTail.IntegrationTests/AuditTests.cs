@@ -24,8 +24,8 @@ public sealed class AuditTests : IAsyncDisposable
     private const string ClientIp = "203.0.113.7";
     private const string UserAgent = "audit-test/1.0";
 
-    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest and read-only queries.</summary>
-    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "OtlpLogs", "OtlpTraces", "RunQuery"];
+    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries and recording a run query in the caller's own history.</summary>
+    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "OtlpLogs", "OtlpTraces", "RunQuery", "RecordQuery"];
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -131,6 +131,11 @@ public sealed class AuditTests : IAsyncDisposable
                 return await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "evidence" }, Ct);
             }),
             ("UnpinEvent", AuditActions.EventUnpin, () => admin.DeleteAsync($"/api/pins/{eventId}", Ct)),
+            ("ClearQueryHistory", AuditActions.QueryHistoryClear, async () =>
+            {
+                (await admin.PostAsJsonAsync("/api/query-history", new { kind = "events", query = "'secret-ish search'" }, Ct)).EnsureSuccessStatusCode();
+                return await admin.DeleteAsync("/api/query-history?kind=events", Ct);
+            }),
             ("DeleteAlertChannel", AuditActions.ChannelDelete, () => admin.DeleteAsync($"/api/alerts/channels/{channelId}", Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
@@ -158,12 +163,13 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter" });
         Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, Details: null } && e.TargetName!.StartsWith("Information event at ", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e is { Action: AuditActions.QueryHistoryClear, TargetType: AuditTargets.User, Details: "1 query (events)" } && e.TargetId == adminUser.Id);
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

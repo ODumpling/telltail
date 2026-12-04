@@ -1,10 +1,20 @@
 import { useEffect, useRef } from 'react'
-import { autocompletion, closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete'
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
+import { autocompletion, closeBrackets, closeBracketsKeymap, completionStatus } from '@codemirror/autocomplete'
+import { defaultKeymap, history as undoHistory, historyKeymap } from '@codemirror/commands'
 import { syntaxHighlighting } from '@codemirror/language'
-import { EditorState, StateEffect, StateField, type ChangeSpec } from '@codemirror/state'
+import { Annotation, EditorState, StateEffect, StateField, type ChangeSpec } from '@codemirror/state'
 import { Decoration, EditorView, keymap, placeholder as placeholderText, type DecorationSet } from '@codemirror/view'
 import { useQuery } from '@tanstack/react-query'
+import { History } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { propertiesQuery } from '@/lib/api'
 import { builtIns, spanBuiltIns, tqlCompletions, tqlHighlightStyle, tqlLanguage } from '@/lib/tql'
 
@@ -46,6 +56,21 @@ const singleLine = EditorState.transactionFilter.of((tr) => {
   return { changes, selection: tr.selection, scrollIntoView: tr.scrollIntoView }
 })
 
+/** Marks text put in by recalling a recent query, so it doesn't count as an edit. */
+const recalled = Annotation.define<boolean>()
+
+/**
+ * Recent queries the editor can recall (newest first), and how to forget them (`clearDisabled` while runs are saved).
+ * `hasStored`: there are stored queries to clear even if none can be recalled.
+ */
+export type QueryHistory = { queries: readonly string[]; onClear: () => void; clearDisabled?: boolean; hasStored?: boolean }
+
+/**
+ * When, and on which page, a query was last run from the recent-queries menu. Running one usually remounts the query box
+ * (pages key it by filter), so the new editor on that page takes the focus the menu would have returned to its button.
+ */
+let ranFromMenu = { at: 0, path: '' }
+
 const theme = EditorView.theme({
   '&': { backgroundColor: 'transparent', minWidth: '0', flex: '1' },
   '&.cm-focused': { outline: 'none' },
@@ -66,6 +91,9 @@ const theme = EditorView.theme({
  * Single-line TQL editor: highlighting, autocomplete of built-ins, property names and common values (from
  * `GET /api/properties`), Enter runs `onSubmit`, and `error` is underlined in place. Uncontrolled: `value` is the
  * initial text (remount with a `key` to reset it); edits are reported through `onChange`.
+ *
+ * With `history`, ↑ and ↓ step through the recent queries (back to what was typed), and a menu lists them to run one
+ * or clear them.
  */
 export function QueryEditor({
   value,
@@ -76,6 +104,7 @@ export function QueryEditor({
   placeholder,
   describedBy,
   target = 'events',
+  history,
 }: {
   value: string
   onChange: (text: string) => void
@@ -86,19 +115,68 @@ export function QueryEditor({
   describedBy?: string
   /** `spans`: span built-ins, no event property catalog (it samples events). */
   target?: 'events' | 'spans'
+  history?: QueryHistory
 }) {
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
   const { data: eventCatalog } = useQuery({ ...propertiesQuery, enabled: target === 'events' })
   const catalog = target === 'events' ? eventCatalog : undefined
   // Read by the long-lived editor extensions, so they always see the latest values.
-  const latest = useRef({ catalog, onChange, onSubmit })
+  const latest = useRef({ catalog, onChange, onSubmit, history })
   useEffect(() => {
-    latest.current = { catalog, onChange, onSubmit }
+    latest.current = { catalog, onChange, onSubmit, history }
   })
+  // Which recent query ↑/↓ shows (-1: the typed text, kept in `draft`). Any edit starts over from the typed text.
+  const recall = useRef({ index: -1, draft: '' })
+  // A run elsewhere (Apply, the menu) reorders the recent queries: keep ↑/↓ at the query shown, in its new place.
+  const recentKey = history?.queries.join('\n')
+  useEffect(() => {
+    const state = recall.current
+    if (state.index === -1 || !view.current) return
+    const queries = (latest.current.history?.queries ?? []).filter((query) => query !== state.draft.trim())
+    const shown = queries.indexOf(view.current.state.doc.toString())
+    if (shown !== -1) state.index = shown
+  }, [recentKey])
+  // Shows a query picked from the menu and runs it.
+  const runRecent = useRef<(query: string) => void>(() => undefined)
 
   // Created once per mount; `value` only seeds it (see above).
   useEffect(() => {
+    /** Shows `text` (line breaks as spaces, as when seeded) with the cursor at the end; returns what is shown. */
+    const replace = (editor: EditorView, text: string, annotation = true) => {
+      const line = text.replace(/[\r\n]/g, ' ')
+      editor.dispatch({
+        changes: { from: 0, to: editor.state.doc.length, insert: line },
+        selection: { anchor: line.length },
+        scrollIntoView: true,
+        ...(annotation && { annotations: recalled.of(true) }),
+      })
+      return line
+    }
+
+    /** ↑ (`older`) or ↓: the next recent query, other than the typed text; false leaves the key alone. */
+    const step = (editor: EditorView, older: boolean) => {
+      // Suggestions showing (even in the moment the completion keymap still ignores keys): the arrows aren't for history.
+      if (completionStatus(editor.state) !== null) return false
+      const state = recall.current
+      const draft = state.index === -1 ? editor.state.doc.toString() : state.draft
+      // Recent queries are stored trimmed.
+      const queries = (latest.current.history?.queries ?? []).filter((query) => query !== draft.trim())
+      if (older) {
+        if (queries.length === 0) return false
+        if (state.index + 1 >= queries.length) return true
+        state.draft = draft
+        state.index += 1
+        replace(editor, queries[state.index])
+        return true
+      }
+      if (state.index === -1) return false
+      // The list may have shrunk meanwhile (cleared, or refreshed after a run elsewhere).
+      state.index = Math.min(state.index, queries.length) - 1
+      replace(editor, state.index === -1 ? state.draft : queries[state.index])
+      return true
+    }
+
     const editor = new EditorView({
       parent: host.current!,
       state: EditorState.create({
@@ -106,7 +184,7 @@ export function QueryEditor({
         doc: value.replace(/[\r\n]/g, ' '),
         extensions: [
           singleLine,
-          history(),
+          undoHistory(),
           closeBrackets(),
           tqlLanguage,
           syntaxHighlighting(tqlHighlightStyle),
@@ -115,7 +193,18 @@ export function QueryEditor({
           autocompletion({ override: [tqlCompletions(() => latest.current.catalog, target === 'spans' ? spanBuiltIns : builtIns)], icons: false, selectOnOpen: false }),
           keymap.of([
             ...closeBracketsKeymap,
-            { key: 'Enter', run: (v) => (latest.current.onSubmit(v.state.doc.toString()), true) },
+            {
+              key: 'Enter',
+              run: (v) => {
+                // The run reorders the recent queries: ↑ starts over from the newest.
+                recall.current.index = -1
+                latest.current.onSubmit(v.state.doc.toString())
+                return true
+              },
+            },
+            // The completion keymap runs first, so ↑/↓ pick suggestions while that list is open.
+            { key: 'ArrowUp', run: (v) => step(v, true) },
+            { key: 'ArrowDown', run: (v) => step(v, false) },
             ...historyKeymap,
             ...defaultKeymap,
           ]),
@@ -130,12 +219,23 @@ export function QueryEditor({
             autocorrect: 'off',
           }),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) latest.current.onChange(update.state.doc.toString())
+            if (!update.docChanged) return
+            if (!update.transactions.some((tr) => tr.annotation(recalled))) recall.current.index = -1
+            latest.current.onChange(update.state.doc.toString())
           }),
         ],
       }),
     })
     view.current = editor
+    if (Date.now() - ranFromMenu.at < 1000 && ranFromMenu.path === window.location.pathname) {
+      ranFromMenu = { at: 0, path: '' }
+      editor.focus()
+    }
+    runRecent.current = (query: string) => {
+      ranFromMenu = { at: Date.now(), path: window.location.pathname }
+      recall.current.index = -1
+      latest.current.onSubmit(replace(editor, query, false))
+    }
     return () => {
       editor.destroy()
       view.current = null
@@ -158,9 +258,66 @@ export function QueryEditor({
 
   return (
     <div
-      ref={host}
       data-invalid={error ? true : undefined}
       className="flex h-9 min-w-0 flex-1 items-center rounded-md border border-input bg-transparent text-base shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 data-invalid:border-destructive data-invalid:ring-destructive/20 md:text-sm dark:bg-input/30 dark:data-invalid:ring-destructive/40"
-    />
+    >
+      <div ref={host} className="flex h-full min-w-0 flex-1 items-center" />
+      {history && <RecentQueries history={history} onRun={(query) => runRecent.current(query)} onClose={() => view.current?.focus()} />}
+    </div>
+  )
+}
+
+/** The recent-queries menu at the end of the query box: pick one to run it, or clear them. */
+function RecentQueries({ history, onRun, onClose }: { history: QueryHistory; onRun: (query: string) => void; onClose: () => void }) {
+  // Whether the menu closed by running a query (focus then goes to the query box), not by Escape or a click outside.
+  const ran = useRef(false)
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button type="button" variant="ghost" size="icon-sm" className="mr-0.5 size-7 text-muted-foreground" aria-label="Recent queries" title="Recent queries">
+          <History aria-hidden />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="end"
+        className="w-[min(36rem,calc(100vw-2rem))]"
+        // After running a query, back to the query box rather than the button, so ↑/↓ and Enter work straight away.
+        onCloseAutoFocus={(event) => {
+          if (!ran.current) return
+          ran.current = false
+          event.preventDefault()
+          onClose()
+        }}
+      >
+        <DropdownMenuLabel className="flex items-baseline justify-between gap-4">
+          Recent queries
+          <span className="text-xs font-normal text-muted-foreground">↑ ↓ in the query box</span>
+        </DropdownMenuLabel>
+        {history.queries.length === 0 ? (
+          <DropdownMenuItem disabled>{history.hasStored ? 'No recent queries to show.' : 'Queries you run appear here.'}</DropdownMenuItem>
+        ) : (
+          history.queries.map((query) => (
+            <DropdownMenuItem
+              key={query}
+              title={query}
+              onSelect={() => {
+                ran.current = true
+                onRun(query)
+              }}
+            >
+              <span className="truncate font-mono text-xs">{query}</span>
+            </DropdownMenuItem>
+          ))
+        )}
+        {(history.queries.length > 0 || history.hasStored) && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={history.onClear} disabled={history.clearDisabled}>
+              Clear history
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

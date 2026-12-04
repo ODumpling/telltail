@@ -28,6 +28,7 @@ import { saveFile, type ExportOption } from '@/lib/export'
 import { liveRowCap, mergeNewestFirst, useLiveEvents, type LiveStatus } from '@/lib/live-tail'
 import { firstLine, formatTimestamp } from '@/lib/format'
 import { appendFilter } from '@/lib/property-filter'
+import { eventHistoryKinds, traceHistoryKinds, useQueryHistory, useRecordQuery } from '@/lib/query-history'
 import { formatSignalIds, selectSignals, signalIds, toggleSignalId } from '@/lib/signals'
 import { resolveTimeRange, type TimeRange } from '@/lib/time-range'
 
@@ -111,6 +112,7 @@ export function EventsPage() {
     if (!aggregate) void queryClient.resetQueries({ queryKey: ['histogram'] })
   }
 
+  const recordQuery = useRecordQuery()
   const applyFilter = (next: string) => {
     if (next.trim() === filter.trim()) reload()
     else void navigate({ search: (prev) => ({ ...prev, filter: next.trim() ? next : undefined }) })
@@ -237,7 +239,16 @@ export function EventsPage() {
         </div>
       </div>
       {/* Keyed so the draft resets when the applied filter changes, e.g. on back/forward. */}
-      <FilterForm key={filter} filter={filter} error={filterError} onApply={applyFilter} />
+      <FilterForm
+        key={filter}
+        filter={filter}
+        error={filterError}
+        // Only queries run from the query box are recalled, not ones built by include/exclude clicks.
+        onApply={(next) => {
+          recordQuery(isAggregateQuery(next) ? 'aggregates' : 'events', next)
+          applyFilter(next)
+        }}
+      />
       {/* Over the bounds the list's first page used; live mode adds rows past them, so it hides. */}
       {!aggregate && !live && data && data.pages[0].events.length > 0 && (
         <EventHistogram
@@ -370,6 +381,7 @@ export function FilterForm({
 }) {
   const [draft, setDraft] = useState(filter)
   const errorId = useId()
+  const history = useQueryHistory(target === 'spans' ? traceHistoryKinds : eventHistoryKinds)
 
   return (
     <form
@@ -390,10 +402,16 @@ export function FilterForm({
           onSubmit={onApply}
           error={error}
           describedBy={error ? errorId : undefined}
+          history={history}
         />
         <Button type="submit">Apply</Button>
       </div>
       {error && <FilterErrorMessage id={errorId} filter={filter} error={error} />}
+      {history.clearFailed && (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t clear your recent queries. Try again.
+        </p>
+      )}
     </form>
   )
 }

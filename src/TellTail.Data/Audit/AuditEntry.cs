@@ -96,6 +96,7 @@ public static class AuditActions
     public const string SignalDelete = "signal.delete";
     public const string EventPin = "event.pin";
     public const string EventUnpin = "event.unpin";
+    public const string QueryHistoryClear = "query_history.clear";
     public const string ChannelCreate = "channel.create";
     public const string ChannelUpdate = "channel.update";
     public const string ChannelDelete = "channel.delete";
