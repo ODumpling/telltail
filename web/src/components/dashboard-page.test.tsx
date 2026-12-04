@@ -9,8 +9,10 @@ import type { AggregateResult, Dashboard, Role } from '@/lib/api'
 const plots = vi.hoisted(() => [] as unknown[])
 vi.mock('uplot', () => ({
   default: class {
-    constructor(options: unknown) {
+    constructor(options: unknown, _data: unknown, element: HTMLElement) {
       plots.push(options)
+      // uPlot's legend markup: a click on a series row toggles it.
+      element.insertAdjacentHTML('beforeend', '<table class="u-legend"><tr class="u-series"><th><div class="u-marker"></div><div class="u-label">count</div></th></tr></table>')
     }
     setSize() {}
     destroy() {}
@@ -184,6 +186,19 @@ describe('Dashboard', () => {
       { target: chart, coords: { clientX: 120, clientY: 10 } },
       { keys: '[/MouseLeft]', target: chart, coords: { clientX: 120, clientY: 10 } },
     ])
+
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(router.state.location.pathname).toBe('/dashboards/7')
+  })
+
+  it('stays put after a click on the chart legend, which toggles a series', async () => {
+    const actor = userEvent.setup()
+    stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard()) })
+
+    const { router } = renderApp('/dashboards/7')
+    const chart = await screen.findByRole('img', { name: 'Chart: Errors over time' })
+    await waitFor(() => expect(within(chart).getByText('count')).toBeInTheDocument())
+    await actor.click(within(chart).getByText('count'))
 
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(router.state.location.pathname).toBe('/dashboards/7')

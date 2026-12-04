@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
-import { bucketFor, extentBucket, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
+import { bucketCount, bucketFor, extentBucket, histogramExtent, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
 import { isRawJson, parseJson } from '@/lib/json'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
@@ -468,16 +468,16 @@ export const eventHistogramQuery = ({
       }
       let bucket = bucketFor(start, end)
       let result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
-      let histogram = toHistogram(result, bucket.ms, start, end)
-      // Data outside the expected range (e.g. events dated after now) widened the bars past the maximum: once more,
-      // sized to everything drawn.
-      // Over ~120 years even the widest bar can't fit; the same query again wouldn't help.
-      const wider = histogram.times.length > maxBuckets ? bucketFor(histogram.times[0], histogram.times[histogram.times.length - 1] + bucket.ms) : bucket
+      // Data outside the expected range (e.g. events dated after now) would draw more than the maximum bars: once more,
+      // sized to all of it, before drawing any. Over ~120 years even the widest bar can't fit; the same query again
+      // wouldn't help.
+      const [low, high] = histogramExtent(result, bucket.ms, start, end)
+      const wider = bucketCount(bucket.ms, low, high) > maxBuckets ? bucketFor(low, high) : bucket
       if (wider.tql !== bucket.tql) {
         bucket = wider
         result = await runAggregate(histogramQuery(filter, bucket.tql), { from, to }, signals.ids)
-        histogram = toHistogram(result, bucket.ms, start, end)
       }
+      const histogram = toHistogram(result, bucket.ms, start, end)
       return { ...histogram, bucket: bucket.tql, truncated: result.truncated }
     },
     staleTime: Infinity,

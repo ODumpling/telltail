@@ -229,6 +229,22 @@ describe('Event histogram', () => {
     ])
   })
 
+  it('sizes the bars to far-off data before drawing any (an event dated decades ahead)', async () => {
+    // A minute's 1s bars, drawn out to 2076, would be over a billion of them.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-03T10:30:00Z'))
+    const { queries } = stubApi(({ query }) =>
+      query.includes('time(1s)')
+        ? Response.json(counts([['2026-12-03T10:00:30Z', 'Debug', 2], ['2076-01-01T00:00:00Z', 'Debug', 1]]))
+        : Response.json(counts([['2026-01-01T00:00:00Z', 'Debug', 2], ['2076-01-01T00:00:00Z', 'Debug', 1]])),
+    )
+
+    renderApp('/events?from=2026-12-03T10%3A00%3A00.000Z&to=2026-12-03T10%3A01%3A00.000Z')
+
+    expect(await screen.findByText(/3 events, 180d per bar/, {}, { timeout: 5000 })).toBeInTheDocument()
+    expect(queries.map((q) => q.query)).toEqual(['select count(*) group by time(1s), @Level', 'select count(*) group by time(180d), @Level'])
+  })
+
   it('says so instead of showing a partial count when the server cut the rows short', async () => {
     stubApi(({ from }) => Response.json({ ...counts([[from, 'Information', 2]]), truncated: true }))
 

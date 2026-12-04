@@ -176,8 +176,8 @@ function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: 
   function openEvents(event: MouseEvent) {
     const start = down.current
     if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return
-    // Not when selecting text to copy, or clicking something interactive of its own.
-    if (window.getSelection()?.type === 'Range' || (event.target as Element).closest('a, button, input, select, textarea')) return
+    // Not when selecting text to copy, or clicking something interactive of its own (the chart legend toggles a series).
+    if (window.getSelection()?.type === 'Range' || (event.target as Element).closest('a, button, input, select, textarea, .u-legend')) return
     if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
     else void navigate(events)
   }
