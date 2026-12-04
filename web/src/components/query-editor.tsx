@@ -269,6 +269,8 @@ export function QueryEditor({
 
 /** The recent-queries menu at the end of the query box: pick one to run it, or clear them. */
 function RecentQueries({ history, onRun, onClose }: { history: QueryHistory; onRun: (query: string) => void; onClose: () => void }) {
+  // Whether the menu closed by running a query (focus then goes to the query box), not by Escape or a click outside.
+  const ran = useRef(false)
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -279,8 +281,10 @@ function RecentQueries({ history, onRun, onClose }: { history: QueryHistory; onR
       <DropdownMenuContent
         align="end"
         className="w-[min(36rem,calc(100vw-2rem))]"
-        // Back to the query box rather than the button, so ↑/↓ and Enter work straight away.
+        // After running a query, back to the query box rather than the button, so ↑/↓ and Enter work straight away.
         onCloseAutoFocus={(event) => {
+          if (!ran.current) return
+          ran.current = false
           event.preventDefault()
           onClose()
         }}
@@ -290,10 +294,17 @@ function RecentQueries({ history, onRun, onClose }: { history: QueryHistory; onR
           <span className="text-xs font-normal text-muted-foreground">↑ ↓ in the query box</span>
         </DropdownMenuLabel>
         {history.queries.length === 0 ? (
-          <DropdownMenuItem disabled>Queries you run appear here.</DropdownMenuItem>
+          <DropdownMenuItem disabled>{history.hasStored ? 'No recent queries to show.' : 'Queries you run appear here.'}</DropdownMenuItem>
         ) : (
           history.queries.map((query) => (
-            <DropdownMenuItem key={query} title={query} onSelect={() => onRun(query)}>
+            <DropdownMenuItem
+              key={query}
+              title={query}
+              onSelect={() => {
+                ran.current = true
+                onRun(query)
+              }}
+            >
               <span className="truncate font-mono text-xs">{query}</span>
             </DropdownMenuItem>
           ))

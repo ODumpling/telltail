@@ -35,12 +35,13 @@ public sealed class QueryHistoryService(MetadataDbContext db, TimeProvider time)
         db.QueryHistory.Add(entry);
         await db.SaveChangesAsync(cancellationToken);
 
+        // Once the run is stored, trimming runs to the end even if the client has left, so storage stays within the cap.
         // Keeps the newest row of the newest distinct queries: the earlier run of this query, and duplicates left by
         // concurrent runs, are dropped rather than counted, so they never push out a distinct query.
         var rows = await Of(userId, [kind])
             .OrderByDescending(q => q.Id)
             .Select(q => new { q.Id, q.Query })
-            .ToListAsync(cancellationToken);
+            .ToListAsync(CancellationToken.None);
         var kept = new HashSet<string>(StringComparer.Ordinal);
         var dropped = new List<long>();
         foreach (var row in rows)
@@ -53,7 +54,7 @@ public sealed class QueryHistoryService(MetadataDbContext db, TimeProvider time)
 
         if (dropped.Count > 0)
         {
-            await db.QueryHistory.Where(q => dropped.Contains(q.Id)).ExecuteDeleteAsync(cancellationToken);
+            await db.QueryHistory.Where(q => dropped.Contains(q.Id)).ExecuteDeleteAsync(CancellationToken.None);
         }
 
         db.Entry(entry).State = EntityState.Detached;

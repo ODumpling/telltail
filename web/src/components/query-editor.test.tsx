@@ -235,6 +235,16 @@ describe('QueryEditor', () => {
     expect(onClear).toHaveBeenCalled()
   })
 
+  it('returns focus to the menu button when the menu is dismissed', async () => {
+    renderEditor({ history: { queries: ['a = 1'], onClear: vi.fn<() => void>() } })
+    const user = userEvent.setup()
+
+    await user.click(screen.getByRole('button', { name: 'Recent queries' }))
+    await user.keyboard('{Escape}')
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Recent queries' })).toHaveFocus())
+  })
+
   it('can’t clear while runs are still being saved', async () => {
     renderEditor({ history: { queries: ['a = 1'], onClear: vi.fn<() => void>(), clearDisabled: true } })
 
@@ -261,7 +271,7 @@ describe('QueryEditor', () => {
     const user = userEvent.setup()
 
     await user.click(screen.getByRole('button', { name: 'Recent queries' }))
-    expect(screen.getByText('Queries you run appear here.')).toBeInTheDocument()
+    expect(screen.getByText('No recent queries to show.')).toBeInTheDocument()
     await user.click(screen.getByRole('menuitem', { name: 'Clear history' }))
 
     expect(onClear).toHaveBeenCalled()
