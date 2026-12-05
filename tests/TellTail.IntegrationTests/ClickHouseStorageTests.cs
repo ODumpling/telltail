@@ -173,7 +173,7 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
-    public async Task Retention_keeps_rows_from_1970_to_2149_under_the_longest_and_a_short_limit()
+    public async Task Retention_keeps_every_row_under_the_longest_limit_and_rows_after_2106_under_a_short_one()
     {
         var server = fixture.Server(out var database);
         var store = server.Services.GetRequiredService<ClickHouseEventStore>();
