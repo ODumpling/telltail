@@ -11,7 +11,7 @@ select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by ti
 Bytes / 1024 > 10 and Retries > MaxRetries
 ```
 
-Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) and [function](#functions) names are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct`, `having`, `order`, `asc`, `desc`, `limit` and the aggregate names) and [function](#functions) names are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
 
 ## Properties
 
@@ -305,7 +305,7 @@ The first query is every `Fatal` event plus `api`'s `Error` events, because `and
 ## Aggregate queries
 
 ```text
-select <aggregate>, ... [where <filter>] [group by <key>, ...]
+select <aggregate>, ... [where <filter>] [group by <key>, ...] [having <condition>] [order by <key> [asc|desc], ...] [limit <n>]
 ```
 
 ### Aggregates
@@ -320,10 +320,14 @@ select <aggregate>, ... [where <filter>] [group by <key>, ...]
 | `min(p)` | Smallest numeric value of `p` |
 | `max(p)` | Largest numeric value of `p` |
 | `percentile(p, n)` | The n-th percentile (0 to 100) of numeric values of `p`, interpolated between values |
+| `first(p)` | `p` in the earliest event (by `@Timestamp`) where it is present and not null |
+| `last(p)` | `p` in the latest event (by `@Timestamp`) where it is present and not null |
 
 `count` takes any property, built-ins included. `sum`, `avg`, `min`, `max` and `percentile` take an attribute (not a built-in) and only see its numeric values (strings and other types are skipped); they are null when there are none.
 
-Every aggregate also takes an [expression](#arithmetic): numeric aggregates a number expression, `count` and `count(distinct ...)` a number or text one. Events where it is null are skipped, and so, for counts, are infinite ones. To aggregate a condition, make it a number: `sum(if Status >= 500 then 1 else 0)`.
+`first` and `last` take a property (not `@Timestamp` or `@Id`) or a number or text expression, and return its value as it is, of any type, like a [group by](#group-by) key: `last(@Message)` is text, `last(Status)` an attribute's JSON value, `last(Bytes / 1024)` a number. Events at the same time are ordered by `@Id`, as in the event list. They are null when no event has a value.
+
+Every aggregate also takes an [expression](#arithmetic): numeric aggregates a number expression, `count`, `count(distinct ...)`, `first` and `last` a number or text one. Events where it is null are skipped, and so, for counts, are infinite ones. To aggregate a condition, make it a number: `sum(if Status >= 500 then 1 else 0)`.
 
 ```tql
 select sum(Bytes / 1024), avg(Elapsed - QueueTime) group by @Service
@@ -345,11 +349,40 @@ An ordinary [filter](#comparisons) that selects the events to aggregate. Without
 
 Equal numbers form one group, `count(distinct ...)` counts them once, and their key is the same on every storage backend: `1`, `1.0` and `1e0` are all `1`. An integer in the 64-bit range keeps all its digits (`9007199254740993` and `9007199254740992` are two groups). Any other number, a larger integer included, is keyed by its 64-bit floating-point value (`1.50` is `1.5`, `1e300` is `1E+300`). A number and a string are different keys (`1` and `'1'`).
 
-`@Timestamp` (use `time()`) and `@Id` can't be grouped by. Without `group by`, the result is exactly one row.
+`@Timestamp` (use `time()`) and `@Id` can't be grouped by. Without `group by`, the result is exactly one row (or none, if `having` rules it out).
+
+### having
+
+A condition on each group's aggregates: groups for which it isn't true are left out. It compares aggregates, with [arithmetic](#arithmetic), `if` and [functions](#functions), and joins comparisons with `and`, `or` and `not`. The aggregates needn't be selected. Conditions on events, such as `@Level = 'Error'`, go in `where`. `first()` and `last()` can be used only when their argument is a number (a number expression such as `last(Bytes / 1024)`, or `@EventType`): an attribute's value needn't be a number, and text never is.
+
+```tql
+select count(*) group by @Service having count(*) > 100
+select avg(Elapsed) group by `http.route` having max(Elapsed) > 1000 and count(*) >= 10
+select count(*) group by @Service having sum(if @Level = 'Error' then 1 else 0) / count(*) > 0.05
+```
+
+### order by
+
+Sorts the rows, by one key or more (up to the [limit](#limits)), each `asc` (the default) or `desc`. A key is:
+
+- a `group by` key, written as in `group by` (`@Service`, `time(5m)`, `Bytes / 1024`);
+- an aggregate, selected or not (`count(*)`, `percentile(Elapsed, 95)`), or a number expression of aggregates (`sum(Bytes) / count(*)`). `first()` and `last()` of a number like any aggregate; of an attribute or text, only on their own, and only when selected. A key that is text or `true`/`false` (`if count(*) > 1 then 'a' else 'b'`) is refused.
+
+Nulls come last either way, with infinite aggregates (such as an overflowing `sum`), which show as null. Attribute values (JSON) sort numbers by value first, then the rest by their JSON text. Rows that tie on every key keep the default order (see [Results](#results)).
+
+### limit
+
+The most rows to return, from 1 to 10000: with `order by`, `limit 10` is the top 10. Unlike the request's own row cap, a `limit` doesn't mark the result `truncated`.
+
+```tql
+select avg(Elapsed), count(*) group by `http.route` order by avg(Elapsed) desc limit 10
+select count(*) group by @Service, @Level order by @Service, count(*) desc
+select last(@Message), count(*) where @Level = 'Error' group by @Service order by count(*) desc limit 5
+```
 
 ### Results
 
-One column per group key (in order), then one per aggregate (in order), named by their TQL text (`time(5m)`, `@Service`, `count(*)`, `percentile(Elapsed, 95)`). Expressions are named in a canonical form with conditions in parentheses: `select sum(Bytes/1024)` gives `sum(Bytes / 1024)`, and `if @Level = 'Error' then 1 else 0` gives `if (@Level = 'Error') then 1 else 0`. A name may not appear twice. Column types:
+One column per group key (in order), then one per aggregate (in order; `having` and `order by` add none), named by their TQL text (`time(5m)`, `@Service`, `count(*)`, `percentile(Elapsed, 95)`). Expressions are named in a canonical form with conditions in parentheses: `select sum(Bytes/1024)` gives `sum(Bytes / 1024)`, and `if @Level = 'Error' then 1 else 0` gives `if (@Level = 'Error') then 1 else 0`. A name may not appear twice. Column types:
 
 | Type | Holds |
 | --- | --- |
@@ -358,7 +391,9 @@ One column per group key (in order), then one per aggregate (in order), named by
 | `number` | An aggregate, `@EventType` or a number expression; null when there is nothing to aggregate |
 | `json` | An attribute's JSON value; null when missing or null |
 
-Rows are ordered by time bucket (oldest first), then by the first aggregate (largest first), then by the other keys. Results are capped (see [limits](#limits)); `truncated` says when more rows matched.
+`first()` and `last()` columns take their argument's type (`string`, `number` or `json`); every other aggregate is a `number`.
+
+Without `order by`, rows are ordered by time bucket (oldest first), then by the first aggregate (largest first; a JSON one's numbers before its other values, as in [order by](#order-by)), then by the other keys; with it, this order breaks ties. Results are capped (see [limits](#limits)); `truncated` says when more rows matched than the cap (not the query's `limit`).
 
 ```tql
 select count(*) group by time(1h), @Level
@@ -368,7 +403,7 @@ select percentile(Elapsed, 99) group by time(5m), @Resource.service.version
 select count(*) group by if Status >= 500 then 'error' else 'ok'
 ```
 
-A word like `select`, `where`, `group`, `by` or `time` is only a keyword where the aggregate syntax expects it, so filters can still name attributes called `select` or `time` (and `select = 1` is a filter on an attribute named `select`).
+A word like `select`, `where`, `group`, `by`, `time`, `having`, `order` or `limit` is only a keyword where the aggregate syntax expects it, so filters can still name attributes called `select` or `time` (and `select = 1` is a filter on an attribute named `select`). The aggregate names (`count(`, `sum(`, ...) are aggregates wherever a call is written; to name such an attribute, quote it: `` `count` ``.
 
 ## Limits
 
@@ -379,13 +414,15 @@ A word like `select`, `where`, `group`, `by` or `time` is only a keyword where t
 | Nesting of arithmetic, `if` and functions (`a + b + c` is two levels) | 64 levels |
 | Aggregates in one `select` | 16 |
 | `group by` keys | 8 |
+| `order by` keys | 8 |
+| `limit` | 1 to 10000 |
 | `time()` bucket width | 1s to 366d |
 | `now()` offset | 36525 days either way |
 | Values in one `in [...]` list | 256 |
 | `[?]` and `[*]` in one property path | 4 |
 | `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
-| Aggregate rows (`POST /api/query` `limit`) | default 1000, max 10000 |
+| Aggregate rows (`POST /api/query` `limit`) | default the query's `limit`, else 1000; max 10000 |
 | Traces per list (`GET /api/traces` `limit`) | default 100, max 1000 |
 | Spans per trace | 10000 |
 

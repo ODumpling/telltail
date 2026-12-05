@@ -58,6 +58,11 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Double(string expression) => $"CAST({expression} AS DOUBLE)";
 
+    public string FirstValue(string value, string order, bool last) =>
+        $"{(last ? "arg_max" : "arg_min")}({value}, {order}) FILTER (WHERE {value} IS NOT NULL)";
+
+    public string JsonTextNumber(string text) => $"TRY_CAST({text} AS DOUBLE)";
+
     public string JsonInteger(string column, string path, IReadOnlyList<string> keys) =>
         $"CASE WHEN json_type({column}, {path}) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string({column}, {path}) AS HUGEINT) END";
 

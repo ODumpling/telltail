@@ -163,7 +163,7 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
 const conditionFunctions = new Set(['starts_with', 'ends_with'])
 /** The functions whose arguments are text (or, for typeof, an attribute): never @Timestamp or @Id. */
 const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'typeof'])
-const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time', ...valueFunctions.map(([name]) => name)])
+const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'first', 'last', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
 
@@ -212,6 +212,8 @@ type HighlightState = {
   prev: TokenType | null
   prevWord: string
   select: boolean
+  /** In a select's order by, where asc and desc are keywords. */
+  orderBy: boolean
   first: boolean
   infixNot: boolean
   /** The keywords open conditionals wait for, innermost last. */
@@ -221,7 +223,7 @@ type HighlightState = {
 /** Highlighting: keywords, contextual words (like, select ... where ... group by), functions, properties, values. */
 export const tqlLanguage = StreamLanguage.define<HighlightState>({
   name: 'tql',
-  startState: () => ({ prev: null, prevWord: '', select: false, first: true, infixNot: false, ifs: [] }),
+  startState: () => ({ prev: null, prevWord: '', select: false, orderBy: false, first: true, infixNot: false, ifs: [] }),
   copyState: (state) => ({ ...state, ifs: [...state.ifs] }),
   token(stream, state) {
     if (stream.eatSpace()) return null
@@ -249,8 +251,13 @@ export const tqlLanguage = StreamLanguage.define<HighlightState>({
       else if (word === 'select' && state.first && next !== undefined && /[\p{L}_@]/u.test(next) && !filterAfterSelect(text.slice(end))) {
         style = 'keyword'
         state.select = true
-      } else if (state.select && (word === 'where' || word === 'group') && isOperand(after)) style = 'keyword'
-      else if (state.select && word === 'by' && state.prevWord === 'group') style = 'keyword'
+      } else if (state.select && (word === 'where' || word === 'group' || word === 'having' || word === 'limit') && isOperand(after) && !state.prevWord) style = 'keyword'
+      else if (state.orderBy && word === 'limit' && (state.prevWord === 'asc' || state.prevWord === 'desc')) style = 'keyword'
+      else if (state.select && word === 'order' && isOperand(after) && !state.prevWord && /^\s*by(?![\p{L}\p{N}_.])/iu.test(text.slice(end))) style = 'keyword'
+      else if (state.select && word === 'by' && (state.prevWord === 'group' || state.prevWord === 'order')) {
+        style = 'keyword'
+        state.orderBy = state.prevWord === 'order'
+      } else if (state.orderBy && (word === 'asc' || word === 'desc') && isOperand(after) && !state.prevWord) style = 'keyword'
       else if (state.select && word === 'distinct' && after === 'open') style = 'keyword'
       else if (functions.has(word) && next === '(') style = 'function'
       else style = 'property'
@@ -312,7 +319,34 @@ export const spanStatuses = ['Unset', 'Ok', 'Error'] as const
 export const spanKinds = ['Unspecified', 'Internal', 'Server', 'Client', 'Producer', 'Consumer'] as const
 
 const comparison = new Set(['=', '!=', '<>', '<', '<=', '>', '>='])
-const aggregates = ['count(*)', 'count(', 'sum(', 'avg(', 'min(', 'max(', 'percentile(']
+const aggregates = ['count(*)', 'count(', 'sum(', 'avg(', 'min(', 'max(', 'percentile(', 'first(', 'last(']
+
+/**
+ * The select clause `text` ends in (the last clause keyword), if any. where, having and limit are clauses only after
+ * an operand: after a keyword or an operator they name an attribute (`where limit > 5`).
+ */
+function selectClause(text: string): 'where' | 'group by' | 'having' | 'order by' | 'limit' | undefined {
+  const tokens = tokenize(text)
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (tokens[i].type !== 'name') continue
+    const word = tokens[i].text.toLowerCase()
+    const prev = tokens[i - 1]
+    if (word === 'by' && prev?.type === 'name' && /^(group|order)$/i.test(prev.text)) return `${prev.text.toLowerCase()} by` as 'group by' | 'order by'
+    const afterOperand = !!prev && isOperand(prev.type) && !(prev.type === 'name' && /^(select|where|by|having|limit|then|else|if)$/i.test(prev.text))
+    if ((word === 'where' || word === 'having' || word === 'limit') && afterOperand) return word
+  }
+  return undefined
+}
+
+/** The clauses that may follow an operand in `clause`. */
+const nextClauses = {
+  none: ['where', 'group by', 'having', 'order by', 'limit'],
+  where: ['group by', 'having', 'order by', 'limit'],
+  'group by': ['having', 'order by', 'limit'],
+  having: ['order by', 'limit'],
+  'order by': ['asc', 'desc', 'limit'],
+  limit: [],
+} as const
 
 /**
  * Autocomplete: built-ins, attribute paths and resource keys (quoted where TQL needs it) where a property can go,
@@ -334,6 +368,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     const word = typing?.text ?? ''
     const select =
       tokens[0]?.text.toLowerCase() === 'select' && tokens.length > 1 && tokens[1].type !== 'operator' && !filterAfterSelect(text.slice(tokens[0].to))
+    const clause = select ? selectClause(text.slice(0, from)) : undefined
     const data = catalog()
 
     // property in [|  or  property not in ['a', |
@@ -369,25 +404,35 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
 
     // After an operand: operators and joins.
     const { keywords, pending } = conditionalKeywords(text, before)
-    if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by)$/i.test(prev.text)) && !keywords.has(before.length - 1)) {
-      const property = prev.type === 'name' || prev.type === 'builtin'
+    if (prev && isOperand(prev.type) && !(prev.type === 'name' && /^(not|select|where|by|having|limit)$/i.test(prev.text)) && !keywords.has(before.length - 1)) {
+      if (clause === 'limit') return null
+      // group by and order by keys are values (order by ones take asc or desc once), not conditions.
+      const keys = (clause === 'group by' || clause === 'order by') && !pending && !enclosingCall(before)
+      const property = (prev.type === 'name' || prev.type === 'builtin') && !keys
+      const ordered = /^(asc|desc)$/i.test(prev.text)
       const options: Completion[] = [
         ...(property ? [...textOperators, 'in', 'not in'].map((label) => ({ label, type: 'keyword' })) : []),
-        ...['and', 'or'].map((label) => ({ label, type: 'keyword' })),
+        ...(keys ? [] : ['and', 'or'].map((label) => ({ label, type: 'keyword' }))),
         ...(pending ? [{ label: pending, type: 'keyword' }] : []),
-        ...(select ? ['where', 'group by'].map((label) => ({ label, type: 'keyword' })) : []),
+        ...(select ? nextClauses[clause ?? 'none'].filter((label) => !(ordered && (label === 'asc' || label === 'desc'))).map((label) => ({ label, type: 'keyword' })) : []),
       ]
       return { from, to, options }
     }
+    if (clause === 'limit') return null
 
     // A property (or not/has/a function/aggregate) goes here.
     const quoted = word.includes('`')
     // The function whose argument starts here (after its '(' or a comma), if any.
     const call = prev?.type === 'open' || prev?.type === 'comma' ? enclosingCall(before) : undefined
-    const atAggregate = select && !call && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
+    // having and order by read aggregates (and order by the group keys).
+    const atAggregate =
+      select && !call && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !clause) || clause === 'having' || clause === 'order by')
+    // having tests aggregates only (outside an aggregate's argument): no properties, first() or last() (not always
+    // numbers); not where a condition starts.
+    const havingOnly = select && !call && clause === 'having'
     // An aggregate, a group by key or a function's argument is a value: no conditions, and no now() (it only compares
     // with @Timestamp). has() takes a property only.
-    const atGroupKey = select && !call && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
+    const atGroupKey = select && !call && (clause === 'group by' || clause === 'order by') && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
     // An if's then and else branches are values too.
     const atBranch = !!prev && /^(then|else)$/i.test(prev.text) && keywords.has(before.length - 1)
     // After a comparison or arithmetic operator (a = b, a + b): a value; now() only compared with @Timestamp.
@@ -420,15 +465,17 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     }
     // typeof() takes an attribute: built-ins and resource attributes have fixed types.
     const attributesOnly = call === 'typeof'
+    const havingCondition = havingOnly && !atOperand && !atBranch
     const options: Completion[] = [
-      ...names
+      ...(havingCondition ? [{ label: 'not', type: 'keyword' }] : []),
+      ...(havingOnly ? [] : names)
         .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
         .map((name) => ({ label: `@${name}`, type: 'constant' })),
-      ...(data?.attributes ?? []).flatMap(({ path, values }) => {
+      ...(havingOnly ? [] : (data?.attributes ?? [])).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
       }),
-      ...(attributesOnly ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
+      ...(attributesOnly || havingOnly ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
         const apply = propertyName({ resource: key })
         return apply ? [{ label: quoted ? apply : `@Resource.${key}`, apply, type: 'property', detail: sample(values) }] : []
       }),
@@ -442,7 +489,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
         .filter(([label]) => values && (conditions || (label === 'now' ? nowHere : !conditionFunctions.has(label))))
         .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
-      ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
+      ...(atAggregate ? aggregates.filter((label) => !havingOnly || (label !== 'first(' && label !== 'last(')).map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
     ]
     return { from, to, options }

@@ -28,7 +28,7 @@ An alert rule turns a query into one number, compares it with a threshold on a s
 
 | Field | Meaning |
 | --- | --- |
-| Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one aggregate and no `group by` |
+| Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one number aggregate (not `first` or `last`) and no `group by`, `having`, `order by` or `limit` |
 | Condition | `>`, `>=`, `<` or `<=` a threshold |
 | Window | How far back each evaluation looks: 10s to 30d |
 | Interval | How often the rule is evaluated: 10s to 1d |

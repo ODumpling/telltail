@@ -92,6 +92,16 @@ describe('QueryEditor', () => {
     expect(text('.tql-keyword')).toEqual(['select', 'where', 'in', 'and', 'like', 'group', 'by'])
   })
 
+  it('highlights having, order by, asc, desc and limit in a select, and first and last as aggregates', async () => {
+    renderEditor({ value: 'select count(*), first(@Message) group by order having count(*) > 1 order by count(*) desc, order asc limit 10' })
+
+    const box = editorBox()
+    const text = (selector: string) => [...box.querySelectorAll(selector)].map((e) => e.textContent)
+    await waitFor(() => expect(text('.tql-keyword')).toEqual(['select', 'group', 'by', 'having', 'order', 'by', 'desc', 'asc', 'limit']))
+    expect(text('.tql-function')).toEqual(['count', 'first', 'count', 'count'])
+    expect(text('.tql-property')).toEqual(['order', 'order'])
+  })
+
   it('highlights a filter on an attribute called select as one', async () => {
     renderEditor({ value: "select like 'x' or not in in [1]" })
 

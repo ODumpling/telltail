@@ -1,3 +1,4 @@
+import { dropsGroups, hasOrderBy } from '@/lib/api'
 import { describe, expect, it } from 'vitest'
 import type { AggregateQueryResult } from '@/lib/api'
 import { bucketWidth, isolatedPoints, maxSeries, toTimeSeries } from '@/lib/time-series'
@@ -38,6 +39,22 @@ describe('toTimeSeries', () => {
     })
   })
 
+  it('leaves gaps for counts too when having or limit may have dropped buckets', () => {
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: 'time(5m)', type: 'time', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [[iso(t0 + 5 * minute), 30]],
+      truncated: false,
+      partial: true,
+      from: iso(t0),
+      to: iso(t0 + 15 * minute),
+    }
+
+    expect(toTimeSeries(result)!.series).toEqual([{ label: 'count(*)', values: [null, 30, null] }])
+  })
+
   it('names series by group and aggregate, and keeps only the largest', () => {
     const services = Array.from({ length: maxSeries + 2 }, (_, i) => `s${i}`)
     const result: AggregateQueryResult = {
@@ -55,6 +72,37 @@ describe('toTimeSeries', () => {
     expect(series.times).toEqual([t0])
     expect(series.hidden).toBe(2)
     expect(series.series.map((s) => s.label)).toEqual(services.slice(2))
+  })
+
+  it('keeps the first series to appear when the query orders the rows', () => {
+    const services = Array.from({ length: maxSeries + 2 }, (_, i) => `s${i}`)
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: '@Service', type: 'string', kind: 'group' },
+        { name: 'time(1m)', type: 'time', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: services.map((s, i) => [s, iso(t0), i]),
+      truncated: false,
+      ordered: true,
+    }
+
+    const series = toTimeSeries(result)!
+
+    expect(series.hidden).toBe(2)
+    expect(series.series.map((s) => s.label)).toEqual(services.slice(0, maxSeries))
+  })
+
+  it('plots only number aggregates', () => {
+    const columns = [
+      { name: 'time(1m)', type: 'time', kind: 'group' },
+      { name: 'last(@Message)', type: 'string', kind: 'aggregate' },
+      { name: 'last(Elapsed)', type: 'json', kind: 'aggregate' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ] as const
+
+    expect(toTimeSeries({ columns: [...columns], rows: [[iso(t0), 'a', 5, 1]], truncated: false })!.series.map((s) => s.label)).toEqual(['count(*)'])
+    expect(toTimeSeries({ columns: columns.slice(0, 3), rows: [[iso(t0), 'a', 5]], truncated: false })).toBeNull()
   })
 
   it('labels multiple aggregates per group', () => {
@@ -79,6 +127,46 @@ describe('toTimeSeries', () => {
       toTimeSeries({ columns: [{ name: 'time(1m)', type: 'time', kind: 'group' }, ...columns], rows: [], truncated: false }),
     ).toBeNull()
   })
+})
+
+describe('hasOrderBy', () => {
+  it.each([
+    ['select count(*) group by a order by count(*)', true],
+    ['select count(*) group by a ORDER  BY a desc', true],
+    ["select count(*) where m = 'order by'", false],
+    ['select count(*) group by `order by`', false],
+    ['select count(*) where order = 1 and by = 2', false],
+    ["select count(*) where Path = 'C:\\' group by @S order by sum(if @Level = 'Error' then 1 else 0)", true],
+    ["select count(*) where m = 'it''s order by' group by a", false],
+  ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
+})
+
+describe('dropsGroups', () => {
+  it.each([
+    ['select count(*) group by time(1h) limit 5', true],
+    ['select count(*) group by time(5m) having count(*) > 10', true],
+    ['select count(*) group by a HAVING not sum(b) > 1', true],
+    ['select count(*) group by a having (count(*) > 1)', true],
+    ['select count(*) group by a having -sum(b) < 0', true],
+    ['select count(*) group by a having percentile (b, 95) > 1', true],
+    ['select count(*) group by time(5m), @Service having 10 < count(*)', true],
+    ['select count(*) group by a having 2 * count(*) > 10', true],
+    ['select count(*) group by time(5m) having(count(*) > 1)', true],
+    ['select count(*) group by time(5m) having-sum(b) < 0', true],
+    ['select count(*) where having  = 1 group by time(5m)', false],
+    ['select count(*) where having[0] = 1 group by time(5m)', false],
+    ['select count(*) where having\n= 1 group by time(5m)', false],
+    ['select count(*) group by a having null = count(*)', true],
+    ['select count(*) group by a having if count(*) > 10 then 1 else 0 = 1', true],
+    ['select count(*) group by having having count(*) > 1', true],
+    ["select count(*) where having in [1] or having not in [2] or having like 'x' group by having", false],
+    ['select count(*) group by having, b order by having desc', false],
+    ['select count(*) where limit > 5 and having = 1 group by a', false],
+    ["select count(*) where m = 'limit 5' group by `having count(`", false],
+    ['select count(*) group by a', false],
+    ["select count(*) where Path = 'C:\\' group by time(5m) having sum(if @Level = 'Error' then 1 else 0) > 0", true],
+    ["select count(*) where m = 'it''s limit 5' group by time(5m)", false],
+  ])('%s', (query, expected) => expect(dropsGroups(query)).toBe(expected))
 })
 
 describe('toTimeSeries edge cases', () => {

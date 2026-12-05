@@ -14,7 +14,7 @@ Type a [filter](/query/reference) and press Enter:
 - An invalid query is underlined where the problem is, with the server's message.
 - Plain quoted text searches messages case-insensitively: `'payment failed'`.
 
-A query that starts with `select` is an [aggregate query](/query/reference#aggregate-queries). The page then shows its result instead of the event list: a chart when it groups by `time(...)`, otherwise a table.
+A query that starts with `select` is an [aggregate query](/query/reference#aggregate-queries). The page then shows its result instead of the event list: a chart when it groups by `time(...)`, otherwise a table. A chart plots number aggregates, at most 8 series: the largest, or with `order by`, the first in the query's order.
 
 ```tql
 select count(*) group by time(5m), @Level

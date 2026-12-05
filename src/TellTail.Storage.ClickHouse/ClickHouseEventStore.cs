@@ -151,7 +151,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         var conditions = TimeConditions(aggregation.From, aggregation.To, parameters, "timestamp");
         var statement = SqlTranslator.TranslateAggregate(aggregation.Query, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}", now: aggregation.Now);
         AddParameters(parameters, statement.Parameters);
-        parameters.AddParameter("limit", aggregation.Limit + 1);
+        parameters.AddParameter("limit", aggregation.RowsToRead);
 
         var columns = aggregation.Query.Columns;
         return await ReadAsync(statement.Sql, parameters, async reader =>

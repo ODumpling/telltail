@@ -52,8 +52,9 @@ public static class SqlTranslator
 
     /// <summary>
     /// Translates an aggregate query into a <c>SELECT</c> over <paramref name="source"/> returning
-    /// <see cref="AggregateQuery.Columns"/> in order. Rows are ordered by the time bucket (oldest first), then by the
-    /// first aggregate (largest first), then by the other group keys; at most <paramref name="limit"/> rows.
+    /// <see cref="AggregateQuery.Columns"/> in order. Rows are ordered by the query's <c>order by</c>, then by the time
+    /// bucket (oldest first), the first aggregate (largest first) and the other group keys; at most
+    /// <paramref name="limit"/> rows (the caller applies the query's <c>limit</c>, see <c>EventAggregation</c>).
     /// </summary>
     /// <param name="source">The relation to read, with the logical event schema (a table name or a subquery).</param>
     /// <param name="conditions">Extra SQL conditions, ANDed with the query's <c>where</c> (e.g. the time range); their parameters are the caller's.</param>
@@ -68,6 +69,7 @@ public static class SqlTranslator
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, TqlTarget.Events, columns, now ?? DateTimeOffset.UtcNow);
+        context.Query(query);
 
         // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
         // parameters) appears once.
@@ -80,6 +82,7 @@ public static class SqlTranslator
         for (var i = 0; i < query.Aggregates.Count; i++)
         {
             select.Add($"{context.Aggregate(query.Aggregates[i])} AS a{i}");
+            context.AggregateAliases[query.Aggregates[i].ToString()] = $"a{i}";
         }
 
         var where = new List<string>(conditions);
@@ -98,13 +101,25 @@ public static class SqlTranslator
 
         if (query.GroupBy.Count > 0)
         {
+            sql.Append(" GROUP BY ").AppendJoin(", ", Enumerable.Range(0, query.GroupBy.Count).Select(i => $"g{i}"));
+        }
+
+        if (query.Having is not null)
+        {
+            sql.Append(" HAVING ");
+            context.Write(query.Having, sql);
+        }
+
+        if (query.GroupBy.Count > 0 || query.OrderBy.Count > 0)
+        {
+            // The query's order, then the default one, which also breaks its ties (each group has its own keys).
             var keys = Enumerable.Range(0, query.GroupBy.Count).ToList();
             var time = keys.Where(i => query.GroupBy[i] is TimeBucket).ToList();
-            var order = time.Select(i => $"g{i} ASC")
-                .Append("a0 DESC NULLS LAST")
+            var order = query.OrderBy.SelectMany(context.OrderKey)
+                .Concat(time.Select(i => $"g{i} ASC"))
+                .Concat(context.OrderKey(new OrderKey(query.Aggregates[0], Descending: true, query.Aggregates[0].Span)))
                 .Concat(keys.Except(time).Select(i => $"g{i} ASC NULLS LAST"));
-            sql.Append(" GROUP BY ").AppendJoin(", ", keys.Select(i => $"g{i}"))
-                .Append(" ORDER BY ").AppendJoin(", ", order);
+            sql.Append(" ORDER BY ").AppendJoin(", ", order);
         }
 
         sql.Append(" LIMIT ").Append(limit);
@@ -148,6 +163,38 @@ public static class SqlTranslator
         public List<SqlParameter> Parameters { get; } = [];
 
         private (string Column, SqlType Type, bool Nullable) Column(BuiltIn field) => SqlTranslator.Column(field, target);
+
+        // An aggregate query's aggregates (by their text) and their result column aliases: having and order by read
+        // a selected aggregate from its column.
+        public Dictionary<string, string> AggregateAliases { get; } = new(StringComparer.Ordinal);
+
+        private AggregateQuery? _query;
+
+        public void Query(AggregateQuery query) => _query = query;
+
+        // An order by key's SQL, nulls last: a group key's or aggregate's column (a JSON value's number first, so
+        // numbers order by value, before text), or a number expression of aggregates.
+        public IEnumerable<string> OrderKey(OrderKey key)
+        {
+            var direction = key.Descending ? "DESC NULLS LAST" : "ASC NULLS LAST";
+            // A number aggregate that can be infinite or NaN goes through Number, as in an expression, so those (shown
+            // as null) come last too; counts can't.
+            var (column, type) = key.Key switch
+            {
+                GroupKey g => ($"g{_query!.GroupBy.ToList().IndexOf(g)}", g.Type),
+                Aggregate { Type: ColumnType.Number, Function: not (AggregateFunction.Count or AggregateFunction.CountDistinct) } a =>
+                    (Number(new AggregateValue(a, a.Span)), ColumnType.Number),
+                Aggregate a => (AggregateAliases[a.ToString()], a.Type),
+                _ => (Number((Operand)key.Key), ColumnType.Number),
+            };
+
+            if (type == ColumnType.Json)
+            {
+                yield return $"{dialect.JsonTextNumber(column)} {direction}";
+            }
+
+            yield return $"{column} {direction}";
+        }
 
         public void Write(Predicate predicate, StringBuilder sql)
         {
@@ -229,6 +276,12 @@ public static class SqlTranslator
                     return $"count({KeyValue(aggregate.Argument)})";
                 case AggregateFunction.CountDistinct:
                     return $"count(DISTINCT {KeyValue(aggregate.Argument)})";
+                case AggregateFunction.First or AggregateFunction.Last:
+                    // By time, then id: the order the event list uses, so ties go the same way on every backend.
+                    return dialect.FirstValue(
+                        KeyValue(aggregate.Argument),
+                        $"({Column(BuiltIn.Timestamp).Column}, {dialect.UuidOrder(Column(BuiltIn.Id).Column)})",
+                        aggregate.Function == AggregateFunction.Last);
             }
 
             // The parser only lets attributes and number expressions through to numeric aggregates.
@@ -328,7 +381,7 @@ public static class SqlTranslator
 
         private static bool MayBeInfinite(Operand operand) => operand switch
         {
-            NumberLiteral or BuiltInProperty or FunctionCall => false,
+            NumberLiteral or BuiltInProperty or FunctionCall or AggregateValue => false,
             Negation n => MayBeInfinite(n.Operand),
             Conditional c => MayBeInfinite(c.Then) || MayBeInfinite(c.Else),
 
@@ -383,6 +436,9 @@ public static class SqlTranslator
                     return $"(- {Typed(x.Operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)"})";
                 case FunctionCall f when f.Function.Result() == Flag(type):
                     return Function(f);
+                case AggregateValue a when type == SqlType.Number:
+                    // A selected aggregate from its column; finite or NULL, as the result holds it.
+                    return dialect.NullIfNotFinite(dialect.Double(AggregateAliases.GetValueOrDefault(a.Aggregate.ToString()) ?? Aggregate(a.Aggregate)));
                 case Conditional c when (c.Types() & Flag(type)) != 0:
                     {
                         var condition = new StringBuilder();

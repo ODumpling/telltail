@@ -24,15 +24,19 @@ export const formatValue = (value: unknown) =>
   value === null || value === undefined ? '(none)' : typeof value === 'string' ? value : JSON.stringify(value)
 
 /**
- * One series per combination of the non-time group keys and aggregate, over every bucket in the query's range
- * (empty buckets count 0 for count aggregates and are gaps otherwise). Null when there's no time column to plot,
- * or the result was truncated (missing rows would read as empty buckets).
+ * One series per combination of the non-time group keys and number aggregate, over every bucket in the query's range
+ * (empty buckets count 0 for count aggregates and are gaps otherwise, or in a `partial` result, whose `having` or
+ * `limit` may have dropped them). Null when there's no time column or number
+ * aggregate to plot, or the result was truncated (missing rows would read as empty buckets). Series beyond
+ * `maxSeries` are dropped: the smallest totals, or for an `ordered` result (the query has `order by`), the last to appear.
  */
 export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
   const timeIndex = result.columns.findIndex((c) => c.type === 'time')
   if (timeIndex < 0 || result.rows.length === 0 || result.truncated) return null
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' && i !== timeIndex ? [i] : []))
-  const aggregates = result.columns.flatMap((c, i) => (c.kind === 'aggregate' ? [i] : []))
+  // first() and last() can hold text: only number columns plot.
+  const aggregates = result.columns.flatMap((c, i) => (c.kind === 'aggregate' && c.type === 'number' ? [i] : []))
+  if (aggregates.length === 0) return null
 
   const found = new Map<string, { label: string; aggregate: number; points: Map<number, number | null> }>()
   for (const row of result.rows) {
@@ -53,13 +57,13 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
   const times = bucketTimes(result, timeIndex, [...found.values()].flatMap((s) => [...s.points.keys()]))
   const ranked = [...found.values()]
     .map((s, order) => ({ ...s, order, total: [...s.points.values()].reduce<number>((sum, v) => sum + Math.abs(v ?? 0), 0) }))
-    .sort((a, b) => b.total - a.total || a.order - b.order)
+    .sort((a, b) => (result.ordered ? 0 : b.total - a.total) || a.order - b.order)
   const shown = ranked.slice(0, maxSeries).sort((a, b) => a.order - b.order)
   return {
     times,
     hidden: ranked.length - shown.length,
     series: shown.map(({ label, aggregate, points }) => {
-      const empty = result.columns[aggregate].name.startsWith('count(') ? 0 : null
+      const empty = !result.partial && result.columns[aggregate].name.startsWith('count(') ? 0 : null
       return { label, values: times.map((t) => (points.has(t) ? points.get(t)! : empty)) }
     }),
   }
