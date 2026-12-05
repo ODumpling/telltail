@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { HubConnection, ISubscription } from '@microsoft/signalr'
+import type { HubConnection, HubMessage, ILogger, ISubscription, JsonHubProtocol } from '@microsoft/signalr'
 import { noSignals, type LogEvent, type SelectedSignals } from '@/lib/api'
+import { keepsExactIntegers, parseJson } from '@/lib/json'
 
 /**
  * One push from the server: newly stored events matching the filter, and how many stored events it skipped since the
@@ -13,14 +14,56 @@ export type LiveStatus = 'off' | 'connecting' | 'live' | 'reconnecting' | 'error
 /** Most rows the Events list keeps in live mode; older ones fall off the bottom. */
 export const liveRowCap = 1000
 
+// Ends each JSON hub protocol message.
+const recordSeparator = '\x1e'
+
+// An integer value of 16 digits or more (2^53 has 16), as the server writes JSON: no spaces, not in a string (but a
+// string may hold this text too, which only costs a needless re-read).
+const longInteger = /[:,[]-?\d{16,}[,}\]]/
+
+// MessageType.StreamItem (the library loads on first use, so its enum isn't imported here).
+const streamItem = 2
+
+/**
+ * SignalR's JSON hub protocol, except that an integer beyond 2^53 in a streamed event's attributes keeps its exact
+ * digits, as {@link parseJson} keeps them for the REST API: plain `JSON.parse` rounds them. Everything else (and every
+ * check, such as throwing on a malformed message) is the base protocol's; a message is read again only when it has a
+ * long integer and the browser can keep one.
+ */
+export function exactJsonHubProtocol(Base: typeof JsonHubProtocol): JsonHubProtocol {
+  return new (class extends Base {
+    override parseMessages(input: string, logger: ILogger): HubMessage[] {
+      const checked = super.parseMessages(input, logger)
+      if (!keepsExactIntegers || !longInteger.test(input)) return checked
+      // The base protocol skips records by type alone, so the records of the types it kept are its messages, in order.
+      const kept = new Set(checked.map((message) => message.type))
+      const exact = input
+        .split(recordSeparator)
+        .slice(0, -1)
+        .map((record) => parseJson<HubMessage>(record))
+        .filter((message) => kept.has(message.type))
+      checked.forEach((message, i) => {
+        const events = message.type === streamItem && (message.item as Partial<LiveBatch> | null)?.events
+        const exactEvents = (exact[i] as { item?: Partial<LiveBatch> }).item?.events
+        if (!Array.isArray(events) || !Array.isArray(exactEvents)) return
+        events.forEach((event, j) => {
+          if (event && exactEvents[j]) event.attributes = exactEvents[j].attributes
+        })
+      })
+      return checked
+    }
+  })()
+}
+
 /**
  * The `/hubs/tail` connection. Sends the CSRF header on its HTTP requests (negotiate, long polling). The client
  * library loads on first use.
  */
 export async function createTailConnection(): Promise<HubConnection> {
-  const { HubConnectionBuilder, LogLevel } = await import('@microsoft/signalr')
+  const { HubConnectionBuilder, JsonHubProtocol, LogLevel } = await import('@microsoft/signalr')
   return new HubConnectionBuilder()
     .withUrl('/hubs/tail', { headers: { 'X-TellTail-Csrf': '1' } })
+    .withHubProtocol(exactJsonHubProtocol(JsonHubProtocol))
     .withAutomaticReconnect()
     .configureLogging(LogLevel.None)
     .build()

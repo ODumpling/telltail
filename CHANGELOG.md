@@ -32,6 +32,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- Live tail shows integers beyond 2^53 with every digit (`9007199254740993` no longer shows as `9007199254740992`), like the event list and details.
 - `@EventType` compared with a negative, fractional or too-large number (`@EventType = -1`, `@EventType > 4.5`, `@EventType in [-1, 4.5, 5]`) no longer fails or matches a rounded event type on the embedded store; it gives the same results as ClickHouse and live tail.
 - Trace durations no longer overflow for spans after the year 2262.
 - A dashboard, alert rule, signal or notification channel change and its audit log entry are saved together: a change is never saved without its entry.

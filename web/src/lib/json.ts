@@ -9,6 +9,9 @@ const json = JSON as typeof JSON & {
 
 const integer = /^-?\d+$/
 
+/** Whether {@link parseJson} can keep an integer beyond 2^53 exact here (otherwise it is plain `JSON.parse`). */
+export const keepsExactIntegers = typeof json.rawJSON === 'function'
+
 /** Whether `value` is a number {@link parseJson} kept as text. */
 export const isRawJson = (value: unknown): value is RawJson => json.isRawJSON?.(value) ?? false
 

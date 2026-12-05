@@ -41,8 +41,12 @@ const hub = vi.hoisted(() => {
 
 vi.mock('@microsoft/signalr', () => ({
   LogLevel: { None: 6 },
+  JsonHubProtocol: class {},
   HubConnectionBuilder: class {
     withUrl() {
+      return this
+    }
+    withHubProtocol() {
       return this
     }
     withAutomaticReconnect() {
