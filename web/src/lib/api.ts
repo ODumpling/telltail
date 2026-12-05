@@ -961,6 +961,8 @@ export type AlertRuleInput = {
   muted: boolean
   /** Channels notified on fire and resolve (see `channelsQuery`). */
   channelIds: number[]
+  /** Signals that narrow the query (OR within a group, AND across groups); a signal in use can't be deleted. */
+  signalIds: number[]
 }
 
 export type AlertState = {
@@ -1045,10 +1047,14 @@ export const panelMaxHeight = 4
 /** Auto-refresh choices the server accepts. */
 export const refreshIntervals = ['10s', '30s', '1m', '5m', '15m', '30m', '1h'] as const
 
-export type SignalInput = { title: string; filter: string }
+/** `group`: selected signals in one group are ORed, the groups ANDed; null or empty = none (ANDed on its own). */
+export type SignalInput = { title: string; filter: string; group?: string | null }
 
-/** A saved, shared TQL filter; selected signals narrow the Events page (AND). */
-export type Signal = SignalInput & { id: number; createdAt: string; updatedAt: string }
+/**
+ * A saved, shared TQL filter; selected signals narrow the Events page, dashboards and alerts (OR within a group, AND
+ * across groups; see `describeSignals`).
+ */
+export type Signal = SignalInput & { id: number; group: string | null; createdAt: string; updatedAt: string }
 
 export const signalsQuery = queryOptions({
   queryKey: ['signals'],
