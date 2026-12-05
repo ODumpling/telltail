@@ -1,17 +1,35 @@
+using System.Collections.Frozen;
 using System.Text;
 
 namespace TellTail.Core.Events;
 
 /// <summary>
-/// Lower-cases text exactly as the embedded store's <c>lower()</c> does: one code point at a time (simple case mapping),
-/// from a fixed table (<c>CaseMapping.Table.cs</c>) instead of the platform's Unicode data, which may be a newer Unicode
-/// version than the store's and lower-case more characters. <c>CaseMappingTests</c> checks the table against the store
-/// and regenerates it (<c>UPDATE_GOLDEN=1</c>).
+/// Lower-cases text exactly as a store does for <c>ci_contains</c>: one code point at a time (simple case mapping), from
+/// the store's own data instead of the platform's Unicode data, which may be a different Unicode version and
+/// lower-case other characters. <see cref="Embedded"/> is the embedded store's <c>lower()</c>, from a fixed table
+/// (<c>CaseMapping.Table.cs</c>; <c>CaseMappingTests</c> checks it against the store and regenerates it with
+/// <c>UPDATE_GOLDEN=1</c>); a store whose mapping comes with its server (ClickHouse) reads it from the server when
+/// first needed (<see cref="IEventQuery.CaseMappingAsync"/>, <see cref="FromCodePoints"/>).
 /// </summary>
-public static partial class CaseMapping
+public sealed partial class CaseMapping
 {
+    // The lower-case form of every code point (U+0080 and up) it changes; null for the embedded table.
+    private readonly FrozenDictionary<int, string>? _lower;
+
+    private CaseMapping(FrozenDictionary<int, string>? lower) => _lower = lower;
+
+    /// <summary>The embedded store's <c>lower()</c>: the default.</summary>
+    public static CaseMapping Embedded { get; } = new(null);
+
+    /// <summary>
+    /// A mapping from the lower-case form of each code point (U+0080 and up) a store changes; ASCII letters always
+    /// lower-case to <c>a</c>-<c>z</c>, and every other code point is left alone.
+    /// </summary>
+    public static CaseMapping FromCodePoints(IEnumerable<KeyValuePair<int, string>> lower) =>
+        new(lower.Where(p => p.Key >= 0x80).ToFrozenDictionary());
+
     /// <summary>The lower-case form of <paramref name="text"/>; the same instance when nothing changes.</summary>
-    public static string ToLower(string text)
+    public string ToLower(string text)
     {
         StringBuilder? lowered = null;
         for (var i = 0; i < text.Length; i++)
@@ -24,11 +42,34 @@ public static partial class CaseMapping
                 width = 2;
             }
 
-            var lower = ToLower(code);
-            if (lower != code)
+            // One code point (ASCII, the embedded table) or text (a store's mapping), without allocating for the former.
+            var lower = code;
+            string? mapped = null;
+            if (code < 0x80)
+            {
+                lower = code is >= 'A' and <= 'Z' ? code + 32 : code;
+            }
+            else if (_lower is null)
+            {
+                lower = TableLower(code);
+            }
+            else
+            {
+                mapped = _lower.GetValueOrDefault(code);
+            }
+
+            if (lower == code && mapped is null)
+            {
+                lowered?.Append(text, i, width);
+            }
+            else
             {
                 lowered ??= new StringBuilder(text.Length).Append(text, 0, i);
-                if (lower <= char.MaxValue)
+                if (mapped is not null)
+                {
+                    lowered.Append(mapped);
+                }
+                else if (lower <= char.MaxValue)
                 {
                     lowered.Append((char)lower);
                 }
@@ -37,10 +78,6 @@ public static partial class CaseMapping
                     lowered.Append(char.ConvertFromUtf32(lower));
                 }
             }
-            else
-            {
-                lowered?.Append(text, i, width);
-            }
 
             i += width - 1;
         }
@@ -48,14 +85,9 @@ public static partial class CaseMapping
         return lowered?.ToString() ?? text;
     }
 
-    /// <summary>The lower-case form of one code point (itself if it has none).</summary>
-    public static int ToLower(int code)
+    // The embedded table's lower-case form of one code point (U+0080 and up; itself if it has none).
+    private static int TableLower(int code)
     {
-        if (code < 0x80)
-        {
-            return code is >= 'A' and <= 'Z' ? code + 32 : code;
-        }
-
         // The last run starting at or before code.
         var runs = Runs;
         int low = 0, high = runs.Length / 4 - 1, found = -1;

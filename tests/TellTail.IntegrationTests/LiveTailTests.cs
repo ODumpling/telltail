@@ -12,6 +12,7 @@ using TellTail.Core.Events;
 using TellTail.Core.Storage;
 using TellTail.Data.Users;
 using TellTail.Server;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
@@ -130,6 +131,55 @@ public sealed class LiveTailTests
         Assert.Contains(message, Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
         Assert.Equal(0, broadcaster.Count);
         Assert.Equal(HubConnectionState.Connected, hub.State);
+    }
+
+    [Fact]
+    public async Task Ci_contains_lower_cases_as_the_store_does()
+    {
+        // A store that lower-cases Garay (Unicode 16), as ClickHouse 25.8 does; the embedded store's table doesn't.
+        var mapping = CaseMapping.FromCodePoints(new Dictionary<int, string> { [0x10D50] = "\U00010D70" });
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), s => s.AddSingleton<IEventQuery>(
+            sp => new WithCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), () => Task.FromResult(mapping))));
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct, "@Message ci_contains '\U00010D70'");
+
+        Assert.Equal(HttpStatusCode.OK, (await PostJson(factory.CreateClient(), "skip", "Garay \U00010D50")).StatusCode);
+
+        var batch = await batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+        Assert.Equal(["Garay \U00010D50"], batch.Events.Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Store_that_cant_say_how_it_lower_cases_fails_the_tail()
+    {
+        var reads = 0;
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), s => s.AddSingleton<IEventQuery>(
+            sp => new WithCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), () =>
+            {
+                Interlocked.Increment(ref reads);
+                return Task.FromException<CaseMapping>(new InvalidOperationException("Couldn't read how ClickHouse lower-cases text: Connection refused (clickhouse:8123)"));
+            })));
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+
+        var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", "'x'", null, Ct);
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(() => batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct));
+
+        // The store's own message (which may name its server) stays in the server log.
+        var message = Assert.IsType<HubException>(closed.InnerException).Message;
+        Assert.Contains("Couldn't read how the event store lower-cases text", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("clickhouse", message, StringComparison.Ordinal);
+        Assert.Equal(HubConnectionState.Connected, hub.State);
+
+        // Filters without ci_contains don't need it, and still stream.
+        await TailAsync(hub, Ct);
+        var levels = await TailAsync(hub, Ct, "@Level = 'Error' or Path matches '^/api'");
+        Assert.Equal(1, reads);
+        var errors = new StringContent("""[{"message":"boom","level":"Error"}]""", Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync("/api/ingest/json", errors, Ct)).StatusCode);
+        var batch = await levels.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+        Assert.Equal(["boom"], batch.Events.Select(e => e.Message));
     }
 
     [Fact]
@@ -427,5 +477,20 @@ public sealed class LiveTailTests
         public Task<RetentionResult> ApplyRetentionAsync(
             RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default) =>
             Task.FromResult(RetentionResult.Nothing);
+    }
+
+    /// <summary>The embedded store, except that it says it lower-cases text as <paramref name="caseMapping"/> does.</summary>
+    private sealed class WithCaseMapping(DuckDbEventStore store, Func<Task<CaseMapping>> caseMapping) : IEventQuery
+    {
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            store.SearchAsync(search, cancellationToken);
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+            store.AggregateAsync(aggregation, cancellationToken);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            store.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => caseMapping();
     }
 }

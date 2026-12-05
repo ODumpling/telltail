@@ -1,5 +1,6 @@
 using TellTail.Core.Events;
 using TellTail.Query;
+using TellTail.Storage.ClickHouse;
 using static TellTail.IntegrationTests.FilterCases;
 
 namespace TellTail.IntegrationTests;
@@ -17,7 +18,34 @@ public abstract partial class StorageConformanceTests<TBackend>
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
 
         Assert.Equal(expected, Labels(stored));
-        Assert.Equal(expected, Labels(LiveEvents.Where(EventPredicate.Compile(parsed))));
+        Assert.Equal(expected, Labels(LiveEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
+    /// <summary>
+    /// <c>ci_contains</c> on letters cased only since Unicode 16: live tail lower-cases them as this store does (the
+    /// embedded store's table, the ClickHouse server's own <c>lowerUTF8</c>), so it matches the same events (#186).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(CasedFilters), MemberType = typeof(FilterCases))]
+    public async Task Ci_contains_lower_cases_as_the_store_does(string filter)
+    {
+        var data = await Backend.DatasetAsync("cased", CasedEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(CasedLabels(CasedEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))), CasedLabels(stored));
+    }
+
+    [Fact]
+    public async Task Ci_contains_finds_Garay_only_where_the_store_lower_cases_it()
+    {
+        var data = await Backend.DatasetAsync("cased", CasedEvents);
+
+        // Garay (Unicode 16): ClickHouse 25.8 lower-cases it, the embedded store (Unicode 15) doesn't.
+        var stored = await data.Query.SearchAsync(
+            new EventSearch { Filter = TqlParser.Parse("@Message ci_contains '\U00010D70'"), Limit = EventSearch.MaxLimit }, Ct);
+        Assert.Equal(data.Query is ClickHouseEventStore ? ["c1", "c2"] : ["c2"], CasedLabels(stored));
     }
 
     /// <summary>Regular expressions: the stores (RE2) and live tail (the .NET translation) match the same events.</summary>
@@ -31,7 +59,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
 
         Assert.Equal(expected, RegexLabels(stored));
-        Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed))));
+        Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
     /// <summary>
@@ -48,7 +76,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
 
-        Assert.Equal(Labels(LiveEvents.Where(EventPredicate.Compile(parsed))), Labels(stored));
+        Assert.Equal(Labels(LiveEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))), Labels(stored));
     }
 
     public static TheoryData<string> ExtremeExpressions()
@@ -183,6 +211,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] RegexLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(RegexEvents, x => x.Id == e.Id)).Order().Select(i => $"r{i + 1}")];
+
+    private static string[] CasedLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(CasedEvents, x => x.Id == e.Id)).Order().Select(i => $"c{i + 1}")];
 
     private static string[] Labels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(LiveEvents, x => x.Id == e.Id)).Order().Select(i => $"e{i + 1}")];

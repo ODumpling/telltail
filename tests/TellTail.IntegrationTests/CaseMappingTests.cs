@@ -8,7 +8,7 @@ using TellTail.Query;
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// <see cref="CaseMapping"/> (live tail <c>ci_contains</c>) lower-cases exactly as the embedded store's <c>lower()</c>,
+/// <see cref="CaseMapping.Embedded"/> (live tail <c>ci_contains</c>) lower-cases exactly as the embedded store's <c>lower()</c>,
 /// whatever Unicode version the platform has. <c>UPDATE_GOLDEN=1</c> regenerates its table from the store.
 /// </summary>
 public sealed class CaseMappingTests
@@ -18,8 +18,11 @@ public sealed class CaseMappingTests
     {
         var (version, store) = StoreLowerCase();
 
-        var wrong = store.Where(p => CaseMapping.ToLower(p.Key) != p.Value)
-            .Select(p => $"U+{p.Key:X4}: store U+{p.Value:X4}, table U+{CaseMapping.ToLower(p.Key):X4}")
+        var wrong = Enumerable.Range(0x80, 0x110000 - 0x80)
+            .Where(code => code is < 0xD800 or > 0xDFFF)
+            .Select(code => (Code: code, Store: store.GetValueOrDefault(code, code), Table: Lower(CaseMapping.Embedded, code)))
+            .Where(p => p.Store != p.Table)
+            .Select(p => $"U+{p.Code:X4}: store U+{p.Store:X4}, table U+{p.Table:X4}")
             .Take(20)
             .ToList();
 
@@ -66,6 +69,30 @@ public sealed class CaseMappingTests
         });
 
         Assert.Equal(stored, live);
+    }
+
+    [Theory]
+    [InlineData("'x'", true)]
+    [InlineData("a ci_contains 'x'", true)]
+    [InlineData("@Level = 'Error' and not (a = 1 or b ci_contains 'x')", true)]
+    [InlineData("if a ci_contains 'x' then 1 else 0 = 1", true)]
+    [InlineData("-(1 + if a ci_contains 'x' then 1 else 2) < b", true)]
+    [InlineData("@Level = 'Error' or Path matches '^/api' or a like 'X%'", false)]
+    [InlineData("if a = 1 then b else c > 2", false)]
+    public void Knows_which_filters_lower_case(string filter, bool lowerCases) =>
+        Assert.Equal(lowerCases, EventPredicate.LowerCases(TqlParser.Parse(filter)));
+
+    [Fact]
+    public void A_store_mapping_lower_cases_only_what_it_lists()
+    {
+        var mapping = CaseMapping.FromCodePoints(new Dictionary<int, string> { [0x10D50] = "\U00010D70", [0xC4] = "ä", ['B'] = "x" });
+
+        // ASCII is built in (a listed ASCII letter is ignored); anything not listed stays as it is.
+        Assert.Equal("garay \U00010D70 ä ö", mapping.ToLower("GARAY \U00010D50 Ä ö"));
+        Assert.Equal("b Ö Σ", mapping.ToLower("B Ö Σ"));
+        Assert.Equal("\U00010D50", CaseMapping.Embedded.ToLower("\U00010D50"));
+        var unchanged = "already lower";
+        Assert.Same(unchanged, mapping.ToLower(unchanged));
     }
 
     // The store's version, and every code point (U+0080 and up; ASCII is built in) its lower() changes.
@@ -120,7 +147,7 @@ public sealed class CaseMappingTests
             .Append(CultureInfo.InvariantCulture, $"// From the embedded store's lower() (DuckDB {version}) by CaseMappingTests: UPDATE_GOLDEN=1 dotnet test.\n")
             .Append("// </auto-generated>\n\n")
             .Append("namespace TellTail.Core.Events;\n\n")
-            .Append("public static partial class CaseMapping\n{\n")
+            .Append("public sealed partial class CaseMapping\n{\n")
             .Append("    // Runs of (first, last, delta, stride): code points first, first + stride, ... last lower-case to code + delta.\n")
             .Append("    private static ReadOnlySpan<int> Runs =>\n    [\n");
         foreach (var (first, last, delta, stride) in runs)
@@ -129,6 +156,15 @@ public sealed class CaseMappingTests
         }
 
         return text.Append("    ];\n}\n").ToString();
+    }
+
+    // The one code point a mapping lower-cases code to.
+    internal static int Lower(CaseMapping mapping, int code)
+    {
+        var lowered = mapping.ToLower(char.ConvertFromUtf32(code));
+        var rune = Rune.GetRuneAt(lowered, 0);
+        Assert.True(rune.Utf16SequenceLength == lowered.Length, $"U+{code:X4} lower-cases to more than one code point.");
+        return rune.Value;
     }
 
     private static string TablePath([CallerFilePath] string source = "") =>

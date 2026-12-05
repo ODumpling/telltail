@@ -51,6 +51,18 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
     }
 
     [Fact]
+    public async Task Reads_how_the_server_lower_cases_text()
+    {
+        var store = fixture.Server(out _).Services.GetRequiredService<ClickHouseEventStore>();
+
+        var mapping = await store.CaseMappingAsync(Ct);
+
+        // Two-, three- and four-byte UTF-8, İ and Σ as ci_contains has them, and Garay (Unicode 16, which 25.8 knows).
+        Assert.Equal("ä σ i ꟍ \U00010D70 a ß", mapping.ToLower("Ä Σ İ Ꟍ \U00010D50 A ß"));
+        Assert.Same(mapping, await store.CaseMappingAsync(Ct));
+    }
+
+    [Fact]
     public async Task Retention_settings_map_to_table_ttls()
     {
         var server = fixture.Server(out var database);

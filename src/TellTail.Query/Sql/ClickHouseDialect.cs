@@ -125,9 +125,11 @@ public sealed class ClickHouseDialect : ISqlDialect
         + $"{d} = trunc({d}) AND {d} >= 0 AND {d} < {ISqlDialect.MaxUInt64Exclusive}, toString(toUInt64({d})), "
         + $"toString({d}))";
 
-    // Lower-cases one code point at a time (simple case mapping), like the embedded store: lowerUTF8 applies the full
-    // mapping, which differs only for U+0130 (to i plus a combining dot) and a word-final capital sigma (to ς).
-    private static string Lower(string expression) => $"lowerUTF8(replaceAll(replaceAll({expression}, 'İ', 'I'), 'Σ', 'σ'))";
+    /// <summary>
+    /// Lower-cases text one code point at a time (simple case mapping), as <c>ci_contains</c> does: lowerUTF8 applies the
+    /// full mapping, which differs only for U+0130 (to i plus a combining dot) and a word-final capital sigma (to ς).
+    /// </summary>
+    public static string Lower(string expression) => $"lowerUTF8(replaceAll(replaceAll({expression}, 'İ', 'I'), 'Σ', 'σ'))";
 
     // Makes every character literal in a LIKE pattern (backslash is the escape character).
     private static string EscapeLike(string text) => text

@@ -17,6 +17,13 @@ public interface IEventQuery
 
     /// <summary>Property names and common values of the newest <paramref name="sampleSize"/> events (at most <see cref="EventSearch.MaxLimit"/>).</summary>
     Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// How this store lower-cases text for <c>ci_contains</c>, so live tail (<see cref="EventPredicate"/>) matches what
+    /// it matches. The embedded store's unless the store says otherwise. A store that can't say fails with an
+    /// <see cref="InvalidOperationException"/> whose message is for the server log (it may name the store's server).
+    /// </summary>
+    Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => Task.FromResult(CaseMapping.Embedded);
 }
 
 /// <summary>Parameters for <see cref="IEventQuery.AggregateAsync"/>.</summary>

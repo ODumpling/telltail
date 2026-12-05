@@ -10,22 +10,49 @@ namespace TellTail.Core.Events;
 /// </summary>
 /// <remarks>
 /// What the store does, and so this does: timestamps compare at microsecond precision; text orders by code point
-/// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time with the store's own table
-/// (<see cref="CaseMapping"/>: simple case mapping, U+0130 to <c>i</c>); <c>matches</c> runs <see cref="TqlRegex"/>'s
+/// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time with the store's own
+/// mapping (<see cref="IEventQuery.CaseMappingAsync"/>: simple case mapping, U+0130 to <c>i</c>); <c>matches</c> runs <see cref="TqlRegex"/>'s
 /// .NET translation of the RE2 pattern (time-limited per value, see <see cref="TqlRegex.Matcher"/>); attribute paths
 /// follow JSON Pointer rules (the first of duplicate keys; array elements by a canonical index); numbers compare as
 /// doubles, so a JSON number too large for one is ±infinity.
 /// </remarks>
-public static class EventPredicate
+public sealed class EventPredicate
 {
-    /// <summary>Builds the test once; it is then cheap to run per event and safe to share across threads.</summary>
-    public static Func<LogEvent, bool> Compile(Predicate filter)
+    private readonly CaseMapping _caseMapping;
+
+    private EventPredicate(CaseMapping caseMapping) => _caseMapping = caseMapping;
+
+    /// <summary>
+    /// Builds the test once; it is then cheap to run per event and safe to share across threads.
+    /// <paramref name="caseMapping"/> is the store's (<see cref="IEventQuery.CaseMappingAsync"/>; the embedded store's when
+    /// null).
+    /// </summary>
+    public static Func<LogEvent, bool> Compile(Predicate filter, CaseMapping? caseMapping = null)
     {
         ArgumentNullException.ThrowIfNull(filter);
-        return Build(filter);
+        return new EventPredicate(caseMapping ?? CaseMapping.Embedded).Build(filter);
     }
 
-    private static Func<LogEvent, bool> Build(Predicate predicate)
+    /// <summary>Whether the filter lower-cases text (<c>ci_contains</c>), and so needs the store's case mapping.</summary>
+    public static bool LowerCases(Predicate filter) => filter switch
+    {
+        AndPredicate both => LowerCases(both.Left) || LowerCases(both.Right),
+        OrPredicate either => LowerCases(either.Left) || LowerCases(either.Right),
+        NotPredicate negated => LowerCases(negated.Operand),
+        TextMatch m => m.Operator == TextMatchOperator.CiContains,
+        ValueComparison c => LowerCases(c.Left) || LowerCases(c.Right),
+        _ => false,
+    };
+
+    private static bool LowerCases(Operand operand) => operand switch
+    {
+        Arithmetic a => LowerCases(a.Left) || LowerCases(a.Right),
+        Negation n => LowerCases(n.Operand),
+        Conditional c => LowerCases(c.Condition) || LowerCases(c.Then) || LowerCases(c.Else),
+        _ => false,
+    };
+
+    private Func<LogEvent, bool> Build(Predicate predicate)
     {
         switch (predicate)
         {
@@ -85,7 +112,7 @@ public static class EventPredicate
         }
     }
 
-    private static Func<LogEvent, bool> Comparison(Comparison c)
+    private Func<LogEvent, bool> Comparison(Comparison c)
     {
         var op = c.Operator;
         if (c.Value is NullLiteral)
@@ -147,7 +174,7 @@ public static class EventPredicate
     }
 
     // Both sides as each type they can share: true when one of them compares true (see SqlTranslator).
-    private static Func<LogEvent, bool> ValueComparison(ValueComparison c)
+    private Func<LogEvent, bool> ValueComparison(ValueComparison c)
     {
         var op = c.Operator;
         if (c.Left is NullLiteral || c.Right is NullLiteral)
@@ -209,7 +236,7 @@ public static class EventPredicate
     }
 
     /// <summary>The operand's number; null when it has none (missing, null, another type, a zero divisor, NaN).</summary>
-    private static Func<LogEvent, double?> Number(Operand operand)
+    private Func<LogEvent, double?> Number(Operand operand)
     {
         switch (operand)
         {
@@ -243,7 +270,7 @@ public static class EventPredicate
     }
 
     /// <summary>The operand's text; null when it has none.</summary>
-    private static Func<LogEvent, string?> Text(Operand operand)
+    private Func<LogEvent, string?> Text(Operand operand)
     {
         switch (operand)
         {
@@ -267,7 +294,7 @@ public static class EventPredicate
     }
 
     /// <summary>The operand's boolean; null when it has none.</summary>
-    private static Func<LogEvent, bool?> Boolean(Operand operand)
+    private Func<LogEvent, bool?> Boolean(Operand operand)
     {
         switch (operand)
         {
@@ -307,7 +334,7 @@ public static class EventPredicate
         }
     }
 
-    private static Func<LogEvent, bool> TextMatch(TextMatch m)
+    private Func<LogEvent, bool> TextMatch(TextMatch m)
     {
         Func<LogEvent, string?> value = m.Property switch
         {
@@ -462,8 +489,8 @@ public static class EventPredicate
         static int Weight(char c) => char.IsSurrogate(c) ? c + 0x10000 : c;
     }
 
-    // Lower-cases one code point at a time (simple case mapping), as the store's lower() does.
-    private static string Lower(string text) => CaseMapping.ToLower(text);
+    // Lower-cases one code point at a time (simple case mapping), as the store does.
+    private string Lower(string text) => _caseMapping.ToLower(text);
 
     // like: case-sensitive, whole value, % the only wildcard.
     private static Func<string, bool> Like(string pattern)
