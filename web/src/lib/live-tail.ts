@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { HubConnection, ISubscription } from '@microsoft/signalr'
+import type { HubConnection, HubMessage, ILogger, ISubscription, JsonHubProtocol } from '@microsoft/signalr'
 import { noSignals, type LogEvent, type SelectedSignals } from '@/lib/api'
+import { parseJson } from '@/lib/json'
 
 /**
  * One push from the server: newly stored events matching the filter, and how many stored events it skipped since the
@@ -13,14 +14,41 @@ export type LiveStatus = 'off' | 'connecting' | 'live' | 'reconnecting' | 'error
 /** Most rows the Events list keeps in live mode; older ones fall off the bottom. */
 export const liveRowCap = 1000
 
+// Ends each JSON hub protocol message.
+const recordSeparator = '\x1e'
+
+// The message types JsonHubProtocol keeps (Invocation, StreamItem, Completion, Ping, Close, Ack, Sequence); it skips others.
+const keptTypes = new Set([1, 2, 3, 6, 7, 8, 9])
+
+/**
+ * SignalR's JSON hub protocol, except that an integer beyond 2^53 in a message keeps its exact digits, as
+ * {@link parseJson} keeps them for the REST API: plain `JSON.parse` rounds them. The base protocol still checks every
+ * message (and throws on a malformed one); this only re-reads the ones it keeps.
+ */
+export function exactJsonHubProtocol(Base: typeof JsonHubProtocol): JsonHubProtocol {
+  return new (class extends Base {
+    override parseMessages(input: string, logger: ILogger): HubMessage[] {
+      const checked = super.parseMessages(input, logger)
+      // Only a run of 16 digits or more can be such an integer.
+      if (!/\d{16}/.test(input)) return checked
+      return input
+        .split(recordSeparator)
+        .slice(0, -1)
+        .map((record) => parseJson<HubMessage>(record))
+        .filter((message) => keptTypes.has(message.type))
+    }
+  })()
+}
+
 /**
  * The `/hubs/tail` connection. Sends the CSRF header on its HTTP requests (negotiate, long polling). The client
  * library loads on first use.
  */
 export async function createTailConnection(): Promise<HubConnection> {
-  const { HubConnectionBuilder, LogLevel } = await import('@microsoft/signalr')
+  const { HubConnectionBuilder, JsonHubProtocol, LogLevel } = await import('@microsoft/signalr')
   return new HubConnectionBuilder()
     .withUrl('/hubs/tail', { headers: { 'X-TellTail-Csrf': '1' } })
+    .withHubProtocol(exactJsonHubProtocol(JsonHubProtocol))
     .withAutomaticReconnect()
     .configureLogging(LogLevel.None)
     .build()

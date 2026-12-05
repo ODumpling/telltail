@@ -27,8 +27,12 @@ vi.mock('uplot', () => ({
 // Live mode: a stream that never sends anything.
 vi.mock('@microsoft/signalr', () => ({
   LogLevel: { None: 6 },
+  JsonHubProtocol: class {},
   HubConnectionBuilder: class {
     withUrl() {
+      return this
+    }
+    withHubProtocol() {
       return this
     }
     withAutomaticReconnect() {
