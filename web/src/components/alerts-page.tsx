@@ -420,7 +420,12 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       void queryClient.invalidateQueries({ queryKey: alertsQuery.queryKey })
       onDone(saved)
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the rule. Try again.')),
+    onError: (error) => {
+      const next = errorsFrom(error, 'Couldn’t save the rule. Try again.')
+      setErrors(next)
+      // A chosen signal was deleted meanwhile: reload the list, so it drops out of the picker (and the next save).
+      if (next.signalIds) void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
+    },
   })
 
   function submit(event: FormEvent) {
@@ -438,7 +443,8 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       suppressFor: form.suppressFor.trim(),
       muted: form.muted,
       channelIds: form.channelIds,
-      signalIds: form.signalIds,
+      // Only signals the picker still lists (a rule's own can't be deleted while it uses them).
+      signalIds: signals ? form.signalIds.filter((s) => signals.some((known) => known.id === s) || rule?.signalIds.includes(s)) : form.signalIds,
     })
   }
 

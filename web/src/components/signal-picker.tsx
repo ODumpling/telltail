@@ -9,7 +9,7 @@ import { arrangeSignals, describeSignals, maxSelectedSignals, toggleSignalId } f
 /**
  * Checkboxes for every signal, ungrouped ones first, then under each group's heading: checked signals in one group
  * match any of them, the groups (and each ungrouped signal) all of them. At most {@link maxSelectedSignals} can be
- * checked. Ids with no signal (deleted meanwhile) stay selected until unchecked elsewhere, so nothing changes silently.
+ * checked.
  */
 export function SignalChecklist({
   signals,
@@ -46,9 +46,9 @@ export function SignalChecklist({
   return (
     <div role="group" aria-label={label} className="flex flex-col gap-2">
       {ungrouped.length > 0 && <ul className="flex flex-col gap-1">{ungrouped.map(box)}</ul>}
-      {groups.map((group) => (
-        <section key={group.key} aria-labelledby={`${id}-${group.key}`} className="flex flex-col gap-1">
-          <h4 id={`${id}-${group.key}`} className="text-xs font-medium text-muted-foreground">
+      {groups.map((group, i) => (
+        <section key={group.key} aria-labelledby={`${id}-group-${i}`} className="flex flex-col gap-1">
+          <h4 id={`${id}-group-${i}`} className="text-xs font-medium text-muted-foreground">
             {group.name}
           </h4>
           <ul className="flex flex-col gap-1">{group.signals.map(box)}</ul>
