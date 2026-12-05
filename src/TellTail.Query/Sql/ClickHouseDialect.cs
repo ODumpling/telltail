@@ -89,15 +89,17 @@ public sealed class ClickHouseDialect : ISqlDialect
     // also inside an object or array it returns, so no text it returns tells 9007199254740992.0 (a double) from
     // 9007199254740992. JSONType takes the path as arguments, so each key becomes the position of its value in its
     // parent (an element's index + 1; a member's place among the keys, the first of equal ones), found walking the
-    // returned text (which keeps order and keys), and the positions are passed as one argument each (0: missing).
+    // returned text (which keeps order and keys), and the positions are passed as one argument each (0: missing). The
+    // same walk gives the leaf's text, as Raw does.
     public string JsonInteger(string column, string path, IReadOnlyList<string> keys)
     {
-        var positions = $"arrayFold((acc, k) -> ({Step("acc.1", "k")}, arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+        var walk = $"arrayFold((acc, k) -> ({Step("acc.1", "k")}, arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
             + $"if({IsIndex("k")}, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), "
-            + $"JSONExtract({path}, 'Array(String)'), ({column}, emptyArrayInt64())).2";
-        var arguments = string.Concat(Enumerable.Range(1, keys.Count).Select(i => $", p[{i}]"));
-        var type = $"arrayMap(p -> if(has(p, 0), '', toString(JSONType({column}{arguments}))), [{positions}])[1]";
-        return $"if({type} IN ('Int64', 'UInt64'), toInt128OrNull({Raw(column, path)}), NULL)";
+            + $"JSONExtract({path}, 'Array(String)'), ({column}, emptyArrayInt64()))";
+        var positions = "tupleElement(t, 2)";
+        var arguments = string.Concat(Enumerable.Range(1, keys.Count).Select(i => $", {positions}[{i}]"));
+        var type = $"if(has({positions}, 0), '', toString(JSONType({column}{arguments})))";
+        return $"arrayMap(t -> if({type} IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL), [{walk}])[1]";
     }
 
     public string ExactInteger(string text) => $"toInt128({text})";

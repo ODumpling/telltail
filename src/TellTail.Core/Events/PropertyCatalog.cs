@@ -128,7 +128,8 @@ public sealed record PropertyCatalog(int Sampled, IReadOnlyList<AttributeSummary
     }
 
     // Scalars by JSON type and value: 1 and 1.0 are one number, "1" is a different (string) value. An integer of 2^53 or
-    // more in size is its own value (TQL compares it exactly), not the double it rounds to.
+    // more in size is its own value (TQL compares it exactly), not the double it rounds to; a whole double of that size
+    // stays a double (apart from the equal integer, which ingest never leaves next to it: it writes such doubles as integers).
     private sealed class JsonValueComparer : IEqualityComparer<JsonElement>
     {
         public static readonly JsonValueComparer Instance = new();
