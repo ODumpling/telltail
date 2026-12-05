@@ -385,13 +385,13 @@ public sealed class EventPredicate
                     var json = Json(property);
                     return e => json(e)?.ValueKind switch
                     {
-                    JsonValueKind.String => "string",
-                    JsonValueKind.Number => "number",
-                    JsonValueKind.True or JsonValueKind.False => "boolean",
-                    JsonValueKind.Null => "null",
-                    JsonValueKind.Object => "object",
-                    JsonValueKind.Array => "array",
-                    _ => null,
+                        JsonValueKind.String => "string",
+                        JsonValueKind.Number => "number",
+                        JsonValueKind.True or JsonValueKind.False => "boolean",
+                        JsonValueKind.Null => "null",
+                        JsonValueKind.Object => "object",
+                        JsonValueKind.Array => "array",
+                        _ => null,
                     };
                 }
 
