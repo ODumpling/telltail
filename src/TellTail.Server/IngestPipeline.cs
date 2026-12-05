@@ -44,7 +44,10 @@ public static class IngestPipeline
     /// <see cref="StoreAsync"/> for endpoints with their own error format: returns the failure's status and title
     /// (<c>Retry-After</c> is already set), or <c>null</c> once stored.
     /// </summary>
-    /// <remarks>Redaction rules (<see cref="IngestRedaction"/>) are applied here, so every ingest format and live tail see redacted events.</remarks>
+    /// <remarks>
+    /// Redaction rules (<see cref="IngestRedaction"/>) are applied here, so every ingest format and live tail see redacted
+    /// events. Syslog, which has no request, applies the default rules itself (<see cref="SyslogListeners"/>).
+    /// </remarks>
     public static async Task<StoreFailure?> TryStoreAsync(
         this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
     {

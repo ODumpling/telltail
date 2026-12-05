@@ -48,6 +48,25 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:BatchDelay` | `00:00:00.05` | Longest the writer waits for more records before committing a smaller batch (at most 1 minute) |
 | `Ingest:RetryAfter` | `00:00:01` | `Retry-After` sent when the queue is full (whole seconds, at least 1) |
 
+### Syslog
+
+[Syslog](/ingest/syslog) listeners, none by default. Each is `Ingest:Syslog:Listeners:<n>` (`0`, `1`, ...); read at startup. Syslog carries no API key: keep the ports internal.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Ingest:Syslog:Listeners:<n>:Protocol` | `Udp` | `Udp`, `Tcp` or `Tls` |
+| `Ingest:Syslog:Listeners:<n>:Port` | — | Required. `0` takes any free port (logged at startup) |
+| `Ingest:Syslog:Listeners:<n>:Address` | — | IP address to listen on. Unset: every address, IPv6 and IPv4 |
+| `Ingest:Syslog:Listeners:<n>:Format` | `Auto` | `Auto` (RFC 5424 when the header has a version, else RFC 3164), `Rfc5424` (or `5424`) or `Rfc3164` (or `3164`) |
+| `Ingest:Syslog:Listeners:<n>:MinimumLevel` | — | Messages below this level are dropped on arrival |
+| `Ingest:Syslog:Listeners:<n>:Properties:<Property>` | — | Added to every event as text, overriding a property of the same name (`Ingest:Syslog:Listeners:0:Properties:site=dc1`) |
+| `Ingest:Syslog:Listeners:<n>:MaxMessageSize` | `65536` | Longer messages are cut to this many bytes (480 to 1048576) |
+| `Ingest:Syslog:Listeners:<n>:MaxConnections` | `100` | TCP and TLS: more connections at once are closed on arrival |
+| `Ingest:Syslog:Listeners:<n>:IdleTimeout` | `01:00:00` | TCP and TLS: a connection that completes no message for this long is closed |
+| `Ingest:Syslog:Listeners:<n>:Certificate:Path` | — | TLS (required): a PFX file, or a PEM certificate when `KeyPath` is set; relative to the content root |
+| `Ingest:Syslog:Listeners:<n>:Certificate:KeyPath` | — | TLS: the PEM private key file |
+| `Ingest:Syslog:Listeners:<n>:Certificate:Password` | — | TLS: the PFX password, or the encrypted PEM key's |
+
 ## Query
 
 | Key | Default | Meaning |

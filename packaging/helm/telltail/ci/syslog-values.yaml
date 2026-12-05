@@ -1,0 +1,22 @@
+# CI: syslog listeners over UDP, TCP and TLS on a LoadBalancer Service.
+syslog:
+  listeners:
+    - protocol: udp
+      port: 5514
+      servicePort: 514
+      properties: { source: network }
+    - protocol: tcp
+      port: 5514
+      format: 3164
+      minimumLevel: Warning
+      maxMessageSize: 1048576
+      maxConnections: 50
+      idleTimeout: "00:30:00"
+    - protocol: tls
+      port: 6514
+      format: auto
+      tlsSecret: syslog-tls
+  service:
+    type: LoadBalancer
+    externalTrafficPolicy: Local
+    loadBalancerSourceRanges: [10.0.0.0/8]

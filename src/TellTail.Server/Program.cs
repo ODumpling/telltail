@@ -34,6 +34,7 @@ try
     builder.AddCluster();
     builder.AddEventStorage();
     builder.AddIngestPipeline();
+    builder.AddSyslogIngest();
     builder.AddOtlpGrpc();
     builder.AddLiveTail();
     builder.AddMetadataStorage();

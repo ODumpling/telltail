@@ -13,6 +13,11 @@ public sealed class IngestMetrics
     private readonly Counter<long> _rejected;
     private readonly Histogram<long> _batchSize;
     private readonly Histogram<double> _commitDuration;
+    private readonly Counter<long> _syslogReceived;
+    private readonly Counter<long> _syslogTruncated;
+    private readonly Counter<long> _syslogDropped;
+    private readonly UpDownCounter<long> _syslogConnections;
+    private readonly Counter<long> _syslogRefused;
 
     public IngestMetrics(IMeterFactory meterFactory)
     {
@@ -22,7 +27,32 @@ public sealed class IngestMetrics
         _rejected = _meter.CreateCounter<long>("telltail.ingest.requests.rejected", "{request}", "Requests refused because the queue was full.");
         _batchSize = _meter.CreateHistogram<long>("telltail.ingest.batch.size", "{record}", "Records per committed batch.");
         _commitDuration = _meter.CreateHistogram<double>("telltail.ingest.commit.duration", "s", "Time to store one batch.");
+        _syslogReceived = _meter.CreateCounter<long>("telltail.ingest.syslog.messages.received", "{message}", "Syslog messages received.");
+        _syslogTruncated = _meter.CreateCounter<long>("telltail.ingest.syslog.messages.truncated", "{message}", "Syslog messages cut to the listener's MaxMessageSize.");
+        _syslogDropped = _meter.CreateCounter<long>("telltail.ingest.syslog.messages.dropped", "{message}", "Syslog messages received but not stored.");
+        _syslogConnections = _meter.CreateUpDownCounter<long>("telltail.ingest.syslog.connections", "{connection}", "Open syslog TCP and TLS connections.");
+        _syslogRefused = _meter.CreateCounter<long>("telltail.ingest.syslog.connections.refused", "{connection}", "Syslog connections closed on arrival because the listener had MaxConnections open.");
     }
+
+    /// <param name="protocol"><c>udp</c>, <c>tcp</c> or <c>tls</c>, recorded as the <c>protocol</c> tag.</param>
+    internal void SyslogReceived(string protocol, bool truncated)
+    {
+        var tag = new KeyValuePair<string, object?>("protocol", protocol);
+        _syslogReceived.Add(1, tag);
+        if (truncated)
+        {
+            _syslogTruncated.Add(1, tag);
+        }
+    }
+
+    /// <param name="reason"><c>queue_full</c>, <c>error</c> or <c>shutdown</c>, recorded as the <c>reason</c> tag.</param>
+    internal void SyslogDropped(string reason, int messages) =>
+        _syslogDropped.Add(messages, new KeyValuePair<string, object?>("reason", reason));
+
+    internal void SyslogConnection(string protocol, int delta) =>
+        _syslogConnections.Add(delta, new KeyValuePair<string, object?>("protocol", protocol));
+
+    internal void SyslogRefused(string protocol) => _syslogRefused.Add(1, new KeyValuePair<string, object?>("protocol", protocol));
 
     internal void ObserveQueueDepth(Func<long> depth) =>
         _meter.CreateObservableGauge("telltail.ingest.queue.depth", depth, "{event}", "Events queued or being committed.");
