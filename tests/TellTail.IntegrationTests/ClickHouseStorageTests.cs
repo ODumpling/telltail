@@ -79,11 +79,11 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         }
 
         var (events, spans) = await SaveAndRun(30, 7);
-        Assert.Contains("TTL toDateTime(timestamp) + toIntervalDay(30) ", events, StringComparison.Ordinal);
-        Assert.Contains("TTL toDateTime(start) + toIntervalDay(7) ", spans, StringComparison.Ordinal);
+        Assert.Contains("TTL toDateTime(least(timestamp + toIntervalDay(30), toDateTime64('2106-02-07 06:28:15', 9, 'UTC'))) ", events, StringComparison.Ordinal);
+        Assert.Contains("TTL toDateTime(least(start + toIntervalDay(7), toDateTime64('2106-02-07 06:28:15', 9, 'UTC'))) ", spans, StringComparison.Ordinal);
 
         (events, spans) = await SaveAndRun(10, null);
-        Assert.Contains("TTL toDateTime(timestamp) + toIntervalDay(10) ", events, StringComparison.Ordinal);
+        Assert.Contains("TTL toDateTime(least(timestamp + toIntervalDay(10), toDateTime64('2106-02-07 06:28:15', 9, 'UTC'))) ", events, StringComparison.Ordinal);
         Assert.DoesNotContain(" TTL ", spans, StringComparison.Ordinal);
 
         // Keeping everything removes the TTL; a pass with nothing to change changes nothing.
@@ -170,6 +170,47 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         await store.AppendAsync(Enumerable.Range(0, 150).Select(i => Event(start.AddDays(i))).ToList(), Ct);
 
         Assert.Equal(150, (await store.SearchAsync(new EventSearch { Limit = 1000 }, Ct)).Count);
+    }
+
+    [Fact]
+    public async Task Retention_keeps_rows_from_1970_to_2149_under_the_longest_and_a_short_limit()
+    {
+        var server = fixture.Server(out var database);
+        var store = server.Services.GetRequiredService<ClickHouseEventStore>();
+        using var ch = fixture.Client(database);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE events MODIFY SETTING merge_with_ttl_timeout = 0", null, null, Ct);
+        await ch.ExecuteNonQueryAsync("ALTER TABLE spans MODIFY SETTING merge_with_ttl_timeout = 0", null, null, Ct);
+        var now = DateTimeOffset.UtcNow;
+        // The first and last times ingest accepts, one past the end of DateTime (2106), a day ago and now.
+        DateTimeOffset[] times =
+        [
+            DateTimeOffset.UnixEpoch, now.AddDays(-1), now,
+            DateTimeOffset.Parse("2120-01-01T00:00:00Z", CultureInfo.InvariantCulture),
+            DateTimeOffset.Parse("2149-06-06T23:59:59Z", CultureInfo.InvariantCulture),
+        ];
+        await store.AppendAsync(times.Select(Event).ToList(), Ct);
+        await store.AppendAsync(times.Select((t, i) => Span(t, $"{i + 1:x16}")).ToList(), Ct);
+
+        async Task<(long[] Events, long[] Spans)> Remaining()
+        {
+            await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
+            await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE spans FINAL", null, null, Ct);
+            var events = (await store.SearchAsync(new EventSearch { Limit = 100 }, Ct)).Select(e => e.Timestamp.UtcTicks / 10).Order().ToArray();
+            var spans = (await store.GetTraceAsync(TraceId, cancellationToken: Ct)).Select(s => s.Start.UtcTicks / 10).Order().ToArray();
+            return (events, spans);
+        }
+
+        // Longer than the time since 1970: the cutoff is before every partition (and the expiry past 2106).
+        var longest = TimeSpan.FromDays(TellTail.Data.Retention.RetentionSettings.MaxDays);
+        var result = await store.ApplyRetentionAsync(new RetentionPolicy(longest, longest), now, Ct);
+        Assert.Equal((0, 0L), (result.SegmentsDeleted, result.RowsDeleted));
+        var all = times.Select(t => t.UtcTicks / 10).Order().ToArray();
+        Assert.Equal((all, all), await Remaining());
+
+        // A short limit removes the old rows (by partition or TTL), never the ones stored after 2106.
+        await store.ApplyRetentionAsync(new RetentionPolicy(TimeSpan.FromHours(12), TimeSpan.FromHours(12)), now, Ct);
+        var kept = times.Skip(2).Select(t => t.UtcTicks / 10).Order().ToArray();
+        Assert.Equal((kept, kept), await Remaining());
     }
 
     [Fact]
