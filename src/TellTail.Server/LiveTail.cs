@@ -403,11 +403,15 @@ public sealed class TailHub(
             return null;
         }
 
-        // ci_contains lower-cases as the store does, so live tail matches what a search matches.
-        CaseMapping caseMapping;
+        // ci_contains lower-cases as the store does, so live tail matches what a search matches; other filters don't
+        // need the store's mapping (reading it may fail).
+        CaseMapping? caseMapping = null;
         try
         {
-            caseMapping = await events.CaseMappingAsync(cancellationToken);
+            if (EventPredicate.LowerCases(predicate))
+            {
+                caseMapping = await events.CaseMappingAsync(cancellationToken);
+            }
         }
         catch (InvalidOperationException ex)
         {

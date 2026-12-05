@@ -33,6 +33,25 @@ public sealed class EventPredicate
         return new EventPredicate(caseMapping ?? CaseMapping.Embedded).Build(filter);
     }
 
+    /// <summary>Whether the filter lower-cases text (<c>ci_contains</c>), and so needs the store's case mapping.</summary>
+    public static bool LowerCases(Predicate filter) => filter switch
+    {
+        AndPredicate both => LowerCases(both.Left) || LowerCases(both.Right),
+        OrPredicate either => LowerCases(either.Left) || LowerCases(either.Right),
+        NotPredicate negated => LowerCases(negated.Operand),
+        TextMatch m => m.Operator == TextMatchOperator.CiContains,
+        ValueComparison c => LowerCases(c.Left) || LowerCases(c.Right),
+        _ => false,
+    };
+
+    private static bool LowerCases(Operand operand) => operand switch
+    {
+        Arithmetic a => LowerCases(a.Left) || LowerCases(a.Right),
+        Negation n => LowerCases(n.Operand),
+        Conditional c => LowerCases(c.Condition) || LowerCases(c.Then) || LowerCases(c.Else),
+        _ => false,
+    };
+
     private Func<LogEvent, bool> Build(Predicate predicate)
     {
         switch (predicate)

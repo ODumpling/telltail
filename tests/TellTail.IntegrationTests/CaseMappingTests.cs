@@ -71,6 +71,17 @@ public sealed class CaseMappingTests
         Assert.Equal(stored, live);
     }
 
+    [Theory]
+    [InlineData("'x'", true)]
+    [InlineData("a ci_contains 'x'", true)]
+    [InlineData("@Level = 'Error' and not (a = 1 or b ci_contains 'x')", true)]
+    [InlineData("if a ci_contains 'x' then 1 else 0 = 1", true)]
+    [InlineData("-(1 + if a ci_contains 'x' then 1 else 2) < b", true)]
+    [InlineData("@Level = 'Error' or Path matches '^/api' or a like 'X%'", false)]
+    [InlineData("if a = 1 then b else c > 2", false)]
+    public void Knows_which_filters_lower_case(string filter, bool lowerCases) =>
+        Assert.Equal(lowerCases, EventPredicate.LowerCases(TqlParser.Parse(filter)));
+
     [Fact]
     public void A_store_mapping_lower_cases_only_what_it_lists()
     {

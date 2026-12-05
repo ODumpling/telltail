@@ -169,9 +169,14 @@ public sealed class LiveTailTests
         Assert.Contains("Couldn't read how ClickHouse lower-cases text", Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
         Assert.Equal(HubConnectionState.Connected, hub.State);
 
-        // Without a filter, nothing needs it.
+        // Filters without ci_contains don't need it, and still stream.
         await TailAsync(hub, Ct);
+        var levels = await TailAsync(hub, Ct, "@Level = 'Error' or Path matches '^/api'");
         Assert.Equal(1, reads);
+        var errors = new StringContent("""[{"message":"boom","level":"Error"}]""", Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync("/api/ingest/json", errors, Ct)).StatusCode);
+        var batch = await levels.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+        Assert.Equal(["boom"], batch.Events.Select(e => e.Message));
     }
 
     [Fact]

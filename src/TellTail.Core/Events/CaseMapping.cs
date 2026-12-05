@@ -8,8 +8,8 @@ namespace TellTail.Core.Events;
 /// the store's own data instead of the platform's Unicode data, which may be a different Unicode version and
 /// lower-case other characters. <see cref="Embedded"/> is the embedded store's <c>lower()</c>, from a fixed table
 /// (<c>CaseMapping.Table.cs</c>; <c>CaseMappingTests</c> checks it against the store and regenerates it with
-/// <c>UPDATE_GOLDEN=1</c>); a store whose mapping comes with its server (ClickHouse) reads it when it opens
-/// (<see cref="FromCodePoints"/>).
+/// <c>UPDATE_GOLDEN=1</c>); a store whose mapping comes with its server (ClickHouse) reads it from the server when
+/// first needed (<see cref="IEventQuery.CaseMappingAsync"/>, <see cref="FromCodePoints"/>).
 /// </summary>
 public sealed partial class CaseMapping
 {
