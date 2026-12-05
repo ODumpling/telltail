@@ -189,6 +189,14 @@ describe('tqlCompletions', () => {
     expect(labels('@Id = x|')).toEqual([])
     expect(labels('select count(*) group by @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
     expect(labels('select count(*) group by @|')).toEqual(expect.arrayContaining(['@Level']))
+    // A string or now() on the left: @Timestamp (and @Id) on the right.
+    expect(labels('now() - 7d < @|')).toEqual(['@Timestamp'])
+    expect(labels('@Level = 1 and now() <= @|')).toEqual(['@Timestamp'])
+    expect(labels('@Timestamp > now() - |', true)).toEqual([])
+    expect(labels("'2024-01-01' < @|")).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
+    expect(labels("'x' = @|")).toEqual(expect.arrayContaining(['@Id']))
+    expect(labels('Elapsed < @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('`now` = 1 and Elapsed > E|')).toEqual(expect.arrayContaining(['Elapsed']))
     // typeof() takes an attribute only.
     expect(labels('typeof(E|')).toEqual(expect.arrayContaining(['Elapsed', 'http.method']))
     expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['@Level']))

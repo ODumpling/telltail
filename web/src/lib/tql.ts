@@ -376,7 +376,16 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // has() takes a property, typeof() an attribute: no functions or if.
     const values = call !== 'has' && call !== 'typeof'
     // @Timestamp and @Id only compare with their literals: not in an expression, a branch, a text function or group by.
-    const timeOrId = !atBranch && !atOperand && !atGroupKey && !(call && textFunctions.has(call))
+    // A comparison whose left side is a string can be with @Timestamp or @Id the other way round ('...' < @Timestamp).
+    const left = atOperand ? leftOperand(before) : []
+    const afterString = comparison.has(prev?.text ?? '') && left.length === 1 && left[0].type === 'string'
+    const timeOrId = !atBranch && (!atOperand || afterString) && !atGroupKey && !(call && textFunctions.has(call))
+    // now() ... <op>: only @Timestamp after a comparison, only a duration after + or -.
+    if (atOperand && left.some((t, k) => t.type === 'name' && t.text.toLowerCase() === 'now' && left[k + 1]?.text === '(')) {
+      return comparison.has(prev.text) && names.includes('Timestamp')
+        ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] }
+        : null
+    }
     // hour_of_day() and day_of_week() take @Timestamp only.
     const timestampOnly = call === 'hour_of_day' || call === 'day_of_week'
     if (timestampOnly) {
@@ -415,6 +424,27 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     ]
     return { from, to, options }
   }
+}
+
+/**
+ * The tokens of the operand left of the operator that ends `tokens` (`now() - 7d` in `x and now() - 7d <`): back to the
+ * enclosing '(' or '[', a comma, another comparison, or a joining keyword.
+ */
+function leftOperand(tokens: Token[]): Token[] {
+  let depth = 0
+  let i = tokens.length - 2
+  for (; i >= 0; i--) {
+    const token = tokens[i]
+    if (token.type === 'close') depth++
+    else if (token.type === 'open') {
+      if (depth === 0) break
+      depth--
+    } else if (depth === 0) {
+      if (token.type === 'comma' || (token.type === 'operator' && comparison.has(token.text))) break
+      if (token.type === 'name' && /^(and|or|not|if|then|else|where|by|select)$/i.test(token.text)) break
+    }
+  }
+  return tokens.slice(i + 1, -1)
 }
 
 /** The (lower-case) name of the function call whose parentheses are open at the end of `tokens`, if any. */
