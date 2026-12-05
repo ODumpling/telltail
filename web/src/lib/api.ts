@@ -386,8 +386,8 @@ export const aggregateRowLimit = 10_000
  */
 export type AggregateQueryResult = AggregateResult & { from?: string; to?: string; ordered?: boolean; partial?: boolean }
 
-/** The query without its strings and quoted names. */
-const unquoted = (query: string) => query.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`]|``)*`/g, ' ')
+/** The query without its strings and quoted names (a quote inside one is doubled, as the server's lexer reads them). */
+const unquoted = (query: string) => query.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, ' ')
 
 /** Whether an aggregate query has `order by` (outside strings and quoted names). */
 export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))

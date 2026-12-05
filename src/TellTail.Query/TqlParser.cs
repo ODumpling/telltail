@@ -223,6 +223,12 @@ public static partial class TqlParser
                 }
 
                 var condition = WithAggregates("having", () => ParseExpression(0));
+                if (condition is Property)
+                {
+                    // A property on its own is one of events (this throws).
+                    RequireAggregates(condition, "having");
+                }
+
                 having = condition is Predicate or StringLiteral ? RequirePredicate(condition) : throw new TqlException(HavingHint, condition.Span);
                 RequireAggregates(having, "having");
                 next = ["and/or"];
@@ -348,13 +354,13 @@ public static partial class TqlParser
                 var text = operand.ToColumnText();
                 key = groupBy.FirstOrDefault(g => g.ToString() == text)
                     ?? (TqlNode?)aggregates.FirstOrDefault(a => a.ToString() == text)
-                    ?? RequireAggregates(operand, "order by");
+                    ?? RequireAggregates(operand, "order by", groupKeys: [.. groupBy.Select(g => g.ToString())]);
 
-                // A number expression of aggregates: text or true/false would sort as nothing (null).
+                // A number expression of aggregates: text, true/false or null would sort as nothing (null).
                 if (key is Operand expression && expression.Types() != ValueTypes.Number)
                 {
                     throw new TqlException(
-                        "order by sorts by a group key, a selected aggregate or a number expression of aggregates; this one is text or true/false.",
+                        "order by sorts by a group key, a selected aggregate or a number expression of aggregates; this one is text, true/false or null.",
                         expression.Span);
                 }
             }
@@ -382,7 +388,7 @@ public static partial class TqlParser
 
         // having and order by read aggregates (and order by group keys, which the caller has matched): no properties
         // outside an aggregate, at least one aggregate (when requireAggregate), and first() or last() only of a number.
-        private static T RequireAggregates<T>(T node, string clause, bool requireAggregate = true)
+        private static T RequireAggregates<T>(T node, string clause, bool requireAggregate = true, IReadOnlyCollection<string>? groupKeys = null)
             where T : TqlNode
         {
             var found = false;
@@ -418,7 +424,9 @@ public static partial class TqlParser
                         throw new TqlException(
                             clause == "having"
                                 ? $"having tests aggregates; {p} is a property of events. Filter events with where, or test an aggregate of {p}."
-                                : $"order by takes a group key or aggregates; {p} is neither. Group by {p}, or order by an aggregate of it.",
+                                : groupKeys?.Contains(p.ToColumnText()) == true
+                                    ? $"order by takes a group key on its own, as written in group by, or aggregates; to order by an expression of {p}, group by that expression."
+                                    : $"order by takes a group key or aggregates; {p} is neither. Group by {p}, or order by an aggregate of it.",
                             p.Span);
                     case Comparison c:
                         Check(c.Property);
@@ -1371,6 +1379,12 @@ public static partial class TqlParser
             }
 
             var name = negated ? "not in" : "in";
+            if (_clause is not null)
+            {
+                // A property of events is the error to report, whatever follows.
+                RequireAggregates(left, _clause, requireAggregate: false);
+            }
+
             if (left is not Property property)
             {
                 throw new TqlException(_clause is not null ? AggregateOperatorHint(left, name, _clause) : $"Put a property before {name} and a list after it, such as @Level {name} ['Error', 'Fatal'].", TextSpan.Between(left.Span, op.Span));
@@ -1445,7 +1459,7 @@ public static partial class TqlParser
             var span = TextSpan.Between(left.Span, right.Span);
             if (left is not Property property || right is not StringLiteral pattern)
             {
-                if (clause is not null && left is not Property)
+                if (clause is not null)
                 {
                     throw new TqlException(AggregateOperatorHint(left, name, clause), span);
                 }
@@ -1655,6 +1669,7 @@ public static partial class TqlParser
         {
             Predicate predicate => predicate,
             // In having or order by, a property on its own: it's one of events.
+            // (RequireAggregates always throws for a property; the cast only satisfies the type.)
             Property when _clause is not null => RequireAggregates(node, _clause) as Predicate ?? throw new InvalidOperationException(),
             StringLiteral text => new TextMatch(
                 new BuiltInProperty(target == TqlTarget.Spans ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),

@@ -33,7 +33,7 @@ public static class AlertQuery
 
         if (query.Aggregates[0] is { Function: AggregateFunction.First or AggregateFunction.Last } value)
         {
-            throw new TqlException($"Alert queries return a number; {value.Function.ToString().ToLowerInvariant()}() needn't be one.", value.Span);
+            throw new TqlException($"Alert queries take count, sum, avg, min, max or percentile; {value.Function.ToString().ToLowerInvariant()}() isn't supported.", value.Span);
         }
 
         // The one row is the value; having could leave none, and order by and limit change nothing.

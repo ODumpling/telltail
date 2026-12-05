@@ -136,6 +136,8 @@ describe('hasOrderBy', () => {
     ["select count(*) where m = 'order by'", false],
     ['select count(*) group by `order by`', false],
     ['select count(*) where order = 1 and by = 2', false],
+    ["select count(*) where Path = 'C:\\' group by @S order by sum(if @Level = 'Error' then 1 else 0)", true],
+    ["select count(*) where m = 'it''s order by' group by a", false],
   ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
 })
 
@@ -162,6 +164,8 @@ describe('dropsGroups', () => {
     ['select count(*) where limit > 5 and having = 1 group by a', false],
     ["select count(*) where m = 'limit 5' group by `having count(`", false],
     ['select count(*) group by a', false],
+    ["select count(*) where Path = 'C:\\' group by time(5m) having sum(if @Level = 'Error' then 1 else 0) > 0", true],
+    ["select count(*) where m = 'it''s limit 5' group by time(5m)", false],
   ])('%s', (query, expected) => expect(dropsGroups(query)).toBe(expected))
 })
 

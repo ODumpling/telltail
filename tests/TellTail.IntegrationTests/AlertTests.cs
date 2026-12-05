@@ -641,7 +641,8 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal("select count(*)", AlertQuery.Parse("").ToString());
         Assert.Equal("select max(Elapsed)", AlertQuery.Parse("select max(Elapsed)").ToString());
         Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select count(*) group by @Service"));
-        Assert.Contains("first() needn", Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select first(Elapsed)")).Message, StringComparison.Ordinal);
+        Assert.Contains("first() isn't supported", Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select first(Elapsed)")).Message, StringComparison.Ordinal);
+        Assert.Contains("last() isn't supported", Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select last(Elapsed * 1)")).Message, StringComparison.Ordinal);
         Assert.Contains("remove having", Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select count(*) having count(*) > 1")).Message, StringComparison.Ordinal);
         var limit = Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select count(*) limit 1"));
         Assert.Contains("remove order by and limit", limit.Message, StringComparison.Ordinal);
