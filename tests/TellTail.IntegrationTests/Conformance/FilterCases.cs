@@ -755,6 +755,8 @@ public static class FilterCases
         Event("a0000000-0000-0000-0000-000000000006", T0.AddSeconds(5), LogLevels.Information, "a6", 6, "{}"),
         Event("a0000000-0000-0000-0000-000000000007", T0.AddSeconds(6), LogLevels.Information, "a7", 7,
             """{"Tags":[["beta"]],"Items":[null,{"Qty":1}],"Matrix":[]}"""),
+        Event("a0000000-0000-0000-0000-000000000008", T0.AddSeconds(7), LogLevels.Information, "a8", 8,
+            """{"Big":[1e20,"x",{"a":1e20,"b":"y"},[-1e19,"z"]],"Obj":{"a":1e20,"b":"x","c":[1e20,"w"]},"Mix":[1e20,18446744073709551615],"Str":[1e20,"a,12345678901234567890123,b"],"Neg":[-9223372036854775808,-1e19],"Esc":[1e20,"q\"12345678901234567890123,"],"Tri":[1e20,2e20,3e20,"t"]}"""),
     ];
 
     /// <summary>Over <see cref="ArrayEvents"/>: the labels (a1 = the first event, ...) of the matches.</summary>
@@ -762,7 +764,7 @@ public static class FilterCases
     {
         // [?]: any element; false when the value isn't an array, so not ... also matches those.
         { "Tags[?] = 'beta'", ["a1", "a2"] },
-        { "not Tags[?] = 'beta'", ["a3", "a4", "a5", "a6", "a7"] },
+        { "not Tags[?] = 'beta'", ["a3", "a4", "a5", "a6", "a7", "a8"] },
         { "Tags[?] != 'beta'", ["a1", "a5", "a7"] },
         { "Tags[?] ci_contains 'BET'", ["a1", "a2", "a5"] },
         { "Tags[?] like 'g%'", ["a5"] },
@@ -786,7 +788,7 @@ public static class FilterCases
         { "Tags[*] != 'beta'", ["a3", "a5", "a7"] },
         { "Items[*].Qty > 0", ["a1", "a3", "a5"] },
         { "Items[*].Qty >= 0", ["a1", "a3", "a5"] },
-        { "not Items[*].Qty > 0", ["a2", "a4", "a6", "a7"] },
+        { "not Items[*].Qty > 0", ["a2", "a4", "a6", "a7", "a8"] },
         { "has(Items[*])", ["a1", "a2", "a3", "a5"] },
         { "Tags[*] = 'beta' and length(Tags) > 0", ["a2"] },
 
@@ -831,7 +833,7 @@ public static class FilterCases
         { "length(Tags) = 0", ["a3"] },
         { "length(Tags) = 4", ["a4"] },
         { "length(Items) = 1", ["a5"] },
-        { "length(Items) = null", ["a4", "a6"] },
+        { "length(Items) = null", ["a4", "a6", "a8"] },
         { "length(Orders[0].Items) = 2", ["a3"] },
         { "length(Orders[?].Items) = 0", ["a1"] },
         { "length(n[1]) = 2", ["a5"] },
@@ -839,6 +841,29 @@ public static class FilterCases
         // In if and with and/or.
         { "if Tags[?] = 'beta' then 1 else 0 = 1", ["a1", "a2"] },
         { "Items[?].Qty = 0.5 or Tags[?] = 'gamma'", ["a1", "a5"] },
+
+        // Whole doubles of 2^64 to 1e21 in size (and of -2^63 to -1e21) beside what a path goes to (#218).
+        { "Big[1] = 'x'", ["a8"] },
+        { "Big[?] = 'x'", ["a8"] },
+        { "Big[2].b = 'y'", ["a8"] },
+        { "Big[?].b = 'y'", ["a8"] },
+        { "Big[3][?] = 'z'", ["a8"] },
+        { "Big[?][?] = 'z'", ["a8"] },
+        { "Big[?] = 1e20", ["a8"] },
+        { "Big[*] != null", ["a8"] },
+        { "length(Big) = 4", ["a8"] },
+        { "length(Big[3]) = 2", ["a8"] },
+        { "typeof(Big[2]) = 'object'", ["a8"] },
+        { "Obj.a = 1e20", ["a8"] },
+        { "Obj.b = 'x'", ["a8"] },
+        { "Obj.c[?] = 'w'", ["a8"] },
+        { "Mix[1] = 18446744073709551615", ["a8"] },
+        { "Mix[1] = 18446744073709551614", [] },
+        { "Str[1] = 'a,12345678901234567890123,b'", ["a8"] },
+        { "Neg[0] = -9223372036854775808", ["a8"] },
+        { "Neg[1] = -1e19", ["a8"] },
+        { "Esc[1] = 'q\"12345678901234567890123,'", ["a8"] },
+        { "Tri[3] = 't'", ["a8"] },
     };
 
     /// <summary>

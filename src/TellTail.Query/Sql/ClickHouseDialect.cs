@@ -167,11 +167,14 @@ public sealed class ClickHouseDialect : ISqlDialect
     // writes a whole double as an integer (1.0 → 1); ingest stores no whole double that an exact integer comparison
     // (JsonInteger) could then read differently (see EventNormalizer: those of 2^53 to 2^64 in size become integers).
     public string AnyElement(string column, string path, string element, string condition) =>
-        $"arrayExists({element} -> {condition}, JSONExtractArrayRaw({Raw(column, path)}))";
+        $"arrayExists({element} -> {condition}, {Elements(Raw(column, path))})";
 
     // The raw text is read once.
     public string EveryElement(string column, string path, string element, string condition) =>
-        $"arrayMap(r -> JSONType(r) = 'Array' AND arrayAll({element} -> {condition}, JSONExtractArrayRaw(r)), [{Raw(column, path)}])[1]";
+        $"arrayMap(r -> JSONType(r) = 'Array' AND arrayAll({element} -> {condition}, {Elements("r")}), [{Raw(column, path)}])[1]";
+
+    // The raw text of each element of the array json (none when it isn't one), repaired (see Repair).
+    private static string Elements(string json) => $"arrayMap(tql_x -> {Repair("tql_x")}, JSONExtractArrayRaw({json}))";
 
     private static string ParameterType(SqlType type) => type switch
     {
@@ -192,9 +195,18 @@ public sealed class ClickHouseDialect : ISqlDialect
     // The raw JSON at keys (an Array(String) expression) in column, '' where there is none.
     private static string Fold(string column, string keys) => $"arrayFold((acc, k) -> {Step("acc", "k")}, {keys}, {column})";
 
-    // The raw JSON at key in the raw JSON json.
+    // The raw JSON at key in the raw JSON json, repaired (see Repair).
     private static string Step(string json, string key) =>
-        $"if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))";
+        $"arrayMap(tql_x -> {Repair("tql_x")}, [if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))])[1]";
+
+    // JSONExtractRaw (and JSONExtractArrayRaw) re-serialize what they return, and write a whole double from 2^64 to
+    // 1e21 in size as plain digits (1e20 → 100000000000000000000; below -2^63, from -1e21), which their JSON parser
+    // can't read back: an object or array holding one reads as nothing, so a path through it finds nothing (#218).
+    // Such a number in an object or array gets a fraction (100000000000000000000.0), which reads as the same double;
+    // strings (from a quote to the next unescaped quote, as ClickHouse writes them) and every other number are kept.
+    // Only text with 19 digits in a row is split up. A bare number is left as it is, for Overflowed.
+    private static string Repair(string json) =>
+        $$"""if(match({{json}}, '^[\\[{].*[0-9]{19}'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
 
     // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
     // functions take an index as a 32-bit int (no array has that many elements).

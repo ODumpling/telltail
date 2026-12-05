@@ -236,7 +236,7 @@ public sealed class ExpressionTests
         Assert.Equal(values, result.Parameters.Select(p => p.Value));
     }
 
-    private const string ChRaw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
+    private const string ChRaw = ClickHouseTranslatorTests.Raw;
 
     [Fact]
     public void Translates_to_clickhouse()

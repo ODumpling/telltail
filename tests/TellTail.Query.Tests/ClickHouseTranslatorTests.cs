@@ -5,14 +5,18 @@ namespace TellTail.Query.Tests;
 /// <summary>Golden tests: TQL → ClickHouse SQL + parameters (run for real by the ClickHouse integration tests).</summary>
 public sealed class ClickHouseTranslatorTests
 {
-    private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
-        + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
+    // Each step's JSON with a fraction on the whole doubles ClickHouse writes as digits it can't read back (#218).
+    internal const string Repair = """if(match(tql_x, '^[\\[{].*[0-9]{19}'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND """
+        + """isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), """
+        + """extractAll(tql_x, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), tql_x)""";
+    internal const string Raw = "arrayFold((acc, k) -> arrayMap(tql_x -> " + Repair + ", [if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
+        + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k))])[1], JSONExtract({tql0:String}, 'Array(String)'), attributes)";
     private const string Num = $"multiIf(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), "
         + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), toFloat64OrNull({Raw}), NULL)";
     // The leaf's text, and its type read from the column (JSONExtractRaw writes a whole double without its decimal
     // point) with the position of each key's value in its parent, from one walk of the path.
-    private const string Walk = "arrayFold((acc, k) -> (if(JSONType(acc.1) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
-        + "JSONExtractRaw(acc.1, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc.1, k)), arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+    private const string Walk = "arrayFold((acc, k) -> (arrayMap(tql_x -> " + Repair + ", [if(JSONType(acc.1) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
+        + "JSONExtractRaw(acc.1, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc.1, k))])[1], arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
         + "if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', "
         + "toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), JSONExtract({tql0:String}, 'Array(String)'), (attributes, emptyArrayInt64()))";
     private const string Exact = "arrayMap(t -> if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1]))) IN ('Int64', 'UInt64'), "
