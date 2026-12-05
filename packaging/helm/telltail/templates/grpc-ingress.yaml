@@ -1,4 +1,7 @@
 {{- if .Values.otlpGrpcIngress.enabled }}
+{{- if not .Values.otlpGrpcIngress.hosts }}
+{{- fail "otlpGrpcIngress.enabled needs at least one otlpGrpcIngress.hosts entry" }}
+{{- end }}
 {{- $fullname := include "telltail.fullname" . }}
 {{- /* Its own Service: Traefik reads the backend scheme from a Service annotation (it ignores appProtocol), and on the
      main Service that annotation would apply to the web port too. */}}

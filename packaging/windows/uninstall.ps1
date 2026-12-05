@@ -22,16 +22,19 @@ function Test-Inside([string]$Path, [string]$Folder) { ($Path.TrimEnd('\') + '\'
 
 $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
 $dataFromService = $false
+$serviceDir = $null
 if ($service) {
-    if (-not $PSBoundParameters.ContainsKey('InstallDir')) { $InstallDir = Split-Path $service.PathName.Trim('"') }
+    $serviceDir = Split-Path $service.PathName.Trim('"')
+    if (-not $PSBoundParameters.ContainsKey('InstallDir')) { $InstallDir = $serviceDir }
     $environment = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment -ErrorAction SilentlyContinue).Environment
     $dataSetting = @($environment) -like 'Storage__DataPath=*' | Select-Object -First 1
     if ($dataSetting -and -not $PSBoundParameters.ContainsKey('DataDir')) { $DataDir = ($dataSetting -split '=', 2)[1]; $dataFromService = $true }
 }
 
 $InstallDir = Resolve-FullPath $InstallDir
-# The service resolves a relative data path (e.g. typed into the registry by hand) against its app folder.
-if ($dataFromService -and -not [System.IO.Path]::IsPathRooted($DataDir)) { $DataDir = Join-Path $InstallDir $DataDir }
+# The service resolves a relative data path (e.g. typed into the registry by hand) against its own app folder,
+# even when -InstallDir names another one.
+if ($dataFromService -and -not [System.IO.Path]::IsPathRooted($DataDir)) { $DataDir = Join-Path $serviceDir $DataDir }
 $DataDir = Resolve-FullPath $DataDir
 # Checked before anything is removed: the service's settings are what locate the folders.
 if ($DataDir.TrimEnd('\') -eq $InstallDir.TrimEnd('\')) {

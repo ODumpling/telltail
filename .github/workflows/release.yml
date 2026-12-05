@@ -183,7 +183,7 @@ jobs:
           $data = "$env:ProgramData\TellTail"
           # Others' files, also named like TellTail's and in its folders; and TellTail's own, which go.
           $kept = 'not-telltail.txt', 'telltail.db.backup', 'telltail.db-backup', 'hot.duckdb.bak', 'keys\notes.txt',
-            'keys\backup\key-1.xml', 'segments\events\readme.txt'
+            'keys\backup\key-1.xml', 'keys\key-a.xmlx', 'segments\events\readme.txt', 'segments\events\backup\seg-1.parquet'
           $own = 'segments\events\2026\01\01\seg-x.parquet', 'segments\spans\2026\01\01\seg-y.bloom', 'migration\clickhouse.json'
           foreach ($file in $kept + $own) {
             $path = Join-Path $data $file
