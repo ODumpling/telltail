@@ -76,6 +76,17 @@ describe('exactJsonHubProtocol', () => {
     expect(parse()).toEqual([])
   })
 
+  it('gives each stream item its own exact values around a message type the JSON protocol skips', () => {
+    const item = (n: string) => `{"type":2,"invocationId":"1","item":{"events":[{"attributes":{"n":${n}}}],"dropped":0}}`
+    const messages = parse('{"type":99}', item('9007199254740993'), '{"type":99}', '{"type":6}', item('-9007199254740995'))
+
+    expect(messages.map((m) => m.type)).toEqual([2, 6, 2])
+    expect([messages[0], messages[2]].map((m) => JSON.stringify(batch(m).events[0].attributes.n))).toEqual([
+      '9007199254740993',
+      '-9007199254740995',
+    ])
+  })
+
   it('still rejects a malformed message', () => {
     expect(() => parse('{"type":2,"item":9007199254740993}')).toThrow('Invalid payload for StreamItem message.')
     expect(() => protocol.parseMessages('{"type":6}', NullLogger.instance)).toThrow('Message is incomplete.')
