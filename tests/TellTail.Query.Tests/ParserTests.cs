@@ -92,8 +92,62 @@ public sealed class ParserTests
     [InlineData("@Resource.`k8s-pod` like 'web-%'", "(@Resource.`k8s-pod` like 'web-%')")]
     [InlineData("@Resource.`a..b` = 'x'", "(@Resource.`a..b` = 'x')")]
     [InlineData("has(@Resource.host.name)", "has(@Resource.host.name)")]
+    [InlineData("n = 9007199254740993", "(n = 9007199254740993)")]
+    [InlineData("n = -9223372036854775808 or n = 18446744073709551615", "((n = -9223372036854775808) or (n = 18446744073709551615))")]
+    [InlineData("n = -(9007199254740993)", "(n = -9007199254740993)")]
+    [InlineData("n > 1e19 and n < 2e19", "((n > 1E+19) and (n < 2E+19))")]
+    [InlineData("n = 5.0 or n = 1.50", "((n = 5) or (n = 1.5))")]
+    [InlineData("n = 9007199254740993.0", "(n = 9007199254740992.0)")]
+    [InlineData("n = -9.007199254740993e15", "(n = -9007199254740992.0)")]
     public void Parses_to_the_expected_tree(string tql, string expected) =>
         Assert.Equal(expected, TqlParser.Parse(tql).ToString());
+
+    [Theory]
+    [InlineData("0", "0")]
+    [InlineData("000", "0")]
+    [InlineData("42", "42")]
+    [InlineData("9007199254740993", "9007199254740993")]
+    [InlineData("18446744073709551615", "18446744073709551615")]
+    [InlineData("18446744073709551616", "18446744073709551616")] // kept: exact against a stored 64-bit integer, a double against a stored double
+    [InlineData("99999999999999999999", "99999999999999999999")]
+    [InlineData("100000000000000000000", null)]
+    [InlineData("000000000000000000001", "1")] // leading zeros don't count
+    [InlineData("000009007199254740993", "9007199254740993")]
+    [InlineData("0000", "0")]
+    [InlineData("9.007199254740993e15", null)]
+    [InlineData("9007199254740993.0", null)]
+    [InlineData("5.000", null)]
+    [InlineData("1e3", null)]
+    [InlineData("1.5", null)]
+    [InlineData(".5", null)]
+    [InlineData("1.5e-9223372036854775808", null)]
+    [InlineData("1e99999999999999999999", null)]
+    public void Integers_written_as_digits_keep_their_exact_value(string number, string? expected) =>
+        Assert.Equal(expected, NumberLiteral.ParseInteger(number)?.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    [Theory]
+    [InlineData("n = 9007199254740993", true)]
+    [InlineData("n = -9223372036854775808", true)]
+    [InlineData("n = 18446744073709551615", true)]
+    [InlineData("n = -(-9223372036854775809)", true)] // 2^63 + 1, in the range once negated twice
+    [InlineData("n = -9223372036854775809", true)] // outside the range, but still exact against a stored integer
+    [InlineData("n = 18446744073709551616", true)]
+    [InlineData("n = 000009007199254740993", true)]
+    [InlineData("n = 9007199254740991", false)] // a double holds it exactly
+    [InlineData("n = 9007199254740993.0", false)]
+    [InlineData("n = 9007199254740992.5", false)]
+    [InlineData("n = 1e19", false)]
+    [InlineData("n = 1.5e-9223372036854775808", false)]
+    public void Only_integers_a_double_may_round_compare_exactly(string tql, bool exact)
+    {
+        var value = Assert.IsType<NumberLiteral>(Assert.IsType<Comparison>(TqlParser.Parse(tql)).Value);
+        Assert.Equal(exact, value.IsBeyondDouble);
+
+        // Printed and parsed again, it compares the same way.
+        var reparsed = Assert.IsType<NumberLiteral>(Assert.IsType<Comparison>(TqlParser.Parse(TqlParser.Parse(tql).ToString())).Value);
+        Assert.Equal((value.IsBeyondDouble, value.Value), (reparsed.IsBeyondDouble, reparsed.Value));
+        Assert.Equal(value.IsBeyondDouble ? value.Integer : null, reparsed.IsBeyondDouble ? reparsed.Integer : null);
+    }
 
     [Fact]
     public void Nodes_carry_their_source_spans()

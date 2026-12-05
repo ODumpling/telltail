@@ -8,3 +8,6 @@ Open it locally, then create the first (admin) user:
 {{- end }}
 Whoever opens it first creates the admin: do this before exposing it to others.
 OTLP/gRPC ingest: {{ include "telltail.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.otlpGrpcPort }}
+{{- if .Values.otlpGrpcIngress.enabled }}
+OTLP/gRPC through the ingress: {{ (first .Values.otlpGrpcIngress.hosts).host }}:{{ if .Values.otlpGrpcIngress.tls }}443{{ else }}80{{ end }}
+{{- end }}

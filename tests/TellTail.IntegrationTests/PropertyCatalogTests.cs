@@ -77,6 +77,19 @@ public sealed class PropertyCatalogTests
         Assert.Contains(attributes, a => a.Path.SequenceEqual(["Aa"])); // ties sort by name
     }
 
+    // Integers beyond 2^53 that round to the same double are different values (TQL compares them exactly).
+    [Fact]
+    public async Task Lists_large_integers_with_their_own_digits()
+    {
+        await using var server = TellTailFactory.With(NoCache);
+        var client = server.CreateAuthenticatedClient();
+        await Post(client, """[{ "message": "m", "N": 9007199254740993 }, { "message": "m", "N": 9007199254740992 }, { "message": "m", "N": 9007199254740993 }]""");
+
+        var values = Values(Attributes(await Get(client)), "N").Select(v => v.GetRawText());
+
+        Assert.Equal(["9007199254740993", "9007199254740992"], values);
+    }
+
     [Fact]
     public async Task Lists_at_most_the_most_common_values_per_property()
     {

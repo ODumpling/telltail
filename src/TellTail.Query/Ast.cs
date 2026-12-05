@@ -537,9 +537,63 @@ public sealed record StringLiteral(string Value, TextSpan Span) : Literal(Span)
     public override string ToString() => $"'{Value.Replace("'", "''", StringComparison.Ordinal)}'";
 }
 
+/// <param name="Value">The number as a 64-bit double (how TQL compares numbers in general).</param>
 public sealed record NumberLiteral(double Value, TextSpan Span) : Literal(Span)
 {
-    public override string ToString() => Value.ToString("R", CultureInfo.InvariantCulture);
+    /// <summary>The smallest integer of the 64-bit integer range (signed).</summary>
+    public static readonly Int128 MinInteger = long.MinValue;
+
+    /// <summary>The largest integer of the 64-bit integer range (unsigned).</summary>
+    public static readonly Int128 MaxInteger = ulong.MaxValue;
+
+    /// <summary>
+    /// The exact value when the number is written as an integer, digits only (<c>9007199254740993</c>, negated with
+    /// <c>-</c>, not <c>9.007199254740993e15</c> or <c>9007199254740993.0</c>), of at most 20 digits after leading zeros;
+    /// else null. <see cref="Value"/> rounds an integer beyond 2^53.
+    /// </summary>
+    public Int128? Integer { get; init; }
+
+    /// <summary>
+    /// Whether <see cref="Integer"/> needs comparing exactly: it is at least 2^53 in size, where a double can't hold every
+    /// integer, so <see cref="Value"/> may differ from it. A smaller integer compares exactly as a double with any stored
+    /// integer. Only a stored integer in the 64-bit range (<see cref="MinInteger"/> to <see cref="MaxInteger"/>) is read
+    /// exactly; other stored numbers compare as doubles.
+    /// </summary>
+    public bool IsBeyondDouble => Integer is { } i && Int128.Abs(i) >= 9007199254740992;
+
+    /// <summary>The number -x, keeping <see cref="Integer"/>.</summary>
+    public NumberLiteral Negate(TextSpan span) => new(-Value, span) { Integer = -Integer };
+
+    /// <summary>
+    /// TQL for the number that parses back to the same comparison: the integer as written, or the double, written with
+    /// a decimal point when it would otherwise read as an integer.
+    /// </summary>
+    public override string ToString()
+    {
+        if (Integer is { } i)
+        {
+            return i.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // A double of 2^53 or more in size written as digits would read back as an exact integer.
+        var text = Value.ToString("R", CultureInfo.InvariantCulture);
+        return Math.Abs(Value) >= 9007199254740992 && !text.AsSpan().TrimStart('-').ContainsAnyExcept("0123456789") ? text + ".0" : text;
+    }
+
+    /// <summary>
+    /// The exact value of a number written as TQL digits (no sign, decimal point or exponent) of at most 20 digits after
+    /// any leading zeros (2^64 has 20); else null.
+    /// </summary>
+    public static Int128? ParseInteger(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty || text.ContainsAnyExcept("0123456789"))
+        {
+            return null;
+        }
+
+        var digits = text.TrimStart('0');
+        return digits.Length <= 20 ? (digits.IsEmpty ? 0 : Int128.Parse(digits, NumberStyles.None, CultureInfo.InvariantCulture)) : null;
+    }
 }
 
 public sealed record BooleanLiteral(bool Value, TextSpan Span) : Literal(Span)

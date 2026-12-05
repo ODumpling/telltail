@@ -64,7 +64,8 @@ Unblock-File .\install.ps1, .\uninstall.ps1   # if downloaded from the internet
 - Settings are service environment variables (`HKLM\SYSTEM\CurrentControlSet\Services\TellTail\Environment`); then `Restart-Service TellTail`.
 - Logs go to the Windows Event Log (Application, source `TellTail.Server`).
 - Upgrade: run `install.ps1` from the newer package; data, folders and settings are kept.
-- Uninstall: `.\uninstall.ps1` keeps data; `.\uninstall.ps1 -RemoveData` deletes it.
+- Uninstall: `.\uninstall.ps1` keeps data; `.\uninstall.ps1 -RemoveData` deletes TellTail's own files from the data folder, and the folder too unless it holds other files.
+- A relative `Storage__DataPath` in the service's registry settings is relative to the app folder, for the service and both scripts. The data folder must be outside the app folder, which upgrades replace.
 
 If PowerShell blocks the scripts, run them with `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
 

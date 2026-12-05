@@ -40,12 +40,14 @@ try
     builder.Services.AddAlerts();
     builder.AddApiKeyAuthentication();
     builder.AddUserAuthentication();
+    builder.AddHttpsRequirement();
 
     app = builder.Build();
 
     app.InitializeMetadata();
     app.SecureKeyStorage();
 
+    app.UseHttpsRequirement();
     app.MapDefaultEndpoints();
     app.UseSpaFiles();
     app.UseCsrfProtection();

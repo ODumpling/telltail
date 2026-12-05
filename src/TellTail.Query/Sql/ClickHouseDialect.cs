@@ -85,6 +85,25 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Double(string expression) => $"toFloat64({expression})";
 
+    // The leaf's type is read from the column itself: JSONExtractRaw writes a whole double as an integer (1.0 → 1),
+    // also inside an object or array it returns, so no text it returns tells 9007199254740992.0 (a double) from
+    // 9007199254740992. JSONType takes the path as arguments, so each key becomes the position of its value in its
+    // parent (an element's index + 1; a member's place among the keys, the first of equal ones), found walking the
+    // returned text (which keeps order and keys), and the positions are passed as one argument each (0: missing). The
+    // same walk gives the leaf's text, as Raw does.
+    public string JsonInteger(string column, string path, IReadOnlyList<string> keys)
+    {
+        var walk = $"arrayFold((acc, k) -> ({Step("acc.1", "k")}, arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+            + $"if({IsIndex("k")}, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), "
+            + $"JSONExtract({path}, 'Array(String)'), ({column}, emptyArrayInt64()))";
+        var positions = "tupleElement(t, 2)";
+        var arguments = string.Concat(Enumerable.Range(1, keys.Count).Select(i => $", {positions}[{i}]"));
+        var type = $"if(has({positions}, 0), '', toString(JSONType({column}{arguments})))";
+        return $"arrayMap(t -> if({type} IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL), [{walk}])[1]";
+    }
+
+    public string ExactInteger(string text) => $"toInt128({text})";
+
     public string NullIfZero(string expression) => $"nullIf({expression}, 0)";
 
     // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.
@@ -141,9 +160,18 @@ public sealed class ClickHouseDialect : ISqlDialect
     // The raw JSON text at the path (a placeholder holding a JSON array of keys); empty when missing. Like a JSON
     // Pointer, a key steps into an array when it is a canonical index (0, 1, ... without leading zeros);
     // JSONExtractRaw counts array elements from 1.
-    private static string Raw(string column, string path) =>
-        $"arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{{0,17}})$'), "
-        + $"JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({path}, 'Array(String)'), {column})";
+    private static string Raw(string column, string path) => Fold(column, $"JSONExtract({path}, 'Array(String)')");
+
+    // The raw JSON at keys (an Array(String) expression) in column, '' where there is none.
+    private static string Fold(string column, string keys) => $"arrayFold((acc, k) -> {Step("acc", "k")}, {keys}, {column})";
+
+    // The raw JSON at key in the raw JSON json.
+    private static string Step(string json, string key) =>
+        $"if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))";
+
+    // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
+    // functions take an index as a 32-bit int (no array has that many elements).
+    private static string IsIndex(string key) => $"match({key}, '^(0|[1-9][0-9]{{0,9}})$') AND toInt64OrZero({key}) < 2147483647";
 
     // The key of double d, exactly as DuckDbDialect's: an integral value in the 64-bit integer range as integer text,
     // infinity as the largest finite double, anything else as its double text.

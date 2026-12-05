@@ -26,6 +26,9 @@ public sealed class AuthOptions
 
     /// <summary>Setup and login attempts allowed per client IP per minute.</summary>
     public int LoginAttemptsPerMinute { get; set; } = 10;
+
+    /// <summary>Take UI and API requests over HTTPS only, and send the sign-in cookies only over HTTPS (<see cref="HttpsRequirement"/>).</summary>
+    public bool RequireHttps { get; set; }
 }
 
 /// <summary>
@@ -97,7 +100,7 @@ public static class UserAuthentication
             cookie.Cookie.Name = CookieName;
             cookie.Cookie.HttpOnly = true;
             cookie.Cookie.SameSite = SameSiteMode.Strict;
-            cookie.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+            cookie.Cookie.SecurePolicy = options.RequireHttps ? CookieSecurePolicy.Always : CookieSecurePolicy.SameAsRequest;
             cookie.ExpireTimeSpan = TimeSpan.FromDays(7);
             cookie.SlidingExpiration = true;
             cookie.Events = new CookieAuthenticationEvents

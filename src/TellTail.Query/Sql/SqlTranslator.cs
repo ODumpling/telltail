@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace TellTail.Query.Sql;
@@ -463,6 +464,21 @@ public static class SqlTranslator
 
         private string Comparison(Comparison c)
         {
+            if (_listKeys is null && c.Property is AttributeProperty && c.Value is NumberLiteral { IsBeyondDouble: true })
+            {
+                // Read twice (exactly, and as a double): both reads walk the path through the same parameters, so the
+                // backend can walk it once.
+                _listKeys = [];
+                try
+                {
+                    return Comparison(c);
+                }
+                finally
+                {
+                    _listKeys = null;
+                }
+            }
+
             // != is not(=), so it holds wherever = is false, including for a missing or differently typed value.
             if (c.Operator == ComparisonOperator.NotEqual && (c.Value is NullLiteral || IsNullable(c.Property)))
             {
@@ -514,6 +530,15 @@ public static class SqlTranslator
             }
 
             var comparison = $"{expression} {Symbol(c.Operator)} {bound}";
+            if (c.Property is AttributeProperty attribute && c.Value is NumberLiteral { IsBeyondDouble: true, Integer: { } integer })
+            {
+                // An integer of 2^53 or more in size, which a double may round: a stored integer compares with it exactly,
+                // any other number as a double (like live tail).
+                var text = Bind(integer.ToString(CultureInfo.InvariantCulture), SqlType.String);
+                var exact = $"{dialect.JsonInteger(AttributesColumn, Path(attribute), attribute.Path)} {Symbol(c.Operator)} {dialect.ExactInteger(text)}";
+                return $"coalesce({exact}, {comparison}, false)";
+            }
+
             return nullable ? $"coalesce({comparison}, false)" : $"({comparison})";
         }
 
@@ -536,9 +561,22 @@ public static class SqlTranslator
         private string InListTerms(InList list)
         {
             var terms = new List<string>();
-            var listed = list.Property is BuiltInProperty { Field: BuiltIn.EventType }
-                ? list.Values.Where(v => v is not NumberLiteral n || IsEventType(n.Value)) // no event type equals the others
-                : list.Values;
+            IReadOnlyList<Literal> listed = list.Values;
+            if (list.Property is BuiltInProperty { Field: BuiltIn.EventType })
+            {
+                listed = [.. list.Values.Where(v => v is not NumberLiteral n || IsEventType(n.Value))]; // no event type equals the others
+            }
+            else if (list.Property is AttributeProperty)
+            {
+                // Integers a double may round are compared exactly, one by one.
+                foreach (var integer in list.Values.OfType<NumberLiteral>().Where(n => n.IsBeyondDouble))
+                {
+                    terms.Add(Comparison(new Comparison(list.Property, ComparisonOperator.Equal, integer, integer.Span)));
+                }
+
+                listed = [.. list.Values.Where(v => v is not NumberLiteral { IsBeyondDouble: true })];
+            }
+
             foreach (var group in listed.GroupBy(v => v is NullLiteral ? null : (SqlType?)Value(v).Type))
             {
                 var values = group.ToList();
@@ -623,8 +661,8 @@ public static class SqlTranslator
 
         private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Key(resource.Key));
 
-        // In an in list, each value's comparison reads the property through the same parameter, so the SQL repeats one
-        // expression (which the backend can compute once) rather than as many as there are values.
+        // In an in list (and an exact integer comparison), each read of the property goes through the same parameter, so
+        // the SQL repeats one expression (which the backend can compute once) rather than one per read.
         private Dictionary<string, string>? _listKeys;
 
         private string Key(string key)

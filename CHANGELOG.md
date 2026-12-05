@@ -6,6 +6,8 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Added
 
+- Helm chart: releases publish it to `oci://ghcr.io/odumpling/charts/telltail` and attach it to the GitHub release. New values: `autoscaling` (a HorizontalPodAutoscaler in scaled mode), `podDisruptionBudget` (scaled mode, on by default: at most one pod down at a time) and `otlpGrpcIngress` (OTLP/gRPC through an Ingress).
+- `Auth:RequireHttps=true` takes UI and API requests over HTTPS only: plain HTTP is redirected (or refused when no HTTPS port is known), HTTPS responses send HSTS, and sign-in cookies are always `Secure`. Ingest and health probes stay on plain HTTP.
 - TQL functions: `starts_with`, `ends_with`, `lower`, `upper`, `length`, `substring` and `index_of` on text (counted in code points); `hour_of_day(@Timestamp)` and `day_of_week(@Timestamp)` (UTC); `typeof(attribute)` (`'string'`, `'number'`, ... or null when missing); and `now()` with relative times, `@Timestamp > now() - 1h`. They work in filters, `if`, aggregates and `group by` (`select count(*) group by hour_of_day(@Timestamp)`), on every storage backend and in live tail, which upper- and lower-cases text as the store does.
 - **Query history:** the query box on the Events and Traces pages remembers the queries you run. Press <kbd>↑</kbd>/<kbd>↓</kbd> in the box to step through them, or pick one from the clock menu to run it again; **Clear history** deletes them. History is per user (shared while sign-in is off) and keeps your 50 most recent event filters, aggregate queries and trace filters. API: `GET`/`POST`/`DELETE /api/query-history`.
 - TQL arithmetic (`+ - * / %` on numbers, null on missing or non-numeric operands and on division by zero), comparisons of two properties or expressions (`Retries > MaxRetries`, `Bytes / 1024 > 10`) and `if <condition> then <a> else <b>`. Aggregates and `group by` take expressions: `select sum(if @Level = 'Error' then 1 else 0) group by Bytes / 1024`. Live tail matches the same events.
@@ -14,6 +16,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 ### Changed
 
 - **Breaking:** ClickHouse 24.3 or later is required: every read sets `max_parser_backtracks`, which older servers reject. Upgrade ClickHouse before deploying this release.
+- TQL compares an integer beyond 2^53, written as digits, exactly with a stored integer: `n = 9007199254740993` no longer also matches `9007199254740992`, on every storage backend and in live tail. A number written with a decimal point or exponent (`9.007199254740993e15`), and comparisons of two properties or expressions, still use 64-bit floating point.
 - **Breaking:** the ingest counters `telltail.ingest.events.committed` and `telltail.ingest.events.failed` are now `telltail.ingest.records.committed` and `telltail.ingest.records.failed`. They count log events and spans (split by the `signal` tag, `logs` or `traces`), so the old names were misleading. Update dashboards and alerts that use them.
 - CLEF `@t` and JSON `timestamp` accept ISO 8601 only. Values with extra text, such as `2026-12-03 Thursday`, are rejected.
 - OTLP/JSON trace and span ids must be hex. A base64 id is rejected with `400`. A log record or span link whose ids are the wrong length (trace ids are 16 bytes, span ids 8) is rejected.
@@ -34,6 +37,8 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- Windows: `uninstall.ps1 -RemoveData` deletes only TellTail's own files from the data folder, keeping other files there (and the folder with them). A relative `Storage__DataPath` in the service's registry settings resolves against the app folder in both scripts, as the service resolves it, and the uninstaller never deletes a data folder inside the app folder unless asked.
+- With `Kestrel:Endpoints` configured, OTLP/gRPC ingest is served on `Ingest:OtlpGrpcUrl` as one more endpoint; before, it was silently not served. A configured endpoint on the same port fails startup with a clear message.
 - Live tail shows integers beyond 2^53 with every digit (`9007199254740993` no longer shows as `9007199254740992`), like the event list and details.
 - On ClickHouse, live tail `ci_contains` lower-cases with the server's own Unicode data, so it matches the same events as a search (letters cased only in newer Unicode versions, such as Garay, matched in history but not in live tail).
 - `@EventType` compared with a negative, fractional or too-large number (`@EventType = -1`, `@EventType > 4.5`, `@EventType in [-1, 4.5, 5]`) no longer fails or matches a rounded event type on the embedded store; it gives the same results as ClickHouse and live tail.

@@ -1,13 +1,27 @@
 import { describe, expect, it } from 'vitest'
 // Shared with the integration tests, which check that this TQL parses on the server and matches the event.
-import fixture from './property-filter.cases.json'
+import type cases from './property-filter.cases.json'
+import fixtureText from './property-filter.cases.json?raw'
+import { parseJson } from '@/lib/json'
 import { appendFilter, propertyFilter, type FilterTarget } from '@/lib/property-filter'
+
+// As event details read it: integers beyond 2^53 keep their digits.
+const fixture = parseJson<typeof cases>(fixtureText)
 
 describe('propertyFilter', () => {
   it.each(fixture.cases.map((c) => [JSON.stringify(c.target), c] as const))('%s', (_, c) => {
     const target = c.target as FilterTarget
     expect(propertyFilter(target, c.value, 'include')).toBe(c.include)
     expect(propertyFilter(target, c.value, 'exclude')).toBe(c.exclude)
+  })
+
+  it('writes a large integer the browser rounded in e-notation, which compares as a double', () => {
+    // Where JSON.rawJSON is missing, event details hold 12345678901234567890 as the nearest double.
+    const rounded = JSON.parse('12345678901234567890') as number
+    expect(propertyFilter({ path: ['Id64'] }, rounded, 'include')).toBe('Id64 = 1.2345678901234567e+19')
+    expect(propertyFilter({ path: ['n'] }, -(2 ** 53), 'include')).toBe('n = -9.007199254740992e+15')
+    expect(propertyFilter({ path: ['n'] }, 2 ** 53 - 1, 'include')).toBe('n = 9007199254740991')
+    expect(propertyFilter({ path: ['n'] }, 1e21, 'include')).toBe('n = 1e+21')
   })
 
   it('compares @EventType as a number', () => {

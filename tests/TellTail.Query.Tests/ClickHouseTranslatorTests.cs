@@ -5,10 +5,20 @@ namespace TellTail.Query.Tests;
 /// <summary>Golden tests: TQL → ClickHouse SQL + parameters (run for real by the ClickHouse integration tests).</summary>
 public sealed class ClickHouseTranslatorTests
 {
-    private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,17})$'), "
+    private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
         + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
     private const string Num = $"multiIf(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), "
         + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), toFloat64OrNull({Raw}), NULL)";
+    // The leaf's text, and its type read from the column (JSONExtractRaw writes a whole double without its decimal
+    // point) with the position of each key's value in its parent, from one walk of the path.
+    private const string Walk = "arrayFold((acc, k) -> (if(JSONType(acc.1) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
+        + "JSONExtractRaw(acc.1, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc.1, k)), arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+        + "if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', "
+        + "toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), JSONExtract({tql0:String}, 'Array(String)'), (attributes, emptyArrayInt64()))";
+    private const string Exact = "arrayMap(t -> if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1]))) IN ('Int64', 'UInt64'), "
+        + $"toInt128OrNull(tupleElement(t, 1)), NULL), [{Walk}])[1]";
+    private const string IndexExact = "arrayMap(t -> if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1], tupleElement(t, 2)[2]))) "
+        + $"IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL), [{Walk}])[1]";
     private const string Str = $"if(JSONType({Raw}) = 'String', JSONExtractString({Raw}), NULL)";
     private const string Bool = $"if(JSONType({Raw}) = 'Bool', JSONExtractBool({Raw}) = 1, NULL)";
 
@@ -57,6 +67,18 @@ public sealed class ClickHouseTranslatorTests
         { "@Service != 'api'", "(NOT coalesce(service = {tql0:String}, false))", ["api"] },
         { "@Level >= 'Warning'", "coalesce(CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END >= {tql0:Float64}, false)", [3] },
         { "@EventType = 42", "(template_hash = {tql0:Float64})", [42.0] },
+        {
+            "n = 18446744073709551615",
+            $"coalesce({Exact} "
+                + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
+            ["[\"n\"]", 18446744073709551615.0, "18446744073709551615"]
+        },
+        {
+            "a.`0` = 18446744073709551615",
+            $"coalesce({IndexExact} "
+                + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
+            ["[\"a\",\"0\"]", 18446744073709551615.0, "18446744073709551615"]
+        },
         { "@Id = '0193a1b2-0000-7000-8000-000000000001'", "(id = {tql0:UUID})", [Guid.Parse("0193a1b2-0000-7000-8000-000000000001")] },
         // Ranges order ids by their bytes (their text), like the embedded store, not by ClickHouse's UUID order.
         {

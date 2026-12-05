@@ -441,6 +441,86 @@ public static class FilterCases
         .Where(c => c.GetProperty("include").ValueKind == JsonValueKind.String)
         .Select(c => c.GetProperty("include").GetString()!));
 
+    /// <summary>Integers beyond 2^53, which doubles round, at the ends of the 64-bit range and around them.</summary>
+    public static readonly LogEvent[] IntegerEvents =
+    [
+        .. new[]
+        {
+            """{"n":9007199254740993}""", """{"n":9007199254740992}""", """{"n":9223372036854775807}""", """{"n":9223372036854775808}""",
+            """{"n":18446744073709551615}""", """{"n":-9223372036854775808}""", """{"n":-9007199254740993}""", """{"n":1.5}""",
+            """{"n":"9007199254740993"}""", "{}", """{"n":1e300}""", """{"o":{"n":9007199254740993}}""",
+            // Just outside the 64-bit range: compared as doubles everywhere.
+            """{"n":-9223372036854775809}""", """{"n":18446744073709551616}""",
+            // A double with the digits of an integer (stored as written, not through ingest, which writes it as one).
+            """{"n":9007199254740992.0}""",
+            // The same nested, and an object member whose name is an index.
+            """{"o":{"n":9007199254740992.0}}""", """{"a":[9007199254740993,9007199254740992.0]}""", """{"o":{"0":9007199254740993}}""",
+            // Deeper paths, and an index past what the JSON functions take (2^32), in an array and as a member name.
+            """{"a":[[[[9007199254740992.0]]]]}""", """{"a":[{"0":[1,9007199254740992.0]}]}""", """{"b":[9007199254740993]}""",
+            """{"b":{"4294967296":9007199254740993}}""",
+            // A repeated member name (the first one counts) and an escaped one.
+            """{"d":{"k":1,"k":9007199254740993,"x":9007199254740992.0}}""", """{"e":{"\u006b":9007199254740993}}""",
+        }.Select((json, i) => Event($"40000000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
+    ];
+
+    /// <summary>Over <see cref="IntegerEvents"/>: the labels (i1 = the first event, ...) of the matches.</summary>
+    public static TheoryData<string, string[]> Integers => new()
+    {
+        // An integer literal (digits) of 2^53 or more in size compares exactly with a stored integer in the 64-bit range;
+        // a stored number outside it, or not an integer (9007199254740992.0 too), compares as a double.
+        { "n = 9007199254740993", ["i1", "i15"] },
+        { "n = 9007199254740992", ["i2", "i15"] },
+        { "9007199254740993 = n", ["i1", "i15"] },
+        { "n = 9.007199254740993e15", ["i1", "i2", "i15"] },
+        { "n = 9007199254740993.0", ["i1", "i2", "i15"] },
+        { "o.n = 9007199254740993", ["i12", "i16"] },
+        { "o.n = 9007199254740992", ["i16"] },
+        { "a.`0` = 9007199254740993", ["i17"] },
+        { "a.`0` = 9007199254740992", [] },
+        { "a.`1` = 9007199254740993", ["i17"] },
+        { "o.`0` = 9007199254740993", ["i18"] },
+        { "o.`0` = 9007199254740992", [] },
+        { "a.`0`.`0`.`0`.`0` = 9007199254740993", ["i19"] },
+        { "a.`0`.`0`.`1` = 9007199254740993", ["i20"] },
+        { "a.`0`.`0`.`1` = 9007199254740992", ["i20"] },
+        { "a.`0`.`0`.`0` = 9007199254740993", [] },
+        { "b.`0` = 9007199254740993", ["i21"] },
+        { "b.`4294967296` = 9007199254740993", ["i22"] },
+        { "d.k = 9007199254740993", [] },
+        { "d.k = 1", ["i23"] },
+        { "d.x = 9007199254740992", ["i23"] },
+        { "d.x = 9007199254740993", ["i23"] },
+        { "e.k = 9007199254740993", ["i24"] },
+        { "n != 9007199254740993", ["i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13", "i14", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24"] },
+        { "n > 9007199254740992", ["i1", "i3", "i4", "i5", "i11", "i14"] },
+        { "n >= 9007199254740993", ["i1", "i3", "i4", "i5", "i11", "i14", "i15"] },
+        { "n < 9007199254740993", ["i2", "i6", "i7", "i8", "i13"] },
+        { "9007199254740993 > n", ["i2", "i6", "i7", "i8", "i13"] },
+        { "n <= -9007199254740993", ["i6", "i7", "i13"] },
+        { "n < -9007199254740992", ["i6", "i7", "i13"] },
+        { "n = -9007199254740993", ["i7"] },
+        { "n = -(9007199254740993)", ["i7"] },
+        { "n = -(-9223372036854775809)", [] },
+        { "n = 9223372036854775807", ["i3"] },
+        { "n = 9223372036854775808", ["i4"] },
+        { "n > 9223372036854775807", ["i4", "i5", "i11", "i14"] },
+        { "n = 18446744073709551615", ["i5", "i14"] },
+        { "n = -9223372036854775808", ["i6", "i13"] },
+        { "n in [9007199254740993, 1.5]", ["i1", "i8", "i15"] },
+        { "n in [9007199254740992, 9223372036854775808, 2]", ["i2", "i4", "i15"] },
+        { "n not in [9007199254740993, 18446744073709551615]", ["i2", "i3", "i4", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24"] },
+        { "n = 9007199254740993 or n = 1.5", ["i1", "i8", "i15"] },
+        { "n = '9007199254740993'", ["i9"] },
+
+        // 2^64: exact against the largest unsigned 64-bit integer (a stored integer), equal as a double to 2^64 stored.
+        { "n = 18446744073709551616", ["i14"] },
+
+        // Other numbers compare as doubles: a smaller integer is exact anyway; a decimal point or exponent asks for a double.
+        { "n > 1", ["i1", "i2", "i3", "i4", "i5", "i8", "i11", "i14", "i15"] },
+        { "n > 9007199254740993.5", ["i3", "i4", "i5", "i11", "i14"] },
+        { "n = 9.223372036854775808e18", ["i3", "i4"] },
+    };
+
     /// <summary>Letters with upper and lower case only since Unicode 16, which stores may or may not lower-case (#186).</summary>
     public static readonly LogEvent[] CasedEvents =
     [

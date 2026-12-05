@@ -95,6 +95,7 @@ public static class OidcAuthentication
         }
 
         services.AddScoped<OidcSignIn>();
+        var secure = HttpsRequirement.RequiresHttps(configuration) ? CookieSecurePolicy.Always : CookieSecurePolicy.SameAsRequest;
         authentication.AddOpenIdConnect(Scheme, options.DisplayName, oidc =>
         {
             oidc.Authority = options.Authority;
@@ -113,9 +114,9 @@ public static class OidcAuthentication
             // need SameSite=None). The sign-in cookie itself stays Strict: the callback only sets it.
             oidc.ResponseMode = OpenIdConnectResponseMode.Query;
             oidc.CorrelationCookie.SameSite = SameSiteMode.Lax;
-            oidc.CorrelationCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+            oidc.CorrelationCookie.SecurePolicy = secure;
             oidc.NonceCookie.SameSite = SameSiteMode.Lax;
-            oidc.NonceCookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+            oidc.NonceCookie.SecurePolicy = secure;
 
             oidc.Scope.Clear();
             foreach (var scope in options.Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
