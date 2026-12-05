@@ -202,7 +202,8 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
     private static bool IsConflict(DbUpdateException exception) =>
         exception is DbUpdateConcurrencyException
         || exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation or PostgresErrorCodes.ForeignKeyViolation }
-        || exception.InnerException is SqliteException { SqliteErrorCode: 19 }; // SQLITE_CONSTRAINT
+        // SQLITE_CONSTRAINT_UNIQUE, _PRIMARYKEY, _FOREIGNKEY (not NOT NULL or CHECK: those are bugs).
+        || exception.InnerException is SqliteException { SqliteExtendedErrorCode: 2067 or 1555 or 787 };
 
     /// <summary>False if it doesn't exist. Its links and any defaults pointing at it go with it.</summary>
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>

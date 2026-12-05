@@ -224,7 +224,8 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
       setErrors(errorsFrom(e, 'Couldn’t save the workspace. Try again.'))
       if (e instanceof ApiError && e.status === 409) {
         await queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
-        setConflict(true)
+        // An edit can start again from the current version; a create just tries again.
+        setConflict(!!initial)
       }
     },
   })

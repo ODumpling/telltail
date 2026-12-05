@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data;
+using TellTail.Data.Audit;
 using TellTail.Data.Users;
 using static TellTail.Server.WorkspaceEndpoints;
 
@@ -213,14 +214,22 @@ public sealed class WorkspaceTests : IAsyncDisposable
         Assert.Equal(3, (await fresh.Content.ReadFromJsonAsync<WorkspaceDto>(Ct))!.Version);
 
         // Adding what it holds already changes nothing, so an open edit isn't made stale.
+        var audited = await UpdatesAuditedAsync();
         var same = await other.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { signalIds = new[] { api.Id, 999_999 } }, Ct);
         Assert.Equal(3, (await same.Content.ReadFromJsonAsync<WorkspaceDto>(Ct))!.Version);
+        Assert.Equal(audited, await UpdatesAuditedAsync());
 
         // Additions are checked like edits, and need the right to edit.
         var bad = await ErrorsAsync(await other.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { queries = new[] { new { title = "x", kind = "events", query = "a >" } } }, Ct));
         Assert.True(bad.TryGetProperty("queries[0].query", out _));
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
         Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { signalIds = new[] { api.Id } }, Ct)).StatusCode);
+    }
+
+    private async Task<int> UpdatesAuditedAsync()
+    {
+        await using var scope = _server.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.CountAsync(e => e.Action == AuditActions.WorkspaceUpdate, Ct);
     }
 
     [Fact]

@@ -73,7 +73,7 @@ public static class WorkspaceEndpoints
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var change = await workspaces.CreateAsync(request, shared ? null : userId, cancellationToken);
-        if (Refused(change) is { } refused)
+        if (Refused(change, CreateConflict) is { } refused)
         {
             return refused;
         }
@@ -147,7 +147,7 @@ public static class WorkspaceEndpoints
         }
 
         var change = await workspaces.AddAsync(id, request, cancellationToken);
-        if (Refused(change) is { } failed)
+        if (Refused(change, AddConflict) is { } failed)
         {
             return failed;
         }
@@ -241,12 +241,17 @@ public static class WorkspaceEndpoints
                 ? (null, workspace)
                 : (TypedResults.Problem(statusCode: StatusCodes.Status403Forbidden, title: "Only Editors and Admins manage shared workspaces."), workspace);
 
-    /// <summary>The response for a change that didn't happen; null if it did.</summary>
-    private static IResult? Refused(WorkspaceChange change) =>
+    private const string EditConflict =
+        "This workspace, or a signal or dashboard in it, changed since this edit started. Load the current version, then try again.";
+
+    private const string CreateConflict = "A chosen signal or dashboard was deleted meanwhile. Try again.";
+
+    private const string AddConflict = "The workspace kept changing while this was saved. Try again.";
+
+    /// <summary>The response for a change that didn't happen (<paramref name="conflict"/>: a 409's title); null if it did.</summary>
+    private static IResult? Refused(WorkspaceChange change, string conflict = EditConflict) =>
         change.Conflict
-            ? TypedResults.Problem(
-                statusCode: StatusCodes.Status409Conflict,
-                title: "This workspace, or a signal or dashboard in it, changed since this edit started. Load the current version, then try again.")
+            ? TypedResults.Problem(statusCode: StatusCodes.Status409Conflict, title: conflict)
             : change.Errors is { } errors
                 ? errors.TryGetValue("", out var limit)
                     ? TypedResults.Problem(statusCode: StatusCodes.Status400BadRequest, title: limit[0])
