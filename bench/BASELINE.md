@@ -135,7 +135,8 @@ gRPC off.
 | CLEF, sustained 120 s (8.88M events) | 32 × 1000 | **74,000 events/s** | 341 / 934 / 1792 | 0 |
 
 Then, over those 8.88M events (all sealed: 12 segments, 1.04 GB, ~117 bytes per event), searches with no match,
-concurrency 1, 20 s each, p50 ms. "16 threads": the same data, the server restarted without affinity, afterwards.
+concurrency 1, 20 s each, p50 ms. "16 threads": the same data, the server restarted without affinity, afterwards, with no other work running and the
+load generator still on `FF00` (sharing CPUs with the server); so part of the 4-core/16-thread gap is that other work.
 
 | Search (no match) | 4 cores | 16 threads |
 |---|--:|--:|
@@ -151,11 +152,12 @@ A filter read from the JSON scans ~6.8M of these generator events per second on 
 ### Against the plan's targets
 
 - Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s on 4 cores of a desktop CPU (affinity-limited, not a
-  dedicated machine; 2.5× the target), 105,700 unconstrained on 12 cores.
+  dedicated machine; 2.5× the target); 105,700 unconstrained on the 12-core M3 Pro above.
 - Property filter over 10M events < 1 s: **met for shredded properties** (each segment's 16 most frequent top-level
   properties by default; more with `Storage:ShreddedProperties`). The no-match filter the target was measured with,
-  `RequestId = 'no-such-id'`, went from 6,066 ms over 45.9M events (1.3 s per 10M, 12 cores, before shredding) to
-  181 ms over 8.88M (0.2 s per 10M, 4 cores). **Revised** for properties read from the JSON (nested ones, and
+  `RequestId = 'no-such-id'`, took 6,066 ms over 45.9M events before shredding (1.3 s per 10M, on the M3 Pro above
+  under other load) and 181 ms over 8.88M here (0.2 s per 10M, 4 cores); on one machine, shredding took it from 953 to
+  83 ms over ~12.3M (property shredding, above). **Revised** for properties read from the JSON (nested ones, and
   top-level ones outside a segment's top N): < 2 s per 10M on 4 cores (measured ~1.5 s; ~0.75 s on 16 threads) until
   nested paths are shredded too (#213).
 
@@ -188,7 +190,7 @@ dotnet build bench/TellTail.LoadGen -c Release
 Storage__DataPath=/tmp/telltail-4core Ingest__OtlpGrpcUrl= Ingest__RequireApiKey=false \
   Storage__Seal__Interval=00:00:10 Storage__Compaction__Enabled=false \
   taskset -c 0-3 dotnet src/TellTail.Server/bin/Release/net10.0/TellTail.Server.dll --urls http://127.0.0.1:5341
-taskset -c 4-7 dotnet bench/TellTail.LoadGen/bin/Release/net10.0/TellTail.LoadGen.dll --mode clef --concurrency 32 --batch 1000 --duration 120
-# (first admin + read key as above, once the last seal is done)
-taskset -c 4-7 dotnet bench/TellTail.LoadGen/bin/Release/net10.0/TellTail.LoadGen.dll --mode search --concurrency 1 --duration 20 --query "Client.Ip = 'no-such-ip'"
+taskset -c 4-7,12-15 dotnet bench/TellTail.LoadGen/bin/Release/net10.0/TellTail.LoadGen.dll --mode clef --concurrency 32 --batch 1000 --duration 120
+# First admin + read key as above; wait ~20 s after the load ends (seal interval 10 s) so no rows are left in the hot table
+taskset -c 4-7,12-15 dotnet bench/TellTail.LoadGen/bin/Release/net10.0/TellTail.LoadGen.dll --mode search --concurrency 1 --duration 20 --query "Client.Ip = 'no-such-ip'"
 ```
