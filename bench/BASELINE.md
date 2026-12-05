@@ -119,13 +119,39 @@ skips repeats with one array check. Gram loop alone (in-memory, best of 5): 460 
 
 What is left is mostly reading the messages back and hashing each gram once.
 
+### Four cores (#126)
+
+Recorded 2026-12-05 on `4bc6e80` (main), Release, embedded store. **Machine:** AMD Ryzen 7 9800X3D (8 cores, 16
+threads), 32 GB RAM, Windows 11, .NET 10.0.15. The server was limited to 4 physical cores (one thread each:
+`start /affinity 55`, so `Environment.ProcessorCount` and DuckDB see 4), the load generator ran on the other cores
+(`/affinity FF00`). Not a quiet machine: a code review's build and test run overlapped part of it. Fresh data folder,
+`Storage__Seal__Interval=00:00:10`, `Storage__Compaction__Enabled=false`, gRPC off.
+
+| Ingest | Concurrency × batch | Throughput | p50 / p90 / p99 ms | Errors |
+|---|---|--:|---|---|
+| CLEF, sustained 120 s (8.88M events) | 32 × 1000 | **74,000 events/s** | 341 / 934 / 1792 | 0 |
+
+Then, over those 8.88M events (all sealed: 12 segments, 1.04 GB), searches with no match, concurrency 1, 20 s each, p50 ms:
+
+| Search (no match) | 4 cores | 16 threads |
+|---|--:|--:|
+| `StatusCode = 999` (shredded number) | 69 | |
+| `Application = 'no-such-app'` (shredded string) | 75 | |
+| `RequestId = 'no-such-id'` (shredded string, a distinct value per event) | 181 | 89 |
+| `Client.Ip = 'no-such-ip'` (nested: not shredded, read from the JSON) | **1,311** | 656 |
+| `'no such text'` (message: token bloom sidecars) | 5.5 | |
+
+A filter read from the JSON scans ~6.8M events/s on 4 cores (1.5 s per 10M), ~13.5M events/s on 16 threads.
+
 ### Against the plan's targets
 
-- Ingest ≥ 30k events/s on 4 cores: 105,700 events/s sustained here, but unconstrained on 12 cores; the 4-core
-  figure is unverified until a run with the server limited to 4 cores.
-- Property filter over 10M events < 1 s: **met** for shredded properties (the top 16 per segment by default): a no-match
-  filter took 83 ms over 12.3M sealed events (above). Before shredding it scanned ~7.5M events/s (6.1 s over 45.9M);
-  filters on properties outside a segment's top N still take that path.
+- Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s sustained with the server limited to 4 cores
+  (above; 105,700 unconstrained on 12 cores).
+- Property filter over 10M events < 1 s: **met for shredded properties** (each segment's 16 most frequent top-level
+  properties by default, `Storage:ShreddedProperties`): 69–181 ms for a no-match filter over 8.88M events on 4 cores,
+  83 ms over 12.3M on 12 cores. **Revised** for the rest (nested properties, and top-level ones outside a segment's
+  top N), which are read from the JSON: ~1.5 s per 10M on 4 cores, ~0.75 s on 16 threads (6.1 s over 45.9M before
+  shredding). Shredding nested paths too is #213.
 
 ## Reproduce
 
@@ -149,4 +175,8 @@ dotnet run -c Release --project bench/TellTail.LoadGen -- --mode clef --concurre
 dotnet run -c Release --project bench/TellTail.LoadGen -- --mode otlp-logs --rate 100 --concurrency 8 --batch 100
 dotnet run -c Release --project bench/TellTail.LoadGen -- --mode search --concurrency 1 --query "StatusCode >= 500"
 dotnet run -c Release --project bench/TellTail.LoadGen -- --mode aggregate --query "select count(*) group by @Level"
+
+# Server on 4 cores, load generator on the others (Linux; on Windows: start /affinity 55 ... and /affinity FF00 ...)
+taskset -c 0-3 dotnet src/TellTail.Server/bin/Release/net10.0/TellTail.Server.dll --urls http://127.0.0.1:5341
+taskset -c 4-15 dotnet bench/TellTail.LoadGen/bin/Release/net10.0/TellTail.LoadGen.dll --mode clef --concurrency 32 --batch 1000 --duration 120
 ```
