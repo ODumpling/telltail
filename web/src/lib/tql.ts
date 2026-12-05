@@ -373,23 +373,30 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     const atOperand = prev?.type === 'operator' || (prev?.type === 'star' && isOperand(subject?.type ?? null))
     const nowHere = atOperand && comparison.has(prev.text) && subject?.text.toLowerCase() === '@timestamp'
     const conditions = !atAggregate && !atGroupKey && !call && !atBranch && !atOperand
-    const values = call !== 'has'
-    // @Timestamp and @Id only compare with their literals: not in an expression, a branch or a text function.
-    const timeOrId = !atBranch && !atOperand && !(call && textFunctions.has(call))
+    // has() takes a property, typeof() an attribute: no functions or if.
+    const values = call !== 'has' && call !== 'typeof'
+    // @Timestamp and @Id only compare with their literals: not in an expression, a branch, a text function or group by.
+    const timeOrId = !atBranch && !atOperand && !atGroupKey && !(call && textFunctions.has(call))
     // hour_of_day() and day_of_week() take @Timestamp only.
     const timestampOnly = call === 'hour_of_day' || call === 'day_of_week'
     if (timestampOnly) {
       return names.includes('Timestamp') ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] } : null
     }
+    // @Timestamp compares with a date string or now() only, @Id with a UUID string only.
+    if (atOperand && subject?.type === 'builtin' && /^@(timestamp|id)$/i.test(subject.text)) {
+      return nowHere ? { from, to, options: [{ label: 'now', apply: 'now()', type: 'function', detail: '() - 1h' }] } : null
+    }
+    // typeof() takes an attribute: built-ins and resource attributes have fixed types.
+    const attributesOnly = call === 'typeof'
     const options: Completion[] = [
       ...names
-        .filter((name) => timeOrId || (name !== 'Timestamp' && name !== 'Id'))
+        .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
         .map((name) => ({ label: `@${name}`, type: 'constant' })),
       ...(data?.attributes ?? []).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
       }),
-      ...(data?.resource ?? []).flatMap(({ key, values }) => {
+      ...(attributesOnly ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
         const apply = propertyName({ resource: key })
         return apply ? [{ label: quoted ? apply : `@Resource.${key}`, apply, type: 'property', detail: sample(values) }] : []
       }),

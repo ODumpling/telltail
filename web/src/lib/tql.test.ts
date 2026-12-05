@@ -185,6 +185,15 @@ describe('tqlCompletions', () => {
     expect(labels('Elapsed + @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
     expect(labels('a = 1 and @|')).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
     expect(labels('hour_of_day(@|')).toEqual(['@Timestamp'])
+    expect(labels('@Timestamp > n|')).toEqual(['now'])
+    expect(labels('@Id = x|')).toEqual([])
+    expect(labels('select count(*) group by @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('select count(*) group by @|')).toEqual(expect.arrayContaining(['@Level']))
+    // typeof() takes an attribute only.
+    expect(labels('typeof(E|')).toEqual(expect.arrayContaining(['Elapsed', 'http.method']))
+    expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['@Level']))
+    expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['@Resource.service.version']))
+    expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['lower']))
   })
 
   it('stays quiet until something is typed, unless asked', () => {
