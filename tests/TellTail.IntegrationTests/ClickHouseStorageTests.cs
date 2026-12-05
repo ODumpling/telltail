@@ -191,26 +191,25 @@ public sealed class ClickHouseStorageTests(ClickHouseBackend fixture) : IClassFi
         await store.AppendAsync(times.Select(Event).ToList(), Ct);
         await store.AppendAsync(times.Select((t, i) => Span(t, $"{i + 1:x16}")).ToList(), Ct);
 
-        async Task<(long[] Events, long[] Spans)> Remaining()
+        // Each table: the times of its rows left after merges (TTL included).
+        async Task AssertRemaining(IEnumerable<DateTimeOffset> expected)
         {
             await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE events FINAL", null, null, Ct);
             await ch.ExecuteNonQueryAsync("OPTIMIZE TABLE spans FINAL", null, null, Ct);
-            var events = (await store.SearchAsync(new EventSearch { Limit = 100 }, Ct)).Select(e => e.Timestamp.UtcTicks / 10).Order().ToArray();
-            var spans = (await store.GetTraceAsync(TraceId, cancellationToken: Ct)).Select(s => s.Start.UtcTicks / 10).Order().ToArray();
-            return (events, spans);
+            var ticks = expected.Select(t => t.UtcTicks / 10).Order().ToArray();
+            Assert.Equal(ticks, (await store.SearchAsync(new EventSearch { Limit = 100 }, Ct)).Select(e => e.Timestamp.UtcTicks / 10).Order().ToArray());
+            Assert.Equal(ticks, (await store.GetTraceAsync(TraceId, cancellationToken: Ct)).Select(s => s.Start.UtcTicks / 10).Order().ToArray());
         }
 
         // Longer than the time since 1970: the cutoff is before every partition (and the expiry past 2106).
         var longest = TimeSpan.FromDays(TellTail.Data.Retention.RetentionSettings.MaxDays);
         var result = await store.ApplyRetentionAsync(new RetentionPolicy(longest, longest), now, Ct);
         Assert.Equal((0, 0L), (result.SegmentsDeleted, result.RowsDeleted));
-        var all = times.Select(t => t.UtcTicks / 10).Order().ToArray();
-        Assert.Equal((all, all), await Remaining());
+        await AssertRemaining(times);
 
         // A short limit removes the old rows (by partition or TTL), never the ones stored after 2106.
         await store.ApplyRetentionAsync(new RetentionPolicy(TimeSpan.FromHours(12), TimeSpan.FromHours(12)), now, Ct);
-        var kept = times.Skip(2).Select(t => t.UtcTicks / 10).Order().ToArray();
-        Assert.Equal((kept, kept), await Remaining());
+        await AssertRemaining(times.Skip(2));
     }
 
     [Fact]
