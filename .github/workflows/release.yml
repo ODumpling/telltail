@@ -192,7 +192,7 @@ jobs:
           }
           # key-a.xmlx tests something only where -Filter also matches 8.3 short names (key-a~1.xml).
           if (-not (Get-ChildItem "$data\keys" -Filter 'key-*.xml' | Where-Object Name -eq 'key-a.xmlx')) {
-            Write-Warning 'No 8.3 short names on this drive: the look-alike key check proves nothing'
+            Write-Host '::warning::No 8.3 short names on this drive: the look-alike key check proves nothing'
           }
           & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
           if (Get-Service TellTail -ErrorAction SilentlyContinue) { throw 'service still installed' }
