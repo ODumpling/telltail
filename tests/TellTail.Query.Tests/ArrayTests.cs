@@ -87,6 +87,8 @@ public sealed class ArrayTests
     [InlineData("Items[?].a > Items[?].b", "A condition can name one array element", 13, 10)]
     [InlineData("starts_with(Tags[?], Tags[*])", "A condition can name one array element", 21, 7)]
     [InlineData("Tags[?]", "Expected a comparison for Tags[?]", 0, 7)]
+    [InlineData("Tags [?] = 'x'", "Write [ right after the name, with no space: Tags[0], Tags[?] or Tags[*]", 5, 1)]
+    [InlineData("a = 1 and Items [0].Sku = 'x'", "Write [ right after the name", 16, 1)]
     [InlineData("@Resource.x[0] = 'a'", "Expected a comparison for @Resource.x", 0, 11)]
     public void Reports_array_errors(string tql, string message, int start, int length)
     {
@@ -145,8 +147,13 @@ public sealed class ArrayTests
         var result = SqlTranslator.Translate(TqlParser.Parse("length(Tags) = 2"), DuckDbDialect.Instance);
 
         Assert.Equal(
-            "coalesce(coalesce(CASE WHEN json_type(attributes, $tql0) = 'ARRAY' THEN CAST(json_array_length(attributes, $tql0) AS DOUBLE) END, "
-            + "CAST(length(CASE WHEN json_type(attributes, $tql1) = 'VARCHAR' THEN json_extract_string(attributes, $tql1) END) AS DOUBLE)) = CAST($tql2 AS DOUBLE), false)",
+            "coalesce(coalesce(CAST(length(CASE WHEN json_type(attributes, $tql0) = 'VARCHAR' THEN json_extract_string(attributes, $tql0) END) AS DOUBLE), "
+            + "CASE WHEN json_type(attributes, $tql0) = 'ARRAY' THEN CAST(json_array_length(attributes, $tql0) AS DOUBLE) END) = CAST($tql1 AS DOUBLE), false)",
             result.Sql);
+        Assert.Equal(["/Tags", 2.0], result.Parameters.Select(p => p.Value));
+
+        // A typed (shredded) column for the text is read first; the JSON only when it has no text.
+        var shredded = SqlTranslator.Translate(TqlParser.Parse("length(Tags) = 2"), DuckDbDialect.Instance, columns: (key, type) => type == SqlType.String ? "__shred0" : null);
+        Assert.StartsWith("coalesce(coalesce(CAST(length(__shred0) AS DOUBLE), ", shredded.Sql, StringComparison.Ordinal);
     }
 }

@@ -129,10 +129,25 @@ public sealed class EventPredicate
 
             case ArrayMatch match:
                 {
-                    var (array, condition) = (Json(match.Array), Build(match.Condition));
-                    return match.Quantifier == Quantifier.Any
-                        ? e => array(e) is { ValueKind: JsonValueKind.Array } a && a.EnumerateArray().Any(x => condition(e with { Element = x }))
-                        : e => array(e) is { ValueKind: JsonValueKind.Array } a && a.EnumerateArray().All(x => condition(e with { Element = x }));
+                    var (array, condition, any) = (Json(match.Array), Build(match.Condition), match.Quantifier == Quantifier.Any);
+                    return e =>
+                    {
+                        if (array(e) is not { ValueKind: JsonValueKind.Array } elements)
+                        {
+                            return false;
+                        }
+
+                        // Any: true at the first element that holds; every: false at the first that doesn't.
+                        foreach (var element in elements.EnumerateArray())
+                        {
+                            if (condition(e with { Element = element }) == any)
+                            {
+                                return any;
+                            }
+                        }
+
+                        return !any;
+                    };
                 }
 
             default:

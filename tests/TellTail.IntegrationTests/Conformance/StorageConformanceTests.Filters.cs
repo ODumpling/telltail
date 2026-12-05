@@ -183,6 +183,14 @@ public abstract partial class StorageConformanceTests<TBackend>
         var divisions = "Elapsed";
         var conditions = "Elapsed";
         var negations = "Elapsed";
+
+        // if if ... a[*][?][*][?].b > 0 ...: array matches (each a few levels of SQL) inside ifs, as deep as the parser allows.
+        var arrays = "if a" + string.Concat(Enumerable.Repeat("[*][?]", TqlParser.MaxElementSteps / 2)) + ".b > 0 then Elapsed else -1";
+        for (var i = 0; i < TqlParser.MaxDepth - TqlParser.MaxElementSteps - 2; i++)
+        {
+            arrays = $"if {arrays} > 0 then Elapsed else -1";
+        }
+
         for (var i = 0; i < TqlParser.MaxDepth - 1; i++)
         {
             divisions = $"1 / ({divisions})";
@@ -224,6 +232,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // Arrays: elements nested as deep as a path allows, and as many as fit.
             "arr" + string.Concat(Enumerable.Repeat("[?]", TqlParser.MaxElementSteps)) + " = 1",
+            "if " + arrays + " > 0 then 1 else 0 = 1",
             UpToTheLimit(i => $"a{i}[?]=b{i}"),
             UpToTheLimit(i => $"a[*][?].b{i}[*][?]={i}"),
             UpToTheLimit(i => $"a{i}[?] in [0,'1',null]"),

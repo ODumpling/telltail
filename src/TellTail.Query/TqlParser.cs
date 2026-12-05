@@ -1332,6 +1332,8 @@ public static partial class TqlParser
             StringLiteral text => new TextMatch(
                 new BuiltInProperty(target == TqlTarget.Spans ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
                 TextMatchOperator.CiContains, text, text.Span),
+            Property p when _current.Kind == TokenKind.LeftBracket && p is AttributeProperty or ElementProperty =>
+                throw new TqlException($"Write [ right after the name, with no space: {p}[0], {p}[?] or {p}[*].", _current.Span),
             _ => throw new TqlException(
                 node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'." : "Expected a condition, such as Elapsed > 500.",
                 node.Span),

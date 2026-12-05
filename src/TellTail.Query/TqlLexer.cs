@@ -56,7 +56,6 @@ internal readonly record struct Token(
 /// </summary>
 internal sealed class TqlLexer(string text)
 {
-
     private static readonly Dictionary<string, TokenKind> Keywords = new(StringComparer.OrdinalIgnoreCase)
     {
         ["and"] = TokenKind.And,
@@ -294,7 +293,7 @@ internal sealed class TqlLexer(string text)
         }
     }
 
-    // segment ('.' segment)*: one token, so 'a.b.c' and 'a.`b.c`' are single property paths.
+    // segment ('.' segment | [n] | [?] | [*])*: one token, so 'a.b.c', 'a.`b.c`' and 'a[0].b' are single property paths.
     private Token ReadIdentifier()
     {
         var start = _position;

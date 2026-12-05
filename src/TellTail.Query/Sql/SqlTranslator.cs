@@ -414,11 +414,13 @@ public static class SqlTranslator
                 case TqlFunction.Upper:
                     return dialect.ToUpper(Text(arguments[0]));
                 case TqlFunction.Length when arguments[0] is AttributeProperty or ElementProperty:
+                    return SharingKeys(() =>
                     {
-                        // An array's elements, else text's code points.
+                        // Text's code points (from a typed column, when the source has one), else an array's elements.
+                        var text = dialect.Length(Text(arguments[0]));
                         var (column, path, _) = Json((Property)arguments[0]);
-                        return $"coalesce({dialect.JsonArrayLength(column, path)}, {dialect.Length(Text(arguments[0]))})";
-                    }
+                        return $"coalesce({text}, {dialect.JsonArrayLength(column, path)})";
+                    });
 
                 case TqlFunction.Length:
                     return dialect.Length(Text(arguments[0]));
@@ -720,6 +722,25 @@ public static class SqlTranslator
         // In an in list (and an exact integer comparison), each read of the property goes through the same parameter, so
         // the SQL repeats one expression (which the backend can compute once) rather than one per read.
         private Dictionary<string, string>? _listKeys;
+
+        // Runs write with each path bound once (see _listKeys).
+        private string SharingKeys(Func<string> write)
+        {
+            if (_listKeys is not null)
+            {
+                return write();
+            }
+
+            _listKeys = [];
+            try
+            {
+                return write();
+            }
+            finally
+            {
+                _listKeys = null;
+            }
+        }
 
         private string Key(string key)
         {

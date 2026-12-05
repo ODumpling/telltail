@@ -74,14 +74,16 @@ Orders[?].Items[?].Sku = 'A-100'
 length(Tags) > 3
 ```
 
-- **`[n]`** is the element at index `n`, counting from 0: `Items[0].Sku` is key `Sku` of the first element of `Items`. Like a dotted key, it is missing when there is no such element (`Tags[5] = null` is true for a shorter array). `Items[0]` is the same as ``Items.`0` ``, so on an object it reads the key `0`.
+- **`[n]`** is the element at index `n`, counting from 0: `Items[0].Sku` is key `Sku` of the first element of `Items`. Write the index as digits without leading zeros, below 2147483647. Like a dotted key, it is missing when there is no such element (`Tags[5] = null` is true for a shorter array). `Items[0]` is the same as ``Items.`0` ``, so on an object it reads the key `0`.
 - **`[?]`** is any element: the condition it is in (a comparison, `in`, a text match, `has()`, `starts_with()` or `ends_with()`) is true when it holds for at least one element. `Tags[?] = 'beta'` matches events whose `Tags` holds `'beta'`, and `Items[?].Qty > 10` those with an item of more than 10.
 - **`[*]`** is every element: the condition is true when it holds for all of them. `Items[*].Qty > 0` matches events where every item has a quantity above 0 (not a missing or non-numeric one). An empty array holds any condition for every element, so `[*]` is true for one; add `length(Items) > 0` to leave those out.
 - Each element compares as its own type, as an attribute does: `Tags[?] = 1` only matches a number element, and a missing key of an element (`Items[?].Qty` on an element without `Qty`) never compares true.
 - A value that isn't an array (missing, text, an object) has no elements, so a condition on `[?]` or `[*]` is false for it, and with `not` true: `not Tags[?] = 'beta'` also matches events without `Tags`. `Tags[?] != 'beta'` is different: it matches events with an element other than `'beta'`.
+- Each condition is tested on the elements by itself: `Items[?].Sku = 'A-100' and Items[?].Qty > 5` is true when some item is `A-100` and some item, maybe another one, has more than 5.
 - Elements of elements nest: `Orders[?].Items[*].Qty > 0` is true when some order has only items with a quantity above 0, and `Matrix[?][?] = 3` when some row of `Matrix` holds 3.
 - A condition can name one `[?]` or `[*]` path: `Items[?].Qty > Items[?].Min` is an error, while `Items[?].Qty > Items[0].Qty` compares each element with the first. `[?]` and `[*]` work in conditions (filters, an `if`'s condition, `where`, alerts and live tail); aggregates and `group by` take one value per event, so use an index there.
 - `length(p)` of an attribute that is an array is its number of elements (see [Functions](#functions)).
+- A condition on `[?]` or `[*]` reads each element of the array, so very large arrays (and elements of elements) make it slower; the query [limits](#limits) still apply.
 - A bare `in` followed by `[` is the `in` operator (`x in['a']`), so quote an attribute called `in` to index it: ``` `in`[0] ```.
 
 ### Resource attributes
