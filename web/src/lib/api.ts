@@ -398,7 +398,7 @@ export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?!
  * end); a false positive only shows empty chart buckets as gaps. `limit` is the clause when a number follows.
  */
 export const dropsGroups = (query: string) =>
-  /(?<![\p{L}\p{N}_.@`])(?:having\s+(?!(?:and|or|asc|desc|in|like|ci_contains|matches|not\s+in)(?![\p{L}\p{N}_.])|[=<>!,)+*/%]|$)|limit\s+\d)/iu.test(
+  /(?<![\p{L}\p{N}_.@`])(?:having(?![\p{L}\p{N}_.@`])(?!\s*(?:(?:and|or|asc|desc|in|like|ci_contains|matches|not\s+in)(?![\p{L}\p{N}_.])|[=<>!,)+*/%[]|$))|limit\s+\d)/iu.test(
     unquoted(query),
   )
 
