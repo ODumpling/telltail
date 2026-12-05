@@ -44,7 +44,7 @@ public sealed partial class ClickHouseEventStore
         lock (_caseMappingLock)
         {
             if (_caseMapping is null
-                || (_caseMapping.IsFaulted || _caseMapping.IsCanceled) && Stopwatch.GetElapsedTime(_caseMappingFailedAt) >= CaseMappingRetryAfter)
+                || (_caseMapping.IsFaulted || _caseMapping.IsCanceled) && Stopwatch.GetElapsedTime(Interlocked.Read(ref _caseMappingFailedAt)) >= CaseMappingRetryAfter)
             {
                 // Not tied to one caller's cancellation: others may be waiting for it too. On the thread pool, so a
                 // read that blocks before its first await doesn't hold the lock, and without the caller's execution
@@ -66,7 +66,9 @@ public sealed partial class ClickHouseEventStore
         using var timeout = new CancellationTokenSource(CaseMappingTimeout);
         // Kept apart from the source, which is disposed once this method returns while a read left behind may still run.
         var token = timeout.Token;
-        var read = ReadAsync(CaseMappingSql, null, async reader =>
+        // Its own task: the driver may block (reading a body that has stalled) before handing back a task, and the
+        // deadline below must already be waiting by then.
+        var read = Task.Run(() => ReadAsync(CaseMappingSql, null, async reader =>
         {
             if (!await reader.ReadAsync(token))
             {
@@ -88,7 +90,7 @@ public sealed partial class ClickHouseEventStore
 
             // Every lowerUTF8 lower-cases Ä; a mapping without it isn't the server's.
             return lower.GetValueOrDefault('Ä') == "ä" ? lower : throw new InvalidDataException("The server returned an unexpected result.");
-        }, token);
+        }, token), CancellationToken.None);
 
         try
         {

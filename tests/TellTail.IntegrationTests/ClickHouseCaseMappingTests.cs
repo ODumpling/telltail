@@ -102,6 +102,26 @@ public sealed class ClickHouseCaseMappingTests
             }
         }
 
+        // Whether an HTTP/1.1 request (read as Latin-1, one char per byte) has arrived in full.
+        private static bool IsComplete(string request)
+        {
+            var end = request.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (end < 0)
+            {
+                return false;
+            }
+
+            var headers = request[..end].Split("\r\n");
+            var body = request.Length - end - 4;
+            if (headers.FirstOrDefault(h => h.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) is { } length)
+            {
+                return body >= int.Parse(length["Content-Length:".Length..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            return !headers.Any(h => h.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) && h.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+                || request.EndsWith("\r\n0\r\n\r\n", StringComparison.Ordinal) || (body == 5 && request.EndsWith("0\r\n\r\n", StringComparison.Ordinal));
+        }
+
         private async Task AnswerAsync(TcpClient client, bool sendHeaders)
         {
             try
@@ -110,8 +130,8 @@ public sealed class ClickHouseCaseMappingTests
                 var request = new StringBuilder();
                 var buffer = new byte[64 * 1024];
 
-                // The whole request: headers, then a body the driver sends right after them.
-                while (!request.ToString().Contains("\r\n\r\n", StringComparison.Ordinal) || stream.DataAvailable)
+                // The whole request: its headers, then its body (Content-Length bytes, or chunks up to the last one).
+                while (!IsComplete(request.ToString()))
                 {
                     var read = await stream.ReadAsync(buffer, _stop.Token);
                     if (read == 0)
@@ -119,8 +139,7 @@ public sealed class ClickHouseCaseMappingTests
                         return;
                     }
 
-                    request.Append(Encoding.UTF8.GetString(buffer, 0, read));
-                    await Task.Delay(50, _stop.Token);
+                    request.Append(Encoding.Latin1.GetString(buffer, 0, read));
                 }
 
                 if (request.ToString().Contains("lowerUTF8", StringComparison.Ordinal))
