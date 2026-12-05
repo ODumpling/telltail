@@ -13,6 +13,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 ### Changed
 
 - **Breaking:** ClickHouse 24.3 or later is required: every read sets `max_parser_backtracks`, which older servers reject. Upgrade ClickHouse before deploying this release.
+- TQL compares an integer beyond 2^53 exactly with a stored integer: `n = 9007199254740993` no longer also matches `9007199254740992`, on every storage backend and in live tail. Comparisons of two properties or expressions still use 64-bit floating point.
 - **Breaking:** the ingest counters `telltail.ingest.events.committed` and `telltail.ingest.events.failed` are now `telltail.ingest.records.committed` and `telltail.ingest.records.failed`. They count log events and spans (split by the `signal` tag, `logs` or `traces`), so the old names were misleading. Update dashboards and alerts that use them.
 - CLEF `@t` and JSON `timestamp` accept ISO 8601 only. Values with extra text, such as `2026-12-03 Thursday`, are rejected.
 - OTLP/JSON trace and span ids must be hex. A base64 id is rejected with `400`. A log record or span link whose ids are the wrong length (trace ids are 16 bytes, span ids 8) is rejected.

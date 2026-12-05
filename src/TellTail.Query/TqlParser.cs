@@ -491,10 +491,10 @@ public static partial class TqlParser
                 case TokenKind.String:
                     return new StringLiteral(token.Text, token.Span);
                 case TokenKind.Number:
-                    return new NumberLiteral(token.Number, token.Span);
+                    return new NumberLiteral(token.Number, token.Span) { Integer = token.Integer };
                 case TokenKind.Minus when _current.Kind == TokenKind.Number:
                     var number = Advance();
-                    return new NumberLiteral(-number.Number, TextSpan.Between(token.Span, number.Span));
+                    return new NumberLiteral(number.Number, number.Span) { Integer = number.Integer }.Negate(TextSpan.Between(token.Span, number.Span));
                 case TokenKind.Minus:
                     if (_current.Kind == TokenKind.End)
                     {
@@ -506,7 +506,7 @@ public static partial class TqlParser
 
                     // -(5) is the number -5, which prints back as one.
                     return negated is NumberLiteral literal
-                        ? new NumberLiteral(-literal.Value, TextSpan.Between(token.Span, negated.Span))
+                        ? literal.Negate(TextSpan.Between(token.Span, negated.Span))
                         : CheckDepth(new Negation(negated, TextSpan.Between(token.Span, negated.Span)));
                 case TokenKind.True or TokenKind.False:
                     return new BooleanLiteral(token.Kind == TokenKind.True, token.Span);
@@ -799,10 +799,10 @@ public static partial class TqlParser
                 case TokenKind.String:
                     return new StringLiteral(token.Text, token.Span);
                 case TokenKind.Number:
-                    return new NumberLiteral(token.Number, token.Span);
+                    return new NumberLiteral(token.Number, token.Span) { Integer = token.Integer };
                 case TokenKind.Minus when _current.Kind == TokenKind.Number:
                     var number = Advance();
-                    return new NumberLiteral(-number.Number, TextSpan.Between(token.Span, number.Span));
+                    return new NumberLiteral(number.Number, number.Span) { Integer = number.Integer }.Negate(TextSpan.Between(token.Span, number.Span));
                 case TokenKind.True or TokenKind.False:
                     return new BooleanLiteral(token.Kind == TokenKind.True, token.Span);
                 case TokenKind.Null:

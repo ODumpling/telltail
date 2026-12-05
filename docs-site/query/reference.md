@@ -81,7 +81,7 @@ Resource values are always text and follow the usual rules: comparing with a num
 | Literal | Examples |
 | --- | --- |
 | String | `'text'` or `"text"`; double the quote to include it: `'it''s'` |
-| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, so integers beyond 2^53 (9007199254740992) are approximate: `n = 9007199254740993` also matches `9007199254740992` |
+| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, except that a whole number in the 64-bit integer range (−2^63 to 2^64 − 1) compares exactly with a stored integer: `n = 9007199254740993` doesn't match `9007199254740992`. Against a non-integer stored number, and for numbers outside that range, it is a 64-bit floating-point comparison |
 | Boolean | `true`, `false` |
 | Null | `null` |
 
@@ -131,7 +131,7 @@ Elapsed > Timeout * 2
 
 Two properties, or a property and an expression, compare when both hold a value of the **same type**: numbers as numbers, text by code point, booleans with `=` and `!=` only. As with a value, a missing or null side, or values of different types (`Retries = '3'` against the number `3`), is false, and `!=` is exactly `not (... = ...)`. `@Level` compares as its exact, case-sensitive text with `=` and `!=` (its severity order needs a level name, so ordering it, or an `if` that can give it, is an error); `@Timestamp` and `@Id` only compare with their strings.
 
-Numbers compare as 64-bit floating point here, so integers beyond 2^53 that differ can compare equal.
+Numbers compare as 64-bit floating point here (unlike a property compared with a number), so integers beyond 2^53 (9007199254740992) that differ can compare equal.
 
 `expression = null` is true when the expression has no value (`Bytes / 1024 = null` for an event without a numeric `Bytes`). Comparing a value with something that can never hold its type, such as `Bytes / 1024 > 'x'` or `@Service = 1 + 1`, is an error.
 

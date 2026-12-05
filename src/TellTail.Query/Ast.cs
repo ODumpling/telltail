@@ -440,9 +440,73 @@ public sealed record StringLiteral(string Value, TextSpan Span) : Literal(Span)
     public override string ToString() => $"'{Value.Replace("'", "''", StringComparison.Ordinal)}'";
 }
 
+/// <param name="Value">The number as a 64-bit double (how TQL compares numbers in general).</param>
 public sealed record NumberLiteral(double Value, TextSpan Span) : Literal(Span)
 {
-    public override string ToString() => Value.ToString("R", CultureInfo.InvariantCulture);
+    /// <summary>The smallest integer of the 64-bit integer range (signed).</summary>
+    public static readonly Int128 MinInteger = long.MinValue;
+
+    /// <summary>The largest integer of the 64-bit integer range (unsigned).</summary>
+    public static readonly Int128 MaxInteger = ulong.MaxValue;
+
+    /// <summary>
+    /// The exact value when the number as written is a whole number in the 64-bit integer range (from -2^63 to 2^64 - 1:
+    /// <c>9007199254740993</c>, <c>1e3</c>, <c>5.0</c>); else null. <see cref="Value"/> rounds an integer beyond 2^53.
+    /// </summary>
+    public Int128? Integer { get; init; }
+
+    /// <summary>
+    /// Whether <see cref="Integer"/> needs comparing exactly: from 2^53 in size a double can't hold every integer, so
+    /// <see cref="Value"/> may differ from it. A smaller integer compares exactly as a double with any stored integer.
+    /// </summary>
+    public bool IsBeyondDouble => Integer is { } i && Int128.Abs(i) >= 9007199254740992;
+
+    /// <summary>The number -x, keeping <see cref="Integer"/> when -x is in the range.</summary>
+    public NumberLiteral Negate(TextSpan span) =>
+        new(-Value, span) { Integer = Integer is { } i && -i >= MinInteger && -i <= MaxInteger ? -i : null };
+
+    public override string ToString() =>
+        Integer is { } i ? i.ToString(CultureInfo.InvariantCulture) : Value.ToString("R", CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// The exact value of a number written as TQL digits (<c>12</c>, <c>1.50</c>, <c>1e3</c>, <c>.5</c>, no sign) when it is a
+    /// whole number no greater than <see cref="MaxInteger"/>; else null.
+    /// </summary>
+    public static Int128? ParseInteger(ReadOnlySpan<char> text)
+    {
+        var e = text.IndexOfAny('e', 'E');
+        var mantissa = e < 0 ? text : text[..e];
+        long exponent = 0;
+        if (e >= 0 && !long.TryParse(text[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent))
+        {
+            return null; // an exponent this large is never a whole number in the range (or a zero, read as a double below)
+        }
+
+        var dot = mantissa.IndexOf('.');
+        var whole = dot < 0 ? mantissa : mantissa[..dot];
+        var fraction = dot < 0 ? [] : mantissa[(dot + 1)..];
+        var digits = (string.Concat(whole, fraction)).TrimStart('0');
+        var scale = exponent - fraction.Length;
+        if (digits.Length == 0)
+        {
+            return 0;
+        }
+
+        var trimmed = digits.TrimEnd('0');
+        scale += digits.Length - trimmed.Length;
+        if (scale < 0 || trimmed.Length + scale > 20)
+        {
+            return null; // fractional, or more than 20 digits (2^64 has 20)
+        }
+
+        var value = Int128.Parse(trimmed, CultureInfo.InvariantCulture);
+        for (var i = 0; i < scale; i++)
+        {
+            value *= 10;
+        }
+
+        return value <= MaxInteger ? value : null;
+    }
 }
 
 public sealed record BooleanLiteral(bool Value, TextSpan Span) : Literal(Span)

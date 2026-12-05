@@ -297,6 +297,10 @@ public static class EventPredicate
         {
             case StringLiteral { Value: var value }:
                 return e => Resolve(e, path) is { ValueKind: JsonValueKind.String } s && Holds(CompareCodePoints(s.GetString()!, value), op);
+            case NumberLiteral { IsBeyondDouble: true, Integer: { } integer, Value: var value }:
+                // As SqlTranslator: an integer a double may round compares exactly with a stored integer.
+                return e => Resolve(e, path) is { ValueKind: JsonValueKind.Number } n
+                    && (Integer(n) is { } stored ? Holds(stored.CompareTo(integer), op) : Holds(Number(n).CompareTo(value), op));
             case NumberLiteral { Value: var value }:
                 return e => Resolve(e, path) is { ValueKind: JsonValueKind.Number } n && Holds(Number(n).CompareTo(value), op);
             case BooleanLiteral { Value: var value }:
@@ -427,6 +431,17 @@ public static class EventPredicate
     }
 
     // A JSON number as a double; one too large for a double is ±infinity, as the store casts it.
+    // A JSON integer (no fraction or exponent) in the 64-bit range, signed or unsigned, as the stores read one; else null.
+    private static Int128? Integer(JsonElement number)
+    {
+        var text = number.GetRawText();
+        return text.AsSpan().IndexOfAny('.', 'e', 'E') < 0
+            && Int128.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value)
+            && value >= NumberLiteral.MinInteger && value <= NumberLiteral.MaxInteger
+                ? value
+                : null;
+    }
+
     private static double Number(JsonElement number) =>
         number.TryGetDouble(out var value) ? value : double.Parse(number.GetRawText(), NumberStyles.Float, CultureInfo.InvariantCulture);
 

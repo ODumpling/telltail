@@ -57,6 +57,12 @@ public sealed class ClickHouseTranslatorTests
         { "@Service != 'api'", "(NOT coalesce(service = {tql0:String}, false))", ["api"] },
         { "@Level >= 'Warning'", "coalesce(CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END >= {tql0:Float64}, false)", [3] },
         { "@EventType = 42", "(template_hash = {tql0:Float64})", [42.0] },
+        {
+            "n = 18446744073709551615",
+            $"coalesce(if(JSONType({Raw.Replace("tql0", "tql3", StringComparison.Ordinal)}) IN ('Int64', 'UInt64'), toInt128OrNull({Raw.Replace("tql0", "tql3", StringComparison.Ordinal)}), NULL) "
+                + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
+            ["[\"n\"]", 18446744073709551615.0, "18446744073709551615", "[\"n\"]"]
+        },
         { "@Id = '0193a1b2-0000-7000-8000-000000000001'", "(id = {tql0:UUID})", [Guid.Parse("0193a1b2-0000-7000-8000-000000000001")] },
         // Ranges order ids by their bytes (their text), like the embedded store, not by ClickHouse's UUID order.
         {

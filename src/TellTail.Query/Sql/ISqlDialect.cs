@@ -97,6 +97,16 @@ public interface ISqlDialect
     string Double(string expression);
 
     /// <summary>
+    /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as an exact 128-bit integer
+    /// when it is an integer in the 64-bit range (signed or unsigned: the JSON types a backend reads as an integer), else
+    /// NULL. <paramref name="path"/> is a placeholder like <see cref="JsonValue"/>'s.
+    /// </summary>
+    string JsonInteger(string column, string path);
+
+    /// <summary>SQL expression: <paramref name="text"/>, a placeholder bound to an integer's decimal text, as <see cref="JsonInteger"/>'s type.</summary>
+    string ExactInteger(string text);
+
+    /// <summary>
     /// SQL expression: the double <paramref name="expression"/>, or NULL when it is 0 (a divisor). It must read
     /// <paramref name="expression"/> once: a repeated one grows exponentially with nesting.
     /// </summary>

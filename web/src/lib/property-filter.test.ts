@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest'
 // Shared with the integration tests, which check that this TQL parses on the server and matches the event.
-import fixture from './property-filter.cases.json'
+import type cases from './property-filter.cases.json'
+import fixtureText from './property-filter.cases.json?raw'
+import { parseJson } from '@/lib/json'
 import { appendFilter, propertyFilter, type FilterTarget } from '@/lib/property-filter'
+
+// As event details read it: integers beyond 2^53 keep their digits.
+const fixture = parseJson<typeof cases>(fixtureText)
 
 describe('propertyFilter', () => {
   it.each(fixture.cases.map((c) => [JSON.stringify(c.target), c] as const))('%s', (_, c) => {

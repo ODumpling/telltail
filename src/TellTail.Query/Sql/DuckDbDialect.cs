@@ -56,6 +56,11 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Double(string expression) => $"CAST({expression} AS DOUBLE)";
 
+    public string JsonInteger(string column, string path) =>
+        $"CASE WHEN json_type({column}, {path}) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string({column}, {path}) AS HUGEINT) END";
+
+    public string ExactInteger(string text) => $"CAST({text} AS HUGEINT)";
+
     // nullif(x, 0) is CASE WHEN x = 0 THEN NULL ELSE x END with x copied, so a lambda over a one-element list reads it once.
     public string NullIfZero(string expression) => $"list_filter([{expression}], lambda v: v <> 0)[1]";
 

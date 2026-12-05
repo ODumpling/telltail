@@ -85,6 +85,15 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Double(string expression) => $"toFloat64({expression})";
 
+    // JSONExtractRaw writes an integer as its digits (a whole double too, as 1.0 → 1: below 2^53 it compares the same).
+    public string JsonInteger(string column, string path)
+    {
+        var raw = Raw(column, path);
+        return $"if(JSONType({raw}) IN ('Int64', 'UInt64'), toInt128OrNull({raw}), NULL)";
+    }
+
+    public string ExactInteger(string text) => $"toInt128({text})";
+
     public string NullIfZero(string expression) => $"nullIf({expression}, 0)";
 
     // isNaN(NULL) is NULL, which arrayFilter drops; [1] of an empty Array(Nullable(Float64)) is NULL.
