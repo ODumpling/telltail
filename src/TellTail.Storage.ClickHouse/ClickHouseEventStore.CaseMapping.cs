@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics;
 using System.Globalization;
 using TellTail.Core.Events;
 using TellTail.Query.Sql;
@@ -22,12 +23,17 @@ public sealed partial class ClickHouseEventStore
     // How long the one read of the mapping may take before it is killed and reported as failed.
     private static readonly TimeSpan CaseMappingTimeout = TimeSpan.FromMinutes(1);
 
+    // How long a failed read is reported again before the next one starts: a server that can't answer it isn't asked
+    // again by every viewer.
+    private static readonly TimeSpan CaseMappingRetryAfter = TimeSpan.FromSeconds(30);
+
     private readonly Lock _caseMappingLock = new();
     private Task<CaseMapping>? _caseMapping;
+    private long _caseMappingFailedAt;
 
     /// <summary>
     /// How this server lower-cases text for <c>ci_contains</c> (<c>lowerUTF8</c>, whose Unicode data comes with the
-    /// server build). Read once, when first needed; a failed read is tried again next time. Fails with an
+    /// server build). Read once, when first needed; a failed read is tried again after 30 s. Fails with an
     /// <see cref="InvalidOperationException"/> whose message is for the server log (it may name the server).
     /// </summary>
     public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default)
@@ -35,10 +41,12 @@ public sealed partial class ClickHouseEventStore
         Task<CaseMapping> read;
         lock (_caseMappingLock)
         {
-            if (_caseMapping is null || _caseMapping.IsFaulted || _caseMapping.IsCanceled)
+            if (_caseMapping is null
+                || (_caseMapping.IsFaulted || _caseMapping.IsCanceled) && Stopwatch.GetElapsedTime(_caseMappingFailedAt) >= CaseMappingRetryAfter)
             {
-                // Not tied to one caller's cancellation: others may be waiting for it too.
-                _caseMapping = ReadCaseMappingAsync();
+                // Not tied to one caller's cancellation: others may be waiting for it too. On the thread pool, so a
+                // read that blocks before its first await doesn't hold the lock.
+                _caseMapping = Task.Run(ReadCaseMappingAsync, CancellationToken.None);
             }
 
             read = _caseMapping;
@@ -50,16 +58,31 @@ public sealed partial class ClickHouseEventStore
     private async Task<CaseMapping> ReadCaseMappingAsync()
     {
         using var timeout = new CancellationTokenSource(CaseMappingTimeout);
+        // Kept apart from the source, which is disposed once this method returns while a read left behind may still run.
+        var token = timeout.Token;
         var read = ReadAsync(CaseMappingSql, null, async reader =>
         {
-            if (!await reader.ReadAsync(timeout.Token))
+            // The reader may block on the response body without watching the token: disposing it at the deadline
+            // closes the response, so a body that stalls (e.g. at a proxy, after the query was killed) ends too.
+            using var abort = token.Register(() =>
+            {
+                try
+                {
+                    reader.Dispose();
+                }
+                catch (Exception)
+                {
+                    // On the deadline's timer: an error here would end the process. The read fails either way.
+                }
+            });
+            if (!await reader.ReadAsync(token))
             {
                 throw new InvalidDataException("The server returned no row.");
             }
 
             var changed = (IList)reader.GetValue(0);
             var codes = (IList)reader.GetValue(1);
-            if (changed.Count != codes.Count || await reader.ReadAsync(timeout.Token))
+            if (changed.Count != codes.Count || await reader.ReadAsync(token))
             {
                 throw new InvalidDataException("The server returned an unexpected result.");
             }
@@ -72,18 +95,19 @@ public sealed partial class ClickHouseEventStore
 
             // Every lowerUTF8 lower-cases Ä; a mapping without it isn't the server's.
             return lower.GetValueOrDefault('Ä') == "ä" ? lower : throw new InvalidDataException("The server returned an unexpected result.");
-        }, timeout.Token);
+        }, token);
 
         try
         {
-            // The deadline also bounds a response body that stalls: the reader may not watch the token while it waits for
-            // bytes. The query is killed on the server either way; a read left behind then ends on its own.
-            return CaseMapping.FromCodePoints(await read.WaitAsync(timeout.Token));
+            // The deadline bounds the whole read, even where the driver doesn't watch the token; the query is killed on the
+            // server and the reader disposed, so a read left behind ends too.
+            return CaseMapping.FromCodePoints(await read.WaitAsync(token));
         }
         catch (Exception ex)
         {
             _ = read.ContinueWith(static t => t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-            var reason = ex is OperationCanceledException && timeout.IsCancellationRequested
+            Interlocked.Exchange(ref _caseMappingFailedAt, Stopwatch.GetTimestamp());
+            var reason = ex is OperationCanceledException canceled && canceled.CancellationToken == token
                 ? $"it took longer than {CaseMappingTimeout.TotalSeconds:0} s"
                 : ex.Message;
             throw new InvalidOperationException($"Couldn't read how ClickHouse lower-cases text (for ci_contains): {reason}", ex);
