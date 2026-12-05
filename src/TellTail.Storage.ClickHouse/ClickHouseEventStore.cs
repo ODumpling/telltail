@@ -449,9 +449,9 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         string sql, ClickHouseParameterCollection? parameters, Func<DbDataReader, Task<T>> read, CancellationToken cancellationToken, string? queryId = null) =>
         ReadAsync(_client, _killer, sql, parameters, read, cancellationToken, queryId);
 
-    // A filter at the length limit can name an attribute hundreds of times (a + a + ...), and each one is a long JSON
-    // walk in SQL, so reads allow more query text and syntax tree than ClickHouse's defaults. A new dictionary per
-    // query: the client may keep or change the one it is given.
+    // A filter at the length limit can name attributes hundreds of times (a + a + ..., a0 = 0 or a1 = 1 or ...), and
+    // each one is a long JSON walk in SQL (about 1 MB in all at worst), so reads allow more query text and syntax tree
+    // than ClickHouse's defaults. A new dictionary per query: the client may keep or change the one it is given.
     private static Dictionary<string, object> ReadSettings() => new()
     {
         ["max_query_size"] = 16 * 1024 * 1024,
