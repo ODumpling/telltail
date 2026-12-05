@@ -6,17 +6,17 @@ using TellTail.Query;
 
 namespace TellTail.Server;
 
-/// <summary>A signal as submitted for create or update.</summary>
-public sealed record SignalInput(string? Title, string? Filter);
+/// <summary>A signal as submitted for create or update; <c>Group</c> null or blank = none.</summary>
+public sealed record SignalInput(string? Title, string? Filter, string? Group = null);
 
 /// <summary>
-/// Validates and stores signals, and turns a selection of them into one filter. Always read from the metadata
-/// store, so every user and node sees the same signals.
+/// Validates and stores signals, and turns a selection of them into one filter (<see cref="SignalFilter.Combine"/>).
+/// Always read from the metadata store, so every user and node sees the same signals.
 /// </summary>
 public sealed class SignalService(MetadataDbContext db, TimeProvider time)
 {
     /// <summary>Most signals one request may select.</summary>
-    public const int MaxSelected = 50;
+    public const int MaxSelected = Signal.MaxSelected;
 
     public async Task<IReadOnlyList<Signal>> ListAsync(CancellationToken cancellationToken = default) =>
         (await db.Signals.AsNoTracking().ToListAsync(cancellationToken))
@@ -31,7 +31,7 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
     {
         var now = time.GetUtcNow();
         var signal = new Signal { Title = "", Filter = "", CreatedAt = now };
-        if (Apply(input, signal) is { } errors)
+        if (await ApplyAsync(input, signal, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
@@ -44,7 +44,7 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
 
     /// <summary>
     /// The signal as read for this update (for the audit entry) and as saved, or the field errors; all null if it
-    /// doesn't exist.
+    /// doesn't exist. Alert rules that use it change with it.
     /// </summary>
     public async Task<(Signal? Before, Signal? Signal, Dictionary<string, string[]>? Errors)> UpdateAsync(
         int id, SignalInput input, CancellationToken cancellationToken = default)
@@ -55,8 +55,16 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
             return (null, null, null);
         }
 
-        var before = new Signal { Id = signal.Id, Title = signal.Title, Filter = signal.Filter, CreatedAt = signal.CreatedAt, UpdatedAt = signal.UpdatedAt };
-        if (Apply(input, signal) is { } errors)
+        var before = new Signal
+        {
+            Id = signal.Id,
+            Title = signal.Title,
+            Filter = signal.Filter,
+            Group = signal.Group,
+            CreatedAt = signal.CreatedAt,
+            UpdatedAt = signal.UpdatedAt,
+        };
+        if (await ApplyAsync(input, signal, cancellationToken) is { } errors)
         {
             return (null, null, errors);
         }
@@ -66,13 +74,46 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         return (before, signal, null);
     }
 
-    /// <summary>False if it doesn't exist.</summary>
-    public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>
-        await db.Signals.Where(s => s.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
+    /// <summary>
+    /// Deletes a signal no alert rule uses: <c>Deleted</c> false and <c>UsedBy</c> the rule titles if rules still use it
+    /// (deleting it would silently broaden them); null if it doesn't exist.
+    /// </summary>
+    public async Task<(bool Deleted, IReadOnlyList<string> UsedBy)?> DeleteAsync(int id, CancellationToken cancellationToken = default)
+    {
+        var signal = await db.Signals.SingleOrDefaultAsync(s => s.Id == id, cancellationToken);
+        if (signal is null)
+        {
+            return null;
+        }
+
+        if (await RulesUsingAsync(id, cancellationToken) is { Count: > 0 } usedBy)
+        {
+            return (false, usedBy);
+        }
+
+        db.Signals.Remove(signal);
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // A rule picked it up meanwhile.
+            db.ChangeTracker.Clear();
+            return (false, await RulesUsingAsync(id, cancellationToken));
+        }
+
+        return (true, []);
+    }
+
+    private async Task<IReadOnlyList<string>> RulesUsingAsync(int id, CancellationToken cancellationToken) =>
+        (await db.AlertRules.Where(r => r.Signals.Any(s => s.Id == id)).Select(r => r.Title).ToListAsync(cancellationToken))
+            .Order(StringComparer.OrdinalIgnoreCase).ToList();
 
     /// <summary>
-    /// The selected signals' filters joined with <c>and</c>, then <paramref name="filter"/> (the user's own) on the end.
-    /// Ids with no signal (deleted meanwhile) are skipped. Error = a stored filter no longer parses.
+    /// The selected signals combined (<see cref="SignalFilter.Combine"/>: OR within a group, AND across groups), then
+    /// <paramref name="filter"/> (the user's own) ANDed on the end. Ids with no signal (deleted meanwhile) are skipped.
+    /// Error = a stored filter no longer parses.
     /// </summary>
     public async Task<(Predicate? Filter, string? Error)> CombineAsync(
         IReadOnlyCollection<int> ids, Predicate? filter, CancellationToken cancellationToken = default)
@@ -82,21 +123,8 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
             return (filter, null);
         }
 
-        var signals = await db.Signals.AsNoTracking().Where(s => ids.Contains(s.Id)).OrderBy(s => s.Id).ToListAsync(cancellationToken);
-        Predicate? combined = null;
-        foreach (var signal in signals)
-        {
-            try
-            {
-                combined = And(combined, TqlParser.Parse(signal.Filter));
-            }
-            catch (TqlException ex)
-            {
-                return (null, $"Signal “{signal.Title}” has an invalid filter: {ex.Message}");
-            }
-        }
-
-        return (And(combined, filter), null);
+        var signals = await db.Signals.AsNoTracking().Where(s => ids.Contains(s.Id)).ToListAsync(cancellationToken);
+        return SignalFilter.Combine(signals, filter);
     }
 
     /// <summary>
@@ -128,11 +156,11 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
 
     public static string InvalidIdsMessage => $"List at most {MaxSelected} signal ids, comma-separated.";
 
-    private static Predicate? And(Predicate? left, Predicate? right) =>
-        left is null ? right : right is null ? left : new AndPredicate(left, right, new TextSpan(0, 0));
-
-    /// <summary>Copies valid input onto <paramref name="signal"/>; returns the errors instead if any field is invalid.</summary>
-    private static Dictionary<string, string[]>? Apply(SignalInput input, Signal signal)
+    /// <summary>
+    /// Copies valid input onto <paramref name="signal"/>; returns the errors instead if any field is invalid. A group
+    /// that matches an existing one but for case takes its spelling, so the sidebar shows one heading.
+    /// </summary>
+    private async Task<Dictionary<string, string[]>?> ApplyAsync(SignalInput input, Signal signal, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
 
@@ -163,13 +191,27 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
             }
         }
 
+        var group = SignalFilter.NormalizeGroup(input.Group);
+        if (group is not null && (group.Length > Signal.MaxGroupLength || group.Contains('\0')))
+        {
+            errors["group"] = [$"Use at most {Signal.MaxGroupLength} characters, or leave it empty."];
+        }
+
         if (errors.Count > 0)
         {
             return errors;
         }
 
+        if (group is not null)
+        {
+            var existing = await db.Signals.AsNoTracking().Where(s => s.Id != signal.Id && s.Group != null)
+                .Select(s => s.Group!).Distinct().ToListAsync(cancellationToken);
+            group = existing.Where(g => SignalFilter.GroupComparer.Equals(g, group)).Order(StringComparer.Ordinal).FirstOrDefault() ?? group;
+        }
+
         signal.Title = title;
         signal.Filter = filter;
+        signal.Group = group;
         return null;
     }
 }

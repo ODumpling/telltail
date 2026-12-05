@@ -1,11 +1,15 @@
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
 using TellTail.Data.Alerts;
+using TellTail.Data.Signals;
 using TellTail.Query;
 
 namespace TellTail.Alerts;
 
-/// <summary>A rule as submitted for create or update; every field is required except the channels and muted.</summary>
+/// <summary>
+/// A rule as submitted for create or update; every field is required except the channels, the signals and muted.
+/// <c>SignalIds</c>: signals that narrow the query (<see cref="SignalFilter.Combine"/>).
+/// </summary>
 public sealed record AlertRuleInput(
     string? Title,
     string? Query,
@@ -15,11 +19,13 @@ public sealed record AlertRuleInput(
     string? Interval,
     string? SuppressFor,
     bool? Muted,
-    int[]? ChannelIds);
+    int[]? ChannelIds,
+    int[]? SignalIds = null);
 
 /// <summary>
 /// Field errors for an <see cref="AlertRuleInput"/>; <c>QuerySpan</c> locates a query error. <c>Conflict</c>: the input
-/// was valid, but a chosen channel was deleted, or the rule or its channels changed, while the rule was being saved.
+/// was valid, but a chosen channel or signal was deleted, or the rule or its channels changed, while the rule was being
+/// saved.
 /// </summary>
 public sealed record AlertRuleErrors(IReadOnlyDictionary<string, string[]> Errors, TextSpan? QuerySpan, bool Conflict = false);
 
@@ -35,14 +41,14 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     public static readonly TimeSpan MaxInterval = TimeSpan.FromDays(1);
     public static readonly TimeSpan MaxSuppress = TimeSpan.FromDays(30);
 
-    /// <summary>With their channels and each channel's delivery state.</summary>
+    /// <summary>With their channels, each channel's delivery state and their signals.</summary>
     public async Task<IReadOnlyList<AlertRule>> ListAsync(CancellationToken cancellationToken = default) =>
-        await db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
+        await db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .OrderBy(r => r.Title).ThenBy(r => r.Id).ToListAsync(cancellationToken);
 
-    /// <summary>With its channels and each channel's delivery state.</summary>
+    /// <summary>With its channels, each channel's delivery state and its signals.</summary>
     public Task<AlertRule?> GetAsync(int id, CancellationToken cancellationToken = default) =>
-        db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
+        db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
     /// <summary>Newest first.</summary>
@@ -72,7 +78,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     public async Task<(AlertRule? Before, AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(
         int id, AlertRuleInput input, CancellationToken cancellationToken = default)
     {
-        var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).AsSplitQuery()
+        var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
         if (rule is null)
         {
@@ -92,6 +98,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             SuppressFor = rule.SuppressFor,
             Muted = rule.Muted,
             Channels = [.. rule.Channels],
+            Signals = [.. rule.Signals],
         };
         if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
         {
@@ -107,12 +114,13 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     }
 
     /// <summary>
-    /// Saves a created or updated rule; a conflict if a chosen channel was deleted after it was checked, or the rule or
-    /// its channels changed meanwhile.
+    /// Saves a created or updated rule; a conflict if a chosen channel or signal was deleted after it was checked, or
+    /// the rule or its channels changed meanwhile.
     /// </summary>
     private async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> SaveAsync(AlertRule rule, CancellationToken cancellationToken)
     {
         var channelIds = rule.Channels.Select(c => c.Id).ToArray();
+        var signalIds = rule.Signals.Select(s => s.Id).ToArray();
 
         // A new link never reuses the revision of one removed before (a delivery to it may still be in flight).
         db.ChangeTracker.DetectChanges();
@@ -128,23 +136,34 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         }
         catch (DbUpdateException ex)
         {
-            // A chosen channel was deleted, or the rule's channels changed (a channel's receiver was edited) meanwhile.
+            // A chosen channel or signal was deleted, or the rule's channels changed (a channel's receiver was edited)
+            // meanwhile.
             var gone = await MissingChannelAsync(channelIds, cancellationToken);
-            if (!gone && ex is not DbUpdateConcurrencyException)
+            var signalGone = !gone && await MissingSignalAsync(signalIds, cancellationToken);
+            if (!gone && !signalGone && ex is not DbUpdateConcurrencyException)
             {
                 throw;
             }
 
             db.ChangeTracker.Clear();
             return (null, new AlertRuleErrors(
-                new Dictionary<string, string[]> { ["channelIds"] = [gone ? ChannelGone : ChannelsChanged] }, null, Conflict: true));
+                signalGone
+                    ? new Dictionary<string, string[]> { ["signalIds"] = [SignalGone] }
+                    : new Dictionary<string, string[]> { ["channelIds"] = [gone ? ChannelGone : ChannelsChanged] },
+                null,
+                Conflict: true));
         }
     }
 
     private async Task<bool> MissingChannelAsync(int[] ids, CancellationToken cancellationToken) =>
         ids.Length > 0 && await db.NotificationChannels.CountAsync(c => ids.Contains(c.Id), cancellationToken) < ids.Length;
 
+    private async Task<bool> MissingSignalAsync(int[] ids, CancellationToken cancellationToken) =>
+        ids.Length > 0 && await db.Signals.CountAsync(s => ids.Contains(s.Id), cancellationToken) < ids.Length;
+
     private const string ChannelGone = "A chosen channel no longer exists; reload and choose again.";
+
+    private const string SignalGone = "A chosen signal no longer exists; reload and choose again.";
 
     private const string ChannelsChanged = "The rule or its channels changed meanwhile; reload and try again.";
 
@@ -210,6 +229,19 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             errors["channelIds"] = [ChannelGone];
         }
 
+        var signalIds = (input.SignalIds ?? []).Distinct().ToArray();
+        var signals = signalIds.Length == 0 || signalIds.Length > Signal.MaxSelected
+            ? []
+            : await db.Signals.Where(s => signalIds.Contains(s.Id)).ToListAsync(cancellationToken);
+        if (signalIds.Length > Signal.MaxSelected)
+        {
+            errors["signalIds"] = [$"Choose at most {Signal.MaxSelected} signals."];
+        }
+        else if (signals.Count != signalIds.Length)
+        {
+            errors["signalIds"] = [SignalGone];
+        }
+
         if (errors.Count > 0)
         {
             return new AlertRuleErrors(errors, querySpan);
@@ -225,6 +257,8 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         rule.Muted = input.Muted ?? false;
         rule.Channels.RemoveAll(c => !ids.Contains(c.Id));
         rule.Channels.AddRange(channels.Where(c => !rule.Channels.Any(existing => existing.Id == c.Id)));
+        rule.Signals.RemoveAll(s => !signalIds.Contains(s.Id));
+        rule.Signals.AddRange(signals.Where(s => !rule.Signals.Any(existing => existing.Id == s.Id)));
         return null;
     }
 

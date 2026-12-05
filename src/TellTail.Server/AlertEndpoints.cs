@@ -68,7 +68,8 @@ public static class AlertEndpoints
             return Invalid(errors);
         }
 
-        await audit.RecordAsync(AuditActions.AlertCreate, Target(rule!), $"Query: {rule!.Query}", cancellationToken: cancellationToken);
+        var signals = rule!.Signals.Count > 0 ? $"; signals: {string.Join(", ", rule.Signals.Select(s => s.Title).Order())}" : "";
+        await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), $"Query: {rule.Query}{signals}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true));
     }
@@ -127,7 +128,7 @@ public static class AlertEndpoints
     private static AuditTarget Target(AlertRule rule) =>
         new(AuditTargets.Alert, rule.Id.ToString(CultureInfo.InvariantCulture), rule.Title);
 
-    /// <summary>Names of the changed settings, and channels by name (never their URLs or secrets).</summary>
+    /// <summary>Names of the changed settings, and channels and signals by name (never channel URLs or secrets).</summary>
     private static string Changes(AlertRule before, AlertRule after)
     {
         var changed = new (string Name, bool Changed)[]
@@ -142,20 +143,23 @@ public static class AlertEndpoints
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
         var added = after.Channels.Where(c => before.Channels.All(b => b.Id != c.Id)).Select(c => c.Name).Order().ToList();
         var removed = before.Channels.Where(c => after.Channels.All(a => a.Id != c.Id)).Select(c => c.Name).Order().ToList();
+        var addedSignals = after.Signals.Where(s => before.Signals.All(b => b.Id != s.Id)).Select(s => s.Title).Order().ToList();
+        var removedSignals = before.Signals.Where(s => after.Signals.All(a => a.Id != s.Id)).Select(s => s.Title).Order().ToList();
         var parts = new List<string>();
         if (changed.Count > 0)
         {
             parts.Add($"Changed {string.Join(", ", changed)}");
         }
 
-        if (added.Count > 0)
+        foreach (var (label, names) in new[]
         {
-            parts.Add($"Added channels: {string.Join(", ", added)}");
-        }
-
-        if (removed.Count > 0)
+            ("Added channels", added), ("Removed channels", removed), ("Added signals", addedSignals), ("Removed signals", removedSignals),
+        })
         {
-            parts.Add($"Removed channels: {string.Join(", ", removed)}");
+            if (names.Count > 0)
+            {
+                parts.Add($"{label}: {string.Join(", ", names)}");
+            }
         }
 
         return parts.Count == 0 ? "No change" : string.Join("; ", parts);
@@ -190,12 +194,15 @@ public static class AlertEndpoints
         return TypedResults.Ok(ToDto(entry, editor: true));
     }
 
-    /// <summary>400 with the field errors; 409 if a chosen channel was deleted, or the rule or its channels changed, while the rule was being saved.</summary>
+    /// <summary>
+    /// 400 with the field errors; 409 if a chosen channel or signal was deleted, or the rule or its channels changed,
+    /// while the rule was being saved.
+    /// </summary>
     private static IResult Invalid(AlertRuleErrors errors) => errors.Conflict
         ? TypedResults.Problem(new HttpValidationProblemDetails(errors.Errors)
         {
             Status = StatusCodes.Status409Conflict,
-            Title = "The rule's channels changed meanwhile.",
+            Title = errors.Errors.ContainsKey("signalIds") ? "The rule's signals changed meanwhile." : "The rule's channels changed meanwhile.",
         })
         : TypedResults.ValidationProblem(
             errors.Errors,
@@ -222,6 +229,7 @@ public static class AlertEndpoints
         AlertDuration.Format(rule.SuppressFor),
         rule.Muted,
         [.. rule.Channels.Select(c => c.Id).Order()],
+        [.. rule.Signals.Select(s => s.Id).Order()],
         new AlertStateDto(
             rule.Status == AlertStatus.Firing ? "firing" : "ok",
             rule.LastEvaluatedAt,
@@ -259,6 +267,7 @@ public static class AlertEndpoints
     public sealed record MuteRequest(bool Muted);
 
     /// <param name="ChannelIds">The channels notified (see <c>GET /api/alerts/channels</c>).</param>
+    /// <param name="SignalIds">The signals narrowing the query (OR within a group, AND across groups).</param>
     public sealed record AlertRuleDto(
         int Id,
         string Title,
@@ -270,6 +279,7 @@ public static class AlertEndpoints
         string SuppressFor,
         bool Muted,
         int[] ChannelIds,
+        int[] SignalIds,
         AlertStateDto State,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);

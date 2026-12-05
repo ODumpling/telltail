@@ -64,7 +64,14 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
             status = n.Kind.ToString().ToLowerInvariant(),
             reminder = n.Reminder,
             text = m.Summary,
-            rule = new { id = rule.Id, title = rule.Title, query = rule.Query, condition = m.Condition },
+            rule = new
+            {
+                id = rule.Id,
+                title = rule.Title,
+                query = rule.Query,
+                condition = m.Condition,
+                signals = rule.Signals.OrderBy(s => s.Id).Select(s => new { id = s.Id, title = s.Title, group = s.Group, filter = s.Filter }),
+            },
             value = n.Value,
             @operator = AlertCondition.Symbol(rule.Operator),
             threshold = rule.Threshold,

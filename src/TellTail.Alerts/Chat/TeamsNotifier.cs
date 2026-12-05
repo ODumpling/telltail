@@ -33,6 +33,11 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
             facts.Add(Fact("Firing since", since));
         }
 
+        if (m.Signals is { } signals)
+        {
+            facts.Add(Fact("Signals", Escape(signals)));
+        }
+
         var card = new JsonObject
         {
             ["$schema"] = "http://adaptivecards.io/schemas/adaptive-card.json",

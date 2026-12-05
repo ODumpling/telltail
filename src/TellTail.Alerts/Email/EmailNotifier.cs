@@ -114,6 +114,11 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
         }
 
         facts.Add(("Query", m.Query.Length == 0 ? "(all events)" : m.Query));
+        if (m.Signals is { } signals)
+        {
+            facts.Add(("Signals", signals));
+        }
+
         return facts;
     }
 

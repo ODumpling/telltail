@@ -114,6 +114,31 @@ public sealed class LiveTailTests
         Assert.Equal(["keep 1", "keep 4"], batch.Events.Select(e => e.Message));
     }
 
+    [Fact]
+    public async Task Tail_with_grouped_signals_ors_within_a_group_and_ands_across_groups()
+    {
+        await using var factory = new TellTailFactory();
+        var editor = factory.CreateAuthenticatedClient(Role.Editor);
+        var errors = await SignalTests.CreateAsync(editor, "Errors", "@Level = 'Error'", "Level");
+        var warnings = await SignalTests.CreateAsync(editor, "Warnings", "@Level = 'Warning'", "level");
+        var api = await SignalTests.CreateAsync(editor, "Api", "@Service = 'api'", "Service");
+        var web = await SignalTests.CreateAsync(editor, "Web", "@Service = 'web'", "Service");
+        await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await TailAsync(hub, Ct, "not 'drop'", [errors.Id, warnings.Id, api.Id, web.Id]);
+
+        var body = new StringContent(
+            """
+            [{"message":"keep 1","level":"Error","service":"api"},{"message":"keep 2","level":"Warning","service":"web"},
+             {"message":"info","level":"Information","service":"api"},{"message":"other","level":"Error","service":"db"},
+             {"message":"drop","level":"Error","service":"api"}]
+            """, Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync("/api/ingest/json", body, Ct)).StatusCode);
+
+        var batch = await batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct);
+        Assert.Equal(["keep 1", "keep 2"], batch.Events.Select(e => e.Message));
+    }
+
     [Theory]
     [InlineData("@Level = ", "Invalid filter: ")]
     [InlineData("@Nope = 1", "Invalid filter: Unknown built-in property @Nope")]

@@ -1,3 +1,5 @@
+using TellTail.Data.Signals;
+
 namespace TellTail.Data.Alerts;
 
 /// <summary>How a rule's value is compared with its threshold.</summary>
@@ -35,6 +37,12 @@ public sealed class AlertRule
 
     /// <summary>A TQL filter (events matching it are counted) or a <c>select</c> with one aggregate and no group by.</summary>
     public required string Query { get; set; }
+
+    /// <summary>
+    /// Signals that narrow <see cref="Query"/>, combined as everywhere else (<see cref="SignalFilter.Combine"/>). Editing
+    /// one changes the rule; a signal a rule uses can't be deleted (the rule would silently broaden).
+    /// </summary>
+    public List<Signal> Signals { get; set; } = [];
 
     public AlertOperator Operator { get; set; }
 

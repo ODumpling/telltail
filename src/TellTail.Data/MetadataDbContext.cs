@@ -100,6 +100,14 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                 j.Property(x => x.NotificationError).HasMaxLength(AlertRule.MaxErrorLength);
             });
 
+        // Rule ↔ signal links (the signals narrowing its query): deleting a rule drops its links; a signal still linked
+        // to a rule can't be deleted (the rule would silently broaden).
+        rule.HasMany(r => r.Signals).WithMany().UsingEntity(
+            "AlertRuleSignals",
+            l => l.HasOne(typeof(Signal)).WithMany().HasForeignKey("SignalId").OnDelete(DeleteBehavior.Restrict),
+            r => r.HasOne(typeof(AlertRule)).WithMany().HasForeignKey("RuleId").OnDelete(DeleteBehavior.Cascade),
+            j => j.HasKey("RuleId", "SignalId"));
+
         var channel = modelBuilder.Entity<NotificationChannel>();
         channel.Property(c => c.Name).HasMaxLength(NotificationChannel.MaxNameLength);
         channel.Property(c => c.Kind).HasConversion<string>().HasMaxLength(16);
@@ -127,6 +135,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         var signal = modelBuilder.Entity<Signal>();
         signal.Property(s => s.Title).HasMaxLength(Signal.MaxTitleLength);
         signal.Property(s => s.Filter).HasMaxLength(Signal.MaxFilterLength);
+        signal.Property(s => s.Group).HasMaxLength(Signal.MaxGroupLength);
 
         var pin = modelBuilder.Entity<PinnedEvent>();
         pin.HasKey(p => p.EventId);

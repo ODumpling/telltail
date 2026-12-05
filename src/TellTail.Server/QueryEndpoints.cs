@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Data.Signals;
 using TellTail.Query;
 
 namespace TellTail.Server;
@@ -17,7 +18,8 @@ public static class QueryEndpoints
     /// <c>from</c> (inclusive) / <c>to</c> (exclusive) range. Returns <c>columns</c> (name + type), <c>rows</c> (arrays
     /// in column order) and <c>truncated</c> when more than <c>limit</c> rows matched. An invalid query is a 400 whose
     /// <c>errors.query</c> says what is wrong and whose <c>position</c>/<c>length</c> say where. <c>Query:*</c> limits
-    /// apply (<see cref="QueryLimits"/>). <c>signals</c> (ids) ANDs those saved filters with the query's <c>where</c>;
+    /// apply (<see cref="QueryLimits"/>). <c>signals</c> (ids) narrows by those saved filters (OR within a group, AND
+    /// across groups; <see cref="SignalFilter.Combine"/>), ANDed with the query's <c>where</c>;
     /// unknown ids are ignored.
     /// </summary>
     private static async Task<IResult> Run(
@@ -68,6 +70,6 @@ public static class QueryEndpoints
     }
 
     /// <param name="Limit">Most rows: by default the query's <c>limit</c>, else <see cref="EventAggregation.DefaultLimit"/>; at most <see cref="EventAggregation.MaxLimit"/> and <c>Query:MaxRows</c>.</param>
-    /// <param name="Signals">Saved signal ids whose filters narrow the query (AND).</param>
+    /// <param name="Signals">Saved signal ids whose filters narrow the query (OR within a group, AND across groups).</param>
     public sealed record QueryRequest(string? Query, DateTimeOffset? From, DateTimeOffset? To, int? Limit, IReadOnlyList<int>? Signals = null);
 }
