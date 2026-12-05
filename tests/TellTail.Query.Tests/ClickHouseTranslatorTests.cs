@@ -5,32 +5,24 @@ namespace TellTail.Query.Tests;
 /// <summary>Golden tests: TQL → ClickHouse SQL + parameters (run for real by the ClickHouse integration tests).</summary>
 public sealed class ClickHouseTranslatorTests
 {
-    private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,17})$'), "
+    private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
         + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
     private const string Num = $"multiIf(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), "
         + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), toFloat64OrNull({Raw}), NULL)";
-    // The leaf's type, read from the column (JSONExtractRaw writes a whole double without its decimal point).
-    private const string K1 = "arrayElement(JSONExtract({tql0:String}, 'Array(String)'), 1)";
-    private const string K2 = "arrayElement(JSONExtract({tql0:String}, 'Array(String)'), 2)";
-    private const string LeafType = $"toString(JSONType(attributes, {K1}))";
-    // A key that is a canonical index steps into an array, or looks up a member of anything else.
-    private const string IndexLeafType = $"if(JSONType(attributes, {K1}) = 'Array', toString(JSONType(attributes, {K1}, toInt64({K2}) + 1)), "
-        + $"toString(JSONType(attributes, {K1}, {K2})))";
+    // The leaf's type, read from the column (JSONExtractRaw writes a whole double without its decimal point) with the
+    // position of each key's value in its parent.
+    private const string Positions = "arrayFold((acc, k) -> (if(JSONType(acc.1) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
+        + "JSONExtractRaw(acc.1, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc.1, k)), arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+        + "if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', "
+        + "toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), JSONExtract({tql0:String}, 'Array(String)'), (attributes, emptyArrayInt64())).2";
+    private const string LeafType = $"arrayMap(p -> if(has(p, 0), '', toString(JSONType(attributes, p[1]))), [{Positions}])[1]";
+    private const string IndexLeafType = $"arrayMap(p -> if(has(p, 0), '', toString(JSONType(attributes, p[1], p[2]))), [{Positions}])[1]";
     private const string Str = $"if(JSONType({Raw}) = 'String', JSONExtractString({Raw}), NULL)";
     private const string Bool = $"if(JSONType({Raw}) = 'Bool', JSONExtractBool({Raw}) = 1, NULL)";
 
     private const string Rank = "(length(s) - 1) * {tql2:Float64}";
     private const string Lo = $"s[toUInt64(floor({Rank})) + 1]";
     private const string Hi = $"s[toUInt64(ceil({Rank})) + 1]";
-
-    [Fact]
-    public void Past_three_index_keys_the_leaf_type_comes_from_its_parent()
-    {
-        var sql = SqlTranslator.Translate(TqlParser.Parse("a.`0`.`1`.`2`.`3` = 9007199254740993"), ClickHouseDialect.Instance).Sql;
-
-        Assert.Contains("arrayPopBack(", sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("arrayElement(JSONExtract({tql0:String}, 'Array(String)'), 1)", sql, StringComparison.Ordinal);
-    }
 
     public static TheoryData<string, string, object[]> Golden => new()
     {

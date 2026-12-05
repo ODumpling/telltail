@@ -87,49 +87,18 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // The leaf's type is read from the column itself: JSONExtractRaw writes a whole double as an integer (1.0 → 1),
     // also inside an object or array it returns, so no text it returns tells 9007199254740992.0 (a double) from
-    // 9007199254740992. JSONType takes the keys as arguments (a string looks up a member, an integer an element), so
-    // the SQL is shaped by the path: a key that is a canonical index is an element of an array and a member of
-    // anything else, a branch for each. Past MaxIndexKeys of them, the type comes from the leaf's parent as
-    // JSONExtractRaw returns it (exact for a parent that is the column, else a nested whole double reads as an integer).
+    // 9007199254740992. JSONType takes the path as arguments, so each key becomes the position of its value in its
+    // parent (an element's index + 1; a member's place among the keys, the first of equal ones), found walking the
+    // returned text (which keeps order and keys), and the positions are passed as one argument each (0: missing).
     public string JsonInteger(string column, string path, IReadOnlyList<string> keys)
     {
-        var list = $"JSONExtract({path}, 'Array(String)')";
-        string type;
-        if (keys.Count(IsArrayIndex) <= MaxIndexKeys)
-        {
-            type = Type(0, "");
-        }
-        else
-        {
-            var parent = Fold(column, $"arrayPopBack({list})");
-            var key = $"arrayElement({list}, -1)";
-            type = $"if(JSONType({parent}) = 'Array', if(match({key}, '{ArrayIndex}'), toString(JSONType({parent}, toInt64OrZero({key}) + 1)), ''), "
-                + $"toString(JSONType({parent}, {key})))";
-        }
-
+        var positions = $"arrayFold((acc, k) -> ({Step("acc.1", "k")}, arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+            + $"if({IsIndex("k")}, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), "
+            + $"JSONExtract({path}, 'Array(String)'), ({column}, emptyArrayInt64())).2";
+        var arguments = string.Concat(Enumerable.Range(1, keys.Count).Select(i => $", p[{i}]"));
+        var type = $"arrayMap(p -> if(has(p, 0), '', toString(JSONType({column}{arguments}))), [{positions}])[1]";
         return $"if({type} IN ('Int64', 'UInt64'), toInt128OrNull({Raw(column, path)}), NULL)";
-
-        // The type at keys[i..], given the arguments that reach keys[i]'s parent.
-        string Type(int i, string arguments)
-        {
-            if (i == keys.Count)
-            {
-                return $"toString(JSONType({column}{arguments}))";
-            }
-
-            var key = $"arrayElement({list}, {i + 1})";
-            var member = Type(i + 1, $"{arguments}, {key}");
-            return IsArrayIndex(keys[i])
-                ? $"if(JSONType({column}{arguments}) = 'Array', {Type(i + 1, $"{arguments}, toInt64({key}) + 1")}, {member})"
-                : member;
-        }
     }
-
-    // Each one doubles the SQL.
-    private const int MaxIndexKeys = 3;
-
-    private static bool IsArrayIndex(string key) =>
-        key == "0" || key.Length is > 0 and <= 18 && key[0] is >= '1' and <= '9' && key.All(char.IsAsciiDigit);
 
     public string ExactInteger(string text) => $"toInt128({text})";
 
@@ -163,13 +132,16 @@ public sealed class ClickHouseDialect : ISqlDialect
     // JSONExtractRaw counts array elements from 1.
     private static string Raw(string column, string path) => Fold(column, $"JSONExtract({path}, 'Array(String)')");
 
-    // An array index key, as a JSON path step.
-    private const string ArrayIndex = "^(0|[1-9][0-9]{0,17})$";
-
     // The raw JSON at keys (an Array(String) expression) in column, '' where there is none.
-    private static string Fold(string column, string keys) =>
-        $"arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '{ArrayIndex}'), "
-        + $"JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), {keys}, {column})";
+    private static string Fold(string column, string keys) => $"arrayFold((acc, k) -> {Step("acc", "k")}, {keys}, {column})";
+
+    // The raw JSON at key in the raw JSON json.
+    private static string Step(string json, string key) =>
+        $"if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))";
+
+    // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
+    // functions take an index as a 32-bit int (no array has that many elements).
+    private static string IsIndex(string key) => $"match({key}, '^(0|[1-9][0-9]{{0,9}})$') AND toInt64OrZero({key}) < 2147483647";
 
     // The key of double d, exactly as DuckDbDialect's: an integral value in the 64-bit integer range as integer text,
     // infinity as the largest finite double, anything else as its double text.
