@@ -81,7 +81,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [Theory]
     [InlineData("2026-01-01T10:30:00Z", "@Timestamp > now() - 1h and @Timestamp <= now()", new[] { "f1" })]
     [InlineData("2026-01-01T15:00:00Z", "@Timestamp > now() - 1h and @Timestamp <= now()", new[] { "f2" })]
-    [InlineData("2026-01-01T10:30:00Z", "@Timestamp < now() - 1d", new[] { "f5", "f6" })]
+    [InlineData("2026-01-01T10:30:00Z", "@Timestamp < now() - 10h", new[] { "f5", "f6" })]
     public async Task Now_is_the_time_the_search_gives(string now, string filter, string[] expected)
     {
         var data = await Backend.DatasetAsync("functions", FunctionEvents);

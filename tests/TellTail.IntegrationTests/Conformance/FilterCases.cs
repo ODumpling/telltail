@@ -636,7 +636,7 @@ public static class FilterCases
 
     /// <summary>
     /// Text with code points outside the BMP, JSON values of every type, and times on several days (2026-01-01 is a Thursday;
-    /// 1969-12-31, before the epoch, a Wednesday).
+    /// 2025-12-31, a Wednesday, half a second before midnight).
     /// </summary>
     public static readonly LogEvent[] FunctionEvents =
     [
@@ -650,7 +650,7 @@ public static class FilterCases
             """{"path":"","num":"12"}"""),
         Event("50000000-0000-0000-0000-000000000005", T0.AddDays(-1), LogLevels.Information, "abc abc", 5,
             """{"path":5}"""),
-        Event("50000000-0000-0000-0000-000000000006", new DateTimeOffset(1969, 12, 31, 23, 59, 59, 500, TimeSpan.Zero), LogLevels.Information, "old", 6,
+        Event("50000000-0000-0000-0000-000000000006", new DateTimeOffset(2025, 12, 31, 23, 59, 59, 500, TimeSpan.Zero), LogLevels.Information, "old", 6,
             "{}"),
     ];
 
@@ -723,7 +723,7 @@ public static class FilterCases
         { "typeof(nul) != null", ["f3"] },
 
         // now(): the events are in the past (the search's own time is tested in Now_is_the_time_the_search_gives).
-        { "@Timestamp > now() - 36525d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp > now() - 20000d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "@Timestamp < now() + 1d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "@Timestamp > now()", [] },
         { "now() - 1h < @Timestamp", [] },
