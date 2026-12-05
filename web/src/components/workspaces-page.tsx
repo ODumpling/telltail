@@ -47,7 +47,12 @@ export function WorkspacesPage() {
   const editing = typeof editingState === 'number' && data && !data.some((w) => w.id === editingState) ? null : editingState
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
   const remove = useMutation({ mutationFn: deleteWorkspace, onSettled: invalidate })
-  const makeDefault = useMutation({ mutationFn: setDefaultWorkspace, onSettled: invalidate })
+  const makeDefault = useMutation({
+    mutationFn: setDefaultWorkspace,
+    // A browser that switched away goes back to the new default.
+    onSuccess: (_, id) => id !== null && choose(id),
+    onSettled: invalidate,
+  })
   const signedIn = !!auth?.enabled
   const queriesHeading = useId()
 
@@ -125,11 +130,7 @@ export function WorkspacesPage() {
                           variant="ghost"
                           size="sm"
                           disabled={makeDefault.isPending}
-                          onClick={() => {
-                            makeDefault.mutate(workspace.isDefault ? null : workspace.id)
-                            // A browser that switched away goes back to the new default.
-                            if (!workspace.isDefault) choose(workspace.id)
-                          }}
+                          onClick={() => makeDefault.mutate(workspace.isDefault ? null : workspace.id)}
                         >
                           {workspace.isDefault ? 'Clear default' : 'Make default'}
                         </Button>
@@ -205,8 +206,10 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
   const [dashboardIds, setDashboardIds] = useState(initial?.dashboardIds ?? [])
   const [queries, setQueries] = useState<SavedQuery[]>(initial?.queries ?? [])
   // The version this edit started from: a save over a newer one is refused (409), not applied.
-  const [version] = useState(initial?.version)
+  const [version, setVersion] = useState(initial?.version)
   const [errors, setErrors] = useState<Record<string, string>>({})
+  // Saved by someone else since this edit started: offer to start again from theirs.
+  const [conflict, setConflict] = useState(false)
   const save = useMutation({
     mutationFn: () => {
       const input = { title: title.trim(), signalIds, dashboardIds, queries: queries.map((q) => ({ ...q, title: q.title.trim(), query: q.query.trim() })) }
@@ -217,11 +220,29 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
       if (!initial) choose(workspace.id)
       onDone()
     },
-    onError: (e) => {
+    onError: async (e) => {
       setErrors(errorsFrom(e, 'Couldn’t save the workspace. Try again.'))
-      if (e instanceof ApiError && e.status === 409) void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
+      if (e instanceof ApiError && e.status === 409) {
+        await queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
+        setConflict(true)
+      }
     },
   })
+  // The current workspace (refetched after a conflict), replacing this edit.
+  const reload = () => {
+    const latest = queryClient.getQueryData(workspacesQuery.queryKey)?.find((w) => w.id === initial?.id)
+    if (!latest) return onDone()
+    setTitle(latest.title)
+    setSignalIds(latest.signalIds)
+    setDashboardIds(latest.dashboardIds)
+    setQueries(latest.queries)
+    setVersion(latest.version)
+    setErrors({})
+    setConflict(false)
+  }
+  // Errors with no field of their own here (a query's signals, say) are shown with the form's.
+  const placed = /^(form|title|signalIds|dashboardIds|queries|queries\[\d+\]\.(title|kind|query|signalIds))$/
+  const formError = [errors.form, ...Object.entries(errors).filter(([key]) => !placed.test(key)).map(([, message]) => message)].filter(Boolean).join(' ')
   const toggle = (ids: number[], value: number) => (ids.includes(value) ? ids.filter((i) => i !== value) : [...ids, value])
   const setQuery = (index: number, change: Partial<SavedQuery>) => setQueries(queries.map((q, i) => (i === index ? { ...q, ...change } : q)))
 
@@ -294,7 +315,8 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
                 className="h-9 rounded-md border bg-background px-2 text-sm"
                 value={query.kind}
                 aria-describedby={errors[`queries[${i}].kind`] ? `${id}-q${i}-kind` : undefined}
-                onChange={(e) => setQuery(i, { kind: e.target.value as SavedQueryKind })}
+                // Signals narrow event searches only, so a traces query drops them.
+                onChange={(e) => setQuery(i, { kind: e.target.value as SavedQueryKind, ...(e.target.value === 'traces' && { signalIds: [] }) })}
               >
                 {kinds.map((k) => (
                   <option key={k.kind} value={k.kind}>
@@ -315,7 +337,12 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
               aria-invalid={!!errors[`queries[${i}].query`]}
               aria-describedby={errors[`queries[${i}].query`] ? `${id}-q${i}-query` : undefined}
             />
-            {['title', 'kind', 'query'].map((field) => (
+            {query.kind !== 'traces' && !!query.signalIds?.length && (
+              <p className="text-xs text-muted-foreground">
+                Runs with {query.signalIds.length === 1 ? '1 signal' : `${query.signalIds.length} signals`} selected.
+              </p>
+            )}
+            {['title', 'kind', 'query', 'signalIds'].map((field) => (
               <FieldError key={field} id={`${id}-q${i}-${field}`} message={errors[`queries[${i}].${field}`]} />
             ))}
           </div>
@@ -334,10 +361,15 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
           </Button>
         </div>
       </fieldset>
-      {errors.form && (
-        <p role="alert" className="text-sm text-destructive">
-          {errors.form}
-        </p>
+      {formError && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+          {formError}
+          {conflict && (
+            <Button type="button" size="sm" variant="outline" onClick={reload}>
+              Load the current version (discards these edits)
+            </Button>
+          )}
+        </div>
       )}
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={save.isPending}>

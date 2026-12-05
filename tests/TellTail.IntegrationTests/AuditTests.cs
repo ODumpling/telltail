@@ -134,7 +134,10 @@ public sealed class AuditTests : IAsyncDisposable
                 $"/api/workspaces/{workspaceId}",
                 new { title = "Team", signalIds = new[] { signalId }, queries = new[] { new { title = "q", kind = "events", query = "'secret-ish saved'" } } },
                 Ct)),
-            ("AddToWorkspace", AuditActions.WorkspaceUpdate, () => admin.PostAsJsonAsync($"/api/workspaces/{workspaceId}/items", new { signalIds = new[] { signalId } }, Ct)),
+            ("AddToWorkspace", AuditActions.WorkspaceUpdate, () => admin.PostAsJsonAsync(
+                $"/api/workspaces/{workspaceId}/items",
+                new { queries = new[] { new { title = "Errors", kind = "events", query = "@Level = 'Error'", signalIds = new[] { signalId } } } },
+                Ct)),
             ("SetDefaultWorkspace", AuditActions.WorkspaceSetDefault, () => admin.PutAsJsonAsync("/api/workspaces/default", new { workspaceId }, Ct)),
             ("DeleteWorkspace", AuditActions.WorkspaceDelete, () => admin.DeleteAsync($"/api/workspaces/{workspaceId}", Ct)),
             ("DeleteSignal", AuditActions.SignalDelete, () => admin.DeleteAsync($"/api/signals/{signalId}", Ct)),
@@ -178,6 +181,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceCreate, TargetType: AuditTargets.Workspace, TargetName: "Team", Details: "Shared; 1 signal, 0 dashboards, 0 queries" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceUpdate, Details: "Changed queries; 1 signal, 0 dashboards, 1 query" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceUpdate, Details: "Changed queries; 1 signal, 0 dashboards, 2 queries" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceSetDefault, TargetType: AuditTargets.Workspace, TargetName: "Team" });
         Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, Details: null } && e.TargetName!.StartsWith("Information event at ", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.QueryHistoryClear, TargetType: AuditTargets.User, Details: "1 query (events)" } && e.TargetId == adminUser.Id);

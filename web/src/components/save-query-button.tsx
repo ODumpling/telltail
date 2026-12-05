@@ -20,9 +20,12 @@ export function SaveQueryButton({ query, kind, signalIds = [] }: { query: string
   const [open, setOpen] = useState(false)
   const [title, setTitle] = useState('')
   const [error, setError] = useState<string | null>(null)
+  // The workspace this query was saved in (another one in use shows Save query again).
+  const [savedIn, setSavedIn] = useState<number | null>(null)
   const save = useMutation({
     mutationFn: () => addToWorkspace(workspace!.id, { queries: [{ title: title.trim(), kind, query, ...(signalIds.length > 0 && { signalIds }) }] }),
-    onSuccess: () => {
+    onSuccess: (saved) => {
+      setSavedIn(saved.id)
       setOpen(false)
       setTitle('')
     },
@@ -48,7 +51,7 @@ export function SaveQueryButton({ query, kind, signalIds = [] }: { query: string
           title={full ? `${workspace.title} holds the most saved queries (${maxSavedQueries}).` : `Save this query in ${workspace.title}`}
         >
           <Bookmark aria-hidden />
-          {save.isSuccess && !open ? 'Saved' : 'Save query'}
+          {savedIn === workspace.id && !open ? 'Saved' : 'Save query'}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-80">

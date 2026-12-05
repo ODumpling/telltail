@@ -1,4 +1,8 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using TellTail.Data;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Workspaces;
@@ -24,7 +28,8 @@ public sealed record WorkspaceView(Workspace Workspace, int[] SignalIds, int[] D
 
 /// <summary>
 /// The outcome of a change: the workspace before and after, or field errors, or <see cref="Conflict"/> (changed
-/// meanwhile); all null and false if it doesn't exist.
+/// meanwhile); all null and false if it doesn't exist. Only <see cref="After"/> if nothing changed (an addition of
+/// what it holds already).
 /// </summary>
 public sealed record WorkspaceChange(WorkspaceView? Before, WorkspaceView? After, Dictionary<string, string[]>? Errors, bool Conflict);
 
@@ -33,7 +38,7 @@ public sealed record WorkspaceChange(WorkspaceView? Before, WorkspaceView? After
 /// callers can wrap a change and its audit entry in one transaction. Signal and dashboard ids that no longer exist
 /// (deleted after the caller read them) are left out rather than refused.
 /// </summary>
-public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
+public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider time)
 {
     /// <summary>
     /// The workspaces <paramref name="userId"/> sees: every shared one and their own (null = sign-in is off: shared
@@ -72,7 +77,7 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
             await db.SaveChangesAsync(cancellationToken);
             return true;
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (IsConflict(ex))
         {
             db.ChangeTracker.Clear();
             if (!await db.Workspaces.AnyAsync(w => w.Id == id, cancellationToken))
@@ -140,7 +145,8 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
 
     /// <summary>
     /// Adds signals, dashboards and saved queries to what the workspace holds, read and saved here, so nothing anyone
-    /// else changed meanwhile is lost (a concurrent change makes it try again).
+    /// else changed meanwhile is lost (a concurrent change makes it try again). Adding only what it holds already saves
+    /// nothing. Errors in added queries are keyed by their index in <paramref name="additions"/>.
     /// </summary>
     public async Task<WorkspaceChange> AddAsync(int id, WorkspaceAdditions additions, CancellationToken cancellationToken = default)
     {
@@ -158,9 +164,18 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
                 [.. workspace.Signals.Select(s => s.Id), .. additions.SignalIds ?? []],
                 [.. workspace.Dashboards.Select(d => d.Id), .. additions.DashboardIds ?? []],
                 [.. workspace.Queries.Select(q => new SavedQueryInput(q.Title, KindName(q.Kind), q.Query, [.. q.SignalIds])), .. additions.Queries ?? []]);
-            if (await ApplyAsync(input, workspace, cancellationToken, firstNewQuery: workspace.Queries.Count) is { } errors)
+            var saved = workspace.Queries.Count;
+            if (await ApplyAsync(input, workspace, cancellationToken, firstNewQuery: saved) is { } errors)
             {
-                return new(null, null, errors, false);
+                return new(null, null, Rekey(errors, saved), false);
+            }
+
+            if (workspace.Queries.Count == saved
+                && before.SignalIds.SequenceEqual(workspace.Signals.Select(s => s.Id).Order())
+                && before.DashboardIds.SequenceEqual(workspace.Dashboards.Select(d => d.Id).Order()))
+            {
+                db.ChangeTracker.Clear();
+                return new(null, before, null, false);
             }
 
             var change = await SaveAsync(before, workspace, cancellationToken);
@@ -170,6 +185,24 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
             }
         }
     }
+
+    /// <summary><c>queries[i]</c> keys counted from the first added query (<paramref name="saved"/> came before).</summary>
+    private static Dictionary<string, string[]> Rekey(Dictionary<string, string[]> errors, int saved) =>
+        errors.ToDictionary(
+            e => QueryIndex().Replace(e.Key, m => $"queries[{int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) - saved}]"),
+            e => e.Value);
+
+    [GeneratedRegex(@"^queries\[(\d+)\]")]
+    private static partial Regex QueryIndex();
+
+    /// <summary>
+    /// A save that lost a race: a newer version, the same link added twice, or a signal, dashboard or workspace deleted
+    /// meanwhile. Anything else (a locked database, say) is an error, not a conflict.
+    /// </summary>
+    private static bool IsConflict(DbUpdateException exception) =>
+        exception is DbUpdateConcurrencyException
+        || exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation or PostgresErrorCodes.ForeignKeyViolation }
+        || exception.InnerException is SqliteException { SqliteErrorCode: 19 }; // SQLITE_CONSTRAINT
 
     /// <summary>False if it doesn't exist. Its links and any defaults pointing at it go with it.</summary>
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>
@@ -229,9 +262,8 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
         {
             await db.SaveChangesAsync(cancellationToken);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex) when (IsConflict(ex))
         {
-            // A concurrent save (version, or the same link added twice), or a signal or dashboard deleted meanwhile.
             db.ChangeTracker.Clear();
             return new(null, null, null, true);
         }

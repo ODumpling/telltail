@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
 using TellTail.Data.Audit;
+using TellTail.Data.QueryHistory;
 using TellTail.Data.Workspaces;
 
 namespace TellTail.Server;
@@ -151,6 +152,12 @@ public static class WorkspaceEndpoints
             return failed;
         }
 
+        if (change.Before is null)
+        {
+            // It held all of it already: nothing saved, nothing to record.
+            return TypedResults.Ok(ToDto(change.After!, userId, editor, await workspaces.DefaultIdAsync(userId, cancellationToken)));
+        }
+
         await audit.RecordAsync(AuditActions.WorkspaceUpdate, Target(change.After!.Workspace), Changes(change.Before!, change.After), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(change.After, userId, editor, await workspaces.DefaultIdAsync(userId, cancellationToken)));
@@ -274,10 +281,13 @@ public static class WorkspaceEndpoints
             ("title", before.Workspace.Title != after.Workspace.Title),
             ("signals", !before.SignalIds.SequenceEqual(after.SignalIds)),
             ("dashboards", !before.DashboardIds.SequenceEqual(after.DashboardIds)),
-            ("queries", !before.Workspace.Queries.Select(q => (q.Title, q.Kind, q.Query)).SequenceEqual(after.Workspace.Queries.Select(q => (q.Title, q.Kind, q.Query)))),
+            ("queries", !before.Workspace.Queries.Select(Key).SequenceEqual(after.Workspace.Queries.Select(Key))),
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
         return changed.Count == 0 ? $"No change; {Contents(after)}" : $"Changed {string.Join(", ", changed)}; {Contents(after)}";
     }
+
+    private static (string, QueryKind, string, string) Key(SavedQuery query) =>
+        (query.Title, query.Kind, query.Query, string.Join(',', query.SignalIds));
 
     private static string Count(int count, string one, string? many = null) =>
         $"{count} {(count == 1 ? one : many ?? one + "s")}";

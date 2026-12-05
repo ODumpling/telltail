@@ -257,6 +257,30 @@ describe('Workspaces', () => {
 
     expect(await within(form).findByRole('alert')).toHaveTextContent('This workspace changed since this edit started.')
     expect(bodyOf(api, 'PUT', '/api/workspaces/10')).toMatchObject({ title: 'Platform', version: 1 })
+
+    // Starting again from the current version saves over it.
+    await user.click(await within(form).findByRole('button', { name: /Load the current version/ }))
+    expect(within(form).getByLabelText('Title')).toHaveValue('Team (renamed)')
+    await user.clear(within(form).getByLabelText('Title'))
+    await user.type(within(form).getByLabelText('Title'), 'Platform')
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+    expect(await screen.findByRole('cell', { name: /^Platform/ })).toBeInTheDocument()
+  })
+
+  it('drops a saved query’s signals when it becomes a traces query', async () => {
+    const api = stubApi({
+      workspaces: [workspace(10, 'Team', { queries: [{ title: 'Errors', kind: 'events', query: "@Level = 'Error'", signalIds: [1] }] })],
+    })
+    const user = userEvent.setup()
+    renderApp('/workspaces')
+
+    await user.click(await screen.findByRole('button', { name: 'Edit' }))
+    const form = screen.getByRole('form', { name: 'Edit Team' })
+    expect(within(form).getByText('Runs with 1 signal selected.')).toBeInTheDocument()
+    await user.selectOptions(within(form).getByRole('combobox', { name: 'Kind' }), 'traces')
+    expect(within(form).queryByText('Runs with 1 signal selected.')).not.toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(bodyOf(api, 'PUT', '/api/workspaces/10')).toMatchObject({ queries: [{ kind: 'traces', signalIds: [] }] }))
   })
 
   it('makes a workspace the default and uses it', async () => {

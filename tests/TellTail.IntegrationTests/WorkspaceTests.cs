@@ -212,9 +212,13 @@ public sealed class WorkspaceTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
         Assert.Equal(3, (await fresh.Content.ReadFromJsonAsync<WorkspaceDto>(Ct))!.Version);
 
+        // Adding what it holds already changes nothing, so an open edit isn't made stale.
+        var same = await other.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { signalIds = new[] { api.Id, 999_999 } }, Ct);
+        Assert.Equal(3, (await same.Content.ReadFromJsonAsync<WorkspaceDto>(Ct))!.Version);
+
         // Additions are checked like edits, and need the right to edit.
         var bad = await ErrorsAsync(await other.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { queries = new[] { new { title = "x", kind = "events", query = "a >" } } }, Ct));
-        Assert.True(bad.TryGetProperty("queries[1].query", out _));
+        Assert.True(bad.TryGetProperty("queries[0].query", out _));
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
         Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { signalIds = new[] { api.Id } }, Ct)).StatusCode);
     }
