@@ -26,7 +26,7 @@ public abstract partial class StorageConformanceTests<TBackend> : IClassFixture<
     {
         var parsed = TqlParser.Parse(filter);
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
-        var live = data.Committed.ToArray().Where(EventPredicate.Compile(parsed)).Select(e => e.Id);
+        var live = data.Committed.ToArray().Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct))).Select(e => e.Id);
         Assert.Equal(live.Order(), stored.Select(e => e.Id).Order());
         return stored;
     }

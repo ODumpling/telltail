@@ -4,7 +4,7 @@
 
 namespace TellTail.Core.Events;
 
-public static partial class CaseMapping
+public sealed partial class CaseMapping
 {
     // Runs of (first, last, delta, stride): code points first, first + stride, ... last lower-case to code + delta.
     private static ReadOnlySpan<int> Runs =>

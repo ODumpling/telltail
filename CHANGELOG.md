@@ -35,6 +35,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 ### Fixed
 
 - Live tail shows integers beyond 2^53 with every digit (`9007199254740993` no longer shows as `9007199254740992`), like the event list and details.
+- On ClickHouse, live tail `ci_contains` lower-cases with the server's own Unicode data, so it matches the same events as a search (letters cased only in newer Unicode versions, such as Garay, matched in history but not in live tail).
 - `@EventType` compared with a negative, fractional or too-large number (`@EventType = -1`, `@EventType > 4.5`, `@EventType in [-1, 4.5, 5]`) no longer fails or matches a rounded event type on the embedded store; it gives the same results as ClickHouse and live tail.
 - On ClickHouse, an event or trace filter with many attribute comparisons (such as `a0 = 0 or a1 = 1 or ...` up to the 4096-character limit) no longer fails with a query size, parser depth, syntax tree or parser backtracking limit error (the heaviest shapes can still time out in trace search, #210).
 - Trace durations no longer overflow for spans after the year 2262.

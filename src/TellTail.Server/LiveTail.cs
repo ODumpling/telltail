@@ -258,12 +258,17 @@ public sealed class LiveTailSubscription : IDisposable
 [Authorize(Policy = UserAuthentication.ViewerPolicy)]
 public sealed class TailHub(
     LiveTailBroadcaster broadcaster,
+    IEventQuery events,
     IServiceScopeFactory scopes,
     IOptions<LiveTailOptions> options,
     IOptions<AuthOptions> auth,
-    TimeProvider time) : Hub
+    TimeProvider time,
+    ILogger<TailHub> logger) : Hub
 {
     public const string Path = "/hubs/tail";
+
+    // Case mapping failures already logged (hubs are created per call; a failed read is reported to every caller).
+    private static readonly ConditionalWeakTable<Exception, object> s_loggedCaseMappingErrors = [];
 
     public override Task OnConnectedAsync()
     {
@@ -397,7 +402,34 @@ public sealed class TailHub(
             predicate = error is null ? combined : throw new HubException(error);
         }
 
-        return predicate is null ? null : EventPredicate.Compile(predicate);
+        if (predicate is null)
+        {
+            return null;
+        }
+
+        // ci_contains lower-cases as the store does, so live tail matches what a search matches; other filters don't
+        // need the store's mapping (reading it may fail).
+        CaseMapping? caseMapping = null;
+        try
+        {
+            if (EventPredicate.LowerCases(predicate))
+            {
+                caseMapping = await events.CaseMappingAsync(cancellationToken);
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            // The store's message may name its server: logged, not shown. A failed read is reported to every caller for a
+            // while: logged once.
+            if (s_loggedCaseMappingErrors.TryAdd(ex, ex))
+            {
+                logger.LogError(ex, "Live tail couldn't read how the event store lower-cases text");
+            }
+
+            throw new HubException("Couldn't read how the event store lower-cases text (for ci_contains); the server log has the details.");
+        }
+
+        return EventPredicate.Compile(predicate, caseMapping);
     }
 
     private async Task<bool> IsStillViewerAsync(ClaimsPrincipal? user)

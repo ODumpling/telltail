@@ -460,7 +460,7 @@ public static class FilterCases
             """{"b":{"4294967296":9007199254740993}}""",
             // A repeated member name (the first one counts) and an escaped one.
             """{"d":{"k":1,"k":9007199254740993,"x":9007199254740992.0}}""", """{"e":{"\u006b":9007199254740993}}""",
-        }.Select((json, i) => Event($"30000000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
+        }.Select((json, i) => Event($"40000000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
     ];
 
     /// <summary>Over <see cref="IntegerEvents"/>: the labels (i1 = the first event, ...) of the matches.</summary>
@@ -519,6 +519,29 @@ public static class FilterCases
         { "n > 1", ["i1", "i2", "i3", "i4", "i5", "i8", "i11", "i14", "i15"] },
         { "n > 9007199254740993.5", ["i3", "i4", "i5", "i11", "i14"] },
         { "n = 9.223372036854775808e18", ["i3", "i4"] },
+    };
+
+    /// <summary>Letters with upper and lower case only since Unicode 16, which stores may or may not lower-case (#186).</summary>
+    public static readonly LogEvent[] CasedEvents =
+    [
+        Event("30000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "Garay \U00010D50", 1, "{}"),
+        Event("30000000-0000-0000-0000-000000000002", T0.AddSeconds(1), LogLevels.Information, "Garay \U00010D70", 2, "{}"),
+        Event("30000000-0000-0000-0000-000000000003", T0.AddSeconds(2), LogLevels.Information, "Beria Erfe \U00016EA0", 3, "{}"),
+        Event("30000000-0000-0000-0000-000000000004", T0.AddSeconds(3), LogLevels.Information, "Latin Ꟍ", 4, "{}"),
+        Event("30000000-0000-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Information, "PLAIN İ Σ", 5, "{}"),
+    ];
+
+    /// <summary><c>ci_contains</c> filters over <see cref="CasedEvents"/>: the store and live tail must agree.</summary>
+    public static TheoryData<string> CasedFilters => new()
+    {
+        "@Message ci_contains '\U00010D70'",
+        "@Message ci_contains '\U00010D50'",
+        "@Message ci_contains '\U00016EBB'",
+        "@Message ci_contains '\U00016EA0'",
+        "@Message ci_contains 'ꟍ'",
+        "@Message ci_contains 'Ꟍ'",
+        "@Message ci_contains 'plain i σ'",
+        "@Message ci_contains 'garay'",
     };
 
     public static readonly LogEvent[] RegexEvents =
