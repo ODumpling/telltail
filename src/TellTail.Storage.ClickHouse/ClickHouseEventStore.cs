@@ -39,19 +39,32 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private readonly ClickHouseClient _client;
     private readonly ClickHouseClient _killer;
 
-    private ClickHouseEventStore(ClickHouseClient client, ClickHouseClient killer)
+    private ClickHouseEventStore(ClickHouseClient client, ClickHouseClient killer, CaseMapping caseMapping)
     {
         _client = client;
         _killer = killer;
+        CaseMapping = caseMapping;
     }
 
-    /// <summary>Migrates the schema (creating the database and tables if needed) and returns a store on it.</summary>
+    /// <summary>
+    /// Migrates the schema (creating the database and tables if needed), reads the server's case mapping
+    /// (<see cref="CaseMapping"/>) and returns a store on it.
+    /// </summary>
     public static async Task<ClickHouseEventStore> OpenAsync(ClickHouseOptions options, CancellationToken cancellationToken = default)
     {
         await ClickHouseSchema.MigrateAsync(options, cancellationToken);
-        return new ClickHouseEventStore(
-            new ClickHouseClient(options.ConnectionString),
-            new ClickHouseClient(new ClickHouseClientSettings(options.ConnectionString) { Timeout = KillTimeout }));
+        var client = new ClickHouseClient(options.ConnectionString);
+        try
+        {
+            var caseMapping = await ReadCaseMappingAsync(client, cancellationToken);
+            return new ClickHouseEventStore(
+                client, new ClickHouseClient(new ClickHouseClientSettings(options.ConnectionString) { Timeout = KillTimeout }), caseMapping);
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
     }
 
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)

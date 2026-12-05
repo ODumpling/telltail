@@ -258,6 +258,7 @@ public sealed class LiveTailSubscription : IDisposable
 [Authorize(Policy = UserAuthentication.ViewerPolicy)]
 public sealed class TailHub(
     LiveTailBroadcaster broadcaster,
+    IEventQuery events,
     IServiceScopeFactory scopes,
     IOptions<LiveTailOptions> options,
     IOptions<AuthOptions> auth,
@@ -397,7 +398,8 @@ public sealed class TailHub(
             predicate = error is null ? combined : throw new HubException(error);
         }
 
-        return predicate is null ? null : EventPredicate.Compile(predicate);
+        // ci_contains lower-cases as the store does, so live tail matches what a search matches.
+        return predicate is null ? null : EventPredicate.Compile(predicate, events.CaseMapping);
     }
 
     private async Task<bool> IsStillViewerAsync(ClaimsPrincipal? user)

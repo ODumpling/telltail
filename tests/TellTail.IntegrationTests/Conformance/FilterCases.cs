@@ -441,6 +441,29 @@ public static class FilterCases
         .Where(c => c.GetProperty("include").ValueKind == JsonValueKind.String)
         .Select(c => c.GetProperty("include").GetString()!));
 
+    /// <summary>Letters with upper and lower case only since Unicode 16, which stores may or may not lower-case (#186).</summary>
+    public static readonly LogEvent[] CasedEvents =
+    [
+        Event("30000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "Garay \U00010D50", 1, "{}"),
+        Event("30000000-0000-0000-0000-000000000002", T0.AddSeconds(1), LogLevels.Information, "Garay \U00010D70", 2, "{}"),
+        Event("30000000-0000-0000-0000-000000000003", T0.AddSeconds(2), LogLevels.Information, "Beria Erfe \U00016EA0", 3, "{}"),
+        Event("30000000-0000-0000-0000-000000000004", T0.AddSeconds(3), LogLevels.Information, "Latin Ꟍ", 4, "{}"),
+        Event("30000000-0000-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Information, "PLAIN İ Σ", 5, "{}"),
+    ];
+
+    /// <summary><c>ci_contains</c> filters over <see cref="CasedEvents"/>: the store and live tail must agree.</summary>
+    public static TheoryData<string> CasedFilters => new()
+    {
+        "@Message ci_contains '\U00010D70'",
+        "@Message ci_contains '\U00010D50'",
+        "@Message ci_contains '\U00016EBB'",
+        "@Message ci_contains '\U00016EA0'",
+        "@Message ci_contains 'ꟍ'",
+        "@Message ci_contains 'Ꟍ'",
+        "@Message ci_contains 'plain i σ'",
+        "@Message ci_contains 'garay'",
+    };
+
     public static readonly LogEvent[] RegexEvents =
     [
         Event("20000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "GET /api/v2/orders/42 200", 1,
