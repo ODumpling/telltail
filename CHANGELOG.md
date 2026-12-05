@@ -32,6 +32,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- `@EventType` compared with a negative, fractional or too-large number (`@EventType = -1`, `@EventType > 4.5`, `@EventType in [-1, 4.5, 5]`) no longer fails or matches a rounded event type on the embedded store; it gives the same results as ClickHouse and live tail.
 - Trace durations no longer overflow for spans after the year 2262.
 - A dashboard, alert rule, signal or notification channel change and its audit log entry are saved together: a change is never saved without its entry.
 - The event histogram draws at most 120 bars, also for a time range that doesn't start on a bar boundary.
