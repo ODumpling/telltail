@@ -151,13 +151,13 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string DayOfWeek(string timestamp) => $"toFloat64(toDayOfWeek({timestamp}) % 7)";
 
     // The raw text is read once: empty when missing, digits JSONType can't read when a whole number overflowed.
-    public string JsonTypeName(string column, string path) =>
-        $"arrayMap(r -> multiIf(r = '', NULL, {Overflowed("r")}, 'number', JSONType(r) = 'String', 'string', "
-        + "JSONType(r) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType(r) = 'Bool', 'boolean', JSONType(r) = 'Null', 'null', "
-        + $"JSONType(r) = 'Object', 'object', JSONType(r) = 'Array', 'array', NULL), [{Raw(column, path)}])[1]";
+    public string JsonTypeName(string column, string path) => ReadOnce(column, path,
+        $"multiIf(tql_r = '', NULL, {Overflowed("tql_r")}, 'number', JSONType(tql_r) = 'String', 'string', "
+        + "JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType(tql_r) = 'Bool', 'boolean', JSONType(tql_r) = 'Null', 'null', "
+        + "JSONType(tql_r) = 'Object', 'object', JSONType(tql_r) = 'Array', 'array', NULL)");
 
     public string JsonArrayLength(string column, string path) =>
-        $"arrayMap(r -> if(JSONType(r) = 'Array', toFloat64(JSONLength(r)), NULL), [{Raw(column, path)}])[1]";
+        ReadOnce(column, path, "if(JSONType(tql_r) = 'Array', toFloat64(JSONLength(tql_r)), NULL)");
 
     // JSONExtractArrayRaw gives each element's raw text ([] for a value that isn't an array). Like JSONExtractRaw, it
     // writes a whole double as an integer (1.0 → 1); ingest stores no whole double that an exact integer comparison
@@ -167,7 +167,7 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // The raw text is read once.
     public string EveryElement(string column, string path, string element, string condition) =>
-        $"arrayMap(r -> JSONType(r) = 'Array' AND arrayAll({element} -> {condition}, {Elements("r")}), [{Raw(column, path)}])[1]";
+        ReadOnce(column, path, $"JSONType(tql_r) = 'Array' AND arrayAll({element} -> {condition}, {Elements("tql_r")})");
 
     // The raw text of each element of the array json (none when it isn't one), repaired (see Repair).
     private static string Elements(string json) => $"arrayMap(tql_x -> {Repair("tql_x")}, JSONExtractArrayRaw({json}))";
@@ -200,10 +200,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     // can't read back: an object or array holding one reads as nothing, so a path through it finds nothing (#218).
     // Such a number in an object or array gets a fraction (100000000000000000000.0), which reads as the same double;
     // strings (from a quote to the next unescaped quote, as ClickHouse writes them) and every other number are kept.
-    // Only text that can hold such a number (20 digits in a row, or - and 19) is split up: in-range 19-digit numbers,
-    // such as nanosecond timestamps, are common. A bare number is left as it is, for Overflowed.
+    // Only an object or array that JSONType can't read ('Null') is split up: exactly those holding such a number, as
+    // ClickHouse wrote them valid otherwise. A bare number is left as it is, for Overflowed.
     private static string Repair(string json) =>
-        $$"""if(match({{json}}, '^[\\[{].*(?:[0-9]{20}|-[0-9]{19})'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
+        $$"""if(JSONType({{json}}) = 'Null' AND match({{json}}, '^[\\[{]'),arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
 
     // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
     // functions take an index as a 32-bit int (no array has that many elements).

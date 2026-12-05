@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Globalization;
 using TellTail.Core.Events;
 using TellTail.Query;
@@ -142,6 +145,19 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(expected, ArrayLabels(stored));
         Assert.Equal(expected, ArrayLabels(ArrayEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
+    /// <summary>Objects and arrays holding a whole double of 2^64 to 1e21 count as values in aggregates too (#218).</summary>
+    [Fact]
+    public async Task Objects_with_huge_whole_numbers_count_in_aggregates()
+    {
+        var data = await Backend.DatasetAsync("arrays", ArrayEvents);
+
+        var response = await data.Client.PostAsJsonAsync(
+            "/api/query", new { query = "select count(Obj), count(distinct Big), count(distinct Obj.c), count(*) where has(Big)" }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("[[1,1,1,1]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
 
     /// <summary><c>lower()</c> and <c>upper()</c>: live tail changes case as this store does, whatever its Unicode data.</summary>

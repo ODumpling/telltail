@@ -141,7 +141,7 @@ public sealed class ArrayTests
 
         Assert.StartsWith("(arrayExists(tql_e0 -> coalesce(arrayMap(tql_r -> if(JSONType(tql_r) = 'String', JSONExtractString(tql_r), NULL), [arrayFold((acc, k) -> ", result.Sql, StringComparison.Ordinal);
         Assert.Contains("JSONExtractArrayRaw(arrayFold(", result.Sql, StringComparison.Ordinal);
-        Assert.Contains(" AND arrayMap(r -> JSONType(r) = 'Array' AND arrayAll(tql_e0 -> ", result.Sql, StringComparison.Ordinal);
+        Assert.Contains(" AND arrayMap(tql_r -> JSONType(tql_r) = 'Array' AND arrayAll(tql_e0 -> ", result.Sql, StringComparison.Ordinal);
         Assert.Equal(["[\"Tags\"]", "[]", "beta", "[\"Items\"]", "[]", 1.0], result.Parameters.Select(p => p.Value));
     }
 
