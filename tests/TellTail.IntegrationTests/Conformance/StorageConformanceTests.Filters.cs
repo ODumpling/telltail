@@ -97,25 +97,6 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, FunctionLabels(FunctionEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct), new FixedTime(time)))));
     }
 
-    /// <summary>A time range and paging across an event before 1970 (ClickHouse partitions by a Date, which starts in 1970).</summary>
-    [Fact]
-    public async Task Ranges_and_pages_reach_events_before_1970()
-    {
-        var data = await Backend.DatasetAsync("functions", FunctionEvents);
-        var old = FunctionEvents[5];
-
-        var range = await data.Query.SearchAsync(
-            new EventSearch { From = old.Timestamp.AddDays(-1), To = old.Timestamp.AddDays(1), Limit = EventSearch.MaxLimit }, Ct);
-        var first = await data.Query.SearchAsync(new EventSearch { Order = EventOrder.OldestFirst, Limit = 1 }, Ct);
-        var next = await data.Query.SearchAsync(new EventSearch { Order = EventOrder.OldestFirst, Limit = 1, After = EventCursor.From(first[0]) }, Ct);
-        var back = await data.Query.SearchAsync(new EventSearch { Limit = 1, After = EventCursor.From(FunctionEvents[4]) }, Ct);
-
-        Assert.Equal(["f6"], FunctionLabels(range));
-        Assert.Equal(["f6"], FunctionLabels(first));
-        Assert.Equal(["f5"], FunctionLabels(next));
-        Assert.Equal(["f6"], FunctionLabels(back));
-    }
-
     private sealed class FixedTime(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;

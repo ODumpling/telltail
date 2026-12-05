@@ -529,10 +529,10 @@ public sealed class ClickHouseMigration : IDisposable
     private async Task<Dictionary<DateOnly, (long Rows, long Unique)>> CountClickHouseDaysAsync(
         Signal signal, IReadOnlySet<DateOnly>? only, CancellationToken cancellationToken)
     {
-        var where = only is null ? "" : $"WHERE toDate32({signal.Time}) IN ({string.Join(", ", only.Select(d => Literal(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))))})";
+        var where = only is null ? "" : $"WHERE toDate({signal.Time}) IN ({string.Join(", ", only.Select(d => Literal(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))))})";
         var days = new Dictionary<DateOnly, (long Rows, long Unique)>();
         using var reader = await _client.ExecuteReaderAsync(
-            $"SELECT toString(toDate32({signal.Time})), count(), uniqExact({signal.Key}) FROM {signal.Table} {where} GROUP BY 1", null, null, cancellationToken);
+            $"SELECT toString(toDate({signal.Time})), count(), uniqExact({signal.Key}) FROM {signal.Table} {where} GROUP BY 1", null, null, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             days[DateOnly.Parse(reader.GetString(0), CultureInfo.InvariantCulture)] = (

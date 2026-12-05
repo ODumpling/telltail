@@ -518,11 +518,6 @@ public static class SqlTranslator
             };
 
             var bound = Bind(value, type);
-            if (value is DateTimeOffset time)
-            {
-                bound = dialect.TimeBound(bound, time);
-            }
-
             if (type == SqlType.Uuid && c.Operator.IsOrdering())
             {
                 (expression, bound) = (dialect.UuidOrder(expression), dialect.UuidOrder(bound));
