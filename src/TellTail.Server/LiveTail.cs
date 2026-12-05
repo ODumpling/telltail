@@ -429,7 +429,7 @@ public sealed class TailHub(
             throw new HubException("Couldn't read how the event store lower-cases text (for ci_contains, lower() and upper()); the server log has the details.");
         }
 
-        return EventPredicate.Compile(predicate, caseMapping);
+        return EventPredicate.Compile(predicate, caseMapping, time);
     }
 
     private async Task<bool> IsStillViewerAsync(ClaimsPrincipal? user)

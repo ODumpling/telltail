@@ -128,7 +128,7 @@ public sealed class ClickHouseDialect : ISqlDialect
         length is null ? $"substringUTF8({text}, {start})" : $"substringUTF8({text}, {start}, {length})";
 
     // positionUTF8 counts code points from 1, and is 0 when search isn't there.
-    public string IndexOf(string text, string search) => $"toFloat64(positionUTF8({text}, {search})) - 1";
+    public string IndexOf(string text, string search) => $"(toFloat64(positionUTF8({text}, {search})) - 1)";
 
     public string StartsWith(string text, string prefix) => $"startsWith({text}, {prefix})";
 

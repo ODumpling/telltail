@@ -252,11 +252,11 @@ typeof(Elapsed) = 'string'
 - **`hour_of_day` and `day_of_week`** take `@Timestamp` (a span's start on the Traces page) and count in UTC. Group by them to see when events happen: `select count(*) group by hour_of_day(@Timestamp)`.
 - **`typeof`** takes an attribute; built-ins and resource attributes have fixed types. `typeof(p) = null` matches events without `p`, and `typeof(p) = 'null'` events where it is JSON `null`. A number too large for 64 bits is still a `'number'`.
 - Functions are values like properties: compare them, do arithmetic with numeric ones, use them in `if`, aggregate, count and group by them. `like`, `ci_contains`, `matches` and `in` take a property, not a function (`starts_with(lower(Path), '/api')` rather than `lower(Path) like '/api%'`).
-- A name is only a function when `(` follows it, so attributes can still be called `length` or `lower` (`length = 1`).
+- A name is only a function when `(` follows it and it isn't quoted, so attributes can still be called `length` or `lower` (`length = 1`).
 
 ### now()
 
-`now()` is the time the query runs. Add or subtract durations (a whole number with a unit: `s`, `m`, `h` or `d`) to get another time, up to 36525 days either way:
+`now()` is the time the query runs. Add or subtract durations (a whole number with a unit: `s`, `m`, `h` or `d`) to get another time, up to 36525 days either way (checked after each step):
 
 ```tql
 @Timestamp > now() - 1h

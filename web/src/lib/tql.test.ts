@@ -144,6 +144,12 @@ describe('tqlCompletions', () => {
     expect(labels('select count(*), a|')).toEqual(expect.arrayContaining(['avg(']))
     expect(labels('select count(*) group by t|')).toEqual(expect.arrayContaining(['time(5m)', 'http.method']))
     expect(labels('Elapsed > 5 and c|')).not.toContain('count(*)')
+    // An aggregate or a group by key is a value, not a condition.
+    expect(labels('select l|')).toEqual(expect.arrayContaining(['lower', 'count(*)']))
+    expect(labels('select l|')).not.toContain('starts_with')
+    expect(labels('select count(*) group by e|')).not.toContain('ends_with')
+    expect(labels('select count(*) group by a, h|')).not.toContain('has')
+    expect(labels('select count(*) where s|')).toEqual(expect.arrayContaining(['starts_with', 'has', 'not']))
   })
 
   it('stays quiet until something is typed, unless asked', () => {

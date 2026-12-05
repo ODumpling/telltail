@@ -138,6 +138,8 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
   ['typeof', '(attribute)'],
   ['now', '() - 1h'],
 ]
+/** The functions in valueFunctions that are conditions, not values. */
+const conditionFunctions = new Set(['starts_with', 'ends_with'])
 const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
@@ -358,6 +360,9 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // A property (or not/has/a function/aggregate) goes here.
     const quoted = word.includes('`')
     const atAggregate = select && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
+    // An aggregate or a group by key is a value: no conditions there.
+    const atGroupKey = select && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
+    const conditions = !atAggregate && !atGroupKey
     const options: Completion[] = [
       ...names.map((name) => ({ label: `@${name}`, type: 'constant' })),
       ...(data?.attributes ?? []).flatMap(({ path, values }) => {
@@ -368,9 +373,13 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
         const apply = propertyName({ resource: key })
         return apply ? [{ label: quoted ? apply : `@Resource.${key}`, apply, type: 'property', detail: sample(values) }] : []
       }),
-      { label: 'not', type: 'keyword' },
-      { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
-      ...valueFunctions.map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
+      ...(conditions
+        ? [
+            { label: 'not', type: 'keyword' },
+            { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
+          ]
+        : []),
+      ...valueFunctions.filter(([label]) => conditions || !conditionFunctions.has(label)).map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       { label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' },
       ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),

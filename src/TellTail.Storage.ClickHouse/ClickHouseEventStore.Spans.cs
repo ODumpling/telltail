@@ -119,7 +119,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
         var conditions = TimeConditions(search.From, search.To, parameters, "start");
         if (search.Filter is not null)
         {
-            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans);
+            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, target: TqlTarget.Spans, now: search.Now);
             conditions.Add(tql.Sql);
             AddParameters(parameters, tql.Parameters);
         }

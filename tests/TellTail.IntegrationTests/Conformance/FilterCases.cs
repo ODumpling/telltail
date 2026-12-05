@@ -634,7 +634,10 @@ public static class FilterCases
         { "@Message matches '(?m)$^'", ["r5", "r8"] },
     };
 
-    /// <summary>Text with code points outside the BMP, JSON values of every type, and times on several days (2026-01-01 is a Thursday).</summary>
+    /// <summary>
+    /// Text with code points outside the BMP, JSON values of every type, and times on several days (2026-01-01 is a Thursday;
+    /// 1969-12-31, before the epoch, a Wednesday).
+    /// </summary>
     public static readonly LogEvent[] FunctionEvents =
     [
         Event("50000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "GET /api/users", 1,
@@ -647,6 +650,8 @@ public static class FilterCases
             """{"path":"","num":"12"}"""),
         Event("50000000-0000-0000-0000-000000000005", T0.AddDays(-1), LogLevels.Information, "abc abc", 5,
             """{"path":5}"""),
+        Event("50000000-0000-0000-0000-000000000006", new DateTimeOffset(1969, 12, 31, 23, 59, 59, 500, TimeSpan.Zero), LogLevels.Information, "old", 6,
+            "{}"),
     ];
 
     /// <summary>Over <see cref="FunctionEvents"/>: the labels (f1 = the first event, ...) of the matches.</summary>
@@ -657,9 +662,9 @@ public static class FilterCases
         { "starts_with(lower(path), '/api')", ["f1", "f2"] },
         { "ends_with(@Message, 'abc')", ["f3", "f5"] },
         { "starts_with(path, '')", ["f1", "f2", "f3", "f4"] },
-        { "ends_with(@Message, '')", ["f1", "f2", "f3", "f4", "f5"] },
+        { "ends_with(@Message, '')", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "starts_with(@Message, '😀')", ["f3"] },
-        { "not starts_with(path, '/')", ["f4", "f5"] },
+        { "not starts_with(path, '/')", ["f4", "f5", "f6"] },
         { "starts_with('/api/users/1', path)", ["f1", "f4"] },
 
         // lower / upper (letters every store cases alike).
@@ -673,28 +678,34 @@ public static class FilterCases
         { "length(@Message) = 5", ["f3"] },
         { "length(path) = 0", ["f4"] },
         { "length(@Message) > 100", [] },
-        { "length(lower(@Message)) = length(@Message)", ["f1", "f2", "f3", "f4", "f5"] },
+        { "length(lower(@Message)) = length(@Message)", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "substring(@Message, 0, 3) = 'GET'", ["f1"] },
         { "substring(@Message, 6, 1) = '😀'", ["f2"] },
         { "substring(@Message, 2) = 'abc'", ["f3"] },
-        { "substring(@Message, 100) = ''", ["f1", "f2", "f3", "f4", "f5"] },
+        { "substring(@Message, 100) = ''", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "substring(path, 1, 0) = ''", ["f1", "f2", "f3", "f4"] },
         { "index_of(@Message, 'abc') = 2", ["f3"] },
         { "index_of(@Message, 'abc') = 0", ["f5"] },
         { "index_of(@Message, 'w') = 8", ["f2"] },
-        { "index_of(@Message, 'zzz') = -1", ["f1", "f2", "f3", "f4", "f5"] },
-        { "index_of(@Message, '') = 0", ["f1", "f2", "f3", "f4", "f5"] },
+        { "index_of(@Message, 'zzz') = -1", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "index_of(@Message, '') = 0", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "index_of(path, 'api') = 1", ["f1"] },
-        { "index_of(path, 'api') = null", ["f5"] },
+        { "index_of(path, 'api') = null", ["f5", "f6"] },
+        { "index_of(@Message, 'abc') * 2 = 4", ["f3"] },
+        { "-index_of(@Message, 'abc') = -2", ["f3"] },
+        { "10 - index_of(@Message, 'abc') = 8", ["f3"] },
+        { "index_of(@Message, 'abc') / 2 = 1", ["f3"] },
+        { "length(@Message) * 2 - 1 = 9", ["f3"] },
 
         // Parts of @Timestamp, in UTC.
         { "hour_of_day(@Timestamp) = 10", ["f1", "f4", "f5"] },
         { "hour_of_day(@Timestamp) = 2", ["f3"] },
-        { "hour_of_day(@Timestamp) >= 12", ["f2"] },
+        { "hour_of_day(@Timestamp) >= 12", ["f2", "f6"] },
+        { "hour_of_day(@Timestamp) = 23", ["f6"] },
         { "day_of_week(@Timestamp) = 4", ["f1", "f2"] },
         { "day_of_week(@Timestamp) = 6", ["f3"] },
         { "day_of_week(@Timestamp) = 0", ["f4"] },
-        { "day_of_week(@Timestamp) = 3", ["f5"] },
+        { "day_of_week(@Timestamp) = 3", ["f5", "f6"] },
 
         // typeof: the JSON type; null when missing.
         { "typeof(path) = 'string'", ["f1", "f2", "f3", "f4"] },
@@ -708,12 +719,12 @@ public static class FilterCases
         { "typeof(b) = 'boolean'", ["f3"] },
         { "typeof(o.k) = 'string'", ["f2"] },
         { "typeof(arr.`0`) = 'number'", ["f2"] },
-        { "typeof(missing) = null", ["f1", "f2", "f3", "f4", "f5"] },
+        { "typeof(missing) = null", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "typeof(nul) != null", ["f3"] },
 
         // now(): the events are in the past.
         { "@Timestamp > now() - 3650d", ["f1", "f2", "f3", "f4", "f5"] },
-        { "@Timestamp < now() + 1d", ["f1", "f2", "f3", "f4", "f5"] },
+        { "@Timestamp < now() + 1d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "@Timestamp > now()", [] },
         { "now() - 1h < @Timestamp", [] },
 

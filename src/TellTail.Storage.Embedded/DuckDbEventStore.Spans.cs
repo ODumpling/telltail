@@ -237,7 +237,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             conditions.Add("start < $to");
         }
 
-        var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance, target: TqlTarget.Spans);
+        var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance, target: TqlTarget.Spans, now: search.Now ?? DateTimeOffset.UtcNow);
         if (tql is not null)
         {
             conditions.Add(tql.Sql);

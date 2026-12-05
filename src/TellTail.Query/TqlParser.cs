@@ -419,6 +419,13 @@ public static partial class TqlParser
 
                 if (precedence == ComparisonPrecedence)
                 {
+                    if (left is TextTest test)
+                    {
+                        throw new TqlException(
+                            $"{test.Operator.Name()}() is a condition, not a value; use it on its own or with and/or, such as {test.Operator.Name()}(@Message, 'GET') and @Level = 'Error'.",
+                            op.Span);
+                    }
+
                     if (left is Predicate)
                     {
                         throw new TqlException("Comparisons can't be chained; join them with and/or.", op.Span);
@@ -486,7 +493,8 @@ public static partial class TqlParser
                     var result = ParseConditional(token);
                     _depth--;
                     return result;
-                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen:
+                // A quoted name is always a property.
+                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`':
                     return ParseFunction(token);
                 case TokenKind.Identifier or TokenKind.BuiltIn:
                     return PropertyOf(token)!;

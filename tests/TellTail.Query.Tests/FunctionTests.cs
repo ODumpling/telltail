@@ -70,6 +70,9 @@ public sealed class FunctionTests
     [InlineData("@Timestamp > now() - -1h", "A duration such as 1h goes after now()", 22, 2)]
     [InlineData("@Timestamp > now() - 36526d", "now() is offset by at most 36525d", 13, 14)]
     [InlineData("@Timestamp > now() - 99999999999999999d", "now() is offset by at most 36525d", 13, 26)]
+    [InlineData("starts_with(a, 'x') = true", "starts_with() is a condition, not a value", 20, 1)]
+    [InlineData("ends_with(a, 'x') in [1]", "ends_with() is a condition, not a value", 18, 2)]
+    [InlineData("`lower`(a) = 'x'", "Expected a comparison for lower", 0, 7)]
     [InlineData("if a = 1 then now() else now() = b", "now() can only be compared with @Timestamp", 14, 5)]
     public void Reports_function_errors(string tql, string message, int start, int length)
     {
@@ -147,7 +150,7 @@ public sealed class FunctionTests
 
         Assert.Equal(
             "(coalesce(startsWith(upperUTF8(message), {tql0:String}), false) AND coalesce(substringUTF8(service, {tql1:Int64}) = {tql2:String}, false) "
-            + "AND coalesce(toFloat64(toDayOfWeek(timestamp) % 7) = toFloat64(positionUTF8(level, {tql3:String})) - 1, false))",
+            + "AND coalesce(toFloat64(toDayOfWeek(timestamp) % 7) = (toFloat64(positionUTF8(level, {tql3:String})) - 1), false))",
             result.Sql);
         Assert.Equal(["GET", 2L, "pi", "r"], result.Parameters.Select(p => p.Value));
     }

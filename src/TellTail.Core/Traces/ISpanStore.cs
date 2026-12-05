@@ -56,6 +56,9 @@ public sealed record TraceSearch
     /// <summary>A TQL filter parsed for <see cref="TqlTarget.Spans"/>; a trace matches if any of its spans does.</summary>
     public Predicate? Filter { get; init; }
 
+    /// <summary>The time <c>now()</c> in the filter stands for; the current time when null.</summary>
+    public DateTimeOffset? Now { get; init; }
+
     public TraceSort Sort { get; init; } = TraceSort.Start;
 }
 

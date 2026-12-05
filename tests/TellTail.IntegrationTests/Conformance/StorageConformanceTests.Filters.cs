@@ -159,6 +159,14 @@ public abstract partial class StorageConformanceTests<TBackend>
             UpToTheLimit(i => $"a{i} ci_contains 'x'"),
             UpToTheLimit(i => $"a{i} > a{i + 1}"),
             UpToTheLimit(i => $"Elapsed in [{i}, '{i}', true, null]"),
+
+            // Functions: nested as deep as the parser allows, and as many as fit.
+            string.Concat(Enumerable.Repeat("lower(", TqlParser.MaxDepth - 1)) + "a" + new string(')', TqlParser.MaxDepth - 1) + " = 'x'",
+            string.Concat(Enumerable.Repeat("upper(", TqlParser.MaxDepth - 1)) + "@Message" + new string(')', TqlParser.MaxDepth - 1) + " = 'X'",
+            UpToTheLimit(i => $"lower(a{i})=b{i}"),
+            UpToTheLimit(i => $"index_of(a{i},b{i})=1"),
+            UpToTheLimit(i => $"typeof(a{i})='x'"),
+            UpToTheLimit(i => $"starts_with(a{i},b{i})"),
         };
     }
 

@@ -105,7 +105,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
         if (search.Filter is not null)
         {
-            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance);
+            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, now: search.Now);
             conditions.Add(tql.Sql);
             AddParameters(parameters, tql.Parameters);
         }
@@ -148,7 +148,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(aggregation.From, aggregation.To, parameters, "timestamp");
-        var statement = SqlTranslator.TranslateAggregate(aggregation.Query, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}");
+        var statement = SqlTranslator.TranslateAggregate(aggregation.Query, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}", now: aggregation.Now);
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.Limit + 1);
 

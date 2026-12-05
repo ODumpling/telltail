@@ -46,6 +46,9 @@ public sealed record EventAggregation
 
     /// <summary>Only events before this time.</summary>
     public DateTimeOffset? To { get; init; }
+
+    /// <summary>The time <c>now()</c> in the filter stands for; the current time when null.</summary>
+    public DateTimeOffset? Now { get; init; }
 }
 
 /// <summary>
@@ -100,6 +103,9 @@ public sealed record EventSearch
 
     /// <summary>Only events matching this parsed TQL filter.</summary>
     public Predicate? Filter { get; init; }
+
+    /// <summary>The time <c>now()</c> in the filter stands for; the current time when null.</summary>
+    public DateTimeOffset? Now { get; init; }
 }
 
 /// <summary>The order <see cref="IEventQuery.SearchAsync"/> returns events in; ties on timestamp break by id.</summary>

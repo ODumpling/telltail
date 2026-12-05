@@ -183,6 +183,19 @@ public sealed class AlertTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Now_in_the_query_is_the_evaluation_time()
+    {
+        // T0 is in the past: now() reading the wall clock would count nothing.
+        var id = await Create(Rule(query: "@Level = 'Error' and @Timestamp > now() - 30s", window: "1h"));
+        await Errors(4, T0.AddSeconds(-10));
+        await Errors(4, T0.AddMinutes(-10));
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        var state = await State(id);
+        Assert.Equal(("firing", 4.0), (state.GetProperty("status").GetString(), state.GetProperty("lastValue").GetDouble()));
+    }
+
+    [Fact]
     public async Task Firing_again_within_the_suppression_window_is_not_notified()
     {
         var id = await Create(Rule(suppressFor: "10m"));
