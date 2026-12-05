@@ -18,6 +18,20 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Parameter(string name, SqlType type) => $"{{{name}:{ParameterType(type)}}}";
 
+    public string TimeBound(string placeholder, DateTimeOffset value) => Bound(placeholder, value);
+
+    /// <summary>
+    /// A timestamp bound, as compared with a column the tables partition by toDate(). Stored times are always in the range
+    /// a Date holds (1970-01-01 to 2149-06-06; ingest refuses others), but a bound outside it, such as now() - 36525d,
+    /// wraps around in toDate(), and partition pruning would skip every partition that matches. identity() keeps such a
+    /// bound out of the pruning; a bound inside the range still prunes.
+    /// </summary>
+    public static string Bound(string placeholder, DateTimeOffset value) =>
+        value >= DateRangeStart && value < DateRangeEnd ? placeholder : $"identity({placeholder})";
+
+    private static readonly DateTimeOffset DateRangeStart = DateTimeOffset.UnixEpoch;
+    private static readonly DateTimeOffset DateRangeEnd = new(2149, 6, 7, 0, 0, 0, TimeSpan.Zero);
+
     public string JsonPath(IReadOnlyList<string> keys) => JsonSerializer.Serialize(keys);
 
     public string JsonValue(string column, string path, SqlType type)

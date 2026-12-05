@@ -21,6 +21,11 @@ public interface ISqlDialect
     string Parameter(string name, SqlType type);
 
     /// <summary>
+    /// A timestamp <paramref name="placeholder"/> holding <paramref name="value"/>, as compared with a timestamp column.
+    /// </summary>
+    string TimeBound(string placeholder, DateTimeOffset value);
+
+    /// <summary>
     /// The path value (bound as a <see cref="SqlType.String"/> parameter, never inlined) that addresses
     /// <paramref name="keys"/>, outermost first, inside a JSON column.
     /// </summary>

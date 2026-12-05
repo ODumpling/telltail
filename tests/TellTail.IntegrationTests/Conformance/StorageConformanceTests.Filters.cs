@@ -97,6 +97,20 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, FunctionLabels(FunctionEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct), new FixedTime(time)))));
     }
 
+    /// <summary>A time range beyond the times an event can have (1970 to 2149-06-06) still reaches every event and span.</summary>
+    [Fact]
+    public async Task Ranges_beyond_the_times_events_can_have_reach_every_event()
+    {
+        var data = await Backend.DatasetAsync("functions", FunctionEvents);
+        var (from, to) = (DateTimeOffset.Parse("1950-01-01T00:00:00Z"), DateTimeOffset.Parse("2200-01-01T00:00:00Z"));
+
+        var events = await data.Query.SearchAsync(new EventSearch { From = from, To = to, Limit = EventSearch.MaxLimit }, Ct);
+        var count = await data.Query.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), From = from, To = to }, Ct);
+
+        Assert.Equal(["f1", "f2", "f3", "f4", "f5", "f6"], FunctionLabels(events));
+        Assert.Equal(6.0, Assert.Single(count.Rows)[0]);
+    }
+
     private sealed class FixedTime(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;

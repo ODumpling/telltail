@@ -37,6 +37,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- On ClickHouse, a time filter or range reaching before 1970 or past 2149-06-06 (such as `@Timestamp > now() - 36525d`, `@Timestamp > '1950-01-01'` or a range from 1950) no longer misses every event.
 - Windows: `uninstall.ps1 -RemoveData` deletes only TellTail's own files from the data folder, keeping other files there (and the folder with them). A relative `Storage__DataPath` in the service's registry settings resolves against the app folder in both scripts, as the service resolves it, and the uninstaller never deletes a data folder inside the app folder unless asked.
 - With `Kestrel:Endpoints` configured, OTLP/gRPC ingest is served on `Ingest:OtlpGrpcUrl` as one more endpoint; before, it was silently not served. A configured endpoint on the same port fails startup with a clear message.
 - Live tail shows integers beyond 2^53 with every digit (`9007199254740993` no longer shows as `9007199254740992`), like the event list and details.

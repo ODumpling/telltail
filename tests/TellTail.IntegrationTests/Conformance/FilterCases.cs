@@ -723,10 +723,16 @@ public static class FilterCases
         { "typeof(nul) != null", ["f3"] },
 
         // now(): the events are in the past (the search's own time is tested in Now_is_the_time_the_search_gives).
-        { "@Timestamp > now() - 20000d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp > now() - 36525d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "@Timestamp < now() + 1d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "@Timestamp > now()", [] },
         { "now() - 1h < @Timestamp", [] },
+
+        // Bounds outside the times an event can have (1970 to 2149-06-06), which ClickHouse partitions can't hold.
+        { "@Timestamp > '1950-01-01T00:00:00Z'", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp < '2200-01-01T00:00:00Z' and @Timestamp >= '1969-12-31T00:00:00Z'", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp < '1960-01-01T00:00:00Z'", [] },
+        { "@Timestamp > '2149-06-07T00:00:00Z'", [] },
 
         // In if and with other operators.
         { "if starts_with(path, '/api') then 'api' else 'other' = 'api'", ["f1"] },

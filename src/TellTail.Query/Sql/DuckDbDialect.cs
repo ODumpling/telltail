@@ -12,6 +12,8 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Parameter(string name, SqlType type) => "$" + name;
 
+    public string TimeBound(string placeholder, DateTimeOffset value) => placeholder;
+
     public string JsonPath(IReadOnlyList<string> keys) =>
         string.Concat(keys.Select(k => "/" + k.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal)));
 
@@ -92,7 +94,7 @@ public sealed class DuckDbDialect : ISqlDialect
     public string EndsWith(string text, string suffix) => $"suffix({text}, {suffix})";
 
     // From the microseconds since the epoch, so the session's time zone (TIMESTAMPTZ parts use it) plays no part; the
-    // remainder is made non-negative for times before 1970.
+    // remainder is made non-negative for times before 1970 (defensive: ingest refuses them).
     public string HourOfDay(string timestamp) =>
         $"CAST((epoch_us({timestamp}) % {MicrosecondsPerDay} + {MicrosecondsPerDay}) % {MicrosecondsPerDay} // 3600000000 AS DOUBLE)";
 

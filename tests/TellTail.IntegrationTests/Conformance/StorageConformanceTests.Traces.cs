@@ -135,7 +135,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("starts_with(@Name, 'GET')", "fast,slow")]
     [InlineData("ends_with(lower(@Name), 'health')", "fast")]
     [InlineData("length(@Name) = 13", "slow")]
-    [InlineData("index_of(@Name, 'health') = 5 and @Timestamp > now() - 20000d", "fast")]
+    [InlineData("index_of(@Name, 'health') = 5 and @Timestamp > now() - 36525d", "fast")]
     [InlineData("hour_of_day(@Timestamp) = 12 and day_of_week(@Timestamp) = 4 and upper(@Service) = 'DB'", "slow")]
     [InlineData("typeof(`http.route`) = 'string' and substring(`http.route`, 1, 3) = 'hea'", "fast")]
     public async Task Trace_filters_match_traces_with_any_matching_span(string filter, string expected)
@@ -168,6 +168,19 @@ public abstract partial class StorageConformanceTests<TBackend>
             new TraceSearch { Filter = TqlParser.Parse("@Timestamp > now() - 2s and @Timestamp <= now()", TqlTarget.Spans), Now = DateTimeOffset.Parse(now, CultureInfo.InvariantCulture) }, Ct);
 
         Assert.Equal([ids[expected]], traces.Select(t => t.TraceId));
+    }
+
+    [Fact]
+    public async Task A_trace_range_beyond_the_times_spans_can_have_reaches_every_trace()
+    {
+        var data = await Backend.DatasetAsync("trace-now",
+            new[] { Span(TraceA, "0000000000000001", T0, 400) },
+            new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2) });
+
+        var traces = await data.Traces.ListTracesAsync(
+            new TraceSearch { From = DateTimeOffset.Parse("1950-01-01T00:00:00Z", CultureInfo.InvariantCulture), To = DateTimeOffset.Parse("2200-01-01T00:00:00Z", CultureInfo.InvariantCulture) }, Ct);
+
+        Assert.Equal(new[] { TraceA, TraceB }.Order(), traces.Select(t => t.TraceId).Order());
     }
 
     [Theory]
