@@ -40,17 +40,19 @@ if ($service) {
 }
 if ($PSBoundParameters.ContainsKey('DataDir') -or -not $settings.Contains('Storage__DataPath')) { $settings['Storage__DataPath'] = Resolve-FullPath $DataDir }
 if ($PSBoundParameters.ContainsKey('Port') -or -not $settings.Contains('ASPNETCORE_HTTP_PORTS')) { $settings['ASPNETCORE_HTTP_PORTS'] = "$Port" }
-$DataDir = $settings['Storage__DataPath']
 $ports = $settings['ASPNETCORE_HTTP_PORTS']
 
 # The install folder is replaced wholesale, so it must hold only TellTail.
 $InstallDir = Resolve-FullPath $InstallDir
 $exe = Join-Path $InstallDir $exeName
+# The service resolves a relative data path (e.g. typed into the registry by hand) against its app folder.
+$DataDir = $settings['Storage__DataPath']
+if (-not [System.IO.Path]::IsPathRooted($DataDir)) { $DataDir = [System.IO.Path]::GetFullPath((Join-Path $InstallDir $DataDir)) }
 if ((Test-Path $InstallDir) -and -not (Test-Path $exe) -and (Get-ChildItem -Path $InstallDir -Force | Select-Object -First 1)) {
     throw "$InstallDir is not empty and is not a TellTail install; choose another -InstallDir"
 }
 if (($DataDir.TrimEnd('\') + '\').StartsWith($InstallDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-    throw "-DataDir must be outside -InstallDir"
+    throw "The data folder ($DataDir) must be outside the install folder ($InstallDir), which upgrades replace"
 }
 
 # Stop first so files are not replaced under a running process.

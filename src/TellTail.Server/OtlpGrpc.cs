@@ -50,8 +50,18 @@ public static class OtlpGrpc
         });
 
         var url = builder.Configuration.GetSection(IngestOptions.SectionName).Get<IngestOptions>()?.OtlpGrpcUrl ?? IngestOptions.DefaultOtlpGrpcUrl;
-        // Explicit Kestrel endpoints replace the URLs; whoever configures them adds an HTTP/2 endpoint for gRPC too.
-        if (!string.IsNullOrWhiteSpace(url) && !builder.Configuration.GetSection("Kestrel:Endpoints").Exists())
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return builder;
+        }
+
+        // Explicit Kestrel endpoints replace the URLs, so the gRPC listener joins them as one more endpoint.
+        var endpoints = builder.Configuration.GetSection(KestrelEndpoints);
+        if (endpoints.Exists())
+        {
+            AddEndpoint(builder, endpoints, url.Trim());
+        }
+        else
         {
             Listen(builder, url.Trim());
         }
@@ -69,6 +79,34 @@ public static class OtlpGrpc
 
         app.MapGrpcService<OtlpGrpcService>().RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         return app;
+    }
+
+    private const string KestrelEndpoints = "Kestrel:Endpoints";
+
+    // The name of the endpoint added to Kestrel:Endpoints; unlikely to clash with one configured by hand.
+    internal const string EndpointName = "TellTailOtlpGrpc";
+
+    /// <summary>
+    /// Adds <paramref name="url"/> to the configured Kestrel endpoints as an HTTP/2-only endpoint (Kestrel binds it like
+    /// the others, also for an https URL with the default certificate), after checking no configured endpoint has its port.
+    /// </summary>
+    private static void AddEndpoint(WebApplicationBuilder builder, IConfigurationSection endpoints, string url)
+    {
+        var port = BindingAddress.Parse(url).Port;
+        foreach (var endpoint in endpoints.GetChildren())
+        {
+            if (endpoint["Url"] is { } other && port != 0 && BindingAddress.Parse(other.Trim()).Port == port)
+            {
+                throw new InvalidOperationException(
+                    $"{IngestOptions.SectionName}:{nameof(IngestOptions.OtlpGrpcUrl)} '{url}' uses the port of {KestrelEndpoints}:{endpoint.Key}; pick another port or set it empty to turn OTLP/gRPC off.");
+            }
+        }
+
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [$"{KestrelEndpoints}:{EndpointName}:Url"] = url,
+            [$"{KestrelEndpoints}:{EndpointName}:Protocols"] = nameof(HttpProtocols.Http2),
+        });
     }
 
     /// <summary>

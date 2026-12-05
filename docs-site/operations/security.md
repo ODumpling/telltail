@@ -45,6 +45,15 @@ Over plain HTTP, passwords and the sign-in cookie cross the network unencrypted,
 - **A TLS-terminating reverse proxy** (or Kubernetes ingress): set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` so TellTail takes the scheme and client IP from `X-Forwarded-Proto` / `X-Forwarded-For`; the sign-in cookie is then `Secure`. Only do this when clients can't reach TellTail except through the proxy, because it trusts those headers from anyone.
 - **TellTail itself**: `ASPNETCORE_HTTPS_PORTS=5342`, `Kestrel__Certificates__Default__Path=/etc/telltail/tls.pfx` and `Kestrel__Certificates__Default__Password=...` (or `__Path` = a PEM certificate and `__KeyPath` = its PEM key). Keep or drop the HTTP port with `ASPNETCORE_HTTP_PORTS`.
 
+To enforce it, set `Auth:RequireHttps=true`:
+
+- Plain-HTTP requests to the UI and API are redirected to HTTPS with `307`, which keeps the method and body. The HTTPS port comes from `ASPNETCORE_HTTPS_PORTS`, `HTTPS_PORT` or an `https` URL TellTail listens on; when none is known, plain HTTP is refused with `403`.
+- HTTPS responses send `Strict-Transport-Security` (one year; not for `localhost`), so browsers stop trying plain HTTP.
+- The sign-in cookies (local and single sign-on) are always `Secure`: browsers never send them over plain HTTP.
+- Ingest (`/ingest/*` and OTLP over HTTP and gRPC, which use API keys, not cookies) and `/health/*` probes stay on plain HTTP.
+
+Behind a TLS-terminating proxy, TellTail sees HTTPS only with `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true`; without it every request looks like plain HTTP.
+
 ## Cookie keys
 
 The keys that protect sign-in cookies live in `keys/` in the data folder (in PostgreSQL in [scaled mode](/operations/scaling)). Without a configured certificate, a single Windows server encrypts them with DPAPI; elsewhere (and in scaled mode) they aren't encrypted at rest and a startup warning says so. Outside Windows the `keys/` folder is readable only by the service user. To encrypt new keys (on any platform, instead of DPAPI), point `DataProtection:CertificatePath` at a PFX file with a private key (`DataProtection:CertificatePassword` for its password; the same file on every node):

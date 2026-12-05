@@ -6,6 +6,8 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Added
 
+- Helm chart: releases publish it to `oci://ghcr.io/odumpling/charts/telltail` and attach it to the GitHub release. New values: `autoscaling` (a HorizontalPodAutoscaler in scaled mode), `podDisruptionBudget` (scaled mode, on by default: at most one pod down at a time) and `otlpGrpcIngress` (OTLP/gRPC through an Ingress).
+- `Auth:RequireHttps=true` takes UI and API requests over HTTPS only: plain HTTP is redirected (or refused when no HTTPS port is known), HTTPS responses send HSTS, and sign-in cookies are always `Secure`. Ingest and health probes stay on plain HTTP.
 - **Query history:** the query box on the Events and Traces pages remembers the queries you run. Press <kbd>↑</kbd>/<kbd>↓</kbd> in the box to step through them, or pick one from the clock menu to run it again; **Clear history** deletes them. History is per user (shared while sign-in is off) and keeps your 50 most recent event filters, aggregate queries and trace filters. API: `GET`/`POST`/`DELETE /api/query-history`.
 - TQL arithmetic (`+ - * / %` on numbers, null on missing or non-numeric operands and on division by zero), comparisons of two properties or expressions (`Retries > MaxRetries`, `Bytes / 1024 > 10`) and `if <condition> then <a> else <b>`. Aggregates and `group by` take expressions: `select sum(if @Level = 'Error' then 1 else 0) group by Bytes / 1024`. Live tail matches the same events.
 - **Surrounding events:** **Show context** in the event details opens the events just before and after an event by timestamp, ignoring the search filter. The event is highlighted, more can be loaded on either side, and the list can be narrowed to the same service, resource or trace. API: `GET /api/events/{id}/context`.
@@ -33,6 +35,8 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- Windows: `uninstall.ps1 -RemoveData` deletes only TellTail's own files from the data folder, keeping other files there (and the folder with them). A relative `Storage__DataPath` in the service's registry settings resolves against the app folder in both scripts, as the service resolves it, and the uninstaller never deletes a data folder inside the app folder unless asked.
+- With `Kestrel:Endpoints` configured, OTLP/gRPC ingest is served on `Ingest:OtlpGrpcUrl` as one more endpoint; before, it was silently not served. A configured endpoint on the same port fails startup with a clear message.
 - Live tail shows integers beyond 2^53 with every digit (`9007199254740993` no longer shows as `9007199254740992`), like the event list and details.
 - `@EventType` compared with a negative, fractional or too-large number (`@EventType = -1`, `@EventType > 4.5`, `@EventType in [-1, 4.5, 5]`) no longer fails or matches a rounded event type on the embedded store; it gives the same results as ClickHouse and live tail.
 - On ClickHouse, an event or trace filter with many attribute comparisons (such as `a0 = 0 or a1 = 1 or ...` up to the 4096-character limit) no longer fails with a query size, parser depth, syntax tree or parser backtracking limit error (the heaviest shapes can still time out in trace search, #210).

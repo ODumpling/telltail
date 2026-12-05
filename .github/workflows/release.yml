@@ -1,7 +1,7 @@
 name: Release
 
-# Self-contained service packages per OS/arch. Tags (v1.2.3) publish a GitHub release;
-# PRs that touch packaging build and install-test them without publishing.
+# Self-contained service packages per OS/arch, and the Helm chart. Tags (v1.2.3) publish a GitHub release and push the
+# chart to oci://ghcr.io/<owner>/charts; PRs that touch packaging build and install-test them without publishing.
 on:
   push:
     tags: ['v*']
@@ -66,6 +66,29 @@ jobs:
           path: |
             artifacts/*.zip
             artifacts/*.tar.gz
+          if-no-files-found: error
+
+  chart:
+    name: Package Helm chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v4
+
+      # The chart and app versions follow the tag; other runs keep Chart.yaml's.
+      - name: Package
+        run: |
+          version=()
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=(--version "${GITHUB_REF_NAME#v}" --app-version "${GITHUB_REF_NAME#v}"); fi
+          helm lint --strict packaging/helm/telltail
+          helm package packaging/helm/telltail "${version[@]}" -d artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chart
+          path: artifacts/telltail-*.tgz
           if-no-files-found: error
 
   test-linux:
@@ -153,12 +176,39 @@ jobs:
           Invoke-RestMethod http://localhost:5399/api/events -WebSession $session
           if (-not (Test-Path "$env:ProgramData\TellTail\hot.duckdb")) { throw 'no data in ProgramData' }
 
+      # -RemoveData deletes only TellTail's own files from a data folder shared with others.
       - name: Uninstall
         run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Content "$env:ProgramData\TellTail\not-telltail.txt" 'keep me'
           & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
           if (Get-Service TellTail -ErrorAction SilentlyContinue) { throw 'service still installed' }
           if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
-          if (Test-Path "$env:ProgramData\TellTail") { throw 'data still present' }
+          $left = @(Get-ChildItem "$env:ProgramData\TellTail" -Force | ForEach-Object Name)
+          if (($left -join ',') -ne 'not-telltail.txt') { throw "data folder holds: $left" }
+          Remove-Item "$env:ProgramData\TellTail" -Recurse -Force
+
+      # A relative data path typed into the registry resolves against the app folder, as the service resolves it.
+      - name: Relative data path
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $install = (Get-Item telltail-*-win-x64\install.ps1).FullName
+          & $install -Port 5399
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\TellTail'
+          $environment = @((Get-ItemProperty $key).Environment | Where-Object { $_ -notlike 'Storage__DataPath=*' }) + 'Storage__DataPath=..\TellTailData'
+          Set-ItemProperty $key -Name Environment -Type MultiString -Value $environment
+          & $install
+          $data = Join-Path (Split-Path $env:ProgramFiles\TellTail) 'TellTailData'
+          for ($i = 0; $i -lt 30; $i++) {
+            try { Invoke-RestMethod http://localhost:5399/health/ready; break } catch { Start-Sleep 1 }
+          }
+          Invoke-RestMethod -Method Post http://localhost:5399/api/auth/setup -Headers @{ 'X-TellTail-Csrf' = '1' } `
+            -ContentType 'application/json' -Body '{"userName":"admin","password":"smoke test password"}' -SessionVariable session
+          Invoke-RestMethod http://localhost:5399/api/events -WebSession $session
+          if (-not (Test-Path "$data\hot.duckdb")) { throw "no data in $data" }
+          & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
+          if (Test-Path $data) { throw 'data still present' }
+          if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
 
       - name: Service logs
         if: failure()
@@ -167,17 +217,32 @@ jobs:
   release:
     name: Publish release
     if: github.ref_type == 'tag'
-    needs: [test-linux, test-windows]
+    needs: [test-linux, test-windows, chart]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: packages
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: chart
+
+      - uses: azure/setup-helm@v4
+
+      # OCI registry names are lower case.
+      - name: Push Helm chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm push telltail-*.tgz "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.zip ./*.tar.gz
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.zip ./*.tar.gz ./telltail-*.tgz

@@ -1,0 +1,13 @@
+{{- if and (include "telltail.scaled" .) .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "telltail.fullname" . }}
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 6 }}
+{{- end }}
