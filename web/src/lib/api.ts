@@ -393,11 +393,14 @@ const unquoted = (query: string) => query.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|
 export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
 
 /**
- * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), which drop groups: the word
- * followed by what only those clauses take (an aggregate, `not`, `(` or `-`; a number), not an attribute's name.
+ * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), which drop groups. `having`
+ * is the clause unless what follows makes it an attribute's name (an operator, a comma, `and`, `in`, `asc`, ... or the
+ * end); a false positive only shows empty chart buckets as gaps. `limit` is the clause when a number follows.
  */
 export const dropsGroups = (query: string) =>
-  /(?<![\p{L}\p{N}_.@`])(?:having\s+(?:not(?![\p{L}\p{N}_.])|[(-]|(?:count|sum|avg|min|max|percentile)\s*\()|limit\s+\d)/iu.test(unquoted(query))
+  /(?<![\p{L}\p{N}_.@`])(?:having\s+(?!(?:and|or|asc|desc|in|like|ci_contains|matches|not\s+in)(?![\p{L}\p{N}_.])|[=<>!,)+*/%]|$)|limit\s+\d)/iu.test(
+    unquoted(query),
+  )
 
 type InvalidQueryProblem = { errors?: { query?: string[] }; position?: number; length?: number }
 

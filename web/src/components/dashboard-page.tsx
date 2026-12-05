@@ -235,7 +235,9 @@ function PanelResult({ panel, result, chartHeight }: { panel: DashboardPanel; re
         <p className="mb-1 text-xs text-muted-foreground">
           {result.truncated
             ? 'Too many rows to chart; showing a table.'
-            : result.columns.some((c) => c.type === 'time')
+            : result.rows.length === 0
+              ? 'No groups matched.'
+              : result.columns.some((c) => c.type === 'time')
               ? 'No number aggregate to chart; showing a table.'
               : 'Group by time(…) to chart this; showing a table.'}
         </p>

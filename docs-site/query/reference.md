@@ -353,7 +353,7 @@ Equal numbers form one group, `count(distinct ...)` counts them once, and their 
 
 ### having
 
-A condition on each group's aggregates: groups for which it isn't true are left out. It compares aggregates, with [arithmetic](#arithmetic), `if` and [functions](#functions), and joins comparisons with `and`, `or` and `not`. The aggregates needn't be selected. Conditions on events, such as `@Level = 'Error'`, go in `where`; `first()` and `last()` can't be used, as they needn't be numbers.
+A condition on each group's aggregates: groups for which it isn't true are left out. It compares aggregates, with [arithmetic](#arithmetic), `if` and [functions](#functions), and joins comparisons with `and`, `or` and `not`. The aggregates needn't be selected. Conditions on events, such as `@Level = 'Error'`, go in `where`. `first()` and `last()` can be used only of a number expression (`last(Bytes / 1024)`): of an attribute or text they needn't be numbers.
 
 ```tql
 select count(*) group by @Service having count(*) > 100
@@ -366,7 +366,7 @@ select count(*) group by @Service having sum(if @Level = 'Error' then 1 else 0) 
 Sorts the rows, by one key or more (up to the [limit](#limits)), each `asc` (the default) or `desc`. A key is:
 
 - a `group by` key, written as in `group by` (`@Service`, `time(5m)`, `Bytes / 1024`);
-- an aggregate, selected or not (`count(*)`, `percentile(Elapsed, 95)`), or a number expression of aggregates (`sum(Bytes) / count(*)`). `first()` and `last()` only on their own, and only when selected.
+- an aggregate, selected or not (`count(*)`, `percentile(Elapsed, 95)`), or a number expression of aggregates (`sum(Bytes) / count(*)`). `first()` and `last()` of a number expression like any aggregate; of an attribute or text, only on their own, and only when selected.
 
 Nulls come last either way, with infinite aggregates (such as an overflowing `sum`), which show as null. Attribute values (JSON) sort numbers by value first, then the rest by their JSON text. Rows that tie on every key keep the default order (see [Results](#results)).
 

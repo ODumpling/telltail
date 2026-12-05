@@ -360,6 +360,10 @@ public static partial class TqlParser
             return new OrderKey(key, descending, TextSpan.Between(start.Span, _previous.Span));
         }
 
+        // in, like, ... in having or order by, where they could only test aggregates.
+        private static string AggregateOperatorHint(string name) =>
+            $"{name} tests a property; having and order by compare aggregates with =, !=, <, <=, > or >=, such as count(*) > 10.";
+
         private const string HavingHint = "having tests aggregates, such as having count(*) > 10.";
 
         private const string OrderByHint = "order by takes a group key, an aggregate or a number expression of aggregates, such as order by count(*) desc.";
@@ -381,7 +385,8 @@ public static partial class TqlParser
             {
                 switch (n)
                 {
-                    case AggregateValue { Aggregate.Function: AggregateFunction.First or AggregateFunction.Last } value:
+                    case AggregateValue { Aggregate.Function: AggregateFunction.First or AggregateFunction.Last } value
+                        when value.Types() != ValueTypes.Number:
                         throw new TqlException(
                             $"{value.Aggregate.Function.ToString().ToLowerInvariant()}() isn't always a number, so {clause} can't use it{(clause == "order by" ? " in an expression; select it and order by it on its own" : "")}.",
                             value.Span);
@@ -835,7 +840,7 @@ public static partial class TqlParser
 
                     var operand = ParseExpression(precedence);
                     left = Quantify(TextOperator(op) is { } textOperator
-                        ? BindTextMatch(left, op, textOperator, operand, text)
+                        ? BindTextMatch(left, op, textOperator, operand, text, _aggregates)
                         : BindComparison(left, op, operand));
                     continue;
                 }
@@ -1354,7 +1359,7 @@ public static partial class TqlParser
             var name = negated ? "not in" : "in";
             if (left is not Property property)
             {
-                throw new TqlException($"Put a property before {name} and a list after it, such as @Level {name} ['Error', 'Fatal'].", TextSpan.Between(left.Span, op.Span));
+                throw new TqlException(_aggregates ? AggregateOperatorHint(name) : $"Put a property before {name} and a list after it, such as @Level {name} ['Error', 'Fatal'].", TextSpan.Between(left.Span, op.Span));
             }
 
             if (_current.Kind != TokenKind.LeftBracket)
@@ -1415,7 +1420,7 @@ public static partial class TqlParser
             }
         }
 
-        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string source)
+        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string source, bool aggregates)
         {
             var name = op.Keyword();
             if (right is Predicate)
@@ -1426,6 +1431,11 @@ public static partial class TqlParser
             var span = TextSpan.Between(left.Span, right.Span);
             if (left is not Property property || right is not StringLiteral pattern)
             {
+                if (aggregates && left is not Property)
+                {
+                    throw new TqlException(AggregateOperatorHint(name), span);
+                }
+
                 var example = op switch
                 {
                     TextMatchOperator.Like => "'/api/%'",
@@ -1634,7 +1644,9 @@ public static partial class TqlParser
                 new BuiltInProperty(target == TqlTarget.Spans ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
                 TextMatchOperator.CiContains, text, text.Span),
             _ => throw new TqlException(
-                node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'." : "Expected a condition, such as Elapsed > 500.",
+                node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'."
+                : _aggregates ? "Expected a condition on aggregates, such as count(*) > 10."
+                : "Expected a condition, such as Elapsed > 500.",
                 node.Span),
         };
 

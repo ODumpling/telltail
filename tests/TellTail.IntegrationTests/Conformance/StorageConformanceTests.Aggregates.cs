@@ -334,6 +334,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("select count(*) group by Elapsed order by Elapsed", "[[50,1],[100,1],[200,1],[300,1],[400,1],[\"slow\",1],[null,1]]")]
     [InlineData("select first(@Message), last(@Message), first(Elapsed), last(Elapsed), last(UserId) group by @Service order by @Service",
         "[[\"api\",\"a\",\"f\",100,200,\"u1\"],[\"web\",\"c\",\"e\",50,\"slow\",\"u1\"],[null,\"g\",\"g\",400,400,null]]")]
+    [InlineData("select count(*) group by @Service having last(Elapsed * 1) > 100 order by first(Elapsed * 1) + 1 desc", "[[null,1],[\"api\",4]]")]
     [InlineData("select last(Status), first(Status / 100), last(@Level) group by @Service order by last(Status)",
         "[[\"api\",404,2,\"Information\"],[\"web\",500,2,\"Error\"],[null,null,null,\"Information\"]]")]
     [InlineData("select first(Status), last(@EventType) where @Service = 'none'", "[[null,null]]")]
