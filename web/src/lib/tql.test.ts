@@ -173,6 +173,18 @@ describe('tqlCompletions', () => {
     expect(labels("lower(if a = 1 then 'x' else n|")).not.toEqual(expect.arrayContaining(['now']))
     expect(labels("lower(if a = 1 then 'x' else n|")).not.toEqual(expect.arrayContaining(['has']))
     expect(labels('lower(if s|')).toEqual(expect.arrayContaining(['starts_with', 'has']))
+    // After an operator: a value; now() only compared with @Timestamp.
+    expect(labels('Elapsed > E|')).toEqual(expect.arrayContaining(['Elapsed', 'length']))
+    expect(labels('Elapsed > n|')).not.toEqual(expect.arrayContaining(['now']))
+    expect(labels('lower(a) = s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels('Elapsed * s|')).not.toEqual(expect.arrayContaining(['has']))
+    expect(labels('@Timestamp > n|')).toEqual(expect.arrayContaining(['now']))
+    // @Timestamp and @Id only compare with their literals; hour_of_day() takes @Timestamp only.
+    expect(labels('lower(@|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('if a = 1 then @|')).not.toEqual(expect.arrayContaining(['@Id']))
+    expect(labels('Elapsed + @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('a = 1 and @|')).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
+    expect(labels('hour_of_day(@|')).toEqual(['@Timestamp'])
   })
 
   it('stays quiet until something is typed, unless asked', () => {

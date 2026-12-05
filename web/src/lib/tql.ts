@@ -140,6 +140,8 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
 ]
 /** The functions in valueFunctions that are conditions, not values. */
 const conditionFunctions = new Set(['starts_with', 'ends_with'])
+/** The functions whose arguments are text (or, for typeof, an attribute): never @Timestamp or @Id. */
+const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'typeof'])
 const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
@@ -367,10 +369,22 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     const atGroupKey = select && !call && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
     // An if's then and else branches are values too.
     const atBranch = !!prev && /^(then|else)$/i.test(prev.text) && keywords.has(before.length - 1)
-    const conditions = !atAggregate && !atGroupKey && !call && !atBranch
+    // After a comparison or arithmetic operator (a = b, a + b): a value; now() only compared with @Timestamp.
+    const atOperand = prev?.type === 'operator' || (prev?.type === 'star' && isOperand(subject?.type ?? null))
+    const nowHere = atOperand && comparison.has(prev.text) && subject?.text.toLowerCase() === '@timestamp'
+    const conditions = !atAggregate && !atGroupKey && !call && !atBranch && !atOperand
     const values = call !== 'has'
+    // @Timestamp and @Id only compare with their literals: not in an expression, a branch or a text function.
+    const timeOrId = !atBranch && !atOperand && !(call && textFunctions.has(call))
+    // hour_of_day() and day_of_week() take @Timestamp only.
+    const timestampOnly = call === 'hour_of_day' || call === 'day_of_week'
+    if (timestampOnly) {
+      return names.includes('Timestamp') ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] } : null
+    }
     const options: Completion[] = [
-      ...names.map((name) => ({ label: `@${name}`, type: 'constant' })),
+      ...names
+        .filter((name) => timeOrId || (name !== 'Timestamp' && name !== 'Id'))
+        .map((name) => ({ label: `@${name}`, type: 'constant' })),
       ...(data?.attributes ?? []).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
@@ -386,7 +400,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
           ]
         : []),
       ...valueFunctions
-        .filter(([label]) => values && (conditions || (label !== 'now' && !conditionFunctions.has(label))))
+        .filter(([label]) => values && (conditions || (label === 'now' ? nowHere : !conditionFunctions.has(label))))
         .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
       ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
