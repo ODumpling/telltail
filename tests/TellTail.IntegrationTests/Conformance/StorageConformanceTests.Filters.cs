@@ -1,3 +1,4 @@
+using System.Globalization;
 using TellTail.Core.Events;
 using TellTail.Query;
 using TellTail.Storage.ClickHouse;
@@ -74,6 +75,31 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal(expected, RegexLabels(stored));
         Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
+    /// <summary><c>now()</c> is the search's time when one is set: the store and live tail at that time match the same events.</summary>
+    [Theory]
+    [InlineData("2026-01-01T10:30:00Z", "@Timestamp > now() - 1h and @Timestamp <= now()", new[] { "f1" })]
+    [InlineData("2026-01-01T15:00:00Z", "@Timestamp > now() - 1h and @Timestamp <= now()", new[] { "f2" })]
+    [InlineData("2026-01-01T10:30:00Z", "@Timestamp < now() - 1d", new[] { "f5", "f6" })]
+    public async Task Now_is_the_time_the_search_gives(string now, string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("functions", FunctionEvents);
+        var parsed = TqlParser.Parse(filter);
+        var time = DateTimeOffset.Parse(now, CultureInfo.InvariantCulture);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit, Now = time }, Ct);
+        var aggregated = await data.Query.AggregateAsync(
+            new EventAggregation { Query = TqlParser.ParseAggregate($"select count(*) where {filter}"), Now = time }, Ct);
+
+        Assert.Equal(expected, FunctionLabels(stored));
+        Assert.Equal((double)expected.Length, Assert.Single(aggregated.Rows)[0]);
+        Assert.Equal(expected, FunctionLabels(FunctionEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct), new FixedTime(time)))));
+    }
+
+    private sealed class FixedTime(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
     }
 
     /// <summary>String and date functions, <c>typeof</c> and <c>now()</c>: the store and live tail match the same events.</summary>

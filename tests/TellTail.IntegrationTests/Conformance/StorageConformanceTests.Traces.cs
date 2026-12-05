@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Core.Traces;
+using TellTail.Query;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -131,6 +132,12 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("@Resource.host != @Service and @Duration < 10", "fast")]
     [InlineData("if @Kind = 'client' then @Duration else 0 > 50", "slow")]
     [InlineData("@Duration - 2 = 0 and `http.route` = '/health'", "fast")]
+    [InlineData("starts_with(@Name, 'GET')", "fast,slow")]
+    [InlineData("ends_with(lower(@Name), 'health')", "fast")]
+    [InlineData("length(@Name) = 13", "slow")]
+    [InlineData("index_of(@Name, 'health') = 5 and @Timestamp > now() - 3650d", "fast")]
+    [InlineData("hour_of_day(@Timestamp) = 12 and day_of_week(@Timestamp) = 4 and upper(@Service) = 'DB'", "slow")]
+    [InlineData("typeof(`http.route`) = 'string' and substring(`http.route`, 1, 3) = 'hea'", "fast")]
     public async Task Trace_filters_match_traces_with_any_matching_span(string filter, string expected)
     {
         var data = await Backend.DatasetAsync("trace-filters",
@@ -145,6 +152,22 @@ public abstract partial class StorageConformanceTests<TBackend>
         var list = await ListTracesAsync(data, filter);
 
         Assert.Equal(expected.Split(',').Select(k => ids[k]), list.Traces.Select(t => t.TraceId));
+    }
+
+    [Theory]
+    [InlineData("2026-12-03T12:00:01Z", "slow")]
+    [InlineData("2026-12-03T12:00:06Z", "fast")]
+    public async Task Now_in_a_trace_filter_is_the_time_the_search_gives(string now, string expected)
+    {
+        var data = await Backend.DatasetAsync("trace-now",
+            new[] { Span(TraceA, "0000000000000001", T0, 400) },
+            new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2) });
+        var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
+
+        var traces = await data.Traces.ListTracesAsync(
+            new TraceSearch { Filter = TqlParser.Parse("@Timestamp > now() - 2s and @Timestamp <= now()", TqlTarget.Spans), Now = DateTimeOffset.Parse(now, CultureInfo.InvariantCulture) }, Ct);
+
+        Assert.Equal([ids[expected]], traces.Select(t => t.TraceId));
     }
 
     [Theory]

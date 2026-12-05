@@ -342,7 +342,7 @@ public sealed partial class DuckDbEventStore
             var sql = new StringBuilder("coalesce(CASE");
             for (var i = 0; i < rules.Count; i++)
             {
-                var filter = SqlTranslator.Translate(rules[i].Filter, DuckDbDialect.Instance, $"expire_rule{i}_");
+                var filter = SqlTranslator.Translate(rules[i].Filter, DuckDbDialect.Instance, $"expire_rule{i}_", now: now);
                 parameters.AddRange(filter.Parameters);
                 parameters.Add(new SqlParameter($"expire_cutoff{i}", now - rules[i].Age));
                 sql.Append(CultureInfo.InvariantCulture, $" WHEN ({filter.Sql}) THEN {signal.Time} < $expire_cutoff{i}");

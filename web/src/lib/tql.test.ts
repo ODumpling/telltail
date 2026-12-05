@@ -149,7 +149,14 @@ describe('tqlCompletions', () => {
     expect(labels('select l|')).not.toContain('starts_with')
     expect(labels('select count(*) group by e|')).not.toContain('ends_with')
     expect(labels('select count(*) group by a, h|')).not.toContain('has')
-    expect(labels('select count(*) where s|')).toEqual(expect.arrayContaining(['starts_with', 'has', 'not']))
+    expect(labels('select count(*) where s|')).toEqual(expect.arrayContaining(['starts_with', 'has', 'not', 'now']))
+    // now() only compares with @Timestamp; a function's argument is a value too.
+    expect(labels('select n|')).not.toContain('now')
+    expect(labels('select count(*) group by n|')).not.toContain('now')
+    expect(labels('lower(s|')).toEqual(expect.arrayContaining(['upper', '@Message']))
+    expect(labels('lower(s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels('select sum(n|')).not.toContain('now')
+    expect(labels('(s|')).toEqual(expect.arrayContaining(['starts_with', 'not']))
   })
 
   it('stays quiet until something is typed, unless asked', () => {

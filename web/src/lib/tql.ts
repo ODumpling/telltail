@@ -360,9 +360,11 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // A property (or not/has/a function/aggregate) goes here.
     const quoted = word.includes('`')
     const atAggregate = select && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
-    // An aggregate or a group by key is a value: no conditions there.
+    // An aggregate, a group by key or a function's first argument is a value: no conditions, and no now() (it only
+    // compares with @Timestamp).
     const atGroupKey = select && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
-    const conditions = !atAggregate && !atGroupKey
+    const atArgument = prev?.type === 'open' && subject?.type === 'name' && functions.has(subject.text.toLowerCase())
+    const conditions = !atAggregate && !atGroupKey && !atArgument
     const options: Completion[] = [
       ...names.map((name) => ({ label: `@${name}`, type: 'constant' })),
       ...(data?.attributes ?? []).flatMap(({ path, values }) => {
@@ -379,7 +381,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
             { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
           ]
         : []),
-      ...valueFunctions.filter(([label]) => conditions || !conditionFunctions.has(label)).map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
+      ...valueFunctions.filter(([label]) => conditions || (label !== 'now' && !conditionFunctions.has(label))).map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       { label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' },
       ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),

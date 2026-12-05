@@ -80,6 +80,7 @@ public static class EventEndpoints
             To = to,
             After = cursor,
             Filter = combined,
+            Now = time.GetUtcNow(),
         };
         var events = await query.SearchAsync(search, cancellationToken);
         var next = events.Count == search.Limit ? EventCursor.From(events[^1]).ToString() : null;
@@ -117,7 +118,7 @@ public static class EventEndpoints
         }
 
         var remaining = limits.Value.CapRows(limit ?? int.MaxValue);
-        var search = new EventSearch { Limit = remaining, From = from, To = to, Filter = combined };
+        var search = new EventSearch { Limit = remaining, From = from, To = to, Filter = combined, Now = time.GetUtcNow() };
         var page = await query.SearchAsync(search, cancellationToken);
 
         // A timeout so far is still a plain 503. Once started, the response is never replaced by an error body: a later
