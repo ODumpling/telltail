@@ -378,10 +378,12 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // @Timestamp and @Id only compare with their literals: not in an expression, a branch, a text function or group by.
     // A comparison whose left side is a string can be with @Timestamp or @Id the other way round ('...' < @Timestamp).
     const left = atOperand ? leftOperand(before) : []
-    const afterString = comparison.has(prev?.text ?? '') && left.length === 1 && left[0].type === 'string'
+    // After then/else the comparison is with the whole if (if c then 'a' else 'b' < x), not with the string or now().
+    const inIf = /^(then|else)$/i.test(before.at(-2 - left.length)?.text ?? '')
+    const afterString = comparison.has(prev?.text ?? '') && left.length === 1 && left[0].type === 'string' && !inIf
     const timeOrId = !atBranch && (!atOperand || afterString) && !atGroupKey && !(call && textFunctions.has(call))
     // now() ... <op>: only @Timestamp after a comparison, only a duration after + or -.
-    if (atOperand && left.some((t, k) => t.type === 'name' && t.text.toLowerCase() === 'now' && left[k + 1]?.text === '(')) {
+    if (atOperand && !inIf && left.some((t, k) => t.type === 'name' && t.text.toLowerCase() === 'now' && left[k + 1]?.text === '(')) {
       return comparison.has(prev.text) && names.includes('Timestamp')
         ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] }
         : null

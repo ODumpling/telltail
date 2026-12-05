@@ -205,6 +205,8 @@ describe('tqlCompletions', () => {
     expect(labels('select count(*) where @Timestamp > now() - 1h and Elapsed > @|')).toEqual(expect.arrayContaining(['@Level']))
     expect(labels("@Level = 'x' and 'y' < @|")).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
     expect(labels('Elapsed = 1 and now() <= @|')).toEqual(['@Timestamp'])
+    expect(labels("if Elapsed > 1 then 'a' else 'b' < @|")).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels("if Elapsed > 1 then 'a' else 'b' < @|")).toEqual(expect.arrayContaining(['@Level']))
     // typeof() takes an attribute only.
     expect(labels('typeof(E|')).toEqual(expect.arrayContaining(['Elapsed', 'http.method']))
     expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['@Level']))
