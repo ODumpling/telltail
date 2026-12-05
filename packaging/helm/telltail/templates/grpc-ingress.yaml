@@ -1,0 +1,66 @@
+{{- if .Values.otlpGrpcIngress.enabled }}
+{{- if not .Values.otlpGrpcIngress.hosts }}
+{{- fail "otlpGrpcIngress.enabled needs at least one otlpGrpcIngress.hosts entry" }}
+{{- end }}
+{{- $fullname := include "telltail.fullname" . }}
+{{- /* Its own Service: Traefik reads the backend scheme from a Service annotation (it ignores appProtocol), and on the
+     main Service that annotation would apply to the web port too. */}}
+{{- $serviceAnnotations := deepCopy (.Values.otlpGrpcIngress.serviceAnnotations | default dict) }}
+{{- if not (hasKey $serviceAnnotations "traefik.ingress.kubernetes.io/service.serversscheme") }}
+{{- $_ := set $serviceAnnotations "traefik.ingress.kubernetes.io/service.serversscheme" "h2c" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-otlp-grpc
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $serviceAnnotations | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: otlp-grpc
+      port: {{ .Values.service.otlpGrpcPort }}
+      targetPort: otlp-grpc
+      appProtocol: kubernetes.io/h2c
+  selector:
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 4 }}
+---
+{{- $annotations := deepCopy (.Values.otlpGrpcIngress.annotations | default dict) }}
+{{- /* ingress-nginx proxies to the pod as gRPC (cleartext HTTP/2); other controllers use the Service above. */}}
+{{- $_ := set $annotations "nginx.ingress.kubernetes.io/backend-protocol" "GRPC" }}
+{{- /* ingress-nginx's 1m default would refuse batches TellTail takes (up to about 30 MB). */}}
+{{- if not (hasKey $annotations "nginx.ingress.kubernetes.io/proxy-body-size") }}
+{{- $_ := set $annotations "nginx.ingress.kubernetes.io/proxy-body-size" "30m" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}-otlp-grpc
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $annotations | nindent 4 }}
+spec:
+  {{- with .Values.otlpGrpcIngress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.otlpGrpcIngress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.otlpGrpcIngress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-otlp-grpc
+                port:
+                  name: otlp-grpc
+    {{- end }}
+{{- end }}

@@ -9,7 +9,10 @@ metadata:
     {{- include "telltail.labels" . | nindent 4 }}
     {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
+  # With autoscaling the HorizontalPodAutoscaler sets the count.
   replicas: {{ if $scaled }}{{ .Values.replicaCount }}{{ else }}1{{ end }}
+  {{- end }}
   strategy:
     {{- if $scaled }}
     type: RollingUpdate

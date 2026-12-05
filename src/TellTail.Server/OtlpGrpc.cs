@@ -50,12 +50,20 @@ public static class OtlpGrpc
         });
 
         var url = builder.Configuration.GetSection(IngestOptions.SectionName).Get<IngestOptions>()?.OtlpGrpcUrl ?? IngestOptions.DefaultOtlpGrpcUrl;
-        // Explicit Kestrel endpoints replace the URLs; whoever configures them adds an HTTP/2 endpoint for gRPC too.
-        if (!string.IsNullOrWhiteSpace(url) && !builder.Configuration.GetSection("Kestrel:Endpoints").Exists())
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return builder;
+        }
+
+        // Explicit Kestrel endpoints replace the URLs, so the gRPC listener joins them as one more endpoint.
+        var endpoints = builder.Configuration.GetSection(KestrelEndpoints);
+        var own = !endpoints.Exists() || AddEndpoint(builder, endpoints, url.Trim());
+        if (!endpoints.Exists())
         {
             Listen(builder, url.Trim());
         }
 
+        builder.Services.AddSingleton(new OtlpGrpcListener(own ? BindingAddress.Parse(url.Trim()).Port : null));
         return builder;
     }
 
@@ -69,6 +77,50 @@ public static class OtlpGrpc
 
         app.MapGrpcService<OtlpGrpcService>().RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         return app;
+    }
+
+    private const string KestrelEndpoints = "Kestrel:Endpoints";
+
+    // The name of the endpoint added to Kestrel:Endpoints; unlikely to clash with one configured by hand.
+    internal const string EndpointName = "TellTailOtlpGrpc";
+
+    /// <summary>
+    /// Adds <paramref name="url"/> to the configured Kestrel endpoints as an HTTP/2-only endpoint (Kestrel binds it like
+    /// the others, also for an https URL with the default certificate). A configured endpoint on its port serves gRPC
+    /// instead when it can (the same scheme, and HTTP/2 without HTTP/1 over http, or offered over https), on its own address.
+    /// </summary>
+    /// <returns>Whether the endpoint was added (else a configured one serves gRPC).</returns>
+    private static bool AddEndpoint(WebApplicationBuilder builder, IConfigurationSection endpoints, string url)
+    {
+        var address = BindingAddress.Parse(url);
+        foreach (var endpoint in endpoints.GetChildren())
+        {
+            if (endpoint["Url"] is not { } other || address.Port == 0 || BindingAddress.Parse(other.Trim()) is not { } configured
+                || configured.Port != address.Port)
+            {
+                continue;
+            }
+
+            var protocols = endpoint["Protocols"] ?? builder.Configuration["Kestrel:EndpointDefaults:Protocols"];
+            var http2 = Enum.TryParse<HttpProtocols>(protocols ?? nameof(HttpProtocols.Http1AndHttp2), ignoreCase: true, out var parsed)
+                && parsed.HasFlag(HttpProtocols.Http2) && (IsHttps(configured) || !parsed.HasFlag(HttpProtocols.Http1));
+            if (http2 && IsHttps(configured) == IsHttps(address))
+            {
+                return false;
+            }
+
+            throw new InvalidOperationException(
+                $"{IngestOptions.SectionName}:{nameof(IngestOptions.OtlpGrpcUrl)} '{url}' uses the port of {KestrelEndpoints}:{endpoint.Key}, "
+                + $"which can't serve it ({(IsHttps(address) ? "https" : "http")} with HTTP/2{(IsHttps(address) ? "" : " only")}); "
+                + "pick another port, make that endpoint serve gRPC, or set it empty to turn OTLP/gRPC off.");
+        }
+
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [$"{KestrelEndpoints}:{EndpointName}:Url"] = url,
+            [$"{KestrelEndpoints}:{EndpointName}:Protocols"] = nameof(HttpProtocols.Http2),
+        });
+        return true;
     }
 
     /// <summary>
@@ -109,6 +161,11 @@ public static class OtlpGrpc
             }
         }));
     }
+
+    /// <summary>The port of the listener TellTail added for OTLP/gRPC (null when none: off, or served by a configured endpoint).</summary>
+    internal sealed record OtlpGrpcListener(int? Port);
+
+    internal static bool IsHttps(BindingAddress address) => string.Equals(address.Scheme, "https", StringComparison.OrdinalIgnoreCase);
 
     private static string[] Split(string? value) =>
         value?.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [];

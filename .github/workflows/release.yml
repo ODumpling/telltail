@@ -1,7 +1,7 @@
 name: Release
 
-# Self-contained service packages per OS/arch. Tags (v1.2.3) publish a GitHub release;
-# PRs that touch packaging build and install-test them without publishing.
+# Self-contained service packages per OS/arch, and the Helm chart. Tags (v1.2.3) publish a GitHub release and push the
+# chart to oci://ghcr.io/<owner>/charts; PRs that touch packaging build and install-test them without publishing.
 on:
   push:
     tags: ['v*']
@@ -66,6 +66,29 @@ jobs:
           path: |
             artifacts/*.zip
             artifacts/*.tar.gz
+          if-no-files-found: error
+
+  chart:
+    name: Package Helm chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v4
+
+      # The chart and app versions follow the tag; other runs keep Chart.yaml's.
+      - name: Package
+        run: |
+          version=()
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=(--version "${GITHUB_REF_NAME#v}" --app-version "${GITHUB_REF_NAME#v}"); fi
+          helm lint --strict packaging/helm/telltail
+          helm package packaging/helm/telltail "${version[@]}" -d artifacts
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chart
+          path: artifacts/telltail-*.tgz
           if-no-files-found: error
 
   test-linux:
@@ -153,12 +176,62 @@ jobs:
           Invoke-RestMethod http://localhost:5399/api/events -WebSession $session
           if (-not (Test-Path "$env:ProgramData\TellTail\hot.duckdb")) { throw 'no data in ProgramData' }
 
+      # -RemoveData deletes only TellTail's own files from a data folder shared with others.
       - name: Uninstall
         run: |
+          $ErrorActionPreference = 'Stop'
+          $data = "$env:ProgramData\TellTail"
+          # Others' files, also named like TellTail's and in its folders; and TellTail's own, which go.
+          $kept = 'not-telltail.txt', 'telltail.db.backup', 'telltail.db-backup', 'hot.duckdb.bak', 'keys\notes.txt',
+            'keys\backup\key-1.xml', 'keys\key-a.xmlx', 'segments\events\readme.txt', 'segments\events\backup\seg-1.parquet'
+          $own = 'segments\events\2026\01\01\seg-x.parquet', 'segments\spans\2026\01\01\seg-y.bloom', 'migration\clickhouse.json'
+          foreach ($file in $kept + $own) {
+            $path = Join-Path $data $file
+            New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+            Set-Content $path 'test'
+          }
+          # key-a.xmlx tests something only where -Filter also matches 8.3 short names (key-a~1.xml).
+          if (-not (Get-ChildItem "$data\keys" -Filter 'key-*.xml' | Where-Object Name -eq 'key-a.xmlx')) {
+            Write-Host '::warning::No 8.3 short names on this drive: the look-alike key check proves nothing'
+          }
           & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
           if (Get-Service TellTail -ErrorAction SilentlyContinue) { throw 'service still installed' }
           if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
-          if (Test-Path "$env:ProgramData\TellTail") { throw 'data still present' }
+          $left = @(Get-ChildItem $data -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object)
+          if (($left -join ',') -ne (($kept | Sort-Object) -join ',')) { throw "data folder holds: $left" }
+          # TellTail's folders left empty go too.
+          foreach ($folder in 'segments\spans', 'segments\events\2026', 'migration') {
+            if (Test-Path (Join-Path $data $folder)) { throw "$folder still there" }
+          }
+          Remove-Item $data -Recurse -Force
+
+      # A relative data path typed into the registry resolves against the app folder, as the service resolves it.
+      - name: Relative data path
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $install = (Get-Item telltail-*-win-x64\install.ps1).FullName
+          # A data folder inside the install folder is refused however it is spelled.
+          try { & $install -Port 5399 -DataDir "$env:ProgramFiles\Other\..\TellTail\data"; throw 'accepted' }
+          catch { if ("$_" -notmatch 'must be outside') { throw } }
+          & $install -Port 5399
+          $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\TellTail'
+          $environment = @((Get-ItemProperty $key).Environment | Where-Object { $_ -notlike 'Storage__DataPath=*' }) + 'Storage__DataPath=..\TellTailData'
+          Set-ItemProperty $key -Name Environment -Type MultiString -Value $environment
+          & $install
+          $data = Join-Path (Split-Path $env:ProgramFiles\TellTail) 'TellTailData'
+          for ($i = 0; $i -lt 30; $i++) {
+            try { Invoke-RestMethod http://localhost:5399/health/ready; break } catch { Start-Sleep 1 }
+          }
+          Invoke-RestMethod -Method Post http://localhost:5399/api/auth/setup -Headers @{ 'X-TellTail-Csrf' = '1' } `
+            -ContentType 'application/json' -Body '{"userName":"admin","password":"smoke test password"}' -SessionVariable session
+          Invoke-RestMethod http://localhost:5399/api/events -WebSession $session
+          if (-not (Test-Path "$data\hot.duckdb")) { throw "no data in $data" }
+          # -InstallDir naming another folder: the relative data path still resolves against the service's own folder.
+          $elsewhere = New-Item -ItemType Directory -Force "$env:TEMP\elsewhere"
+          & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -InstallDir $elsewhere.FullName -RemoveData
+          if (Test-Path $data) { throw 'data still present' }
+          if (-not (Test-Path "$env:ProgramFiles\TellTail\TellTail.Server.exe")) { throw 'removed the service folder, not -InstallDir' }
+          Remove-Item -Recurse -Force "$env:ProgramFiles\TellTail"
 
       - name: Service logs
         if: failure()
@@ -167,17 +240,32 @@ jobs:
   release:
     name: Publish release
     if: github.ref_type == 'tag'
-    needs: [test-linux, test-windows]
+    needs: [test-linux, test-windows, chart]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: packages
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: chart
+
+      - uses: azure/setup-helm@v4
+
+      # OCI registry names are lower case.
+      - name: Push Helm chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm push telltail-*.tgz "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.zip ./*.tar.gz
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.zip ./*.tar.gz ./telltail-*.tgz

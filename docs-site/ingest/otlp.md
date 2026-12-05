@@ -31,7 +31,7 @@ curl -X POST http://localhost:5341/v1/logs \
 
 ## OTLP/gRPC
 
-- Port `4317`, plaintext HTTP/2 (put a gRPC-capable TLS proxy in front for TLS, or configure Kestrel endpoints yourself).
+- Port `4317`, plaintext HTTP/2 (put a gRPC-capable TLS proxy in front for TLS, or use an `https` URL with a configured certificate). With `Kestrel:Endpoints` configured, the listener is added to those endpoints.
 - The logs and trace `Export` methods; gzip compression is supported.
 - The API key goes in the `authorization` metadata (`Bearer tt_...`).
 - `Ingest:OtlpGrpcUrl` sets the listener (default `http://*:4317`); an empty value turns gRPC ingest off. Docker images must publish the port (`-p 4317:4317`).

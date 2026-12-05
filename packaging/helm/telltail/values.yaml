@@ -5,6 +5,20 @@ mode: single
 # Pods in scaled mode (single mode always runs one).
 replicaCount: 2
 
+# Scaled mode: a HorizontalPodAutoscaler sets the pod count instead of `replicaCount`. Needs resource requests
+# (`resources.requests`) for the metrics it targets, and the cluster's metrics server.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 80
+  targetMemoryUtilizationPercentage: null
+
+# Scaled mode: voluntary disruptions (node drains, upgrades) take down at most this many pods at a time.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
 image:
   # Build it from the repository root (`docker build -t <registry>/telltail:<tag> .`) and push it where the cluster can pull.
   repository: telltail
@@ -44,6 +58,19 @@ ingress:
   tls: []
   #  - secretName: telltail-tls
   #    hosts: [telltail.example.com]
+
+# OTLP/gRPC ingest through an ingress, to its own Service (<fullname>-otlp-grpc). Most controllers accept gRPC only over
+# TLS, so set `tls`; ingress-nginx gets its backend-protocol annotation, Traefik its Service's h2c scheme annotation.
+# Exporters then send to <host>:443. Alternatively expose the port directly with `service.type: LoadBalancer`.
+otlpGrpcIngress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # Annotations on the gRPC Service (for controllers that read the backend protocol there).
+  serviceAnnotations: {}
+  hosts:
+    - host: otlp.telltail.example.com
+  tls: []
 
 # Single mode: the volume for events and metadata.
 persistence:
