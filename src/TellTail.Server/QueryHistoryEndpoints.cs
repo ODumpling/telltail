@@ -96,7 +96,7 @@ public static class QueryHistoryEndpoints
     }
 
     /// <summary>The signed-in user's id; null while sign-in is off, even for a browser still holding a sign-in cookie.</summary>
-    private static string? UserId(ClaimsPrincipal user, IOptions<AuthOptions> auth) =>
+    internal static string? UserId(ClaimsPrincipal user, IOptions<AuthOptions> auth) =>
         auth.Value.Enabled && user.GetRole() is not null ? user.FindFirstValue(ClaimTypes.NameIdentifier) : null;
 
     /// <summary>Why <paramref name="query"/> isn't valid TQL of <paramref name="kind"/>, or null if it is.</summary>

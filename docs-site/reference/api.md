@@ -119,6 +119,20 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | `PUT` | `/api/signals/{id}` | Editor | `{ title, filter }` |
 | `DELETE` | `/api/signals/{id}` | Editor | Delete |
 
+## Workspaces
+
+Shared workspaces are seen by everyone and managed by Editors; personal ones only by their owner (another user's answers 404). See [Workspaces](/features/workspaces).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/workspaces` | Viewer | The shared workspaces and the caller's own → `[{ id, title, shared, canEdit, isDefault, signalIds, dashboardIds, queries, createdAt, updatedAt, version }]`; `version` goes up on every change |
+| `GET` | `/api/workspaces/{id}` | Viewer | One workspace |
+| `POST` | `/api/workspaces` | Viewer (shared: Editor) | `{ title, shared, signalIds, dashboardIds, queries: [{ title, kind, query, signalIds? }] }` → `201`. `shared` is false by default (true while sign-in is off); `kind` is `events`, `aggregates` or `traces`; a query's `signalIds` (events and aggregates only) are selected when it runs. Ids of signals and dashboards that don't exist are left out. `400` past 50 personal workspaces per user or 500 shared |
+| `PUT` | `/api/workspaces/{id}` | Owner (shared: Editor) | Same body, plus optional `version`: the `version` the edit started from. Replaces the title and lists (shared or personal can't change); `409` if it changed since, or if another change committed while this one ran |
+| `POST` | `/api/workspaces/{id}/items` | Owner (shared: Editor) | `{ signalIds?, dashboardIds?, queries? }`: adds to what the workspace holds, keeping everything else (so it never undoes another change) → the workspace. Adding only what it holds already changes nothing (no new `version`, no audit entry). Errors in `queries` are keyed by position in this request; `409` if the workspace kept changing while this was retried |
+| `DELETE` | `/api/workspaces/{id}` | Owner (shared: Editor) | Delete |
+| `PUT` | `/api/workspaces/default` | Viewer | `{ workspaceId }`: the caller's default workspace (null for none); needs sign-in |
+
 ## Pinned events
 
 See [Pinned events](/features/pinned-events).

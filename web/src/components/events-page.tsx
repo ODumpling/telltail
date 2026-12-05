@@ -10,6 +10,7 @@ import { ExportMenu } from '@/components/export-menu'
 import { EventHistogram } from '@/components/event-histogram'
 import { LevelBadge } from '@/components/level-badge'
 import { QueryEditor } from '@/components/query-editor'
+import { SaveQueryButton } from '@/components/save-query-button'
 import { SignalsSidebar } from '@/components/signals-sidebar'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import {
@@ -221,6 +222,7 @@ export function EventsPage() {
               {paused ? 'Resume' : 'Pause'}
             </Button>
           )}
+          <SaveQueryButton key={`${filter}\n${signals.ids.join(',')}`} query={filter} kind={aggregate ? 'aggregates' : 'events'} signalIds={signals.ids} />
           <Button variant="outline" size="sm" onClick={reload} disabled={refreshing || live}>
             <RefreshCw className={refreshing ? 'animate-spin' : undefined} aria-hidden />
             Refresh

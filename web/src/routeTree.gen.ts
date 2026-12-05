@@ -15,6 +15,7 @@ import { Route as LoginRouteImport } from './routes/login'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as SignalsRouteImport } from './routes/signals'
+import { Route as WorkspacesRouteImport } from './routes/workspaces'
 import { Route as DashboardsIndexRouteImport } from './routes/dashboards.index'
 import { Route as DashboardsDashboardIdRouteImport } from './routes/dashboards.$dashboardId'
 import { Route as EventsIndexRouteImport } from './routes/events.index'
@@ -59,6 +60,11 @@ const SetupRoute = SetupRouteImport.update({
 const SignalsRoute = SignalsRouteImport.update({
   id: '/signals',
   path: '/signals',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const WorkspacesRoute = WorkspacesRouteImport.update({
+  id: '/workspaces',
+  path: '/workspaces',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardsIndexRoute = DashboardsIndexRouteImport.update({
@@ -144,6 +150,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
+  '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
@@ -166,6 +173,7 @@ export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
+  '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
@@ -190,6 +198,7 @@ export interface FileRoutesById {
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
+  '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
@@ -215,6 +224,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/signals'
+    | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
     | '/settings/api-keys'
@@ -237,6 +247,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/setup'
     | '/signals'
+    | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
     | '/settings/api-keys'
@@ -260,6 +271,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/setup'
     | '/signals'
+    | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
     | '/settings/api-keys'
@@ -284,6 +296,7 @@ export interface RootRouteChildren {
   SettingsRoute: typeof SettingsRouteWithChildren
   SetupRoute: typeof SetupRoute
   SignalsRoute: typeof SignalsRoute
+  WorkspacesRoute: typeof WorkspacesRoute
   DashboardsDashboardIdRoute: typeof DashboardsDashboardIdRoute
   EventsEventIdRoute: typeof EventsEventIdRoute
   TracesTraceIdRoute: typeof TracesTraceIdRoute
@@ -335,6 +348,13 @@ declare module '@tanstack/react-router' {
       path: '/signals'
       fullPath: '/signals'
       preLoaderRoute: typeof SignalsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/workspaces': {
+      id: '/workspaces'
+      path: '/workspaces'
+      fullPath: '/workspaces'
+      preLoaderRoute: typeof WorkspacesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboards/': {
@@ -478,6 +498,7 @@ const rootRouteChildren: RootRouteChildren = {
   SettingsRoute: SettingsRouteWithChildren,
   SetupRoute: SetupRoute,
   SignalsRoute: SignalsRoute,
+  WorkspacesRoute: WorkspacesRoute,
   DashboardsDashboardIdRoute: DashboardsDashboardIdRoute,
   EventsEventIdRoute: EventsEventIdRoute,
   TracesTraceIdRoute: TracesTraceIdRoute,

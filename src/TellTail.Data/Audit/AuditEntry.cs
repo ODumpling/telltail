@@ -94,6 +94,10 @@ public static class AuditActions
     public const string SignalCreate = "signal.create";
     public const string SignalUpdate = "signal.update";
     public const string SignalDelete = "signal.delete";
+    public const string WorkspaceCreate = "workspace.create";
+    public const string WorkspaceUpdate = "workspace.update";
+    public const string WorkspaceDelete = "workspace.delete";
+    public const string WorkspaceSetDefault = "workspace.set_default";
     public const string EventPin = "event.pin";
     public const string EventUnpin = "event.unpin";
     public const string QueryHistoryClear = "query_history.clear";
@@ -116,6 +120,7 @@ public static class AuditTargets
     public const string Alert = "alert";
     public const string Dashboard = "dashboard";
     public const string Signal = "signal";
+    public const string Workspace = "workspace";
     public const string Event = "event";
     public const string Channel = "channel";
     public const string Storage = "storage";

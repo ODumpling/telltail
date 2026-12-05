@@ -1,18 +1,32 @@
 import { useId, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import { authStateQuery, createSignal, deleteSignal, errorsFrom, signalsQuery, updateSignal, type Signal } from '@/lib/api'
+import {
+  addToWorkspace,
+  authStateQuery,
+  createSignal,
+  deleteSignal,
+  errorsFrom,
+  signalsQuery,
+  updateSignal,
+  workspacesQuery,
+  type Signal,
+  type Workspace,
+} from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { maxSelectedSignals } from '@/lib/signals'
+import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
 
 /**
  * Saved, shared filters beside the Events list. Checking several narrows the list to events matching all of them (and
  * the filter box), up to {@link maxSelectedSignals}. Editors create, edit and delete them; a new one starts from the
- * current filter.
+ * current filter. In a workspace, only its signals are listed (and any selected), then its saved queries; a new signal
+ * joins the workspace when the user may change it.
  */
 export function SignalsSidebar({
   className,
@@ -25,7 +39,9 @@ export function SignalsSidebar({
   onToggle: (id: number) => void
   currentFilter: string
 }) {
-  const { data: signals, isPending, isError } = useQuery(signalsQuery)
+  const { data: all, isPending, isError } = useQuery(signalsQuery)
+  const { current: workspace, choose } = useWorkspace()
+  const signals = workspace && all ? all.filter((s) => workspace.signalIds.includes(s.id) || selected.includes(s.id)) : all
   const { data: auth } = useQuery(authStateQuery)
   const canEdit = hasRole(auth, 'Editor')
   // 'new', a signal id being edited, or null.
@@ -36,8 +52,13 @@ export function SignalsSidebar({
   const queryClient = useQueryClient()
   const remove = useMutation({
     mutationFn: (id: number) => deleteSignal(id),
-    onSettled: () => void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
+      // Workspaces drop a deleted signal.
+      void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
+    },
   })
+  const savedQueriesHeading = useId()
 
   return (
     <aside aria-labelledby="signals-heading" className={`flex w-56 shrink-0 flex-col gap-2 overflow-y-auto ${className ?? ''}`}>
@@ -63,22 +84,30 @@ export function SignalsSidebar({
         )
       )}
       {editing === 'new' && (
-        <SignalForm initial={{ title: '', filter: currentFilter }} onDone={() => setEditing(null)} />
+        <SignalForm initial={{ title: '', filter: currentFilter }} workspace={workspace} onDone={() => setEditing(null)} />
+      )}
+      {workspace && all && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {workspace.title}: {workspace.signalIds.length} of {all.length} signals.{' '}
+          <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => choose(null)}>
+            Show all
+          </Button>
+        </p>
       )}
       {isPending ? (
         <p className="text-sm text-muted-foreground">Loading signals…</p>
       ) : isError ? (
         <p className="text-sm text-destructive">Couldn’t load signals.</p>
-      ) : signals.length === 0 ? (
+      ) : signals!.length === 0 ? (
         <p className="text-sm text-muted-foreground">
-          No signals yet.{canEdit ? ' Save a filter as a signal to reuse it.' : ''}
+          {workspace ? 'This workspace has no signals.' : `No signals yet.${canEdit ? ' Save a filter as a signal to reuse it.' : ''}`}
         </p>
       ) : (
         <ul className="flex flex-col gap-0.5">
-          {signals.map((signal) =>
+          {signals!.map((signal) =>
             editing === signal.id ? (
               <li key={signal.id}>
-                <SignalForm initial={signal} onDone={() => setEditing(null)} />
+                <SignalForm initial={signal} workspace={null} onDone={() => setEditing(null)} />
               </li>
             ) : (
               <SignalItem
@@ -101,6 +130,27 @@ export function SignalsSidebar({
         <p role="alert" className="text-sm text-destructive">
           Couldn’t delete the signal. Try again.
         </p>
+      )}
+      {workspace && workspace.queries.length > 0 && (
+        <section aria-labelledby={savedQueriesHeading} className="mt-2 flex flex-col gap-1">
+          <h2 id={savedQueriesHeading} className="text-sm font-medium">
+            Saved queries
+          </h2>
+          <ul className="flex flex-col gap-0.5">
+            {workspace.queries.map((query, i) => (
+              <li key={i}>
+                <Link
+                  {...savedQueryLink(query)}
+                  title={query.query}
+                  className="block truncate rounded-md px-2 py-1.5 text-sm hover:bg-muted/50"
+                >
+                  {query.title}
+                  {query.kind === 'traces' && <span className="text-muted-foreground"> (traces)</span>}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
     </aside>
   )
@@ -148,17 +198,32 @@ function SignalItem({
   )
 }
 
-/** Create (no `id`) or edit a signal; the server checks the filter. */
-function SignalForm({ initial, onDone }: { initial: Pick<Signal, 'title' | 'filter'> & { id?: number }; onDone: () => void }) {
+/** Create (no `id`) or edit a signal; the server checks the filter. A new one joins `workspace` if the user may change it. */
+function SignalForm({
+  initial,
+  workspace,
+  onDone,
+}: {
+  initial: Pick<Signal, 'title' | 'filter'> & { id?: number }
+  workspace: Workspace | null
+  onDone: () => void
+}) {
   const id = useId()
   const queryClient = useQueryClient()
   const [title, setTitle] = useState(initial.title)
   const [filter, setFilter] = useState(initial.filter)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const input = { title: title.trim(), filter: filter.trim() }
-      return initial.id === undefined ? createSignal(input) : updateSignal(initial.id, input)
+      if (initial.id !== undefined) return updateSignal(initial.id, input)
+      const signal = await createSignal(input)
+      if (workspace?.canEdit) {
+        // Best effort: the signal exists either way.
+        await addToWorkspace(workspace.id, { signalIds: [signal.id] }).catch(() => undefined)
+        void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
+      }
+      return signal
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })

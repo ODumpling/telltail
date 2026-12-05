@@ -29,6 +29,7 @@ import {
   type DashboardInput,
   type DashboardPanel,
   type PanelVisualization,
+  workspacesQuery,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { aggregateExportOptions, saveAggregate } from '@/lib/export'
@@ -351,6 +352,8 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
     onSuccess: () => {
       queryClient.removeQueries({ queryKey: dashboardQuery(dashboard.id).queryKey })
       void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey, exact: true })
+      // Workspaces drop a deleted dashboard.
+      void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
       void navigate({ to: '/dashboards' })
     },
     onError: (error) => setErrors(errorsFrom(error)),
