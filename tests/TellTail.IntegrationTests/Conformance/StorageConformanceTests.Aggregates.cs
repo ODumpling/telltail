@@ -214,8 +214,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("select sum(big), count(*) group by @Service", "[[\"c\",1,1],[\"a\",null,2],[\"b\",null,2]]")]
     public async Task Infinite_aggregates_order_as_null(string query, string rows)
     {
-        var data = Backend.New();
-        await Backend.SeedAsync(data, """
+        // One shared server for the cases (a server per case outlives the test and adds up across backends).
+        var data = await Backend.DatasetAsync("infinite-aggregates", """
             [{ "message": "a", "service": "a", "big": 1e308 }, { "message": "a", "service": "a", "big": 1e308 },
              { "message": "b", "service": "b", "big": -1e308 }, { "message": "b", "service": "b", "big": -1e308 },
              { "message": "c", "service": "c", "big": 1 }]
