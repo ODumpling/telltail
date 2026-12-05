@@ -135,8 +135,9 @@ gRPC off.
 | CLEF, sustained 120 s (8.88M events) | 32 × 1000 | **74,000 events/s** | 341 / 934 / 1792 | 0 |
 
 Then, over those 8.88M events (all sealed: 12 segments, 1.04 GB, ~117 bytes per event), searches with no match,
-concurrency 1, 20 s each, p50 ms. "16 threads": the same data, the server restarted without affinity, afterwards, with no other work running and the
-load generator still on `FF00` (sharing CPUs with the server); so part of the 4-core/16-thread gap is that other work.
+concurrency 1, 20 s each, p50 ms. "16 threads": the same data afterwards, the server restarted without affinity and
+the load generator still on `FF00` (sharing CPUs with the server), with no other work running. Part of the
+4-core/16-thread gap is the review's build and test run during the 4-core searches.
 
 | Search (no match) | 4 cores | 16 threads |
 |---|--:|--:|
@@ -157,9 +158,9 @@ A filter read from the JSON scans ~6.8M of these generator events per second on 
   properties by default; more with `Storage:ShreddedProperties`). The no-match filter the target was measured with,
   `RequestId = 'no-such-id'`, took 6,066 ms over 45.9M events before shredding (1.3 s per 10M, on the M3 Pro above
   under other load) and 181 ms over 8.88M here (0.2 s per 10M, 4 cores); on one machine, shredding took it from 953 to
-  83 ms over ~12.3M (property shredding, above). **Revised** for properties read from the JSON (nested ones, and
-  top-level ones outside a segment's top N): < 2 s per 10M on 4 cores (measured ~1.5 s; ~0.75 s on 16 threads) until
-  nested paths are shredded too (#213).
+  83 ms over ~12.3M (property shredding, above). **Revised** for properties read from the JSON (outside a segment's
+  shredded set): < 2 s per 10M on 4 cores (measured ~1.5 s; ~0.75 s on 16 threads). Nested paths are always read from
+  the JSON until #213 lets them be shredded.
 
 ## Reproduce
 
@@ -186,7 +187,7 @@ dotnet run -c Release --project bench/TellTail.LoadGen -- --mode aggregate --que
 
 # Server on 4 cores, load generator on 4 others (Linux: second threads are usually CPU n+8 on an 8-core CPU; check
 # with lscpu -e=CPU,CORE). Windows, from PowerShell: cmd /c start "" /affinity 55 ... and /affinity FF00 ...
-dotnet build bench/TellTail.LoadGen -c Release
+dotnet build src/TellTail.Server -c Release && dotnet build bench/TellTail.LoadGen -c Release
 Storage__DataPath=/tmp/telltail-4core Ingest__OtlpGrpcUrl= Ingest__RequireApiKey=false \
   Storage__Seal__Interval=00:00:10 Storage__Compaction__Enabled=false \
   taskset -c 0-3 dotnet src/TellTail.Server/bin/Release/net10.0/TellTail.Server.dll --urls http://127.0.0.1:5341
