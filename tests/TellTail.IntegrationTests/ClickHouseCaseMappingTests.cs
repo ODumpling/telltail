@@ -1,0 +1,146 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using TellTail.Storage.ClickHouse;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// How <see cref="ClickHouseEventStore.CaseMappingAsync"/> fails against a server that never finishes its answer: on its
+/// own deadline, and without asking again until the retry delay has passed. A local listener stands in for ClickHouse.
+/// </summary>
+public sealed class ClickHouseCaseMappingTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Theory]
+    [InlineData(false)] // never answers
+    [InlineData(true)] // sends the headers, then stalls the body
+    public async Task A_stalled_read_fails_on_its_deadline_and_is_not_repeated_until_the_retry_delay(bool sendHeaders)
+    {
+        await using var server = new SilentServer(sendHeaders);
+        using var store = ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={server.Port};Protocol=http;Timeout=600;Compression=false");
+        store.CaseMappingTimeout = TimeSpan.FromSeconds(1);
+        store.CaseMappingRetryAfter = TimeSpan.FromSeconds(3);
+
+        var first = await Assert.ThrowsAsync<InvalidOperationException>(() => store.CaseMappingAsync(Ct).WaitAsync(TimeSpan.FromSeconds(20), Ct));
+        Assert.Contains("it took longer than 1 s", first.Message, StringComparison.Ordinal);
+        Assert.Equal(1, server.MappingReads);
+
+        // Within the retry delay: the same failure, no new read.
+        var again = await Assert.ThrowsAsync<InvalidOperationException>(() => store.CaseMappingAsync(Ct));
+        Assert.Same(first, again);
+        Assert.Equal(1, server.MappingReads);
+
+        await Task.Delay(TimeSpan.FromSeconds(3.5), Ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.CaseMappingAsync(Ct).WaitAsync(TimeSpan.FromSeconds(20), Ct));
+        Assert.Equal(2, server.MappingReads);
+    }
+
+    [Fact]
+    public async Task A_caller_that_gives_up_leaves_the_read_to_the_others()
+    {
+        await using var server = new SilentServer(sendHeaders: false);
+        using var store = ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={server.Port};Protocol=http;Timeout=600;Compression=false");
+        store.CaseMappingTimeout = TimeSpan.FromSeconds(2);
+
+        using var giveUp = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => store.CaseMappingAsync(giveUp.Token));
+        var other = await Assert.ThrowsAsync<InvalidOperationException>(() => store.CaseMappingAsync(Ct).WaitAsync(TimeSpan.FromSeconds(20), Ct));
+
+        Assert.Contains("it took longer than 2 s", other.Message, StringComparison.Ordinal);
+        Assert.Equal(1, server.MappingReads);
+    }
+
+    /// <summary>Accepts connections and reads the requests, but never finishes an answer (or never starts one).</summary>
+    private sealed class SilentServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly List<TcpClient> _clients = [];
+        private readonly Task _accepting;
+        private int _mappingReads;
+
+        public SilentServer(bool sendHeaders)
+        {
+            _listener.Start();
+            _accepting = AcceptAsync(sendHeaders);
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        /// <summary>Requests for the case mapping (the kill and other requests aren't counted).</summary>
+        public int MappingReads => Volatile.Read(ref _mappingReads);
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync();
+            _listener.Stop();
+            lock (_clients)
+            {
+                foreach (var client in _clients)
+                {
+                    client.Dispose();
+                }
+            }
+
+            await _accepting.ContinueWith(_ => { }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            _stop.Dispose();
+        }
+
+        private async Task AcceptAsync(bool sendHeaders)
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                lock (_clients)
+                {
+                    _clients.Add(client);
+                }
+
+                _ = AnswerAsync(client, sendHeaders);
+            }
+        }
+
+        private async Task AnswerAsync(TcpClient client, bool sendHeaders)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                var request = new StringBuilder();
+                var buffer = new byte[64 * 1024];
+
+                // The whole request: headers, then a body the driver sends right after them.
+                while (!request.ToString().Contains("\r\n\r\n", StringComparison.Ordinal) || stream.DataAvailable)
+                {
+                    var read = await stream.ReadAsync(buffer, _stop.Token);
+                    if (read == 0)
+                    {
+                        return;
+                    }
+
+                    request.Append(Encoding.UTF8.GetString(buffer, 0, read));
+                    await Task.Delay(50, _stop.Token);
+                }
+
+                if (request.ToString().Contains("lowerUTF8", StringComparison.Ordinal))
+                {
+                    Interlocked.Increment(ref _mappingReads);
+                }
+
+                if (sendHeaders)
+                {
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n"), _stop.Token);
+                    await stream.FlushAsync(_stop.Token);
+                }
+
+                await Task.Delay(Timeout.Infinite, _stop.Token);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
+            {
+                // Stopped.
+            }
+        }
+    }
+}

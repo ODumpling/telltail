@@ -54,6 +54,10 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             new ClickHouseClient(new ClickHouseClientSettings(options.ConnectionString) { Timeout = KillTimeout }));
     }
 
+    /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>
+    internal static ClickHouseEventStore Connect(string connectionString) =>
+        new(new ClickHouseClient(connectionString), new ClickHouseClient(new ClickHouseClientSettings(connectionString) { Timeout = KillTimeout }));
+
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
     {
         if (events.Count == 0)

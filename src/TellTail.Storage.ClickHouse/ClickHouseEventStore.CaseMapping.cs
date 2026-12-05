@@ -20,16 +20,18 @@ public sealed partial class ClickHouseEventStore
         + "char(bitOr(0xF0, bitShiftRight(c, 18)), bitOr(0x80, bitAnd(bitShiftRight(c, 12), 0x3F)), bitOr(0x80, bitAnd(bitShiftRight(c, 6), 0x3F)), bitOr(0x80, bitAnd(c, 0x3F)))"
         + $"), codes) AS texts, arrayMap(t -> {ClickHouseDialect.Lower("t")}, texts) AS lowered)";
 
-    // How long the one read of the mapping may take before it is killed and reported as failed.
-    private static readonly TimeSpan CaseMappingTimeout = TimeSpan.FromMinutes(1);
-
-    // How long a failed read is reported again before the next one starts: a server that can't answer it isn't asked
-    // again by every viewer.
-    private static readonly TimeSpan CaseMappingRetryAfter = TimeSpan.FromSeconds(30);
-
     private readonly Lock _caseMappingLock = new();
     private Task<CaseMapping>? _caseMapping;
     private long _caseMappingFailedAt;
+
+    /// <summary>How long the one read of the mapping may take before it is killed and reported as failed.</summary>
+    internal TimeSpan CaseMappingTimeout { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// How long a failed read is reported again before the next one starts: a server that can't answer it isn't asked
+    /// again by every viewer.
+    /// </summary>
+    internal TimeSpan CaseMappingRetryAfter { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// How this server lower-cases text for <c>ci_contains</c> (<c>lowerUTF8</c>, whose Unicode data comes with the
@@ -45,8 +47,12 @@ public sealed partial class ClickHouseEventStore
                 || (_caseMapping.IsFaulted || _caseMapping.IsCanceled) && Stopwatch.GetElapsedTime(_caseMappingFailedAt) >= CaseMappingRetryAfter)
             {
                 // Not tied to one caller's cancellation: others may be waiting for it too. On the thread pool, so a
-                // read that blocks before its first await doesn't hold the lock.
-                _caseMapping = Task.Run(ReadCaseMappingAsync, CancellationToken.None);
+                // read that blocks before its first await doesn't hold the lock, and without the caller's execution
+                // context (its trace and logging scopes), since every caller shares it.
+                using (ExecutionContext.SuppressFlow())
+                {
+                    _caseMapping = Task.Run(ReadCaseMappingAsync, CancellationToken.None);
+                }
             }
 
             read = _caseMapping;
@@ -62,19 +68,6 @@ public sealed partial class ClickHouseEventStore
         var token = timeout.Token;
         var read = ReadAsync(CaseMappingSql, null, async reader =>
         {
-            // The reader may block on the response body without watching the token: disposing it at the deadline
-            // closes the response, so a body that stalls (e.g. at a proxy, after the query was killed) ends too.
-            using var abort = token.Register(() =>
-            {
-                try
-                {
-                    reader.Dispose();
-                }
-                catch (Exception)
-                {
-                    // On the deadline's timer: an error here would end the process. The read fails either way.
-                }
-            });
             if (!await reader.ReadAsync(token))
             {
                 throw new InvalidDataException("The server returned no row.");
@@ -99,16 +92,16 @@ public sealed partial class ClickHouseEventStore
 
         try
         {
-            // The deadline bounds the whole read, even where the driver doesn't watch the token; the query is killed on the
-            // server and the reader disposed, so a read left behind ends too.
+            // The deadline bounds the wait, even where the driver doesn't watch the token while it reads the body; the
+            // query is killed on the server, and a read left behind ends when its connection does.
             return CaseMapping.FromCodePoints(await read.WaitAsync(token));
         }
         catch (Exception ex)
         {
             _ = read.ContinueWith(static t => t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
             Interlocked.Exchange(ref _caseMappingFailedAt, Stopwatch.GetTimestamp());
-            var reason = ex is OperationCanceledException canceled && canceled.CancellationToken == token
-                ? $"it took longer than {CaseMappingTimeout.TotalSeconds:0} s"
+            var reason = ex is OperationCanceledException && token.IsCancellationRequested
+                ? $"it took longer than {CaseMappingTimeout.TotalSeconds:0.#} s"
                 : ex.Message;
             throw new InvalidOperationException($"Couldn't read how ClickHouse lower-cases text (for ci_contains): {reason}", ex);
         }
