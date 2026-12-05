@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { HubConnection, HubMessage, ILogger, ISubscription, JsonHubProtocol } from '@microsoft/signalr'
 import { noSignals, type LogEvent, type SelectedSignals } from '@/lib/api'
-import { parseJson } from '@/lib/json'
+import { keepsExactIntegers, parseJson } from '@/lib/json'
 
 /**
  * One push from the server: newly stored events matching the filter, and how many stored events it skipped since the
@@ -17,25 +17,40 @@ export const liveRowCap = 1000
 // Ends each JSON hub protocol message.
 const recordSeparator = '\x1e'
 
-// The message types JsonHubProtocol keeps (Invocation, StreamItem, Completion, Ping, Close, Ack, Sequence); it skips others.
-const keptTypes = new Set([1, 2, 3, 6, 7, 8, 9])
+// An integer value of 16 digits or more (2^53 has 16), as the server writes JSON: no spaces, not in a string (but a
+// string may hold this text too, which only costs a needless re-read).
+const longInteger = /[:,[]-?\d{16,}[,}\]]/
+
+// MessageType.StreamItem (the library loads on first use, so its enum isn't imported here).
+const streamItem = 2
 
 /**
- * SignalR's JSON hub protocol, except that an integer beyond 2^53 in a message keeps its exact digits, as
- * {@link parseJson} keeps them for the REST API: plain `JSON.parse` rounds them. The base protocol still checks every
- * message (and throws on a malformed one); this only re-reads the ones it keeps.
+ * SignalR's JSON hub protocol, except that an integer beyond 2^53 in a streamed event's attributes keeps its exact
+ * digits, as {@link parseJson} keeps them for the REST API: plain `JSON.parse` rounds them. Everything else (and every
+ * check, such as throwing on a malformed message) is the base protocol's; a message is read again only when it has a
+ * long integer and the browser can keep one.
  */
 export function exactJsonHubProtocol(Base: typeof JsonHubProtocol): JsonHubProtocol {
   return new (class extends Base {
     override parseMessages(input: string, logger: ILogger): HubMessage[] {
       const checked = super.parseMessages(input, logger)
-      // Only a run of 16 digits or more can be such an integer.
-      if (!/\d{16}/.test(input)) return checked
-      return input
+      if (!keepsExactIntegers || !longInteger.test(input)) return checked
+      // The base protocol skips records by type alone, so the records of the types it kept are its messages, in order.
+      const kept = new Set(checked.map((message) => message.type))
+      const exact = input
         .split(recordSeparator)
         .slice(0, -1)
         .map((record) => parseJson<HubMessage>(record))
-        .filter((message) => keptTypes.has(message.type))
+        .filter((message) => kept.has(message.type))
+      checked.forEach((message, i) => {
+        const events = message.type === streamItem && (message.item as Partial<LiveBatch> | null)?.events
+        const exactEvents = (exact[i] as { item?: Partial<LiveBatch> }).item?.events
+        if (!Array.isArray(events) || !Array.isArray(exactEvents)) return
+        events.forEach((event, j) => {
+          if (event && exactEvents[j]) event.attributes = exactEvents[j].attributes
+        })
+      })
+      return checked
     }
   })()
 }
