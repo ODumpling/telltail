@@ -76,6 +76,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             string.Join(" and ", Enumerable.Repeat("(Elapsed + StatusCode) * 2 > Elapsed", 100)),
 
             // Many attribute comparisons: each one reads the attribute from the JSON in SQL (#197).
+            UpToTheLimit(_ => "a=b"), // the most SQL per character: equality of two attributes reads each as every type
+            UpToTheLimit(_ => "Elapsed=@Message"),
+            ModuloChains,
             UpToTheLimit(i => $"a = {i}"),
             UpToTheLimit(i => $"a{i} in [0, 1, null]"),
             UpToTheLimit(i => $"a{i} = {i}"),
@@ -86,6 +89,9 @@ public abstract partial class StorageConformanceTests<TBackend>
             UpToTheLimit(i => $"Elapsed in [{i}, '{i}', true, null]"),
         };
     }
+
+    // The most syntax tree per character: each % reads both sides and checks the divisor (#197).
+    private static readonly string ModuloChains = string.Join(" or ", Enumerable.Repeat(string.Join("%", Enumerable.Repeat("a", 63)) + "=b", 31));
 
     // term(0) or term(1) or ... with as many terms as fit in TqlParser.MaxLength.
     private static string UpToTheLimit(Func<int, string> term)
