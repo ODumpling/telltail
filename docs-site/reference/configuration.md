@@ -28,7 +28,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Storage:ShreddedProperties` | `16` | Each segment written also stores up to this many of its most frequent top-level properties as typed columns, so filters on them skip the JSON (embedded store); `0` turns it off |
 | `Storage:Bloom:Enabled` | `true` | Write a token filter next to each new segment so text searches on the message skip segments that can't contain the term (embedded store) |
 | `Storage:Bloom:FalsePositiveRate` | `0.01` | Chance a segment without the term is still scanned; lower means bigger filter files |
-| `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection, e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
+| `Storage:ClickHouse:ConnectionString` | — | ClickHouse connection (ClickHouse 24.3 or later), e.g. `Host=ch;Port=8123;Database=telltail;Username=...;Password=...`. The database is created if missing |
 
 ## Metadata
 

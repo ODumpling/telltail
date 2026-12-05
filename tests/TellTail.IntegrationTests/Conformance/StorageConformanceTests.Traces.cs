@@ -150,13 +150,13 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("a=b", "")]
     [InlineData("`http.route`=@Name", "")]
     [InlineData("`http.route`!=@Name", "fast,slow")]
-    [InlineData(null, "")]
-    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string? term, string expected)
+    [InlineData("modulo chains", "")]
+    public async Task Trace_filters_at_the_length_limit_run_on_the_store(string term, string expected)
     {
         // The trace list writes the filter twice in its SQL (#197). The heaviest shapes test ClickHouse's query size and
         // syntax tree limits; the embedded store has none, and takes seconds per query on them (Expressions_at_the_limits
         // runs them on events), which several backends running them at once in this suite turn into minutes.
-        if (term is "a=b" or null && Backend is EmbeddedBackend)
+        if (term is "a=b" or "modulo chains" && Backend is EmbeddedBackend)
         {
             Assert.Skip("Only ClickHouse limits the size of a query.");
         }
@@ -166,7 +166,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             new[] { Span(TraceB, "0000000000000003", T0.AddSeconds(5), 2, route: "/health") });
         var ids = new Dictionary<string, string> { ["slow"] = TraceA, ["fast"] = TraceB };
 
-        var list = await ListTracesAsync(data, term is null ? ModuloChains : UpToTheLimit(_ => term));
+        var list = await ListTracesAsync(data, term == "modulo chains" ? ModuloChains : UpToTheLimit(_ => term));
 
         Assert.Equal(expected.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(k => ids[k]).Order(), list.Traces.Select(t => t.TraceId).Order());
     }

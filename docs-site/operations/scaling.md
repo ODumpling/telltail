@@ -31,7 +31,7 @@ Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Passwor
 - The load balancer must keep a browser on one node (a sticky cookie) and allow WebSockets on `/hubs/`.
 - Connect to PostgreSQL directly, not through a transaction-pooling proxy.
 - `Cluster:NodeName` names the node in logs (default: the machine name).
-- The ClickHouse database is created if it doesn't exist, and its schema is created on startup.
+- ClickHouse 24.3 or later. The database is created if it doesn't exist, and its schema is created on startup.
 
 ## Docker Compose
 

@@ -35,8 +35,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     /// <summary>
-    /// Expressions at the length and nesting limits run on the store (their SQL grows linearly: nothing is read twice)
-    /// and match what live tail matches.
+    /// Expressions at the length and nesting limits run on the store, including filters whose attribute comparisons expand
+    /// into large SQL expressions, and match what live tail matches.
     /// </summary>
     [Theory]
     [MemberData(nameof(ExtremeExpressions))]
