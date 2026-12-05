@@ -380,8 +380,12 @@ export const isAggregateQuery = (text: string) =>
 /** Server maximum (`EventAggregation.MaxLimit`; `Query:MaxRows` may lower it). */
 export const aggregateRowLimit = 10_000
 
-/** A loaded aggregate result plus the concrete bounds it ran over. */
-export type AggregateQueryResult = AggregateResult & { from?: string; to?: string }
+/** A loaded aggregate result plus the concrete bounds it ran over, and whether the query set the row order (`order by`). */
+export type AggregateQueryResult = AggregateResult & { from?: string; to?: string; ordered?: boolean }
+
+/** Whether an aggregate query has `order by` (outside strings and quoted names). */
+export const hasOrderBy = (query: string) =>
+  /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(query.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`]|``)*`/g, ' '))
 
 type InvalidQueryProblem = { errors?: { query?: string[] }; position?: number; length?: number }
 
@@ -399,7 +403,7 @@ export const aggregateQuery = ({
     queryKey: ['query', { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
     queryFn: async (): Promise<AggregateQueryResult> => {
       const bounds = resolveTimeRange(range)
-      return { ...(await runAggregate(query, bounds, signals.ids)), ...bounds }
+      return { ...(await runAggregate(query, bounds, signals.ids)), ...bounds, ordered: hasOrderBy(query) }
     },
     staleTime: Infinity,
     gcTime: 0,

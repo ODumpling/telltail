@@ -48,7 +48,7 @@ public sealed partial class DuckDbEventStore
 
         await using var command = connection.CreateCommand();
         command.CommandText = statement.Sql;
-        command.Parameters.Add(new DuckDBParameter("limit", aggregation.Limit + 1));
+        command.Parameters.Add(new DuckDBParameter("limit", aggregation.RowsToRead));
         AddTimeParameters(command, aggregation.From, aggregation.To);
         foreach (var parameter in statement.Parameters)
         {

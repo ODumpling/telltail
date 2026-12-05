@@ -297,6 +297,76 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(listed.OrderBy(p => p.Key), counted.OrderBy(p => p.Key));
     }
 
+    // Per service: api a, b, d, f (Elapsed 100, 300, 200, none; sum 600), web c, e (50, "slow"), none g (400).
+    [Theory]
+    [InlineData("select count(*), avg(Elapsed) group by @Service order by count(*)", "[[null,1,400],[\"web\",2,50],[\"api\",4,200]]")]
+    [InlineData("select count(*) group by @Service having count(*) > 1 order by @Service desc", "[[\"web\",2],[\"api\",4]]")]
+    [InlineData("select count(*) group by @Service having max(Elapsed) >= 300 and count(*) > 1", "[[\"api\",4]]")]
+    [InlineData("select count(*) group by @Service having sum(Elapsed) / count(*) < 100", "[[\"web\",2]]")]
+    [InlineData("select count(*) group by @Service order by sum(Elapsed) / count(*) desc", "[[null,1],[\"api\",4],[\"web\",2]]")]
+    [InlineData("select count(*) group by @Service order by percentile(Elapsed, 50), @Service desc", "[[\"web\",2],[\"api\",4],[null,1]]")]
+    [InlineData("select count(*) having count(*) > 1", "[[7]]")]
+    [InlineData("select count(*) having count(*) > 100", "[]")]
+    [InlineData("select count(*) group by time(1h) order by count(*) desc, time(1h) desc limit 2",
+        "[[\"2026-12-03T12:00:00+00:00\",3],[\"2026-12-03T10:00:00+00:00\",3]]")]
+    [InlineData("select count(*) group by Elapsed order by Elapsed desc", "[[400,1],[300,1],[200,1],[100,1],[50,1],[\"slow\",1],[null,1]]")]
+    [InlineData("select count(*) group by Elapsed order by Elapsed", "[[50,1],[100,1],[200,1],[300,1],[400,1],[\"slow\",1],[null,1]]")]
+    [InlineData("select first(@Message), last(@Message), first(Elapsed), last(Elapsed), last(UserId) group by @Service order by @Service",
+        "[[\"api\",\"a\",\"f\",100,200,\"u1\"],[\"web\",\"c\",\"e\",50,\"slow\",\"u1\"],[null,\"g\",\"g\",400,400,null]]")]
+    [InlineData("select last(Status), first(Status / 100), last(@Level) group by @Service order by last(Status)",
+        "[[\"api\",404,2,\"Information\"],[\"web\",500,2,\"Error\"],[null,null,null,\"Information\"]]")]
+    [InlineData("select first(Status), last(@EventType) where @Service = 'none'", "[[null,null]]")]
+    public async Task Orders_filters_and_limits_groups(string query, string rows)
+    {
+        var result = await QueryAsync(new { query });
+
+        Assert.Equal(rows, result.GetProperty("rows").GetRawText());
+        Assert.False(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task First_and_last_have_their_arguments_type()
+    {
+        var result = await QueryAsync(new { query = "select first(@Message), last(Elapsed), last(Status / 100), first(@Resource.host)" });
+
+        Assert.Equal(["string", "json", "number", "string"], result.GetProperty("columns").EnumerateArray().Select(c => c.GetProperty("type").GetString()));
+    }
+
+    [Fact]
+    public async Task A_query_limit_is_not_truncation_but_the_request_limit_is()
+    {
+        var limited = await QueryAsync(new { query = "select count(*) group by time(1h) limit 2" });
+        var smaller = await QueryAsync(new { query = "select count(*) group by time(1h) limit 2", limit = 1 });
+        var larger = await QueryAsync(new { query = "select count(*) group by time(1h) limit 3", limit = 5 });
+
+        Assert.Equal((2, false), (limited.GetProperty("rows").GetArrayLength(), limited.GetProperty("truncated").GetBoolean()));
+        Assert.Equal((1, true), (smaller.GetProperty("rows").GetArrayLength(), smaller.GetProperty("truncated").GetBoolean()));
+        Assert.Equal((3, false), (larger.GetProperty("rows").GetArrayLength(), larger.GetProperty("truncated").GetBoolean()));
+    }
+
+    [Fact]
+    public async Task First_and_last_break_ties_in_time_as_the_event_list_does()
+    {
+        // Same time, three batches (embedded: segments and hot): the event list orders them by id.
+        var data = Backend.New();
+        await Backend.SeedAsync(
+            data,
+            """[{ "timestamp": "2026-12-03T10:00:00Z", "message": "a", "n": 1 }, { "timestamp": "2026-12-03T10:00:00Z", "message": "b", "n": 2 }]""",
+            """[{ "timestamp": "2026-12-03T10:00:00Z", "message": "c", "n": 3 }]""",
+            """[{ "timestamp": "2026-12-03T10:00:00Z", "message": "d" }]""");
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "select first(@Message), last(@Message), first(n), last(n)" }, Ct);
+        var list = (await data.Client.GetFromJsonAsync<EventPageDto>("/api/events?limit=10", Ct))!.Events;
+
+        // The list is newest first.
+        var messages = list.Select(e => e.Message).ToList();
+        var numbers = list.Where(e => e.Attributes.ContainsKey("n")).Select(e => e.Attributes["n"].GetInt32()).ToList();
+        var row = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows")[0];
+        Assert.Equal(
+            (messages[^1], messages[0], numbers[^1], numbers[0]),
+            (row[0].GetString(), row[1].GetString(), row[2].GetInt32(), row[3].GetInt32()));
+    }
+
     private async Task<JsonElement> QueryAsync(object body)
     {
         var data = await Backend.DatasetAsync("aggregate", AggregateData);

@@ -10,7 +10,8 @@ namespace TellTail.Query;
 /// literals, arithmetic and <c>if condition then a else b</c> (whose branches extend over arithmetic, not comparisons).
 /// Strings are single- or double-quoted. A string standing alone as a condition is a
 /// message search (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
-/// <see cref="ParseAggregate"/> parses <c>select aggregate, ... [where filter] [group by key, ...]</c>.
+/// <see cref="ParseAggregate"/> parses <c>select aggregate, ... [where filter] [group by key, ...] [having condition]
+/// [order by key [asc|desc], ...] [limit n]</c>.
 /// </summary>
 public static partial class TqlParser
 {
@@ -31,6 +32,12 @@ public static partial class TqlParser
     /// <summary>Most <c>group by</c> keys.</summary>
     public const int MaxGroupKeys = 8;
 
+    /// <summary>Most <c>order by</c> keys.</summary>
+    public const int MaxOrderKeys = 8;
+
+    /// <summary>Largest <c>limit</c>.</summary>
+    public const int MaxLimit = 10_000;
+
     /// <summary>The most <c>[?]</c> and <c>[*]</c> one property path can have (each nests its condition in another loop over elements).</summary>
     public const int MaxElementSteps = 4;
 
@@ -46,7 +53,7 @@ public static partial class TqlParser
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
     public static Predicate Parse(string text, TqlTarget target = TqlTarget.Events) => new Parser(CheckLength(text), target).ParseFilter();
 
-    /// <summary>Parses an aggregate query: <c>select ... [where ...] [group by ...]</c>.</summary>
+    /// <summary>Parses an aggregate query: <c>select ... [where ...] [group by ...] [having ...] [order by ...] [limit n]</c>.</summary>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
     public static AggregateQuery ParseAggregate(string text) => new Parser(CheckLength(text), TqlTarget.Events).ParseSelect();
 
@@ -98,7 +105,11 @@ public static partial class TqlParser
 
         private readonly TqlLexer _lexer = new(text);
         private Token _current;
+        private Token _previous;
         private int _depth;
+
+        // In having and order by: aggregate calls are values (AggregateValue).
+        private bool _aggregates;
 
         public Predicate ParseFilter()
         {
@@ -189,16 +200,10 @@ public static partial class TqlParser
                 while (TrySkip(TokenKind.Comma));
             }
 
-            if (_current.Kind != TokenKind.End)
-            {
-                throw _current.Kind == TokenKind.RightParen
-                    ? new TqlException("Unmatched ')'.", _current.Span)
-                    : Unexpected(where is null && groupBy.Count == 0
-                        ? "Expected a comma, where, group by or the end of the query."
-                        : groupBy.Count == 0 ? "Expected and/or, group by or the end of the query." : "Expected a comma or the end of the query.");
-            }
+            // What may come next, for the error when something else does: the clause just read, then the clauses after it.
+            string[] next = groupBy.Count > 0 ? ["a comma"] : where is not null ? ["and/or", "group by"] : ["a comma", "where", "group by"];
 
-            // Column names must be unique: dashboards and alerts address result columns by name.
+            // Column names must be unique: dashboards and alerts address result columns by name (and order by names them).
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var column in groupBy.Cast<TqlNode>().Concat(aggregates))
             {
@@ -208,19 +213,259 @@ public static partial class TqlParser
                 }
             }
 
-            return new AggregateQuery(aggregates, where, groupBy, TextSpan.Between(select.Span, _current.Span));
+            Predicate? having = null;
+            if (IsWord(_current, "having"))
+            {
+                Advance();
+                if (_current.Kind == TokenKind.End)
+                {
+                    throw new TqlException("Query ends too early; expected a condition on aggregates after having, such as having count(*) > 10.", _current.Span);
+                }
+
+                having = RequirePredicate(WithAggregates(() => ParseExpression(0)));
+                RequireAggregates(having, "having");
+                next = ["and/or"];
+            }
+
+            var orderBy = new List<OrderKey>();
+            if (IsWord(_current, "order") && IsWord(_lexer.Peek(), "by"))
+            {
+                Advance();
+                Advance();
+                do
+                {
+                    if (orderBy.Count == MaxOrderKeys)
+                    {
+                        throw new TqlException($"Too many order by keys (over {MaxOrderKeys}).", _current.Span);
+                    }
+
+                    orderBy.Add(ParseOrderKey(groupBy, aggregates));
+                }
+                while (TrySkip(TokenKind.Comma));
+                next = IsWord(_previous, "asc") || IsWord(_previous, "desc") ? ["a comma"] : ["asc", "desc", "a comma"];
+            }
+
+            int? limit = null;
+            if (IsWord(_current, "limit"))
+            {
+                Advance();
+                var count = Advance();
+                if (count.Kind != TokenKind.Number || count.Number is < 1 or > MaxLimit || count.Number != Math.Floor(count.Number))
+                {
+                    throw count.Kind == TokenKind.End
+                        ? new TqlException($"Query ends too early; expected a number of rows after limit, such as limit 10.", count.Span)
+                        : new TqlException($"limit takes a whole number of rows from 1 to {MaxLimit}, such as limit 10.", count.Span);
+                }
+
+                limit = (int)count.Number;
+                next = [];
+            }
+
+            if (_current.Kind != TokenKind.End)
+            {
+                string[] clauses = [.. next, .. Later(having is not null, orderBy.Count > 0, limit is not null)];
+                throw _current.Kind == TokenKind.RightParen
+                    ? new TqlException("Unmatched ')'.", _current.Span)
+                    : Unexpected(clauses.Length == 0
+                        ? "Expected the end of the query."
+                        : $"Expected {string.Join(", ", clauses)} or the end of the query.");
+            }
+
+            return new AggregateQuery(aggregates, where, groupBy, TextSpan.Between(select.Span, _current.Span))
+            {
+                Having = having,
+                OrderBy = orderBy,
+                Limit = limit,
+            };
         }
 
-        // name(argument[, percentile]).
-        private Aggregate ParseAggregateCall()
+        // The clauses that may still follow.
+        private static IEnumerable<string> Later(bool having, bool orderBy, bool limit)
         {
-            var name = Advance();
+            if (limit)
+            {
+                yield break;
+            }
+
+            if (!having && !orderBy)
+            {
+                yield return "having";
+            }
+
+            if (!orderBy)
+            {
+                yield return "order by";
+            }
+
+            yield return "limit";
+        }
+
+        private T WithAggregates<T>(Func<T> parse)
+        {
+            var outer = _aggregates;
+            _aggregates = true;
+            try
+            {
+                return parse();
+            }
+            finally
+            {
+                _aggregates = outer;
+            }
+        }
+
+        // A group key (by its text: order by @Service), a selected aggregate (any type: order by last(@Message)) or a
+        // number expression of aggregates (order by sum(Bytes) / count(*) desc), then asc or desc.
+        private OrderKey ParseOrderKey(List<GroupKey> groupBy, List<Aggregate> aggregates)
+        {
+            var start = _current;
+            TqlNode key;
+            if (IsWord(_current, "time") && _lexer.Peek().Kind == TokenKind.LeftParen)
+            {
+                var bucket = ParseGroupKey();
+                key = groupBy.FirstOrDefault(g => g.ToString() == bucket.ToString())
+                    ?? throw new TqlException($"order by {bucket} needs group by {bucket}.", bucket.Span);
+            }
+            else
+            {
+                if (!StartsValue(_current))
+                {
+                    throw _current.Kind == TokenKind.End
+                        ? new TqlException("Query ends too early; expected a group key or an aggregate to order by.", _current.Span)
+                        : Unexpected(OrderByHint);
+                }
+
+                var node = WithAggregates(() => ParseExpression(ComparisonPrecedence));
+                if (node is not Operand operand || node is Literal)
+                {
+                    throw new TqlException(OrderByHint, node.Span);
+                }
+
+                var text = operand.ToColumnText();
+                key = groupBy.FirstOrDefault(g => g.ToString() == text)
+                    ?? (TqlNode?)aggregates.FirstOrDefault(a => a.ToString() == text)
+                    ?? RequireAggregates(operand, "order by");
+            }
+
+            var descending = false;
+            if (IsWord(_current, "desc") || IsWord(_current, "asc"))
+            {
+                descending = IsWord(Advance(), "desc");
+            }
+
+            return new OrderKey(key, descending, TextSpan.Between(start.Span, _previous.Span));
+        }
+
+        private const string OrderByHint = "order by takes a group key, an aggregate or a number expression of aggregates, such as order by count(*) desc.";
+
+        // having and order by read aggregates (and order by group keys, which the caller has matched): no properties
+        // outside an aggregate, at least one aggregate, and no first() or last(), which needn't be numbers.
+        private static T RequireAggregates<T>(T node, string clause)
+            where T : TqlNode
+        {
+            var found = false;
+            Check(node);
+            return found
+                ? node
+                : throw new TqlException(
+                    clause == "having" ? "having tests aggregates, such as having count(*) > 10." : OrderByHint,
+                    node.Span);
+
+            void Check(TqlNode n)
+            {
+                switch (n)
+                {
+                    case AggregateValue { Aggregate.Function: AggregateFunction.First or AggregateFunction.Last } value:
+                        throw new TqlException(
+                            $"{value.Aggregate.Function.ToString().ToLowerInvariant()}() isn't always a number, so {clause} can't use it{(clause == "order by" ? " in an expression; select it and order by it on its own" : "")}.",
+                            value.Span);
+                    case AggregateValue:
+                        found = true;
+                        break;
+                    case Property p:
+                        throw new TqlException(
+                            clause == "having"
+                                ? $"having tests aggregates; {p} is a property of events. Filter events with where, or test an aggregate of {p}."
+                                : $"order by takes a group key or aggregates; {p} is neither. Group by {p}, or order by an aggregate of it.",
+                            p.Span);
+                    case Comparison c:
+                        Check(c.Property);
+                        break;
+                    case TextMatch m:
+                        Check(m.Property);
+                        break;
+                    case InList l:
+                        Check(l.Property);
+                        break;
+                    case HasPredicate h:
+                        Check(h.Property);
+                        break;
+                    case ValueComparison v:
+                        Check(v.Left);
+                        Check(v.Right);
+                        break;
+                    case TextTest t:
+                        Check(t.Text);
+                        Check(t.Affix);
+                        break;
+                    case AndPredicate a:
+                        Check(a.Left);
+                        Check(a.Right);
+                        break;
+                    case OrPredicate o:
+                        Check(o.Left);
+                        Check(o.Right);
+                        break;
+                    case NotPredicate not:
+                        Check(not.Operand);
+                        break;
+                    case Arithmetic x:
+                        Check(x.Left);
+                        Check(x.Right);
+                        break;
+                    case Negation neg:
+                        Check(neg.Operand);
+                        break;
+                    case FunctionCall f:
+                        foreach (var argument in f.Arguments)
+                        {
+                            Check(argument);
+                        }
+
+                        break;
+                    case Conditional c:
+                        Check(c.Condition);
+                        Check(c.Then);
+                        Check(c.Else);
+                        break;
+                }
+            }
+        }
+
+        // name(argument[, percentile]); first: the name when the caller has already consumed it.
+        private Aggregate ParseAggregateCall(Token? first = null)
+        {
+            var outer = _aggregates;
+            _aggregates = false; // no aggregates of aggregates
+            try
+            {
+                return ParseAggregateCallCore(first);
+            }
+            finally
+            {
+                _aggregates = outer;
+            }
+        }
+
+        private Aggregate ParseAggregateCallCore(Token? first)
+        {
+            var name = first ?? Advance();
             var function = name.Kind == TokenKind.Identifier ? AggregateName(name.Text) : null;
             if (function is null)
             {
                 throw name.Kind == TokenKind.End
                     ? new TqlException("Query ends too early; expected an aggregate, such as count(*).", name.Span)
-                    : Unexpected("Expected an aggregate: count, sum, avg, min, max or percentile, such as count(*).", name);
+                    : Unexpected("Expected an aggregate: count, sum, avg, min, max, percentile, first or last, such as count(*).", name);
             }
 
             var open = Expect(TokenKind.LeftParen, $"Expected '(' after {name.Text}.");
@@ -295,6 +540,17 @@ public static partial class TqlParser
             if (function is AggregateFunction.Count or AggregateFunction.CountDistinct)
             {
                 return argument is Property ? argument : RequireKeyType(argument, name);
+            }
+
+            if (function is AggregateFunction.First or AggregateFunction.Last)
+            {
+                return argument switch
+                {
+                    BuiltInProperty { Field: Query.BuiltIn.Timestamp or Query.BuiltIn.Id } builtIn => throw new TqlException(
+                        $"{name} takes a property other than @Timestamp and @Id, or a number or text expression.", builtIn.Span),
+                    Property => argument,
+                    _ => RequireKeyType(argument, name),
+                };
             }
 
             if (argument is Property and not AttributeProperty)
@@ -504,6 +760,8 @@ public static partial class TqlParser
             "min" => AggregateFunction.Min,
             "max" => AggregateFunction.Max,
             "percentile" => AggregateFunction.Percentile,
+            "first" => AggregateFunction.First,
+            "last" => AggregateFunction.Last,
             _ => null,
         };
 
@@ -611,6 +869,16 @@ public static partial class TqlParser
                     _depth--;
                     return result;
                 // A quoted name is always a property.
+                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`' && _aggregates && AggregateName(token.Text) is not null:
+                    {
+                        var aggregate = ParseAggregateCall(token);
+                        return new AggregateValue(aggregate, aggregate.Span);
+                    }
+
+                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`' && AggregateName(token.Text) is not null:
+                    throw new TqlException(
+                        $"{token.Text.ToLowerInvariant()}() is an aggregate: it goes in select, having or order by, not in a condition on events, a group key or another aggregate.",
+                        token.Span);
                 case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`':
                     return ParseFunction(token);
                 case TokenKind.Identifier:
@@ -1352,6 +1620,7 @@ public static partial class TqlParser
         private Token Advance()
         {
             var token = _current;
+            _previous = token;
             _current = _lexer.Next();
             return token;
         }

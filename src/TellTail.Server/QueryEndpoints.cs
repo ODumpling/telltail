@@ -61,13 +61,13 @@ public static class QueryEndpoints
                 From = request.From,
                 To = request.To,
                 Now = time.GetUtcNow(),
-                Limit = limits.Value.CapRows(request.Limit ?? EventAggregation.DefaultLimit),
+                Limit = limits.Value.CapRows(request.Limit ?? query.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);
         return TypedResults.Ok(result);
     }
 
-    /// <param name="Limit">Most rows, default <see cref="EventAggregation.DefaultLimit"/>, at most <see cref="EventAggregation.MaxLimit"/> and <c>Query:MaxRows</c>.</param>
+    /// <param name="Limit">Most rows: by default the query's <c>limit</c>, else <see cref="EventAggregation.DefaultLimit"/>; at most <see cref="EventAggregation.MaxLimit"/> and <c>Query:MaxRows</c>.</param>
     /// <param name="Signals">Saved signal ids whose filters narrow the query (AND).</param>
     public sealed record QueryRequest(string? Query, DateTimeOffset? From, DateTimeOffset? To, int? Limit, IReadOnlyList<int>? Signals = null);
 }

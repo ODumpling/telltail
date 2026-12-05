@@ -1,3 +1,4 @@
+import { hasOrderBy } from '@/lib/api'
 import { describe, expect, it } from 'vitest'
 import type { AggregateQueryResult } from '@/lib/api'
 import { bucketWidth, isolatedPoints, maxSeries, toTimeSeries } from '@/lib/time-series'
@@ -57,6 +58,37 @@ describe('toTimeSeries', () => {
     expect(series.series.map((s) => s.label)).toEqual(services.slice(2))
   })
 
+  it('keeps the first series to appear when the query orders the rows', () => {
+    const services = Array.from({ length: maxSeries + 2 }, (_, i) => `s${i}`)
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: '@Service', type: 'string', kind: 'group' },
+        { name: 'time(1m)', type: 'time', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: services.map((s, i) => [s, iso(t0), i]),
+      truncated: false,
+      ordered: true,
+    }
+
+    const series = toTimeSeries(result)!
+
+    expect(series.hidden).toBe(2)
+    expect(series.series.map((s) => s.label)).toEqual(services.slice(0, maxSeries))
+  })
+
+  it('plots only number aggregates', () => {
+    const columns = [
+      { name: 'time(1m)', type: 'time', kind: 'group' },
+      { name: 'last(@Message)', type: 'string', kind: 'aggregate' },
+      { name: 'last(Elapsed)', type: 'json', kind: 'aggregate' },
+      { name: 'count(*)', type: 'number', kind: 'aggregate' },
+    ] as const
+
+    expect(toTimeSeries({ columns: [...columns], rows: [[iso(t0), 'a', 5, 1]], truncated: false })!.series.map((s) => s.label)).toEqual(['count(*)'])
+    expect(toTimeSeries({ columns: columns.slice(0, 3), rows: [[iso(t0), 'a', 5]], truncated: false })).toBeNull()
+  })
+
   it('labels multiple aggregates per group', () => {
     const result: AggregateQueryResult = {
       columns: [
@@ -79,6 +111,16 @@ describe('toTimeSeries', () => {
       toTimeSeries({ columns: [{ name: 'time(1m)', type: 'time', kind: 'group' }, ...columns], rows: [], truncated: false }),
     ).toBeNull()
   })
+})
+
+describe('hasOrderBy', () => {
+  it.each([
+    ['select count(*) group by a order by count(*)', true],
+    ['select count(*) group by a ORDER  BY a desc', true],
+    ["select count(*) where m = 'order by'", false],
+    ['select count(*) group by `order by`', false],
+    ['select count(*) where order = 1 and by = 2', false],
+  ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
 })
 
 describe('toTimeSeries edge cases', () => {

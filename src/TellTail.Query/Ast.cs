@@ -537,7 +537,7 @@ public static class OperandExtensions
     {
         NullLiteral => ValueTypes.None,
         StringLiteral => ValueTypes.String,
-        NumberLiteral or Arithmetic or Negation => ValueTypes.Number,
+        NumberLiteral or Arithmetic or Negation or AggregateValue => ValueTypes.Number,
         BooleanLiteral => ValueTypes.Boolean,
         TimestampLiteral or NowLiteral => ValueTypes.Timestamp,
         DurationLiteral => ValueTypes.None,
@@ -559,6 +559,18 @@ public static class OperandExtensions
             (var type, _) => type,
         },
         _ => throw new NotSupportedException($"Unsupported operand {operand.GetType().Name}."),
+    };
+
+    /// <summary>
+    /// The type of a result column holding the operand's value, as a group key or <c>first</c>/<c>last</c>: an
+    /// attribute's JSON value, a number (<c>@EventType</c>, a number expression) or text.
+    /// </summary>
+    public static ColumnType KeyType(this Operand operand) => operand switch
+    {
+        BuiltInProperty { Field: BuiltIn.EventType or BuiltIn.Duration } => ColumnType.Number,
+        BuiltInProperty or ResourceProperty => ColumnType.String,
+        Property => ColumnType.Json,
+        _ => operand.Types() == ValueTypes.Number ? ColumnType.Number : ColumnType.String,
     };
 
     /// <summary>
@@ -691,12 +703,25 @@ public sealed record DurationLiteral(TimeSpan Value, TextSpan Span) : Literal(Sp
 }
 
 /// <summary>
-/// <c>select aggregate, ... [where filter] [group by key, ...]</c>: one row per group with one column per group key
-/// (in order) then one per aggregate (in order). Without <c>group by</c> there is exactly one row.
+/// <c>select aggregate, ... [where filter] [group by key, ...] [having condition] [order by key [asc|desc], ...] [limit n]</c>:
+/// one row per group with one column per group key (in order) then one per aggregate (in order). Without
+/// <c>group by</c> there is exactly one row (none when <c>having</c> rules it out).
 /// </summary>
 public sealed record AggregateQuery(
     IReadOnlyList<Aggregate> Aggregates, Predicate? Where, IReadOnlyList<GroupKey> GroupBy, TextSpan Span) : TqlNode(Span)
 {
+    /// <summary>
+    /// <c>having</c>: a condition on aggregates (<see cref="AggregateValue"/>; no properties outside them) that keeps the
+    /// groups it holds for.
+    /// </summary>
+    public Predicate? Having { get; init; }
+
+    /// <summary><c>order by</c>: the row order, before the default one (which breaks ties).</summary>
+    public IReadOnlyList<OrderKey> OrderBy { get; init; } = [];
+
+    /// <summary><c>limit n</c>: most rows, 1 to <c>TqlParser.MaxLimit</c>.</summary>
+    public int? Limit { get; init; }
+
     /// <summary>The time bucket key, if the query groups by <c>time(...)</c>.</summary>
     public TimeBucket? TimeBucket => GroupBy.OfType<TimeBucket>().FirstOrDefault();
 
@@ -704,13 +729,36 @@ public sealed record AggregateQuery(
     public IReadOnlyList<ResultColumn> Columns =>
     [
         .. GroupBy.Select(g => new ResultColumn(g.ToString()!, g.Type, ColumnKind.Group)),
-        .. Aggregates.Select(a => new ResultColumn(a.ToString(), ColumnType.Number, ColumnKind.Aggregate)),
+        .. Aggregates.Select(a => new ResultColumn(a.ToString(), a.Type, ColumnKind.Aggregate)),
     ];
 
     public override string ToString() =>
         "select " + string.Join(", ", Aggregates)
         + (Where is null ? "" : $" where {Where}")
-        + (GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", GroupBy));
+        + (GroupBy.Count == 0 ? "" : " group by " + string.Join(", ", GroupBy))
+        + (Having is null ? "" : $" having {Having}")
+        + (OrderBy.Count == 0 ? "" : " order by " + string.Join(", ", OrderBy))
+        + (Limit is { } limit ? " limit " + limit.ToString(CultureInfo.InvariantCulture) : "");
+}
+
+/// <summary>
+/// An <c>order by</c> key: one of the query's group keys (<see cref="GroupKey"/>), one of its aggregates
+/// (<see cref="Aggregate"/>), or a number expression of aggregates (<see cref="Operand"/>, such as
+/// <c>sum(Bytes) / count(*)</c>). Nulls come last either way.
+/// </summary>
+public sealed record OrderKey(TqlNode Key, bool Descending, TextSpan Span) : TqlNode(Span)
+{
+    public override string ToString() =>
+        (Key is Operand operand ? operand.ToColumnText() : Key.ToString()!) + (Descending ? " desc" : "");
+}
+
+/// <summary>
+/// An aggregate as a value in <c>having</c> and <c>order by</c> (<c>having count(*) &gt; 10</c>): its number for the
+/// group.
+/// </summary>
+public sealed record AggregateValue(Aggregate Aggregate, TextSpan Span) : Operand(Span)
+{
+    public override string ToString() => Aggregate.ToString();
 }
 
 public enum AggregateFunction
@@ -728,6 +776,12 @@ public enum AggregateFunction
 
     /// <summary><c>percentile(p, n)</c>: the n-th percentile (0-100), interpolated between values.</summary>
     Percentile,
+
+    /// <summary><c>first(p)</c>: <c>p</c> of the earliest event (by <c>@Timestamp</c>, then <c>@Id</c>) where it is present and not null.</summary>
+    First,
+
+    /// <summary><c>last(p)</c>: <c>p</c> of the latest event (by <c>@Timestamp</c>, then <c>@Id</c>) where it is present and not null.</summary>
+    Last,
 }
 
 /// <summary>
@@ -743,6 +797,9 @@ public enum AggregateFunction
 /// <param name="Percentile">For <see cref="AggregateFunction.Percentile"/>: 0-100.</param>
 public sealed record Aggregate(AggregateFunction Function, Operand? Argument, double? Percentile, TextSpan Span) : TqlNode(Span)
 {
+    /// <summary>The result column's type: a number, but for <c>first</c> and <c>last</c> their argument's, as a group key's.</summary>
+    public ColumnType Type => Function is AggregateFunction.First or AggregateFunction.Last ? Argument!.KeyType() : ColumnType.Number;
+
     public override string ToString() => Function switch
     {
         AggregateFunction.Count => $"count({(Argument is null ? "*" : CountArgument(Argument))})",
@@ -837,12 +894,7 @@ public sealed record TimeBucket(TimeSpan Width, TextSpan Span) : GroupKey(Span)
 /// <summary>Groups by a property's value; events without it form one group whose key is null.</summary>
 public sealed record PropertyGroup(Property Property, TextSpan Span) : GroupKey(Span)
 {
-    public override ColumnType Type => Property switch
-    {
-        BuiltInProperty { Field: BuiltIn.EventType } => ColumnType.Number,
-        BuiltInProperty or ResourceProperty => ColumnType.String,
-        _ => ColumnType.Json,
-    };
+    public override ColumnType Type => Property.KeyType();
 
     public override string ToString() => Property.ToString()!;
 }
@@ -853,7 +905,7 @@ public sealed record PropertyGroup(Property Property, TextSpan Span) : GroupKey(
 /// </summary>
 public sealed record ExpressionGroup(Operand Expression, TextSpan Span) : GroupKey(Span)
 {
-    public override ColumnType Type => Expression.Types() == ValueTypes.Number ? ColumnType.Number : ColumnType.String;
+    public override ColumnType Type => Expression.KeyType();
 
     public override string ToString() => Expression.ToColumnText();
 }

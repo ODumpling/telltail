@@ -30,7 +30,7 @@ public interface IEventQuery
 public sealed record EventAggregation
 {
     public const int DefaultLimit = 1000;
-    public const int MaxLimit = 10_000;
+    public const int MaxLimit = TqlParser.MaxLimit;
 
     public required AggregateQuery Query { get; init; }
 
@@ -49,6 +49,12 @@ public sealed record EventAggregation
 
     /// <summary>The time <c>now()</c> in the filter stands for; the current time when null.</summary>
     public DateTimeOffset? Now { get; init; }
+
+    /// <summary>
+    /// Rows for a store to read: one past <see cref="Limit"/>, to tell whether more matched, but no more than the
+    /// query's own <c>limit</c> (a result cut by that isn't truncated).
+    /// </summary>
+    public int RowsToRead => Math.Min(Query.Limit ?? int.MaxValue, Limit + 1);
 }
 
 /// <summary>
@@ -56,7 +62,7 @@ public sealed record EventAggregation
 /// Values by <see cref="ColumnType"/>: <see cref="DateTimeOffset"/> (Time), <see cref="string"/>, <see cref="double"/>
 /// (Number), <see cref="System.Text.Json.JsonElement"/> (Json), or null.
 /// </summary>
-/// <param name="Truncated">More rows matched than the limit; only the first ones (in the query's order) are here.</param>
+/// <param name="Truncated">More rows matched than the limit (not the query's own <c>limit</c>); only the first ones (in the query's order) are here.</param>
 public sealed record AggregateResult(IReadOnlyList<ResultColumn> Columns, IReadOnlyList<object?[]> Rows, bool Truncated)
 {
     /// <summary>

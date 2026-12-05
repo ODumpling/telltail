@@ -130,7 +130,22 @@ describe('tqlCompletions', () => {
     expect(labels("select in ['x'] |", true)).toEqual(['and', 'or'])
     expect(labels("select not in ['x'] |", true)).toEqual(['and', 'or'])
     expect(labels("Elapsed > 5 a|")).toEqual(['and', 'or'])
-    expect(labels('select count(*) w|')).toEqual(['and', 'or', 'where', 'group by'])
+    expect(labels('select count(*) w|')).toEqual(['and', 'or', 'where', 'group by', 'having', 'order by', 'limit'])
+  })
+
+  it('offers the select clauses that may still follow, and aggregates in having and order by', () => {
+    expect(labels('select count(*) where a = 1 |', true)).toEqual(['and', 'or', 'group by', 'having', 'order by', 'limit'])
+    expect(labels('select count(*) group by a |', true)).toEqual(['having', 'order by', 'limit'])
+    expect(labels('select count(*) having count(*) > 1 |', true)).toEqual(['and', 'or', 'order by', 'limit'])
+    expect(labels('select count(*) order by count(*) |', true)).toEqual(['asc', 'desc', 'limit'])
+    expect(labels('select count(*) order by count(*) desc |', true)).toEqual(['limit'])
+    expect(labels('select count(*) order by count(*) limit 5 |', true)).toEqual([])
+    expect(labels('select count(*) limit |', true)).toEqual([])
+    expect(labels('select count(*) group by @Service having c|')).toEqual(expect.arrayContaining(['count(*)', 'first(', 'last(']))
+    expect(labels('select count(*) group by @Service order by c|')).toEqual(expect.arrayContaining(['count(*)', '@Service']))
+    expect(labels('select count(*) group by @Service order by c|')).not.toContain('has')
+    expect(labels('select count(*) group by @Service order by @|')).not.toContain('@Timestamp')
+    expect(labels('select f|')).toEqual(expect.arrayContaining(['first(']))
   })
 
   it('offers then and else inside an if, and if where a value goes', () => {

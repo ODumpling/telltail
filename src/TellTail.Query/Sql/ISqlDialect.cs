@@ -98,6 +98,15 @@ public interface ISqlDialect
     /// </summary>
     string Percentile(string expression, string fraction);
 
+    /// <summary>
+    /// SQL aggregate: <paramref name="value"/> of the row with the smallest (<paramref name="last"/>: largest)
+    /// <paramref name="order"/> (a row of values, compared in turn) among those where it isn't NULL; NULL when there are none.
+    /// </summary>
+    string FirstValue(string value, string order, bool last);
+
+    /// <summary>SQL expression: JSON <paramref name="text"/> as a number when it is one, else NULL.</summary>
+    string JsonTextNumber(string text);
+
     /// <summary>SQL expression: numeric <paramref name="expression"/> as a 64-bit float (DOUBLE / Float64).</summary>
     string Double(string expression);
 

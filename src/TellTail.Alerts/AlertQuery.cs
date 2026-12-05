@@ -31,6 +31,22 @@ public static class AlertQuery
             throw new TqlException("Alert queries return one number; select one aggregate.", query.Aggregates[1].Span);
         }
 
+        if (query.Aggregates[0] is { Function: AggregateFunction.First or AggregateFunction.Last } value)
+        {
+            throw new TqlException($"Alert queries return a number; {value.Function.ToString().ToLowerInvariant()}() needn't be one.", value.Span);
+        }
+
+        // The one row is the value; having could leave none, and order by and limit change nothing.
+        if (query.Having is not null)
+        {
+            throw new TqlException("Alert queries return one number; remove having (the rule's threshold tests the value).", query.Having.Span);
+        }
+
+        if (query.OrderBy.Count > 0 || query.Limit is not null)
+        {
+            throw new TqlException("Alert queries return one number; remove order by and limit.", query.OrderBy.Count > 0 ? query.OrderBy[0].Span : query.Span);
+        }
+
         return query;
     }
 }

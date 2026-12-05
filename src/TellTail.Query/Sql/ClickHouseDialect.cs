@@ -99,6 +99,12 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Double(string expression) => $"toFloat64({expression})";
 
+    // toNullable: over no rows, -If gives NULL only for a Nullable value (else the type's default, such as '').
+    public string FirstValue(string value, string order, bool last) =>
+        $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)";
+
+    public string JsonTextNumber(string text) => $"toFloat64OrNull({text})";
+
     // The leaf's type is read from the column itself: JSONExtractRaw writes a whole double as an integer (1.0 → 1),
     // also inside an object or array it returns, so no text it returns tells 9007199254740992.0 (a double) from
     // 9007199254740992. JSONType takes the path as arguments, so each key becomes the position of its value in its

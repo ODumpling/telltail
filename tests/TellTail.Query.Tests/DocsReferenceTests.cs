@@ -88,7 +88,7 @@ public sealed class DocsReferenceTests
 
         // TqlNames.Keywords is what the lexer treats as reserved words.
         var keywords = (string[])typeof(TqlNames).GetField("Keywords", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct"]))
+        foreach (var keyword in keywords.Concat(["like", "ci_contains", "matches", "in", "has", "if", "then", "else", "select", "where", "group", "by", "time", "distinct", "having", "order", "asc", "desc", "limit"]))
         {
             Assert.True(Reference.Contains($"`{keyword}`", StringComparison.Ordinal), $"{Page}: keyword `{keyword}` isn't mentioned.");
         }
@@ -113,6 +113,8 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{NowLiteral.MaxOffset.TotalDays:0} days either way", limits["`now()` offset"]);
         Assert.Equal($"{TqlParser.MaxAggregates}", limits["Aggregates in one `select`"]);
         Assert.Equal($"{TqlParser.MaxGroupKeys}", limits["`group by` keys"]);
+        Assert.Equal($"{TqlParser.MaxOrderKeys}", limits["`order by` keys"]);
+        Assert.Equal($"1 to {TqlParser.MaxLimit}", limits["`limit`"]);
         Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);
         Assert.Equal($"{TqlParser.MaxElementSteps}", limits["`[?]` and `[*]` in one property path"]);
         Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);
