@@ -22,7 +22,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     {
         var data = await Backend.DatasetAsync("aggregate", AggregateData);
 
-        // Group names compare case-insensitively ("Service" and "service" are one group).
+        // web asks for "service": the server stores api's spelling when that group exists, so they are one group either
+        // way (SignalFilterTests covers stored spellings that differ by case).
         var definitions = new Dictionary<string, (string Filter, string? Group)>
         {
             ["api"] = ("@Service = 'api'", "Service"),

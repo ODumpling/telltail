@@ -9,6 +9,9 @@ namespace TellTail.Server;
 /// <summary>A signal as submitted for create or update; <c>Group</c> null or blank = none.</summary>
 public sealed record SignalInput(string? Title, string? Filter, string? Group = null);
 
+/// <summary>A group an update re-spelled for all its <c>Count</c> signals: <c>From</c> its old spelling.</summary>
+public sealed record GroupRename(string From, string To, int Count);
+
 /// <summary>
 /// Validates and stores signals, and turns a selection of them into one filter (<see cref="SignalFilter.Combine"/>).
 /// Always read from the metadata store, so every user and node sees the same signals.
@@ -44,15 +47,16 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
 
     /// <summary>
     /// The signal as read for this update (for the audit entry) and as saved, or the field errors; all null if it
-    /// doesn't exist. Alert rules that use it change with it.
+    /// doesn't exist. Alert rules that use it change with it. Changing only the case of its own group renames the
+    /// group: every signal in it takes the new spelling in the same save (<c>Renamed</c>, if any other signal is in it).
     /// </summary>
-    public async Task<(Signal? Before, Signal? Signal, Dictionary<string, string[]>? Errors)> UpdateAsync(
+    public async Task<(Signal? Before, Signal? Signal, Dictionary<string, string[]>? Errors, GroupRename? Renamed)> UpdateAsync(
         int id, SignalInput input, CancellationToken cancellationToken = default)
     {
         var signal = await db.Signals.SingleOrDefaultAsync(s => s.Id == id, cancellationToken);
         if (signal is null)
         {
-            return (null, null, null);
+            return (null, null, null, null);
         }
 
         var before = new Signal
@@ -66,17 +70,36 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         };
         if (await ApplyAsync(input, signal, cancellationToken) is { } errors)
         {
-            return (null, null, errors);
+            return (null, null, errors, null);
         }
 
-        signal.UpdatedAt = time.GetUtcNow();
+        var now = time.GetUtcNow();
+        signal.UpdatedAt = now;
+        GroupRename? renamed = null;
+        if (signal.Group is { } group && before.Group is { } oldGroup && group != oldGroup && SignalFilter.GroupComparer.Equals(group, oldGroup))
+        {
+            // Only the case changed: re-spell the whole group, or the next save into it would spell it back.
+            var others = (await db.Signals.Where(s => s.Id != id && s.Group != null).ToListAsync(cancellationToken))
+                .Where(s => SignalFilter.GroupComparer.Equals(s.Group, group)).ToList();
+            if (others.Count > 0)
+            {
+                renamed = new GroupRename(SignalFilter.GroupName([.. others, before])!, group, others.Count + 1);
+            }
+
+            foreach (var other in others.Where(s => s.Group != group))
+            {
+                other.Group = group;
+                other.UpdatedAt = now;
+            }
+        }
+
         await db.SaveChangesAsync(cancellationToken);
-        return (before, signal, null);
+        return (before, signal, null, renamed);
     }
 
     /// <summary>
-    /// Deletes a signal no alert rule uses: <c>Deleted</c> false and <c>UsedBy</c> the rule titles if rules still use it
-    /// (deleting it would silently broaden them); null if it doesn't exist.
+    /// Deletes a signal no alert rule uses: <c>Deleted</c> false and <c>UsedBy</c> the rule titles (never empty) if rules
+    /// still use it (deleting it would silently broaden them); null if it doesn't exist or was deleted meanwhile.
     /// </summary>
     public async Task<(bool Deleted, IReadOnlyList<string> UsedBy)?> DeleteAsync(int id, CancellationToken cancellationToken = default)
     {
@@ -96,11 +119,22 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         {
             await db.SaveChangesAsync(cancellationToken);
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Deleted meanwhile: the delete matched no row.
+            db.ChangeTracker.Clear();
+            return null;
+        }
         catch (DbUpdateException)
         {
-            // A rule picked it up meanwhile.
+            // A rule picked it up meanwhile, so the foreign key refused the delete. Any other failure isn't a conflict.
             db.ChangeTracker.Clear();
-            return (false, await RulesUsingAsync(id, cancellationToken));
+            if (await RulesUsingAsync(id, cancellationToken) is { Count: > 0 } nowUsedBy)
+            {
+                return (false, nowUsedBy);
+            }
+
+            throw;
         }
 
         return (true, []);
@@ -158,7 +192,9 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
 
     /// <summary>
     /// Copies valid input onto <paramref name="signal"/>; returns the errors instead if any field is invalid. A group
-    /// that matches an existing one but for case takes its spelling, so the sidebar shows one heading.
+    /// that matches another signal's but for case takes the group's spelling (<see cref="SignalFilter.GroupName"/>), so
+    /// the sidebar shows one heading; unless it is the signal's own group with only the case changed, which renames the
+    /// group (<see cref="UpdateAsync"/>).
     /// </summary>
     private async Task<Dictionary<string, string[]>?> ApplyAsync(SignalInput input, Signal signal, CancellationToken cancellationToken)
     {
@@ -202,11 +238,12 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
             return errors;
         }
 
-        if (group is not null)
+        var renaming = group is not null && signal.Group is not null && group != signal.Group && SignalFilter.GroupComparer.Equals(group, signal.Group);
+        if (group is not null && !renaming)
         {
-            var existing = await db.Signals.AsNoTracking().Where(s => s.Id != signal.Id && s.Group != null)
-                .Select(s => s.Group!).Distinct().ToListAsync(cancellationToken);
-            group = existing.Where(g => SignalFilter.GroupComparer.Equals(g, group)).Order(StringComparer.Ordinal).FirstOrDefault() ?? group;
+            var members = (await db.Signals.AsNoTracking().Where(s => s.Id != signal.Id && s.Group != null).ToListAsync(cancellationToken))
+                .Where(s => SignalFilter.GroupComparer.Equals(s.Group, group)).ToList();
+            group = SignalFilter.GroupName(members) ?? group;
         }
 
         signal.Title = title;

@@ -2,7 +2,8 @@ import { noSignals, type SelectedSignals, type Signal } from '@/lib/api'
 
 /**
  * The `?signals=` URL value as canonical text (`1,4`: unique positive ids, ascending), or undefined for none. A lone
- * id arrives as a number (see searchSerialization).
+ * id arrives as a number (see searchSerialization). Not capped: a view that combines them uses the first
+ * {@link maxSelectedSignals} and says so (the router rewrites the URL to this text, so the extra ones would vanish).
  */
 export function parseSignalsParam(value: unknown): string | undefined {
   if (typeof value !== 'string' && typeof value !== 'number') return undefined
@@ -25,19 +26,28 @@ export const toggleSignalId = (ids: number[], id: number) => (ids.includes(id) ?
 
 /**
  * What to send for the selected `ids`. Once the list is loaded, ids with no signal (deleted, or never valid) are left
- * out and the key carries each filter and group, so an edited signal reruns the search; until then the ids go as they are.
+ * out, or with `keepUnknown` kept (the server skips them), and the key carries each listed signal's filter and group,
+ * so an edited signal reruns the search; until then the ids go as they are.
  */
-export function selectSignals(ids: number[], list: Signal[] | undefined): SelectedSignals {
+export function selectSignals(ids: number[], list: Signal[] | undefined, { keepUnknown = false } = {}): SelectedSignals {
   if (ids.length === 0) return noSignals
   if (!list) return { ids, key: ids.join(',') }
-  const selected = list.filter((s) => ids.includes(s.id)).sort((a, b) => a.id - b.id)
-  return { ids: selected.map((s) => s.id), key: JSON.stringify(selected.map((s) => [s.id, groupKey(s.group) ?? null, s.filter])) }
+  const known = new Map(list.map((s) => [s.id, s]))
+  const sent = [...new Set(ids)].filter((id) => keepUnknown || known.has(id)).sort((a, b) => a - b)
+  const key = sent.map((id) => {
+    const signal = known.get(id)
+    return signal ? [id, groupKey(signal.group) ?? null, signal.filter] : [id]
+  })
+  return { ids: sent, key: JSON.stringify(key) }
 }
 
 /** A group as compared: trimmed and lower-cased (the server compares case-insensitively); undefined = none. */
 export const groupKey = (group: string | null | undefined): string | undefined => group?.trim().toLowerCase() || undefined
 
-/** Signals in one group (ORed when selected together); `name` is the spelling of its first signal. */
+/**
+ * Signals in one group (ORed when selected together). `name` is the spelling of its lowest-id signal, as on the server
+ * (`SignalFilter.GroupName`): saving re-spells a group alike, but a race can leave two spellings.
+ */
 export type SignalGroup = { key: string; name: string; signals: Signal[] }
 
 /**
@@ -46,17 +56,19 @@ export type SignalGroup = { key: string; name: string; signals: Signal[] }
  */
 export function arrangeSignals(signals: Signal[]): { ungrouped: Signal[]; groups: SignalGroup[] } {
   const ungrouped: Signal[] = []
-  const groups = new Map<string, SignalGroup>()
+  const groups = new Map<string, SignalGroup & { nameId: number }>()
   for (const signal of signals) {
     const key = groupKey(signal.group)
     if (key === undefined) ungrouped.push(signal)
     else {
-      const group = groups.get(key) ?? { key, name: signal.group!.trim(), signals: [] }
+      const group = groups.get(key) ?? { key, name: signal.group!.trim(), nameId: signal.id, signals: [] }
+      if (signal.id < group.nameId) Object.assign(group, { name: signal.group!.trim(), nameId: signal.id })
       group.signals.push(signal)
       groups.set(key, group)
     }
   }
-  return { ungrouped, groups: [...groups.values()].sort((a, b) => compareNames(a.name, b.name)) }
+  const sorted = [...groups.values()].sort((a, b) => compareNames(a.name, b.name))
+  return { ungrouped, groups: sorted.map(({ key, name, signals: members }) => ({ key, name, signals: members })) }
 }
 
 /** The distinct group names, sorted (for the signal form's suggestions). */

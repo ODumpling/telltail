@@ -3,6 +3,12 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data;
+using TellTail.Data.Audit;
+using TellTail.Data.Signals;
 using TellTail.Data.Users;
 using TellTail.Server;
 using static TellTail.Server.SignalEndpoints;
@@ -214,6 +220,118 @@ public sealed class SignalTests : IAsyncDisposable
         var also = (await editor.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray().Single().GetProperty("id").GetInt32();
         Assert.Equal(HttpStatusCode.OK, (await editor.PutAsJsonAsync($"/api/alerts/{also}", rule with { title = "Also", signalIds = Array.Empty<int>() }, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Deleting_a_signal_another_request_deleted_meanwhile_is_404()
+    {
+        var race = new BeforeSignalDelete();
+        await using var server = RacingServer(race);
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var signal = await CreateAsync(editor, "Errors", "@Level = 'Error'");
+
+        // Gone between the delete's checks and its save: the delete matches no row.
+        race.Run = db => db.Database.ExecuteSqlAsync($"DELETE FROM Signals WHERE Id = {signal.Id}", Ct);
+        var response = await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct);
+
+        Assert.Null(race.Run);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.DeleteAsync("/api/signals/999", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_rule_that_takes_up_a_signal_while_it_is_deleted_keeps_it_409()
+    {
+        var race = new BeforeSignalDelete();
+        await using var server = RacingServer(race);
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var signal = await CreateAsync(editor, "Errors", "@Level = 'Error'");
+        var created = await editor.PostAsJsonAsync(
+            "/api/alerts", new { title = "Late", query = "", @operator = ">", threshold = 3, window = "1m", interval = "1m", suppressFor = "0s" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var ruleId = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+
+        // The rule takes it up after the delete checked that no rule uses it: the foreign key refuses the delete.
+        race.Run = db => db.Database.ExecuteSqlAsync($"INSERT INTO AlertRuleSignals (RuleId, SignalId) VALUES ({ruleId}, {signal.Id})", Ct);
+        var refused = await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct);
+
+        Assert.Null(race.Run);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Equal(
+            "Alert rules still use this signal: Late. Remove it from them first.",
+            (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await editor.GetAsync($"/api/signals/{signal.Id}", Ct)).StatusCode);
+
+        await using var scope = server.Services.CreateAsyncScope();
+        var metadata = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        await metadata.Database.OpenConnectionAsync(Ct);
+        await using var pragma = metadata.Database.GetDbConnection().CreateCommand();
+        pragma.CommandText = "PRAGMA foreign_keys";
+        Assert.Equal(1L, await pragma.ExecuteScalarAsync(Ct));
+    }
+
+    [Fact]
+    public async Task Changing_only_the_case_of_a_signals_group_renames_the_group()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var api = await CreateAsync(editor, "Api", "@Service = 'api'", "service");
+        var web = await CreateAsync(editor, "Web", "@Service = 'web'", "SERVICE");
+        var db = await CreateAsync(editor, "Db", "@Service = 'db'", "service");
+        var errors = await CreateAsync(editor, "Errors", "@Level = 'Error'", "Level");
+        Assert.Equal("service", web.Group);
+
+        var renamed = await editor.PutAsJsonAsync($"/api/signals/{web.Id}", new { title = "Web", filter = "@Service = 'web'", group = "Service" }, Ct);
+        Assert.Equal("Service", (await renamed.Content.ReadFromJsonAsync<SignalDto>(Ct))!.Group);
+
+        async Task<Dictionary<int, string?>> Groups() =>
+            (await editor.GetFromJsonAsync<SignalDto[]>("/api/signals", Ct))!.ToDictionary(s => s.Id, s => s.Group);
+        var groups = await Groups();
+        Assert.Equal(["Service", "Service", "Service", "Level"], new[] { api.Id, web.Id, db.Id, errors.Id }.Select(id => groups[id]));
+
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var entries = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking().ToListAsync(Ct);
+            Assert.Contains(entries, e => e is
+            {
+                Action: AuditActions.SignalUpdate,
+                TargetName: "Web",
+                Details: "Changed group. Renamed group service → Service (3 signals)",
+            });
+        }
+
+        // Joining the group, or moving into it, in another case takes its spelling: that's no rename.
+        Assert.Equal("Service", (await CreateAsync(editor, "Cache", "@Service = 'cache'", "SERVICE")).Group);
+        var moved = await editor.PutAsJsonAsync($"/api/signals/{errors.Id}", new { title = "Errors", filter = "@Level = 'Error'", group = "service" }, Ct);
+        Assert.Equal("Service", (await moved.Content.ReadFromJsonAsync<SignalDto>(Ct))!.Group);
+        Assert.All((await Groups()).Values, g => Assert.Equal("Service", g));
+    }
+
+    /// <summary>A server whose metadata saves run <paramref name="race"/> first.</summary>
+    private static TellTailFactory RacingServer(BeforeSignalDelete race) =>
+        TellTailFactory.With(
+            new Dictionary<string, string>(),
+            services => services.ConfigureDbContext<SqliteMetadataDbContext>(options => options.AddInterceptors(race)));
+
+    /// <summary>
+    /// Runs <see cref="Run"/> once, on the deleting request's own connection and transaction, just before a save that
+    /// deletes a signal: another request's change landing between the delete's checks and its save.
+    /// </summary>
+    private sealed class BeforeSignalDelete : SaveChangesInterceptor
+    {
+        public Func<DbContext, Task>? Run { get; set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Run is { } run && eventData.Context is { } context
+                && context.ChangeTracker.Entries<Signal>().Any(e => e.State == EntityState.Deleted))
+            {
+                Run = null;
+                await run(context);
+            }
+
+            return result;
+        }
     }
 
     [Theory]

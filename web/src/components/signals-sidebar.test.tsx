@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import type { Role, Signal } from '@/lib/api'
-import { describeSignals, parseSignalsParam, selectSignals } from '@/lib/signals'
+import { arrangeSignals, describeSignals, parseSignalsParam, selectSignals } from '@/lib/signals'
 
 const signal = (id: number, title: string, filter: string, group: string | null = null): Signal => ({
   id,
@@ -299,6 +299,18 @@ describe('signal ids', () => {
     expect(parseSignalsParam('x,0,-3')).toBeUndefined()
     expect(parseSignalsParam('3,x')).toBe('3')
     expect(parseSignalsParam(undefined)).toBeUndefined()
+  })
+
+  it('keeps ids the list lacks if asked, keyed with the listed signals', () => {
+    const list = [signal(1, 'A', 'a = 1'), signal(2, 'B', 'b = 1', 'Level')]
+    expect(selectSignals([9, 2], list, { keepUnknown: true })).toEqual({ ids: [2, 9], key: '[[2,"level","b = 1"],[9]]' })
+    expect(selectSignals([9, 2], [signal(2, 'B', 'b = 2', 'Level')], { keepUnknown: true }).key).toBe('[[2,"level","b = 2"],[9]]')
+  })
+
+  it('names a group by the spelling of its lowest-id signal, as the server does', () => {
+    const list = [signal(5, 'Api', 'a', 'service'), signal(3, 'Web', 'w', 'Service'), signal(8, 'Db', 'd', 'SERVICE')]
+    expect(arrangeSignals(list).groups).toEqual([{ key: 'service', name: 'Service', signals: list }])
+    expect(describeSignals(list)).toBe('Service: Web or Api or Db')
   })
 
   it('keys the selection by each signal’s filter once the list is loaded', () => {

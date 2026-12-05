@@ -36,7 +36,7 @@ import {
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { aggregateExportOptions, saveAggregate } from '@/lib/export'
-import { formatSignalIds, selectSignals, signalIds } from '@/lib/signals'
+import { formatSignalIds, maxSelectedSignals, selectSignals, signalIds } from '@/lib/signals'
 import { rangePresets, type RangePreset, type TimeRange } from '@/lib/time-range'
 import { formatValue, toTimeSeries } from '@/lib/time-series'
 import type { DashboardSearch } from '@/routes/dashboards.$dashboardId'
@@ -117,14 +117,14 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
   const queryClient = useQueryClient()
   const range = useMemo(() => viewedRange(search, dashboard.timeRange), [search, dashboard.timeRange])
   const refreshMs = intervalMs(dashboard.refreshInterval)
-  // Signals in the URL narrow every panel (and the Events pages they open), combined as on Events. Panels wait for the
-  // list, so they run once; if it lacks an id (or fails), the ids go as they are (the server skips unknown ones).
+  // Signals in the URL (the first maxSelectedSignals) narrow every panel (and the Events pages they open), combined as
+  // on Events. Panels wait for the list, so they run once. Ids it lacks still go (the server skips unknown ones); the
+  // key carries the listed ones' filters and groups, so editing one reruns the panels.
   const { data: signalList, isPending: signalsPending } = useQuery(signalsQuery)
-  const selectedIds = useMemo(() => signalIds(search.signals), [search.signals])
-  const signals = useMemo(
-    () => selectSignals(selectedIds, signalList && selectedIds.every((id) => signalList.some((s) => s.id === id)) ? signalList : undefined),
-    [selectedIds, signalList],
-  )
+  const linkedIds = useMemo(() => signalIds(search.signals), [search.signals])
+  const selectedIds = useMemo(() => linkedIds.slice(0, maxSelectedSignals), [linkedIds])
+  const droppedSignals = linkedIds.length - selectedIds.length
+  const signals = useMemo(() => selectSignals(selectedIds, signalList, { keepUnknown: true }), [selectedIds, signalList])
   const signalsReady = selectedIds.length === 0 || !signalsPending
 
   const applyRange = (next: TimeRange) =>
@@ -163,6 +163,12 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
         </div>
       </div>
 
+      {droppedSignals > 0 && (
+        <p role="status" className="text-sm text-muted-foreground">
+          This link selects {selectedIds.length + droppedSignals} signals; only the first {maxSelectedSignals} narrow the panels.
+        </p>
+      )}
+
       {dashboard.panels.length === 0 ? (
         <p className="text-sm text-muted-foreground">No panels yet.{canEdit ? ' Choose Edit to add one.' : ''}</p>
       ) : (
@@ -173,7 +179,7 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
               panel={panel}
               range={range}
               signals={signals}
-              signalsParam={search.signals}
+              signalsParam={formatSignalIds(selectedIds)}
               ready={signalsReady}
               refreshMs={refreshMs}
             />

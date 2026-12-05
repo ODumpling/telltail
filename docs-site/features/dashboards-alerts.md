@@ -9,7 +9,7 @@ A dashboard is a grid of panels, each running one [aggregate query](/query/refer
 - **Auto-refresh**: off, `10s`, `30s`, `1m`, `5m`, `15m`, `30m` or `1h`.
 - Up to 50 panels per dashboard; panel queries up to 4000 characters.
 - **Download** on a panel saves its result as CSV or JSON ([formats](/query/#export)).
-- **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard.
+- **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so.
 - Click a panel's title, chart, table or value to open its query in Events over the same time range and with the same signals.
 - If someone else saves a dashboard while you edit it, your save is refused rather than overwriting theirs: cancel to see their version, then edit again.
 

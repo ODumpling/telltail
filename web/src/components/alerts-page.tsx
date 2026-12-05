@@ -413,6 +413,10 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
   const { data: signals, isError: signalsFailed } = useQuery(signalsQuery)
   const toggleChannel = (channelId: number, on: boolean) =>
     setForm((f) => ({ ...f, channelIds: on ? [...f.channelIds, channelId] : f.channelIds.filter((c) => c !== channelId) }))
+  // Chosen signals the list no longer has (deleted meanwhile; they can't be checked or unchecked). Never dropped
+  // silently (the rule would save broader than chosen): the user removes them first, and the server refuses them too.
+  const missingSignals = signals ? form.signalIds.filter((s) => !signals.some((known) => known.id === s)) : []
+  const removeMissingSignals = () => setForm((f) => ({ ...f, signalIds: f.signalIds.filter((s) => !missingSignals.includes(s)) }))
 
   const save = useMutation({
     mutationFn: (input: AlertRuleInput) => (rule ? updateAlert(rule.id, input) : createAlert(input)),
@@ -423,7 +427,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
     onError: (error) => {
       const next = errorsFrom(error, 'Couldn’t save the rule. Try again.')
       setErrors(next)
-      // A chosen signal was deleted meanwhile: reload the list, so it drops out of the picker (and the next save).
+      // A chosen signal was deleted meanwhile: reload the list, so the form shows which chosen ones are gone.
       if (next.signalIds) void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
     },
   })
@@ -431,6 +435,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
   function submit(event: FormEvent) {
     event.preventDefault()
     const next = validate(form)
+    if (missingSignals.length > 0) next.signalIds = 'Remove the chosen signals that no longer exist, or the rule would match more than chosen.'
     setErrors(next)
     if (Object.keys(next).length > 0) return
     save.mutate({
@@ -443,8 +448,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       suppressFor: form.suppressFor.trim(),
       muted: form.muted,
       channelIds: form.channelIds,
-      // Only signals the picker still lists (a rule's own can't be deleted while it uses them).
-      signalIds: signals ? form.signalIds.filter((s) => signals.some((known) => known.id === s) || rule?.signalIds.includes(s)) : form.signalIds,
+      signalIds: form.signalIds,
     })
   }
 
@@ -574,6 +578,16 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
 
       <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('signalIds', true)}>
         <legend className="mb-2 text-sm font-medium">Signals</legend>
+        {missingSignals.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+            <span>
+              {missingSignals.length === 1 ? '1 chosen signal no longer exists.' : `${missingSignals.length} chosen signals no longer exist.`}
+            </span>
+            <Button type="button" variant="outline" size="sm" onClick={removeMissingSignals}>
+              Remove {missingSignals.length === 1 ? 'it' : 'them'}
+            </Button>
+          </div>
+        )}
         {signalsFailed && form.signalIds.length === 0 ? (
           <p className="text-sm text-muted-foreground">Couldn’t load signals.</p>
         ) : signals === undefined ? (

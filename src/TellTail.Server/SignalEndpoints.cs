@@ -51,7 +51,7 @@ public static class SignalEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var (before, signal, errors) = await signals.UpdateAsync(id, request, cancellationToken);
+        var (before, signal, errors, renamed) = await signals.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
@@ -62,12 +62,21 @@ public static class SignalEndpoints
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.SignalUpdate, Target(signal), Changes(before, signal), cancellationToken: cancellationToken);
+        var details = Changes(before, signal);
+        if (renamed is not null)
+        {
+            details += $". Renamed group {renamed.From} → {renamed.To} ({renamed.Count} signals)";
+        }
+
+        await audit.RecordAsync(AuditActions.SignalUpdate, Target(signal), details, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(signal));
     }
 
-    /// <summary>409 with the alert rules that use it if any do: deleting it would silently broaden them.</summary>
+    /// <summary>
+    /// 409 with the alert rules that use it if any do: deleting it would silently broaden them. 404 if it doesn't exist,
+    /// also when another request deleted it meanwhile.
+    /// </summary>
     private static async Task<IResult> Delete(int id, SignalService signals, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
@@ -80,10 +89,9 @@ public static class SignalEndpoints
 
         if (!result.Deleted)
         {
-            var usedBy = result.UsedBy.Count > 0 ? $": {string.Join(", ", result.UsedBy)}" : "";
             return TypedResults.Problem(
                 statusCode: StatusCodes.Status409Conflict,
-                title: $"Alert rules still use this signal{usedBy}. Remove it from them first.");
+                title: $"Alert rules still use this signal: {string.Join(", ", result.UsedBy)}. Remove it from them first.");
         }
 
         await audit.RecordAsync(AuditActions.SignalDelete, Target(signal), cancellationToken: cancellationToken);

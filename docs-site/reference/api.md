@@ -115,8 +115,8 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | --- | --- | --- | --- |
 | `GET` | `/api/signals` | Viewer | List signals |
 | `GET` | `/api/signals/{id}` | Viewer | One signal |
-| `POST` | `/api/signals` | Editor | `{ title, filter, group? }`: `group` (at most 100 characters; empty or missing = none) is trimmed, and takes the spelling of an existing group that differs only by case |
-| `PUT` | `/api/signals/{id}` | Editor | `{ title, filter, group? }` (a missing `group` clears it) |
+| `POST` | `/api/signals` | Editor | `{ title, filter, group? }`: `group` (at most 100 characters; empty or missing = none) is trimmed, and takes the spelling of an existing group that differs only by case (the spelling of its lowest-id signal) |
+| `PUT` | `/api/signals/{id}` | Editor | `{ title, filter, group? }`: omitting `group` (or sending it empty) ungroups the signal. Changing only the case of its own group renames the group: every signal in it takes the new spelling |
 | `DELETE` | `/api/signals/{id}` | Editor | Delete (`409` naming the alert rules that use it) |
 
 Signals are returned as `{ id, title, filter, group, createdAt, updatedAt }`. Wherever `signals` ids are taken (events search and export, `/api/query`, live tail, alert rules), selected signals in the same group (compared ignoring case) are ORed, the groups and each ungrouped signal are ANDed, and the request's own filter or `where` is ANDed on the end. At most 50 ids; unknown ids are ignored.
@@ -174,7 +174,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `GET` | `/api/alerts/{id}` | Viewer | One rule |
 | `GET` | `/api/alerts/{id}/history` | Viewer | The rule's newest history entries |
 | `POST` | `/api/alerts` | Editor | `{ title, query, operator, threshold, window, interval, suppressFor, muted?, channelIds?, signalIds? }`: `signalIds` (at most 50) narrow the query as in [Signals](#signals); unknown ids are a `400` (`409` if a chosen channel or signal is deleted, or the rule or its channels change, while saving). Rules are returned with `channelIds` and `signalIds` |
-| `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body; same `409`) |
+| `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body; same `409`): omitting `channelIds` or `signalIds` clears them |
 | `PUT` | `/api/alerts/{id}/muted` | Editor | `{ muted }` |
 | `DELETE` | `/api/alerts/{id}` | Editor | Delete |
 | `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |

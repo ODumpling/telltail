@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import { setEditorText } from '@/test/editor'
 import type { AggregateResult, Dashboard, Role, Signal } from '@/lib/api'
+import { maxSelectedSignals } from '@/lib/signals'
 
 // uPlot draws on a canvas jsdom doesn't have; count the charts instead.
 const plots = vi.hoisted(() => [] as unknown[])
@@ -223,7 +224,7 @@ describe('Dashboard', () => {
 
     await actor.click(await screen.findByRole('button', { name: 'Level: Warnings' }))
     const picker = await screen.findByRole('group', { name: 'Signals' })
-    expect(within(picker).getByRole('region', { name: 'Level' })).toBeInTheDocument()
+    expect(within(picker).getByRole('group', { name: 'Level' })).toBeInTheDocument()
     await actor.click(within(picker).getByRole('checkbox', { name: 'Errors' }))
     await actor.click(within(picker).getByRole('checkbox', { name: 'Api' }))
 
@@ -240,6 +241,39 @@ describe('Dashboard', () => {
     await actor.click(screen.getByRole('link', { name: 'By service' }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toMatchObject({ filter: 'select count(*) group by @Service', range: '24h', signals: '1,2,4' })
+  })
+
+  it('sends selected ids the list lacks, and reruns the panels when a listed one changes', async () => {
+    const stamp = '2026-12-03T10:00:00Z'
+    let signals: Signal[] = [{ id: 1, title: 'Errors', filter: "@Level = 'Error'", group: null, createdAt: stamp, updatedAt: stamp }]
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels: dashboard().panels.slice(1, 2) })),
+      'GET /api/signals': () => Response.json(signals),
+    })
+
+    const { queryClient } = renderApp('/dashboards/7?signals=1,99')
+    await screen.findByRole('table', { name: 'By service' })
+    await waitFor(() => expect(queryBodies(fetchMock).map((b) => b.signals?.join())).toEqual(['1,99']))
+
+    signals = [{ ...signals[0], filter: "@Level = 'Fatal'" }]
+    await queryClient.invalidateQueries({ queryKey: ['signals'] })
+    await waitFor(() => expect(queryBodies(fetchMock).map((b) => b.signals?.join())).toEqual(['1,99', '1,99']))
+  })
+
+  it(`uses the first ${maxSelectedSignals} signals of a link that selects more, and says so`, async () => {
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels: dashboard().panels.slice(1, 2) })),
+      'GET /api/signals': () => Response.json([]),
+    })
+    const ids = Array.from({ length: 55 }, (_, i) => i + 1)
+
+    renderApp(`/dashboards/7?signals=${[...ids].reverse().join(',')}`)
+    await screen.findByRole('table', { name: 'By service' })
+
+    expect(screen.getByRole('status')).toHaveTextContent('This link selects 55 signals; only the first 50 narrow the panels.')
+    await waitFor(() => expect(queryBodies(fetchMock).map((b) => b.signals)).toEqual([ids.slice(0, 50)]))
+    // Its Events link carries the ones used.
+    expect(screen.getByRole('link', { name: 'By service' })).toHaveAttribute('href', expect.stringContaining(`signals=${encodeURIComponent(ids.slice(0, 50).join(','))}`))
   })
 
   it('changes the shared time range in the URL and reruns every panel', async () => {

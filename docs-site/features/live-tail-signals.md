@@ -34,7 +34,7 @@ A signal can belong to a **group**, such as "Level" or "Service". Selected signa
 
 So selecting **Error** and **Warning** (group "Level") and **api** (group "Service") shows events at either level from the api service. Without groups every selected signal is ANDed, as before.
 
-The sidebar lists ungrouped signals first, then each group under its heading, and a line under the title says how the selection combines (`Level: Error or Warning · Service: api`). Group names are compared ignoring case; a new group that differs from an existing one only by case takes the existing spelling. A group name has at most 100 characters; leave it empty for none. The URL holds only ids (`?signals=1,4`): each signal's group comes from the signal, so moving a signal to another group changes what every link and alert that selects it matches.
+The sidebar lists ungrouped signals first, then each group under its heading, and a line under the title says how the selection combines (`Level: Error or Warning · Service: api`). Group names are compared ignoring case: a signal put in a group that differs from an existing one only by case takes the existing spelling, while changing only the case of a signal's own group renames the group for all its signals. If two spellings ever exist (two saves at once), the group is named by its oldest signal (lowest id). A group name has at most 100 characters; leave it empty for none. The URL holds only ids (`?signals=1,4`): each signal's group comes from the signal, so moving a signal to another group changes what every link and alert that selects it matches.
 
 A signal that an alert rule uses can't be deleted (the rule would silently match more): remove it from those rules first. Editing it is allowed and changes those rules.
 

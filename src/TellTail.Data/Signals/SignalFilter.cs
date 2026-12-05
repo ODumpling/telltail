@@ -14,8 +14,15 @@ public static class SignalFilter
     public static readonly StringComparer GroupComparer = StringComparer.OrdinalIgnoreCase;
 
     /// <summary>
+    /// A group's name, wherever its signals' spellings could differ (saving re-spells them alike, but a race can leave
+    /// two): the spelling of its lowest-id signal. Null if none has a group. The web app's <c>arrangeSignals</c> agrees.
+    /// </summary>
+    public static string? GroupName(IEnumerable<Signal> members) =>
+        members.Where(s => s.Group is not null).MinBy(s => s.Id)?.Group;
+
+    /// <summary>
     /// The signals in combine order: ungrouped ones first (by id), then each group (by name, its signals by id). A
-    /// group's name is the spelling of its lowest-id signal. Duplicates (by id) are dropped.
+    /// group's name is <see cref="GroupName"/>. Duplicates (by id) are dropped.
     /// </summary>
     public static IReadOnlyList<(string? Group, IReadOnlyList<Signal> Signals)> Arrange(IEnumerable<Signal> signals)
     {
@@ -23,7 +30,7 @@ public static class SignalFilter
         var ungrouped = unique.Where(s => s.Group is null).Select(s => ((string?)null, (IReadOnlyList<Signal>)[s]));
         var grouped = unique.Where(s => s.Group is not null)
             .GroupBy(s => s.Group!, GroupComparer)
-            .Select(g => (Group: (string?)g.First().Group, Signals: (IReadOnlyList<Signal>)[.. g]))
+            .Select(g => (Group: GroupName(g), Signals: (IReadOnlyList<Signal>)[.. g]))
             .OrderBy(g => g.Group, GroupComparer).ThenBy(g => g.Group, StringComparer.Ordinal);
         return [.. ungrouped, .. grouped];
     }

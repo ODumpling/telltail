@@ -111,7 +111,11 @@ export function SignalsSidebar({
         )
       )}
       {combination && (
-        <p className="text-xs break-words text-muted-foreground" title="Checked signals in one group: any of them; the groups: all of them">
+        <p
+          aria-live="polite"
+          className="text-xs break-words text-muted-foreground"
+          title="Checked signals in one group: any of them; the groups: all of them"
+        >
           <span className="sr-only">Selected signals: </span>
           {combination}
         </p>

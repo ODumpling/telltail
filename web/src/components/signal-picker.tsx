@@ -1,4 +1,3 @@
-import { useId } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Filter } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -22,7 +21,6 @@ export function SignalChecklist({
   onChange: (ids: number[]) => void
   label: string
 }) {
-  const id = useId()
   const { ungrouped, groups } = arrangeSignals(signals)
   const full = selected.length >= maxSelectedSignals
   const box = (signal: Signal) => {
@@ -46,13 +44,11 @@ export function SignalChecklist({
   return (
     <div role="group" aria-label={label} className="flex flex-col gap-2">
       {ungrouped.length > 0 && <ul className="flex flex-col gap-1">{ungrouped.map(box)}</ul>}
-      {groups.map((group, i) => (
-        <section key={group.key} aria-labelledby={`${id}-group-${i}`} className="flex flex-col gap-1">
-          <h4 id={`${id}-group-${i}`} className="text-xs font-medium text-muted-foreground">
-            {group.name}
-          </h4>
+      {groups.map((group) => (
+        <fieldset key={group.key} className="flex min-w-0 flex-col gap-1">
+          <legend className="mb-1 text-xs font-medium text-muted-foreground">{group.name}</legend>
           <ul className="flex flex-col gap-1">{group.signals.map(box)}</ul>
-        </section>
+        </fieldset>
       ))}
       {full && (
         <p className="text-xs text-muted-foreground">{maxSelectedSignals} signals selected, the most that combine. Clear one to choose another.</p>
