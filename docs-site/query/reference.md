@@ -187,7 +187,7 @@ RequestPath matches '^/api/v\d+/orders/'
 
 Text operators work on text built-ins and string attributes; non-text built-ins (`@Timestamp`, `@EventType`, `@Id`, `@Duration`) are an error, and a non-string attribute value never matches.
 
-`ci_contains` lower-cases both sides one character at a time (`ß` stays `ß`; `İ` becomes `i`) with the store's Unicode data, which live tail uses too: a letter cased only in a newer Unicode version than the store knows (such as Garay on the embedded store) matches only itself. On ClickHouse, the data comes with the server version.
+`ci_contains` lower-cases both sides one character at a time (`ß` stays `ß`; `İ` becomes `i`) with the store's Unicode data, which live tail uses too: a letter cased only in a newer Unicode version than the store knows (such as Garay on the embedded store) matches only itself. On ClickHouse, the data comes with the server version; live tail reads it the first time it needs it, so restart TellTail after upgrading ClickHouse, and keep every server behind one connection string on the same version.
 
 ### Regular expressions
 

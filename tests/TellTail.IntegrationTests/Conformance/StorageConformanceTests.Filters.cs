@@ -18,7 +18,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
 
         Assert.Equal(expected, Labels(stored));
-        Assert.Equal(expected, Labels(LiveEvents.Where(EventPredicate.Compile(parsed, data.Query.CaseMapping))));
+        Assert.Equal(expected, Labels(LiveEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
     /// <summary>
@@ -34,7 +34,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
 
-        Assert.Equal(CasedLabels(CasedEvents.Where(EventPredicate.Compile(parsed, data.Query.CaseMapping))), CasedLabels(stored));
+        Assert.Equal(CasedLabels(CasedEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))), CasedLabels(stored));
     }
 
     [Fact]
@@ -59,7 +59,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
 
         Assert.Equal(expected, RegexLabels(stored));
-        Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed, data.Query.CaseMapping))));
+        Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
     /// <summary>
@@ -76,7 +76,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
 
-        Assert.Equal(Labels(LiveEvents.Where(EventPredicate.Compile(parsed, data.Query.CaseMapping))), Labels(stored));
+        Assert.Equal(Labels(LiveEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))), Labels(stored));
     }
 
     public static TheoryData<string> ExtremeExpressions()

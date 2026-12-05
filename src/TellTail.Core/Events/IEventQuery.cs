@@ -20,9 +20,9 @@ public interface IEventQuery
 
     /// <summary>
     /// How this store lower-cases text for <c>ci_contains</c>, so live tail (<see cref="EventPredicate"/>) matches what
-    /// it matches.
+    /// it matches. The embedded store's unless the store says otherwise.
     /// </summary>
-    CaseMapping CaseMapping => CaseMapping.Embedded;
+    Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => Task.FromResult(CaseMapping.Embedded);
 }
 
 /// <summary>Parameters for <see cref="IEventQuery.AggregateAsync"/>.</summary>

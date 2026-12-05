@@ -398,8 +398,23 @@ public sealed class TailHub(
             predicate = error is null ? combined : throw new HubException(error);
         }
 
+        if (predicate is null)
+        {
+            return null;
+        }
+
         // ci_contains lower-cases as the store does, so live tail matches what a search matches.
-        return predicate is null ? null : EventPredicate.Compile(predicate, events.CaseMapping);
+        CaseMapping caseMapping;
+        try
+        {
+            caseMapping = await events.CaseMappingAsync(cancellationToken);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new HubException(ex.Message);
+        }
+
+        return EventPredicate.Compile(predicate, caseMapping);
     }
 
     private async Task<bool> IsStillViewerAsync(ClaimsPrincipal? user)

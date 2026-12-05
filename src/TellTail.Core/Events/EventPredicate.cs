@@ -11,7 +11,7 @@ namespace TellTail.Core.Events;
 /// <remarks>
 /// What the store does, and so this does: timestamps compare at microsecond precision; text orders by code point
 /// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time with the store's own
-/// mapping (<see cref="IEventQuery.CaseMapping"/>: simple case mapping, U+0130 to <c>i</c>); <c>matches</c> runs <see cref="TqlRegex"/>'s
+/// mapping (<see cref="IEventQuery.CaseMappingAsync"/>: simple case mapping, U+0130 to <c>i</c>); <c>matches</c> runs <see cref="TqlRegex"/>'s
 /// .NET translation of the RE2 pattern (time-limited per value, see <see cref="TqlRegex.Matcher"/>); attribute paths
 /// follow JSON Pointer rules (the first of duplicate keys; array elements by a canonical index); numbers compare as
 /// doubles, so a JSON number too large for one is ±infinity.
@@ -24,7 +24,7 @@ public sealed class EventPredicate
 
     /// <summary>
     /// Builds the test once; it is then cheap to run per event and safe to share across threads.
-    /// <paramref name="caseMapping"/> is the store's (<see cref="IEventQuery.CaseMapping"/>; the embedded store's when
+    /// <paramref name="caseMapping"/> is the store's (<see cref="IEventQuery.CaseMappingAsync"/>; the embedded store's when
     /// null).
     /// </summary>
     public static Func<LogEvent, bool> Compile(Predicate filter, CaseMapping? caseMapping = null)

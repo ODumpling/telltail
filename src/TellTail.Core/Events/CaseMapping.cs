@@ -42,13 +42,41 @@ public sealed partial class CaseMapping
                 width = 2;
             }
 
-            if (Lower(code) is { } lower)
+            // One code point (ASCII, the embedded table) or text (a store's mapping), without allocating for the former.
+            var lower = code;
+            string? mapped = null;
+            if (code < 0x80)
             {
-                (lowered ??= new StringBuilder(text.Length).Append(text, 0, i)).Append(lower);
+                lower = code is >= 'A' and <= 'Z' ? code + 32 : code;
+            }
+            else if (_lower is null)
+            {
+                lower = TableLower(code);
             }
             else
             {
+                mapped = _lower.GetValueOrDefault(code);
+            }
+
+            if (lower == code && mapped is null)
+            {
                 lowered?.Append(text, i, width);
+            }
+            else
+            {
+                lowered ??= new StringBuilder(text.Length).Append(text, 0, i);
+                if (mapped is not null)
+                {
+                    lowered.Append(mapped);
+                }
+                else if (lower <= char.MaxValue)
+                {
+                    lowered.Append((char)lower);
+                }
+                else
+                {
+                    lowered.Append(char.ConvertFromUtf32(lower));
+                }
             }
 
             i += width - 1;
@@ -56,25 +84,6 @@ public sealed partial class CaseMapping
 
         return lowered?.ToString() ?? text;
     }
-
-    // The lower-case form of one code point, or null when it has none.
-    private string? Lower(int code)
-    {
-        if (code < 0x80)
-        {
-            return code is >= 'A' and <= 'Z' ? Ascii[code - 'A'] : null;
-        }
-
-        if (_lower is not null)
-        {
-            return _lower.GetValueOrDefault(code);
-        }
-
-        var lower = TableLower(code);
-        return lower == code ? null : char.ConvertFromUtf32(lower);
-    }
-
-    private static readonly string[] Ascii = [.. Enumerable.Range('a', 26).Select(c => ((char)c).ToString())];
 
     // The embedded table's lower-case form of one code point (U+0080 and up; itself if it has none).
     private static int TableLower(int code)
