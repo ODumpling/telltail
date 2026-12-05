@@ -48,7 +48,7 @@ See [Sending data](/ingest/).
 | `GET` | `/api/events/export` | Read | Download a search: `format` (`csv`, `json`, `clef`), `filter`, `from`, `to`, `signals`, `limit` (default and max `Query:MaxRows`); streamed newest first ([formats](/query/#export)) |
 | `GET` | `/api/events/{id}` | Read | One event by UUID: the [pinned](/features/pinned-events) copy if pinned, else the stored event (`404` if neither) |
 | `GET` | `/api/events/{id}/context` | Read | [Surrounding events](/query/#surrounding-events): `limit` per side (default 25, max 1000), `same` (`service`, `resource`, `trace`), `direction` (`both`, `older`, `newer`), `after` (cursor, with `older` or `newer`); each side within a day of the event → `{ event, older, newer, from, to }` (`from`/`to`: that window) |
-| `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default the query's own `limit`, else 1000; max 10000) → `{ columns, rows, truncated }` |
+| `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default the query's own `limit`, else 1000; max 10000; `signals` narrow the `where` as in [Signals](#signals)) → `{ columns, rows, truncated }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
 | `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |
 | `GET` | `/api/traces/{traceId}` | Read | One trace's spans → `{ traceId, spans, truncated }` |
@@ -115,9 +115,11 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | --- | --- | --- | --- |
 | `GET` | `/api/signals` | Viewer | List signals |
 | `GET` | `/api/signals/{id}` | Viewer | One signal |
-| `POST` | `/api/signals` | Editor | `{ title, filter }` |
-| `PUT` | `/api/signals/{id}` | Editor | `{ title, filter }` |
-| `DELETE` | `/api/signals/{id}` | Editor | Delete |
+| `POST` | `/api/signals` | Editor | `{ title, filter, group? }`: `group` (at most 100 characters; empty or missing = none) is trimmed, and takes the spelling of an existing group that differs only by case (the spelling of its lowest-id signal) |
+| `PUT` | `/api/signals/{id}` | Editor | `{ title, filter, group? }`: omitting `group` (or sending it empty) ungroups the signal. Changing only the case of its own group renames the group: every signal in it takes the new spelling |
+| `DELETE` | `/api/signals/{id}` | Editor | Delete (`409` naming the alert rules that use it) |
+
+Signals are returned as `{ id, title, filter, group, createdAt, updatedAt }`. Wherever `signals` ids are taken (events search and export, `/api/query`, live tail, alert rules), selected signals in the same group (compared ignoring case) are ORed, the groups and each ungrouped signal are ANDed, and the request's own filter or `where` is ANDed on the end. At most 50 ids; unknown ids are ignored.
 
 ## Workspaces
 
@@ -171,8 +173,8 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `GET` | `/api/alerts` | Viewer | Rules with their state |
 | `GET` | `/api/alerts/{id}` | Viewer | One rule |
 | `GET` | `/api/alerts/{id}/history` | Viewer | The rule's newest history entries |
-| `POST` | `/api/alerts` | Editor | `{ title, query, operator, threshold, window, interval, suppressFor, muted?, channelIds? }` (`409` if a chosen channel is deleted, or the rule or its channels change, while saving) |
-| `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body; same `409`) |
+| `POST` | `/api/alerts` | Editor | `{ title, query, operator, threshold, window, interval, suppressFor, muted?, channelIds?, signalIds? }`: `signalIds` (at most 50) narrow the query as in [Signals](#signals); unknown ids are a `400` (`409` if a chosen channel or signal is deleted, or the rule or its channels change, while saving). Rules are returned with `channelIds` and `signalIds` |
+| `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body; same `409`): omitting `channelIds` or `signalIds` clears them |
 | `PUT` | `/api/alerts/{id}/muted` | Editor | `{ muted }` |
 | `DELETE` | `/api/alerts/{id}` | Editor | Delete |
 | `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |

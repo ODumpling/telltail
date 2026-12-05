@@ -3,12 +3,13 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import type { Role, Signal } from '@/lib/api'
-import { parseSignalsParam, selectSignals } from '@/lib/signals'
+import { arrangeSignals, describeSignals, parseSignalsParam, selectSignals } from '@/lib/signals'
 
-const signal = (id: number, title: string, filter: string): Signal => ({
+const signal = (id: number, title: string, filter: string, group: string | null = null): Signal => ({
   id,
   title,
   filter,
+  group,
   createdAt: '2026-12-03T10:00:00Z',
   updatedAt: '2026-12-03T10:00:00Z',
 })
@@ -159,7 +160,7 @@ describe('Signals sidebar', () => {
     await user.click(within(form).getByRole('button', { name: 'Save' }))
     await screen.findByRole('checkbox', { name: 'Errors' })
     const post = fetchMock.mock.calls.find(([input, init]) => String(input) === '/api/signals' && init?.method === 'POST')!
-    expect(JSON.parse(String(post[1]!.body))).toEqual({ title: 'Errors', filter: "@Level = 'Error'" })
+    expect(JSON.parse(String(post[1]!.body))).toEqual({ title: 'Errors', filter: "@Level = 'Error'", group: null })
 
     await user.click(screen.getByRole('button', { name: 'Edit Errors' }))
     const edit = screen.getByRole('form', { name: 'Edit Errors' })
@@ -195,6 +196,102 @@ describe('Signals sidebar', () => {
   })
 })
 
+/** The sidebar's status line saying how the selected signals combine. */
+const combination = (text: string) => (_: string, element: Element | null) =>
+  element?.tagName === 'P' && element.textContent === `Selected signals: ${text}`
+
+describe('Signal groups', () => {
+  const grouped = [
+    signal(1, 'Errors', "@Level = 'Error'", 'Level'),
+    signal(2, 'Warnings', "@Level = 'Warning'", 'level'),
+    signal(4, 'Api', "@Service = 'api'", 'Service'),
+    signal(5, 'Keep', "'keep'"),
+  ]
+
+  it('lists ungrouped signals first, then each group under its heading', async () => {
+    stubApi({ signals: grouped })
+    renderApp('/events')
+
+    const sidebar = await screen.findByRole('complementary', { name: 'Signals' })
+    await within(sidebar).findByRole('checkbox', { name: 'Keep' })
+    expect(within(sidebar).getAllByRole('checkbox').map((box) => box.closest('label')!.textContent)).toEqual(['Keep', 'Errors', 'Warnings', 'Api'])
+    // "Level" and "level" are one group.
+    const level = within(sidebar).getByRole('region', { name: 'Level' })
+    expect(within(level).getAllByRole('checkbox').map((box) => box.closest('label')!.textContent)).toEqual(['Errors', 'Warnings'])
+    expect(within(sidebar).getByRole('region', { name: 'Service' })).toBeInTheDocument()
+  })
+
+  it('says how the checked signals combine and keeps them in the URL', async () => {
+    const fetchMock = stubApi({ signals: grouped })
+    const user = userEvent.setup()
+    const { router } = renderApp('/events?signals=2')
+
+    const sidebar = await screen.findByRole('complementary', { name: 'Signals' })
+    // A group is named as its first signal spells it (the server keeps one spelling per group).
+    expect(await within(sidebar).findByText(combination('level: Warnings'))).toBeInTheDocument()
+    await user.click(within(sidebar).getByRole('checkbox', { name: 'Errors' }))
+    await user.click(within(sidebar).getByRole('checkbox', { name: 'Api' }))
+    await user.click(within(sidebar).getByRole('checkbox', { name: 'Keep' }))
+
+    expect(await within(sidebar).findByText(combination('Keep · Level: Errors or Warnings · Service: Api'))).toBeInTheDocument()
+    await waitFor(() => expect(router.state.location.href).toBe('/events?signals=1%2C2%2C4%2C5'))
+    await waitFor(() => expect(eventRequests(fetchMock).at(-1)).toBe('/api/events?limit=500&signals=1%2C2%2C4%2C5'))
+
+    // Back from the URL: the same selection and description.
+    await act(() => router.navigate({ to: '/events', search: { signals: '1,4' } }))
+    expect(await within(sidebar).findByText(combination('Level: Errors · Service: Api'))).toBeInTheDocument()
+    expect(within(sidebar).getByRole('checkbox', { name: 'Warnings' })).not.toBeChecked()
+  })
+
+  it('lets Editors put a signal in a group, suggesting the existing ones', async () => {
+    const fetchMock = stubApi({ role: 'Editor', signals: grouped })
+    const user = userEvent.setup()
+    renderApp(`/events?filter=${encodeURIComponent("@Level = 'Fatal'")}`)
+
+    await user.click(await screen.findByRole('button', { name: 'New signal' }))
+    const form = screen.getByRole('form', { name: 'New signal' })
+    const group = within(form).getByLabelText('Group')
+    const suggestions = document.getElementById(group.getAttribute('list')!)!
+    expect([...suggestions.querySelectorAll('option')].map((o) => o.value)).toEqual(['Level', 'Service'])
+    await user.type(within(form).getByLabelText('Title'), 'Fatal')
+    await user.type(group, ' Level ')
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+
+    await screen.findByRole('checkbox', { name: 'Fatal' })
+    const post = fetchMock.mock.calls.find(([input, init]) => String(input) === '/api/signals' && init?.method === 'POST')!
+    expect(JSON.parse(String(post[1]!.body))).toEqual({ title: 'Fatal', filter: "@Level = 'Fatal'", group: 'Level' })
+    expect(within(screen.getByRole('region', { name: 'Level' })).getByRole('checkbox', { name: 'Fatal' })).toBeInTheDocument()
+
+    // Editing keeps the group unless changed; clearing it ungroups the signal.
+    await user.click(screen.getByRole('button', { name: 'Edit Errors' }))
+    const edit = screen.getByRole('form', { name: 'Edit Errors' })
+    expect(within(edit).getByLabelText('Group')).toHaveValue('Level')
+    await user.clear(within(edit).getByLabelText('Group'))
+    await user.click(within(edit).getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      const put = fetchMock.mock.calls.find(([input, init]) => String(input) === '/api/signals/1' && init?.method === 'PUT')!
+      expect(JSON.parse(String(put[1]!.body))).toEqual({ title: 'Errors', filter: "@Level = 'Error'", group: null })
+    })
+  })
+
+  it('shows why a signal an alert rule uses can’t be deleted', async () => {
+    const fetchMock = stubApi({ role: 'Editor', signals: grouped })
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input) === '/api/signals/1' && init?.method === 'DELETE'
+        ? Response.json({ title: 'Alert rules still use this signal: Error spike. Remove it from them first.', status: 409 }, { status: 409 })
+        : base(input, init),
+    )
+    const user = userEvent.setup()
+    renderApp('/events')
+
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    await user.click(await screen.findByRole('button', { name: 'Delete Errors' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Alert rules still use this signal: Error spike. Remove it from them first.')
+    expect(screen.getByRole('checkbox', { name: 'Errors' })).toBeInTheDocument()
+  })
+})
+
 describe('signal ids', () => {
   it('normalizes the URL value', () => {
     expect(parseSignalsParam('4,1,4, 2')).toBe('1,2,4')
@@ -204,10 +301,37 @@ describe('signal ids', () => {
     expect(parseSignalsParam(undefined)).toBeUndefined()
   })
 
+  it('keeps ids the list lacks if asked, keyed with the listed signals', () => {
+    const list = [signal(1, 'A', 'a = 1'), signal(2, 'B', 'b = 1', 'Level')]
+    expect(selectSignals([9, 2], list, { keepUnknown: true })).toEqual({ ids: [2, 9], key: '[[2,"level","b = 1"],[9]]' })
+    expect(selectSignals([9, 2], [signal(2, 'B', 'b = 2', 'Level')], { keepUnknown: true }).key).toBe('[[2,"level","b = 2"],[9]]')
+  })
+
+  it('names a group by the spelling of its lowest-id signal, as the server does', () => {
+    const list = [signal(5, 'Api', 'a', 'service'), signal(3, 'Web', 'w', 'Service'), signal(8, 'Db', 'd', 'SERVICE')]
+    expect(arrangeSignals(list).groups).toEqual([{ key: 'service', name: 'Service', signals: list }])
+    expect(describeSignals(list)).toBe('Service: Web or Api or Db')
+  })
+
   it('keys the selection by each signal’s filter once the list is loaded', () => {
     const list = [signal(1, 'A', 'a = 1'), signal(2, 'B', 'b = 1')]
     expect(selectSignals([2, 9], undefined)).toEqual({ ids: [2, 9], key: '2,9' })
-    expect(selectSignals([2, 9], list)).toEqual({ ids: [2], key: '[[2,"b = 1"]]' })
+    expect(selectSignals([2, 9], list)).toEqual({ ids: [2], key: '[[2,null,"b = 1"]]' })
+    // A signal moved to another group changes the key too (its combination changed).
+    expect(selectSignals([2], [signal(2, 'B', 'b = 1', 'Level')]).key).toBe('[[2,"level","b = 1"]]')
     expect(selectSignals([], list).ids).toEqual([])
+  })
+
+  it('describes a selection as the server combines it', () => {
+    expect(describeSignals([])).toBeUndefined()
+    expect(
+      describeSignals([
+        signal(9, 'Web', 'w', 'service'),
+        signal(3, 'Slow', 's'),
+        signal(2, 'Api', 'a', 'Service'),
+        signal(5, 'Errors', 'e', 'Level'),
+        signal(1, 'Mine', 'm'),
+      ]),
+    ).toBe('Mine · Slow · Level: Errors · Service: Api or Web')
   })
 })

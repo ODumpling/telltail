@@ -5,7 +5,10 @@ using TellTail.Data.Signals;
 
 namespace TellTail.Server;
 
-/// <summary>Signals (saved, shared filters): <c>/api/signals</c>. Viewers read; Editors create, edit and delete.</summary>
+/// <summary>
+/// Signals (saved, shared filters): <c>/api/signals</c>. Viewers read; Editors create, edit and delete. A signal an alert
+/// rule uses can't be deleted (409 naming the rules).
+/// </summary>
 public static class SignalEndpoints
 {
     public static RouteGroupBuilder MapSignalEndpoints(this RouteGroupBuilder api)
@@ -48,7 +51,7 @@ public static class SignalEndpoints
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var (before, signal, errors) = await signals.UpdateAsync(id, request, cancellationToken);
+        var (before, signal, errors, renamed) = await signals.UpdateAsync(id, request, cancellationToken);
         if (errors is not null)
         {
             return Invalid(errors);
@@ -59,19 +62,36 @@ public static class SignalEndpoints
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.SignalUpdate, Target(signal), Changes(before, signal), cancellationToken: cancellationToken);
+        var details = Changes(before, signal);
+        if (renamed is not null && renamed.From != renamed.To)
+        {
+            details += $". Renamed group {renamed.From} → {renamed.To} ({renamed.Count} signals)";
+        }
+
+        await audit.RecordAsync(AuditActions.SignalUpdate, Target(signal), details, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(signal));
     }
 
+    /// <summary>
+    /// 409 with the alert rules that use it if any do: deleting it would silently broaden them. 404 if it doesn't exist,
+    /// also when another request deleted it meanwhile.
+    /// </summary>
     private static async Task<IResult> Delete(int id, SignalService signals, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         var signal = await signals.GetAsync(id, cancellationToken);
-        if (signal is null || !await signals.DeleteAsync(id, cancellationToken))
+        if (signal is null || await signals.DeleteAsync(id, cancellationToken) is not { } result)
         {
             return TypedResults.NotFound();
+        }
+
+        if (!result.Deleted)
+        {
+            return TypedResults.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: $"Alert rules still use this signal: {string.Join(", ", result.UsedBy)}. Remove it from them first.");
         }
 
         await audit.RecordAsync(AuditActions.SignalDelete, Target(signal), cancellationToken: cancellationToken);
@@ -86,12 +106,17 @@ public static class SignalEndpoints
 
     private static string Changes(Signal before, Signal after)
     {
-        var changed = new (string Name, bool Changed)[] { ("title", before.Title != after.Title), ("filter", before.Filter != after.Filter) }
-            .Where(c => c.Changed).Select(c => c.Name).ToList();
+        var changed = new (string Name, bool Changed)[]
+        {
+            ("title", before.Title != after.Title),
+            ("filter", before.Filter != after.Filter),
+            ("group", before.Group != after.Group),
+        }.Where(c => c.Changed).Select(c => c.Name).ToList();
         return changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}";
     }
 
-    private static SignalDto ToDto(Signal signal) => new(signal.Id, signal.Title, signal.Filter, signal.CreatedAt, signal.UpdatedAt);
+    private static SignalDto ToDto(Signal signal) => new(signal.Id, signal.Title, signal.Filter, signal.Group, signal.CreatedAt, signal.UpdatedAt);
 
-    public sealed record SignalDto(int Id, string Title, string Filter, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
+    /// <param name="Group">Selected signals in one group are ORed, the groups ANDed; null: none (ANDed on its own).</param>
+    public sealed record SignalDto(int Id, string Title, string Filter, string? Group, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
 }

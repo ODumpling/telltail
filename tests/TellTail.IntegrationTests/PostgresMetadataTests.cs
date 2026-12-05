@@ -284,6 +284,11 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
             Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
             var signalId = (await signal.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            var narrowed = await admin.PutAsJsonAsync(
+                $"/api/alerts/{alertId}",
+                new { channelIds = new[] { channelId }, signalIds = new[] { signalId }, title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m" },
+                Ct);
+            Assert.Equal(HttpStatusCode.OK, narrowed.StatusCode);
             var workspace = await admin.PostAsJsonAsync(
                 "/api/workspaces",
                 new
@@ -356,7 +361,8 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
 
             Assert.Equal("Ops", (await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{dashboardId}", Ct)).GetProperty("title").GetString());
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
-            Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+            var migratedAlert = Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+            Assert.Equal(1, migratedAlert.GetProperty("signalIds").GetArrayLength());
             Assert.Equal("Errors", (await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct))[0].GetProperty("title").GetString());
             var team = (await admin.GetFromJsonAsync<JsonElement>("/api/workspaces", Ct))[0];
             Assert.Equal(("Team", true, 1, 1), (team.GetProperty("title").GetString(), team.GetProperty("isDefault").GetBoolean(), team.GetProperty("signalIds").GetArrayLength(), team.GetProperty("dashboardIds").GetArrayLength()));

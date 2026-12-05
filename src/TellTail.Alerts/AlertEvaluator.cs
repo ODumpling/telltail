@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Data.Alerts;
+using TellTail.Data.Signals;
 using TellTail.Query;
 
 namespace TellTail.Alerts;
@@ -23,7 +24,10 @@ namespace TellTail.Alerts;
 /// </summary>
 public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifications, AlertDeliveryGate gate, IOptions<QueryLimitOptions> limits)
 {
-    /// <param name="rule">Tracked, with its <see cref="AlertRule.Channels"/> and <see cref="AlertRule.ChannelStates"/>.</param>
+    /// <param name="rule">
+    /// Tracked, with its <see cref="AlertRule.Channels"/>, <see cref="AlertRule.ChannelStates"/> and
+    /// <see cref="AlertRule.Signals"/> (which narrow its query).
+    /// </param>
     public async Task<IReadOnlyList<AlertHistoryEntry>> EvaluateAsync(AlertRule rule, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var entries = new List<AlertHistoryEntry>();
@@ -139,6 +143,13 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
     private async Task<double?> ValueAsync(AlertRule rule, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var query = AlertQuery.Parse(rule.Query);
+        if (rule.Signals.Count > 0)
+        {
+            // Narrowed by the rule's signals as they are now, combined as on every other read path.
+            var (where, error) = SignalFilter.Combine(rule.Signals, query.Where);
+            query = error is null ? query with { Where = where } : throw new InvalidOperationException(error);
+        }
+
         var result = await QueryTimeout.RunAsync(
             limits.Value.AlertTimeout,
             ct => events.AggregateAsync(new EventAggregation { Query = query, From = now - rule.Window, To = now, Now = now, Limit = 1 }, ct),

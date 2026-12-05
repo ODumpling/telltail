@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { ChannelsSection, selectClass } from '@/components/alert-channels'
+import { SignalChecklist } from '@/components/signal-picker'
 import {
   alertHistoryQuery,
   alertOperators,
@@ -19,6 +20,7 @@ import {
   deleteAlert,
   errorsFrom,
   setAlertMuted,
+  signalsQuery,
   testAlert,
   updateAlert,
   type AlertHistoryEntry,
@@ -26,8 +28,10 @@ import {
   type AlertRule,
   type AlertRuleInput,
   type Channel,
+  type Signal,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
+import { describeSignals } from '@/lib/signals'
 
 const durationPattern = /^\d{1,6}\s*[smhd]$/i
 
@@ -266,11 +270,19 @@ const deliveryLabels: Record<AlertHistoryEntry['delivery'], string> = {
 const channelNames = (rule: AlertRule, channels: Channel[] | undefined) =>
   (channels ?? []).filter((c) => rule.channelIds.includes(c.id)).map((c) => `${c.name} (${kindLabel(c.kind)})`)
 
+/** How the rule's signals narrow its query, in words; undefined if it has none. */
+const signalsText = (rule: AlertRule, signals: Signal[] | undefined) =>
+  rule.signalIds.length === 0
+    ? undefined
+    : (signals && describeSignals(signals.filter((s) => rule.signalIds.includes(s.id)))) ?? `${rule.signalIds.length} signals`
+
 function RuleDetails({ rule }: { rule: AlertRule }) {
   const { data, isPending, isError } = useQuery(alertHistoryQuery(rule.id))
   const { data: channels } = useQuery(channelsQuery)
+  const { data: signals } = useQuery(signalsQuery)
   const state = rule.state
   const notifies = channelNames(rule, channels)
+  const narrowedBy = signalsText(rule, signals)
 
   return (
     <section aria-labelledby="alert-details-heading" className="flex flex-col gap-3 rounded-md border p-4">
@@ -280,6 +292,12 @@ function RuleDetails({ rule }: { rule: AlertRule }) {
       <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-sm">
         <dt className="text-muted-foreground">Query</dt>
         <dd className="font-mono text-xs leading-5 break-all">{rule.query || 'all events'}</dd>
+        {narrowedBy && (
+          <>
+            <dt className="text-muted-foreground">Signals</dt>
+            <dd>{narrowedBy}</dd>
+          </>
+        )}
         <dt className="text-muted-foreground">Condition</dt>
         <dd>
           {conditionText(rule)}, checked every {rule.interval}
@@ -359,6 +377,7 @@ type FormState = {
   suppressFor: string
   muted: boolean
   channelIds: number[]
+  signalIds: number[]
 }
 
 const toForm = (rule: AlertRule | null): FormState => ({
@@ -371,6 +390,7 @@ const toForm = (rule: AlertRule | null): FormState => ({
   suppressFor: rule?.suppressFor ?? '30m',
   muted: rule?.muted ?? false,
   channelIds: rule?.channelIds ?? [],
+  signalIds: rule?.signalIds ?? [],
 })
 
 function validate(form: FormState): Record<string, string> {
@@ -390,8 +410,17 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }))
   const { data: channels } = useQuery(channelsQuery)
+  const { data: signals, isError: signalsFailed, isFetching: signalsFetching } = useQuery(signalsQuery)
   const toggleChannel = (channelId: number, on: boolean) =>
     setForm((f) => ({ ...f, channelIds: on ? [...f.channelIds, channelId] : f.channelIds.filter((c) => c !== channelId) }))
+  // Chosen signals the list no longer has (deleted meanwhile; they can't be checked or unchecked). Never dropped
+  // silently (the rule would save broader than chosen): the user removes them first, and the server refuses them too.
+  // Judged only on a list fetched successfully since it changed: a stale cached list may lack a signal added since.
+  const missingSignals = signals && !signalsFetching && !signalsFailed ? form.signalIds.filter((s) => !signals.some((known) => known.id === s)) : []
+  const removeMissingSignals = () => {
+    setForm((f) => ({ ...f, signalIds: f.signalIds.filter((s) => !missingSignals.includes(s)) }))
+    setErrors((e) => Object.fromEntries(Object.entries(e).filter(([key]) => key !== 'signalIds')))
+  }
 
   const save = useMutation({
     mutationFn: (input: AlertRuleInput) => (rule ? updateAlert(rule.id, input) : createAlert(input)),
@@ -399,12 +428,18 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       void queryClient.invalidateQueries({ queryKey: alertsQuery.queryKey })
       onDone(saved)
     },
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save the rule. Try again.')),
+    onError: (error) => {
+      const next = errorsFrom(error, 'Couldn’t save the rule. Try again.')
+      setErrors(next)
+      // A chosen signal was deleted meanwhile: reload the list, so the form shows which chosen ones are gone.
+      if (next.signalIds) void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
+    },
   })
 
   function submit(event: FormEvent) {
     event.preventDefault()
     const next = validate(form)
+    if (missingSignals.length > 0) next.signalIds = 'Remove the chosen signals that no longer exist, or the rule would match more than chosen.'
     setErrors(next)
     if (Object.keys(next).length > 0) return
     save.mutate({
@@ -417,6 +452,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       suppressFor: form.suppressFor.trim(),
       muted: form.muted,
       channelIds: form.channelIds,
+      signalIds: form.signalIds,
     })
   }
 
@@ -543,6 +579,37 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
           'After a firing notification, wait this long before another (a reminder if still firing). 0s: once per firing.',
         )}
       </div>
+
+      <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('signalIds', true)}>
+        <legend className="mb-2 text-sm font-medium">Signals</legend>
+        {missingSignals.length > 0 && (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+            <span>
+              {missingSignals.length === 1 ? '1 chosen signal no longer exists.' : `${missingSignals.length} chosen signals no longer exist.`}
+            </span>
+            <Button type="button" variant="outline" size="sm" onClick={removeMissingSignals}>
+              Remove {missingSignals.length === 1 ? 'it' : 'them'}
+            </Button>
+          </div>
+        )}
+        {signalsFailed && form.signalIds.length === 0 ? (
+          <p className="text-sm text-muted-foreground">Couldn’t load signals.</p>
+        ) : signals === undefined ? (
+          <p className="text-sm text-muted-foreground">{signalsFailed ? 'Couldn’t load signals; the rule keeps its signals.' : 'Loading signals…'}</p>
+        ) : signals.length === 0 ? (
+          <p id={`${id}-signalIds-hint`} className="text-sm text-muted-foreground">
+            No signals yet. Save filters as signals on the Events page to narrow rules by them.
+          </p>
+        ) : (
+          <>
+            <SignalChecklist signals={signals} selected={form.signalIds} onChange={(ids) => set('signalIds', ids)} label="Narrow by signals" />
+            <p id={`${id}-signalIds-hint`} className="text-sm text-muted-foreground">
+              Narrows the query: any checked signal of a group, and every group. Editing a signal changes the rules that use it.
+            </p>
+          </>
+        )}
+        {fieldError('signalIds')}
+      </fieldset>
 
       <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('channelIds', true)}>
         <legend className="mb-2 text-sm font-medium">Notify</legend>

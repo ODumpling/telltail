@@ -9,7 +9,8 @@ A dashboard is a grid of panels, each running one [aggregate query](/query/refer
 - **Auto-refresh**: off, `10s`, `30s`, `1m`, `5m`, `15m`, `30m` or `1h`.
 - Up to 50 panels per dashboard; panel queries up to 4000 characters.
 - **Download** on a panel saves its result as CSV or JSON ([formats](/query/#export)).
-- Click a panel's title, chart, table or value to open its query in Events over the same time range.
+- **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so.
+- Click a panel's title, chart, table or value to open its query in Events over the same time range and with the same signals.
 - If someone else saves a dashboard while you edit it, your save is refused rather than overwriting theirs: cancel to see their version, then edit again.
 
 Everyone can view dashboards; Editors and Admins create, edit and delete them.
@@ -33,6 +34,7 @@ An alert rule turns a query into one number, compares it with a threshold on a s
 | Window | How far back each evaluation looks: 10s to 30d |
 | Interval | How often the rule is evaluated: 10s to 1d |
 | Suppress for | Least time between firing notifications: reminders while still firing, and a new fire soon after the last notification waits until it passes. 0 (no reminders) to 30d |
+| Signals | [Signals](/features/live-tail-signals#signals) that narrow the query, combined as on the Events page: any signal of a group, and every group (up to 50) |
 | Channels | Where notifications go (none: the rule only tracks state) |
 | Muted | Still evaluated and recorded, nothing sent |
 
@@ -45,6 +47,8 @@ select count(distinct UserId) where 'login failed'
 ```
 
 The first counts matching events in the window; the others compare one aggregate with the threshold.
+
+A rule's signals are read each time it is evaluated, so **editing a signal changes every rule that uses it** (for example, widening "Production only" widens the alerts narrowed by it). A signal a rule uses can't be deleted, so a rule never silently starts counting more events; take it off the rule first. Notifications list the rule's signals, and their Events link selects them.
 
 ### States and notifications
 
@@ -63,7 +67,7 @@ Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, 
 
 Everyone can see rules, their state and history; Editors and Admins create, edit, mute, delete and test them. Delivery error details (which can echo a channel URL) are shown to Editors and Admins only.
 
-Set `Alerts:PublicUrl` to the address users reach TellTail at, and notifications link to the Events page filtered by the rule's query and window.
+Set `Alerts:PublicUrl` to the address users reach TellTail at, and notifications link to the Events page filtered by the rule's query, signals and window.
 
 ## Channels
 
@@ -87,7 +91,13 @@ Teams cards are markdown: formatting characters in rule titles and queries (`*`,
   "status": "firing",
   "reminder": false,
   "text": "[FIRING] Checkout errors: count(*) = 12 (count(*) > 10 in 5m)",
-  "rule": { "id": 7, "title": "Checkout errors", "query": "@Level >= 'Error'", "condition": "count(*) > 10 in 5m" },
+  "rule": {
+    "id": 7,
+    "title": "Checkout errors",
+    "query": "@Level >= 'Error'",
+    "condition": "count(*) > 10 in 5m",
+    "signals": [{ "id": 3, "title": "Checkout", "group": "Service", "filter": "@Service = 'checkout'" }]
+  },
   "value": 12,
   "operator": ">",
   "threshold": 10,
@@ -98,7 +108,7 @@ Teams cards are markdown: formatting characters in rule titles and queries (`*`,
 }
 ```
 
-`status` is `firing`, `resolved` or `test`; `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
+`status` is `firing`, `resolved` or `test`; `rule.signals` lists the signals narrowing the query (empty for none); `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
 
 ```python
 import hmac, hashlib, time

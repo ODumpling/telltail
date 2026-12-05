@@ -224,6 +224,17 @@ public sealed class ChannelTests : IAsyncLifetime
             Threshold = 250,
             Window = TimeSpan.FromMinutes(5),
         };
+        if (name == "firing")
+        {
+            // Narrowed by signals: listed by group (OR) after the ungrouped ones, and carried by the events link.
+            rule.Signals =
+            [
+                new() { Id = 4, Title = "Web", Filter = "@Service = 'web'", Group = "Service" },
+                new() { Id = 2, Title = "Slow <calls>", Filter = "Elapsed > 1000" },
+                new() { Id = 3, Title = "Api", Filter = "@Service = 'api'", Group = "Service" },
+            ];
+        }
+
         var notification = name switch
         {
             "firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0),

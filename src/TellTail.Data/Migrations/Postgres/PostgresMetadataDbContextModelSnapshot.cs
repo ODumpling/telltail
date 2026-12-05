@@ -22,6 +22,21 @@ namespace TellTail.Data.Migrations.Postgres
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("AlertRuleSignals", b =>
+                {
+                    b.Property<int>("RuleId")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("SignalId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("RuleId", "SignalId");
+
+                    b.HasIndex("SignalId");
+
+                    b.ToTable("AlertRuleSignals");
+                });
+
             modelBuilder.Entity("Microsoft.AspNetCore.DataProtection.EntityFrameworkCore.DataProtectionKey", b =>
                 {
                     b.Property<int>("Id")
@@ -681,6 +696,10 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasMaxLength(4000)
                         .HasColumnType("character varying(4000)");
 
+                    b.Property<string>("Group")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
                     b.Property<string>("Title")
                         .IsRequired()
                         .HasMaxLength(200)
@@ -837,6 +856,21 @@ namespace TellTail.Data.Migrations.Postgres
                     b.HasIndex("SignalId");
 
                     b.ToTable("WorkspaceSignals");
+                });
+
+            modelBuilder.Entity("AlertRuleSignals", b =>
+                {
+                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
+                        .WithMany()
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("TellTail.Data.Signals.Signal", null)
+                        .WithMany()
+                        .HasForeignKey("SignalId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>

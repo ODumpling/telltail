@@ -123,7 +123,7 @@ public sealed class AuditTests : IAsyncDisposable
                 signalId = (await response.Content.ReadFromJsonAsync<SignalEndpoints.SignalDto>(Ct))!.Id;
                 return response;
             }),
-            ("UpdateSignal", AuditActions.SignalUpdate, () => admin.PutAsJsonAsync($"/api/signals/{signalId}", new { title = "Errors", filter = "@Level >= 'Error'" }, Ct)),
+            ("UpdateSignal", AuditActions.SignalUpdate, () => admin.PutAsJsonAsync($"/api/signals/{signalId}", new { title = "Errors", filter = "@Level >= 'Error'", group = "Level" }, Ct)),
             ("CreateWorkspace", AuditActions.WorkspaceCreate, async () =>
             {
                 var response = await admin.PostAsJsonAsync("/api/workspaces", new { title = "Team", shared = true, signalIds = new[] { signalId } }, Ct);
@@ -178,7 +178,7 @@ public sealed class AuditTests : IAsyncDisposable
         var key = await db.ApiKeys.AsNoTracking().SingleAsync(Ct);
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
-        Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter, group" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceCreate, TargetType: AuditTargets.Workspace, TargetName: "Team", Details: "Shared; 1 signal, 0 dashboards, 0 queries" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceUpdate, Details: "Changed queries; 1 signal, 0 dashboards, 1 query" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceUpdate, Details: "Changed queries; 1 signal, 0 dashboards, 2 queries" });
@@ -307,6 +307,25 @@ public sealed class AuditTests : IAsyncDisposable
         var full = await SearchAsync(admin, $"limit={AuditLogStore.MaxLimit + 50}");
         Assert.Equal(AuditLogStore.MaxLimit, full.Entries.Count);
         Assert.NotNull(full.Next);
+    }
+
+    [Fact]
+    public async Task Alert_rule_signals_are_audited_by_title_and_a_refused_signal_delete_is_not()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var errors = await SignalTests.CreateAsync(admin, "Errors", "@Level = 'Error'", "Level");
+        var api = await SignalTests.CreateAsync(admin, "Api", "@Service = 'api'");
+        var rule = new { title = "Narrow", query = "'boom'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m", signalIds = new[] { errors.Id, api.Id } };
+        var created = await admin.PostAsJsonAsync("/api/alerts", rule, Ct);
+        var id = (await created.Content.ReadFromJsonAsync<AlertEndpoints.AlertRuleDto>(Ct))!.Id;
+        (await admin.PutAsJsonAsync($"/api/alerts/{id}", rule with { signalIds = new[] { api.Id } }, Ct)).EnsureSuccessStatusCode();
+        var deletes = (await EntriesAsync()).Count(e => e.Action == AuditActions.SignalDelete);
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.DeleteAsync($"/api/signals/{api.Id}", Ct)).StatusCode);
+
+        var entries = await EntriesAsync();
+        Assert.Contains(entries, e => e is { Action: AuditActions.AlertCreate, TargetName: "Narrow", Details: "Query: 'boom'; signals: Api, Errors" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, TargetName: "Narrow", Details: "Removed signals: Errors" });
+        Assert.Equal(deletes, entries.Count(e => e.Action == AuditActions.SignalDelete));
     }
 
     [Theory]

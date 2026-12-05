@@ -17,6 +17,7 @@ export function renderApp(path = '/') {
   })
   return {
     router,
+    queryClient,
     ...render(
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />

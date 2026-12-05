@@ -62,7 +62,7 @@ public sealed class AlertTests : IAsyncLifetime
 
     private object Rule(
         string query = "@Level = 'Error'", string op = ">", double threshold = 3, string window = "1m", string suppressFor = "5m",
-        int[]? channels = null, bool muted = false) => new
+        int[]? channels = null, bool muted = false, int[]? signals = null) => new
         {
             title = "Errors",
             query,
@@ -73,6 +73,7 @@ public sealed class AlertTests : IAsyncLifetime
             suppressFor,
             muted,
             channelIds = channels ?? [_hook],
+            signalIds = signals ?? [],
         };
 
     private async Task<int> Create(object rule)
@@ -180,6 +181,64 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal(["firing", "firing", "resolved"], Statuses());
         Assert.Equal("ok", (await State(id)).GetProperty("status").GetString());
         Assert.Equal([("resolved", "sent", 0.0), ("reminder", "sent", 4.0), ("fired", "sent", 4.0)], await History(id));
+    }
+
+    [Fact]
+    public async Task Signals_narrow_the_rule_and_appear_in_its_notifications()
+    {
+        var api = await SignalTests.CreateAsync(_client, "Api", "@Service = 'api'", "Service");
+        var web = await SignalTests.CreateAsync(_client, "Web", "@Service = 'web'", "Service");
+        var slow = await SignalTests.CreateAsync(_client, "Slow", "elapsed > 100");
+        var id = await Create(Rule(query: "@Level = 'Error'", threshold: 1, signals: [web.Id, slow.Id, api.Id]));
+        Assert.Equal(
+            [api.Id, web.Id, slow.Id],
+            (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("signalIds").EnumerateArray().Select(s => s.GetInt32()));
+        var events = new object[]
+        {
+            new { timestamp = T0.AddSeconds(-10), level = "Error", service = "api", Elapsed = 500, message = "slow api" },
+            new { timestamp = T0.AddSeconds(-10), level = "Error", service = "web", Elapsed = 50, message = "fast web" },
+            new { timestamp = T0.AddSeconds(-10), level = "Error", service = "db", Elapsed = 500, message = "slow db" },
+            new { timestamp = T0.AddSeconds(-10), level = "Information", service = "web", Elapsed = 500, message = "slow info" },
+        };
+        (await _client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+
+        // (api or web) and slow and Error: only "slow api".
+        await Runner.EvaluateAsync(id, T0, Ct);
+        var state = await State(id);
+        Assert.Equal(("ok", 1.0), (state.GetProperty("status").GetString(), state.GetProperty("lastValue").GetDouble()));
+
+        // Editing a signal changes the rule (documented): web's slow event now counts too.
+        await _client.PutAsJsonAsync($"/api/signals/{slow.Id}", new { title = "Slow", filter = "elapsed >= 50" }, Ct);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(1), Ct);
+        Assert.Equal("firing", (await State(id)).GetProperty("status").GetString());
+
+        var fired = Assert.Single(_receiver.Deliveries).Json;
+        Assert.Equal(
+            ["Api", "Web", "Slow"],
+            fired.GetProperty("rule").GetProperty("signals").EnumerateArray().Select(s => s.GetProperty("title").GetString()));
+        Assert.Equal("Service", fired.GetProperty("rule").GetProperty("signals")[0].GetProperty("group").GetString());
+
+        // Without its signals the rule counts every error.
+        await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(query: "@Level = 'Error'", threshold: 1), Ct);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(2), Ct);
+        Assert.Equal(3.0, (await State(id)).GetProperty("lastValue").GetDouble());
+    }
+
+    [Fact]
+    public async Task Rule_signals_are_validated()
+    {
+        var signal = await SignalTests.CreateAsync(_client, "Api", "@Service = 'api'");
+
+        var unknown = await _client.PostAsJsonAsync("/api/alerts", Rule(signals: [signal.Id, 999_999]), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode);
+        Assert.Contains("no longer exists", (await unknown.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("signalIds")[0].GetString());
+
+        var tooMany = await _client.PostAsJsonAsync("/api/alerts", Rule(signals: [.. Enumerable.Range(1, 51)]), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, tooMany.StatusCode);
+        Assert.Contains("at most 50", (await tooMany.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("signalIds")[0].GetString());
+
+        var id = await Create(Rule(signals: [signal.Id, signal.Id]));
+        Assert.Equal([signal.Id], (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("signalIds").EnumerateArray().Select(s => s.GetInt32()));
     }
 
     [Fact]

@@ -110,6 +110,9 @@ public sealed partial class AlertRunner(
             return false;
         }
 
+        // The signals narrowing its query, as they are now (a statement of their own: no rows multiplied by the channels').
+        await db.Entry(rule).Collection(r => r.Signals).LoadAsync(cancellationToken);
+
         IReadOnlyList<AlertHistoryEntry> entries;
         try
         {
@@ -138,7 +141,8 @@ public sealed partial class AlertRunner(
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        var rule = await db.AlertRules.AsNoTracking().Include(r => r.Channels).SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
+        var rule = await db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.Signals).AsSplitQuery()
+            .SingleOrDefaultAsync(r => r.Id == ruleId, cancellationToken);
         if (rule is null)
         {
             return null;

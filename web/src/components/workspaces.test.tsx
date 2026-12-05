@@ -7,7 +7,7 @@ import { resetWorkspaceChoices, resolveWorkspace, savedQueryLink } from '@/lib/w
 
 const stamp = '2026-12-03T10:00:00Z'
 
-const signal = (id: number, title: string): Signal => ({ id, title, filter: `Tag = '${title}'`, createdAt: stamp, updatedAt: stamp })
+const signal = (id: number, title: string): Signal => ({ id, title, filter: `Tag = '${title}'`, group: null, createdAt: stamp, updatedAt: stamp })
 
 const workspace = (id: number, title: string, rest: Partial<Workspace> = {}): Workspace => ({
   id,

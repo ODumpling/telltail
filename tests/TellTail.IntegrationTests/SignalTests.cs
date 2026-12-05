@@ -3,6 +3,12 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data;
+using TellTail.Data.Audit;
+using TellTail.Data.Signals;
 using TellTail.Data.Users;
 using TellTail.Server;
 using static TellTail.Server.SignalEndpoints;
@@ -22,9 +28,9 @@ public sealed class SignalTests : IAsyncDisposable
         SqliteConnection.ClearAllPools();
     }
 
-    internal static async Task<SignalDto> CreateAsync(HttpClient client, string title, string filter)
+    internal static async Task<SignalDto> CreateAsync(HttpClient client, string title, string filter, string? group = null)
     {
-        var response = await client.PostAsJsonAsync("/api/signals", new { title, filter }, Ct);
+        var response = await client.PostAsJsonAsync("/api/signals", new { title, filter, group }, Ct);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<SignalDto>(Ct))!;
     }
@@ -115,6 +121,217 @@ public sealed class SignalTests : IAsyncDisposable
         // A signal changed by one user changes everyone's results.
         await editor.PutAsJsonAsync($"/api/signals/{api.Id}", new { title = "Web", filter = "@Service = 'web'" }, Ct);
         Assert.Equal(["keep 2"], await Search($"signals={errors.Id},{api.Id}"));
+    }
+
+    [Fact]
+    public async Task Signals_have_an_optional_group_that_is_trimmed_validated_and_spelled_like_an_existing_one()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+
+        var errors = await CreateAsync(editor, "Errors", "@Level = 'Error'", " Level ");
+        Assert.Equal("Level", errors.Group);
+        Assert.Null((await CreateAsync(editor, "All", "a = 1", "  ")).Group);
+        Assert.Null((await CreateAsync(editor, "None", "a = 1")).Group);
+
+        // Same group but for case: takes the existing spelling, so the sidebar shows one heading.
+        var warnings = await CreateAsync(editor, "Warnings", "@Level = 'Warning'", "LEVEL");
+        Assert.Equal("Level", warnings.Group);
+
+        foreach (var group in new[] { new string('g', 101), "a\0b" })
+        {
+            var response = await editor.PostAsJsonAsync("/api/signals", new { title = "Bad", filter = "a = 1", group }, Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Contains("100", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("group")[0].GetString());
+        }
+
+        Assert.Equal("g", (await CreateAsync(editor, "Long", "a = 1", new string('g', 100))).Group![..1]);
+
+        // Moved to another group, then out of any.
+        var moved = await editor.PutAsJsonAsync($"/api/signals/{errors.Id}", new { title = "Errors", filter = "@Level = 'Error'", group = "Severity" }, Ct);
+        Assert.Equal("Severity", (await moved.Content.ReadFromJsonAsync<SignalDto>(Ct))!.Group);
+        var cleared = await editor.PutAsJsonAsync($"/api/signals/{errors.Id}", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
+        Assert.Null((await cleared.Content.ReadFromJsonAsync<SignalDto>(Ct))!.Group);
+        Assert.Null((await editor.GetFromJsonAsync<SignalDto>($"/api/signals/{errors.Id}", Ct))!.Group);
+    }
+
+    [Fact]
+    public async Task Grouped_signals_are_ored_within_a_group_and_anded_across_groups_in_search_export_and_aggregates()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        var errors = await CreateAsync(editor, "Errors", "@Level = 'Error'", "Level");
+        var warnings = await CreateAsync(editor, "Warnings", "@Level = 'Warning'", "level");
+        var api = await CreateAsync(editor, "Api", "@Service = 'api'", "Service");
+        var web = await CreateAsync(editor, "Web", "@Service = 'web'", "Service");
+        var keep = await CreateAsync(editor, "Keep", "'keep'");
+        var body = new StringContent(
+            """
+            [{"message":"keep 1","level":"Error","service":"api"},{"message":"keep 2","level":"Warning","service":"web"},
+             {"message":"keep 3","level":"Information","service":"api"},{"message":"keep 4","level":"Error","service":"db"},
+             {"message":"drop","level":"Error","service":"web"}]
+            """, Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.OK, (await _server.CreateClient().PostAsync("/api/ingest/json", body, Ct)).StatusCode);
+
+        async Task<string[]> Search(string query) =>
+            (await viewer.GetFromJsonAsync<EventPageDto>("/api/events?" + query, Ct))!.Events.Select(e => e.Message).Order(StringComparer.Ordinal).ToArray();
+
+        Assert.Equal(["drop", "keep 1", "keep 2", "keep 4"], await Search($"signals={errors.Id},{warnings.Id}"));
+        Assert.Equal(["drop", "keep 1", "keep 2"], await Search($"signals={errors.Id},{warnings.Id},{api.Id},{web.Id}"));
+        Assert.Equal(["keep 1", "keep 2"], await Search($"signals={keep.Id},{errors.Id},{warnings.Id},{api.Id},{web.Id}"));
+        Assert.Equal(["keep 2"], await Search($"signals={errors.Id},{warnings.Id},{api.Id},{web.Id}&filter=@Service = 'web' and 'keep'"));
+
+        var export = await viewer.GetStringAsync($"/api/events/export?format=json&signals={errors.Id},{warnings.Id},{api.Id},{web.Id}&filter='keep'", Ct);
+        Assert.Contains("keep 1", export);
+        Assert.Contains("keep 2", export);
+        Assert.DoesNotContain("keep 4", export);
+
+        var count = await viewer.PostAsJsonAsync(
+            "/api/query", new { query = "select count(*) where 'keep'", signals = new[] { errors.Id, warnings.Id, api.Id, web.Id } }, Ct);
+        Assert.Equal("[[2]]", (await count.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+
+        // Taking a signal out of its group ANDs it on its own.
+        await editor.PutAsJsonAsync($"/api/signals/{warnings.Id}", new { title = "Warnings", filter = "@Level = 'Warning'" }, Ct);
+        Assert.Empty(await Search($"signals={errors.Id},{warnings.Id}"));
+    }
+
+    [Fact]
+    public async Task A_signal_an_alert_rule_uses_cannot_be_deleted()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var signal = await CreateAsync(editor, "Errors", "@Level = 'Error'");
+        var rule = new { title = "Too many", query = "", @operator = ">", threshold = 3, window = "1m", interval = "1m", suppressFor = "0s", signalIds = new[] { signal.Id } };
+        var created = await editor.PostAsJsonAsync("/api/alerts", rule, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var ruleId = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        Assert.Equal(HttpStatusCode.Created, (await editor.PostAsJsonAsync("/api/alerts", rule with { title = "Also" }, Ct)).StatusCode);
+
+        var refused = await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Equal(
+            "Alert rules still use this signal: Also, Too many. Remove it from them first.",
+            (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
+        Assert.Equal("Errors", (await editor.GetFromJsonAsync<SignalDto>($"/api/signals/{signal.Id}", Ct))!.Title);
+
+        // Editing it is allowed: the rules change with it.
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsJsonAsync($"/api/signals/{signal.Id}", new { title = "Errors", filter = "@Level = 'Fatal'" }, Ct)).StatusCode);
+
+        // Once no rule uses it, it can go.
+        await editor.DeleteAsync($"/api/alerts/{ruleId}", Ct);
+        var also = (await editor.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray().Single().GetProperty("id").GetInt32();
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsJsonAsync($"/api/alerts/{also}", rule with { title = "Also", signalIds = Array.Empty<int>() }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Deleting_a_signal_another_request_deleted_meanwhile_is_404()
+    {
+        var race = new BeforeSignalDelete();
+        await using var server = RacingServer(race);
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var signal = await CreateAsync(editor, "Errors", "@Level = 'Error'");
+
+        // Gone between the delete's checks and its save: the delete matches no row.
+        race.Run = db => db.Database.ExecuteSqlAsync($"DELETE FROM Signals WHERE Id = {signal.Id}", Ct);
+        var response = await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct);
+
+        Assert.Null(race.Run);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.DeleteAsync("/api/signals/999", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_rule_that_takes_up_a_signal_while_it_is_deleted_keeps_it_409()
+    {
+        var race = new BeforeSignalDelete();
+        await using var server = RacingServer(race);
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var signal = await CreateAsync(editor, "Errors", "@Level = 'Error'");
+        var created = await editor.PostAsJsonAsync(
+            "/api/alerts", new { title = "Late", query = "", @operator = ">", threshold = 3, window = "1m", interval = "1m", suppressFor = "0s" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var ruleId = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+
+        // The rule takes it up after the delete checked that no rule uses it: the foreign key refuses the delete.
+        race.Run = db => db.Database.ExecuteSqlAsync($"INSERT INTO AlertRuleSignals (RuleId, SignalId) VALUES ({ruleId}, {signal.Id})", Ct);
+        var refused = await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct);
+
+        Assert.Null(race.Run);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Equal(
+            "Alert rules still use this signal: Late. Remove it from them first.",
+            (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await editor.GetAsync($"/api/signals/{signal.Id}", Ct)).StatusCode);
+
+        await using var scope = server.Services.CreateAsyncScope();
+        var metadata = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        await metadata.Database.OpenConnectionAsync(Ct);
+        await using var pragma = metadata.Database.GetDbConnection().CreateCommand();
+        pragma.CommandText = "PRAGMA foreign_keys";
+        Assert.Equal(1L, await pragma.ExecuteScalarAsync(Ct));
+    }
+
+    [Fact]
+    public async Task Changing_only_the_case_of_a_signals_group_renames_the_group()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var api = await CreateAsync(editor, "Api", "@Service = 'api'", "service");
+        var web = await CreateAsync(editor, "Web", "@Service = 'web'", "SERVICE");
+        var db = await CreateAsync(editor, "Db", "@Service = 'db'", "service");
+        var errors = await CreateAsync(editor, "Errors", "@Level = 'Error'", "Level");
+        Assert.Equal("service", web.Group);
+
+        var renamed = await editor.PutAsJsonAsync($"/api/signals/{web.Id}", new { title = "Web", filter = "@Service = 'web'", group = "Service" }, Ct);
+        Assert.Equal("Service", (await renamed.Content.ReadFromJsonAsync<SignalDto>(Ct))!.Group);
+
+        async Task<Dictionary<int, string?>> Groups() =>
+            (await editor.GetFromJsonAsync<SignalDto[]>("/api/signals", Ct))!.ToDictionary(s => s.Id, s => s.Group);
+        var groups = await Groups();
+        Assert.Equal(["Service", "Service", "Service", "Level"], new[] { api.Id, web.Id, db.Id, errors.Id }.Select(id => groups[id]));
+
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var entries = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking().ToListAsync(Ct);
+            Assert.Contains(entries, e => e is
+            {
+                Action: AuditActions.SignalUpdate,
+                TargetName: "Web",
+                Details: "Changed group. Renamed group service → Service (3 signals)",
+            });
+        }
+
+        // Joining the group, or moving into it, in another case takes its spelling: that's no rename.
+        Assert.Equal("Service", (await CreateAsync(editor, "Cache", "@Service = 'cache'", "SERVICE")).Group);
+        var moved = await editor.PutAsJsonAsync($"/api/signals/{errors.Id}", new { title = "Errors", filter = "@Level = 'Error'", group = "service" }, Ct);
+        Assert.Equal("Service", (await moved.Content.ReadFromJsonAsync<SignalDto>(Ct))!.Group);
+        Assert.All((await Groups()).Values, g => Assert.Equal("Service", g));
+    }
+
+    /// <summary>A server whose metadata saves run <paramref name="race"/> first.</summary>
+    private static TellTailFactory RacingServer(BeforeSignalDelete race) =>
+        TellTailFactory.With(
+            new Dictionary<string, string>(),
+            services => services.ConfigureDbContext<SqliteMetadataDbContext>(options => options.AddInterceptors(race)));
+
+    /// <summary>
+    /// Runs <see cref="Run"/> once, on the deleting request's own connection and transaction, just before a save that
+    /// deletes a signal: another request's change landing between the delete's checks and its save.
+    /// </summary>
+    private sealed class BeforeSignalDelete : SaveChangesInterceptor
+    {
+        public Func<DbContext, Task>? Run { get; set; }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Run is { } run && eventData.Context is { } context
+                && context.ChangeTracker.Entries<Signal>().Any(e => e.State == EntityState.Deleted))
+            {
+                Run = null;
+                await run(context);
+            }
+
+            return result;
+        }
     }
 
     [Theory]

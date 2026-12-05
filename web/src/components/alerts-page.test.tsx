@@ -1,8 +1,8 @@
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
-import type { AlertHistoryEntry, AlertRule, Channel, Role } from '@/lib/api'
+import type { AlertHistoryEntry, AlertRule, Channel, Role, Signal } from '@/lib/api'
 
 type Handler = (init: RequestInit | undefined) => Response
 
@@ -11,6 +11,7 @@ function stubApi(role: Role, routes: Record<string, Handler> = {}) {
     const url = String(input)
     const handler = routes[`${init?.method ?? 'GET'} ${url}`]
     if (handler) return handler(init)
+    if (url === '/api/signals') return Response.json(signals)
     if (url === '/api/alerts/channels') return Response.json(role === 'Viewer' ? channels.map(hideSecrets) : channels)
     if (url === '/api/auth/state') return signedInAs(role)
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
@@ -19,6 +20,17 @@ function stubApi(role: Role, routes: Record<string, Handler> = {}) {
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }
+
+const signalFixture = (id: number, title: string, group: string | null): Signal => ({
+  id,
+  title,
+  filter: `Tag = '${title}'`,
+  group,
+  createdAt: '2026-12-03T10:00:00Z',
+  updatedAt: '2026-12-03T10:00:00Z',
+})
+
+const signals = [signalFixture(1, 'Errors', 'Level'), signalFixture(2, 'Warnings', 'Level'), signalFixture(3, 'Api', null)]
 
 const rule = (overrides: Partial<AlertRule> = {}): AlertRule => ({
   id: 1,
@@ -31,6 +43,7 @@ const rule = (overrides: Partial<AlertRule> = {}): AlertRule => ({
   suppressFor: '5m',
   muted: false,
   channelIds: [10],
+  signalIds: [],
   state: {
     status: 'firing',
     lastEvaluatedAt: '2026-12-03T12:00:00Z',
@@ -163,6 +176,80 @@ describe('Alerts', () => {
       channelIds: [11],
     })
     expect(screen.queryByRole('form', { name: 'New alert rule' })).not.toBeInTheDocument()
+  })
+
+  it('narrows a rule by grouped signals and shows how they combine', async () => {
+    const actor = userEvent.setup()
+    let current = rule({ signalIds: [1] })
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([current]),
+      'PUT /api/alerts/1': (init) => {
+        current = { ...current, ...(JSON.parse(String(init?.body)) as Partial<AlertRule>) }
+        return Response.json(current)
+      },
+      'GET /api/alerts/1/history': () => Response.json([]),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Edit Error spike' }))
+    const form = screen.getByRole('form', { name: 'Edit Error spike' })
+    const picker = await within(form).findByRole('group', { name: 'Narrow by signals' })
+    // Ungrouped first, then each group under its heading.
+    expect(within(picker).getAllByRole('checkbox').map((box) => box.closest('label')!.textContent)).toEqual(['Api', 'Errors', 'Warnings'])
+    expect(within(picker).getByRole('group', { name: 'Level' })).toBeInTheDocument()
+    expect(within(picker).getByRole('checkbox', { name: 'Errors' })).toBeChecked()
+    await actor.click(within(picker).getByRole('checkbox', { name: 'Warnings' }))
+    await actor.click(within(picker).getByRole('checkbox', { name: 'Api' }))
+    await actor.click(within(form).getByRole('button', { name: 'Save rule' }))
+
+    await waitFor(() => expect(body(fetchMock, 'PUT', '/api/alerts/1')).toMatchObject({ signalIds: [1, 2, 3] }))
+    const details = await screen.findByRole('region', { name: 'Error spike' })
+    expect(within(details).getByText('Api · Level: Errors or Warnings')).toBeInTheDocument()
+  })
+
+  it('sends chosen signals as chosen, and won’t save one deleted meanwhile until it is removed', async () => {
+    const actor = userEvent.setup()
+    let listed = signals
+    let rules: AlertRule[] = []
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json(rules),
+      'GET /api/signals': () => Response.json(listed),
+      'POST /api/alerts': (init) => {
+        const sent = JSON.parse(String(init?.body)) as Partial<AlertRule>
+        if (sent.signalIds?.includes(2)) {
+          // Someone deleted Warnings after the form listed it.
+          listed = signals.filter((s) => s.id !== 2)
+          return Response.json({ title: 'Invalid alert rule', errors: { signalIds: ['Signal 2 no longer exists.'] } }, { status: 400 })
+        }
+        rules = [rule({ ...sent, id: 7 })]
+        return Response.json(rules[0], { status: 201 })
+      },
+      'GET /api/alerts/7/history': () => Response.json([]),
+    })
+    const posts = () => fetchMock.mock.calls.filter(([url, init]) => String(url) === '/api/alerts' && init?.method === 'POST')
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New rule' }))
+    const form = screen.getByRole('form', { name: 'New alert rule' })
+    await actor.type(within(form).getByLabelText('Title'), 'Errors')
+    await actor.click(await within(form).findByRole('checkbox', { name: 'Warnings' }))
+    await actor.click(within(form).getByRole('button', { name: 'Create rule' }))
+
+    // Sent as chosen: the server's refusal reaches the user, and the reloaded list shows what is gone.
+    expect(await within(form).findByText('Signal 2 no longer exists.')).toBeInTheDocument()
+    expect(body(fetchMock, 'POST', '/api/alerts')).toMatchObject({ signalIds: [2] })
+    expect(await within(form).findByText('1 chosen signal no longer exists.')).toBeInTheDocument()
+    expect(within(form).queryByRole('checkbox', { name: 'Warnings' })).not.toBeInTheDocument()
+
+    await actor.click(within(form).getByRole('button', { name: 'Create rule' }))
+    expect(within(form).getByText('Remove the chosen signals that no longer exist, or the rule would match more than chosen.')).toBeInTheDocument()
+    expect(posts()).toHaveLength(1)
+
+    await actor.click(within(form).getByRole('button', { name: 'Remove it' }))
+    expect(within(form).queryByText('1 chosen signal no longer exists.')).not.toBeInTheDocument()
+    await actor.click(within(form).getByRole('button', { name: 'Create rule' }))
+    expect(await screen.findByRole('button', { name: 'Errors' })).toBeInTheDocument()
+    expect(JSON.parse(String(posts()[1][1]?.body))).toMatchObject({ signalIds: [] })
   })
 
   it('shows server validation errors next to the field', async () => {

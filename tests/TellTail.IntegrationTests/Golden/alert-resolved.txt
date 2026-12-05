@@ -104,7 +104,8 @@
     "id": 7,
     "title": "Checkout <errors> & timeouts",
     "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
-    "condition": "avg(Elapsed) >= 250 in 5m"
+    "condition": "avg(Elapsed) >= 250 in 5m",
+    "signals": []
   },
   "value": null,
   "operator": ">=",

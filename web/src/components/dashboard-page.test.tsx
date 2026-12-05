@@ -3,7 +3,8 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import { setEditorText } from '@/test/editor'
-import type { AggregateResult, Dashboard, Role } from '@/lib/api'
+import type { AggregateResult, Dashboard, Role, Signal } from '@/lib/api'
+import { maxSelectedSignals } from '@/lib/signals'
 
 // uPlot draws on a canvas jsdom doesn't have; count the charts instead.
 const plots = vi.hoisted(() => [] as unknown[])
@@ -69,7 +70,7 @@ const dashboard = (overrides: Partial<Dashboard> = {}): Dashboard => ({
   ...overrides,
 })
 
-type QueryBody = { query: string; from?: string; to?: string }
+type QueryBody = { query: string; from?: string; to?: string; signals?: number[] }
 
 function stubApi(role: Role, routes: Record<string, Handler> = {}) {
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
@@ -202,6 +203,77 @@ describe('Dashboard', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(router.state.location.pathname).toBe('/dashboards/7')
+  })
+
+  it('narrows every panel by the signals picked, keeps them in the URL and carries them to Events', async () => {
+    const actor = userEvent.setup()
+    const stamp = '2026-12-03T10:00:00Z'
+    const signals: Signal[] = [
+      { id: 1, title: 'Errors', filter: "@Level = 'Error'", group: 'Level', createdAt: stamp, updatedAt: stamp },
+      { id: 2, title: 'Warnings', filter: "@Level = 'Warning'", group: 'Level', createdAt: stamp, updatedAt: stamp },
+      { id: 4, title: 'Api', filter: "@Service = 'api'", group: null, createdAt: stamp, updatedAt: stamp },
+    ]
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels: dashboard().panels.slice(0, 2) })),
+      'GET /api/signals': () => Response.json(signals),
+    })
+
+    const { router } = renderApp('/dashboards/7?signals=2')
+    await screen.findByRole('table', { name: 'By service' })
+    await waitFor(() => expect(queryBodies(fetchMock).filter((b) => b.signals?.join() === '2')).toHaveLength(2))
+
+    await actor.click(await screen.findByRole('button', { name: 'Level: Warnings' }))
+    const picker = await screen.findByRole('group', { name: 'Signals' })
+    expect(within(picker).getByRole('group', { name: 'Level' })).toBeInTheDocument()
+    await actor.click(within(picker).getByRole('checkbox', { name: 'Errors' }))
+    await actor.click(within(picker).getByRole('checkbox', { name: 'Api' }))
+
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ signals: '1,2,4' }))
+    await waitFor(() => expect(queryBodies(fetchMock).filter((b) => b.signals?.join() === '1,2,4')).toHaveLength(2))
+    expect(screen.getByRole('button', { name: 'Api · Level: Errors or Warnings' })).toBeInTheDocument()
+
+    // A new time range keeps them.
+    await actor.keyboard('{Escape}')
+    await actor.click(screen.getByRole('button', { name: 'Time range: Last hour' }))
+    await actor.click(screen.getByRole('button', { name: 'Last 24 hours' }))
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ range: '24h', signals: '1,2,4' }))
+
+    await actor.click(screen.getByRole('link', { name: 'By service' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
+    expect(router.state.location.search).toMatchObject({ filter: 'select count(*) group by @Service', range: '24h', signals: '1,2,4' })
+  })
+
+  it('sends selected ids the list lacks, and reruns the panels when a listed one changes', async () => {
+    const stamp = '2026-12-03T10:00:00Z'
+    let signals: Signal[] = [{ id: 1, title: 'Errors', filter: "@Level = 'Error'", group: null, createdAt: stamp, updatedAt: stamp }]
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels: dashboard().panels.slice(1, 2) })),
+      'GET /api/signals': () => Response.json(signals),
+    })
+
+    const { queryClient } = renderApp('/dashboards/7?signals=1,99')
+    await screen.findByRole('table', { name: 'By service' })
+    await waitFor(() => expect(queryBodies(fetchMock).map((b) => b.signals?.join())).toEqual(['1,99']))
+
+    signals = [{ ...signals[0], filter: "@Level = 'Fatal'" }]
+    await queryClient.invalidateQueries({ queryKey: ['signals'] })
+    await waitFor(() => expect(queryBodies(fetchMock).map((b) => b.signals?.join())).toEqual(['1,99', '1,99']))
+  })
+
+  it(`uses the first ${maxSelectedSignals} signals of a link that selects more, and says so`, async () => {
+    const fetchMock = stubApi('Viewer', {
+      'GET /api/dashboards/7': () => Response.json(dashboard({ panels: dashboard().panels.slice(1, 2) })),
+      'GET /api/signals': () => Response.json([]),
+    })
+    const ids = Array.from({ length: 55 }, (_, i) => i + 1)
+
+    renderApp(`/dashboards/7?signals=${[...ids].reverse().join(',')}`)
+    await screen.findByRole('table', { name: 'By service' })
+
+    expect(screen.getByRole('status')).toHaveTextContent('This link selects 55 signals; only the first 50 narrow the panels.')
+    await waitFor(() => expect(queryBodies(fetchMock).map((b) => b.signals)).toEqual([ids.slice(0, 50)]))
+    // Its Events link carries the ones used.
+    expect(screen.getByRole('link', { name: 'By service' })).toHaveAttribute('href', expect.stringContaining(`signals=${encodeURIComponent(ids.slice(0, 50).join(','))}`))
   })
 
   it('changes the shared time range in the URL and reruns every panel', async () => {

@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Ingest;
+using TellTail.Data.Signals;
 using TellTail.Query;
 
 namespace TellTail.Server;
@@ -53,7 +54,8 @@ public static class EventEndpoints
     /// Keyset paging: a full page carries <c>next</c>, an opaque cursor; pass it back as <c>after</c> (with the same
     /// filter and range) for the following page. Events ingested meanwhile never shift later pages.
     /// A malformed cursor is a 400 on <c>errors.after</c>. An invalid filter is a 400 whose <c>errors.filter</c> says what is wrong and whose <c>position</c>/<c>length</c>
-    /// (UTF-16 offsets into the filter) say where. <c>signals</c> (ids, <c>1,4</c>) ANDs those saved filters with
+    /// (UTF-16 offsets into the filter) say where. <c>signals</c> (ids, <c>1,4</c>) narrows by those saved filters (OR within a
+    /// group, AND across groups; <see cref="SignalFilter.Combine"/>), ANDed with
     /// <c>filter</c>; unknown ids are ignored. <c>Query:*</c> limits apply (<see cref="QueryLimits"/>).
     /// </summary>
     private static async Task<IResult> Search(
@@ -164,7 +166,7 @@ public static class EventEndpoints
     }
 
     /// <summary>
-    /// The TQL <c>filter</c> ANDed with the saved <c>signals</c> (ids, <c>1,4</c>), or the 400 to return: malformed
+    /// The TQL <c>filter</c> ANDed with the combined saved <c>signals</c> (ids, <c>1,4</c>), or the 400 to return: malformed
     /// signal ids, then an invalid filter (with <c>position</c>/<c>length</c>) whatever the range (live mode relies on
     /// it), then a range wider than <c>Query:MaxRange</c>, then signals that can't be combined.
     /// </summary>

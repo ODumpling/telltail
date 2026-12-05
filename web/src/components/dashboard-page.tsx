@@ -5,6 +5,7 @@ import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } 
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
 import { ExportMenu } from '@/components/export-menu'
 import { QueryEditor } from '@/components/query-editor'
+import { SignalPicker } from '@/components/signal-picker'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -23,16 +24,19 @@ import {
   panelMaxHeight,
   queryErrorMessage,
   refreshIntervals,
+  signalsQuery,
   updateDashboard,
   type AggregateQueryResult,
   type Dashboard,
   type DashboardInput,
   type DashboardPanel,
   type PanelVisualization,
+  type SelectedSignals,
   workspacesQuery,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { aggregateExportOptions, saveAggregate } from '@/lib/export'
+import { formatSignalIds, maxSelectedSignals, selectSignals, signalIds } from '@/lib/signals'
 import { rangePresets, type RangePreset, type TimeRange } from '@/lib/time-range'
 import { formatValue, toTimeSeries } from '@/lib/time-series'
 import type { DashboardSearch } from '@/routes/dashboards.$dashboardId'
@@ -113,11 +117,21 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
   const queryClient = useQueryClient()
   const range = useMemo(() => viewedRange(search, dashboard.timeRange), [search, dashboard.timeRange])
   const refreshMs = intervalMs(dashboard.refreshInterval)
+  // Signals in the URL (the first maxSelectedSignals) narrow every panel (and the Events pages they open), combined as
+  // on Events. Panels wait for the list, so they run once. Ids it lacks still go (the server skips unknown ones); the
+  // key carries the listed ones' filters and groups, so editing one reruns the panels.
+  const { data: signalList, isPending: signalsPending } = useQuery(signalsQuery)
+  const linkedIds = useMemo(() => signalIds(search.signals), [search.signals])
+  const selectedIds = useMemo(() => linkedIds.slice(0, maxSelectedSignals), [linkedIds])
+  const droppedSignals = linkedIds.length - selectedIds.length
+  const signals = useMemo(() => selectSignals(selectedIds, signalList, { keepUnknown: true }), [selectedIds, signalList])
+  const signalsReady = selectedIds.length === 0 || !signalsPending
 
   const applyRange = (next: TimeRange) =>
     void navigate({
-      search: { range: next.range ?? (next.from || next.to ? undefined : 'all'), from: next.from, to: next.to },
+      search: (prev) => ({ ...prev, range: next.range ?? (next.from || next.to ? undefined : 'all'), from: next.from, to: next.to }),
     })
+  const applySignals = (ids: number[]) => void navigate({ search: (prev) => ({ ...prev, signals: formatSignalIds(ids) }) })
   // Reruns every panel on screen; a relative range moves to now.
   const refresh = () => void queryClient.refetchQueries({ queryKey: ['query'], type: 'active' })
 
@@ -134,6 +148,7 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
           {dashboard.refreshInterval && (
             <span className="text-sm text-muted-foreground">Refreshes every {dashboard.refreshInterval}</span>
           )}
+          <SignalPicker selected={selectedIds} onChange={applySignals} />
           <TimeRangePicker value={range} onChange={applyRange} />
           <Button variant="outline" size="sm" onClick={refresh}>
             <RefreshCw aria-hidden />
@@ -148,12 +163,26 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
         </div>
       </div>
 
+      {droppedSignals > 0 && (
+        <p role="status" className="text-sm text-muted-foreground">
+          This link selects {selectedIds.length + droppedSignals} signals; only the first {maxSelectedSignals} narrow the panels.
+        </p>
+      )}
+
       {dashboard.panels.length === 0 ? (
         <p className="text-sm text-muted-foreground">No panels yet.{canEdit ? ' Choose Edit to add one.' : ''}</p>
       ) : (
         <div className="grid auto-rows-[11rem] grid-cols-12 gap-4">
           {dashboard.panels.map((panel, i) => (
-            <PanelView key={i} panel={panel} range={range} refreshMs={refreshMs} />
+            <PanelView
+              key={i}
+              panel={panel}
+              range={range}
+              signals={signals}
+              signalsParam={formatSignalIds(selectedIds)}
+              ready={signalsReady}
+              refreshMs={refreshMs}
+            />
           ))}
         </div>
       )}
@@ -162,13 +191,35 @@ function DashboardView({ dashboard, canEdit, onEdit }: { dashboard: Dashboard; c
 }
 
 /**
- * Runs its own query: a failing panel shows its error and the others still load. The title, and a click on the chart,
- * table or value, open the query in Events (the title is the keyboard and screen reader route).
+ * Runs its own query, narrowed by the selected `signals`: a failing panel shows its error and the others still load.
+ * The title, and a click on the chart, table or value, open the query in Events with the same signals
+ * (`signalsParam`); the title is the keyboard and screen reader route.
  */
-function PanelView({ panel, range, refreshMs }: { panel: DashboardPanel; range: TimeRange; refreshMs?: number }) {
-  const { data, error, isPending } = useQuery({ ...aggregateQuery({ query: panel.query, range }), refetchInterval: refreshMs ?? false })
+function PanelView({
+  panel,
+  range,
+  signals,
+  signalsParam,
+  ready,
+  refreshMs,
+}: {
+  panel: DashboardPanel
+  range: TimeRange
+  signals: SelectedSignals
+  signalsParam: string | undefined
+  ready: boolean
+  refreshMs?: number
+}) {
+  const { data, error, isPending } = useQuery({
+    ...aggregateQuery({ query: panel.query, range, signals }),
+    enabled: ready,
+    refetchInterval: refreshMs ?? false,
+  })
   const height = panel.height * rowHeight + (panel.height - 1) * rowGap - chartChrome
-  const events = { to: '/events', search: { filter: panel.query, range: range.range, from: range.from, to: range.to } } as const
+  const events = {
+    to: '/events',
+    search: { filter: panel.query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
+  } as const
   const navigate = useNavigate()
   const router = useRouter()
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.

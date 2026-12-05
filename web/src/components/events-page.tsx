@@ -47,7 +47,8 @@ export function EventsPage() {
   )
   const navigate = useNavigate({ from: '/events/' })
   const queryClient = useQueryClient()
-  // Selected signals (shared saved filters) AND with the filter, on the server, for searches, aggregates and live.
+  // Selected signals (shared saved filters) narrow the filter on the server (OR within a group, AND across groups), for
+  // searches, aggregates and live.
   const [liveWanted, setLiveWanted] = useState(false)
   // While live, re-read the shared signals now and then, so someone else's edit restarts the stream.
   const signalList = useQuery({ ...signalsQuery, refetchInterval: liveWanted ? 30_000 : false })

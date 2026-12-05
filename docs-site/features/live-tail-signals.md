@@ -19,9 +19,23 @@ Live tail uses a WebSocket on `/hubs/tail`. Behind a reverse proxy, allow WebSoc
 
 A signal is a saved, named filter that everyone shares, for things you look at often: "Checkout errors", "Slow requests", "Production only".
 
-- They appear in the sidebar of the Events page. Select one or more and they are ANDed with the query box. Selected signals are in the URL (`?signals=1,4`).
+- They appear in the sidebar of the Events page. Select one or more to narrow the results; the query box is ANDed on the end. Selected signals are in the URL (`?signals=1,4`).
 - Viewers use signals; Editors and Admins create, edit and delete them.
 - A signal's filter is read each time a search runs, so editing it changes every search that uses it. Unknown ids are ignored.
-- Signals also narrow aggregate queries and live tail.
+- Signals also narrow aggregate queries, live tail, [dashboards](/features/dashboards-alerts#dashboards) and [alert rules](/features/dashboards-alerts#rules).
 
-API: `/api/signals` (see the [API reference](/reference/api#signals)); `signals` ids are accepted by `GET /api/events?signals=1,4` and in the `POST /api/query` body.
+### Groups
+
+A signal can belong to a **group**, such as "Level" or "Service". Selected signals combine like this:
+
+- Selected signals in the same group are **ORed**: any of them matches.
+- The groups are **ANDed** with each other, and with each selected ungrouped signal.
+- The query box is ANDed on the end.
+
+So selecting **Error** and **Warning** (group "Level") and **api** (group "Service") shows events at either level from the api service. Without groups every selected signal is ANDed, as before.
+
+The sidebar lists ungrouped signals first, then each group under its heading, and a line under the title says how the selection combines (`Level: Error or Warning · Service: api`). Group names are compared ignoring case: a signal put in a group that differs from an existing one only by case takes the existing spelling, while changing only the case of a signal's own group renames the group for all its signals. If two spellings ever exist (two saves at once), the group is named by its oldest signal (lowest id). A group name has at most 100 characters; leave it empty for none. The URL holds only ids (`?signals=1,4`): each signal's group comes from the signal, so moving a signal to another group changes what every link and alert that selects it matches.
+
+A signal that an alert rule uses can't be deleted (the rule would silently match more): remove it from those rules first. Editing it is allowed and changes those rules.
+
+API: `/api/signals` (see the [API reference](/reference/api#signals)); `signals` ids are accepted by `GET /api/events?signals=1,4`, `GET /api/events/export`, the `POST /api/query` body, live tail, and alert rules' `signalIds`.

@@ -28,6 +28,11 @@ public sealed class SlackNotifier(AlertHttpSender http) : IAlertNotifier
             fields.Add(Field("Firing since", since));
         }
 
+        if (m.Signals is { } signals)
+        {
+            fields.Add(Field("Signals", Truncate(Escape(signals), 1900)));
+        }
+
         var blocks = new JsonArray
         {
             new JsonObject
