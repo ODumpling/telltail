@@ -190,6 +190,10 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
             Set-Content $path 'test'
           }
+          # key-a.xmlx tests something only where -Filter also matches 8.3 short names (key-a~1.xml).
+          if (-not (Get-ChildItem "$data\keys" -Filter 'key-*.xml' | Where-Object Name -eq 'key-a.xmlx')) {
+            Write-Warning 'No 8.3 short names on this drive: the look-alike key check proves nothing'
+          }
           & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
           if (Get-Service TellTail -ErrorAction SilentlyContinue) { throw 'service still installed' }
           if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
@@ -222,9 +226,12 @@ jobs:
             -ContentType 'application/json' -Body '{"userName":"admin","password":"smoke test password"}' -SessionVariable session
           Invoke-RestMethod http://localhost:5399/api/events -WebSession $session
           if (-not (Test-Path "$data\hot.duckdb")) { throw "no data in $data" }
-          & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
+          # -InstallDir naming another folder: the relative data path still resolves against the service's own folder.
+          $elsewhere = New-Item -ItemType Directory -Force "$env:TEMP\elsewhere"
+          & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -InstallDir $elsewhere.FullName -RemoveData
           if (Test-Path $data) { throw 'data still present' }
-          if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
+          if (-not (Test-Path "$env:ProgramFiles\TellTail\TellTail.Server.exe")) { throw 'removed the service folder, not -InstallDir' }
+          Remove-Item -Recurse -Force "$env:ProgramFiles\TellTail"
 
       - name: Service logs
         if: failure()
