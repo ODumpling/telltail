@@ -62,6 +62,28 @@ These name one attribute called `http.method`; key `City` of key `billing-addres
 
 The query editor quotes names this way when you click include/exclude in event details.
 
+### Arrays
+
+Square brackets right after a name step into an array:
+
+```tql
+Items[0].Sku = 'A-100'
+Tags[?] = 'beta'
+Items[*].Qty > 0
+Orders[?].Items[?].Sku = 'A-100'
+length(Tags) > 3
+```
+
+- **`[n]`** is the element at index `n`, counting from 0: `Items[0].Sku` is key `Sku` of the first element of `Items`. Like a dotted key, it is missing when there is no such element (`Tags[5] = null` is true for a shorter array). `Items[0]` is the same as ``Items.`0` ``, so on an object it reads the key `0`.
+- **`[?]`** is any element: the condition it is in (a comparison, `in`, a text match, `has()`, `starts_with()` or `ends_with()`) is true when it holds for at least one element. `Tags[?] = 'beta'` matches events whose `Tags` holds `'beta'`, and `Items[?].Qty > 10` those with an item of more than 10.
+- **`[*]`** is every element: the condition is true when it holds for all of them. `Items[*].Qty > 0` matches events where every item has a quantity above 0 (not a missing or non-numeric one). An empty array holds any condition for every element, so `[*]` is true for one; add `length(Items) > 0` to leave those out.
+- Each element compares as its own type, as an attribute does: `Tags[?] = 1` only matches a number element, and a missing key of an element (`Items[?].Qty` on an element without `Qty`) never compares true.
+- A value that isn't an array (missing, text, an object) has no elements, so a condition on `[?]` or `[*]` is false for it, and with `not` true: `not Tags[?] = 'beta'` also matches events without `Tags`. `Tags[?] != 'beta'` is different: it matches events with an element other than `'beta'`.
+- Elements of elements nest: `Orders[?].Items[*].Qty > 0` is true when some order has only items with a quantity above 0, and `Matrix[?][?] = 3` when some row of `Matrix` holds 3.
+- A condition can name one `[?]` or `[*]` path: `Items[?].Qty > Items[?].Min` is an error, while `Items[?].Qty > Items[0].Qty` compares each element with the first. `[?]` and `[*]` work in conditions (filters, an `if`'s condition, `where`, alerts and live tail); aggregates and `group by` take one value per event, so use an index there.
+- `length(p)` of an attribute that is an array is its number of elements (see [Functions](#functions)).
+- A bare `in` followed by `[` is the `in` operator (`x in['a']`), so quote an attribute called `in` to index it: ``` `in`[0] ```.
+
 ### Resource attributes
 
 `@Resource.<key>` reads a resource attribute (OTLP resource attributes, or the `resource` object of JSON ingest). Everything after `@Resource.` is the key, dots included, so no backticks are needed:
@@ -226,7 +248,7 @@ not has(UserId)
 | `ends_with(text, suffix)` | A condition: `text` ends with `suffix` |
 | `lower(text)` | `text` in lower case |
 | `upper(text)` | `text` in upper case |
-| `length(text)` | The number of characters in `text` |
+| `length(text)` | The number of characters in `text`; of an attribute that is an array, its number of elements |
 | `substring(text, start, length)` | Up to `length` characters of `text` from `start` (0 is the first); without `length`, all the rest. Empty past the end |
 | `index_of(text, search)` | Where `search` first starts in `text` (0 is the first character); -1 when it isn't there, 0 when it is empty |
 | `hour_of_day(@Timestamp)` | The hour, 0 to 23, in UTC |
@@ -358,6 +380,7 @@ A word like `select`, `where`, `group`, `by` or `time` is only a keyword where t
 | `time()` bucket width | 1s to 366d |
 | `now()` offset | 36525 days either way |
 | Values in one `in [...]` list | 256 |
+| `[?]` and `[*]` in one property path | 4 |
 | `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
 | Aggregate rows (`POST /api/query` `limit`) | default 1000, max 10000 |

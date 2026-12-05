@@ -160,6 +160,19 @@ public sealed class ClickHouseDialect : ISqlDialect
         + "JSONType(r) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType(r) = 'Bool', 'boolean', JSONType(r) = 'Null', 'null', "
         + $"JSONType(r) = 'Object', 'object', JSONType(r) = 'Array', 'array', NULL), [{Raw(column, path)}])[1]";
 
+    public string JsonArrayLength(string column, string path) =>
+        $"arrayMap(r -> if(JSONType(r) = 'Array', toFloat64(JSONLength(r)), NULL), [{Raw(column, path)}])[1]";
+
+    // JSONExtractArrayRaw gives each element's raw text ([] for a value that isn't an array). Like JSONExtractRaw, it
+    // writes a whole double as an integer (1.0 → 1); ingest stores no whole double that an exact integer comparison
+    // (JsonInteger) could then read differently (see EventNormalizer: those of 2^53 to 2^64 in size become integers).
+    public string AnyElement(string column, string path, string element, string condition) =>
+        $"arrayExists({element} -> {condition}, JSONExtractArrayRaw({Raw(column, path)}))";
+
+    // The raw text is read once.
+    public string EveryElement(string column, string path, string element, string condition) =>
+        $"arrayMap(r -> JSONType(r) = 'Array' AND arrayAll({element} -> {condition}, JSONExtractArrayRaw(r)), [{Raw(column, path)}])[1]";
+
     private static string ParameterType(SqlType type) => type switch
     {
         SqlType.String => "String",

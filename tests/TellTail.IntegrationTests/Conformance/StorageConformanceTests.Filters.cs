@@ -130,6 +130,20 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, FunctionLabels(FunctionEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
+    /// <summary>Array elements (<c>[?]</c>, <c>[*]</c>), indexes and <c>length()</c> of arrays: the store and live tail match the same events.</summary>
+    [Theory]
+    [MemberData(nameof(Arrays), MemberType = typeof(FilterCases))]
+    public async Task Arrays_match_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("arrays", ArrayEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, ArrayLabels(stored));
+        Assert.Equal(expected, ArrayLabels(ArrayEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
     /// <summary><c>lower()</c> and <c>upper()</c>: live tail changes case as this store does, whatever its Unicode data.</summary>
     [Theory]
     [MemberData(nameof(CaseFunctions), MemberType = typeof(FilterCases))]
@@ -207,6 +221,13 @@ public abstract partial class StorageConformanceTests<TBackend>
             UpToTheLimit(i => $"index_of(a{i},b{i})=1"),
             UpToTheLimit(i => $"typeof(a{i})='x'"),
             UpToTheLimit(i => $"starts_with(a{i},b{i})"),
+
+            // Arrays: elements nested as deep as a path allows, and as many as fit.
+            "arr" + string.Concat(Enumerable.Repeat("[?]", TqlParser.MaxElementSteps)) + " = 1",
+            UpToTheLimit(i => $"a{i}[?]=b{i}"),
+            UpToTheLimit(i => $"a[*][?].b{i}[*][?]={i}"),
+            UpToTheLimit(i => $"a{i}[?] in [0,'1',null]"),
+            UpToTheLimit(i => $"length(a{i})=1"),
         };
     }
 
@@ -306,6 +327,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] FunctionLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(FunctionEvents, x => x.Id == e.Id)).Order().Select(i => $"f{i + 1}")];
+
+    private static string[] ArrayLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(ArrayEvents, x => x.Id == e.Id)).Order().Select(i => $"a{i + 1}")];
 
     private static string[] IntegerLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(IntegerEvents, x => x.Id == e.Id)).Order().Select(i => $"i{i + 1}")];

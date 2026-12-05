@@ -107,6 +107,21 @@ public sealed class DuckDbDialect : ISqlDialect
         + "WHEN 'HUGEINT' THEN 'number' WHEN 'DOUBLE' THEN 'number' WHEN 'BOOLEAN' THEN 'boolean' WHEN 'NULL' THEN 'null' "
         + "WHEN 'OBJECT' THEN 'object' WHEN 'ARRAY' THEN 'array' END";
 
+    public string JsonArrayLength(string column, string path) =>
+        $"CASE WHEN json_type({column}, {path}) = 'ARRAY' THEN CAST(json_array_length({column}, {path}) AS DOUBLE) END";
+
+    // list_bool_or/and of an empty list is NULL; so is the list of a value that isn't an array.
+    public string AnyElement(string column, string path, string element, string condition) =>
+        $"coalesce(list_bool_or(list_transform({Elements(column, path)}, lambda {element}: {condition})), false)";
+
+    public string EveryElement(string column, string path, string element, string condition) =>
+        $"(coalesce(json_type({column}, {path}), '') = 'ARRAY' AND coalesce(list_bool_and(list_transform({Elements(column, path)}, lambda {element}: {condition})), true))";
+
+    // The elements of the JSON array at path, each a JSON value that keeps its type (1.0 stays a double, null stays JSON
+    // null: a cast to JSON[] would make it SQL NULL); NULL when the value isn't an array.
+    private static string Elements(string column, string path) =>
+        $"CASE WHEN json_type({column}, {path}) = 'ARRAY' THEN json_extract(json_extract({column}, {path}), '$[*]') END";
+
     private const string MicrosecondsPerDay = "86400000000";
 
     // The key of double d: an integral value in the 64-bit integer range as integer text (so 1.0 groups with 1),

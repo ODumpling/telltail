@@ -31,6 +31,9 @@ public static partial class TqlParser
     /// <summary>Most <c>group by</c> keys.</summary>
     public const int MaxGroupKeys = 8;
 
+    /// <summary>The most <c>[?]</c> and <c>[*]</c> one property path can have (each nests its condition in another loop over elements).</summary>
+    public const int MaxElementSteps = 4;
+
     /// <summary>Narrowest and widest <c>time(...)</c> bucket.</summary>
     public static readonly TimeSpan MinBucket = TimeSpan.FromSeconds(1);
 
@@ -287,6 +290,8 @@ public static partial class TqlParser
                 throw new TqlException($"{name} takes a property or an expression such as Bytes / 1024, not {(node is Literal ? "a value" : "a condition")}.", node.Span);
             }
 
+            RequireNoElement(argument);
+
             if (function is AggregateFunction.Count or AggregateFunction.CountDistinct)
             {
                 return argument is Property ? argument : RequireKeyType(argument, name);
@@ -357,6 +362,8 @@ public static partial class TqlParser
                 throw new TqlException("Group by time(...) or a property or expression, such as group by time(5m), @Service.", node.Span);
             }
 
+            RequireNoElement((Operand)node);
+
             if (node is not Property property)
             {
                 return new ExpressionGroup(RequireKeyType((Operand)node, "group by"), node.Span);
@@ -374,10 +381,120 @@ public static partial class TqlParser
 
         private Property? PropertyOf(Token token) => token.Kind switch
         {
-            TokenKind.Identifier => new AttributeProperty(token.Path!, token.Span),
+            TokenKind.Identifier => Attribute(token),
             TokenKind.BuiltIn => BuiltIn(token),
             _ => null,
         };
+
+        // An attribute, or with [?] or [*], an element of one: Orders[?].Items[*].Qty is key Qty of every element of the
+        // Items of any element of Orders.
+        private static Property Attribute(Token token)
+        {
+            var path = token.Path!;
+            if (token.Elements is not { } elements)
+            {
+                return new AttributeProperty(path, token.Span);
+            }
+
+            Property property = new AttributeProperty([.. path.Take(elements[0].At)], token.Span);
+            for (var i = 0; i < elements.Count; i++)
+            {
+                var (at, end) = (elements[i].At, i + 1 < elements.Count ? elements[i + 1].At : path.Count);
+                property = new ElementProperty(property, elements[i].Quantifier, [.. path.Skip(at).Take(end - at)], token.Span);
+            }
+
+            return property;
+        }
+
+        // A condition that names an array element (Tags[?], Items[*].Qty) holds for any or every element: an ArrayMatch
+        // for each [?] or [*] of its path, the first outermost.
+        private static Predicate Quantify(Predicate condition)
+        {
+            var elements = new List<ElementProperty>();
+            switch (condition)
+            {
+                case Comparison c:
+                    Elements(c.Property, elements);
+                    break;
+                case TextMatch m:
+                    Elements(m.Property, elements);
+                    break;
+                case InList l:
+                    Elements(l.Property, elements);
+                    break;
+                case HasPredicate h:
+                    Elements(h.Property, elements);
+                    break;
+                case ValueComparison v:
+                    Elements(v.Left, elements);
+                    Elements(v.Right, elements);
+                    break;
+                case TextTest t:
+                    Elements(t.Text, elements);
+                    Elements(t.Affix, elements);
+                    break;
+            }
+
+            if (elements.Count == 0)
+            {
+                return condition;
+            }
+
+            if (elements.Count > 1)
+            {
+                throw new TqlException(
+                    "A condition can name one array element ([?] or [*]); test each element on its own and join the conditions with and/or.",
+                    elements[1].Span);
+            }
+
+            var result = condition;
+            for (var element = elements[0]; element is not null; element = element.Array as ElementProperty)
+            {
+                result = new ArrayMatch(element.Array, element.Quantifier, result, condition.Span);
+            }
+
+            return result;
+        }
+
+        // The elements an operand names, outside its if conditions (which are matched on their own).
+        private static void Elements(Operand operand, List<ElementProperty> found)
+        {
+            switch (operand)
+            {
+                case ElementProperty element:
+                    found.Add(element);
+                    break;
+                case Arithmetic a:
+                    Elements(a.Left, found);
+                    Elements(a.Right, found);
+                    break;
+                case Negation n:
+                    Elements(n.Operand, found);
+                    break;
+                case FunctionCall f:
+                    foreach (var argument in f.Arguments)
+                    {
+                        Elements(argument, found);
+                    }
+
+                    break;
+                case Conditional c:
+                    Elements(c.Then, found);
+                    Elements(c.Else, found);
+                    break;
+            }
+        }
+
+        // [?] and [*] only stand for elements in conditions; aggregates and group keys take one value per event.
+        private static void RequireNoElement(Operand operand)
+        {
+            var elements = new List<ElementProperty>();
+            Elements(operand, elements);
+            if (elements.Count > 0)
+            {
+                throw new TqlException("[?] and [*] test the elements of an array in a condition, such as Tags[?] = 'beta'; use an index, such as Tags[0], for one element.", elements[0].Span);
+            }
+        }
 
         private static AggregateFunction? AggregateName(string name) => name.ToLowerInvariant() switch
         {
@@ -419,7 +536,7 @@ public static partial class TqlParser
 
                 if (precedence == ComparisonPrecedence)
                 {
-                    if (left is TextTest test)
+                    if (Unwrap(left) is TextTest test)
                     {
                         throw new TqlException(
                             $"{test.Operator.Name()}() is a condition, not a value; use it on its own or with and/or, such as {test.Operator.Name()}(@Message, 'GET') and @Level = 'Error'.",
@@ -433,14 +550,14 @@ public static partial class TqlParser
 
                     if (op.Kind == TokenKind.Not || IsWord(op, "in"))
                     {
-                        left = ParseInList(left, op);
+                        left = Quantify(ParseInList(left, op));
                         continue;
                     }
 
                     var operand = ParseExpression(precedence);
-                    left = TextOperator(op) is { } textOperator
+                    left = Quantify(TextOperator(op) is { } textOperator
                         ? BindTextMatch(left, op, textOperator, operand, text)
-                        : BindComparison(left, op, operand);
+                        : BindComparison(left, op, operand));
                     continue;
                 }
 
@@ -534,7 +651,7 @@ public static partial class TqlParser
         }
 
         // has(property); the caller has consumed 'has' and the current token is '('.
-        private HasPredicate ParseHas(Token has)
+        private Predicate ParseHas(Token has)
         {
             var open = Advance();
             var argument = Advance();
@@ -552,7 +669,7 @@ public static partial class TqlParser
             }
 
             var close = Advance();
-            return new HasPredicate(property, TextSpan.Between(has.Span, close.Span));
+            return Quantify(new HasPredicate(property, TextSpan.Between(has.Span, close.Span)));
         }
 
         // name(argument, ...); the caller has consumed the name and the current token is '('.
@@ -592,8 +709,8 @@ public static partial class TqlParser
             return name.Text.ToLowerInvariant() switch
             {
                 "now" => arguments.Count == 0 ? new NowLiteral(TimeSpan.Zero, span) : throw new TqlException("now() takes no arguments.", span),
-                "starts_with" => BindTextTest(TextTestOperator.StartsWith, arguments, span),
-                "ends_with" => BindTextTest(TextTestOperator.EndsWith, arguments, span),
+                "starts_with" => Quantify(BindTextTest(TextTestOperator.StartsWith, arguments, span)),
+                "ends_with" => Quantify(BindTextTest(TextTestOperator.EndsWith, arguments, span)),
                 "lower" => BindFunction(TqlFunction.Lower, arguments, span),
                 "upper" => BindFunction(TqlFunction.Upper, arguments, span),
                 "length" => BindFunction(TqlFunction.Length, arguments, span),
@@ -645,8 +762,8 @@ public static partial class TqlParser
                 TqlFunction.HourOfDay or TqlFunction.DayOfWeek => arguments[0] is BuiltInProperty { Field: Query.BuiltIn.Timestamp } timestamp
                     ? [timestamp]
                     : throw new TqlException($"{name} takes @Timestamp, such as {example}.", arguments[0].Span),
-                TqlFunction.TypeOf => arguments[0] is AttributeProperty attribute
-                    ? [attribute]
+                TqlFunction.TypeOf => arguments[0] is AttributeProperty or ElementProperty
+                    ? [(Property)arguments[0]]
                     : throw new TqlException($"{name} takes an attribute, such as {example}; built-ins and resource attributes have fixed types.", arguments[0].Span),
                 TqlFunction.Substring => [RequireText(arguments[0], name), .. arguments.Skip(1).Select(a => RequireCount(a, name))],
                 TqlFunction.IndexOf => [RequireText(arguments[0], name), RequireText(arguments[1], name)],
@@ -843,6 +960,7 @@ public static partial class TqlParser
             Conditional c => 1 + Math.Max(Depth(c.Condition), Math.Max(Depth(c.Then), Depth(c.Else))),
             FunctionCall f => 1 + f.Arguments.Max(Depth),
             TextTest t => Math.Max(Depth(t.Text), Depth(t.Affix)),
+            ArrayMatch m => 1 + Depth(m.Condition),
             AndPredicate a => Math.Max(Depth(a.Left), Depth(a.Right)),
             OrPredicate o => Math.Max(Depth(o.Left), Depth(o.Right)),
             NotPredicate n => Depth(n.Operand),
@@ -1109,6 +1227,9 @@ public static partial class TqlParser
 
             return new Comparison(property, op, Typed(property, op, literal), span);
         }
+
+        // The condition an ArrayMatch tests on each element (the innermost, for an element of an element).
+        private static TqlNode Unwrap(TqlNode node) => node is ArrayMatch match ? Unwrap(match.Condition) : node;
 
         private static Literal Flip(Literal literal, ref ComparisonOperator op)
         {

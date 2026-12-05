@@ -50,13 +50,27 @@ function segmentEnd(text: string, pos: number): number {
 
 const isSegmentStart = (c: string | undefined) => c !== undefined && (c === '`' || nameStart.test(c))
 
-// segment ('.' segment)*, keeping a trailing '.' so `Customer.` can be completed.
-function pathEnd(text: string, pos: number): number {
+/** An array step right after a name: `[n]`, `[?]` or `[*]`. */
+const arrayStep = /^\[(?:\?|\*|\d+)\]/
+
+/**
+ * segment ('.' segment | array step)*, keeping a trailing '.' so `Customer.` can be completed. Array steps only with
+ * `elements` (attribute paths), and not after a bare keyword or `in` (`x in['a']` is the in operator and a list).
+ */
+function pathEnd(text: string, pos: number, elements = false): number {
   let i = segmentEnd(text, pos)
-  while (text[i] === '.') {
+  let steps = elements && (text[pos] === '`' || !/^(in|and|or|not|true|false|null)$/i.test(text.slice(pos, i)))
+  for (;;) {
+    const step = steps ? arrayStep.exec(text.slice(i)) : null
+    if (step) {
+      i += step[0].length
+      continue
+    }
+    if (text[i] !== '.') break
     i++
     if (!isSegmentStart(text[i])) break
     i = segmentEnd(text, i)
+    steps = elements
   }
   return i
 }
@@ -81,7 +95,7 @@ function readToken(text: string, pos: number): { type: TokenType; end: number } 
     return { type: 'number', end: pos + match[0].length }
   }
   if (isSegmentStart(c)) {
-    const end = pathEnd(text, pos)
+    const end = pathEnd(text, pos, true)
     const word = text.slice(pos, end).toLowerCase()
     return { type: keywords.has(word) ? 'keyword' : atoms.has(word) ? 'atom' : 'name', end }
   }
@@ -109,14 +123,21 @@ export function tokenize(text: string): Token[] {
   return tokens
 }
 
-/** A path's keys, unquoted: `` Customer.`a.b` `` → `['Customer', 'a.b']`. A trailing '.' adds an empty last key. */
+/**
+ * A path's keys, unquoted: `` Customer.`a.b` `` → `['Customer', 'a.b']`. A trailing '.' adds an empty last key. An array
+ * step is a key of its own: `Items[0].Sku` → `['Items', '0', 'Sku']`, `Tags[?]` → `['Tags', '?']`.
+ */
 export function pathKeys(text: string): string[] {
   const keys: string[] = []
   let pos = 0
   while (pos <= text.length) {
-    const end = pos < text.length ? segmentEnd(text, pos) : pos
+    let end = pos < text.length ? segmentEnd(text, pos) : pos
     const raw = text.slice(pos, end)
     keys.push(raw.startsWith('`') ? raw.slice(1, raw.endsWith('`') && raw.length > 1 ? -1 : undefined).replaceAll('``', '`') : raw)
+    for (let step = arrayStep.exec(text.slice(end)); step; step = arrayStep.exec(text.slice(end))) {
+      keys.push(step[0].slice(1, -1))
+      end += step[0].length
+    }
     if (text[end] !== '.') break
     pos = end + 1
   }
@@ -130,7 +151,7 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
   ['ends_with', '(text, suffix)'],
   ['lower', '(text)'],
   ['upper', '(text)'],
-  ['length', '(text)'],
+  ['length', '(text or array)'],
   ['substring', '(text, start, length)'],
   ['index_of', '(text, search)'],
   ['hour_of_day', '(@Timestamp)'],

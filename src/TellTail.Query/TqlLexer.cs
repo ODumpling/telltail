@@ -39,17 +39,24 @@ internal enum TokenKind
 /// <param name="Number">A number's value; a duration's count of <see cref="Text"/> units.</param>
 /// <param name="Path">An identifier's key path, unquoted; the keys after a built-in's name (<c>@Resource.a.b</c>), else empty.</param>
 /// <param name="Integer">A number's exact value when written as digits only (<see cref="NumberLiteral.ParseInteger"/>).</param>
+/// <param name="Elements">
+/// An identifier's <c>[?]</c> and <c>[*]</c>, in order: each with the number of <see cref="Path"/> keys before it
+/// (<c>Orders[?].Items[*].Qty</c> has (1, Any) and (2, Every)); null when it has none. An index (<c>[0]</c>) is a key.
+/// </param>
 internal readonly record struct Token(
-    TokenKind Kind, TextSpan Span, string Text = "", double Number = 0, IReadOnlyList<string>? Path = null, Int128? Integer = null);
+    TokenKind Kind, TextSpan Span, string Text = "", double Number = 0, IReadOnlyList<string>? Path = null, Int128? Integer = null,
+    IReadOnlyList<(int At, Quantifier Quantifier)>? Elements = null);
 
 /// <summary>
 /// Splits TQL into tokens. Keywords are case-insensitive; property names are not. A property path is dot-separated
 /// names, each either bare (letters, digits, <c>_</c>; not starting with a digit) or backtick-quoted, for any other
 /// key (<c>`http.method`</c>, <c>Customer.`a-b`</c>; write <c>``</c> for a backtick inside one). A quoted name is never
-/// a keyword.
+/// a keyword. An attribute path can step into arrays, right after a name: <c>[0]</c> (an element), <c>[?]</c> (any
+/// element) or <c>[*]</c> (every element), as in <c>Items[0].Sku</c>.
 /// </summary>
 internal sealed class TqlLexer(string text)
 {
+
     private static readonly Dictionary<string, TokenKind> Keywords = new(StringComparer.OrdinalIgnoreCase)
     {
         ["and"] = TokenKind.And,
@@ -297,14 +304,30 @@ internal sealed class TqlLexer(string text)
             return new Token(keyword, new TextSpan(start, _position - start));
         }
 
-        ReadPathTail(path);
-        return new Token(TokenKind.Identifier, new TextSpan(start, _position - start), text[start.._position], Path: path);
+        var elements = new List<(int At, Quantifier Quantifier)>();
+        ReadPathTail(path, elements, bareIn: text[start] != '`' && path[0].Equals("in", StringComparison.OrdinalIgnoreCase));
+        return new Token(
+            TokenKind.Identifier, new TextSpan(start, _position - start), text[start.._position], Path: path, Elements: elements.Count > 0 ? elements : null);
     }
 
-    private void ReadPathTail(List<string> path)
+    // ('.' segment | '[' index ']' | '[?]' | '[*]')*, the brackets only with elements (attribute paths). A list never
+    // follows a name directly, but for in itself: a bare in followed by [ is the operator and a list (x in['a']), so an
+    // attribute called in is quoted to index it (`in`[0]).
+    private void ReadPathTail(List<string> path, List<(int At, Quantifier Quantifier)>? elements = null, bool bareIn = false)
     {
-        while (Peek(0) == '.')
+        while (true)
         {
+            if (elements is not null && Peek(0) == '[' && !(bareIn && path.Count == 1))
+            {
+                ReadArrayStep(path, elements);
+                continue;
+            }
+
+            if (Peek(0) != '.')
+            {
+                return;
+            }
+
             _position++;
             if (!IsIdentifierStart(Peek(0)) && Peek(0) != '`')
             {
@@ -313,6 +336,50 @@ internal sealed class TqlLexer(string text)
 
             path.Add(ReadSegment());
         }
+    }
+
+    // [n], [?] or [*] at '['.
+    private void ReadArrayStep(List<string> path, List<(int At, Quantifier Quantifier)> elements)
+    {
+        var start = _position;
+        if (Peek(1) is '?' or '*' && Peek(2) == ']')
+        {
+            elements.Add((path.Count, Peek(1) == '?' ? Quantifier.Any : Quantifier.Every));
+            if (elements.Count > TqlParser.MaxElementSteps)
+            {
+                throw new TqlException($"Too many [?] and [*] in one path (over {TqlParser.MaxElementSteps}).", new TextSpan(start, 3));
+            }
+
+            _position += 3;
+            return;
+        }
+
+        var end = _position + 1;
+        while (end < text.Length && char.IsAsciiDigit(text[end]))
+        {
+            end++;
+        }
+
+        if (end == _position + 1 || end >= text.Length || text[end] != ']')
+        {
+            throw new TqlException("After a name, [ takes an array index, ? or *, such as Items[0].Sku, Tags[?] or Items[*].Qty.", new TextSpan(start, 1));
+        }
+
+        var digits = text[(_position + 1)..end];
+        var span = new TextSpan(start, end + 1 - start);
+        if (digits.Length > 1 && digits[0] == '0')
+        {
+            throw new TqlException("Write an array index without leading zeros, such as [1].", span);
+        }
+
+        // The stores take an index as a 32-bit int; no array has that many elements.
+        if (!int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var index) || index == int.MaxValue)
+        {
+            throw new TqlException("Array index is too large.", span);
+        }
+
+        path.Add(digits);
+        _position = end + 1;
     }
 
     // A bare name, or a backtick-quoted one (`` is an escaped backtick).

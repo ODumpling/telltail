@@ -739,6 +739,108 @@ public static class FilterCases
         { "length(path) + index_of(path, '/') = 10", ["f1", "f2"] },
     };
 
+    /// <summary>Arrays of every kind of value, nested, empty, and values that aren't arrays where others have one.</summary>
+    public static readonly LogEvent[] ArrayEvents =
+    [
+        Event("a0000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "a1", 1,
+            """{"Tags":["alpha","beta"],"Items":[{"Sku":"A1","Qty":2},{"Sku":"B2","Qty":0.5}],"Orders":[{"Items":[{"Sku":"X","Qty":1}]},{"Items":[]}]}"""),
+        Event("a0000000-0000-0000-0000-000000000002", T0.AddSeconds(1), LogLevels.Information, "a2", 2,
+            """{"Tags":["beta"],"Items":[{"Sku":"C3","Qty":0},{"Sku":"D4","Qty":"3"}],"Matrix":[[1,2],[3]]}"""),
+        Event("a0000000-0000-0000-0000-000000000003", T0.AddSeconds(2), LogLevels.Information, "a3", 3,
+            """{"Tags":[],"Items":[],"Orders":[{"Items":[{"Sku":"Y","Qty":5},{"Sku":"Z","Qty":6}]}]}"""),
+        Event("a0000000-0000-0000-0000-000000000004", T0.AddSeconds(3), LogLevels.Information, "a4", 4,
+            """{"Tags":"beta","Items":{"0":{"Sku":"obj"}},"Mixed":[1,"1",true,null,{"a":1},[1],1.5,9007199254740993,1.0]}"""),
+        Event("a0000000-0000-0000-0000-000000000005", T0.AddSeconds(4), LogLevels.Information, "a5", 5,
+            """{"Tags":["Beta","gamma",null],"Items":[{"Sku":"E5","Qty":1,"Tags":["x"]}],"n":[1e400,"😀x"]}"""),
+        Event("a0000000-0000-0000-0000-000000000006", T0.AddSeconds(5), LogLevels.Information, "a6", 6, "{}"),
+        Event("a0000000-0000-0000-0000-000000000007", T0.AddSeconds(6), LogLevels.Information, "a7", 7,
+            """{"Tags":[["beta"]],"Items":[null,{"Qty":1}],"Matrix":[]}"""),
+    ];
+
+    /// <summary>Over <see cref="ArrayEvents"/>: the labels (a1 = the first event, ...) of the matches.</summary>
+    public static TheoryData<string, string[]> Arrays => new()
+    {
+        // [?]: any element; false when the value isn't an array, so not ... also matches those.
+        { "Tags[?] = 'beta'", ["a1", "a2"] },
+        { "not Tags[?] = 'beta'", ["a3", "a4", "a5", "a6", "a7"] },
+        { "Tags[?] != 'beta'", ["a1", "a5", "a7"] },
+        { "Tags[?] ci_contains 'BET'", ["a1", "a2", "a5"] },
+        { "Tags[?] like 'g%'", ["a5"] },
+        { "Tags[?] matches '^a'", ["a1"] },
+        { "Tags[?] in ['alpha', 'gamma']", ["a1", "a5"] },
+        { "Tags[?] not in ['beta']", ["a1", "a5", "a7"] },
+        { "Tags[?] = null", ["a5"] },
+        { "has(Tags[?])", ["a1", "a2", "a5", "a7"] },
+        { "starts_with(Tags[?], 'gam')", ["a5"] },
+        { "ends_with('xbeta', Tags[?])", ["a1", "a2"] },
+        { "length(Tags[?]) = 5", ["a1", "a5"] },
+        { "typeof(Tags[?]) = 'array'", ["a7"] },
+        { "Tags[?][0] = 'beta'", ["a7"] },
+        { "Items[?].Qty > 1", ["a1"] },
+        { "Items[?].Qty * 2 = 1", ["a1"] },
+        { "Items[?].Qty = Items[0].Qty", ["a1", "a2", "a5"] },
+        { "Items[?].Sku = 'obj'", [] },
+
+        // [*]: every element; true for an empty array.
+        { "Tags[*] = 'beta'", ["a2", "a3"] },
+        { "Tags[*] != 'beta'", ["a3", "a5", "a7"] },
+        { "Items[*].Qty > 0", ["a1", "a3", "a5"] },
+        { "Items[*].Qty >= 0", ["a1", "a3", "a5"] },
+        { "not Items[*].Qty > 0", ["a2", "a4", "a6", "a7"] },
+        { "has(Items[*])", ["a1", "a2", "a3", "a5"] },
+        { "Tags[*] = 'beta' and length(Tags) > 0", ["a2"] },
+
+        // Elements of elements.
+        { "Items[?].Tags[?] = 'x'", ["a5"] },
+        { "Orders[?].Items[?].Sku = 'Y'", ["a3"] },
+        { "Orders[?].Items[*].Qty > 0", ["a1", "a3"] },
+        { "Orders[*].Items[?].Qty > 0", ["a3"] },
+        { "Matrix[?][?] = 3", ["a2"] },
+        { "Matrix[*][*] > 0", ["a2", "a7"] },
+        { "Matrix[*][?] = 1", ["a7"] },
+        { "Matrix[*][?] > 1", ["a2", "a7"] },
+
+        // Elements of every type: each compares as its own type.
+        { "Mixed[?] = 1", ["a4"] },
+        { "Mixed[?] = '1'", ["a4"] },
+        { "Mixed[?] = true", ["a4"] },
+        { "Mixed[?] = 1.5", ["a4"] },
+        { "Mixed[?] = 9007199254740993", ["a4"] },
+        { "Mixed[?] = 9007199254740994", [] },
+        { "Mixed[?] in [9007199254740993, 'x']", ["a4"] },
+        { "Mixed[?].a = 1", ["a4"] },
+        { "Mixed[?][0] = 1", ["a4"] },
+        { "typeof(Mixed[?]) = 'null'", ["a4"] },
+        { "typeof(Mixed[?]) = 'object'", ["a4"] },
+        { "Mixed[*] != 'x'", ["a4"] },
+        { "n[?] > 1e300", ["a5"] },
+        { "n[?] = '😀x'", ["a5"] },
+
+        // An index: an element by its position from 0 (or, of an object, the key with that name, like `0`).
+        { "Tags[0] = 'alpha'", ["a1"] },
+        { "Tags[1] = 'beta'", ["a1"] },
+        { "Items[0].Sku = 'A1'", ["a1"] },
+        { "Items[1].Qty = 0.5", ["a1"] },
+        { "Items[0].Sku = 'obj'", ["a4"] },
+        { "Orders[0].Items[1].Sku = 'Z'", ["a3"] },
+        { "Matrix[0][1] = 2", ["a2"] },
+        { "Tags[5] = null and Tags[0] = 'alpha'", ["a1"] },
+
+        // length(): an array's elements; text's code points.
+        { "length(Tags) = 2", ["a1"] },
+        { "length(Tags) = 0", ["a3"] },
+        { "length(Tags) = 4", ["a4"] },
+        { "length(Items) = 1", ["a5"] },
+        { "length(Items) = null", ["a4", "a6"] },
+        { "length(Orders[0].Items) = 2", ["a3"] },
+        { "length(Orders[?].Items) = 0", ["a1"] },
+        { "length(n[1]) = 2", ["a5"] },
+
+        // In if and with and/or.
+        { "if Tags[?] = 'beta' then 1 else 0 = 1", ["a1", "a2"] },
+        { "Items[?].Qty = 0.5 or Tags[?] = 'gamma'", ["a1", "a5"] },
+    };
+
     /// <summary>
     /// <c>lower()</c> and <c>upper()</c> where stores differ (Unicode versions, ß, one code point to several): live tail
     /// changes case as the store does, so they match the same events of <see cref="FunctionEvents"/> and <see cref="CasedEvents"/>.
