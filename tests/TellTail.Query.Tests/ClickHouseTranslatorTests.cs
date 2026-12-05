@@ -5,22 +5,28 @@ namespace TellTail.Query.Tests;
 /// <summary>Golden tests: TQL → ClickHouse SQL + parameters (run for real by the ClickHouse integration tests).</summary>
 public sealed class ClickHouseTranslatorTests
 {
-    private const string Raw = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
-        + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
-    private const string Num = $"multiIf(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), "
-        + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), toFloat64OrNull({Raw}), NULL)";
+    // Each step's JSON with a fraction on the whole doubles ClickHouse writes as digits it can't read back (#218).
+    internal const string Repair = """if(JSONType(tql_x) = 'Null' AND match(tql_x, '^[\\[{]'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND """
+        + """isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), """
+        + """extractAll(tql_x, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), tql_x)""";
+    internal const string Raw = "arrayFold((acc, k) -> arrayMap(tql_x -> " + Repair + ", [if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
+        + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k))])[1], JSONExtract({tql0:String}, 'Array(String)'), attributes)";
+    // A value read once (tql_r) from the walk.
+    private const string Num = "arrayMap(tql_r -> multiIf(JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat(tql_r), "
+        + "JSONType(tql_r) = 'Null' AND match(tql_r, '^-?[0-9]+$'), toFloat64OrNull(tql_r), NULL), [" + Raw + "])[1]";
+    private const string IsNull = "arrayMap(tql_r -> JSONType(tql_r) = 'Null' AND NOT match(tql_r, '^-?[0-9]+$'), [" + Raw + "])[1]";
     // The leaf's text, and its type read from the column (JSONExtractRaw writes a whole double without its decimal
     // point) with the position of each key's value in its parent, from one walk of the path.
-    private const string Walk = "arrayFold((acc, k) -> (if(JSONType(acc.1) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
-        + "JSONExtractRaw(acc.1, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc.1, k)), arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
+    private const string Walk = "arrayFold((acc, k) -> (arrayMap(tql_x -> " + Repair + ", [if(JSONType(acc.1) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, "
+        + "JSONExtractRaw(acc.1, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc.1, k))])[1], arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
         + "if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', "
         + "toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), JSONExtract({tql0:String}, 'Array(String)'), (attributes, emptyArrayInt64()))";
     private const string Exact = "arrayMap(t -> if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1]))) IN ('Int64', 'UInt64'), "
         + $"toInt128OrNull(tupleElement(t, 1)), NULL), [{Walk}])[1]";
     private const string IndexExact = "arrayMap(t -> if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1], tupleElement(t, 2)[2]))) "
         + $"IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL), [{Walk}])[1]";
-    private const string Str = $"if(JSONType({Raw}) = 'String', JSONExtractString({Raw}), NULL)";
-    private const string Bool = $"if(JSONType({Raw}) = 'Bool', JSONExtractBool({Raw}) = 1, NULL)";
+    private const string Str = "arrayMap(tql_r -> if(JSONType(tql_r) = 'String', JSONExtractString(tql_r), NULL), [" + Raw + "])[1]";
+    private const string Bool = "arrayMap(tql_r -> if(JSONType(tql_r) = 'Bool', JSONExtractBool(tql_r) = 1, NULL), [" + Raw + "])[1]";
 
     private const string Rank = "(length(s) - 1) * {tql2:Float64}";
     private const string Lo = $"s[toUInt64(floor({Rank})) + 1]";
@@ -37,7 +43,7 @@ public sealed class ClickHouseTranslatorTests
         { "Elapsed > 500", $"coalesce({Num} > {{tql1:Float64}}, false)", ["[\"Elapsed\"]", 500.0] },
         { "Service = 'api'", $"coalesce({Str} = {{tql1:String}}, false)", ["[\"Service\"]", "api"] },
         { "Enabled = true", $"coalesce({Bool} = {{tql1:Bool}}, false)", ["[\"Enabled\"]", true] },
-        { "Missing = null", $"(JSONType({Raw}) = 'Null' AND NOT match({Raw}, '^-?[0-9]+$'))", ["[\"Missing\"]"] },
+        { "Missing = null", $"({IsNull})", ["[\"Missing\"]"] },
         { "Http.`a.b`.`c\"d` = 'x'", $"coalesce({Str} = {{tql1:String}}, false)", ["[\"Http\",\"a.b\",\"c\\u0022d\"]", "x"] },
         {
             "@Resource.service.version = '1.2'",
@@ -46,7 +52,7 @@ public sealed class ClickHouseTranslatorTests
         },
         { "@Message like 'a_b%'", "(message LIKE {tql0:String})", ["a\\_b%"] },
         { "@Level not in ['Error', 'Fatal']", "(NOT (level IN ({tql0:String}, {tql1:String})))", ["Error", "Fatal"] },
-        { "Service in ['a', 'b', null]", $"(coalesce({Str} IN ({{tql1:String}}, {{tql2:String}}), false) OR (JSONType({Raw}) = 'Null' AND NOT match({Raw}, '^-?[0-9]+$')))", ["[\"Service\"]", "a", "b"] },
+        { "Service in ['a', 'b', null]", $"(coalesce({Str} IN ({{tql1:String}}, {{tql2:String}}), false) OR ({IsNull}))", ["[\"Service\"]", "a", "b"] },
         { "@EventType in [-1, 4, 4.5, 5]", "(template_hash IN ({tql0:Float64}, {tql1:Float64}))", [4.0, 5.0] },
         { "@EventType = -1", "(toFloat64(template_hash) = toFloat64({tql0:Float64}))", [-1.0] },
         {
@@ -108,9 +114,9 @@ public sealed class ClickHouseTranslatorTests
             $"multiIf(isInfinite({d}), if({d} > 0, '1.7976931348623157e308', '-1.7976931348623157e308'), "
             + $"{d} = trunc({d}) AND {d} >= -9.223372036854775808e18 AND {d} < 9.223372036854775808e18, toString(toInt64({d})), "
             + $"{d} = trunc({d}) AND {d} >= 0 AND {d} < 1.8446744073709551616e19, toString(toUInt64({d})), toString({d}))";
-        var status = $"multiIf(JSONType({Raw}) = 'Double', {Key($"JSONExtractFloat({Raw})")}, "
-            + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), {Key($"toFloat64OrNull({Raw})")}, "
-            + $"JSONType({Raw}) = 'Null', NULL, JSONType({Raw}) = 'Int64', toString(JSONExtractInt({Raw})), {Raw})";
+        var status = $"arrayMap(tql_r -> multiIf(JSONType(tql_r) = 'Double', {Key("JSONExtractFloat(tql_r)")}, "
+            + $"JSONType(tql_r) = 'Null' AND match(tql_r, '^-?[0-9]+$'), {Key("toFloat64OrNull(tql_r)")}, "
+            + $"JSONType(tql_r) = 'Null', NULL, JSONType(tql_r) = 'Int64', toString(JSONExtractInt(tql_r)), tql_r), [{Raw}])[1]";
         Assert.Equal(
             $"SELECT {status} AS g0, if(mapContains(resource, {{tql1:String}}), resource[{{tql1:String}}], NULL) AS g1, "
             + $"count(DISTINCT {status.Replace("tql0", "tql2", StringComparison.Ordinal)}) AS a0 FROM events "

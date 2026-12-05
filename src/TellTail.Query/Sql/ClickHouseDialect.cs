@@ -34,26 +34,24 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string JsonPath(IReadOnlyList<string> keys) => JsonSerializer.Serialize(keys);
 
-    public string JsonValue(string column, string path, SqlType type)
+    // Each of these reads the value's raw text once (ReadOnce), and tests it as tql_r.
+    public string JsonValue(string column, string path, SqlType type) => ReadOnce(column, path, type switch
     {
-        var raw = Raw(column, path);
-        return type switch
-        {
-            SqlType.String => $"if(JSONType({raw}) = 'String', JSONExtractString({raw}), NULL)",
-            SqlType.Number => $"multiIf(JSONType({raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({raw}), {Overflowed(raw)}, toFloat64OrNull({raw}), NULL)",
-            SqlType.Boolean => $"if(JSONType({raw}) = 'Bool', JSONExtractBool({raw}) = 1, NULL)",
-            _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
-        };
-    }
+        SqlType.String => "if(JSONType(tql_r) = 'String', JSONExtractString(tql_r), NULL)",
+        SqlType.Number => $"multiIf(JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat(tql_r), {Overflowed("tql_r")}, toFloat64OrNull(tql_r), NULL)",
+        SqlType.Boolean => "if(JSONType(tql_r) = 'Bool', JSONExtractBool(tql_r) = 1, NULL)",
+        _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
+    });
+
+    // The raw text at path in column, walked once (a filter at the length limit repeats paths hundreds of times), as
+    // tql_r in expression.
+    private static string ReadOnce(string column, string path, string expression) => $"arrayMap(tql_r -> {expression}, [{Raw(column, path)}])[1]";
 
     public string MapValue(string column, string key) => $"if(mapContains({column}, {key}), {column}[{key}], NULL)";
 
     // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's (but not an Overflowed number's).
-    public string JsonIsNull(string column, string path)
-    {
-        var raw = Raw(column, path);
-        return $"JSONType({raw}) = 'Null' AND NOT match({raw}, '^-?[0-9]+$')";
-    }
+    public string JsonIsNull(string column, string path) =>
+        ReadOnce(column, path, "JSONType(tql_r) = 'Null' AND NOT match(tql_r, '^-?[0-9]+$')");
 
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 
@@ -72,12 +70,10 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
     // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.
-    public string JsonText(string column, string path)
-    {
-        var raw = Raw(column, path);
-        return $"multiIf(JSONType({raw}) = 'Double', {NumberKey($"JSONExtractFloat({raw})")}, {Overflowed(raw)}, {NumberKey($"toFloat64OrNull({raw})")}, "
-            + $"JSONType({raw}) = 'Null', NULL, JSONType({raw}) = 'Int64', toString(JSONExtractInt({raw})), {raw})";
-    }
+    // An object or array holding a whole double of 2^64 to 1e21 has it with a fraction (see Repair).
+    public string JsonText(string column, string path) => ReadOnce(column, path,
+        $"multiIf(JSONType(tql_r) = 'Double', {NumberKey("JSONExtractFloat(tql_r)")}, {Overflowed("tql_r")}, {NumberKey("toFloat64OrNull(tql_r)")}, "
+        + "JSONType(tql_r) = 'Null', NULL, JSONType(tql_r) = 'Int64', toString(JSONExtractInt(tql_r)), tql_r)");
 
     // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that JSONType can't read ('Null'); missing
     // values and JSON null are never digits.
@@ -155,23 +151,27 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string DayOfWeek(string timestamp) => $"toFloat64(toDayOfWeek({timestamp}) % 7)";
 
     // The raw text is read once: empty when missing, digits JSONType can't read when a whole number overflowed.
-    public string JsonTypeName(string column, string path) =>
-        $"arrayMap(r -> multiIf(r = '', NULL, {Overflowed("r")}, 'number', JSONType(r) = 'String', 'string', "
-        + "JSONType(r) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType(r) = 'Bool', 'boolean', JSONType(r) = 'Null', 'null', "
-        + $"JSONType(r) = 'Object', 'object', JSONType(r) = 'Array', 'array', NULL), [{Raw(column, path)}])[1]";
+    public string JsonTypeName(string column, string path) => ReadOnce(column, path,
+        $"multiIf(tql_r = '', NULL, {Overflowed("tql_r")}, 'number', JSONType(tql_r) = 'String', 'string', "
+        + "JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType(tql_r) = 'Bool', 'boolean', JSONType(tql_r) = 'Null', 'null', "
+        + "JSONType(tql_r) = 'Object', 'object', JSONType(tql_r) = 'Array', 'array', NULL)");
 
     public string JsonArrayLength(string column, string path) =>
-        $"arrayMap(r -> if(JSONType(r) = 'Array', toFloat64(JSONLength(r)), NULL), [{Raw(column, path)}])[1]";
+        ReadOnce(column, path, "if(JSONType(tql_r) = 'Array', toFloat64(JSONLength(tql_r)), NULL)");
 
     // JSONExtractArrayRaw gives each element's raw text ([] for a value that isn't an array). Like JSONExtractRaw, it
     // writes a whole double as an integer (1.0 → 1); ingest stores no whole double that an exact integer comparison
     // (JsonInteger) could then read differently (see EventNormalizer: those of 2^53 to 2^64 in size become integers).
     public string AnyElement(string column, string path, string element, string condition) =>
-        $"arrayExists({element} -> {condition}, JSONExtractArrayRaw({Raw(column, path)}))";
+        $"arrayExists({element} -> {condition}, {Elements(Raw(column, path))})";
 
-    // The raw text is read once.
+    // The array is read once, as {element}_a: unique at each depth (the condition can hold another [*], or a value read
+    // as tql_r), since the old analyzer (allow_experimental_analyzer = 0) binds a lambda inside one of the same name wrongly.
     public string EveryElement(string column, string path, string element, string condition) =>
-        $"arrayMap(r -> JSONType(r) = 'Array' AND arrayAll({element} -> {condition}, JSONExtractArrayRaw(r)), [{Raw(column, path)}])[1]";
+        $"arrayMap({element}_a -> JSONType({element}_a) = 'Array' AND arrayAll({element} -> {condition}, {Elements($"{element}_a")}), [{Raw(column, path)}])[1]";
+
+    // The raw text of each element of the array json (none when it isn't one), repaired (see Repair).
+    private static string Elements(string json) => $"arrayMap(tql_x -> {Repair("tql_x")}, JSONExtractArrayRaw({json}))";
 
     private static string ParameterType(SqlType type) => type switch
     {
@@ -192,9 +192,19 @@ public sealed class ClickHouseDialect : ISqlDialect
     // The raw JSON at keys (an Array(String) expression) in column, '' where there is none.
     private static string Fold(string column, string keys) => $"arrayFold((acc, k) -> {Step("acc", "k")}, {keys}, {column})";
 
-    // The raw JSON at key in the raw JSON json.
+    // The raw JSON at key in the raw JSON json, repaired (see Repair).
     private static string Step(string json, string key) =>
-        $"if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))";
+        $"arrayMap(tql_x -> {Repair("tql_x")}, [if(JSONType({json}) = 'Array', if({IsIndex(key)}, JSONExtractRaw({json}, toInt64OrZero({key}) + 1), ''), JSONExtractRaw({json}, {key}))])[1]";
+
+    // JSONExtractRaw (and JSONExtractArrayRaw) re-serialize what they return, and write a whole double from 2^64 to
+    // 1e21 in size as plain digits (1e20 → 100000000000000000000; below -2^63, from -1e21), which their JSON parser
+    // can't read back: an object or array holding one reads as nothing, so a path through it finds nothing (#218).
+    // Such a number in an object or array gets a fraction (100000000000000000000.0), which reads as the same double;
+    // strings (from a quote to the next unescaped quote, as ClickHouse writes them) and every other number are kept.
+    // Only an object or array that JSONType can't read ('Null') is split up: exactly those holding such a number, as
+    // ClickHouse wrote them valid otherwise. A bare number is left as it is, for Overflowed.
+    private static string Repair(string json) =>
+        $$"""if(JSONType({{json}}) = 'Null' AND match({{json}}, '^[\\[{]'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
 
     // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
     // functions take an index as a 32-bit int (no array has that many elements).
