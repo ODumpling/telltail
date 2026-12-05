@@ -281,12 +281,19 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         }
     }
 
+    // A TTL must be a DateTime (DateTime64 needs a newer server than the oldest supported), which ends at
+    // 2106-02-07 06:28:15 and wraps around past it. So the expiry is computed on the DateTime64 column (which holds any
+    // stored time plus the longest retention) and clamped to the last DateTime: a row stored after 2106 or kept past it
+    // then expires no earlier than 2106, instead of at a wrapped time (1970 or so) that removes it at once.
     private static string? TtlClause(string column, TimeSpan? age) => age switch
     {
         null => null,
-        { } a when a.Ticks % TimeSpan.TicksPerDay == 0 => $"TTL toDateTime({column}) + toIntervalDay({(long)a.TotalDays})",
-        { } a => $"TTL toDateTime({column}) + toIntervalSecond({(long)a.TotalSeconds})",
+        { } a when a.Ticks % TimeSpan.TicksPerDay == 0 => Ttl(column, $"toIntervalDay({(long)a.TotalDays})"),
+        { } a => Ttl(column, $"toIntervalSecond({(long)a.TotalSeconds})"),
     };
+
+    private static string Ttl(string column, string interval) =>
+        $"TTL toDateTime(least({column} + {interval}, toDateTime64('2106-02-07 06:28:15', 9, 'UTC')))";
 
     // ClickHouse prints the TTL as written by TtlClause.
     private static bool HasTtl(string createTableQuery, string? ttl) => ttl is null
@@ -350,7 +357,9 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     private async Task<(int Partitions, long Rows, long Bytes)> DropExpiredPartitionsAsync(
         string table, DateTimeOffset? cutoff, CancellationToken cancellationToken)
     {
-        if (cutoff is null)
+        // No partition is older than 1970 (ingest stores nothing earlier), and toDate() would wrap an earlier cutoff
+        // (a retention longer than the time since 1970) around to 2106 or so, past every partition.
+        if (cutoff is null || cutoff < DateTimeOffset.UnixEpoch)
         {
             return (0, 0, 0);
         }

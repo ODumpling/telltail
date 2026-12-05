@@ -38,6 +38,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- On ClickHouse, a retention of more days than have passed since 1970 (up to the 36,500-day maximum) no longer deletes every event or span. Before, a retention pass dropped all daily partitions, and with more than about 28,900 days the table TTL expired current rows. Rows timestamped from 2106-02-07 to 2149-06-06 are no longer expired at once under any retention. The first retention pass after the upgrade changes each table's TTL (it recalculates expiries only). In scaled mode, a node still on the old version sets the old TTL back when it runs a pass, so upgrade every node before relying on a long retention.
 - On ClickHouse, a time filter or range reaching before 1970 or past 2149-06-06 (such as `@Timestamp > now() - 36525d`, `@Timestamp > '1950-01-01'` or a range from 1950) no longer misses every event.
 - Windows: `uninstall.ps1 -RemoveData` deletes only TellTail's own files from the data folder, keeping other files there (and the folder with them). A relative `Storage__DataPath` in the service's registry settings resolves against the app folder in both scripts, as the service resolves it, and the uninstaller never deletes a data folder inside the app folder unless asked.
 - With `Kestrel:Endpoints` configured, OTLP/gRPC ingest is served on `Ingest:OtlpGrpcUrl` as one more endpoint; before, it was silently not served. A configured endpoint on the same port fails startup with a clear message.
