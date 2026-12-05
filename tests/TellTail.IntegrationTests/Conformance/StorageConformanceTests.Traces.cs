@@ -149,7 +149,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     [Theory]
     [InlineData("a{i} = {i}", "")]
-    [InlineData("a{i} in [0, 1, null]", "")]
+    [InlineData("a{i} in [0, 1, null]", "fast,slow")] // null matches the missing attributes
     [InlineData("`http.route`=@Name", "")]
     [InlineData("`http.route`!=@Name", "fast,slow")]
     public async Task Trace_filters_at_the_length_limit_run_on_the_store(string term, string expected)
