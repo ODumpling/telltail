@@ -451,6 +451,8 @@ public static class FilterCases
             """{"n":"9007199254740993"}""", "{}", """{"n":1e300}""", """{"o":{"n":9007199254740993}}""",
             // Just outside the 64-bit range: compared as doubles everywhere.
             """{"n":-9223372036854775809}""", """{"n":18446744073709551616}""",
+            // A double with the digits of an integer (stored as written, not through ingest, which writes it as one).
+            """{"n":9007199254740992.0}""",
         }.Select((json, i) => Event($"30000000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
     ];
 
@@ -458,16 +460,16 @@ public static class FilterCases
     public static TheoryData<string, string[]> Integers => new()
     {
         // An integer literal (digits) of 2^53 or more in size compares exactly with a stored integer in the 64-bit range;
-        // a stored number outside it, or not an integer, compares as a double.
-        { "n = 9007199254740993", ["i1"] },
-        { "n = 9007199254740992", ["i2"] },
-        { "9007199254740993 = n", ["i1"] },
-        { "n = 9.007199254740993e15", ["i1", "i2"] },
-        { "n = 9007199254740993.0", ["i1", "i2"] },
+        // a stored number outside it, or not an integer (9007199254740992.0 too), compares as a double.
+        { "n = 9007199254740993", ["i1", "i15"] },
+        { "n = 9007199254740992", ["i2", "i15"] },
+        { "9007199254740993 = n", ["i1", "i15"] },
+        { "n = 9.007199254740993e15", ["i1", "i2", "i15"] },
+        { "n = 9007199254740993.0", ["i1", "i2", "i15"] },
         { "o.n = 9007199254740993", ["i12"] },
         { "n != 9007199254740993", ["i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13", "i14"] },
         { "n > 9007199254740992", ["i1", "i3", "i4", "i5", "i11", "i14"] },
-        { "n >= 9007199254740993", ["i1", "i3", "i4", "i5", "i11", "i14"] },
+        { "n >= 9007199254740993", ["i1", "i3", "i4", "i5", "i11", "i14", "i15"] },
         { "n < 9007199254740993", ["i2", "i6", "i7", "i8", "i13"] },
         { "9007199254740993 > n", ["i2", "i6", "i7", "i8", "i13"] },
         { "n <= -9007199254740993", ["i6", "i7", "i13"] },
@@ -480,16 +482,17 @@ public static class FilterCases
         { "n > 9223372036854775807", ["i4", "i5", "i11", "i14"] },
         { "n = 18446744073709551615", ["i5", "i14"] },
         { "n = -9223372036854775808", ["i6", "i13"] },
-        { "n in [9007199254740993, 1.5]", ["i1", "i8"] },
-        { "n in [9007199254740992, 9223372036854775808, 2]", ["i2", "i4"] },
+        { "n in [9007199254740993, 1.5]", ["i1", "i8", "i15"] },
+        { "n in [9007199254740992, 9223372036854775808, 2]", ["i2", "i4", "i15"] },
         { "n not in [9007199254740993, 18446744073709551615]", ["i2", "i3", "i4", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13"] },
-        { "n = 9007199254740993 or n = 1.5", ["i1", "i8"] },
+        { "n = 9007199254740993 or n = 1.5", ["i1", "i8", "i15"] },
         { "n = '9007199254740993'", ["i9"] },
 
-        // Other numbers compare as doubles: a smaller integer is exact anyway; 2^64 is outside the range, so it equals
-        // the largest unsigned 64-bit integer, which rounds to it; a decimal point or exponent asks for a double.
-        { "n > 1", ["i1", "i2", "i3", "i4", "i5", "i8", "i11", "i14"] },
-        { "n = 18446744073709551616", ["i5", "i14"] },
+        // 2^64: exact against the largest unsigned 64-bit integer (a stored integer), equal as a double to 2^64 stored.
+        { "n = 18446744073709551616", ["i14"] },
+
+        // Other numbers compare as doubles: a smaller integer is exact anyway; a decimal point or exponent asks for a double.
+        { "n > 1", ["i1", "i2", "i3", "i4", "i5", "i8", "i11", "i14", "i15"] },
         { "n > 9007199254740993.5", ["i3", "i4", "i5", "i11", "i14"] },
         { "n = 9.223372036854775808e18", ["i3", "i4"] },
     };

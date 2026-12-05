@@ -38,7 +38,7 @@ internal enum TokenKind
 /// <param name="Text">An identifier's source text (quotes included); a built-in's name (without <c>@</c>); the unescaped value of a string; a duration's unit.</param>
 /// <param name="Number">A number's value; a duration's count of <see cref="Text"/> units.</param>
 /// <param name="Path">An identifier's key path, unquoted; the keys after a built-in's name (<c>@Resource.a.b</c>), else empty.</param>
-/// <param name="Integer">A number's exact value when it is a whole number in the 64-bit range (<see cref="NumberLiteral.Integer"/>).</param>
+/// <param name="Integer">A number's exact value when written as digits only (<see cref="NumberLiteral.ParseInteger"/>).</param>
 internal readonly record struct Token(
     TokenKind Kind, TextSpan Span, string Text = "", double Number = 0, IReadOnlyList<string>? Path = null, Int128? Integer = null);
 

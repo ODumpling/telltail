@@ -9,6 +9,12 @@ public sealed class ClickHouseTranslatorTests
         + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
     private const string Num = $"multiIf(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), "
         + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), toFloat64OrNull({Raw}), NULL)";
+    // The leaf's type, read from its parent (a whole double's raw text has no decimal point).
+    private const string Parent = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,17})$'), "
+        + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), arrayPopBack(JSONExtract({tql0:String}, 'Array(String)')), attributes)";
+    private const string Key = "arrayElement(JSONExtract({tql0:String}, 'Array(String)'), -1)";
+    private const string LeafType = $"if(JSONType({Parent}) = 'Array', if(match({Key}, '^(0|[1-9][0-9]{{0,17}})$'), "
+        + $"toString(JSONType({Parent}, toInt64OrZero({Key}) + 1)), ''), toString(JSONType({Parent}, {Key})))";
     private const string Str = $"if(JSONType({Raw}) = 'String', JSONExtractString({Raw}), NULL)";
     private const string Bool = $"if(JSONType({Raw}) = 'Bool', JSONExtractBool({Raw}) = 1, NULL)";
 
@@ -59,7 +65,7 @@ public sealed class ClickHouseTranslatorTests
         { "@EventType = 42", "(template_hash = {tql0:Float64})", [42.0] },
         {
             "n = 18446744073709551615",
-            $"coalesce(if(JSONType({Raw}) IN ('Int64', 'UInt64'), toInt128OrNull({Raw}), NULL) "
+            $"coalesce(if({LeafType} IN ('Int64', 'UInt64'), toInt128OrNull({Raw}), NULL) "
                 + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
             ["[\"n\"]", 18446744073709551615.0, "18446744073709551615"]
         },

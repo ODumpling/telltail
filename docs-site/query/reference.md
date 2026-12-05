@@ -81,7 +81,7 @@ Resource values are always text and follow the usual rules: comparing with a num
 | Literal | Examples |
 | --- | --- |
 | String | `'text'` or `"text"`; double the quote to include it: `'it''s'` |
-| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, except that an integer written as digits (no decimal point or exponent) in the 64-bit integer range (−2^63 to 2^64 − 1) compares exactly with a stored integer: `n = 9007199254740993` doesn't match `9007199254740992`. Against a non-integer stored number, a stored number outside that range, or a number written with a decimal point or exponent (`9.007199254740993e15`, which rounds to `9007199254740992`), it is a 64-bit floating-point comparison |
+| Number | `42`, `-1.5`, `.5`, `1e3`. Compared as 64-bit floating point, except that an integer written as digits (no decimal point or exponent, at most 20 digits after leading zeros) compares exactly with a stored integer in the 64-bit integer range (−2^63 to 2^64 − 1): `n = 9007199254740993` doesn't match `9007199254740992`. Against a non-integer stored number (`9007199254740992.0` too), a stored number outside that range, or a number written with a decimal point or exponent (`9.007199254740993e15`, which rounds to `9007199254740992`), it is a 64-bit floating-point comparison |
 | Boolean | `true`, `false` |
 | Null | `null` |
 

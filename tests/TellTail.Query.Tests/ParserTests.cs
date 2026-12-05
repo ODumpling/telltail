@@ -111,7 +111,9 @@ public sealed class ParserTests
     [InlineData("18446744073709551616", "18446744073709551616")] // kept, but outside the range: compared as a double
     [InlineData("99999999999999999999", "99999999999999999999")]
     [InlineData("100000000000000000000", null)]
-    [InlineData("000000000000000000001", null)]
+    [InlineData("000000000000000000001", "1")] // leading zeros don't count
+    [InlineData("000009007199254740993", "9007199254740993")]
+    [InlineData("0000", "0")]
     [InlineData("9.007199254740993e15", null)]
     [InlineData("9007199254740993.0", null)]
     [InlineData("5.000", null)]
@@ -128,8 +130,9 @@ public sealed class ParserTests
     [InlineData("n = -9223372036854775808", true)]
     [InlineData("n = 18446744073709551615", true)]
     [InlineData("n = -(-9223372036854775809)", true)] // 2^63 + 1, in the range once negated twice
-    [InlineData("n = -9223372036854775809", false)]
-    [InlineData("n = 18446744073709551616", false)]
+    [InlineData("n = -9223372036854775809", true)] // outside the range, but still exact against a stored integer
+    [InlineData("n = 18446744073709551616", true)]
+    [InlineData("n = 000009007199254740993", true)]
     [InlineData("n = 9007199254740991", false)] // a double holds it exactly
     [InlineData("n = 9007199254740993.0", false)]
     [InlineData("n = 9007199254740992.5", false)]

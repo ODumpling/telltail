@@ -430,7 +430,6 @@ public static class EventPredicate
             && int.TryParse(key, NumberStyles.None, CultureInfo.InvariantCulture, out index);
     }
 
-    // A JSON number as a double; one too large for a double is ±infinity, as the store casts it.
     // A JSON integer (no fraction or exponent) in the 64-bit range, signed or unsigned, as the stores read one; else null.
     private static Int128? Integer(JsonElement number)
     {
@@ -442,6 +441,7 @@ public static class EventPredicate
                 : null;
     }
 
+    // A JSON number as a double; one too large for a double is ±infinity, as the store casts it.
     private static double Number(JsonElement number) =>
         number.TryGetDouble(out var value) ? value : double.Parse(number.GetRawText(), NumberStyles.Float, CultureInfo.InvariantCulture);
 
