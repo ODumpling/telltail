@@ -194,7 +194,7 @@ public sealed class FunctionTests
             ClickHouseDialect.Instance, "events", [], "{limit:UInt32}");
 
         Assert.StartsWith(
-            "SELECT (arrayFilter(v -> isFinite(v), [toNullable(toFloat64(toHour(timestamp)))])[1] + 0) AS g0, arrayMap(r -> multiIf(r = '', NULL, ",
+            "SELECT (arrayFilter(v -> isFinite(v), [toNullable(toFloat64(toHour(timestamp)))])[1] + 0) AS g0, arrayMap(tql_r -> multiIf(tql_r = '', NULL, ",
             result.Sql,
             StringComparison.Ordinal);
         Assert.Contains("AS g1, count(DISTINCT lowerUTF8(replaceAll(replaceAll(message, 'İ', 'I'), 'Σ', 'σ'))) AS a0", result.Sql, StringComparison.Ordinal);

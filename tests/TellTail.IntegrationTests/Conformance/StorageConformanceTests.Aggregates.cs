@@ -227,6 +227,19 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(rows, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
 
+    /// <summary>Objects and arrays holding a whole double of 2^64 to 1e21 count as values in aggregates too (#218).</summary>
+    [Fact]
+    public async Task Objects_with_huge_whole_numbers_count_in_aggregates()
+    {
+        var data = await Backend.DatasetAsync("arrays", FilterCases.ArrayEvents);
+
+        var response = await data.Client.PostAsJsonAsync(
+            "/api/query", new { query = "select count(Obj), count(distinct Big), count(distinct Obj.c), count(*) where has(Big)" }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("[[1,1,1,1]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+    }
+
     [Fact]
     public async Task Equal_numbers_group_together_with_the_same_key_on_every_backend()
     {

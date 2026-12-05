@@ -65,6 +65,13 @@ public sealed class RetentionStoreTests : IDisposable
             await store.ApplyRetentionAsync(new(TimeSpan.FromDays(3653), null), Now, Ct));
         Assert.True(File.Exists(SegmentFile(segment)));
         Assert.Single(await store.ListSegmentsAsync(Ct));
+
+        // Longer than the time since 1970, as on ClickHouse: nothing is that old.
+        var longest = TimeSpan.FromDays(TellTail.Data.Retention.RetentionSettings.MaxDays);
+        Assert.Equal(
+            new RetentionResult(Now - longest, 0, 0, 0, Now - longest),
+            await store.ApplyRetentionAsync(new(longest, longest), Now, Ct));
+        Assert.Single(await store.ListSegmentsAsync(Ct));
     }
 
     [Fact]
