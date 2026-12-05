@@ -43,15 +43,24 @@ public sealed partial class ClickHouseEventStore
         Task<CaseMapping> read;
         lock (_caseMappingLock)
         {
+            // (A read fails with an exception, never canceled; IsCanceled is a guard.)
             if (_caseMapping is null
                 || (_caseMapping.IsFaulted || _caseMapping.IsCanceled) && Stopwatch.GetElapsedTime(Interlocked.Read(ref _caseMappingFailedAt)) >= CaseMappingRetryAfter)
             {
                 // Not tied to one caller's cancellation: others may be waiting for it too. On the thread pool, so a
                 // read that blocks before its first await doesn't hold the lock, and without the caller's execution
                 // context (its trace and logging scopes), since every caller shares it.
-                using (ExecutionContext.SuppressFlow())
+                // SuppressFlow throws when the flow is already suppressed.
+                if (ExecutionContext.IsFlowSuppressed())
                 {
                     _caseMapping = Task.Run(ReadCaseMappingAsync, CancellationToken.None);
+                }
+                else
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        _caseMapping = Task.Run(ReadCaseMappingAsync, CancellationToken.None);
+                    }
                 }
             }
 

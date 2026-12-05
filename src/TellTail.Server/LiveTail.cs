@@ -267,8 +267,8 @@ public sealed class TailHub(
 {
     public const string Path = "/hubs/tail";
 
-    // The last case mapping failure logged (hubs are created per call).
-    private static Exception? s_lastCaseMappingError;
+    // Case mapping failures already logged (hubs are created per call; a failed read is reported to every caller).
+    private static readonly ConditionalWeakTable<Exception, object> s_loggedCaseMappingErrors = [];
 
     public override Task OnConnectedAsync()
     {
@@ -421,7 +421,7 @@ public sealed class TailHub(
         {
             // The store's message may name its server: logged, not shown. A failed read is reported to every caller for a
             // while: logged once.
-            if (!ReferenceEquals(Interlocked.Exchange(ref s_lastCaseMappingError, ex), ex))
+            if (s_loggedCaseMappingErrors.TryAdd(ex, ex))
             {
                 logger.LogError(ex, "Live tail couldn't read how the event store lower-cases text");
             }
