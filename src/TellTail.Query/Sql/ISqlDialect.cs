@@ -185,4 +185,26 @@ public interface ISqlDialect
     /// path is missing.
     /// </summary>
     string JsonTypeName(string column, string path);
+
+    /// <summary>
+    /// SQL expression: the number of elements (a double) of the JSON array at <paramref name="path"/> in
+    /// <paramref name="column"/>; NULL when the value there isn't an array (or is missing).
+    /// </summary>
+    string JsonArrayLength(string column, string path);
+
+    /// <summary>
+    /// SQL condition: whether the value at <paramref name="path"/> in <paramref name="column"/> is a JSON array with an
+    /// element for which <paramref name="condition"/> is true; false when it isn't an array. <paramref name="condition"/>
+    /// is a condition (never NULL) that reads the element as a JSON column named <paramref name="element"/>: with a path
+    /// into it like an attribute's, as <see cref="JsonValue"/> and the other JSON functions take one. It may read other
+    /// columns and parameters too.
+    /// </summary>
+    string AnyElement(string column, string path, string element, string condition);
+
+    /// <summary>
+    /// SQL condition: whether the value at <paramref name="path"/> in <paramref name="column"/> is a JSON array whose every
+    /// element makes <paramref name="condition"/> true (an empty array does); false when it isn't an array. The condition
+    /// reads the element as in <see cref="AnyElement"/>.
+    /// </summary>
+    string EveryElement(string column, string path, string element, string condition);
 }

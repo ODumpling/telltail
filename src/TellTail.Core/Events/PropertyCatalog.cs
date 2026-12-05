@@ -5,7 +5,7 @@ namespace TellTail.Core.Events;
 
 /// <summary>
 /// Property names and common values seen in a sample of events, for query autocomplete. Attributes are listed by key
-/// path (nested objects are walked; arrays are listed but not entered, since TQL can't address their items); resource
+/// path (nested objects are walked; arrays are listed but not entered: their elements vary from event to event); resource
 /// attributes by key. Both are ordered by how many sampled events have them, most first.
 /// </summary>
 /// <param name="Sampled">How many events were sampled.</param>

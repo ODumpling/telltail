@@ -32,8 +32,12 @@ public sealed class EventPredicate
     public static Func<LogEvent, bool> Compile(Predicate filter, CaseMapping? caseMapping = null, TimeProvider? time = null)
     {
         ArgumentNullException.ThrowIfNull(filter);
-        return new EventPredicate(caseMapping ?? CaseMapping.Embedded, time ?? TimeProvider.System).Build(filter);
+        var test = new EventPredicate(caseMapping ?? CaseMapping.Embedded, time ?? TimeProvider.System).Build(filter);
+        return e => test(new Scope(e, null));
     }
+
+    /// <summary>What a test reads: the event, and the array element the innermost <see cref="ArrayMatch"/> is testing.</summary>
+    private readonly record struct Scope(LogEvent Event, JsonElement? Element);
 
     /// <summary>
     /// Whether the filter changes the case of text (<c>ci_contains</c>, <c>lower()</c>, <c>upper()</c>), and so needs the
@@ -47,6 +51,7 @@ public sealed class EventPredicate
         TextMatch m => m.Operator == TextMatchOperator.CiContains,
         ValueComparison c => ChangesCase(c.Left) || ChangesCase(c.Right),
         TextTest t => ChangesCase(t.Text) || ChangesCase(t.Affix),
+        ArrayMatch m => ChangesCase(m.Condition),
         _ => false,
     };
 
@@ -59,7 +64,7 @@ public sealed class EventPredicate
         _ => false,
     };
 
-    private Func<LogEvent, bool> Build(Predicate predicate)
+    private Func<Scope, bool> Build(Predicate predicate)
     {
         switch (predicate)
         {
@@ -122,12 +127,35 @@ public sealed class EventPredicate
                     return e => Array.Exists(tests, test => test(e)) != negated;
                 }
 
+            case ArrayMatch match:
+                {
+                    var (array, condition, any) = (Json(match.Array), Build(match.Condition), match.Quantifier == Quantifier.Any);
+                    return e =>
+                    {
+                        if (array(e) is not { ValueKind: JsonValueKind.Array } elements)
+                        {
+                            return false;
+                        }
+
+                        // Any: true at the first element that holds; every: false at the first that doesn't.
+                        foreach (var element in elements.EnumerateArray())
+                        {
+                            if (condition(e with { Element = element }) == any)
+                            {
+                                return any;
+                            }
+                        }
+
+                        return !any;
+                    };
+                }
+
             default:
                 throw new NotSupportedException($"Unsupported predicate {predicate.GetType().Name}.");
         }
     }
 
-    private Func<LogEvent, bool> Comparison(Comparison c)
+    private Func<Scope, bool> Comparison(Comparison c)
     {
         var op = c.Operator;
         if (c.Value is NullLiteral)
@@ -141,31 +169,31 @@ public sealed class EventPredicate
                 {
                     // Severity, not alphabetical; a level outside the scale has no rank, so it never matches.
                     var rank = BuiltInExtensions.Severity(((StringLiteral)c.Value).Value);
-                    return e => BuiltInExtensions.Severity(e.Level) is var r && r >= 0 && Holds(r.CompareTo(rank), op);
+                    return e => BuiltInExtensions.Severity(e.Event.Level) is var r && r >= 0 && Holds(r.CompareTo(rank), op);
                 }
 
             case BuiltInProperty { Field: BuiltIn.Timestamp } when c.Value is NowLiteral { Offset: var offset }:
                 {
                     var time = _time;
-                    return e => Holds(Microseconds(e.Timestamp).CompareTo(Microseconds(time.GetUtcNow() + offset)), op);
+                    return e => Holds(Microseconds(e.Event.Timestamp).CompareTo(Microseconds(time.GetUtcNow() + offset)), op);
                 }
 
             case BuiltInProperty { Field: BuiltIn.Timestamp }:
                 {
                     var value = Microseconds(((TimestampLiteral)c.Value).Value);
-                    return e => Holds(Microseconds(e.Timestamp).CompareTo(value), op);
+                    return e => Holds(Microseconds(e.Event.Timestamp).CompareTo(value), op);
                 }
 
             case BuiltInProperty { Field: BuiltIn.EventType }:
                 {
                     var value = ((NumberLiteral)c.Value).Value;
-                    return e => Holds(((double)e.TemplateHash).CompareTo(value), op);
+                    return e => Holds(((double)e.Event.TemplateHash).CompareTo(value), op);
                 }
 
             case BuiltInProperty { Field: BuiltIn.Id }:
                 {
                     var value = ((UuidLiteral)c.Value).Value;
-                    return e => Holds(CompareUuids(e.Id, value), op);
+                    return e => Holds(CompareUuids(e.Event.Id, value), op);
                 }
 
             case BuiltInProperty builtIn:
@@ -184,18 +212,18 @@ public sealed class EventPredicate
                     }
 
                     var key = resource.Key;
-                    return e => e.Resource.TryGetValue(key, out var s) && s is not null && Holds(CompareCodePoints(s, value), op);
+                    return e => e.Event.Resource.TryGetValue(key, out var s) && s is not null && Holds(CompareCodePoints(s, value), op);
                 }
 
-            case AttributeProperty attribute:
-                return AttributeComparison(attribute.Path, op, c.Value);
+            case AttributeProperty or ElementProperty:
+                return AttributeComparison(Json(c.Property), op, c.Value);
             default:
                 throw Unsupported(c.Property);
         }
     }
 
     // Both sides as each type they can share: true when one of them compares true (see SqlTranslator).
-    private Func<LogEvent, bool> ValueComparison(ValueComparison c)
+    private Func<Scope, bool> ValueComparison(ValueComparison c)
     {
         var op = c.Operator;
         if (c.Left is NullLiteral || c.Right is NullLiteral)
@@ -217,7 +245,7 @@ public sealed class EventPredicate
             }
         }
 
-        var tests = new List<Func<LogEvent, bool>>();
+        var tests = new List<Func<Scope, bool>>();
         if ((c.Types & ValueTypes.String) != 0)
         {
             var (left, right) = (Text(c.Left), Text(c.Right));
@@ -257,16 +285,20 @@ public sealed class EventPredicate
     }
 
     /// <summary>The operand's number; null when it has none (missing, null, another type, a zero divisor, NaN).</summary>
-    private Func<LogEvent, double?> Number(Operand operand)
+    private Func<Scope, double?> Number(Operand operand)
     {
         switch (operand)
         {
             case NumberLiteral { Value: var value }:
                 return _ => value;
-            case AttributeProperty { Path: var path }:
-                return e => Resolve(e, path) is { ValueKind: JsonValueKind.Number } n ? Number(n) : null;
+            case AttributeProperty or ElementProperty:
+                {
+                    var json = Json((Property)operand);
+                    return e => json(e) is { ValueKind: JsonValueKind.Number } n ? Number(n) : null;
+                }
+
             case BuiltInProperty { Field: BuiltIn.EventType }:
-                return e => e.TemplateHash;
+                return e => e.Event.TemplateHash;
             case Arithmetic x:
                 {
                     var (left, right, op) = (Number(x.Left), Number(x.Right), x.Operator);
@@ -285,6 +317,18 @@ public sealed class EventPredicate
                     return e => condition(e) ? then(e) : otherwise(e);
                 }
 
+            case FunctionCall { Function: TqlFunction.Length, Arguments: [AttributeProperty or ElementProperty] } f:
+                {
+                    // An array's elements, else text's code points.
+                    var json = Json((Property)f.Arguments[0]);
+                    return e => json(e) switch
+                    {
+                        { ValueKind: JsonValueKind.Array } a => a.GetArrayLength(),
+                        { ValueKind: JsonValueKind.String } s => s.GetString() is var t ? CodePoints(t!, t!.Length) : null,
+                        _ => null,
+                    };
+                }
+
             case FunctionCall { Function: TqlFunction.Length } f:
                 {
                     var text = Text(f.Arguments[0]);
@@ -300,27 +344,31 @@ public sealed class EventPredicate
                 }
 
             case FunctionCall { Function: TqlFunction.HourOfDay }:
-                return e => e.Timestamp.UtcDateTime.Hour;
+                return e => e.Event.Timestamp.UtcDateTime.Hour;
             case FunctionCall { Function: TqlFunction.DayOfWeek }:
-                return e => (int)e.Timestamp.UtcDateTime.DayOfWeek;
+                return e => (int)e.Event.Timestamp.UtcDateTime.DayOfWeek;
             default:
                 return _ => null;
         }
     }
 
     /// <summary>The operand's text; null when it has none.</summary>
-    private Func<LogEvent, string?> Text(Operand operand)
+    private Func<Scope, string?> Text(Operand operand)
     {
         switch (operand)
         {
             case StringLiteral { Value: var value }:
                 return _ => value;
-            case AttributeProperty { Path: var path }:
-                return e => Resolve(e, path) is { ValueKind: JsonValueKind.String } s ? s.GetString() : null;
+            case AttributeProperty or ElementProperty:
+                {
+                    var json = Json((Property)operand);
+                    return e => json(e) is { ValueKind: JsonValueKind.String } s ? s.GetString() : null;
+                }
+
             case BuiltInProperty b when b.Field.IsText():
                 return Text(b.Field);
             case ResourceProperty { Key: var key }:
-                return e => e.Resource.TryGetValue(key, out var s) ? s : null;
+                return e => e.Event.Resource.TryGetValue(key, out var s) ? s : null;
             case Conditional c when (c.Types() & ValueTypes.String) != 0:
                 {
                     var (condition, then, otherwise) = (Build(c.Condition), Text(c.Then), Text(c.Else));
@@ -347,17 +395,20 @@ public sealed class EventPredicate
                     return e => text(e) is { } t ? Substring(t, start, length) : null;
                 }
 
-            case FunctionCall { Function: TqlFunction.TypeOf, Arguments: [AttributeProperty { Path: var path }] }:
-                return e => Resolve(e, path)?.ValueKind switch
+            case FunctionCall { Function: TqlFunction.TypeOf, Arguments: [Property property] }:
                 {
-                    JsonValueKind.String => "string",
-                    JsonValueKind.Number => "number",
-                    JsonValueKind.True or JsonValueKind.False => "boolean",
-                    JsonValueKind.Null => "null",
-                    JsonValueKind.Object => "object",
-                    JsonValueKind.Array => "array",
-                    _ => null,
-                };
+                    var json = Json(property);
+                    return e => json(e)?.ValueKind switch
+                    {
+                        JsonValueKind.String => "string",
+                        JsonValueKind.Number => "number",
+                        JsonValueKind.True or JsonValueKind.False => "boolean",
+                        JsonValueKind.Null => "null",
+                        JsonValueKind.Object => "object",
+                        JsonValueKind.Array => "array",
+                        _ => null,
+                    };
+                }
 
             default:
                 return _ => null;
@@ -365,19 +416,23 @@ public sealed class EventPredicate
     }
 
     /// <summary>The operand's boolean; null when it has none.</summary>
-    private Func<LogEvent, bool?> Boolean(Operand operand)
+    private Func<Scope, bool?> Boolean(Operand operand)
     {
         switch (operand)
         {
             case BooleanLiteral { Value: var value }:
                 return _ => value;
-            case AttributeProperty { Path: var path }:
-                return e => Resolve(e, path) switch
+            case AttributeProperty or ElementProperty:
                 {
-                    { ValueKind: JsonValueKind.True } => true,
-                    { ValueKind: JsonValueKind.False } => false,
-                    _ => null,
-                };
+                    var json = Json((Property)operand);
+                    return e => json(e) switch
+                    {
+                        { ValueKind: JsonValueKind.True } => true,
+                        { ValueKind: JsonValueKind.False } => false,
+                        _ => null,
+                    };
+                }
+
             case Conditional c when (c.Types() & ValueTypes.Boolean) != 0:
                 {
                     var (condition, then, otherwise) = (Build(c.Condition), Boolean(c.Then), Boolean(c.Else));
@@ -389,33 +444,33 @@ public sealed class EventPredicate
         }
     }
 
-    private static Func<LogEvent, bool> AttributeComparison(IReadOnlyList<string> path, ComparisonOperator op, Literal literal)
+    private static Func<Scope, bool> AttributeComparison(Func<Scope, JsonElement?> json, ComparisonOperator op, Literal literal)
     {
         switch (literal)
         {
             case StringLiteral { Value: var value }:
-                return e => Resolve(e, path) is { ValueKind: JsonValueKind.String } s && Holds(CompareCodePoints(s.GetString()!, value), op);
+                return e => json(e) is { ValueKind: JsonValueKind.String } s && Holds(CompareCodePoints(s.GetString()!, value), op);
             case NumberLiteral { IsBeyondDouble: true, Integer: { } integer, Value: var value }:
                 // As SqlTranslator: an integer a double may round compares exactly with a stored integer.
-                return e => Resolve(e, path) is { ValueKind: JsonValueKind.Number } n
+                return e => json(e) is { ValueKind: JsonValueKind.Number } n
                     && (Integer(n) is { } stored ? Holds(stored.CompareTo(integer), op) : Holds(Number(n).CompareTo(value), op));
             case NumberLiteral { Value: var value }:
-                return e => Resolve(e, path) is { ValueKind: JsonValueKind.Number } n && Holds(Number(n).CompareTo(value), op);
+                return e => json(e) is { ValueKind: JsonValueKind.Number } n && Holds(Number(n).CompareTo(value), op);
             case BooleanLiteral { Value: var value }:
-                return e => Resolve(e, path) is { ValueKind: JsonValueKind.True or JsonValueKind.False } b
+                return e => json(e) is { ValueKind: JsonValueKind.True or JsonValueKind.False } b
                     && Holds((b.ValueKind == JsonValueKind.True).CompareTo(value), op);
             default:
                 throw new NotSupportedException($"Attributes are never compared with {literal.GetType().Name}.");
         }
     }
 
-    private Func<LogEvent, bool> TextMatch(TextMatch m)
+    private Func<Scope, bool> TextMatch(TextMatch m)
     {
-        Func<LogEvent, string?> value = m.Property switch
+        Func<Scope, string?> value = m.Property switch
         {
             BuiltInProperty b => Text(b.Field),
-            AttributeProperty a => e => Resolve(e, a.Path) is { ValueKind: JsonValueKind.String } s ? s.GetString() : null,
-            ResourceProperty r => e => e.Resource.TryGetValue(r.Key, out var s) ? s : null,
+            AttributeProperty or ElementProperty => Text(m.Property),
+            ResourceProperty r => e => e.Event.Resource.TryGetValue(r.Key, out var s) ? s : null,
             _ => throw Unsupported(m.Property),
         };
 
@@ -436,7 +491,7 @@ public sealed class EventPredicate
     }
 
     // Missing or null: a nullable built-in without a value, a missing resource key, an attribute that is absent or JSON null.
-    private static Func<LogEvent, bool> IsNull(Property property)
+    private static Func<Scope, bool> IsNull(Property property)
     {
         switch (property)
         {
@@ -446,24 +501,28 @@ public sealed class EventPredicate
             case BuiltInProperty:
                 return _ => false;
             case ResourceProperty r:
-                return e => !e.Resource.TryGetValue(r.Key, out var s) || s is null;
-            case AttributeProperty a:
-                return e => Resolve(e, a.Path) is not { ValueKind: not JsonValueKind.Null };
+                return e => !e.Event.Resource.TryGetValue(r.Key, out var s) || s is null;
+            case AttributeProperty or ElementProperty:
+                {
+                    var json = Json(property);
+                    return e => json(e) is not { ValueKind: not JsonValueKind.Null };
+                }
+
             default:
                 throw Unsupported(property);
         }
     }
 
-    private static Func<LogEvent, string?> Text(BuiltIn field) => field switch
+    private static Func<Scope, string?> Text(BuiltIn field) => field switch
     {
-        BuiltIn.Level => e => e.Level,
-        BuiltIn.Message => e => e.Message,
-        BuiltIn.MessageTemplate => e => e.MessageTemplate,
-        BuiltIn.Exception => e => e.Exception,
-        BuiltIn.TraceId => e => e.TraceId,
-        BuiltIn.SpanId => e => e.SpanId,
-        BuiltIn.Service => e => e.Service,
-        BuiltIn.Environment => e => e.Environment,
+        BuiltIn.Level => e => e.Event.Level,
+        BuiltIn.Message => e => e.Event.Message,
+        BuiltIn.MessageTemplate => e => e.Event.MessageTemplate,
+        BuiltIn.Exception => e => e.Event.Exception,
+        BuiltIn.TraceId => e => e.Event.TraceId,
+        BuiltIn.SpanId => e => e.Event.SpanId,
+        BuiltIn.Service => e => e.Event.Service,
+        BuiltIn.Environment => e => e.Event.Environment,
         _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
     };
 
@@ -477,15 +536,21 @@ public sealed class EventPredicate
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 
-    /// <summary>The value at a JSON Pointer-style path into the attributes; null when any step is missing.</summary>
-    private static JsonElement? Resolve(LogEvent e, IReadOnlyList<string> path)
+    /// <summary>
+    /// The JSON value of an attribute, or of the element the innermost <see cref="ArrayMatch"/> is testing (or a value
+    /// inside it); null when missing.
+    /// </summary>
+    private static Func<Scope, JsonElement?> Json(Property property) => property switch
     {
-        if (!e.Attributes.TryGetValue(path[0], out var current))
-        {
-            return null;
-        }
+        AttributeProperty { Path: var path } => e => e.Event.Attributes.TryGetValue(path[0], out var value) ? Resolve(value, path, 1) : null,
+        ElementProperty { Path: var path } => e => Resolve(e.Element!.Value, path, 0),
+        _ => throw Unsupported(property),
+    };
 
-        for (var i = 1; i < path.Count; i++)
+    /// <summary>The value at a JSON Pointer-style path (its keys from <paramref name="from"/>) in a value; null when any step is missing.</summary>
+    private static JsonElement? Resolve(JsonElement current, IReadOnlyList<string> path, int from)
+    {
+        for (var i = from; i < path.Count; i++)
         {
             if (Child(current, path[i]) is not { } next)
             {

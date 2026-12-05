@@ -130,6 +130,33 @@ public sealed record HasPredicate(Property Property, TextSpan Span) : Predicate(
     public override string ToString() => $"has({Property})";
 }
 
+/// <summary>
+/// A condition on the elements of an array: true when <see cref="Condition"/> holds for any element
+/// (<see cref="Quantifier.Any"/>, <c>Tags[?] = 'beta'</c>) or for every element (<see cref="Quantifier.Every"/>,
+/// <c>Items[*].Qty &gt; 0</c>), where the condition's <see cref="ElementProperty"/> is that element. The parser builds
+/// one around each condition (a comparison, <c>in</c>, a text match, <c>has()</c>, <c>starts_with()</c>, ...) that
+/// names an element, one per <c>[?]</c> or <c>[*]</c> of its path, outermost first.
+/// </summary>
+/// <remarks>
+/// False when <see cref="Array"/> isn't an array (missing, or another type), so <c>not Tags[?] = 'beta'</c> also matches
+/// events without <c>Tags</c>. Every element of an empty array holds any condition, so <c>[*]</c> is true for one.
+/// </remarks>
+public sealed record ArrayMatch(Property Array, Quantifier Quantifier, Predicate Condition, TextSpan Span) : Predicate(Span)
+{
+    // The condition prints its element's path, [?] or [*] included.
+    public override string ToString() => Condition.ToString()!;
+}
+
+/// <summary>How many elements of an array an <see cref="ArrayMatch"/> needs to hold its condition.</summary>
+public enum Quantifier
+{
+    /// <summary><c>[?]</c>: at least one.</summary>
+    Any,
+
+    /// <summary><c>[*]</c>: all of them.</summary>
+    Every,
+}
+
 public enum ComparisonOperator
 {
     Equal,
@@ -190,6 +217,21 @@ public sealed record AttributeProperty(IReadOnlyList<string> Path, TextSpan Span
     public override string ToString() => Path is [var key] && key.Equals("if", StringComparison.OrdinalIgnoreCase)
         ? "`" + key + "`"
         : string.Join('.', Path.Select((key, i) => TqlNames.Quote(key, first: i == 0)));
+}
+
+/// <summary>
+/// The element of an array that the enclosing <see cref="ArrayMatch"/> tests, or the value at <see cref="Path"/> inside
+/// it: <c>Tags[?]</c> (any element of <c>Tags</c>), <c>Items[*].Qty</c> (key <c>Qty</c> of every element of <c>Items</c>).
+/// It always reads the element of the innermost enclosing <see cref="ArrayMatch"/>; <see cref="Array"/> and
+/// <see cref="Quantifier"/> are what the query wrote, and are that match's.
+/// </summary>
+public sealed record ElementProperty(Property Array, Quantifier Quantifier, IReadOnlyList<string> Path, TextSpan Span) : Property(Span)
+{
+    // A bare in followed by [ is the in operator and a list, so the attribute in is quoted here.
+    public override string ToString() =>
+        (Array is AttributeProperty { Path: [var name] } && name.Equals("in", StringComparison.OrdinalIgnoreCase) ? "`" + name + "`" : Array.ToString())
+        + (Quantifier == Quantifier.Any ? "[?]" : "[*]")
+        + string.Concat(Path.Select(key => "." + TqlNames.Quote(key, first: false)));
 }
 
 /// <summary>
@@ -372,7 +414,7 @@ public enum TqlFunction
     /// <summary><c>upper(text)</c>: upper-cased one code point at a time, as the store does.</summary>
     Upper,
 
-    /// <summary><c>length(text)</c>: the number of code points.</summary>
+    /// <summary><c>length(text)</c>: the number of code points; of an attribute that is an array, its number of elements.</summary>
     Length,
 
     /// <summary>
@@ -501,7 +543,7 @@ public static class OperandExtensions
         DurationLiteral => ValueTypes.None,
         FunctionCall f => f.Function.Result(),
         UuidLiteral => ValueTypes.Uuid,
-        AttributeProperty => ValueTypes.Any,
+        AttributeProperty or ElementProperty => ValueTypes.Any,
         ResourceProperty => ValueTypes.String,
         BuiltInProperty b => b.Field switch
         {

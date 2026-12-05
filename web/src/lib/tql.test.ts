@@ -39,6 +39,11 @@ describe('tokenize', () => {
     ["a not in ['x', -1]", ['name:a', 'keyword:not', 'name:in', 'open:[', "string:'x'", 'comma:,', 'operator:-', 'number:1', 'close:]']],
     ['Bytes/1024+a%2-b*3', ['name:Bytes', 'operator:/', 'number:1024', 'operator:+', 'name:a', 'operator:%', 'number:2', 'operator:-', 'name:b', 'star:*', 'number:3']],
     ['@Timestamp > now() - 1h', ['builtin:@Timestamp', 'operator:>', 'name:now', 'open:(', 'close:)', 'operator:-', 'number:1h']],
+    ["Items[0].Sku = 'a' or Tags[?] != Tags[*]", ['name:Items[0].Sku', 'operator:=', "string:'a'", 'keyword:or', 'name:Tags[?]', 'operator:!=', 'name:Tags[*]']],
+    ['Orders[?].Items[*].`a.b`[12] > 1', ['name:Orders[?].Items[*].`a.b`[12]', 'operator:>', 'number:1']],
+    ["x in['a'] and `in`[0] = in.y[?]", ['name:x', 'name:in', 'open:[', "string:'a'", 'close:]', 'keyword:and', 'name:`in`[0]', 'operator:=', 'name:in.y[?]']],
+    ['Tags [?] Tags[x] Items.[0]', ['name:Tags', 'open:[', 'error:?', 'close:]', 'name:Tags', 'open:[', 'name:x', 'close:]', 'name:Items.', 'open:[', 'number:0', 'close:]']],
+    ['length(Tags[?]) > 1', ['name:length', 'open:(', 'name:Tags[?]', 'close:)', 'operator:>', 'number:1']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
@@ -51,6 +56,9 @@ describe('pathKeys', () => {
     ['a.`b``c`.d', ['a', 'b`c', 'd']],
     ['Customer.', ['Customer', '']],
     ['`unterminated', ['unterminated']],
+    ['Items[0].Sku', ['Items', '0', 'Sku']],
+    ['Orders[?].Items[*].', ['Orders', '?', 'Items', '*', '']],
+    ['Matrix[0][1]', ['Matrix', '0', '1']],
   ])('%s', (text, keys) => {
     expect(pathKeys(text)).toEqual(keys)
   })

@@ -187,6 +187,22 @@ public static class SqlTranslator
                         break;
                     }
 
+                case ArrayMatch match:
+                    {
+                        // The array is read where the match is (an element's array in the enclosing element); its
+                        // condition reads the element.
+                        var (column, path, _) = Json(match.Array);
+                        var element = "tql_e" + _elements.Count;
+                        _elements.Push(element);
+                        var condition = new StringBuilder();
+                        Write(match.Condition, condition);
+                        _elements.Pop();
+                        sql.Append(match.Quantifier == Quantifier.Any
+                            ? dialect.AnyElement(column, path, element, condition.ToString())
+                            : dialect.EveryElement(column, path, element, condition.ToString()));
+                        break;
+                    }
+
                 default:
                     throw new NotSupportedException($"Unsupported predicate {predicate.GetType().Name}.");
             }
@@ -232,7 +248,7 @@ public static class SqlTranslator
         private string Value(Property property) => property switch
         {
             BuiltInProperty b => Column(b.Field).Column,
-            AttributeProperty a => dialect.JsonText(AttributesColumn, Path(a)),
+            AttributeProperty a => dialect.JsonText(AttributesColumn, Key(dialect.JsonPath(a.Path))),
             ResourceProperty r => Resource(r),
             _ => throw Unsupported(property),
         };
@@ -339,8 +355,8 @@ public static class SqlTranslator
                     return type == SqlType.String ? Bind(s.Value, SqlType.String) : null;
                 case BooleanLiteral b:
                     return type == SqlType.Boolean ? Bind(b.Value, SqlType.Boolean) : null;
-                case AttributeProperty a:
-                    return type is SqlType.String or SqlType.Number or SqlType.Boolean ? Attribute(a, type) : null;
+                case AttributeProperty or ElementProperty:
+                    return type is SqlType.String or SqlType.Number or SqlType.Boolean ? Attribute((Property)operand, type) : null;
                 case ResourceProperty r:
                     return type == SqlType.String ? Resource(r) : null;
                 case BuiltInProperty b:
@@ -397,6 +413,15 @@ public static class SqlTranslator
                     return dialect.ToLower(Text(arguments[0]));
                 case TqlFunction.Upper:
                     return dialect.ToUpper(Text(arguments[0]));
+                case TqlFunction.Length when arguments[0] is AttributeProperty or ElementProperty:
+                    return SharingKeys(() =>
+                    {
+                        // Text's code points (from a typed column, when the source has one), else an array's elements.
+                        var text = dialect.Length(Text(arguments[0]));
+                        var (column, path, _) = Json((Property)arguments[0]);
+                        return $"coalesce({text}, {dialect.JsonArrayLength(column, path)})";
+                    });
+
                 case TqlFunction.Length:
                     return dialect.Length(Text(arguments[0]));
                 case TqlFunction.Substring:
@@ -415,7 +440,10 @@ public static class SqlTranslator
                 case TqlFunction.DayOfWeek:
                     return dialect.DayOfWeek(Column(BuiltIn.Timestamp).Column);
                 case TqlFunction.TypeOf:
-                    return dialect.JsonTypeName(AttributesColumn, Path((AttributeProperty)arguments[0]));
+                    {
+                        var (column, path, _) = Json((Property)arguments[0]);
+                        return dialect.JsonTypeName(column, path);
+                    }
                 default:
                     throw new NotSupportedException($"Unsupported function {f.Function}.");
             }
@@ -464,7 +492,7 @@ public static class SqlTranslator
 
         private string Comparison(Comparison c)
         {
-            if (_listKeys is null && c.Property is AttributeProperty && c.Value is NumberLiteral { IsBeyondDouble: true })
+            if (_listKeys is null && c.Property is AttributeProperty or ElementProperty && c.Value is NumberLiteral { IsBeyondDouble: true })
             {
                 // Read twice (exactly, and as a double): both reads walk the path through the same parameters, so the
                 // backend can walk it once.
@@ -490,7 +518,7 @@ public static class SqlTranslator
                 return c.Property switch
                 {
                     BuiltInProperty b => $"({Column(b.Field).Column} IS NULL)",
-                    AttributeProperty a => $"({dialect.JsonIsNull(AttributesColumn, Path(a))})",
+                    AttributeProperty or ElementProperty => $"({JsonIsNull(c.Property)})",
                     ResourceProperty r => $"({Resource(r)} IS NULL)",
                     _ => throw Unsupported(c.Property),
                 };
@@ -512,7 +540,7 @@ public static class SqlTranslator
             var (expression, nullable) = c.Property switch
             {
                 BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
-                AttributeProperty a => (Attribute(a, type), true),
+                AttributeProperty or ElementProperty => (Attribute(c.Property, type), true),
                 ResourceProperty r => (Resource(r), true),
                 _ => throw Unsupported(c.Property),
             };
@@ -535,12 +563,13 @@ public static class SqlTranslator
             }
 
             var comparison = $"{expression} {Symbol(c.Operator)} {bound}";
-            if (c.Property is AttributeProperty attribute && c.Value is NumberLiteral { IsBeyondDouble: true, Integer: { } integer })
+            if (c.Property is AttributeProperty or ElementProperty && c.Value is NumberLiteral { IsBeyondDouble: true, Integer: { } integer })
             {
                 // An integer of 2^53 or more in size, which a double may round: a stored integer compares with it exactly,
                 // any other number as a double (like live tail).
                 var text = Bind(integer.ToString(CultureInfo.InvariantCulture), SqlType.String);
-                var exact = $"{dialect.JsonInteger(AttributesColumn, Path(attribute), attribute.Path)} {Symbol(c.Operator)} {dialect.ExactInteger(text)}";
+                var (column, path, keys) = Json(c.Property);
+                var exact = $"{dialect.JsonInteger(column, path, keys)} {Symbol(c.Operator)} {dialect.ExactInteger(text)}";
                 return $"coalesce({exact}, {comparison}, false)";
             }
 
@@ -571,7 +600,7 @@ public static class SqlTranslator
             {
                 listed = [.. list.Values.Where(v => v is not NumberLiteral n || IsEventType(n.Value))]; // no event type equals the others
             }
-            else if (list.Property is AttributeProperty)
+            else if (list.Property is AttributeProperty or ElementProperty)
             {
                 // Integers a double may round are compared exactly, one by one.
                 foreach (var integer in list.Values.OfType<NumberLiteral>().Where(n => n.IsBeyondDouble))
@@ -599,7 +628,7 @@ public static class SqlTranslator
                 var (expression, nullable) = list.Property switch
                 {
                     BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
-                    AttributeProperty a => (Attribute(a, type), true),
+                    AttributeProperty or ElementProperty => (Attribute(list.Property, type), true),
                     ResourceProperty r => (Resource(r), true),
                     _ => throw Unsupported(list.Property),
                 };
@@ -629,7 +658,7 @@ public static class SqlTranslator
             var (expression, nullable) = m.Property switch
             {
                 BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
-                AttributeProperty a => (Attribute(a, SqlType.String), true),
+                AttributeProperty or ElementProperty => (Attribute(m.Property, SqlType.String), true),
                 ResourceProperty r => (Resource(r), true),
                 _ => throw Unsupported(m.Property),
             };
@@ -657,18 +686,61 @@ public static class SqlTranslator
 
         private bool IsNullable(Property property) => property is not BuiltInProperty b || Column(b.Field).Nullable;
 
-        // The attribute as `type` (NULL when missing or of another type): a typed column if the source has one, else from the JSON.
-        private string Attribute(AttributeProperty attribute, SqlType type) =>
-            (attribute.Path.Count == 1 ? columns?.Invoke(attribute.Path[0], type) : null)
-            ?? dialect.JsonValue(AttributesColumn, Path(attribute), type);
+        // The attribute or element as `type` (NULL when missing or of another type): a typed column if the source has one
+        // for the attribute, else from the JSON.
+        private string Attribute(Property property, SqlType type)
+        {
+            if (property is AttributeProperty { Path: [var key] } && columns?.Invoke(key, type) is { } typed)
+            {
+                return typed;
+            }
 
-        private string Path(AttributeProperty attribute) => Key(dialect.JsonPath(attribute.Path));
+            var (column, path, _) = Json(property);
+            return dialect.JsonValue(column, path, type);
+        }
+
+        private string JsonIsNull(Property property)
+        {
+            var (column, path, _) = Json(property);
+            return dialect.JsonIsNull(column, path);
+        }
+
+        // Where an attribute's or element's JSON is: the column holding it (the attributes, or the element the innermost
+        // ArrayMatch is testing) and the path in it (bound), with that path's keys.
+        private (string Column, string Path, IReadOnlyList<string> Keys) Json(Property property) => property switch
+        {
+            AttributeProperty a => (AttributesColumn, Key(dialect.JsonPath(a.Path)), a.Path),
+            ElementProperty e => (_elements.Peek(), Key(dialect.JsonPath(e.Path)), e.Path),
+            _ => throw Unsupported(property),
+        };
+
+        // The columns ArrayMatch conditions read their elements from, innermost on top.
+        private readonly Stack<string> _elements = new();
 
         private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Key(resource.Key));
 
         // In an in list (and an exact integer comparison), each read of the property goes through the same parameter, so
         // the SQL repeats one expression (which the backend can compute once) rather than one per read.
         private Dictionary<string, string>? _listKeys;
+
+        // Runs write with each path bound once (see _listKeys).
+        private string SharingKeys(Func<string> write)
+        {
+            if (_listKeys is not null)
+            {
+                return write();
+            }
+
+            _listKeys = [];
+            try
+            {
+                return write();
+            }
+            finally
+            {
+                _listKeys = null;
+            }
+        }
 
         private string Key(string key)
         {
