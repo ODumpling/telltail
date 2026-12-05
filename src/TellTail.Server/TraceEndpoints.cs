@@ -53,7 +53,7 @@ public static class TraceEndpoints
             }
         }
 
-        var search = new TraceSearch { Limit = limits.Value.CapRows(Math.Clamp(limit ?? TraceSearch.DefaultLimit, 1, TraceSearch.MaxLimit)), From = from, To = to, Filter = predicate, Sort = order };
+        var search = new TraceSearch { Limit = limits.Value.CapRows(Math.Clamp(limit ?? TraceSearch.DefaultLimit, 1, TraceSearch.MaxLimit)), From = from, To = to, Filter = predicate, Sort = order, Now = time.GetUtcNow() };
         // One extra trace tells whether there are more.
         var traces = await query.ListTracesAsync(search with { Limit = search.Limit + 1 }, cancellationToken);
         var truncated = traces.Count > search.Limit;

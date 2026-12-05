@@ -38,6 +38,7 @@ describe('tokenize', () => {
     ['a & `unterminated', ['name:a', 'error:&', 'name:`unterminated']],
     ["a not in ['x', -1]", ['name:a', 'keyword:not', 'name:in', 'open:[', "string:'x'", 'comma:,', 'operator:-', 'number:1', 'close:]']],
     ['Bytes/1024+a%2-b*3', ['name:Bytes', 'operator:/', 'number:1024', 'operator:+', 'name:a', 'operator:%', 'number:2', 'operator:-', 'name:b', 'star:*', 'number:3']],
+    ['@Timestamp > now() - 1h', ['builtin:@Timestamp', 'operator:>', 'name:now', 'open:(', 'close:)', 'operator:-', 'number:1h']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
@@ -66,6 +67,13 @@ describe('tqlCompletions', () => {
     expect(result.options).toContainEqual({ label: 'it`s', apply: '`it``s`' })
     expect(result.options).toContainEqual({ label: '@Resource.service.version', apply: '@Resource.service.version' })
     expect(result.options.map((o) => o.label)).toEqual(expect.arrayContaining(['@Level', '@Message', '@Exception', 'has']))
+  })
+
+  it('offers functions where a value goes, opening their parentheses', () => {
+    const result = complete('@Timestamp > |', true)!
+    expect(result.options).toContainEqual({ label: 'now', apply: 'now()' })
+    expect(complete('star|')!.options).toContainEqual({ label: 'starts_with', apply: 'starts_with(' })
+    expect(labels('a = 1 and |', true)).toEqual(expect.arrayContaining(['lower', 'length', 'hour_of_day', 'typeof']))
   })
 
   it('labels options in quoted form once a backtick is typed, so they still match', () => {
@@ -136,6 +144,74 @@ describe('tqlCompletions', () => {
     expect(labels('select count(*), a|')).toEqual(expect.arrayContaining(['avg(']))
     expect(labels('select count(*) group by t|')).toEqual(expect.arrayContaining(['time(5m)', 'http.method']))
     expect(labels('Elapsed > 5 and c|')).not.toContain('count(*)')
+    // An aggregate or a group by key is a value, not a condition.
+    expect(labels('select l|')).toEqual(expect.arrayContaining(['lower', 'count(*)']))
+    expect(labels('select l|')).not.toContain('starts_with')
+    expect(labels('select count(*) group by e|')).not.toContain('ends_with')
+    expect(labels('select count(*) group by a, h|')).not.toContain('has')
+    expect(labels('select count(*) where s|')).toEqual(expect.arrayContaining(['starts_with', 'has', 'not', 'now']))
+    // now() only compares with @Timestamp; a function's argument is a value too.
+    expect(labels('select n|')).not.toContain('now')
+    expect(labels('select count(*) group by n|')).not.toContain('now')
+    expect(labels('lower(s|')).toEqual(expect.arrayContaining(['upper', '@Message']))
+    expect(labels('lower(s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels('select sum(n|')).not.toContain('now')
+    expect(labels('(s|')).toEqual(expect.arrayContaining(['starts_with', 'not']))
+    // Every argument, not only the first; has() takes a property only.
+    expect(labels('starts_with(Path, s|')).toEqual(expect.arrayContaining(['lower', '@Message']))
+    expect(labels('starts_with(Path, s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels('index_of(lower(Path), n|')).not.toEqual(expect.arrayContaining(['now']))
+    expect(labels('index_of(lower(Path), n|')).not.toEqual(expect.arrayContaining(['has']))
+    expect(labels('select percentile(E|')).not.toEqual(expect.arrayContaining(['count(*)']))
+    expect(labels('has(l|')).toEqual(expect.arrayContaining(['@Level']))
+    expect(labels('has(l|')).not.toEqual(expect.arrayContaining(['lower']))
+    expect(labels('has(l|')).not.toEqual(expect.arrayContaining(['if']))
+    expect(labels('a in [1, 2] and s|')).toEqual(expect.arrayContaining(['starts_with', 'now']))
+    // An if's branches are values; its condition isn't.
+    expect(labels('if a = 1 then s|')).toEqual(expect.arrayContaining(['lower', 'if']))
+    expect(labels('if a = 1 then s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels("lower(if a = 1 then 'x' else n|")).not.toEqual(expect.arrayContaining(['now']))
+    expect(labels("lower(if a = 1 then 'x' else n|")).not.toEqual(expect.arrayContaining(['has']))
+    expect(labels('lower(if s|')).toEqual(expect.arrayContaining(['starts_with', 'has']))
+    // After an operator: a value; now() only compared with @Timestamp.
+    expect(labels('Elapsed > E|')).toEqual(expect.arrayContaining(['Elapsed', 'length']))
+    expect(labels('Elapsed > n|')).not.toEqual(expect.arrayContaining(['now']))
+    expect(labels('lower(a) = s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels('Elapsed * s|')).not.toEqual(expect.arrayContaining(['has']))
+    expect(labels('@Timestamp > n|')).toEqual(expect.arrayContaining(['now']))
+    // @Timestamp and @Id only compare with their literals; hour_of_day() takes @Timestamp only.
+    expect(labels('lower(@|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('if a = 1 then @|')).not.toEqual(expect.arrayContaining(['@Id']))
+    expect(labels('Elapsed + @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('a = 1 and @|')).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
+    expect(labels('hour_of_day(@|')).toEqual(['@Timestamp'])
+    expect(labels('@Timestamp > n|')).toEqual(['now'])
+    expect(labels('@Id = x|')).toEqual([])
+    expect(labels('select count(*) group by @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('select count(*) group by @|')).toEqual(expect.arrayContaining(['@Level']))
+    // A string or now() on the left: @Timestamp (and @Id) on the right.
+    expect(labels('now() - 7d < @|')).toEqual(['@Timestamp'])
+    expect(labels('@Level = 1 and now() <= @|')).toEqual(['@Timestamp'])
+    expect(labels('@Timestamp > now() - |', true)).toEqual([])
+    expect(labels("'2024-01-01' < @|")).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
+    expect(labels("'x' = @|")).toEqual(expect.arrayContaining(['@Id']))
+    expect(labels('Elapsed < @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('`now` = 1 and Elapsed > E|')).toEqual(expect.arrayContaining(['Elapsed']))
+    // An earlier condition's now() or string doesn't count.
+    expect(labels('@Timestamp > now() - 1h and Elapsed > @|')).toEqual(expect.arrayContaining(['@Level']))
+    expect(labels('@Timestamp > now() - 1h and Elapsed > @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('@Timestamp > now() - 1h and Elapsed + |', true)).toEqual(expect.arrayContaining(['Elapsed', 'length']))
+    expect(labels('@Timestamp > now() - 1h or not Elapsed > E|')).toEqual(expect.arrayContaining(['Elapsed']))
+    expect(labels('select count(*) where @Timestamp > now() - 1h and Elapsed > @|')).toEqual(expect.arrayContaining(['@Level']))
+    expect(labels("@Level = 'x' and 'y' < @|")).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
+    expect(labels('Elapsed = 1 and now() <= @|')).toEqual(['@Timestamp'])
+    expect(labels("if Elapsed > 1 then 'a' else 'b' < @|")).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels("if Elapsed > 1 then 'a' else 'b' < @|")).toEqual(expect.arrayContaining(['@Level']))
+    // typeof() takes an attribute only.
+    expect(labels('typeof(E|')).toEqual(expect.arrayContaining(['Elapsed', 'http.method']))
+    expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['@Level']))
+    expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['@Resource.service.version']))
+    expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['lower']))
   })
 
   it('stays quiet until something is typed, unless asked', () => {

@@ -231,8 +231,10 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
 
         var segments = await ListSegmentsToSearchAsync(connection, search, cancellationToken);
         var mayMatch = await BloomCheckAsync(connection, search.Filter, cancellationToken);
-        var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance);
-        var read = search.Filter is not { } filter ? [] : AttributesRead(columns => SqlTranslator.Translate(filter, DuckDbDialect.Instance, columns: columns));
+        // One now() for the hot table and every segment.
+        var now = search.Now ?? DateTimeOffset.UtcNow;
+        var tql = search.Filter is null ? null : SqlTranslator.Translate(search.Filter, DuckDbDialect.Instance, now: now);
+        var read = search.Filter is not { } filter ? [] : AttributesRead(columns => SqlTranslator.Translate(filter, DuckDbDialect.Instance, columns: columns, now: now));
 
         var oldestFirst = search.Order == EventOrder.OldestFirst;
         bool Reaches(SegmentFile segment, DateTimeOffset? bound) =>
@@ -267,7 +269,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
 
             var source = new QuerySource(read, take);
             var (relation, parameters) = source.Relation(this, hot: false, take);
-            var batchTql = source.IsEmpty ? tql : SqlTranslator.Translate(search.Filter!, DuckDbDialect.Instance, columns: source.Column);
+            var batchTql = source.IsEmpty ? tql : SqlTranslator.Translate(search.Filter!, DuckDbDialect.Instance, columns: source.Column, now: now);
             var rows = await ReadPageAsync(connection, relation, parameters, search, batchTql, bound, cancellationToken);
             page = Merge(page, rows, search.Limit, oldestFirst);
         }

@@ -60,6 +60,7 @@ public static class QueryEndpoints
                 Query = query with { Where = where },
                 From = request.From,
                 To = request.To,
+                Now = time.GetUtcNow(),
                 Limit = limits.Value.CapRows(request.Limit ?? EventAggregation.DefaultLimit),
             },
             cancellationToken);

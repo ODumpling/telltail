@@ -634,6 +634,128 @@ public static class FilterCases
         { "@Message matches '(?m)$^'", ["r5", "r8"] },
     };
 
+    /// <summary>
+    /// Text with code points outside the BMP, JSON values of every type, and times on several days (2026-01-01 is a Thursday;
+    /// 2025-12-31, a Wednesday, half a second before midnight).
+    /// </summary>
+    public static readonly LogEvent[] FunctionEvents =
+    [
+        Event("50000000-0000-0000-0000-000000000001", T0, LogLevels.Information, "GET /api/users", 1,
+            """{"path":"/api/users","n":5,"s":"straße"}"""),
+        Event("50000000-0000-0000-0000-000000000002", T0.AddHours(5), LogLevels.Information, "Héllo 😀 wörld", 2,
+            """{"path":"/API/Users","arr":[1,2],"o":{"k":"v"}}"""),
+        Event("50000000-0000-0000-0000-000000000003", T0.AddDays(2).AddHours(-8), LogLevels.Information, "😀😀abc", 3,
+            """{"path":"/health","nul":null,"b":true,"big":18446744073709551616}"""),
+        Event("50000000-0000-0000-0000-000000000004", T0.AddDays(3), LogLevels.Information, "", 4,
+            """{"path":"","num":"12"}"""),
+        Event("50000000-0000-0000-0000-000000000005", T0.AddDays(-1), LogLevels.Information, "abc abc", 5,
+            """{"path":5}"""),
+        Event("50000000-0000-0000-0000-000000000006", new DateTimeOffset(2025, 12, 31, 23, 59, 59, 500, TimeSpan.Zero), LogLevels.Information, "old", 6,
+            "{}"),
+    ];
+
+    /// <summary>Over <see cref="FunctionEvents"/>: the labels (f1 = the first event, ...) of the matches.</summary>
+    public static TheoryData<string, string[]> Functions => new()
+    {
+        // starts_with / ends_with: code points exactly; false for a value that isn't text.
+        { "starts_with(path, '/api')", ["f1"] },
+        { "starts_with(lower(path), '/api')", ["f1", "f2"] },
+        { "ends_with(@Message, 'abc')", ["f3", "f5"] },
+        { "starts_with(path, '')", ["f1", "f2", "f3", "f4"] },
+        { "ends_with(@Message, '')", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "starts_with(@Message, '😀')", ["f3"] },
+        { "not starts_with(path, '/')", ["f4", "f5", "f6"] },
+        { "starts_with('/api/users/1', path)", ["f1", "f4"] },
+
+        // lower / upper (letters every store cases alike).
+        { "lower(path) = '/api/users'", ["f1", "f2"] },
+        { "upper(path) = '/API/USERS'", ["f1", "f2"] },
+        { "upper(@Message) = 'HÉLLO 😀 WÖRLD'", ["f2"] },
+        { "lower(n) = '5'", [] },
+
+        // length, substring, index_of: in code points (😀 is one).
+        { "length(@Message) = 13", ["f2"] },
+        { "length(@Message) = 5", ["f3"] },
+        { "length(path) = 0", ["f4"] },
+        { "length(@Message) > 100", [] },
+        { "length(lower(@Message)) = length(@Message)", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "substring(@Message, 0, 3) = 'GET'", ["f1"] },
+        { "substring(@Message, 6, 1) = '😀'", ["f2"] },
+        { "substring(@Message, 2) = 'abc'", ["f3"] },
+        { "substring(@Message, 100) = ''", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "substring(path, 1, 0) = ''", ["f1", "f2", "f3", "f4"] },
+        { "index_of(@Message, 'abc') = 2", ["f3"] },
+        { "index_of(@Message, 'abc') = 0", ["f5"] },
+        { "index_of(@Message, 'w') = 8", ["f2"] },
+        { "index_of(@Message, 'zzz') = -1", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "index_of(@Message, '') = 0", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "index_of(path, 'api') = 1", ["f1"] },
+        { "index_of(path, 'api') = null", ["f5", "f6"] },
+        { "index_of(@Message, 'abc') * 2 = 4", ["f3"] },
+        { "-index_of(@Message, 'abc') = -2", ["f3"] },
+        { "10 - index_of(@Message, 'abc') = 8", ["f3"] },
+        { "index_of(@Message, 'abc') / 2 = 1", ["f3"] },
+        { "length(@Message) * 2 - 1 = 9", ["f3"] },
+
+        // Parts of @Timestamp, in UTC.
+        { "hour_of_day(@Timestamp) = 10", ["f1", "f4", "f5"] },
+        { "hour_of_day(@Timestamp) = 2", ["f3"] },
+        { "hour_of_day(@Timestamp) >= 12", ["f2", "f6"] },
+        { "hour_of_day(@Timestamp) = 23", ["f6"] },
+        { "day_of_week(@Timestamp) = 4", ["f1", "f2"] },
+        { "day_of_week(@Timestamp) = 6", ["f3"] },
+        { "day_of_week(@Timestamp) = 0", ["f4"] },
+        { "day_of_week(@Timestamp) = 3", ["f5", "f6"] },
+
+        // typeof: the JSON type; null when missing.
+        { "typeof(path) = 'string'", ["f1", "f2", "f3", "f4"] },
+        { "typeof(path) = 'number'", ["f5"] },
+        { "typeof(n) = 'number'", ["f1"] },
+        { "typeof(big) = 'number'", ["f3"] },
+        { "typeof(num) = 'string'", ["f4"] },
+        { "typeof(arr) = 'array'", ["f2"] },
+        { "typeof(o) = 'object'", ["f2"] },
+        { "typeof(nul) = 'null'", ["f3"] },
+        { "typeof(b) = 'boolean'", ["f3"] },
+        { "typeof(o.k) = 'string'", ["f2"] },
+        { "typeof(arr.`0`) = 'number'", ["f2"] },
+        { "typeof(missing) = null", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "typeof(nul) != null", ["f3"] },
+
+        // now(): the events are in the past (the search's own time is tested in Now_is_the_time_the_search_gives).
+        { "@Timestamp > now() - 36525d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp < now() + 1d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp > now()", [] },
+        { "now() - 1h < @Timestamp", [] },
+
+        // Bounds outside the times an event can have (1970 to 2149-06-06), which ClickHouse partitions can't hold.
+        { "@Timestamp > '1950-01-01T00:00:00Z'", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp < '2200-01-01T00:00:00Z' and @Timestamp >= '1969-12-31T00:00:00Z'", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp < '1960-01-01T00:00:00Z'", [] },
+        { "@Timestamp > '2149-06-07T00:00:00Z'", [] },
+
+        // In if and with other operators.
+        { "if starts_with(path, '/api') then 'api' else 'other' = 'api'", ["f1"] },
+        { "length(path) + index_of(path, '/') = 10", ["f1", "f2"] },
+    };
+
+    /// <summary>
+    /// <c>lower()</c> and <c>upper()</c> where stores differ (Unicode versions, ß, one code point to several): live tail
+    /// changes case as the store does, so they match the same events of <see cref="FunctionEvents"/> and <see cref="CasedEvents"/>.
+    /// </summary>
+    public static TheoryData<string> CaseFunctions => new()
+    {
+        "upper(s) = 'STRASSE'",
+        "upper(s) = 'STRAẞE'",
+        "length(upper(s)) = 6",
+        "lower(@Message) = 'garay \U00010D70'",
+        "upper(@Message) = 'GARAY \U00010D50'",
+        "lower(@Message) = 'plain i̇ σ'",
+        "lower(@Message) = 'plain i σ'",
+        "upper(lower(@Message)) = @Message",
+        "index_of(upper(@Message), 'Σ') >= 0",
+    };
+
     private static LogEvent Event(
         string id, DateTimeOffset timestamp, string level, string message, uint templateHash, string attributes,
         string? template = null, string? exception = null, string? service = null, string? environment = null,

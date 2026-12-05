@@ -95,9 +95,10 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         if (search.After is { } after)
         {
             // The plain `<=` / `>=` lets the timestamp minmax indexes prune.
+            var at = ClickHouseDialect.Bound("{after_ts:DateTime64(9, 'UTC')}", after.Timestamp);
             conditions.Add(oldestFirst
-                ? $"timestamp >= {{after_ts:DateTime64(9, 'UTC')}} AND (timestamp > {{after_ts:DateTime64(9, 'UTC')}} OR {IdOrder} > {{after_id:String}})"
-                : $"timestamp <= {{after_ts:DateTime64(9, 'UTC')}} AND (timestamp < {{after_ts:DateTime64(9, 'UTC')}} OR {IdOrder} < {{after_id:String}})");
+                ? $"timestamp >= {at} AND (timestamp > {at} OR {IdOrder} > {{after_id:String}})"
+                : $"timestamp <= {at} AND (timestamp < {at} OR {IdOrder} < {{after_id:String}})");
             // Exact, not truncated: rows stored before timestamps were truncated keep 100 ns precision.
             parameters.AddParameter("after_ts", after.Timestamp.UtcDateTime);
             parameters.AddParameter("after_id", after.Id.ToString());
@@ -105,7 +106,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
         if (search.Filter is not null)
         {
-            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance);
+            var tql = SqlTranslator.Translate(search.Filter, ClickHouseDialect.Instance, now: search.Now);
             conditions.Add(tql.Sql);
             AddParameters(parameters, tql.Parameters);
         }
@@ -148,7 +149,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(aggregation.From, aggregation.To, parameters, "timestamp");
-        var statement = SqlTranslator.TranslateAggregate(aggregation.Query, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}");
+        var statement = SqlTranslator.TranslateAggregate(aggregation.Query, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}", now: aggregation.Now);
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.Limit + 1);
 
@@ -494,13 +495,13 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         var conditions = new List<string>(4);
         if (from is not null)
         {
-            conditions.Add($"{column} >= {{from:DateTime64(9, 'UTC')}}");
+            conditions.Add($"{column} >= {ClickHouseDialect.Bound("{from:DateTime64(9, 'UTC')}", from.Value)}");
             parameters.AddParameter("from", Microseconds(from.Value));
         }
 
         if (to is not null)
         {
-            conditions.Add($"{column} < {{to:DateTime64(9, 'UTC')}}");
+            conditions.Add($"{column} < {ClickHouseDialect.Bound("{to:DateTime64(9, 'UTC')}", to.Value)}");
             parameters.AddParameter("to", Microseconds(to.Value));
         }
 

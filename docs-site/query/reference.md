@@ -11,7 +11,7 @@ select count(*), percentile(Elapsed, 95) where @Service = 'checkout' group by ti
 Bytes / 1024 > 10 and Retries > MaxRetries
 ```
 
-Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
+Keywords (`and`, `or`, `not`, `true`, `false`, `null`, `like`, `ci_contains`, `matches`, `in`, `has`, `if`, `then`, `else`, `select`, `where`, `group`, `by`, `time`, `distinct` and the aggregate names) and [function](#functions) names are case-insensitive. Property names are case-sensitive; built-in names (`@Level`) are not.
 
 ## Properties
 
@@ -21,7 +21,7 @@ Built-ins start with `@` and map to fixed fields of every event or span.
 
 | Built-in | Type | Applies to | Meaning |
 | --- | --- | --- | --- |
-| `@Timestamp` | date/time | both | When the event happened; a span's start. Compare with an ISO 8601 string |
+| `@Timestamp` | date/time | both | When the event happened; a span's start. Compare with an ISO 8601 string or [`now()`](#now) |
 | `@Level` | text | events | `Verbose`, `Debug`, `Information`, `Warning`, `Error` or `Fatal`. Ordering compares severity |
 | `@Message` | text | events | The rendered message |
 | `@MessageTemplate` | text | events | The message template |
@@ -85,7 +85,7 @@ Resource values are always text and follow the usual rules: comparing with a num
 | Boolean | `true`, `false` |
 | Null | `null` |
 
-`@Timestamp` takes an ISO 8601 date or date/time string that starts with the date (`'2026-12-03'`, `'2026-12-03T10:00:00Z'`, `'2026-12-03 10:00:00+02:00'`); no offset means UTC. `@Id` takes a UUID string. `@EventType` and `@Duration` take numbers. Other text built-ins take strings.
+`@Timestamp` takes an ISO 8601 date or date/time string that starts with the date (`'2026-12-03'`, `'2026-12-03T10:00:00Z'`, `'2026-12-03 10:00:00+02:00'`); no offset means UTC, or [`now()`](#now) (`@Timestamp > now() - 1h`). `@Id` takes a UUID string. `@EventType` and `@Duration` take numbers. Other text built-ins take strings.
 
 ## Comparisons
 
@@ -218,6 +218,54 @@ has(@Exception)
 not has(UserId)
 ```
 
+## Functions
+
+| Function | Result |
+| --- | --- |
+| `starts_with(text, prefix)` | A condition: `text` starts with `prefix` |
+| `ends_with(text, suffix)` | A condition: `text` ends with `suffix` |
+| `lower(text)` | `text` in lower case |
+| `upper(text)` | `text` in upper case |
+| `length(text)` | The number of characters in `text` |
+| `substring(text, start, length)` | Up to `length` characters of `text` from `start` (0 is the first); without `length`, all the rest. Empty past the end |
+| `index_of(text, search)` | Where `search` first starts in `text` (0 is the first character); -1 when it isn't there, 0 when it is empty |
+| `hour_of_day(@Timestamp)` | The hour, 0 to 23, in UTC |
+| `day_of_week(@Timestamp)` | The day of the week, 0 (Sunday) to 6 (Saturday), in UTC |
+| `typeof(p)` | The JSON type of attribute `p`: `'string'`, `'number'`, `'boolean'`, `'null'`, `'object'` or `'array'`; null when it is missing |
+| `now()` | The current time, to compare with `@Timestamp`; see [now()](#now) |
+
+```tql
+starts_with(Path, '/api/') and not ends_with(Path, '.png')
+lower(@Service) = 'checkout'
+length(@Message) > 1000
+substring(Code, 0, 3) = 'ERR'
+index_of(UserAgent, 'bot') >= 0
+hour_of_day(@Timestamp) >= 22 or hour_of_day(@Timestamp) < 6
+typeof(Elapsed) = 'string'
+@Timestamp > now() - 15m
+```
+
+- **Text arguments** are anything that can hold text: a text built-in, an attribute, a resource attribute, a string, another text function or an `if`. A number, boolean or `null` argument is an error. Like a comparison, a function of a missing value, or of an attribute that isn't text, has no value (null), so `length(Code) > 3` is false and `length(Code) = null` true for an event without a text `Code`; `starts_with` and `ends_with` are then false.
+- **Characters** are Unicode code points: `😀` is one, and `é` written as `e` plus a combining accent is two. `starts_with`, `ends_with` and `index_of` compare them exactly (case-sensitive); use `lower()` on both sides to ignore case, or `ci_contains`.
+- **`lower` and `upper`** change case one character at a time with the store's Unicode data, as `ci_contains` does, and live tail does the same: the embedded store maps each character to one (`ß` upper-cases to `ẞ`); ClickHouse uses the server's data, which may map a character to several. A letter cased only in a newer Unicode version than the store knows stays as it is.
+- **`substring`** takes its start and length as whole numbers written in the query (0 or more), not expressions.
+- **`hour_of_day` and `day_of_week`** take `@Timestamp` (a span's start on the Traces page) and count in UTC. Group by them to see when events happen: `select count(*) group by hour_of_day(@Timestamp)`.
+- **`typeof`** takes an attribute; built-ins and resource attributes have fixed types. `typeof(p) = null` matches events without `p`, and `typeof(p) = 'null'` events where it is JSON `null`. A number too large for 64 bits is still a `'number'`.
+- Functions are values like properties: compare them, do arithmetic with numeric ones, use them in `if`, aggregate, count and group by them. `like`, `ci_contains`, `matches` and `in` take a property, not a function (`starts_with(lower(Path), '/api')` rather than `lower(Path) like '/api%'`).
+- A name is only a function when `(` follows it and it isn't quoted, so attributes can still be called `length` or `lower` (`length = 1`).
+
+### now()
+
+`now()` is the time the query runs. Add or subtract durations (a whole number with a unit: `s`, `m`, `h` or `d`) to get another time, up to 36525 days either way (checked after each step):
+
+```tql
+@Timestamp > now() - 1h
+@Timestamp < now() - 7d
+@Timestamp >= now() - 1d + 30m
+```
+
+`now()` only compares with `@Timestamp` (with any comparison operator); it is an error anywhere else, such as in a list, an `if` or arithmetic other than `+` or `-` a duration. A search, aggregate, saved signal or alert rule reads the clock each time it runs, and live tail each time it tests an event, so `@Timestamp > now() - 5m` there drops events that arrive more than 5 minutes late. The page's time range still applies on top.
+
 ## Combining conditions
 
 `and`, `or`, `not` and parentheses. Precedence, loosest first: `or`, `and`, `not`, comparisons, `+` and `-`, `*`, `/` and `%`, a leading `-`.
@@ -269,7 +317,7 @@ An ordinary [filter](#comparisons) that selects the events to aggregate. Without
 | --- | --- |
 | `time(<width>)` | Fixed-width buckets of `@Timestamp`. Width is a whole number with a unit: `s`, `m`, `h` or `d` (`30s`, `5m`, `1h`, `7d`), from 1 second to 366 days. One `time()` per query |
 | a property | Its value. Events without it form one group whose key is null |
-| an expression | Its value, a number or text: `Bytes / 1024`, `if Status >= 500 then 'error' else 'ok'`. Events where it is null or infinite form one group whose key is null; `-0` groups with `0` |
+| an expression | Its value, a number or text: `Bytes / 1024`, `if Status >= 500 then 'error' else 'ok'`, `hour_of_day(@Timestamp)`. Events where it is null or infinite form one group whose key is null; `-0` groups with `0` |
 
 Equal numbers form one group, `count(distinct ...)` counts them once, and their key is the same on every storage backend: `1`, `1.0` and `1e0` are all `1`. An integer in the 64-bit range keeps all its digits (`9007199254740993` and `9007199254740992` are two groups). Any other number, a larger integer included, is keyed by its 64-bit floating-point value (`1.50` is `1.5`, `1e300` is `1E+300`). A number and a string are different keys (`1` and `'1'`).
 
@@ -303,11 +351,12 @@ A word like `select`, `where`, `group`, `by` or `time` is only a keyword where t
 | Limit | Value |
 | --- | --- |
 | Query length | 4096 characters |
-| Nesting of parentheses, `not`, `if` and a leading `-` | 64 levels |
-| Nesting of arithmetic and `if` (`a + b + c` is two levels) | 64 levels |
+| Nesting of parentheses, `not`, `if`, function calls and a leading `-` | 64 levels |
+| Nesting of arithmetic, `if` and functions (`a + b + c` is two levels) | 64 levels |
 | Aggregates in one `select` | 16 |
 | `group by` keys | 8 |
 | `time()` bucket width | 1s to 366d |
+| `now()` offset | 36525 days either way |
 | Values in one `in [...]` list | 256 |
 | `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |

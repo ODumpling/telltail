@@ -336,6 +336,101 @@ public sealed record Conditional(Predicate Condition, Operand Then, Operand Else
     public override string ToString() => $"(if {Condition} then {Then} else {Else})";
 }
 
+/// <summary>
+/// <c>function(argument, ...)</c>: a function of the event's values (see <see cref="TqlFunction"/>). Text functions
+/// work on code points and are null when a text argument has no text (missing, null or another type); the parser only
+/// builds calls whose arguments suit the function.
+/// </summary>
+public sealed record FunctionCall(TqlFunction Function, IReadOnlyList<Operand> Arguments, TextSpan Span) : Operand(Span)
+{
+    public override string ToString() =>
+        $"{Function.Name()}({string.Join(", ", Arguments.Select(a => a.ToColumnText()))})";
+}
+
+/// <summary>
+/// <c>starts_with(text, prefix)</c> or <c>ends_with(text, suffix)</c>: true when both are text and the first starts
+/// (ends) with the second, comparing code points exactly (case-sensitive); false otherwise, like <see cref="Comparison"/>.
+/// </summary>
+public sealed record TextTest(Operand Text, TextTestOperator Operator, Operand Affix, TextSpan Span) : Predicate(Span)
+{
+    public override string ToString() =>
+        $"{Operator.Name()}({Text.ToColumnText()}, {Affix.ToColumnText()})";
+}
+
+public enum TextTestOperator
+{
+    StartsWith,
+    EndsWith,
+}
+
+/// <summary>TQL functions of a value (aggregates are <see cref="AggregateFunction"/>; <c>now()</c> is a <see cref="NowLiteral"/>).</summary>
+public enum TqlFunction
+{
+    /// <summary><c>lower(text)</c>: lower-cased one code point at a time, as the store does (simple case mapping).</summary>
+    Lower,
+
+    /// <summary><c>upper(text)</c>: upper-cased one code point at a time, as the store does.</summary>
+    Upper,
+
+    /// <summary><c>length(text)</c>: the number of code points.</summary>
+    Length,
+
+    /// <summary>
+    /// <c>substring(text, start[, length])</c>: the code points from <c>start</c> (0 is the first), at most
+    /// <c>length</c> of them (all the rest without it); empty past the end. Start and length are whole-number literals.
+    /// </summary>
+    Substring,
+
+    /// <summary><c>index_of(text, search)</c>: where <c>search</c> first starts in <c>text</c>, in code points from 0; -1 when it doesn't.</summary>
+    IndexOf,
+
+    /// <summary><c>hour_of_day(@Timestamp)</c>: the hour, 0 to 23, in UTC.</summary>
+    HourOfDay,
+
+    /// <summary><c>day_of_week(@Timestamp)</c>: the day, 0 (Sunday) to 6 (Saturday), in UTC.</summary>
+    DayOfWeek,
+
+    /// <summary>
+    /// <c>typeof(attribute)</c>: the JSON type of the attribute's value, <c>'string'</c>, <c>'number'</c>,
+    /// <c>'boolean'</c>, <c>'null'</c>, <c>'object'</c> or <c>'array'</c>; null when it is missing.
+    /// </summary>
+    TypeOf,
+}
+
+public static class TqlFunctionExtensions
+{
+    /// <summary>The function as written in TQL.</summary>
+    public static string Name(this TqlFunction function) => function switch
+    {
+        TqlFunction.Lower => "lower",
+        TqlFunction.Upper => "upper",
+        TqlFunction.Length => "length",
+        TqlFunction.Substring => "substring",
+        TqlFunction.IndexOf => "index_of",
+        TqlFunction.HourOfDay => "hour_of_day",
+        TqlFunction.DayOfWeek => "day_of_week",
+        TqlFunction.TypeOf => "typeof",
+        _ => throw new ArgumentOutOfRangeException(nameof(function), function, null),
+    };
+
+    public static string Name(this TextTestOperator op) => op switch
+    {
+        TextTestOperator.StartsWith => "starts_with",
+        TextTestOperator.EndsWith => "ends_with",
+        _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
+    };
+
+    /// <summary>The type of value the function gives.</summary>
+    public static ValueTypes Result(this TqlFunction function) => function switch
+    {
+        TqlFunction.Lower or TqlFunction.Upper or TqlFunction.Substring or TqlFunction.TypeOf => ValueTypes.String,
+        _ => ValueTypes.Number,
+    };
+
+    /// <summary>Whether the function changes case (<c>lower</c>, <c>upper</c>), and so needs the store's case mapping.</summary>
+    public static bool ChangesCase(this TqlFunction function) => function is TqlFunction.Lower or TqlFunction.Upper;
+}
+
 public enum ArithmeticOperator
 {
     Add,
@@ -402,7 +497,9 @@ public static class OperandExtensions
         StringLiteral => ValueTypes.String,
         NumberLiteral or Arithmetic or Negation => ValueTypes.Number,
         BooleanLiteral => ValueTypes.Boolean,
-        TimestampLiteral => ValueTypes.Timestamp,
+        TimestampLiteral or NowLiteral => ValueTypes.Timestamp,
+        DurationLiteral => ValueTypes.None,
+        FunctionCall f => f.Function.Result(),
         UuidLiteral => ValueTypes.Uuid,
         AttributeProperty => ValueTypes.Any,
         ResourceProperty => ValueTypes.String,
@@ -429,7 +526,7 @@ public static class OperandExtensions
     public static string ToColumnText(this Operand operand)
     {
         var text = operand.ToString()!;
-        return operand is Arithmetic or Negation or Conditional ? text[1..^1] : text;
+        return operand is Arithmetic or Negation or Conditional || (operand is NowLiteral now && now.Offset != TimeSpan.Zero) ? text[1..^1] : text;
     }
 }
 
@@ -519,6 +616,36 @@ public sealed record UuidLiteral(Guid Value, TextSpan Span) : Literal(Span)
 public sealed record TimestampLiteral(DateTimeOffset Value, TextSpan Span) : Literal(Span)
 {
     public override string ToString() => $"'{Value.UtcDateTime:O}'";
+}
+
+/// <summary>
+/// <c>now()</c>, or <c>now() - 1h</c> (<see cref="Offset"/> added): the time the query runs, compared with
+/// <c>@Timestamp</c>. A stored query reads the clock once, when it is translated; live tail reads it for each event.
+/// </summary>
+public sealed record NowLiteral(TimeSpan Offset, TextSpan Span) : Literal(Span)
+{
+    /// <summary>The largest offset from now() (100 years either way).</summary>
+    public static readonly TimeSpan MaxOffset = TimeSpan.FromDays(36525);
+
+    public override string ToString() => Offset == TimeSpan.Zero
+        ? "now()"
+        : $"(now() {(Offset < TimeSpan.Zero ? "-" : "+")} {DurationLiteral.Format(Offset.Duration())})";
+}
+
+/// <summary>
+/// A duration (<c>30s</c>, <c>5m</c>, <c>1h</c>, <c>7d</c>) while parsing: added to or subtracted from <c>now()</c>, it
+/// becomes part of a <see cref="NowLiteral"/>; the parser lets it stand nowhere else.
+/// </summary>
+public sealed record DurationLiteral(TimeSpan Value, TextSpan Span) : Literal(Span)
+{
+    public override string ToString() => Format(Value);
+
+    /// <summary>A whole number of seconds in the largest unit that divides it.</summary>
+    internal static string Format(TimeSpan value) =>
+        value.Ticks % TimeSpan.TicksPerDay == 0 ? $"{value.Ticks / TimeSpan.TicksPerDay}d"
+        : value.Ticks % TimeSpan.TicksPerHour == 0 ? $"{value.Ticks / TimeSpan.TicksPerHour}h"
+        : value.Ticks % TimeSpan.TicksPerMinute == 0 ? $"{value.Ticks / TimeSpan.TicksPerMinute}m"
+        : $"{value.Ticks / TimeSpan.TicksPerSecond}s";
 }
 
 /// <summary>

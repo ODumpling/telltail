@@ -37,12 +37,14 @@ public static class SqlTranslator
     /// spans schema (<c>start</c>, <c>name</c>, <c>kind</c>, <c>status</c>, <c>duration_ns</c>, ... plus the shared columns).
     /// </param>
     /// <param name="columns">Typed columns to read attribute values from instead of the JSON (e.g. shredded segment columns).</param>
+    /// <param name="now">The time <c>now()</c> stands for; the current time when null.</param>
     public static SqlFilter Translate(
-        Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql", TqlTarget target = TqlTarget.Events, AttributeColumns? columns = null)
+        Predicate filter, ISqlDialect dialect, string parameterPrefix = "tql", TqlTarget target = TqlTarget.Events, AttributeColumns? columns = null,
+        DateTimeOffset? now = null)
     {
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(dialect);
-        var context = new Context(dialect, parameterPrefix, target, columns);
+        var context = new Context(dialect, parameterPrefix, target, columns, now ?? DateTimeOffset.UtcNow);
         var sql = new StringBuilder();
         context.Write(filter, sql);
         return new SqlFilter(sql.ToString(), context.Parameters);
@@ -58,13 +60,14 @@ public static class SqlTranslator
     /// <param name="limit">Placeholder (or number) for the row limit.</param>
     /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
     /// <param name="columns">Typed columns <paramref name="source"/> has for attribute values (see <see cref="Translate"/>).</param>
+    /// <param name="now">The time <c>now()</c> stands for; the current time when null.</param>
     public static SqlStatement TranslateAggregate(
         AggregateQuery query, ISqlDialect dialect, string source, IReadOnlyList<string> conditions, string limit,
-        string parameterPrefix = "tql", AttributeColumns? columns = null)
+        string parameterPrefix = "tql", AttributeColumns? columns = null, DateTimeOffset? now = null)
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(dialect);
-        var context = new Context(dialect, parameterPrefix, TqlTarget.Events, columns);
+        var context = new Context(dialect, parameterPrefix, TqlTarget.Events, columns, now ?? DateTimeOffset.UtcNow);
 
         // Group keys g0.., aggregates a0..: GROUP BY and ORDER BY use the aliases, so each expression (and its
         // parameters) appears once.
@@ -140,7 +143,7 @@ public static class SqlTranslator
         _ => throw new ArgumentOutOfRangeException(nameof(op), op, null),
     };
 
-    private sealed class Context(ISqlDialect dialect, string prefix, TqlTarget target, AttributeColumns? columns)
+    private sealed class Context(ISqlDialect dialect, string prefix, TqlTarget target, AttributeColumns? columns, DateTimeOffset now)
     {
         public List<SqlParameter> Parameters { get; } = [];
 
@@ -176,6 +179,14 @@ public static class SqlTranslator
                 case HasPredicate has:
                     sql.Append(Comparison(new Comparison(has.Property, ComparisonOperator.NotEqual, new NullLiteral(has.Span), has.Span)));
                     break;
+                case TextTest test:
+                    {
+                        var (text, affix) = (Text(test.Text), Text(test.Affix));
+                        var condition = test.Operator == TextTestOperator.StartsWith ? dialect.StartsWith(text, affix) : dialect.EndsWith(text, affix);
+                        sql.Append("coalesce(").Append(condition).Append(", false)");
+                        break;
+                    }
+
                 default:
                     throw new NotSupportedException($"Unsupported predicate {predicate.GetType().Name}.");
             }
@@ -301,7 +312,7 @@ public static class SqlTranslator
 
         private static bool MayBeInfinite(Operand operand) => operand switch
         {
-            NumberLiteral or BuiltInProperty => false,
+            NumberLiteral or BuiltInProperty or FunctionCall => false,
             Negation n => MayBeInfinite(n.Operand),
             Conditional c => MayBeInfinite(c.Then) || MayBeInfinite(c.Else),
 
@@ -354,6 +365,8 @@ public static class SqlTranslator
 
                 case Negation x when type == SqlType.Number:
                     return $"(- {Typed(x.Operand, SqlType.Number) ?? "CAST(NULL AS DOUBLE)"})";
+                case FunctionCall f when f.Function.Result() == Flag(type):
+                    return Function(f);
                 case Conditional c when (c.Types() & Flag(type)) != 0:
                     {
                         var condition = new StringBuilder();
@@ -373,6 +386,43 @@ public static class SqlTranslator
                 _ => ValueTypes.None,
             };
         }
+
+        // A function's value: text or a double; NULL when a text argument has no text.
+        private string Function(FunctionCall f)
+        {
+            var arguments = f.Arguments;
+            switch (f.Function)
+            {
+                case TqlFunction.Lower:
+                    return dialect.ToLower(Text(arguments[0]));
+                case TqlFunction.Upper:
+                    return dialect.ToUpper(Text(arguments[0]));
+                case TqlFunction.Length:
+                    return dialect.Length(Text(arguments[0]));
+                case TqlFunction.Substring:
+                    {
+                        // Counted from 1 in SQL.
+                        var text = Text(arguments[0]);
+                        var start = Bind((long)((NumberLiteral)arguments[1]).Value + 1, SqlType.Integer);
+                        var length = arguments.Count > 2 ? Bind((long)((NumberLiteral)arguments[2]).Value, SqlType.Integer) : null;
+                        return dialect.Substring(text, start, length);
+                    }
+
+                case TqlFunction.IndexOf:
+                    return dialect.IndexOf(Text(arguments[0]), Text(arguments[1]));
+                case TqlFunction.HourOfDay:
+                    return dialect.HourOfDay(Column(BuiltIn.Timestamp).Column);
+                case TqlFunction.DayOfWeek:
+                    return dialect.DayOfWeek(Column(BuiltIn.Timestamp).Column);
+                case TqlFunction.TypeOf:
+                    return dialect.JsonTypeName(AttributesColumn, Path((AttributeProperty)arguments[0]));
+                default:
+                    throw new NotSupportedException($"Unsupported function {f.Function}.");
+            }
+        }
+
+        // A text argument (the parser only lets operands that can hold text through).
+        private string Text(Operand operand) => Typed(operand, SqlType.String) ?? throw new NotSupportedException($"{operand} has no text.");
 
         // A run of the same operator is written flat, (a OR b OR c) rather than ((a OR b) OR c): a filter at the length
         // limit can chain hundreds of terms, and nested parentheses would pass ClickHouse's max_parser_depth.
@@ -453,7 +503,7 @@ public static class SqlTranslator
                 return $"coalesce({LevelRank()} {Symbol(c.Operator)} {Bind(rank, SqlType.Number)}, false)";
             }
 
-            var (value, type) = Value(c.Value);
+            var (value, type) = c.Value is NowLiteral current ? (now + current.Offset, SqlType.Timestamp) : Value(c.Value);
             if (c.Property is ResourceProperty && type != SqlType.String)
             {
                 return "false"; // resource values are always text
@@ -468,6 +518,11 @@ public static class SqlTranslator
             };
 
             var bound = Bind(value, type);
+            if (value is DateTimeOffset time)
+            {
+                bound = dialect.TimeBound(bound, time);
+            }
+
             if (type == SqlType.Uuid && c.Operator.IsOrdering())
             {
                 (expression, bound) = (dialect.UuidOrder(expression), dialect.UuidOrder(bound));

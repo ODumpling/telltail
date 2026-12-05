@@ -1,3 +1,4 @@
+using System.Globalization;
 using TellTail.Core.Events;
 using TellTail.Query;
 using TellTail.Storage.ClickHouse;
@@ -76,6 +77,75 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
+    /// <summary><c>now()</c> is the search's time when one is set: the store and live tail at that time match the same events.</summary>
+    [Theory]
+    [InlineData("2026-01-01T10:30:00Z", "@Timestamp > now() - 1h and @Timestamp <= now()", new[] { "f1" })]
+    [InlineData("2026-01-01T15:00:00Z", "@Timestamp > now() - 1h and @Timestamp <= now()", new[] { "f2" })]
+    [InlineData("2026-01-01T10:30:00Z", "@Timestamp < now() - 10h", new[] { "f5", "f6" })]
+    public async Task Now_is_the_time_the_search_gives(string now, string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("functions", FunctionEvents);
+        var parsed = TqlParser.Parse(filter);
+        var time = DateTimeOffset.Parse(now, CultureInfo.InvariantCulture);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit, Now = time }, Ct);
+        var aggregated = await data.Query.AggregateAsync(
+            new EventAggregation { Query = TqlParser.ParseAggregate($"select count(*) where {filter}"), Now = time }, Ct);
+
+        Assert.Equal(expected, FunctionLabels(stored));
+        Assert.Equal((double)expected.Length, Assert.Single(aggregated.Rows)[0]);
+        Assert.Equal(expected, FunctionLabels(FunctionEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct), new FixedTime(time)))));
+    }
+
+    /// <summary>A time range beyond the times an event can have (1970 to 2149-06-06) still reaches every event and span.</summary>
+    [Fact]
+    public async Task Ranges_beyond_the_times_events_can_have_reach_every_event()
+    {
+        var data = await Backend.DatasetAsync("functions", FunctionEvents);
+        var (from, to) = (DateTimeOffset.Parse("1950-01-01T00:00:00Z"), DateTimeOffset.Parse("2200-01-01T00:00:00Z"));
+
+        var events = await data.Query.SearchAsync(new EventSearch { From = from, To = to, Limit = EventSearch.MaxLimit }, Ct);
+        var count = await data.Query.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)"), From = from, To = to }, Ct);
+
+        Assert.Equal(["f1", "f2", "f3", "f4", "f5", "f6"], FunctionLabels(events));
+        Assert.Equal(6.0, Assert.Single(count.Rows)[0]);
+    }
+
+    private sealed class FixedTime(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    /// <summary>String and date functions, <c>typeof</c> and <c>now()</c>: the store and live tail match the same events.</summary>
+    [Theory]
+    [MemberData(nameof(Functions), MemberType = typeof(FilterCases))]
+    public async Task Functions_match_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("functions", FunctionEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, FunctionLabels(stored));
+        Assert.Equal(expected, FunctionLabels(FunctionEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
+    /// <summary><c>lower()</c> and <c>upper()</c>: live tail changes case as this store does, whatever its Unicode data.</summary>
+    [Theory]
+    [MemberData(nameof(CaseFunctions), MemberType = typeof(FilterCases))]
+    public async Task Case_functions_change_case_as_the_store_does(string filter)
+    {
+        var parsed = TqlParser.Parse(filter);
+        foreach (var (name, events) in new[] { ("functions", FunctionEvents), ("cased", CasedEvents) })
+        {
+            var data = await Backend.DatasetAsync(name, events);
+            var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+            var live = events.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)));
+
+            Assert.Equal(live.Select(e => e.Id).Order(), stored.Select(e => e.Id).Order());
+        }
+    }
+
     /// <summary>
     /// Expressions at the length and nesting limits run on the store, including filters whose attribute comparisons expand
     /// into large SQL expressions, and match what live tail matches.
@@ -129,6 +199,14 @@ public abstract partial class StorageConformanceTests<TBackend>
             UpToTheLimit(i => $"a{i} ci_contains 'x'"),
             UpToTheLimit(i => $"a{i} > a{i + 1}"),
             UpToTheLimit(i => $"Elapsed in [{i}, '{i}', true, null]"),
+
+            // Functions: nested as deep as the parser allows, and as many as fit.
+            string.Concat(Enumerable.Repeat("lower(", TqlParser.MaxDepth - 1)) + "a" + new string(')', TqlParser.MaxDepth - 1) + " = 'x'",
+            string.Concat(Enumerable.Repeat("upper(", TqlParser.MaxDepth - 1)) + "@Message" + new string(')', TqlParser.MaxDepth - 1) + " = 'X'",
+            UpToTheLimit(i => $"lower(a{i})=b{i}"),
+            UpToTheLimit(i => $"index_of(a{i},b{i})=1"),
+            UpToTheLimit(i => $"typeof(a{i})='x'"),
+            UpToTheLimit(i => $"starts_with(a{i},b{i})"),
         };
     }
 
@@ -225,6 +303,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] RegexLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(RegexEvents, x => x.Id == e.Id)).Order().Select(i => $"r{i + 1}")];
+
+    private static string[] FunctionLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(FunctionEvents, x => x.Id == e.Id)).Order().Select(i => $"f{i + 1}")];
 
     private static string[] IntegerLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(IntegerEvents, x => x.Id == e.Id)).Order().Select(i => $"i{i + 1}")];

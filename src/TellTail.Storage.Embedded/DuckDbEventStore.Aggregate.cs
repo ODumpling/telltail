@@ -26,7 +26,9 @@ public sealed partial class DuckDbEventStore
             segments = [.. segments.Where(s => mayMatch(s.Path))];
         }
 
-        var read = AttributesRead(columns => SqlTranslator.TranslateAggregate(aggregation.Query, DuckDbDialect.Instance, "events", [], "0", columns: columns));
+        // One now() for every source the query reads.
+        var now = aggregation.Now ?? DateTimeOffset.UtcNow;
+        var read = AttributesRead(columns => SqlTranslator.TranslateAggregate(aggregation.Query, DuckDbDialect.Instance, "events", [], "0", columns: columns, now: now));
         var source = new QuerySource(read, segments);
         var (relation, relationParameters) = source.Relation(this, hot: true, segments);
 
@@ -42,7 +44,7 @@ public sealed partial class DuckDbEventStore
         }
 
         var statement = SqlTranslator.TranslateAggregate(
-            aggregation.Query, DuckDbDialect.Instance, relation, conditions, "$limit", columns: source.IsEmpty ? null : source.Column);
+            aggregation.Query, DuckDbDialect.Instance, relation, conditions, "$limit", columns: source.IsEmpty ? null : source.Column, now: now);
 
         await using var command = connection.CreateCommand();
         command.CommandText = statement.Sql;

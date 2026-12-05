@@ -55,7 +55,7 @@ public sealed class AggregateTests
         Assert.Equal("(select = 1)", TqlParser.Parse("select = 1").ToString());
         Assert.Equal("(select like 'ok')", TqlParser.Parse("select like 'ok'").ToString());
         Assert.Equal("((where = 1) and (group = 2))", TqlParser.Parse("where = 1 and group = 2").ToString());
-        Assert.Contains("Unexpected '5m'", Assert.Throws<TqlException>(() => TqlParser.Parse("a = 5m")).Message, StringComparison.Ordinal);
+        Assert.Contains("A duration such as 1h goes after now()", Assert.Throws<TqlException>(() => TqlParser.Parse("a = 5m")).Message, StringComparison.Ordinal);
     }
 
     [Fact]

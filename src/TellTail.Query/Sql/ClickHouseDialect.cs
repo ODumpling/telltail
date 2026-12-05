@@ -18,6 +18,20 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Parameter(string name, SqlType type) => $"{{{name}:{ParameterType(type)}}}";
 
+    public string TimeBound(string placeholder, DateTimeOffset value) => Bound(placeholder, value);
+
+    /// <summary>
+    /// A timestamp bound, as compared with a column the tables partition by toDate(). Stored times are always in the range
+    /// a Date holds (1970-01-01 to 2149-06-06; ingest refuses others), but a bound outside it, such as now() - 36525d,
+    /// wraps around in toDate(), and partition pruning would skip every partition that matches. identity() keeps such a
+    /// bound out of the pruning; a bound inside the range still prunes.
+    /// </summary>
+    public static string Bound(string placeholder, DateTimeOffset value) =>
+        value >= DateRangeStart && value < DateRangeEnd ? placeholder : $"identity({placeholder})";
+
+    private static readonly DateTimeOffset DateRangeStart = DateTimeOffset.UnixEpoch;
+    private static readonly DateTimeOffset DateRangeEnd = new(2149, 6, 7, 0, 0, 0, TimeSpan.Zero);
+
     public string JsonPath(IReadOnlyList<string> keys) => JsonSerializer.Serialize(keys);
 
     public string JsonValue(string column, string path, SqlType type)
@@ -118,6 +132,34 @@ public sealed class ClickHouseDialect : ISqlDialect
     // ClickHouse compares UUIDs by their two 64-bit halves in its internal byte order; the text orders by the bytes.
     public string UuidOrder(string expression) => $"toString({expression})";
 
+    public string ToLower(string text) => Lower(text);
+
+    public string ToUpper(string text) => Upper(text);
+
+    public string Length(string text) => $"toFloat64(lengthUTF8({text}))";
+
+    public string Substring(string text, string start, string? length) =>
+        length is null ? $"substringUTF8({text}, {start})" : $"substringUTF8({text}, {start}, {length})";
+
+    // positionUTF8 counts code points from 1, and is 0 when search isn't there.
+    public string IndexOf(string text, string search) => $"(toFloat64(positionUTF8({text}, {search})) - 1)";
+
+    public string StartsWith(string text, string prefix) => $"startsWith({text}, {prefix})";
+
+    public string EndsWith(string text, string suffix) => $"endsWith({text}, {suffix})";
+
+    // The timestamp column is in UTC.
+    public string HourOfDay(string timestamp) => $"toFloat64(toHour({timestamp}))";
+
+    // toDayOfWeek is 1 (Monday) to 7 (Sunday).
+    public string DayOfWeek(string timestamp) => $"toFloat64(toDayOfWeek({timestamp}) % 7)";
+
+    // The raw text is read once: empty when missing, digits JSONType can't read when a whole number overflowed.
+    public string JsonTypeName(string column, string path) =>
+        $"arrayMap(r -> multiIf(r = '', NULL, {Overflowed("r")}, 'number', JSONType(r) = 'String', 'string', "
+        + "JSONType(r) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType(r) = 'Bool', 'boolean', JSONType(r) = 'Null', 'null', "
+        + $"JSONType(r) = 'Object', 'object', JSONType(r) = 'Array', 'array', NULL), [{Raw(column, path)}])[1]";
+
     private static string ParameterType(SqlType type) => type switch
     {
         SqlType.String => "String",
@@ -158,6 +200,12 @@ public sealed class ClickHouseDialect : ISqlDialect
     /// full mapping, which differs only for U+0130 (to i plus a combining dot) and a word-final capital sigma (to ς).
     /// </summary>
     public static string Lower(string expression) => $"lowerUTF8(replaceAll(replaceAll({expression}, 'İ', 'I'), 'Σ', 'σ'))";
+
+    /// <summary>
+    /// Upper-cases text one code point at a time, as <c>upper()</c> does, with the server's own Unicode data (which may
+    /// turn one code point into several).
+    /// </summary>
+    public static string Upper(string expression) => $"upperUTF8({expression})";
 
     // Makes every character literal in a LIKE pattern (backslash is the escape character).
     private static string EscapeLike(string text) => text

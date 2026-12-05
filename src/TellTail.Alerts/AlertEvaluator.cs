@@ -141,7 +141,7 @@ public sealed class AlertEvaluator(IEventQuery events, AlertNotifications notifi
         var query = AlertQuery.Parse(rule.Query);
         var result = await QueryTimeout.RunAsync(
             limits.Value.AlertTimeout,
-            ct => events.AggregateAsync(new EventAggregation { Query = query, From = now - rule.Window, To = now, Limit = 1 }, ct),
+            ct => events.AggregateAsync(new EventAggregation { Query = query, From = now - rule.Window, To = now, Now = now, Limit = 1 }, ct),
             cancellationToken);
         return result.Rows.Count == 0 || result.Rows[0][^1] is not { } cell ? null : Convert.ToDouble(cell, System.Globalization.CultureInfo.InvariantCulture);
     }

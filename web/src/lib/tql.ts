@@ -124,7 +124,25 @@ export function pathKeys(text: string): string[] {
 }
 
 const textOperators = new Set(['like', 'ci_contains', 'matches'])
-const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time'])
+/** Functions of a value (as the server's TqlFunction, plus starts_with/ends_with and now), with their arguments. */
+const valueFunctions: readonly (readonly [name: string, args: string])[] = [
+  ['starts_with', '(text, prefix)'],
+  ['ends_with', '(text, suffix)'],
+  ['lower', '(text)'],
+  ['upper', '(text)'],
+  ['length', '(text)'],
+  ['substring', '(text, start, length)'],
+  ['index_of', '(text, search)'],
+  ['hour_of_day', '(@Timestamp)'],
+  ['day_of_week', '(@Timestamp)'],
+  ['typeof', '(attribute)'],
+  ['now', '() - 1h'],
+]
+/** The functions in valueFunctions that are conditions, not values. */
+const conditionFunctions = new Set(['starts_with', 'ends_with'])
+/** The functions whose arguments are text (or, for typeof, an attribute): never @Timestamp or @Id. */
+const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'typeof'])
+const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
 
@@ -318,6 +336,10 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
       if (prev.text.toLowerCase() === 'matches') return null
       // like / ci_contains take text only.
       const options = valuesFor(subject, data).filter((o) => prev.type === 'operator' || o.type === 'text')
+      // @Timestamp compares with now() as well as a date.
+      if (prev.type === 'operator' && subject.text.toLowerCase() === '@timestamp' && !typing) {
+        options.push({ label: 'now', apply: 'now()', type: 'function', detail: '() - 1h' })
+      }
       return options.length > 0 ? { from, to, options } : null
     }
 
@@ -337,27 +359,108 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
       return { from, to, options }
     }
 
-    // A property (or not/has/aggregate) goes here.
+    // A property (or not/has/a function/aggregate) goes here.
     const quoted = word.includes('`')
-    const atAggregate = select && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
+    // The function whose argument starts here (after its '(' or a comma), if any.
+    const call = prev?.type === 'open' || prev?.type === 'comma' ? enclosingCall(before) : undefined
+    const atAggregate = select && !call && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
+    // An aggregate, a group by key or a function's argument is a value: no conditions, and no now() (it only compares
+    // with @Timestamp). has() takes a property only.
+    const atGroupKey = select && !call && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
+    // An if's then and else branches are values too.
+    const atBranch = !!prev && /^(then|else)$/i.test(prev.text) && keywords.has(before.length - 1)
+    // After a comparison or arithmetic operator (a = b, a + b): a value; now() only compared with @Timestamp.
+    const atOperand = prev?.type === 'operator' || (prev?.type === 'star' && isOperand(subject?.type ?? null))
+    const nowHere = atOperand && comparison.has(prev.text) && subject?.text.toLowerCase() === '@timestamp'
+    const conditions = !atAggregate && !atGroupKey && !call && !atBranch && !atOperand
+    // has() takes a property, typeof() an attribute: no functions or if.
+    const values = call !== 'has' && call !== 'typeof'
+    // @Timestamp and @Id only compare with their literals: not in an expression, a branch, a text function or group by.
+    // A comparison whose left side is a string can be with @Timestamp or @Id the other way round ('...' < @Timestamp).
+    const left = atOperand ? leftOperand(before) : []
+    // After then/else the comparison is with the whole if (if c then 'a' else 'b' < x), not with the string or now().
+    const inIf = /^(then|else)$/i.test(before.at(-2 - left.length)?.text ?? '')
+    const afterString = comparison.has(prev?.text ?? '') && left.length === 1 && left[0].type === 'string' && !inIf
+    const timeOrId = !atBranch && (!atOperand || afterString) && !atGroupKey && !(call && textFunctions.has(call))
+    // now() ... <op>: only @Timestamp after a comparison, only a duration after + or -.
+    if (atOperand && !inIf && left.some((t, k) => t.type === 'name' && t.text.toLowerCase() === 'now' && left[k + 1]?.text === '(')) {
+      return comparison.has(prev.text) && names.includes('Timestamp')
+        ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] }
+        : null
+    }
+    // hour_of_day() and day_of_week() take @Timestamp only.
+    const timestampOnly = call === 'hour_of_day' || call === 'day_of_week'
+    if (timestampOnly) {
+      return names.includes('Timestamp') ? { from, to, options: [{ label: '@Timestamp', type: 'constant' }] } : null
+    }
+    // @Timestamp compares with a date string or now() only, @Id with a UUID string only.
+    if (atOperand && subject?.type === 'builtin' && /^@(timestamp|id)$/i.test(subject.text)) {
+      return nowHere ? { from, to, options: [{ label: 'now', apply: 'now()', type: 'function', detail: '() - 1h' }] } : null
+    }
+    // typeof() takes an attribute: built-ins and resource attributes have fixed types.
+    const attributesOnly = call === 'typeof'
     const options: Completion[] = [
-      ...names.map((name) => ({ label: `@${name}`, type: 'constant' })),
+      ...names
+        .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
+        .map((name) => ({ label: `@${name}`, type: 'constant' })),
       ...(data?.attributes ?? []).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
       }),
-      ...(data?.resource ?? []).flatMap(({ key, values }) => {
+      ...(attributesOnly ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
         const apply = propertyName({ resource: key })
         return apply ? [{ label: quoted ? apply : `@Resource.${key}`, apply, type: 'property', detail: sample(values) }] : []
       }),
-      { label: 'not', type: 'keyword' },
-      { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
-      { label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' },
+      ...(conditions
+        ? [
+            { label: 'not', type: 'keyword' },
+            { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
+          ]
+        : []),
+      ...valueFunctions
+        .filter(([label]) => values && (conditions || (label === 'now' ? nowHere : !conditionFunctions.has(label))))
+        .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
+      ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
       ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
     ]
     return { from, to, options }
   }
+}
+
+/**
+ * The tokens of the operand left of the operator that ends `tokens` (`now() - 7d` in `x and now() - 7d <`): back to the
+ * enclosing '(' or '[', a comma, another comparison, or a joining keyword.
+ */
+function leftOperand(tokens: Token[]): Token[] {
+  let depth = 0
+  let i = tokens.length - 2
+  for (; i >= 0; i--) {
+    const token = tokens[i]
+    if (token.type === 'close') depth++
+    else if (token.type === 'open') {
+      if (depth === 0) break
+      depth--
+    } else if (depth === 0) {
+      if (token.type === 'comma' || (token.type === 'operator' && comparison.has(token.text))) break
+      // and / or / not are keyword tokens; the other words are names.
+      if (token.type === 'keyword' || (token.type === 'name' && /^(if|then|else|where|by|select)$/i.test(token.text))) break
+    }
+  }
+  return tokens.slice(i + 1, -1)
+}
+
+/** The (lower-case) name of the function call whose parentheses are open at the end of `tokens`, if any. */
+function enclosingCall(tokens: Token[]): string | undefined {
+  let depth = 0
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (tokens[i].type === 'close') depth++
+    else if (tokens[i].type === 'open' && depth-- === 0) {
+      const name = tokens[i - 1]?.type === 'name' ? tokens[i - 1].text.toLowerCase() : undefined
+      return name && functions.has(name) ? name : undefined
+    }
+  }
+  return undefined
 }
 
 /** The property of the `in [...]` list being written at the end of `tokens` (after `[` or a comma), if any. */
