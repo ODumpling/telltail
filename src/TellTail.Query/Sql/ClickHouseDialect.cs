@@ -165,9 +165,10 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string AnyElement(string column, string path, string element, string condition) =>
         $"arrayExists({element} -> {condition}, {Elements(Raw(column, path))})";
 
-    // The raw text is read once.
+    // The array is read once, as {element}_a: unique at each depth (the condition can hold another [*], or a value read
+    // as tql_r), since the old analyzer (allow_experimental_analyzer = 0) binds a lambda inside one of the same name wrongly.
     public string EveryElement(string column, string path, string element, string condition) =>
-        ReadOnce(column, path, $"JSONType(tql_r) = 'Array' AND arrayAll({element} -> {condition}, {Elements("tql_r")})");
+        $"arrayMap({element}_a -> JSONType({element}_a) = 'Array' AND arrayAll({element} -> {condition}, {Elements($"{element}_a")}), [{Raw(column, path)}])[1]";
 
     // The raw text of each element of the array json (none when it isn't one), repaired (see Repair).
     private static string Elements(string json) => $"arrayMap(tql_x -> {Repair("tql_x")}, JSONExtractArrayRaw({json}))";
@@ -203,7 +204,7 @@ public sealed class ClickHouseDialect : ISqlDialect
     // Only an object or array that JSONType can't read ('Null') is split up: exactly those holding such a number, as
     // ClickHouse wrote them valid otherwise. A bare number is left as it is, for Overflowed.
     private static string Repair(string json) =>
-        $$"""if(JSONType({{json}}) = 'Null' AND match({{json}}, '^[\\[{]'),arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
+        $$"""if(JSONType({{json}}) = 'Null' AND match({{json}}, '^[\\[{]'), arrayStringConcat(arrayMap(tql_t -> if(match(tql_t, '^-?[0-9]{19,}$') AND isNull(if(startsWith(tql_t, '-'), toString(toInt64OrNull(tql_t)), toString(toUInt64OrNull(tql_t)))), concat(tql_t, '.0'), tql_t), extractAll({{json}}, '"(?:[^"\\\\]|\\\\.)*"|-?[0-9][0-9.eE+-]*|[^"0-9-]+'))), {{json}})""";
 
     // Whether key is an array index: canonical (0, 1, ... without leading zeros), and below 2^31 - 1, since the JSON
     // functions take an index as a 32-bit int (no array has that many elements).

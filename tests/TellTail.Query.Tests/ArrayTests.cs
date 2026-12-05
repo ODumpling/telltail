@@ -141,8 +141,22 @@ public sealed class ArrayTests
 
         Assert.StartsWith("(arrayExists(tql_e0 -> coalesce(arrayMap(tql_r -> if(JSONType(tql_r) = 'String', JSONExtractString(tql_r), NULL), [arrayFold((acc, k) -> ", result.Sql, StringComparison.Ordinal);
         Assert.Contains("JSONExtractArrayRaw(arrayFold(", result.Sql, StringComparison.Ordinal);
-        Assert.Contains(" AND arrayMap(tql_r -> JSONType(tql_r) = 'Array' AND arrayAll(tql_e0 -> ", result.Sql, StringComparison.Ordinal);
+        Assert.Contains(" AND arrayMap(tql_e0_a -> JSONType(tql_e0_a) = 'Array' AND arrayAll(tql_e0 -> ", result.Sql, StringComparison.Ordinal);
         Assert.Equal(["[\"Tags\"]", "[]", "beta", "[\"Items\"]", "[]", 1.0], result.Parameters.Select(p => p.Value));
+    }
+
+    /// <summary>
+    /// Nested [*] read their arrays under names unique at each depth: ClickHouse's old analyzer binds a lambda inside
+    /// one of the same name wrongly (Tags[*] = 'beta' missed matches).
+    /// </summary>
+    [Fact]
+    public void Nested_every_element_lambdas_have_distinct_names_on_clickhouse()
+    {
+        var sql = SqlTranslator.Translate(TqlParser.Parse("Items[*].Tags[*] = 'x'"), ClickHouseDialect.Instance).Sql;
+
+        Assert.StartsWith("arrayMap(tql_e0_a -> JSONType(tql_e0_a) = 'Array' AND arrayAll(tql_e0 -> arrayMap(tql_e1_a -> ", sql, StringComparison.Ordinal);
+        Assert.Equal(1, sql.Split("arrayMap(tql_e0_a -> ").Length - 1);
+        Assert.Equal(1, sql.Split("arrayMap(tql_e1_a -> ").Length - 1);
     }
 
     [Fact]
