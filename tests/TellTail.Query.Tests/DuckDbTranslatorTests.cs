@@ -95,6 +95,11 @@ public sealed class DuckDbTranslatorTests
         { "@EventType in [4.5, -1]", "false", [] },
         { "@EventType in [-1, 4, 4.5, 5]", "(template_hash IN ($tql0, $tql1))", [4.0, 5.0] },
         {
+            "@Level = 'a' or (@Level = 'b' or @Level = 'c' and @Service = 'd' and @Service = 'e') or not (@Level = 'f' or @Level = 'g')",
+            "((level = $tql0) OR (level = $tql1) OR ((level = $tql2) AND coalesce(service = $tql3, false) AND coalesce(service = $tql4, false)) OR (NOT ((level = $tql5) OR (level = $tql6))))",
+            ["a", "b", "c", "d", "e", "f", "g"]
+        },
+        {
             "@Id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'", "(id = $tql0)",
             [Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abc")]
         },
@@ -152,9 +157,9 @@ public sealed class DuckDbTranslatorTests
             TqlParser.ParseAggregate("select percentile(Elapsed, 95), count(Path)"), DuckDbDialect.Instance, "events", [], "10", columns: Columns);
 
         Assert.Equal(
-            "((((coalesce(p_str LIKE $tql0 ESCAPE '\\', false) AND coalesce(e_num > $tql1, false)) AND " +
-            $"coalesce({Num.Replace("$tql0", "$tql2", StringComparison.Ordinal)} = $tql3, false)) AND " +
-            "(NOT (coalesce(json_type(attributes, $tql4), 'NULL') = 'NULL'))) AND " +
+            "(coalesce(p_str LIKE $tql0 ESCAPE '\\', false) AND coalesce(e_num > $tql1, false) AND " +
+            $"coalesce({Num.Replace("$tql0", "$tql2", StringComparison.Ordinal)} = $tql3, false) AND " +
+            "(NOT (coalesce(json_type(attributes, $tql4), 'NULL') = 'NULL')) AND " +
             $"coalesce({Str.Replace("$tql0", "$tql5", StringComparison.Ordinal)} = $tql6, false))",
             filter.Sql);
         Assert.Equal(

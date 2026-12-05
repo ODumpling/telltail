@@ -12,6 +12,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Changed
 
+- **Breaking:** ClickHouse 24.3 or later is required: every read sets `max_parser_backtracks`, which older servers reject. Upgrade ClickHouse before deploying this release.
 - **Breaking:** the ingest counters `telltail.ingest.events.committed` and `telltail.ingest.events.failed` are now `telltail.ingest.records.committed` and `telltail.ingest.records.failed`. They count log events and spans (split by the `signal` tag, `logs` or `traces`), so the old names were misleading. Update dashboards and alerts that use them.
 - CLEF `@t` and JSON `timestamp` accept ISO 8601 only. Values with extra text, such as `2026-12-03 Thursday`, are rejected.
 - OTLP/JSON trace and span ids must be hex. A base64 id is rejected with `400`. A log record or span link whose ids are the wrong length (trace ids are 16 bytes, span ids 8) is rejected.
@@ -34,6 +35,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 - Live tail shows integers beyond 2^53 with every digit (`9007199254740993` no longer shows as `9007199254740992`), like the event list and details.
 - `@EventType` compared with a negative, fractional or too-large number (`@EventType = -1`, `@EventType > 4.5`, `@EventType in [-1, 4.5, 5]`) no longer fails or matches a rounded event type on the embedded store; it gives the same results as ClickHouse and live tail.
+- On ClickHouse, an event or trace filter with many attribute comparisons (such as `a0 = 0 or a1 = 1 or ...` up to the 4096-character limit) no longer fails with a query size, parser depth, syntax tree or parser backtracking limit error (the heaviest shapes can still time out in trace search, #210).
 - Trace durations no longer overflow for spans after the year 2262.
 - A dashboard, alert rule, signal or notification channel change and its audit log entry are saved together: a change is never saved without its entry.
 - The event histogram draws at most 120 bars, also for a time range that doesn't start on a bar boundary.

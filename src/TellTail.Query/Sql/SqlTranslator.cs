@@ -373,12 +373,41 @@ public static class SqlTranslator
             };
         }
 
+        // A run of the same operator is written flat, (a OR b OR c) rather than ((a OR b) OR c): a filter at the length
+        // limit can chain hundreds of terms, and nested parentheses would pass ClickHouse's max_parser_depth.
         private void Binary(Predicate left, string op, Predicate right, StringBuilder sql)
         {
+            var operands = new List<Predicate>();
+            var pending = new Stack<Predicate>(new[] { right, left });
+            while (pending.TryPop(out var next))
+            {
+                switch (next)
+                {
+                    case AndPredicate both when op == "AND":
+                        pending.Push(both.Right);
+                        pending.Push(both.Left);
+                        break;
+                    case OrPredicate either when op == "OR":
+                        pending.Push(either.Right);
+                        pending.Push(either.Left);
+                        break;
+                    default:
+                        operands.Add(next);
+                        break;
+                }
+            }
+
             sql.Append('(');
-            Write(left, sql);
-            sql.Append(' ').Append(op).Append(' ');
-            Write(right, sql);
+            for (var i = 0; i < operands.Count; i++)
+            {
+                if (i > 0)
+                {
+                    sql.Append(' ').Append(op).Append(' ');
+                }
+
+                Write(operands[i], sql);
+            }
+
             sql.Append(')');
         }
 

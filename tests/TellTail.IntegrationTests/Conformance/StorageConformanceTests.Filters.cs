@@ -35,8 +35,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     /// <summary>
-    /// Expressions at the length and nesting limits run on the store (their SQL grows linearly: nothing is read twice)
-    /// and match what live tail matches.
+    /// Expressions at the length and nesting limits run on the store, including filters whose attribute comparisons expand
+    /// into large SQL expressions, and match what live tail matches.
     /// </summary>
     [Theory]
     [MemberData(nameof(ExtremeExpressions))]
@@ -74,7 +74,35 @@ public abstract partial class StorageConformanceTests<TBackend>
             negations + " < 0",
             string.Join(" or ", Enumerable.Repeat("Elapsed > StatusCode", 160)),
             string.Join(" and ", Enumerable.Repeat("(Elapsed + StatusCode) * 2 > Elapsed", 100)),
+
+            // Many attribute comparisons: each one reads the attribute from the JSON in SQL (#197).
+            UpToTheLimit(_ => "a=b"), // the most SQL per character: equality of two attributes reads each as every type
+            UpToTheLimit(_ => "Elapsed=@Message"),
+            ModuloChains,
+            UpToTheLimit(i => $"a = {i}"),
+            UpToTheLimit(i => $"a{i} in [0, 1, null]"),
+            UpToTheLimit(i => $"a{i} = {i}"),
+            UpToTheLimit(i => $"a{i}=null"),
+            UpToTheLimit(i => $"a{i}.b{i}='x'"),
+            UpToTheLimit(i => $"a{i} ci_contains 'x'"),
+            UpToTheLimit(i => $"a{i} > a{i + 1}"),
+            UpToTheLimit(i => $"Elapsed in [{i}, '{i}', true, null]"),
         };
+    }
+
+    // The most syntax tree per character: each % reads both sides and checks the divisor (#197).
+    private static readonly string ModuloChains = string.Join(" or ", Enumerable.Repeat(string.Join("%", Enumerable.Repeat("a", 63)) + "=b", 31));
+
+    // term(0) or term(1) or ... with as many terms as fit in TqlParser.MaxLength.
+    private static string UpToTheLimit(Func<int, string> term)
+    {
+        var filter = term(0);
+        for (var i = 1; filter.Length + " or ".Length + term(i).Length <= TqlParser.MaxLength; i++)
+        {
+            filter += " or " + term(i);
+        }
+
+        return filter;
     }
 
     /// <summary>Patterns at the size limits still compile on the store.</summary>
