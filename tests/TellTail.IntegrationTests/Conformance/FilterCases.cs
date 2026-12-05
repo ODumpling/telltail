@@ -728,6 +728,12 @@ public static class FilterCases
         { "@Timestamp > now()", [] },
         { "now() - 1h < @Timestamp", [] },
 
+        // Times outside the range ClickHouse partitions hold (1970 to 2149) compare exactly.
+        { "@Timestamp > '1950-01-01T00:00:00Z'", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+        { "@Timestamp < '1970-01-01T00:00:00Z'", ["f6"] },
+        { "@Timestamp >= '1969-12-31T00:00:00Z' and @Timestamp <= '1969-12-31T23:59:59.5Z'", ["f6"] },
+        { "@Timestamp < '2200-01-01T00:00:00Z' and @Timestamp > '1969-12-31T23:59:59Z'", ["f1", "f2", "f3", "f4", "f5", "f6"] },
+
         // In if and with other operators.
         { "if starts_with(path, '/api') then 'api' else 'other' = 'api'", ["f1"] },
         { "length(path) + index_of(path, '/') = 10", ["f1", "f2"] },

@@ -12,6 +12,8 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Parameter(string name, SqlType type) => "$" + name;
 
+    public string TimeBound(string placeholder, DateTimeOffset value) => placeholder;
+
     public string JsonPath(IReadOnlyList<string> keys) =>
         string.Concat(keys.Select(k => "/" + k.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal)));
 

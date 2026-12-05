@@ -173,6 +173,19 @@ public sealed class FunctionTests
     }
 
     [Fact]
+    public void ClickHouse_keeps_times_outside_its_partition_dates_out_of_pruning()
+    {
+        string Sql(string filter) => SqlTranslator.Translate(TqlParser.Parse(filter), ClickHouseDialect.Instance, now: DateTimeOffset.Parse("2026-12-05T12:00:00Z")).Sql;
+
+        Assert.Equal("(timestamp > {tql0:DateTime64(9, 'UTC')})", Sql("@Timestamp > now() - 1h"));
+        Assert.Equal("(timestamp > identity({tql0:DateTime64(9, 'UTC')}))", Sql("@Timestamp > now() - 36525d"));
+        Assert.Equal("(timestamp < identity({tql0:DateTime64(9, 'UTC')}))", Sql("@Timestamp < '1969-12-31T23:59:59Z'"));
+        Assert.Equal("(timestamp >= {tql0:DateTime64(9, 'UTC')})", Sql("@Timestamp >= '1970-01-01T00:00:00Z'"));
+        Assert.Equal("(timestamp < identity({tql0:DateTime64(9, 'UTC')}))", Sql("@Timestamp < '2149-06-06T00:00:00Z'"));
+        Assert.Equal("(timestamp > $tql0)", SqlTranslator.Translate(TqlParser.Parse("@Timestamp > '1950-01-01T00:00:00Z'"), DuckDbDialect.Instance).Sql);
+    }
+
+    [Fact]
     public void Groups_by_functions()
     {
         var result = SqlTranslator.TranslateAggregate(
