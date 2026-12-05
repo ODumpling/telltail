@@ -85,17 +85,51 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Double(string expression) => $"toFloat64({expression})";
 
-    // The leaf's type is read from its parent: JSONExtractRaw writes a whole double as an integer (1.0 → 1), so the
-    // leaf's own text can't tell 9007199254740992.0 (a double) from 9007199254740992.
-    public string JsonInteger(string column, string path)
+    // The leaf's type is read from the column itself: JSONExtractRaw writes a whole double as an integer (1.0 → 1),
+    // also inside an object or array it returns, so no text it returns tells 9007199254740992.0 (a double) from
+    // 9007199254740992. JSONType takes the keys as arguments (a string looks up a member, an integer an element), so
+    // the SQL is shaped by the path: a key that is a canonical index is an element of an array and a member of
+    // anything else, a branch for each. Past MaxIndexKeys of them, the type comes from the leaf's parent as
+    // JSONExtractRaw returns it (exact for a parent that is the column, else a nested whole double reads as an integer).
+    public string JsonInteger(string column, string path, IReadOnlyList<string> keys)
     {
-        var keys = $"JSONExtract({path}, 'Array(String)')";
-        var parent = Fold(column, $"arrayPopBack({keys})");
-        var key = $"arrayElement({keys}, -1)";
-        var type = $"if(JSONType({parent}) = 'Array', if(match({key}, '{ArrayIndex}'), toString(JSONType({parent}, toInt64OrZero({key}) + 1)), ''), "
-            + $"toString(JSONType({parent}, {key})))";
+        var list = $"JSONExtract({path}, 'Array(String)')";
+        string type;
+        if (keys.Count(IsArrayIndex) <= MaxIndexKeys)
+        {
+            type = Type(0, "");
+        }
+        else
+        {
+            var parent = Fold(column, $"arrayPopBack({list})");
+            var key = $"arrayElement({list}, -1)";
+            type = $"if(JSONType({parent}) = 'Array', if(match({key}, '{ArrayIndex}'), toString(JSONType({parent}, toInt64OrZero({key}) + 1)), ''), "
+                + $"toString(JSONType({parent}, {key})))";
+        }
+
         return $"if({type} IN ('Int64', 'UInt64'), toInt128OrNull({Raw(column, path)}), NULL)";
+
+        // The type at keys[i..], given the arguments that reach keys[i]'s parent.
+        string Type(int i, string arguments)
+        {
+            if (i == keys.Count)
+            {
+                return $"toString(JSONType({column}{arguments}))";
+            }
+
+            var key = $"arrayElement({list}, {i + 1})";
+            var member = Type(i + 1, $"{arguments}, {key}");
+            return IsArrayIndex(keys[i])
+                ? $"if(JSONType({column}{arguments}) = 'Array', {Type(i + 1, $"{arguments}, toInt64({key}) + 1")}, {member})"
+                : member;
+        }
     }
+
+    // Each one doubles the SQL.
+    private const int MaxIndexKeys = 3;
+
+    private static bool IsArrayIndex(string key) =>
+        key == "0" || key.Length is > 0 and <= 18 && key[0] is >= '1' and <= '9' && key.All(char.IsAsciiDigit);
 
     public string ExactInteger(string text) => $"toInt128({text})";
 

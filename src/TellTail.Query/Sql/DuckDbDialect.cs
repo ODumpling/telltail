@@ -56,7 +56,7 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Double(string expression) => $"CAST({expression} AS DOUBLE)";
 
-    public string JsonInteger(string column, string path) =>
+    public string JsonInteger(string column, string path, IReadOnlyList<string> keys) =>
         $"CASE WHEN json_type({column}, {path}) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string({column}, {path}) AS HUGEINT) END";
 
     public string ExactInteger(string text) => $"CAST({text} AS HUGEINT)";

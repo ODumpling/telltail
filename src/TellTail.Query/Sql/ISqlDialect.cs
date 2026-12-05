@@ -99,9 +99,10 @@ public interface ISqlDialect
     /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as an exact 128-bit integer
     /// when it is an integer in the 64-bit range (signed or unsigned: the JSON types a backend reads as an integer), else
-    /// NULL. <paramref name="path"/> is a placeholder like <see cref="JsonValue"/>'s.
+    /// NULL. <paramref name="path"/> is a placeholder like <see cref="JsonValue"/>'s, bound to the path of
+    /// <paramref name="keys"/> (which may shape the SQL, never appear in it).
     /// </summary>
-    string JsonInteger(string column, string path);
+    string JsonInteger(string column, string path, IReadOnlyList<string> keys);
 
     /// <summary>SQL expression: <paramref name="text"/>, a placeholder bound to an integer's decimal text, as <see cref="JsonInteger"/>'s type.</summary>
     string ExactInteger(string text);

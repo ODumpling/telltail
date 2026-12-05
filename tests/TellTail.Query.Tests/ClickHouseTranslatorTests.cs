@@ -9,18 +9,28 @@ public sealed class ClickHouseTranslatorTests
         + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), JSONExtract({tql0:String}, 'Array(String)'), attributes)";
     private const string Num = $"multiIf(JSONType({Raw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({Raw}), "
         + $"JSONType({Raw}) = 'Null' AND match({Raw}, '^-?[0-9]+$'), toFloat64OrNull({Raw}), NULL)";
-    // The leaf's type, read from its parent (a whole double's raw text has no decimal point).
-    private const string Parent = "arrayFold((acc, k) -> if(JSONType(acc) = 'Array', if(match(k, '^(0|[1-9][0-9]{0,17})$'), "
-        + "JSONExtractRaw(acc, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc, k)), arrayPopBack(JSONExtract({tql0:String}, 'Array(String)')), attributes)";
-    private const string Key = "arrayElement(JSONExtract({tql0:String}, 'Array(String)'), -1)";
-    private const string LeafType = $"if(JSONType({Parent}) = 'Array', if(match({Key}, '^(0|[1-9][0-9]{{0,17}})$'), "
-        + $"toString(JSONType({Parent}, toInt64OrZero({Key}) + 1)), ''), toString(JSONType({Parent}, {Key})))";
+    // The leaf's type, read from the column (JSONExtractRaw writes a whole double without its decimal point).
+    private const string K1 = "arrayElement(JSONExtract({tql0:String}, 'Array(String)'), 1)";
+    private const string K2 = "arrayElement(JSONExtract({tql0:String}, 'Array(String)'), 2)";
+    private const string LeafType = $"toString(JSONType(attributes, {K1}))";
+    // A key that is a canonical index steps into an array, or looks up a member of anything else.
+    private const string IndexLeafType = $"if(JSONType(attributes, {K1}) = 'Array', toString(JSONType(attributes, {K1}, toInt64({K2}) + 1)), "
+        + $"toString(JSONType(attributes, {K1}, {K2})))";
     private const string Str = $"if(JSONType({Raw}) = 'String', JSONExtractString({Raw}), NULL)";
     private const string Bool = $"if(JSONType({Raw}) = 'Bool', JSONExtractBool({Raw}) = 1, NULL)";
 
     private const string Rank = "(length(s) - 1) * {tql2:Float64}";
     private const string Lo = $"s[toUInt64(floor({Rank})) + 1]";
     private const string Hi = $"s[toUInt64(ceil({Rank})) + 1]";
+
+    [Fact]
+    public void Past_three_index_keys_the_leaf_type_comes_from_its_parent()
+    {
+        var sql = SqlTranslator.Translate(TqlParser.Parse("a.`0`.`1`.`2`.`3` = 9007199254740993"), ClickHouseDialect.Instance).Sql;
+
+        Assert.Contains("arrayPopBack(", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("arrayElement(JSONExtract({tql0:String}, 'Array(String)'), 1)", sql, StringComparison.Ordinal);
+    }
 
     public static TheoryData<string, string, object[]> Golden => new()
     {
@@ -68,6 +78,12 @@ public sealed class ClickHouseTranslatorTests
             $"coalesce(if({LeafType} IN ('Int64', 'UInt64'), toInt128OrNull({Raw}), NULL) "
                 + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
             ["[\"n\"]", 18446744073709551615.0, "18446744073709551615"]
+        },
+        {
+            "a.`0` = 18446744073709551615",
+            $"coalesce(if({IndexLeafType} IN ('Int64', 'UInt64'), toInt128OrNull({Raw}), NULL) "
+                + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
+            ["[\"a\",\"0\"]", 18446744073709551615.0, "18446744073709551615"]
         },
         { "@Id = '0193a1b2-0000-7000-8000-000000000001'", "(id = {tql0:UUID})", [Guid.Parse("0193a1b2-0000-7000-8000-000000000001")] },
         // Ranges order ids by their bytes (their text), like the embedded store, not by ClickHouse's UUID order.

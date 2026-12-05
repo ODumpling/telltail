@@ -108,7 +108,7 @@ public sealed class ParserTests
     [InlineData("42", "42")]
     [InlineData("9007199254740993", "9007199254740993")]
     [InlineData("18446744073709551615", "18446744073709551615")]
-    [InlineData("18446744073709551616", "18446744073709551616")] // kept, but outside the range: compared as a double
+    [InlineData("18446744073709551616", "18446744073709551616")] // kept: exact against a stored 64-bit integer, a double against a stored double
     [InlineData("99999999999999999999", "99999999999999999999")]
     [InlineData("100000000000000000000", null)]
     [InlineData("000000000000000000001", "1")] // leading zeros don't count

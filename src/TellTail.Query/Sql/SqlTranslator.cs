@@ -485,7 +485,7 @@ public static class SqlTranslator
                 // An integer of 2^53 or more in size, which a double may round: a stored integer compares with it exactly,
                 // any other number as a double (like live tail).
                 var text = Bind(integer.ToString(CultureInfo.InvariantCulture), SqlType.String);
-                var exact = $"{dialect.JsonInteger(AttributesColumn, Path(attribute))} {Symbol(c.Operator)} {dialect.ExactInteger(text)}";
+                var exact = $"{dialect.JsonInteger(AttributesColumn, Path(attribute), attribute.Path)} {Symbol(c.Operator)} {dialect.ExactInteger(text)}";
                 return $"coalesce({exact}, {comparison}, false)";
             }
 
