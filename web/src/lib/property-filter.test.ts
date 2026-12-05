@@ -15,6 +15,15 @@ describe('propertyFilter', () => {
     expect(propertyFilter(target, c.value, 'exclude')).toBe(c.exclude)
   })
 
+  it('writes a large integer the browser rounded in e-notation, which compares as a double', () => {
+    // Where JSON.rawJSON is missing, event details hold 12345678901234567890 as the nearest double.
+    const rounded = JSON.parse('12345678901234567890') as number
+    expect(propertyFilter({ path: ['Id64'] }, rounded, 'include')).toBe('Id64 = 1.2345678901234567e+19')
+    expect(propertyFilter({ path: ['n'] }, -(2 ** 53), 'include')).toBe('n = -9.007199254740992e+15')
+    expect(propertyFilter({ path: ['n'] }, 2 ** 53 - 1, 'include')).toBe('n = 9007199254740991')
+    expect(propertyFilter({ path: ['n'] }, 1e21, 'include')).toBe('n = 1e+21')
+  })
+
   it('compares @EventType as a number', () => {
     expect(propertyFilter({ builtIn: 'EventType' }, 3735928559, 'include')).toBe('@EventType = 3735928559')
   })

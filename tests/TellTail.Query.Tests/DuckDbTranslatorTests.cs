@@ -30,9 +30,9 @@ public sealed class DuckDbTranslatorTests
         {
             // An integer a double rounds: exactly against a stored integer, else as a double.
             "n > 9007199254740993",
-            "coalesce(CASE WHEN json_type(attributes, $tql3) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string(attributes, $tql3) AS HUGEINT) END > CAST($tql2 AS HUGEINT), "
+            "coalesce(CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string(attributes, $tql0) AS HUGEINT) END > CAST($tql2 AS HUGEINT), "
                 + $"{Num} > $tql1, false)",
-            ["/n", 9007199254740992.0, "9007199254740993", "/n"]
+            ["/n", 9007199254740992.0, "9007199254740993"]
         },
         {
             "n in [1, -9223372036854775808, 2]",

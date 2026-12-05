@@ -450,63 +450,46 @@ public sealed record NumberLiteral(double Value, TextSpan Span) : Literal(Span)
     public static readonly Int128 MaxInteger = ulong.MaxValue;
 
     /// <summary>
-    /// The exact value when the number as written is a whole number in the 64-bit integer range (from -2^63 to 2^64 - 1:
-    /// <c>9007199254740993</c>, <c>1e3</c>, <c>5.0</c>); else null. <see cref="Value"/> rounds an integer beyond 2^53.
+    /// The exact value when the number is written as an integer, digits only (<c>9007199254740993</c>, negated with
+    /// <c>-</c>, not <c>9.007199254740993e15</c> or <c>9007199254740993.0</c>), of at most 20 digits; else null.
+    /// <see cref="Value"/> rounds an integer beyond 2^53.
     /// </summary>
     public Int128? Integer { get; init; }
 
     /// <summary>
-    /// Whether <see cref="Integer"/> needs comparing exactly: from 2^53 in size a double can't hold every integer, so
-    /// <see cref="Value"/> may differ from it. A smaller integer compares exactly as a double with any stored integer.
+    /// Whether <see cref="Integer"/> needs comparing exactly: it is in the 64-bit integer range (-2^63 to 2^64 - 1) and
+    /// at least 2^53 in size, where a double can't hold every integer, so <see cref="Value"/> may differ from it. A
+    /// smaller integer compares exactly as a double with any stored integer; one outside the range compares as a double.
     /// </summary>
-    public bool IsBeyondDouble => Integer is { } i && Int128.Abs(i) >= 9007199254740992;
+    public bool IsBeyondDouble => Integer is { } i && Int128.Abs(i) >= 9007199254740992 && i >= MinInteger && i <= MaxInteger;
 
-    /// <summary>The number -x, keeping <see cref="Integer"/> when -x is in the range.</summary>
-    public NumberLiteral Negate(TextSpan span) =>
-        new(-Value, span) { Integer = Integer is { } i && -i >= MinInteger && -i <= MaxInteger ? -i : null };
-
-    public override string ToString() =>
-        Integer is { } i ? i.ToString(CultureInfo.InvariantCulture) : Value.ToString("R", CultureInfo.InvariantCulture);
+    /// <summary>The number -x, keeping <see cref="Integer"/>.</summary>
+    public NumberLiteral Negate(TextSpan span) => new(-Value, span) { Integer = -Integer };
 
     /// <summary>
-    /// The exact value of a number written as TQL digits (<c>12</c>, <c>1.50</c>, <c>1e3</c>, <c>.5</c>, no sign) when it is a
-    /// whole number no greater than <see cref="MaxInteger"/>; else null.
+    /// TQL for the number that parses back to the same comparison: the integer as written, or the double, written with
+    /// a decimal point when it would otherwise read as an integer.
     /// </summary>
-    public static Int128? ParseInteger(ReadOnlySpan<char> text)
+    public override string ToString()
     {
-        var e = text.IndexOfAny('e', 'E');
-        var mantissa = e < 0 ? text : text[..e];
-        long exponent = 0;
-        if (e >= 0 && !long.TryParse(text[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent))
+        if (Integer is { } i)
         {
-            return null; // an exponent this large is never a whole number in the range (or a zero, read as a double below)
+            return i.ToString(CultureInfo.InvariantCulture);
         }
 
-        var dot = mantissa.IndexOf('.');
-        var whole = dot < 0 ? mantissa : mantissa[..dot];
-        var fraction = dot < 0 ? [] : mantissa[(dot + 1)..];
-        var digits = (string.Concat(whole, fraction)).TrimStart('0');
-        var scale = exponent - fraction.Length;
-        if (digits.Length == 0)
-        {
-            return 0;
-        }
-
-        var trimmed = digits.TrimEnd('0');
-        scale += digits.Length - trimmed.Length;
-        if (scale < 0 || trimmed.Length + scale > 20)
-        {
-            return null; // fractional, or more than 20 digits (2^64 has 20)
-        }
-
-        var value = Int128.Parse(trimmed, CultureInfo.InvariantCulture);
-        for (var i = 0; i < scale; i++)
-        {
-            value *= 10;
-        }
-
-        return value <= MaxInteger ? value : null;
+        // A double of 2^53 or more in size written as digits would read back as an exact integer.
+        var text = Value.ToString("R", CultureInfo.InvariantCulture);
+        return Math.Abs(Value) >= 9007199254740992 && !text.AsSpan().TrimStart('-').ContainsAnyExcept("0123456789") ? text + ".0" : text;
     }
+
+    /// <summary>
+    /// The exact value of a number written as TQL digits (no sign, decimal point or exponent) of at most 20 digits
+    /// (2^64 has 20; leading zeros count); else null.
+    /// </summary>
+    public static Int128? ParseInteger(ReadOnlySpan<char> text) =>
+        text.Length is > 0 and <= 20 && !text.ContainsAnyExcept("0123456789")
+            ? Int128.Parse(text, NumberStyles.None, CultureInfo.InvariantCulture)
+            : null;
 }
 
 public sealed record BooleanLiteral(bool Value, TextSpan Span) : Literal(Span)

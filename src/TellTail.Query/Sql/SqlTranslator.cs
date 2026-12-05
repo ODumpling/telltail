@@ -414,6 +414,21 @@ public static class SqlTranslator
 
         private string Comparison(Comparison c)
         {
+            if (_listKeys is null && c.Property is AttributeProperty && c.Value is NumberLiteral { IsBeyondDouble: true })
+            {
+                // Read twice (exactly, and as a double): both reads walk the path through the same parameters, so the
+                // backend can walk it once.
+                _listKeys = [];
+                try
+                {
+                    return Comparison(c);
+                }
+                finally
+                {
+                    _listKeys = null;
+                }
+            }
+
             // != is not(=), so it holds wherever = is false, including for a missing or differently typed value.
             if (c.Operator == ComparisonOperator.NotEqual && (c.Value is NullLiteral || IsNullable(c.Property)))
             {
@@ -596,8 +611,8 @@ public static class SqlTranslator
 
         private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Key(resource.Key));
 
-        // In an in list, each value's comparison reads the property through the same parameter, so the SQL repeats one
-        // expression (which the backend can compute once) rather than as many as there are values.
+        // In an in list (and an exact integer comparison), each read of the property goes through the same parameter, so
+        // the SQL repeats one expression (which the backend can compute once) rather than one per read.
         private Dictionary<string, string>? _listKeys;
 
         private string Key(string key)
