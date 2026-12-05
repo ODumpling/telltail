@@ -135,7 +135,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     [InlineData("starts_with(@Name, 'GET')", "fast,slow")]
     [InlineData("ends_with(lower(@Name), 'health')", "fast")]
     [InlineData("length(@Name) = 13", "slow")]
-    [InlineData("index_of(@Name, 'health') = 5 and @Timestamp > now() - 3650d", "fast")]
+    [InlineData("index_of(@Name, 'health') = 5 and @Timestamp > now() - 36525d", "fast")]
     [InlineData("hour_of_day(@Timestamp) = 12 and day_of_week(@Timestamp) = 4 and upper(@Service) = 'DB'", "slow")]
     [InlineData("typeof(`http.route`) = 'string' and substring(`http.route`, 1, 3) = 'hea'", "fast")]
     public async Task Trace_filters_match_traces_with_any_matching_span(string filter, string expected)

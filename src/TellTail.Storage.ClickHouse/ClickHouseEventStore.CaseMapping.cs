@@ -36,8 +36,8 @@ public sealed partial class ClickHouseEventStore
     internal TimeSpan CaseMappingRetryAfter { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// How this server lower-cases text for <c>ci_contains</c> (<c>lowerUTF8</c>, whose Unicode data comes with the
-    /// server build). Read once, when first needed; a failed read is tried again after 30 s. Fails with an
+    /// How this server changes case for <c>ci_contains</c>, <c>lower()</c> and <c>upper()</c> (<c>lowerUTF8</c> and
+    /// <c>upperUTF8</c>, whose Unicode data comes with the server build). Read once, when first needed; a failed read is tried again after 30 s. Fails with an
     /// <see cref="InvalidOperationException"/> whose message is for the server log (it may name the server).
     /// </summary>
     public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default)
@@ -122,7 +122,7 @@ public sealed partial class ClickHouseEventStore
             var reason = ex is OperationCanceledException && token.IsCancellationRequested
                 ? $"it took longer than {CaseMappingTimeout.TotalSeconds:0.#} s"
                 : ex.Message;
-            throw new InvalidOperationException($"Couldn't read how ClickHouse lower-cases text (for ci_contains): {reason}", ex);
+            throw new InvalidOperationException($"Couldn't read how ClickHouse changes case (for ci_contains, lower() and upper()): {reason}", ex);
         }
     }
 }

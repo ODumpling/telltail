@@ -359,12 +359,14 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
 
     // A property (or not/has/a function/aggregate) goes here.
     const quoted = word.includes('`')
-    const atAggregate = select && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
-    // An aggregate, a group by key or a function's first argument is a value: no conditions, and no now() (it only
-    // compares with @Timestamp).
-    const atGroupKey = select && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
-    const atArgument = prev?.type === 'open' && subject?.type === 'name' && functions.has(subject.text.toLowerCase())
-    const conditions = !atAggregate && !atGroupKey && !atArgument
+    // The function whose argument starts here (after its '(' or a comma), if any.
+    const call = prev?.type === 'open' || prev?.type === 'comma' ? enclosingCall(before) : undefined
+    const atAggregate = select && !call && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
+    // An aggregate, a group by key or a function's argument is a value: no conditions, and no now() (it only compares
+    // with @Timestamp). has() takes a property only.
+    const atGroupKey = select && !call && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
+    const conditions = !atAggregate && !atGroupKey && !call
+    const values = call !== 'has'
     const options: Completion[] = [
       ...names.map((name) => ({ label: `@${name}`, type: 'constant' })),
       ...(data?.attributes ?? []).flatMap(({ path, values }) => {
@@ -381,13 +383,28 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
             { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
           ]
         : []),
-      ...valueFunctions.filter(([label]) => conditions || (label !== 'now' && !conditionFunctions.has(label))).map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
-      { label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' },
+      ...valueFunctions
+        .filter(([label]) => values && (conditions || (label !== 'now' && !conditionFunctions.has(label))))
+        .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
+      ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
       ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
     ]
     return { from, to, options }
   }
+}
+
+/** The (lower-case) name of the function call whose parentheses are open at the end of `tokens`, if any. */
+function enclosingCall(tokens: Token[]): string | undefined {
+  let depth = 0
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (tokens[i].type === 'close') depth++
+    else if (tokens[i].type === 'open' && depth-- === 0) {
+      const name = tokens[i - 1]?.type === 'name' ? tokens[i - 1].text.toLowerCase() : undefined
+      return name && functions.has(name) ? name : undefined
+    }
+  }
+  return undefined
 }
 
 /** The property of the `in [...]` list being written at the end of `tokens` (after `[` or a comma), if any. */

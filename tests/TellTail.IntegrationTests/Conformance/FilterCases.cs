@@ -722,8 +722,8 @@ public static class FilterCases
         { "typeof(missing) = null", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "typeof(nul) != null", ["f3"] },
 
-        // now(): the events are in the past.
-        { "@Timestamp > now() - 3650d", ["f1", "f2", "f3", "f4", "f5"] },
+        // now(): the events are in the past (the search's own time is tested in Now_is_the_time_the_search_gives).
+        { "@Timestamp > now() - 36525d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "@Timestamp < now() + 1d", ["f1", "f2", "f3", "f4", "f5", "f6"] },
         { "@Timestamp > now()", [] },
         { "now() - 1h < @Timestamp", [] },

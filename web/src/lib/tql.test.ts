@@ -157,6 +157,16 @@ describe('tqlCompletions', () => {
     expect(labels('lower(s|')).not.toEqual(expect.arrayContaining(['starts_with']))
     expect(labels('select sum(n|')).not.toContain('now')
     expect(labels('(s|')).toEqual(expect.arrayContaining(['starts_with', 'not']))
+    // Every argument, not only the first; has() takes a property only.
+    expect(labels('starts_with(Path, s|')).toEqual(expect.arrayContaining(['lower', '@Message']))
+    expect(labels('starts_with(Path, s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels('index_of(lower(Path), n|')).not.toEqual(expect.arrayContaining(['now']))
+    expect(labels('index_of(lower(Path), n|')).not.toEqual(expect.arrayContaining(['has']))
+    expect(labels('select percentile(E|')).not.toEqual(expect.arrayContaining(['count(*)']))
+    expect(labels('has(l|')).toEqual(expect.arrayContaining(['@Level']))
+    expect(labels('has(l|')).not.toEqual(expect.arrayContaining(['lower']))
+    expect(labels('has(l|')).not.toEqual(expect.arrayContaining(['if']))
+    expect(labels('a in [1, 2] and s|')).toEqual(expect.arrayContaining(['starts_with', 'now']))
   })
 
   it('stays quiet until something is typed, unless asked', () => {
