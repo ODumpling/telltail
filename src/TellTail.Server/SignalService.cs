@@ -76,24 +76,29 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         var now = time.GetUtcNow();
         signal.UpdatedAt = now;
         GroupRename? renamed = null;
-        if (signal.Group is { } group && before.Group is { } oldGroup && group != oldGroup && SignalFilter.GroupComparer.Equals(group, oldGroup))
+        await db.SaveChangesAsync(cancellationToken);
+
+        // The user changed only the case of the signal's group (not a spelling the save normalised): re-spell the whole
+        // group, or the next save into it would spell it back.
+        if (signal.Group is { } group && before.Group is { } oldGroup && group != oldGroup
+            && SignalFilter.GroupComparer.Equals(group, oldGroup) && SignalFilter.NormalizeGroup(input.Group) == group)
         {
-            // Only the case changed: re-spell the whole group, or the next save into it would spell it back.
-            var others = (await db.Signals.Where(s => s.Id != id && s.Group != null).ToListAsync(cancellationToken))
+            var others = (await db.Signals.AsNoTracking().Where(s => s.Id != id && s.Group != null).ToListAsync(cancellationToken))
                 .Where(s => SignalFilter.GroupComparer.Equals(s.Group, group)).ToList();
+            var spellings = others.Select(s => s.Group!).Where(g => g != group).Distinct().ToArray();
+
+            // Set-based, on the spellings read: a member moved or deleted meanwhile drops out rather than being undone.
+            var respelled = spellings.Length == 0
+                ? 0
+                : await db.Signals
+                    .Where(s => s.Id != id && s.Group != null && spellings.Contains(s.Group))
+                    .ExecuteUpdateAsync(u => u.SetProperty(s => s.Group, group).SetProperty(s => s.UpdatedAt, now), cancellationToken);
             if (others.Count > 0)
             {
-                renamed = new GroupRename(SignalFilter.GroupName([.. others, before])!, group, others.Count + 1);
-            }
-
-            foreach (var other in others.Where(s => s.Group != group))
-            {
-                other.Group = group;
-                other.UpdatedAt = now;
+                renamed = new GroupRename(SignalFilter.GroupName([.. others, before])!, group, respelled + others.Count(s => s.Group == group) + 1);
             }
         }
 
-        await db.SaveChangesAsync(cancellationToken);
         return (before, signal, null, renamed);
     }
 

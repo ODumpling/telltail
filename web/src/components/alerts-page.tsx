@@ -410,13 +410,17 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }))
   const { data: channels } = useQuery(channelsQuery)
-  const { data: signals, isError: signalsFailed } = useQuery(signalsQuery)
+  const { data: signals, isError: signalsFailed, isFetching: signalsFetching } = useQuery(signalsQuery)
   const toggleChannel = (channelId: number, on: boolean) =>
     setForm((f) => ({ ...f, channelIds: on ? [...f.channelIds, channelId] : f.channelIds.filter((c) => c !== channelId) }))
   // Chosen signals the list no longer has (deleted meanwhile; they can't be checked or unchecked). Never dropped
   // silently (the rule would save broader than chosen): the user removes them first, and the server refuses them too.
-  const missingSignals = signals ? form.signalIds.filter((s) => !signals.some((known) => known.id === s)) : []
-  const removeMissingSignals = () => setForm((f) => ({ ...f, signalIds: f.signalIds.filter((s) => !missingSignals.includes(s)) }))
+  // Judged only on a list fetched successfully since it changed: a stale cached list may lack a signal added since.
+  const missingSignals = signals && !signalsFetching && !signalsFailed ? form.signalIds.filter((s) => !signals.some((known) => known.id === s)) : []
+  const removeMissingSignals = () => {
+    setForm((f) => ({ ...f, signalIds: f.signalIds.filter((s) => !missingSignals.includes(s)) }))
+    setErrors((e) => Object.fromEntries(Object.entries(e).filter(([key]) => key !== 'signalIds')))
+  }
 
   const save = useMutation({
     mutationFn: (input: AlertRuleInput) => (rule ? updateAlert(rule.id, input) : createAlert(input)),
@@ -579,7 +583,7 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
       <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('signalIds', true)}>
         <legend className="mb-2 text-sm font-medium">Signals</legend>
         {missingSignals.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
             <span>
               {missingSignals.length === 1 ? '1 chosen signal no longer exists.' : `${missingSignals.length} chosen signals no longer exist.`}
             </span>

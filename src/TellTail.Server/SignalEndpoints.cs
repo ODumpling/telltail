@@ -63,7 +63,7 @@ public static class SignalEndpoints
         }
 
         var details = Changes(before, signal);
-        if (renamed is not null)
+        if (renamed is not null && renamed.From != renamed.To)
         {
             details += $". Renamed group {renamed.From} → {renamed.To} ({renamed.Count} signals)";
         }
