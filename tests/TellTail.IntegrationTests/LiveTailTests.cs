@@ -158,7 +158,7 @@ public sealed class LiveTailTests
             sp => new WithCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), () =>
             {
                 Interlocked.Increment(ref reads);
-                return Task.FromException<CaseMapping>(new InvalidOperationException("Couldn't read how ClickHouse lower-cases text"));
+                return Task.FromException<CaseMapping>(new InvalidOperationException("Couldn't read how ClickHouse lower-cases text: Connection refused (clickhouse:8123)"));
             })));
         await using var hub = Hub(factory, await factory.SignInCookieAsync(Role.Viewer));
         await hub.StartAsync(Ct);
@@ -166,7 +166,10 @@ public sealed class LiveTailTests
         var batches = await hub.StreamAsChannelAsync<LiveTailBatch>("Tail", "'x'", null, Ct);
         var closed = await Assert.ThrowsAsync<ChannelClosedException>(() => batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct));
 
-        Assert.Contains("Couldn't read how ClickHouse lower-cases text", Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
+        // The store's own message (which may name its server) stays in the server log.
+        var message = Assert.IsType<HubException>(closed.InnerException).Message;
+        Assert.Contains("Couldn't read how the event store lower-cases text", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("clickhouse", message, StringComparison.Ordinal);
         Assert.Equal(HubConnectionState.Connected, hub.State);
 
         // Filters without ci_contains don't need it, and still stream.

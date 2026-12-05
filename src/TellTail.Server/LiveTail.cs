@@ -262,7 +262,8 @@ public sealed class TailHub(
     IServiceScopeFactory scopes,
     IOptions<LiveTailOptions> options,
     IOptions<AuthOptions> auth,
-    TimeProvider time) : Hub
+    TimeProvider time,
+    ILogger<TailHub> logger) : Hub
 {
     public const string Path = "/hubs/tail";
 
@@ -415,7 +416,9 @@ public sealed class TailHub(
         }
         catch (InvalidOperationException ex)
         {
-            throw new HubException(ex.Message);
+            // The store's message may name its server: logged, not shown.
+            logger.LogError(ex, "Live tail couldn't read how the event store lower-cases text");
+            throw new HubException("Couldn't read how the event store lower-cases text (for ci_contains); the server log has the details.");
         }
 
         return EventPredicate.Compile(predicate, caseMapping);
