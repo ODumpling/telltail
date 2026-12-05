@@ -87,7 +87,7 @@ public static class OtlpGrpc
     /// <summary>
     /// Adds <paramref name="url"/> to the configured Kestrel endpoints as an HTTP/2-only endpoint (Kestrel binds it like
     /// the others, also for an https URL with the default certificate). A configured endpoint on its port serves gRPC
-    /// instead when it can (the same scheme, and HTTP/2 without negotiation over http, or offered over https).
+    /// instead when it can (the same scheme, and HTTP/2 without HTTP/1 over http, or offered over https), on its own address.
     /// </summary>
     /// <returns>Whether the endpoint was added (else a configured one serves gRPC).</returns>
     private static bool AddEndpoint(WebApplicationBuilder builder, IConfigurationSection endpoints, string url)
@@ -103,7 +103,7 @@ public static class OtlpGrpc
 
             var protocols = endpoint["Protocols"] ?? builder.Configuration["Kestrel:EndpointDefaults:Protocols"];
             var http2 = Enum.TryParse<HttpProtocols>(protocols ?? nameof(HttpProtocols.Http1AndHttp2), ignoreCase: true, out var parsed)
-                && (parsed == HttpProtocols.Http2 || IsHttps(configured) && parsed.HasFlag(HttpProtocols.Http2));
+                && parsed.HasFlag(HttpProtocols.Http2) && (IsHttps(configured) || !parsed.HasFlag(HttpProtocols.Http1));
             if (http2 && IsHttps(configured) == IsHttps(address))
             {
                 return false;

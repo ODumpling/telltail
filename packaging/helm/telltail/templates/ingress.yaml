@@ -1,5 +1,5 @@
 {{- if .Values.ingress.enabled }}
-{{- $annotations := deepCopy .Values.ingress.annotations }}
+{{- $annotations := deepCopy (.Values.ingress.annotations | default dict) }}
 {{- if .Values.ingress.stickySessions }}
 {{- $_ := set $annotations "nginx.ingress.kubernetes.io/affinity" "cookie" }}
 {{- $_ := set $annotations "nginx.ingress.kubernetes.io/session-cookie-name" "telltail_node" }}

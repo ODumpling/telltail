@@ -80,23 +80,38 @@ foreach ($file in 'hot.duckdb', 'hot.duckdb.wal', 'telltail.db', 'telltail.db-wa
 # DuckDB's own spill folder.
 $spill = Join-Path $DataDir 'hot.duckdb.tmp'
 if (Test-Path -LiteralPath $spill -PathType Container) { Remove-Item -LiteralPath $spill -Recurse -Force }
-$ownFiles = [ordered]@{ 'keys' = 'key-*.xml'; 'migration' = 'clickhouse.*'; 'segments\events' = 'seg-*'; 'segments\spans' = 'seg-*' }
-foreach ($folder in $ownFiles.Keys) {
+# TellTail's folders and the files it writes in them: keys and migration state flat, segments by day (yyyy\MM\dd).
+$ownFiles = @(
+    @('keys', 'key-*.xml', $false),
+    @('migration', 'clickhouse.*', $false),
+    @('segments\events', 'seg-*', $true),
+    @('segments\spans', 'seg-*', $true))
+$ownFolders = [System.Collections.Generic.List[string]]::new()
+foreach ($own in $ownFiles) {
+    $folder, $pattern, $byDay = $own
     $path = Join-Path $DataDir $folder
-    if (Test-Path -LiteralPath $path -PathType Container) {
-        Get-ChildItem -LiteralPath $path -Recurse -File -Force -Filter $ownFiles[$folder] | Remove-Item -Force
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+    $folders = @(Get-Item -LiteralPath $path -Force)
+    if ($byDay) {
+        $folders += @(Get-ChildItem -LiteralPath $path -Directory -Force | Where-Object Name -match '^\d{4}$' | ForEach-Object {
+                $_
+                Get-ChildItem -LiteralPath $_.FullName -Directory -Force | Where-Object Name -match '^\d{2}$' | ForEach-Object {
+                    $_
+                    Get-ChildItem -LiteralPath $_.FullName -Directory -Force | Where-Object Name -match '^\d{2}$'
+                }
+            })
+    }
+    foreach ($dir in $folders) {
+        $ownFolders.Add($dir.FullName)
+        # -Filter also matches 8.3 short names (key-a.xmlx as KEY-A~1.XML): checked again with -like.
+        Get-ChildItem -LiteralPath $dir.FullName -File -Force -Filter $pattern | Where-Object Name -like $pattern | Remove-Item -Force
     }
 }
-# Then the folders left empty, deepest first.
-foreach ($folder in 'keys', 'migration', 'segments') {
-    $path = Join-Path $DataDir $folder
-    if (Test-Path -LiteralPath $path -PathType Container) {
-        @(Get-ChildItem -LiteralPath $path -Recurse -Directory -Force) + @(Get-Item -LiteralPath $path -Force) |
-            Sort-Object { $_.FullName.Length } -Descending |
-            Where-Object { -not (Get-ChildItem -LiteralPath $_.FullName -Force | Select-Object -First 1) } |
-            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
-    }
-}
+# Then those folders left empty, deepest first.
+$ownFolders.Add((Join-Path $DataDir 'segments'))
+$ownFolders | Sort-Object Length -Descending |
+    Where-Object { (Test-Path -LiteralPath $_ -PathType Container) -and -not (Get-ChildItem -LiteralPath $_ -Force | Select-Object -First 1) } |
+    ForEach-Object { Remove-Item -LiteralPath $_ -Force }
 
 if (Get-ChildItem -LiteralPath $DataDir -Force | Select-Object -First 1) {
     Write-Host "TellTail removed, including its data. $DataDir also holds other files, which were kept."

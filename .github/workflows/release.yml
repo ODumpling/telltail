@@ -181,15 +181,24 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $data = "$env:ProgramData\TellTail"
-          # Others' files, also next to TellTail's and in folders named like its own.
-          $kept = 'not-telltail.txt', 'telltail.db.backup', 'keys\notes.txt', 'segments\events\readme.txt'
-          New-Item -ItemType Directory -Force "$data\keys", "$data\segments\events" | Out-Null
-          foreach ($file in $kept) { Set-Content (Join-Path $data $file) 'keep me' }
+          # Others' files, also named like TellTail's and in its folders; and TellTail's own, which go.
+          $kept = 'not-telltail.txt', 'telltail.db.backup', 'telltail.db-backup', 'hot.duckdb.bak', 'keys\notes.txt',
+            'keys\backup\key-1.xml', 'segments\events\readme.txt'
+          $own = 'segments\events\2026\01\01\seg-x.parquet', 'segments\spans\2026\01\01\seg-y.bloom', 'migration\clickhouse.json'
+          foreach ($file in $kept + $own) {
+            $path = Join-Path $data $file
+            New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+            Set-Content $path 'test'
+          }
           & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
           if (Get-Service TellTail -ErrorAction SilentlyContinue) { throw 'service still installed' }
           if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
           $left = @(Get-ChildItem $data -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object)
           if (($left -join ',') -ne (($kept | Sort-Object) -join ',')) { throw "data folder holds: $left" }
+          # TellTail's folders left empty go too.
+          foreach ($folder in 'segments\spans', 'segments\events\2026', 'migration') {
+            if (Test-Path (Join-Path $data $folder)) { throw "$folder still there" }
+          }
           Remove-Item $data -Recurse -Force
 
       # A relative data path typed into the registry resolves against the app folder, as the service resolves it.

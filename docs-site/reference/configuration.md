@@ -42,7 +42,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Ingest:RequireApiKey` | `true` | Ingest needs an API key with ingest permission. `false` accepts requests without a key (a key that is sent is still checked) |
-| `Ingest:OtlpGrpcUrl` | `http://*:4317` | OTLP/gRPC listener (HTTP/2 only, beside the HTTP URLs; read at startup). Empty turns gRPC ingest off. Its port must differ from the HTTP ports. With `Kestrel:Endpoints` configured, it is added to them as one more endpoint; a configured endpoint on its port serves gRPC instead when it can (same scheme; `Protocols` `Http2` over http, or including HTTP/2 over https), else startup fails |
+| `Ingest:OtlpGrpcUrl` | `http://*:4317` | OTLP/gRPC listener (HTTP/2 only, beside the HTTP URLs; read at startup). Empty turns gRPC ingest off. Its port must differ from the HTTP ports. With `Kestrel:Endpoints` configured, it is added to them as one more endpoint; a configured endpoint on its port serves gRPC instead when it can (same scheme; `Protocols` with HTTP/2 but not HTTP/1 over http, or with HTTP/2 over https), on that endpoint's address, else startup fails |
 | `Ingest:QueueCapacity` | `50000` | Most events and spans waiting to be stored. A request that would exceed it gets `429` + `Retry-After`; one with more records than this gets `413` |
 | `Ingest:BatchSize` | `5000` | The writer commits once it holds this many records (requests are never split) |
 | `Ingest:BatchDelay` | `00:00:00.05` | Longest the writer waits for more records before committing a smaller batch (at most 1 minute) |

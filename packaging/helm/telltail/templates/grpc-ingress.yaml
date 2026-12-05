@@ -2,7 +2,7 @@
 {{- $fullname := include "telltail.fullname" . }}
 {{- /* Its own Service: Traefik reads the backend scheme from a Service annotation (it ignores appProtocol), and on the
      main Service that annotation would apply to the web port too. */}}
-{{- $serviceAnnotations := deepCopy .Values.otlpGrpcIngress.serviceAnnotations }}
+{{- $serviceAnnotations := deepCopy (.Values.otlpGrpcIngress.serviceAnnotations | default dict) }}
 {{- if not (hasKey $serviceAnnotations "traefik.ingress.kubernetes.io/service.serversscheme") }}
 {{- $_ := set $serviceAnnotations "traefik.ingress.kubernetes.io/service.serversscheme" "h2c" }}
 {{- end }}
@@ -24,7 +24,7 @@ spec:
   selector:
     {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 4 }}
 ---
-{{- $annotations := deepCopy .Values.otlpGrpcIngress.annotations }}
+{{- $annotations := deepCopy (.Values.otlpGrpcIngress.annotations | default dict) }}
 {{- /* ingress-nginx proxies to the pod as gRPC (cleartext HTTP/2); other controllers use the Service above. */}}
 {{- $_ := set $annotations "nginx.ingress.kubernetes.io/backend-protocol" "GRPC" }}
 {{- /* ingress-nginx's 1m default would refuse batches TellTail takes (up to about 30 MB). */}}
