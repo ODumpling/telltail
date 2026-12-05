@@ -119,13 +119,48 @@ skips repeats with one array check. Gram loop alone (in-memory, best of 5): 460 
 
 What is left is mostly reading the messages back and hashing each gram once.
 
+### Four cores (#126)
+
+Recorded 2026-12-05 on `4bc6e80` (main), Release, embedded store. **Machine:** AMD Ryzen 7 9800X3D (8 cores, 16
+threads), 32 GB RAM, Windows 11, .NET 10.0.15. Not a dedicated 4-core machine: the server was limited to 4 physical
+cores of this desktop CPU, one thread each (`start /affinity 55`; `Environment.ProcessorCount` sees 4, DuckDB sizes its
+worker threads from the whole machine and they share those 4 CPUs), with the CPU's full cache, clocks and memory
+bandwidth, which a typical 4-vCPU cloud VM (2 cores, 2 threads each) doesn't have. The load generator ran on the other
+4 cores (`/affinity FF00`). Not a quiet machine: a code review's build and test run was active during the ingest and
+the 4-core searches. Fresh data folder, `Storage__Seal__Interval=00:00:10`, `Storage__Compaction__Enabled=false`,
+gRPC off.
+
+| Ingest | Concurrency × batch | Throughput | p50 / p90 / p99 ms | Errors |
+|---|---|--:|---|---|
+| CLEF, sustained 120 s (8.88M events) | 32 × 1000 | **74,000 events/s** | 341 / 934 / 1792 | 0 |
+
+Then, over those 8.88M events (all sealed: 12 segments, 1.04 GB, ~117 bytes per event), searches with no match,
+concurrency 1, 20 s each, p50 ms. "16 threads": the same data afterwards, the server restarted without affinity and
+the load generator still on `FF00` (sharing CPUs with the server), with no other work running. Part of the
+4-core/16-thread gap is the review's build and test run during the 4-core searches.
+
+| Search (no match) | 4 cores | 16 threads |
+|---|--:|--:|
+| `StatusCode = 999` (shredded number) | 69 | — |
+| `Application = 'no-such-app'` (shredded string) | 75 | — |
+| `RequestId = 'no-such-id'` (shredded string, a distinct value per event) | 181 | 89 |
+| `Client.Ip = 'no-such-ip'` (nested: not shredded, read from the JSON) | **1,311** | 656 |
+| `'no such text'` (message: token bloom sidecars) | 5.5 | — |
+
+A filter read from the JSON scans ~6.8M of these generator events per second on 4 cores (1.5 s per 10M), ~13.5M on
+16 threads.
+
 ### Against the plan's targets
 
-- Ingest ≥ 30k events/s on 4 cores: 105,700 events/s sustained here, but unconstrained on 12 cores; the 4-core
-  figure is unverified until a run with the server limited to 4 cores.
-- Property filter over 10M events < 1 s: **met** for shredded properties (the top 16 per segment by default): a no-match
-  filter took 83 ms over 12.3M sealed events (above). Before shredding it scanned ~7.5M events/s (6.1 s over 45.9M);
-  filters on properties outside a segment's top N still take that path.
+- Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s on 4 cores of a desktop CPU (affinity-limited, not a
+  dedicated machine; 2.5× the target); 105,700 unconstrained on the 12-core M3 Pro above.
+- Property filter over 10M events < 1 s: **met for shredded properties** (each segment's 16 most frequent top-level
+  properties by default; more with `Storage:ShreddedProperties`). The no-match filter the target was measured with,
+  `RequestId = 'no-such-id'`, took 6,066 ms over 45.9M events before shredding (1.3 s per 10M, on the M3 Pro above
+  under other load) and 181 ms over 8.88M here (0.2 s per 10M, 4 cores); on one machine, shredding took it from 953 to
+  83 ms over ~12.3M (property shredding, above). **Revised** for properties read from the JSON (outside a segment's
+  shredded set): < 2 s per 10M on 4 cores (measured ~1.5 s; ~0.75 s on 16 threads). Nested paths are always read from
+  the JSON until #213 lets them be shredded.
 
 ## Reproduce
 
@@ -149,4 +184,14 @@ dotnet run -c Release --project bench/TellTail.LoadGen -- --mode clef --concurre
 dotnet run -c Release --project bench/TellTail.LoadGen -- --mode otlp-logs --rate 100 --concurrency 8 --batch 100
 dotnet run -c Release --project bench/TellTail.LoadGen -- --mode search --concurrency 1 --query "StatusCode >= 500"
 dotnet run -c Release --project bench/TellTail.LoadGen -- --mode aggregate --query "select count(*) group by @Level"
+
+# Server on 4 cores, load generator on 4 others (Linux: second threads are usually CPU n+8 on an 8-core CPU; check
+# with lscpu -e=CPU,CORE). Windows, from PowerShell: cmd /c start "" /affinity 55 ... and /affinity FF00 ...
+dotnet build src/TellTail.Server -c Release && dotnet build bench/TellTail.LoadGen -c Release
+Storage__DataPath=/tmp/telltail-4core Ingest__OtlpGrpcUrl= Ingest__RequireApiKey=false \
+  Storage__Seal__Interval=00:00:10 Storage__Compaction__Enabled=false \
+  taskset -c 0-3 dotnet src/TellTail.Server/bin/Release/net10.0/TellTail.Server.dll --urls http://127.0.0.1:5341
+taskset -c 4-7,12-15 dotnet bench/TellTail.LoadGen/bin/Release/net10.0/TellTail.LoadGen.dll --mode clef --concurrency 32 --batch 1000 --duration 120
+# First admin + read key as above; wait ~20 s after the load ends (seal interval 10 s) so no rows are left in the hot table
+taskset -c 4-7,12-15 dotnet bench/TellTail.LoadGen/bin/Release/net10.0/TellTail.LoadGen.dll --mode search --concurrency 1 --duration 20 --query "Client.Ip = 'no-such-ip'"
 ```
