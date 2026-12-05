@@ -27,6 +27,27 @@ public sealed class DuckDbTranslatorTests
         { "Elapsed > 500", $"coalesce({Num} > $tql1, false)", ["/Elapsed", 500.0] },
         { "500 >= Elapsed", $"coalesce({Num} <= $tql1, false)", ["/Elapsed", 500.0] },
         { "Elapsed = -1.5", $"coalesce({Num} = $tql1, false)", ["/Elapsed", -1.5] },
+        {
+            // An integer a double rounds: exactly against a stored integer, else as a double.
+            "n > 9007199254740993",
+            "coalesce(CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string(attributes, $tql0) AS HUGEINT) END > CAST($tql2 AS HUGEINT), "
+                + $"{Num} > $tql1, false)",
+            ["/n", 9007199254740992.0, "9007199254740993"]
+        },
+        {
+            "n in [1, -9223372036854775808, 2]",
+            "(coalesce(CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string(attributes, $tql0) AS HUGEINT) END = CAST($tql2 AS HUGEINT), "
+                + $"{Num} = $tql1, false) OR coalesce(({Num} + 0) IN ($tql3, $tql4), false))",
+            ["/n", -9223372036854775808.0, "-9223372036854775808", 1.0, 2.0]
+        },
+        { "n = 9007199254740992.5", $"coalesce({Num} = $tql1, false)", ["/n", 9007199254740992.0] },
+        {
+            // Outside the 64-bit range, but still exact against a stored integer (one in the range).
+            "n = 18446744073709551616",
+            "coalesce(CASE WHEN json_type(attributes, $tql0) IN ('BIGINT', 'UBIGINT') THEN CAST(json_extract_string(attributes, $tql0) AS HUGEINT) END = CAST($tql2 AS HUGEINT), "
+                + $"{Num} = $tql1, false)",
+            ["/n", 18446744073709551616.0, "18446744073709551616"]
+        },
         { "Elapsed != 500", $"(NOT coalesce({Num} = $tql1, false))", ["/Elapsed", 500.0] },
         { "Service = 'api'", $"coalesce({Str} = $tql1, false)", ["/Service", "api"] },
         { "Service < 'm'", $"coalesce({Str} < $tql1, false)", ["/Service", "m"] },

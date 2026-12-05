@@ -38,7 +38,9 @@ internal enum TokenKind
 /// <param name="Text">An identifier's source text (quotes included); a built-in's name (without <c>@</c>); the unescaped value of a string; a duration's unit.</param>
 /// <param name="Number">A number's value; a duration's count of <see cref="Text"/> units.</param>
 /// <param name="Path">An identifier's key path, unquoted; the keys after a built-in's name (<c>@Resource.a.b</c>), else empty.</param>
-internal readonly record struct Token(TokenKind Kind, TextSpan Span, string Text = "", double Number = 0, IReadOnlyList<string>? Path = null);
+/// <param name="Integer">A number's exact value when written as digits only (<see cref="NumberLiteral.ParseInteger"/>).</param>
+internal readonly record struct Token(
+    TokenKind Kind, TextSpan Span, string Text = "", double Number = 0, IReadOnlyList<string>? Path = null, Int128? Integer = null);
 
 /// <summary>
 /// Splits TQL into tokens. Keywords are case-insensitive; property names are not. A property path is dot-separated
@@ -254,7 +256,7 @@ internal sealed class TqlLexer(string text)
             throw new TqlException("Number is too large.", span);
         }
 
-        return new Token(TokenKind.Number, span, Number: value);
+        return new Token(TokenKind.Number, span, Number: value, Integer: NumberLiteral.ParseInteger(text.AsSpan(start, span.Length)));
     }
 
     // An integer followed directly by a unit (5m, 30s, 1h, 7d) is a duration, used by time(...).

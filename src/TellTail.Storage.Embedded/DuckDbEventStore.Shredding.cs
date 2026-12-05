@@ -9,8 +9,9 @@ namespace TellTail.Storage.Embedded;
 // (`__shred0`, ... in property-name order), each one exactly DuckDbDialect.JsonValue of that attribute as its most
 // common type (NULL when missing, null or of another type). The JSON column stays whole, so reads, null checks, other
 // types and the ClickHouse migration never need the typed columns; filters and numeric aggregates on a shredded
-// attribute as its shredded type read the column instead of parsing JSON. The catalog's `shredded` map (property ->
-// type) says which segment has which; segments without it (older, or with shredding off) are read from the JSON.
+// attribute as its shredded type read the column instead of parsing JSON (a comparison with an integer of 2^53 or more
+// in size reads the JSON too, for the exact stored integer). The catalog's `shredded` map (property -> type) says
+// which segment has which; segments without it (older, or with shredding off) are read from the JSON.
 public sealed partial class DuckDbEventStore
 {
     // Rows sampled per segment write to pick the properties; the choice only affects speed, never results.

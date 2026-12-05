@@ -48,6 +48,20 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(data.Query is ClickHouseEventStore ? ["c1", "c2"] : ["c2"], CasedLabels(stored));
     }
 
+    /// <summary>Integers beyond 2^53: the stores and live tail compare them exactly (#192).</summary>
+    [Theory]
+    [MemberData(nameof(Integers), MemberType = typeof(FilterCases))]
+    public async Task Integers_beyond_2_to_the_53_compare_exactly(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("integers", IntegerEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, IntegerLabels(stored));
+        Assert.Equal(expected, IntegerLabels(IntegerEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
     /// <summary>Regular expressions: the stores (RE2) and live tail (the .NET translation) match the same events.</summary>
     [Theory]
     [MemberData(nameof(FilterCases.Regex), MemberType = typeof(FilterCases))]
@@ -211,6 +225,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] RegexLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(RegexEvents, x => x.Id == e.Id)).Order().Select(i => $"r{i + 1}")];
+
+    private static string[] IntegerLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(IntegerEvents, x => x.Id == e.Id)).Order().Select(i => $"i{i + 1}")];
 
     private static string[] CasedLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(CasedEvents, x => x.Id == e.Id)).Order().Select(i => $"c{i + 1}")];

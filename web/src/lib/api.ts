@@ -1,6 +1,6 @@
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
 import { bucketCount, bucketFor, extentBucket, histogramExtent, histogramQuery, maxBuckets, toHistogram, type Histogram } from '@/lib/histogram'
-import { isRawJson, parseJson } from '@/lib/json'
+import { isRawJson, parseJson, type RawJson } from '@/lib/json'
 import { resolveTimeRange, type RangePreset, type TimeRange } from '@/lib/time-range'
 
 export type ServerVersion = { name: string; version: string; commit: string | null }
@@ -489,14 +489,15 @@ export const logLevels = ['Verbose', 'Debug', 'Information', 'Warning', 'Error',
 /** Property names and common values sampled from the newest events (`GET /api/properties`), for autocomplete. */
 export type PropertyCatalog = {
   sampled: number
-  attributes: { path: string[]; values: (string | number | boolean)[] }[]
+  // An integer beyond 2^53 keeps its digits (a RawJson).
+  attributes: { path: string[]; values: (string | number | boolean | RawJson)[] }[]
   resource: { key: string; values: string[] }[]
 }
 
 /** The server caches the catalog for a minute; so does the client. */
 export const propertiesQuery = queryOptions({
   queryKey: ['properties'],
-  queryFn: () => getJson<PropertyCatalog>('/api/properties'),
+  queryFn: async () => parseJson<PropertyCatalog>(await getText('/api/properties')),
   staleTime: 60_000,
   retry: false,
 })

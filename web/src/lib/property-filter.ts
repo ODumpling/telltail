@@ -49,8 +49,13 @@ export function propertyName(target: FilterTarget): string | null {
 export function literal(value: unknown): string | null {
   if (value === null) return 'null'
   if (typeof value === 'boolean') return String(value)
-  // String(n) is plain or e-notation (1e+21, 5e-7), both valid TQL; JSON numbers are always finite.
-  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null
+  // String(n) is plain or e-notation (1e+21, 5e-7), both valid TQL; JSON numbers are always finite. A whole number of
+  // 2^53 or more in size that wasn't kept exact (the browser can't) may be rounded: written as digits, TQL would compare
+  // it exactly and miss the stored integer, so it is written in e-notation, which TQL compares as a double.
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null
+    return Math.abs(value) >= 2 ** 53 && Number.isInteger(value) ? value.toExponential() : String(value)
+  }
   // An integer beyond 2^53, kept exact: its digits are a valid TQL number.
   if (isRawJson(value)) return value.rawJSON
   if (typeof value === 'string') return unwritable.test(value) ? null : `'${value.replaceAll("'", "''")}'`

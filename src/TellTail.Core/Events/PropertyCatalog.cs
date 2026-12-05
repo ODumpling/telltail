@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace TellTail.Core.Events;
@@ -126,7 +127,9 @@ public sealed record PropertyCatalog(int Sampled, IReadOnlyList<AttributeSummary
         public IReadOnlyList<T> TopValues() => [.. _values.OrderByDescending(v => v.Value).Take(MaxValues).Select(v => v.Key)];
     }
 
-    // Scalars by JSON type and value: 1 and 1.0 are one number, "1" is a different (string) value.
+    // Scalars by JSON type and value: 1 and 1.0 are one number, "1" is a different (string) value. An integer of 2^53 or
+    // more in size is its own value (TQL compares it exactly), not the double it rounds to; a whole double of that size
+    // stays a double (apart from the equal integer, which ingest never leaves next to it: it writes such doubles as integers).
     private sealed class JsonValueComparer : IEqualityComparer<JsonElement>
     {
         public static readonly JsonValueComparer Instance = new();
@@ -137,10 +140,15 @@ public sealed record PropertyCatalog(int Sampled, IReadOnlyList<AttributeSummary
 
         private static (JsonValueKind, string?, double) Key(JsonElement value) => value.ValueKind switch
         {
+            JsonValueKind.Number when Integer(value) is { } integer && Int128.Abs(integer) >= 9007199254740992 =>
+                (JsonValueKind.Number, integer.ToString(CultureInfo.InvariantCulture), 0),
             JsonValueKind.Number => value.TryGetDouble(out var number) ? (JsonValueKind.Number, null, number) : (JsonValueKind.Number, value.GetRawText(), 0),
             JsonValueKind.String => (JsonValueKind.String, value.GetString(), 0),
             _ => (value.ValueKind, null, 0),
         };
+
+        private static Int128? Integer(JsonElement value) =>
+            value.TryGetInt64(out var signed) ? signed : value.TryGetUInt64(out var unsigned) ? unsigned : null;
     }
 }
 
