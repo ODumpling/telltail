@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -29,6 +30,21 @@ public sealed class HttpsRequirementTests
         Assert.Equal(HttpStatusCode.TemporaryRedirect, login.StatusCode);
     }
 
+    // The one https port the server listens on, not counting TellTail's own OTLP/gRPC listener; none when ambiguous.
+    [Theory]
+    [InlineData(null, new[] { "http://[::]:80", "https://[::]:443" }, null, 443)]
+    [InlineData(null, new[] { "http://[::]:80", "https://[::]:443", "https://[::]:4317" }, 4317, 443)]
+    [InlineData(null, new[] { "http://[::]:80", "https://[::]:4317" }, 4317, null)]
+    [InlineData(null, new[] { "https://[::]:443", "https://[::]:8443" }, null, null)]
+    [InlineData(null, new[] { "https://127.0.0.1:443", "https://[::1]:443" }, null, 443)]
+    [InlineData("5443", new[] { "https://[::]:443" }, null, 5443)]
+    public void The_redirect_port_skips_the_grpc_listener(string? httpsPort, string[] addresses, int? grpcPort, int? expected)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["HTTPS_PORT"] = httpsPort }).Build();
+
+        Assert.Equal(expected, HttpsRequirement.RedirectPort(configuration, addresses, grpcPort));
+    }
+
     [Fact]
     public async Task Plain_http_is_refused_when_no_https_port_is_known()
     {
@@ -53,6 +69,11 @@ public sealed class HttpsRequirementTests
         Assert.True((await client.PostAsync("/api/ingest/json", events, Ct)).IsSuccessStatusCode);
         var clef = new StringContent("""{"@t":"2026-01-01T00:00:00Z","@m":"over http"}""", Encoding.UTF8, "application/vnd.serilog.clef");
         Assert.True((await client.PostAsync("/ingest/clef", clef, Ct)).IsSuccessStatusCode);
+        foreach (var path in new[] { "/v1/logs", "/v1/traces" })
+        {
+            var otlp = new StringContent("{}", Encoding.UTF8, "application/json");
+            Assert.True((await client.PostAsync(path, otlp, Ct)).IsSuccessStatusCode, path);
+        }
     }
 
     [Fact]

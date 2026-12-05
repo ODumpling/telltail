@@ -27,7 +27,8 @@ function Invoke-Native([string]$File, [string[]]$Arguments) {
 
 if (-not (Test-Path (Join-Path $source $exeName))) { throw "$exeName not found in $source" }
 
-function Resolve-FullPath([string]$Path) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path) }
+# Absolute and normalized (no ..): relative to the current folder, as typed here.
+function Resolve-FullPath([string]$Path) { [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)) }
 
 # Upgrade: keep the installed folder and settings (including ones added by hand) unless overridden here.
 $service = Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -47,7 +48,8 @@ $InstallDir = Resolve-FullPath $InstallDir
 $exe = Join-Path $InstallDir $exeName
 # The service resolves a relative data path (e.g. typed into the registry by hand) against its app folder.
 $DataDir = $settings['Storage__DataPath']
-if (-not [System.IO.Path]::IsPathRooted($DataDir)) { $DataDir = [System.IO.Path]::GetFullPath((Join-Path $InstallDir $DataDir)) }
+if (-not [System.IO.Path]::IsPathRooted($DataDir)) { $DataDir = Join-Path $InstallDir $DataDir }
+$DataDir = [System.IO.Path]::GetFullPath($DataDir)
 if ((Test-Path $InstallDir) -and -not (Test-Path $exe) -and (Get-ChildItem -Path $InstallDir -Force | Select-Object -First 1)) {
     throw "$InstallDir is not empty and is not a TellTail install; choose another -InstallDir"
 }

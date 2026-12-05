@@ -59,13 +59,15 @@ ingress:
   #  - secretName: telltail-tls
   #    hosts: [telltail.example.com]
 
-# OTLP/gRPC ingest through an ingress (the `otlp-grpc` service port). Most controllers accept gRPC only over TLS, so set
-# `tls`; ingress-nginx gets its backend-protocol annotation. Exporters then send to <host>:443. Alternatively expose the
-# port directly with `service.type: LoadBalancer`.
+# OTLP/gRPC ingest through an ingress, to its own Service (<fullname>-otlp-grpc). Most controllers accept gRPC only over
+# TLS, so set `tls`; ingress-nginx gets its backend-protocol annotation, Traefik its Service's h2c scheme annotation.
+# Exporters then send to <host>:443. Alternatively expose the port directly with `service.type: LoadBalancer`.
 otlpGrpcIngress:
   enabled: false
   className: ""
   annotations: {}
+  # Annotations on the gRPC Service (for controllers that read the backend protocol there).
+  serviceAnnotations: {}
   hosts:
     - host: otlp.telltail.example.com
   tls: []

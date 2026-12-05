@@ -27,16 +27,29 @@ public sealed class StartupTests
     }
 
     [Fact]
-    public async Task Otlp_grpc_joins_configured_kestrel_endpoints()
+    public Task Otlp_grpc_joins_configured_kestrel_endpoints() => ExportsOverGrpcAsync((http, grpc) => new()
+    {
+        ["Kestrel:Endpoints:Web:Url"] = $"http://127.0.0.1:{http}",
+        ["Ingest:OtlpGrpcUrl"] = $"http://127.0.0.1:{grpc}",
+    });
+
+    // An endpoint configured by hand for gRPC (HTTP/2 only) on the same port serves it.
+    [Fact]
+    public Task Otlp_grpc_uses_a_configured_http2_endpoint_on_its_port() => ExportsOverGrpcAsync((http, grpc) => new()
+    {
+        ["Kestrel:Endpoints:Web:Url"] = $"http://127.0.0.1:{http}",
+        ["Kestrel:Endpoints:Grpc:Url"] = $"http://127.0.0.1:{grpc}",
+        ["Kestrel:Endpoints:Grpc:Protocols"] = "Http2",
+        ["Ingest:OtlpGrpcUrl"] = $"http://127.0.0.1:{grpc}",
+    });
+
+    private static async Task ExportsOverGrpcAsync(Func<int, int, Dictionary<string, string>> configure)
     {
         var (http, grpc) = (FreePort(), FreePort());
         var dataPath = Directory.CreateTempSubdirectory("telltail-startup-").FullName;
-        using var process = Process.Start(Start(dataPath, new()
-        {
-            ["Kestrel:Endpoints:Web:Url"] = $"http://127.0.0.1:{http}",
-            ["Ingest:OtlpGrpcUrl"] = $"http://127.0.0.1:{grpc}",
-            ["Ingest:RequireApiKey"] = "false",
-        }))!;
+        var settings = configure(http, grpc);
+        settings["Ingest:RequireApiKey"] = "false";
+        using var process = Process.Start(Start(dataPath, settings))!;
         var output = process.StandardOutput.ReadToEndAsync(Ct);
         var errors = process.StandardError.ReadToEndAsync(Ct);
         try
@@ -49,7 +62,7 @@ public sealed class StartupTests
 
             Assert.Null(response.PartialSuccess);
         }
-        catch (Exception ex) when (ex is not TimeoutException)
+        catch (Exception ex)
         {
             process.Kill(entireProcessTree: true);
             throw new InvalidOperationException($"Server output:\n{await output}{await errors}", ex);

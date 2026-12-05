@@ -47,7 +47,7 @@ Over plain HTTP, passwords and the sign-in cookie cross the network unencrypted,
 
 To enforce it, set `Auth:RequireHttps=true`:
 
-- Plain-HTTP requests to the UI and API are redirected to HTTPS with `307`, which keeps the method and body. The HTTPS port comes from `ASPNETCORE_HTTPS_PORTS`, `HTTPS_PORT` or an `https` URL TellTail listens on; when none is known, plain HTTP is refused with `403`.
+- Plain-HTTP requests to the UI and API are redirected to HTTPS with `307`, which keeps the method and body. The HTTPS port is `HTTPS_PORT` when set, else the one `https` port TellTail listens on (from `ASPNETCORE_HTTPS_PORTS`, the URLs or `Kestrel:Endpoints`; an `https` OTLP/gRPC listener doesn't count). When none is known, or there are several, plain HTTP is refused with `403`: set `HTTPS_PORT`.
 - HTTPS responses send `Strict-Transport-Security` (one year; not for `localhost`), so browsers stop trying plain HTTP.
 - The sign-in cookies (local and single sign-on) are always `Secure`: browsers never send them over plain HTTP.
 - Ingest (`/ingest/*` and OTLP over HTTP and gRPC, which use API keys, not cookies) and `/health/*` probes stay on plain HTTP.

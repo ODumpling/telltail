@@ -177,6 +177,9 @@
         "annotations": {
           "type": "object"
         },
+        "serviceAnnotations": {
+          "type": "object"
+        },
         "hosts": {
           "type": "array",
           "minItems": 1,

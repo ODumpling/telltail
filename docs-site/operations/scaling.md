@@ -51,7 +51,7 @@ POSTGRES_PASSWORD=... CLICKHOUSE_PASSWORD=... docker compose -f packaging/scaled
 
 ## Kubernetes (Helm)
 
-The chart runs either mode. Each release publishes it to `oci://ghcr.io/odumpling/charts/telltail` and attaches the `.tgz` to the GitHub release; `packaging/helm/telltail` in the repository is the same chart. Build the image and push it where the cluster can pull it (`docker build -t <registry>/telltail:<tag> .`), then:
+The chart runs either mode. Each release publishes it to `oci://ghcr.io/odumpling/charts/telltail` and attaches the `.tgz` to the GitHub release; `packaging/helm/telltail` in the repository is the same chart. (Releasing from a fork: GitHub creates the `charts/telltail` package private, so make it public once in the package's settings, or install from the attached `.tgz`.) Build the image and push it where the cluster can pull it (`docker build -t <registry>/telltail:<tag> .`), then:
 
 ```sh
 # Single node: embedded store on a persistent volume.
@@ -69,8 +69,9 @@ helm install telltail oci://ghcr.io/odumpling/charts/telltail --version <version
 
 - Instead of `existingSecret`, set `<store>.connectionString`, or `<store>.bundled.enabled=true` to run that store as a single in-cluster pod (small installs; its password is generated unless set). Stores: `clickhouse`, `postgres`, `redis`.
 - `ingress.enabled=true` adds an Ingress with cookie affinity for live tail (`ingress.stickySessions`; preset for ingress-nginx and Traefik, other controllers need their own annotations).
-- OTLP gRPC is on the Service's port 4317; use `service.type: LoadBalancer` to expose it, or `otlpGrpcIngress.enabled=true` for an Ingress on its own host (`otlpGrpcIngress.hosts`). Most controllers take gRPC only over TLS, so set `otlpGrpcIngress.tls`; ingress-nginx gets its `backend-protocol: GRPC` annotation, and the Service port is marked `h2c` for other controllers.
-- Scaled mode: `autoscaling.enabled=true` adds a HorizontalPodAutoscaler (`autoscaling.minReplicas`, `maxReplicas`, `targetCPUUtilizationPercentage`, `targetMemoryUtilizationPercentage`) that sets the pod count instead of `replicaCount`; it needs `resources.requests` and the cluster's metrics server. A PodDisruptionBudget lets node drains take down at most `podDisruptionBudget.maxUnavailable` pods (default 1) at a time; `podDisruptionBudget.enabled=false` drops it.
+- OTLP gRPC is on the Service's port 4317; use `service.type: LoadBalancer` to expose it, or `otlpGrpcIngress.enabled=true` for an Ingress on its own host (`otlpGrpcIngress.hosts`). Most controllers take gRPC only over TLS, so set `otlpGrpcIngress.tls`. The Ingress goes to its own Service, `<release>-otlp-grpc`, whose port is marked `h2c`: ingress-nginx gets its `backend-protocol: GRPC` annotation, Traefik the Service's `service.serversscheme: h2c` annotation, and `otlpGrpcIngress.serviceAnnotations` takes others.
+- Both Ingresses get ingress-nginx's `proxy-body-size: 30m` (its default, 1 MB, refuses larger ingest batches; TellTail takes up to about 30 MB) unless their `annotations` set it.
+- Scaled mode: `autoscaling.enabled=true` adds a HorizontalPodAutoscaler (`autoscaling.minReplicas`, `maxReplicas`, `targetCPUUtilizationPercentage`, `targetMemoryUtilizationPercentage`) that sets the pod count instead of `replicaCount` (the Deployment then has no `replicas`, so the first upgrade that turns it on briefly scales to 1 pod until the autoscaler acts: set `minReplicas` and upgrade when a dip is fine); it needs `resources.requests` and the cluster's metrics server. A PodDisruptionBudget lets node drains take down at most `podDisruptionBudget.maxUnavailable` pods (default 1) at a time; `podDisruptionBudget.enabled=false` drops it.
 - Other configuration goes in `env`. Every value is listed in the chart's `values.yaml`.
 - `helm status telltail` shows how to open it and create the admin.
 

@@ -4,6 +4,10 @@
 {{- $_ := set $annotations "nginx.ingress.kubernetes.io/affinity" "cookie" }}
 {{- $_ := set $annotations "nginx.ingress.kubernetes.io/session-cookie-name" "telltail_node" }}
 {{- end }}
+{{- /* ingress-nginx's 1m default would refuse ingest batches TellTail takes (up to about 30 MB). */}}
+{{- if not (hasKey $annotations "nginx.ingress.kubernetes.io/proxy-body-size") }}
+{{- $_ := set $annotations "nginx.ingress.kubernetes.io/proxy-body-size" "30m" }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
