@@ -80,6 +80,13 @@ public sealed class AggregateClauseTests
     [InlineData("select count(*) having @Message like 1", "having tests aggregates; @Message is a property of events", 23, 8)]
     [InlineData("select count(*) having @Message in 5", "having tests aggregates; @Message is a property of events", 23, 8)]
     [InlineData("select count(*) group by @Level order by length(@Level)", "order by takes a group key on its own, as written in group by", 48, 6)]
+    [InlineData("select count(*) group by @Level order by if @Level in ['a'] then count(*) else 0", "order by takes a group key on its own, as written in group by", 44, 6)]
+    [InlineData("select count(*) group by @Level order by if @Level like 1 then count(*) else 0", "order by takes a group key on its own, as written in group by", 44, 6)]
+    [InlineData("select count(*) group by lower(@Level) order by length(lower(@Level))", "@Level is part of the group key lower(@Level). Order by lower(@Level)", 61, 6)]
+    [InlineData("select count(*) group by name, a.b order by length(a)", "order by takes a group key or aggregates; a is neither", 51, 1)]
+    [InlineData("select count(*) having @Message not in ['x']", "having tests aggregates; @Message is a property of events", 23, 8)]
+    [InlineData("select count(*) having @Message ci_contains 1", "having tests aggregates; @Message is a property of events", 23, 8)]
+    [InlineData("select count(*) having @Message matches 1", "having tests aggregates; @Message is a property of events", 23, 8)]
     [InlineData("select count(*) group by a order by if count(*) > 1 then null else null", "this one is text, true/false or null", 36, 35)]
     [InlineData("select count(*) having lower(@Service) like 'a%'", "having tests aggregates; @Service is a property of events", 29, 8)]
     [InlineData("select count(*) having lower(@Service) in ['a']", "having tests aggregates; @Service is a property of events", 29, 8)]
@@ -154,7 +161,7 @@ public sealed class AggregateClauseTests
             var having = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate($"select count(*) having count(*) > 0 and ({filter})"));
             Assert.Contains("is a property of events", having.Message, StringComparison.Ordinal);
             var order = Assert.Throws<TqlException>(
-                () => TqlParser.ParseAggregate($"select count(*) group by @Service order by if {filter} then count(*) else 0"));
+                () => TqlParser.ParseAggregate($"select count(*) group by OnlyGrouped order by if {filter} then count(*) else 0"));
             Assert.Contains("order by takes a group key or aggregates", order.Message, StringComparison.Ordinal);
         }
 

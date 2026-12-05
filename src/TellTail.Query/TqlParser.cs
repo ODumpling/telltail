@@ -111,6 +111,9 @@ public static partial class TqlParser
         // In having and order by (the clause): aggregate calls are values (AggregateValue).
         private string? _clause;
 
+        // While an order by key is parsed: the group keys' text, for errors about a property that's (in) one.
+        private IReadOnlyList<string> _groupKeys = [];
+
         public Predicate ParseFilter()
         {
             Advance();
@@ -345,16 +348,24 @@ public static partial class TqlParser
                         : Unexpected(OrderByHint);
                 }
 
-                var node = WithAggregates("order by", () => ParseExpression(ComparisonPrecedence));
-                if (node is not Operand operand || node is Literal)
+                _groupKeys = [.. groupBy.Select(g => g.ToString()!)];
+                try
                 {
-                    throw new TqlException(OrderByHint, node.Span);
-                }
+                    var node = WithAggregates("order by", () => ParseExpression(ComparisonPrecedence));
+                    if (node is not Operand operand || node is Literal)
+                    {
+                        throw new TqlException(OrderByHint, node.Span);
+                    }
 
-                var text = operand.ToColumnText();
-                key = groupBy.FirstOrDefault(g => g.ToString() == text)
-                    ?? (TqlNode?)aggregates.FirstOrDefault(a => a.ToString() == text)
-                    ?? RequireAggregates(operand, "order by", groupKeys: [.. groupBy.Select(g => g.ToString())]);
+                    var text = operand.ToColumnText();
+                    key = groupBy.FirstOrDefault(g => g.ToString() == text)
+                        ?? (TqlNode?)aggregates.FirstOrDefault(a => a.ToString() == text)
+                        ?? RequireAggregates(operand, "order by");
+                }
+                finally
+                {
+                    _groupKeys = [];
+                }
 
                 // A number expression of aggregates: text, true/false or null would sort as nothing (null).
                 if (key is Operand expression && expression.Types() != ValueTypes.Number)
@@ -376,7 +387,7 @@ public static partial class TqlParser
 
         // in, like, ... in having or order by, where they could only test aggregates: a property of events in left is
         // the error to report first (RequireAggregates throws it).
-        private static string AggregateOperatorHint(TqlNode left, string name, string clause)
+        private string AggregateOperatorHint(TqlNode left, string name, string clause)
         {
             RequireAggregates(left, clause, requireAggregate: false);
             return $"{name} tests a property; having and order by compare aggregates with =, !=, <, <=, > or >=, such as count(*) > 10.";
@@ -388,7 +399,7 @@ public static partial class TqlParser
 
         // having and order by read aggregates (and order by group keys, which the caller has matched): no properties
         // outside an aggregate, at least one aggregate (when requireAggregate), and first() or last() only of a number.
-        private static T RequireAggregates<T>(T node, string clause, bool requireAggregate = true, IReadOnlyCollection<string>? groupKeys = null)
+        private T RequireAggregates<T>(T node, string clause, bool requireAggregate = true)
             where T : TqlNode
         {
             var found = false;
@@ -398,6 +409,10 @@ public static partial class TqlParser
                 : throw new TqlException(
                     clause == "having" ? HavingHint : OrderByHint,
                     node.Span);
+
+            // The property's text in a group key's, whole (not part of a longer name or path).
+            static bool Mentions(string key, string property) => System.Text.RegularExpressions.Regex.IsMatch(
+                key, $@"(?<![\p{{L}}\p{{N}}_.@`])(?:{System.Text.RegularExpressions.Regex.Escape(property)})(?![\p{{L}}\p{{N}}_.`])");
 
             void Check(TqlNode n)
             {
@@ -424,9 +439,11 @@ public static partial class TqlParser
                         throw new TqlException(
                             clause == "having"
                                 ? $"having tests aggregates; {p} is a property of events. Filter events with where, or test an aggregate of {p}."
-                                : groupKeys?.Contains(p.ToColumnText()) == true
+                                : _groupKeys.Contains(p.ToColumnText())
                                     ? $"order by takes a group key on its own, as written in group by, or aggregates; to order by an expression of {p}, group by that expression."
-                                    : $"order by takes a group key or aggregates; {p} is neither. Group by {p}, or order by an aggregate of it.",
+                                    : _groupKeys.FirstOrDefault(g => Mentions(g, p.ToColumnText())) is { } outer
+                                        ? $"order by takes a group key on its own, as written in group by, or aggregates; {p} is part of the group key {outer}. Order by {outer}, or group by the expression to order by."
+                                        : $"order by takes a group key or aggregates; {p} is neither. Group by {p}, or order by an aggregate of it.",
                             p.Span);
                     case Comparison c:
                         Check(c.Property);
@@ -1448,7 +1465,7 @@ public static partial class TqlParser
             }
         }
 
-        private static TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string source, string? clause)
+        private TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string source, string? clause)
         {
             var name = op.Keyword();
             if (right is Predicate)
