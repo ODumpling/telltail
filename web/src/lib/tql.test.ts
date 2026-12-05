@@ -197,6 +197,14 @@ describe('tqlCompletions', () => {
     expect(labels("'x' = @|")).toEqual(expect.arrayContaining(['@Id']))
     expect(labels('Elapsed < @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
     expect(labels('`now` = 1 and Elapsed > E|')).toEqual(expect.arrayContaining(['Elapsed']))
+    // An earlier condition's now() or string doesn't count.
+    expect(labels('@Timestamp > now() - 1h and Elapsed > @|')).toEqual(expect.arrayContaining(['@Level']))
+    expect(labels('@Timestamp > now() - 1h and Elapsed > @|')).not.toEqual(expect.arrayContaining(['@Timestamp']))
+    expect(labels('@Timestamp > now() - 1h and Elapsed + |', true)).toEqual(expect.arrayContaining(['Elapsed', 'length']))
+    expect(labels('@Timestamp > now() - 1h or not Elapsed > E|')).toEqual(expect.arrayContaining(['Elapsed']))
+    expect(labels('select count(*) where @Timestamp > now() - 1h and Elapsed > @|')).toEqual(expect.arrayContaining(['@Level']))
+    expect(labels("@Level = 'x' and 'y' < @|")).toEqual(expect.arrayContaining(['@Timestamp', '@Id']))
+    expect(labels('Elapsed = 1 and now() <= @|')).toEqual(['@Timestamp'])
     // typeof() takes an attribute only.
     expect(labels('typeof(E|')).toEqual(expect.arrayContaining(['Elapsed', 'http.method']))
     expect(labels('typeof(E|')).not.toEqual(expect.arrayContaining(['@Level']))

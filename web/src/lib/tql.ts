@@ -441,7 +441,8 @@ function leftOperand(tokens: Token[]): Token[] {
       depth--
     } else if (depth === 0) {
       if (token.type === 'comma' || (token.type === 'operator' && comparison.has(token.text))) break
-      if (token.type === 'name' && /^(and|or|not|if|then|else|where|by|select)$/i.test(token.text)) break
+      // and / or / not are keyword tokens; the other words are names.
+      if (token.type === 'keyword' || (token.type === 'name' && /^(if|then|else|where|by|select)$/i.test(token.text))) break
     }
   }
   return tokens.slice(i + 1, -1)
