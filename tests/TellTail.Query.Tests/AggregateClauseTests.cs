@@ -63,7 +63,13 @@ public sealed class AggregateClauseTests
     [InlineData("select count(*) having Elapsed > 1", "having tests aggregates; Elapsed is a property of events", 23, 7)]
     [InlineData("select count(*) having count(*) > 1 and @Level = 'Error'", "@Level is a property of events", 40, 6)]
     [InlineData("select count(*) having 1 + 1 = 2", "having tests aggregates, such as having count(*) > 10", 23, 9)]
-    [InlineData("select count(*) having count(*)", "Expected a condition", 23, 8)]
+    [InlineData("select count(*) having count(*)", "having tests aggregates, such as having count(*) > 10", 23, 8)]
+    [InlineData("select count(*) having 'x'", "A string on its own searches event messages, which having can't", 23, 3)]
+    [InlineData("select count(*) having count(*) > 1 and 'x'", "A string on its own searches event messages", 40, 3)]
+    [InlineData("select count(*) having first(@Message) = 'x'", "first() isn't always a number, so having can't use it", 23, 15)]
+    [InlineData("select count(*) group by @Service having count(*) > 0 and Tags[?] = 'x'", "Tags is a property of events", 58, 7)]
+    [InlineData("select count(*) having count(*) > 0 and not Tags[*] like 'x%'", "Tags is a property of events", 44, 7)]
+    [InlineData("select count(*) group by @Service order by if Tags[?] = 'x' then count(*) else 0", "order by takes a group key or aggregates; Tags is neither", 46, 7)]
     [InlineData("select count(*) having first(Elapsed) = 1", "first() isn't always a number, so having can't use it", 23, 14)]
     [InlineData("select count(*) having sum(count(*)) > 1", "count() is an aggregate: it goes in select, having or order by", 27, 5)]
     [InlineData("select count(*) having count(*) > 1 b", "Expected and/or, order by, limit or the end", 36, 1)]
@@ -97,6 +103,68 @@ public sealed class AggregateClauseTests
 
         Assert.Contains(message, error.Message, StringComparison.Ordinal);
         Assert.Equal(new TextSpan(start, length), error.Span);
+    }
+
+    // Between them, every kind of condition and value (AggregateValue comes from having itself; DurationLiteral only
+    // stands while parsing, in now() - 1h).
+    private static readonly string[] EveryNode =
+    [
+        "a = 1 or not b = 'x'",
+        "@Message like 'x%' and c in [true, null]",
+        "a > b",
+        "has(a)",
+        "Tags[?] = 'x'",
+        "starts_with(a, 'x')",
+        "@Resource.host = 'x'",
+        "-a + 1 > 2",
+        "if a = 1 then 1 else 2 = 1",
+        "length(a) = 1",
+        "@Id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'",
+        "@Timestamp > '2026-12-03T10:00:00Z'",
+        "@Timestamp > now() - 1h",
+    ];
+
+    /// <summary>
+    /// having and order by look inside every kind of node for properties of events, which would reach SQL outside an
+    /// aggregate (a database error, not a query error).
+    /// </summary>
+    [Fact]
+    public void Having_and_order_by_check_every_kind_of_node()
+    {
+        var kinds = new HashSet<Type> { typeof(AggregateValue), typeof(DurationLiteral) };
+        foreach (var filter in EveryNode)
+        {
+            Collect(TqlParser.Parse(filter), kinds);
+            var having = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate($"select count(*) having count(*) > 0 and ({filter})"));
+            Assert.Contains("is a property of events", having.Message, StringComparison.Ordinal);
+            var order = Assert.Throws<TqlException>(
+                () => TqlParser.ParseAggregate($"select count(*) group by @Service order by if {filter} then count(*) else 0"));
+            Assert.Contains("order by takes a group key or aggregates", order.Message, StringComparison.Ordinal);
+        }
+
+        var nodes = typeof(TqlNode).Assembly.GetTypes()
+            .Where(t => !t.IsAbstract && (t.IsSubclassOf(typeof(Predicate)) || t.IsSubclassOf(typeof(Operand))))
+            .ToHashSet();
+        Assert.Empty(nodes.Except(kinds).Select(t => t.Name));
+
+        static void Collect(object? value, HashSet<Type> kinds)
+        {
+            if (value is TqlNode node)
+            {
+                kinds.Add(node.GetType());
+                foreach (var property in node.GetType().GetProperties().Where(p => p.GetIndexParameters().Length == 0))
+                {
+                    Collect(property.GetValue(node), kinds);
+                }
+            }
+            else if (value is System.Collections.IEnumerable items and not string)
+            {
+                foreach (var item in items)
+                {
+                    Collect(item, kinds);
+                }
+            }
+        }
     }
 
     [Fact]

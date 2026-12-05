@@ -380,12 +380,24 @@ export const isAggregateQuery = (text: string) =>
 /** Server maximum (`EventAggregation.MaxLimit`; `Query:MaxRows` may lower it). */
 export const aggregateRowLimit = 10_000
 
-/** A loaded aggregate result plus the concrete bounds it ran over, and whether the query set the row order (`order by`). */
-export type AggregateQueryResult = AggregateResult & { from?: string; to?: string; ordered?: boolean }
+/**
+ * A loaded aggregate result plus the concrete bounds it ran over, whether the query set the row order (`order by`),
+ * and whether it may leave out groups that have events (`having` or `limit`).
+ */
+export type AggregateQueryResult = AggregateResult & { from?: string; to?: string; ordered?: boolean; partial?: boolean }
+
+/** The query without its strings and quoted names. */
+const unquoted = (query: string) => query.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`]|``)*`/g, ' ')
 
 /** Whether an aggregate query has `order by` (outside strings and quoted names). */
-export const hasOrderBy = (query: string) =>
-  /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(query.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`]|``)*`/g, ' '))
+export const hasOrderBy = (query: string) => /(?<![\p{L}\p{N}_.@`])order\s+by(?![\p{L}\p{N}_.])/iu.test(unquoted(query))
+
+/**
+ * Whether an aggregate query has `having` or `limit` (outside strings and quoted names), which drop groups: the word
+ * followed by what only those clauses take (an aggregate, `not`, `(` or `-`; a number), not an attribute's name.
+ */
+export const dropsGroups = (query: string) =>
+  /(?<![\p{L}\p{N}_.@`])(?:having\s+(?:not(?![\p{L}\p{N}_.])|[(-]|(?:count|sum|avg|min|max|percentile)\s*\()|limit\s+\d)/iu.test(unquoted(query))
 
 type InvalidQueryProblem = { errors?: { query?: string[] }; position?: number; length?: number }
 
@@ -403,7 +415,7 @@ export const aggregateQuery = ({
     queryKey: ['query', { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
     queryFn: async (): Promise<AggregateQueryResult> => {
       const bounds = resolveTimeRange(range)
-      return { ...(await runAggregate(query, bounds, signals.ids)), ...bounds, ordered: hasOrderBy(query) }
+      return { ...(await runAggregate(query, bounds, signals.ids)), ...bounds, ordered: hasOrderBy(query), partial: dropsGroups(query) }
     },
     staleTime: Infinity,
     gcTime: 0,

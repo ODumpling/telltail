@@ -44,7 +44,7 @@ public static class AlertQuery
 
         if (query.OrderBy.Count > 0 || query.Limit is not null)
         {
-            throw new TqlException("Alert queries return one number; remove order by and limit.", query.OrderBy.Count > 0 ? query.OrderBy[0].Span : query.Span);
+            throw new TqlException("Alert queries return one number; remove order by and limit.", query.OrderBy.Count > 0 ? query.OrderBy[0].Span : query.LimitSpan ?? query.Span);
         }
 
         return query;

@@ -25,7 +25,8 @@ export const formatValue = (value: unknown) =>
 
 /**
  * One series per combination of the non-time group keys and number aggregate, over every bucket in the query's range
- * (empty buckets count 0 for count aggregates and are gaps otherwise). Null when there's no time column or number
+ * (empty buckets count 0 for count aggregates and are gaps otherwise, or in a `partial` result, whose `having` or
+ * `limit` may have dropped them). Null when there's no time column or number
  * aggregate to plot, or the result was truncated (missing rows would read as empty buckets). Series beyond
  * `maxSeries` are dropped: the smallest totals, or for an `ordered` result (the query has `order by`), the last to appear.
  */
@@ -62,7 +63,7 @@ export function toTimeSeries(result: AggregateQueryResult): TimeSeries | null {
     times,
     hidden: ranked.length - shown.length,
     series: shown.map(({ label, aggregate, points }) => {
-      const empty = result.columns[aggregate].name.startsWith('count(') ? 0 : null
+      const empty = !result.partial && result.columns[aggregate].name.startsWith('count(') ? 0 : null
       return { label, values: times.map((t) => (points.has(t) ? points.get(t)! : empty)) }
     }),
   }

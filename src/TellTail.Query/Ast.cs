@@ -537,6 +537,7 @@ public static class OperandExtensions
     {
         NullLiteral => ValueTypes.None,
         StringLiteral => ValueTypes.String,
+        AggregateValue { Aggregate.Function: AggregateFunction.First or AggregateFunction.Last } a => a.Aggregate.Argument?.Types() ?? ValueTypes.Any,
         NumberLiteral or Arithmetic or Negation or AggregateValue => ValueTypes.Number,
         BooleanLiteral => ValueTypes.Boolean,
         TimestampLiteral or NowLiteral => ValueTypes.Timestamp,
@@ -721,6 +722,9 @@ public sealed record AggregateQuery(
 
     /// <summary><c>limit n</c>: most rows, 1 to <c>TqlParser.MaxLimit</c>.</summary>
     public int? Limit { get; init; }
+
+    /// <summary>Where <c>limit n</c> is in the query, if it has one.</summary>
+    public TextSpan? LimitSpan { get; init; }
 
     /// <summary>The time bucket key, if the query groups by <c>time(...)</c>.</summary>
     public TimeBucket? TimeBucket => GroupBy.OfType<TimeBucket>().FirstOrDefault();

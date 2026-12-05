@@ -206,6 +206,27 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("[[null,1E+308]]", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
     }
 
+    /// <summary>An infinite or NaN aggregate shows as null and orders with the nulls, last, whether selected or not.</summary>
+    [Theory]
+    [InlineData("select count(*), sum(big) group by @Service order by sum(big) desc", "[[\"c\",1,1],[\"a\",2,null],[\"b\",2,null]]")]
+    [InlineData("select count(*), sum(big) group by @Service order by sum(big)", "[[\"c\",1,1],[\"a\",2,null],[\"b\",2,null]]")]
+    [InlineData("select count(*) group by @Service order by sum(big) desc", "[[\"c\",1],[\"a\",2],[\"b\",2]]")]
+    [InlineData("select sum(big), count(*) group by @Service", "[[\"c\",1,1],[\"a\",null,2],[\"b\",null,2]]")]
+    public async Task Infinite_aggregates_order_as_null(string query, string rows)
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, """
+            [{ "message": "a", "service": "a", "big": 1e308 }, { "message": "a", "service": "a", "big": 1e308 },
+             { "message": "b", "service": "b", "big": -1e308 }, { "message": "b", "service": "b", "big": -1e308 },
+             { "message": "c", "service": "c", "big": 1 }]
+            """);
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(rows, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("rows").GetRawText());
+    }
+
     [Fact]
     public async Task Equal_numbers_group_together_with_the_same_key_on_every_backend()
     {

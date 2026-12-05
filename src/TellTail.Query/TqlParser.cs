@@ -222,7 +222,8 @@ public static partial class TqlParser
                     throw new TqlException("Query ends too early; expected a condition on aggregates after having, such as having count(*) > 10.", _current.Span);
                 }
 
-                having = RequirePredicate(WithAggregates(() => ParseExpression(0)));
+                var condition = WithAggregates(() => ParseExpression(0));
+                having = condition is Predicate or StringLiteral ? RequirePredicate(condition) : throw new TqlException(HavingHint, condition.Span);
                 RequireAggregates(having, "having");
                 next = ["and/or"];
             }
@@ -246,9 +247,10 @@ public static partial class TqlParser
             }
 
             int? limit = null;
+            TextSpan? limitSpan = null;
             if (IsWord(_current, "limit"))
             {
-                Advance();
+                var keyword = Advance();
                 var count = Advance();
                 if (count.Kind != TokenKind.Number || count.Number is < 1 or > MaxLimit || count.Number != Math.Floor(count.Number))
                 {
@@ -258,6 +260,7 @@ public static partial class TqlParser
                 }
 
                 limit = (int)count.Number;
+                limitSpan = TextSpan.Between(keyword.Span, count.Span);
                 next = [];
             }
 
@@ -276,6 +279,7 @@ public static partial class TqlParser
                 Having = having,
                 OrderBy = orderBy,
                 Limit = limit,
+                LimitSpan = limitSpan,
             };
         }
 
@@ -356,6 +360,8 @@ public static partial class TqlParser
             return new OrderKey(key, descending, TextSpan.Between(start.Span, _previous.Span));
         }
 
+        private const string HavingHint = "having tests aggregates, such as having count(*) > 10.";
+
         private const string OrderByHint = "order by takes a group key, an aggregate or a number expression of aggregates, such as order by count(*) desc.";
 
         // having and order by read aggregates (and order by group keys, which the caller has matched): no properties
@@ -368,7 +374,7 @@ public static partial class TqlParser
             return found
                 ? node
                 : throw new TqlException(
-                    clause == "having" ? "having tests aggregates, such as having count(*) > 10." : OrderByHint,
+                    clause == "having" ? HavingHint : OrderByHint,
                     node.Span);
 
             void Check(TqlNode n)
@@ -382,6 +388,13 @@ public static partial class TqlParser
                     case AggregateValue:
                         found = true;
                         break;
+                    case TextMatch m when m.Property.Span == m.Pattern.Span:
+                        // A string on its own: a message search.
+                        throw new TqlException(
+                            clause == "having"
+                                ? $"A string on its own searches event messages, which having can't: {HavingHint} Filter events with where."
+                                : OrderByHint,
+                            m.Span);
                     case Property p:
                         throw new TqlException(
                             clause == "having"
@@ -399,6 +412,9 @@ public static partial class TqlParser
                         break;
                     case HasPredicate h:
                         Check(h.Property);
+                        break;
+                    case ArrayMatch array:
+                        Check(array.Array);
                         break;
                     case ValueComparison v:
                         Check(v.Left);
@@ -438,6 +454,11 @@ public static partial class TqlParser
                         Check(c.Then);
                         Check(c.Else);
                         break;
+                    case Literal:
+                        break;
+                    default:
+                        // A new node must say whether it can hold a property, or having could send one to SQL.
+                        throw new InvalidOperationException($"{n.GetType().Name} isn't checked in {clause}.");
                 }
             }
         }

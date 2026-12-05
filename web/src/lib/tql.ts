@@ -321,12 +321,19 @@ export const spanKinds = ['Unspecified', 'Internal', 'Server', 'Client', 'Produc
 const comparison = new Set(['=', '!=', '<>', '<', '<=', '>', '>='])
 const aggregates = ['count(*)', 'count(', 'sum(', 'avg(', 'min(', 'max(', 'percentile(', 'first(', 'last(']
 
-/** The select clause `text` ends in (the last clause keyword), if any. */
+/**
+ * The select clause `text` ends in (the last clause keyword), if any. where, having and limit are clauses only after
+ * an operand: after a keyword or an operator they name an attribute (`where limit > 5`).
+ */
 function selectClause(text: string): 'where' | 'group by' | 'having' | 'order by' | 'limit' | undefined {
-  const words = tokenize(text).filter((t) => t.type === 'name').map((t) => t.text.toLowerCase())
-  for (let i = words.length - 1; i >= 0; i--) {
-    if (words[i] === 'by' && (words[i - 1] === 'group' || words[i - 1] === 'order')) return `${words[i - 1]} by` as 'group by' | 'order by'
-    if (words[i] === 'where' || words[i] === 'having' || words[i] === 'limit') return words[i] as 'where' | 'having' | 'limit'
+  const tokens = tokenize(text)
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (tokens[i].type !== 'name') continue
+    const word = tokens[i].text.toLowerCase()
+    const prev = tokens[i - 1]
+    if (word === 'by' && prev?.type === 'name' && /^(group|order)$/i.test(prev.text)) return `${prev.text.toLowerCase()} by` as 'group by' | 'order by'
+    const afterOperand = !!prev && isOperand(prev.type) && !(prev.type === 'name' && /^(select|where|by|having|limit|then|else|if)$/i.test(prev.text))
+    if ((word === 'where' || word === 'having' || word === 'limit') && afterOperand) return word
   }
   return undefined
 }
@@ -420,6 +427,9 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // having and order by read aggregates (and order by the group keys).
     const atAggregate =
       select && !call && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !clause) || clause === 'having' || clause === 'order by')
+    // having tests aggregates only (outside an aggregate's argument): no properties, first() or last() (not always
+    // numbers); not where a condition starts.
+    const havingOnly = select && !call && clause === 'having'
     // An aggregate, a group by key or a function's argument is a value: no conditions, and no now() (it only compares
     // with @Timestamp). has() takes a property only.
     const atGroupKey = select && !call && (clause === 'group by' || clause === 'order by') && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
@@ -455,15 +465,17 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     }
     // typeof() takes an attribute: built-ins and resource attributes have fixed types.
     const attributesOnly = call === 'typeof'
+    const havingCondition = havingOnly && !atOperand && !atBranch
     const options: Completion[] = [
-      ...names
+      ...(havingCondition ? [{ label: 'not', type: 'keyword' }] : []),
+      ...(havingOnly ? [] : names)
         .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
         .map((name) => ({ label: `@${name}`, type: 'constant' })),
-      ...(data?.attributes ?? []).flatMap(({ path, values }) => {
+      ...(havingOnly ? [] : (data?.attributes ?? [])).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
       }),
-      ...(attributesOnly ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
+      ...(attributesOnly || havingOnly ? [] : (data?.resource ?? [])).flatMap(({ key, values }) => {
         const apply = propertyName({ resource: key })
         return apply ? [{ label: quoted ? apply : `@Resource.${key}`, apply, type: 'property', detail: sample(values) }] : []
       }),
@@ -477,7 +489,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
         .filter(([label]) => values && (conditions || (label === 'now' ? nowHere : !conditionFunctions.has(label))))
         .map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       ...(values ? [{ label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' }] : []),
-      ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
+      ...(atAggregate ? aggregates.filter((label) => !havingOnly || (label !== 'first(' && label !== 'last(')).map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),
     ]
     return { from, to, options }

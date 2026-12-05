@@ -325,9 +325,9 @@ select <aggregate>, ... [where <filter>] [group by <key>, ...] [having <conditio
 
 `count` takes any property, built-ins included. `sum`, `avg`, `min`, `max` and `percentile` take an attribute (not a built-in) and only see its numeric values (strings and other types are skipped); they are null when there are none.
 
-`first` and `last` take a property (not `@Timestamp` or `@Id`) and return its value as it is, of any type, like a [group by](#group-by) key: `last(@Message)` is text, `last(Status)` an attribute's JSON value. Events at the same time are ordered by `@Id`, as in the event list. They are null when no event has a value.
+`first` and `last` take a property (not `@Timestamp` or `@Id`) or a number or text expression, and return its value as it is, of any type, like a [group by](#group-by) key: `last(@Message)` is text, `last(Status)` an attribute's JSON value, `last(Bytes / 1024)` a number. Events at the same time are ordered by `@Id`, as in the event list. They are null when no event has a value.
 
-Every aggregate also takes an [expression](#arithmetic): numeric aggregates a number expression, `count` and `count(distinct ...)` a number or text one. Events where it is null are skipped, and so, for counts, are infinite ones. To aggregate a condition, make it a number: `sum(if Status >= 500 then 1 else 0)`.
+Every aggregate also takes an [expression](#arithmetic): numeric aggregates a number expression, `count`, `count(distinct ...)`, `first` and `last` a number or text one. Events where it is null are skipped, and so, for counts, are infinite ones. To aggregate a condition, make it a number: `sum(if Status >= 500 then 1 else 0)`.
 
 ```tql
 select sum(Bytes / 1024), avg(Elapsed - QueueTime) group by @Service
@@ -368,7 +368,7 @@ Sorts the rows, by one key or more (up to the [limit](#limits)), each `asc` (the
 - a `group by` key, written as in `group by` (`@Service`, `time(5m)`, `Bytes / 1024`);
 - an aggregate, selected or not (`count(*)`, `percentile(Elapsed, 95)`), or a number expression of aggregates (`sum(Bytes) / count(*)`). `first()` and `last()` only on their own, and only when selected.
 
-Nulls come last either way. Attribute values (JSON) sort numbers by value first, then the rest by their JSON text. Rows that tie on every key keep the default order (see [Results](#results)).
+Nulls come last either way, with infinite aggregates (such as an overflowing `sum`), which show as null. Attribute values (JSON) sort numbers by value first, then the rest by their JSON text. Rows that tie on every key keep the default order (see [Results](#results)).
 
 ### limit
 
@@ -393,7 +393,7 @@ One column per group key (in order), then one per aggregate (in order; `having` 
 
 `first()` and `last()` columns take their argument's type (`string`, `number` or `json`); every other aggregate is a `number`.
 
-Without `order by`, rows are ordered by time bucket (oldest first), then by the first aggregate (largest first), then by the other keys; with it, this order breaks ties. Results are capped (see [limits](#limits)); `truncated` says when more rows matched than the cap (not the query's `limit`).
+Without `order by`, rows are ordered by time bucket (oldest first), then by the first aggregate (largest first; a JSON one's numbers before its other values, as in [order by](#order-by)), then by the other keys; with it, this order breaks ties. Results are capped (see [limits](#limits)); `truncated` says when more rows matched than the cap (not the query's `limit`).
 
 ```tql
 select count(*) group by time(1h), @Level

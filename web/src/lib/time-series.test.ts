@@ -1,4 +1,4 @@
-import { hasOrderBy } from '@/lib/api'
+import { dropsGroups, hasOrderBy } from '@/lib/api'
 import { describe, expect, it } from 'vitest'
 import type { AggregateQueryResult } from '@/lib/api'
 import { bucketWidth, isolatedPoints, maxSeries, toTimeSeries } from '@/lib/time-series'
@@ -37,6 +37,22 @@ describe('toTimeSeries', () => {
         { label: 'avg(Elapsed)', values: [null, 12.5, null] },
       ],
     })
+  })
+
+  it('leaves gaps for counts too when having or limit may have dropped buckets', () => {
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: 'time(5m)', type: 'time', kind: 'group' },
+        { name: 'count(*)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [[iso(t0 + 5 * minute), 30]],
+      truncated: false,
+      partial: true,
+      from: iso(t0),
+      to: iso(t0 + 15 * minute),
+    }
+
+    expect(toTimeSeries(result)!.series).toEqual([{ label: 'count(*)', values: [null, 30, null] }])
   })
 
   it('names series by group and aggregate, and keeps only the largest', () => {
@@ -121,6 +137,20 @@ describe('hasOrderBy', () => {
     ['select count(*) group by `order by`', false],
     ['select count(*) where order = 1 and by = 2', false],
   ])('%s', (query, expected) => expect(hasOrderBy(query)).toBe(expected))
+})
+
+describe('dropsGroups', () => {
+  it.each([
+    ['select count(*) group by time(1h) limit 5', true],
+    ['select count(*) group by time(5m) having count(*) > 10', true],
+    ['select count(*) group by a HAVING not sum(b) > 1', true],
+    ['select count(*) group by a having (count(*) > 1)', true],
+    ['select count(*) group by a having -sum(b) < 0', true],
+    ['select count(*) group by a having percentile (b, 95) > 1', true],
+    ['select count(*) where limit > 5 and having = 1 group by a', false],
+    ["select count(*) where m = 'limit 5' group by `having count(`", false],
+    ['select count(*) group by a', false],
+  ])('%s', (query, expected) => expect(dropsGroups(query)).toBe(expected))
 })
 
 describe('toTimeSeries edge cases', () => {

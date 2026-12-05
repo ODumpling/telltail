@@ -260,7 +260,7 @@ public sealed class ExpressionTests
 
         Assert.Equal(
             $"SELECT ({Fin($"({N(0)} / {D(1)})")} + 0) AS g0, sum(CASE WHEN (level = $tql2) THEN {D(3)} ELSE {D(4)} END) AS a0, "
-            + $"count(DISTINCT ({Fin($"({N(5)} * {D(6)})")} + 0)) AS a1 FROM events GROUP BY g0 ORDER BY a0 DESC NULLS LAST, g0 ASC NULLS LAST LIMIT $limit",
+            + $"count(DISTINCT ({Fin($"({N(5)} * {D(6)})")} + 0)) AS a1 FROM events GROUP BY g0 ORDER BY list_filter([CAST(a0 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST, g0 ASC NULLS LAST LIMIT $limit",
             result.Sql);
         Assert.Equal(["/Bytes", 1024.0, "Error", 1.0, 0.0, "/a", 2.0], result.Parameters.Select(p => p.Value));
     }

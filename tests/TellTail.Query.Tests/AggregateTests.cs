@@ -182,7 +182,7 @@ public sealed class AggregateTests
         {
             "select percentile(Elapsed, 95) where @Service = 'api' group by time(1m)",
             $"SELECT {Bucket} AS g0, quantile_cont({Num.Replace("tql0", "tql1")}, $tql2) AS a0 FROM events WHERE coalesce(service = $tql3, false) "
-            + "GROUP BY g0 ORDER BY g0 ASC, a0 DESC NULLS LAST LIMIT $limit",
+            + "GROUP BY g0 ORDER BY g0 ASC, list_filter([CAST(a0 AS DOUBLE)], lambda v: isfinite(v))[1] DESC NULLS LAST LIMIT $limit",
             [60_000L, "/Elapsed", 0.95, "api"]
         },
         {

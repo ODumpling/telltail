@@ -117,7 +117,7 @@ public static class SqlTranslator
             var time = keys.Where(i => query.GroupBy[i] is TimeBucket).ToList();
             var order = query.OrderBy.SelectMany(context.OrderKey)
                 .Concat(time.Select(i => $"g{i} ASC"))
-                .Append("a0 DESC NULLS LAST")
+                .Concat(context.OrderKey(new OrderKey(query.Aggregates[0], Descending: true, query.Aggregates[0].Span)))
                 .Concat(keys.Except(time).Select(i => $"g{i} ASC NULLS LAST"));
             sql.Append(" ORDER BY ").AppendJoin(", ", order);
         }
@@ -177,9 +177,13 @@ public static class SqlTranslator
         public IEnumerable<string> OrderKey(OrderKey key)
         {
             var direction = key.Descending ? "DESC NULLS LAST" : "ASC NULLS LAST";
+            // A number aggregate that can be infinite or NaN goes through Number, as in an expression, so those (shown
+            // as null) come last too; counts can't.
             var (column, type) = key.Key switch
             {
                 GroupKey g => ($"g{_query!.GroupBy.ToList().IndexOf(g)}", g.Type),
+                Aggregate { Type: ColumnType.Number, Function: not (AggregateFunction.Count or AggregateFunction.CountDistinct) } a =>
+                    (Number(new AggregateValue(a, a.Span)), ColumnType.Number),
                 Aggregate a => (AggregateAliases[a.ToString()], a.Type),
                 _ => (Number((Operand)key.Key), ColumnType.Number),
             };

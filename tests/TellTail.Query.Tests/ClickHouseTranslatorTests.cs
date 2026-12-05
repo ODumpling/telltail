@@ -129,7 +129,7 @@ public sealed class ClickHouseTranslatorTests
         Assert.Equal(
             $"SELECT toStartOfInterval(timestamp, toIntervalMillisecond({{tql0:Int64}})) AS g0, arrayMap(s -> if(empty(s), NULL, {Lo} + ({Rank} - floor({Rank})) * ({Hi} - {Lo})), "
             + $"[arraySort(groupArray({Num.Replace("tql0", "tql1", StringComparison.Ordinal)}))])[1] AS a0 "
-            + "FROM events GROUP BY g0 ORDER BY g0 ASC, a0 DESC NULLS LAST LIMIT {limit:UInt32}",
+            + "FROM events GROUP BY g0 ORDER BY g0 ASC, arrayFilter(v -> isFinite(v), [toNullable(toFloat64(a0))])[1] DESC NULLS LAST LIMIT {limit:UInt32}",
             statement.Sql);
         Assert.Equal([300_000L, "[\"Elapsed\"]", 0.95], statement.Parameters.Select(p => p.Value));
     }
