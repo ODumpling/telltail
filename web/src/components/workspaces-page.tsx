@@ -9,6 +9,7 @@ import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  ApiError,
   authStateQuery,
   createWorkspace,
   dashboardsQuery,
@@ -48,6 +49,7 @@ export function WorkspacesPage() {
   const remove = useMutation({ mutationFn: deleteWorkspace, onSettled: invalidate })
   const makeDefault = useMutation({ mutationFn: setDefaultWorkspace, onSettled: invalidate })
   const signedIn = !!auth?.enabled
+  const queriesHeading = useId()
 
   return (
     <div className="flex flex-col gap-4 p-6">
@@ -123,7 +125,11 @@ export function WorkspacesPage() {
                           variant="ghost"
                           size="sm"
                           disabled={makeDefault.isPending}
-                          onClick={() => makeDefault.mutate(workspace.isDefault ? null : workspace.id)}
+                          onClick={() => {
+                            makeDefault.mutate(workspace.isDefault ? null : workspace.id)
+                            // A browser that switched away goes back to the new default.
+                            if (!workspace.isDefault) choose(workspace.id)
+                          }}
                         >
                           {workspace.isDefault ? 'Clear default' : 'Make default'}
                         </Button>
@@ -162,8 +168,8 @@ export function WorkspacesPage() {
         </p>
       )}
       {current && current.queries.length > 0 && (
-        <section aria-labelledby="workspace-queries" className="flex flex-col gap-1">
-          <h2 id="workspace-queries" className="text-sm font-medium">
+        <section aria-labelledby={queriesHeading} className="flex flex-col gap-1">
+          <h2 id={queriesHeading} className="text-sm font-medium">
             Saved queries in {current.title}
           </h2>
           <ul className="flex flex-col gap-1">
@@ -198,18 +204,23 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
   const [signalIds, setSignalIds] = useState(initial?.signalIds ?? [])
   const [dashboardIds, setDashboardIds] = useState(initial?.dashboardIds ?? [])
   const [queries, setQueries] = useState<SavedQuery[]>(initial?.queries ?? [])
+  // The version this edit started from: a save over a newer one is refused (409), not applied.
+  const [version] = useState(initial?.version)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const save = useMutation({
     mutationFn: () => {
       const input = { title: title.trim(), signalIds, dashboardIds, queries: queries.map((q) => ({ ...q, title: q.title.trim(), query: q.query.trim() })) }
-      return initial ? updateWorkspace(initial.id, input) : createWorkspace({ ...input, ...(auth?.enabled && { shared }) })
+      return initial ? updateWorkspace(initial.id, { ...input, version }) : createWorkspace({ ...input, ...(auth?.enabled && { shared }) })
     },
     onSuccess: (workspace) => {
       void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
       if (!initial) choose(workspace.id)
       onDone()
     },
-    onError: (e) => setErrors(errorsFrom(e, 'Couldn’t save the workspace. Try again.')),
+    onError: (e) => {
+      setErrors(errorsFrom(e, 'Couldn’t save the workspace. Try again.'))
+      if (e instanceof ApiError && e.status === 409) void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
+    },
   })
   const toggle = (ids: number[], value: number) => (ids.includes(value) ? ids.filter((i) => i !== value) : [...ids, value])
   const setQuery = (index: number, change: Partial<SavedQuery>) => setQueries(queries.map((q, i) => (i === index ? { ...q, ...change } : q)))
@@ -276,11 +287,13 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
                 value={query.title}
                 onChange={(e) => setQuery(i, { title: e.target.value })}
                 aria-invalid={!!errors[`queries[${i}].title`]}
+                aria-describedby={errors[`queries[${i}].title`] ? `${id}-q${i}-title` : undefined}
               />
               <select
                 aria-label="Kind"
                 className="h-9 rounded-md border bg-background px-2 text-sm"
                 value={query.kind}
+                aria-describedby={errors[`queries[${i}].kind`] ? `${id}-q${i}-kind` : undefined}
                 onChange={(e) => setQuery(i, { kind: e.target.value as SavedQueryKind })}
               >
                 {kinds.map((k) => (
@@ -300,9 +313,10 @@ function WorkspaceForm({ initial, onDone }: { initial?: Workspace; onDone: () =>
               spellCheck={false}
               className="font-mono text-xs md:text-xs"
               aria-invalid={!!errors[`queries[${i}].query`]}
+              aria-describedby={errors[`queries[${i}].query`] ? `${id}-q${i}-query` : undefined}
             />
             {['title', 'kind', 'query'].map((field) => (
-              <FieldError key={field} message={errors[`queries[${i}].${field}`]} />
+              <FieldError key={field} id={`${id}-q${i}-${field}`} message={errors[`queries[${i}].${field}`]} />
             ))}
           </div>
         ))}

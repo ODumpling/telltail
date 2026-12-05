@@ -1,4 +1,3 @@
-using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
 using TellTail.Data.QueryHistory;
@@ -9,17 +8,30 @@ namespace TellTail.Server;
 
 /// <summary>A workspace as submitted for create or update. Omitted lists are empty.</summary>
 /// <param name="Shared">Shared (seen by everyone, managed by Editors) or personal (the caller's own). Create only: false by default.</param>
-public sealed record WorkspaceInput(string? Title, bool? Shared, int[]? SignalIds, int[]? DashboardIds, SavedQueryInput[]? Queries);
+/// <param name="Version">On update, the version the edit started from: a save over a newer one is refused (409). Null skips the check.</param>
+public sealed record WorkspaceInput(
+    string? Title, bool? Shared, int[]? SignalIds, int[]? DashboardIds, SavedQueryInput[]? Queries, int? Version = null);
+
+/// <summary>Items to add to a workspace, keeping what it holds (ids it has already are skipped).</summary>
+public sealed record WorkspaceAdditions(int[]? SignalIds, int[]? DashboardIds, SavedQueryInput[]? Queries);
 
 /// <param name="Kind"><c>events</c>, <c>aggregates</c> or <c>traces</c>.</param>
-public sealed record SavedQueryInput(string? Title, string? Kind, string? Query);
+/// <param name="SignalIds">Signals selected with it (events and aggregates only).</param>
+public sealed record SavedQueryInput(string? Title, string? Kind, string? Query, int[]? SignalIds = null);
 
 /// <summary>A workspace with the ids of its signals and dashboards (as read, without the signals themselves).</summary>
 public sealed record WorkspaceView(Workspace Workspace, int[] SignalIds, int[] DashboardIds);
 
 /// <summary>
+/// The outcome of a change: the workspace before and after, or field errors, or <see cref="Conflict"/> (changed
+/// meanwhile); all null and false if it doesn't exist.
+/// </summary>
+public sealed record WorkspaceChange(WorkspaceView? Before, WorkspaceView? After, Dictionary<string, string[]>? Errors, bool Conflict);
+
+/// <summary>
 /// Validates and stores workspaces and each user's default one. <paramref name="db"/> is the request's context, so
-/// callers can wrap a change and its audit entry in one transaction.
+/// callers can wrap a change and its audit entry in one transaction. Signal and dashboard ids that no longer exist
+/// (deleted after the caller read them) are left out rather than refused.
 /// </summary>
 public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
 {
@@ -41,79 +53,122 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
             ? null
             : await db.WorkspaceDefaults.AsNoTracking().Where(d => d.UserId == userId).Select(d => (int?)d.WorkspaceId).SingleOrDefaultAsync(cancellationToken);
 
-    /// <summary>Sets (or with null clears) the workspace <paramref name="userId"/> starts in; it must be one they see.</summary>
-    public async Task SetDefaultAsync(string userId, int? workspaceId, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Sets (or with null clears) the workspace <paramref name="userId"/> starts in; the caller has checked they see
+    /// it. False if it was deleted meanwhile.
+    /// </summary>
+    public async Task<bool> SetDefaultAsync(string userId, int? workspaceId, CancellationToken cancellationToken = default)
     {
-        var current = await db.WorkspaceDefaults.SingleOrDefaultAsync(d => d.UserId == userId, cancellationToken);
+        await db.WorkspaceDefaults.Where(d => d.UserId == userId).ExecuteDeleteAsync(cancellationToken);
         if (workspaceId is not { } id)
         {
-            if (current is not null)
-            {
-                db.WorkspaceDefaults.Remove(current);
-            }
+            return true;
         }
-        else if (current is null)
+
+        // Two requests at once: the second replaces the first's row. A workspace deleted meanwhile: a foreign key error.
+        try
         {
             db.WorkspaceDefaults.Add(new WorkspaceDefault { UserId = userId, WorkspaceId = id });
+            await db.SaveChangesAsync(cancellationToken);
+            return true;
         }
-        else
+        catch (DbUpdateException)
         {
-            current.WorkspaceId = id;
-        }
+            db.ChangeTracker.Clear();
+            if (!await db.Workspaces.AnyAsync(w => w.Id == id, cancellationToken))
+            {
+                return false;
+            }
 
-        await db.SaveChangesAsync(cancellationToken);
+            await db.WorkspaceDefaults.Where(d => d.UserId == userId).ExecuteUpdateAsync(s => s.SetProperty(d => d.WorkspaceId, id), cancellationToken);
+            return true;
+        }
     }
 
-    /// <summary>The new workspace (owned by <paramref name="ownerId"/>; null = shared), or the field errors.</summary>
-    public async Task<(WorkspaceView? Workspace, Dictionary<string, string[]>? Errors)> CreateAsync(
-        WorkspaceInput input, string? ownerId, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// The new workspace (owned by <paramref name="ownerId"/>; null = shared), or the field errors (<c>""</c>: the
+    /// owner, or everyone, has the most workspaces kept).
+    /// </summary>
+    public async Task<WorkspaceChange> CreateAsync(WorkspaceInput input, string? ownerId, CancellationToken cancellationToken = default)
     {
+        var count = await db.Workspaces.CountAsync(w => w.OwnerId == ownerId, cancellationToken);
+        if (count >= (ownerId is null ? Workspace.MaxShared : Workspace.MaxPersonal))
+        {
+            return new(null, null, new()
+            {
+                [""] = [ownerId is null
+                    ? $"There are {Workspace.MaxShared} shared workspaces, the most kept; delete one first."
+                    : $"You have {Workspace.MaxPersonal} personal workspaces, the most one user keeps; delete one first."],
+            }, false);
+        }
+
         var now = time.GetUtcNow();
-        var workspace = new Workspace { Title = "", OwnerId = ownerId, CreatedAt = now };
+        var workspace = new Workspace { Title = "", OwnerId = ownerId, CreatedAt = now, Version = 1 };
         if (await ApplyAsync(input, workspace, cancellationToken) is { } errors)
         {
-            return (null, errors);
+            return new(null, null, errors, false);
         }
 
         workspace.UpdatedAt = now;
         db.Workspaces.Add(workspace);
-        await db.SaveChangesAsync(cancellationToken);
-        return (View(workspace), null);
+        return await SaveAsync(null, workspace, cancellationToken);
     }
 
     /// <summary>
-    /// The workspace before and after the update, or the field errors. Its owner never changes; the caller has checked
-    /// it may edit <paramref name="id"/>. All null if it no longer exists.
+    /// Replaces the title and lists (its owner never changes); the caller has checked it may edit <paramref name="id"/>.
     /// </summary>
-    public async Task<(WorkspaceView? Before, WorkspaceView? Workspace, Dictionary<string, string[]>? Errors)> UpdateAsync(
-        int id, WorkspaceInput input, CancellationToken cancellationToken = default)
+    public async Task<WorkspaceChange> UpdateAsync(int id, WorkspaceInput input, CancellationToken cancellationToken = default)
     {
-        var workspace = await db.Workspaces.Include(w => w.Signals).Include(w => w.Dashboards).SingleOrDefaultAsync(w => w.Id == id, cancellationToken);
-        if (workspace is null)
+        if (await LoadAsync(id, cancellationToken) is not { } workspace)
         {
-            return (null, null, null);
+            return new(null, null, null, false);
         }
 
-        var before = View(workspace) with
+        if (input.Version is { } version && version != workspace.Version)
         {
-            Workspace = new Workspace
-            {
-                Id = workspace.Id,
-                Title = workspace.Title,
-                OwnerId = workspace.OwnerId,
-                Queries = [.. workspace.Queries.Select(q => new SavedQuery { Title = q.Title, Kind = q.Kind, Query = q.Query })],
-                CreatedAt = workspace.CreatedAt,
-                UpdatedAt = workspace.UpdatedAt,
-            },
-        };
+            return new(null, null, null, true);
+        }
+
+        var before = Snapshot(workspace);
         if (await ApplyAsync(input, workspace, cancellationToken) is { } errors)
         {
-            return (null, null, errors);
+            return new(null, null, errors, false);
         }
 
-        workspace.UpdatedAt = time.GetUtcNow();
-        await db.SaveChangesAsync(cancellationToken);
-        return (before, View(workspace), null);
+        return await SaveAsync(before, workspace, cancellationToken);
+    }
+
+    /// <summary>
+    /// Adds signals, dashboards and saved queries to what the workspace holds, read and saved here, so nothing anyone
+    /// else changed meanwhile is lost (a concurrent change makes it try again).
+    /// </summary>
+    public async Task<WorkspaceChange> AddAsync(int id, WorkspaceAdditions additions, CancellationToken cancellationToken = default)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            if (await LoadAsync(id, cancellationToken) is not { } workspace)
+            {
+                return new(null, null, null, false);
+            }
+
+            var before = Snapshot(workspace);
+            var input = new WorkspaceInput(
+                workspace.Title,
+                null,
+                [.. workspace.Signals.Select(s => s.Id), .. additions.SignalIds ?? []],
+                [.. workspace.Dashboards.Select(d => d.Id), .. additions.DashboardIds ?? []],
+                [.. workspace.Queries.Select(q => new SavedQueryInput(q.Title, KindName(q.Kind), q.Query, [.. q.SignalIds])), .. additions.Queries ?? []]);
+            if (await ApplyAsync(input, workspace, cancellationToken, firstNewQuery: workspace.Queries.Count) is { } errors)
+            {
+                return new(null, null, errors, false);
+            }
+
+            var change = await SaveAsync(before, workspace, cancellationToken);
+            if (!change.Conflict || attempt == 2)
+            {
+                return change;
+            }
+        }
     }
 
     /// <summary>False if it doesn't exist. Its links and any defaults pointing at it go with it.</summary>
@@ -133,15 +188,63 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
 
     private static IQueryable<WorkspaceView> Project(IQueryable<Workspace> workspaces) =>
         workspaces.Select(w => new WorkspaceView(
-                w,
-                w.Signals.OrderBy(s => s.Id).Select(s => s.Id).ToArray(),
-                w.Dashboards.OrderBy(d => d.Id).Select(d => d.Id).ToArray()));
+            w,
+            w.Signals.OrderBy(s => s.Id).Select(s => s.Id).ToArray(),
+            w.Dashboards.OrderBy(d => d.Id).Select(d => d.Id).ToArray()));
+
+    private Task<Workspace?> LoadAsync(int id, CancellationToken cancellationToken) =>
+        db.Workspaces.Include(w => w.Signals).Include(w => w.Dashboards).SingleOrDefaultAsync(w => w.Id == id, cancellationToken);
 
     private static WorkspaceView View(Workspace workspace) =>
         new(workspace, [.. workspace.Signals.Select(s => s.Id).Order()], [.. workspace.Dashboards.Select(d => d.Id).Order()]);
 
-    /// <summary>Copies valid input onto <paramref name="workspace"/>; returns the errors instead if any field is invalid.</summary>
-    private async Task<Dictionary<string, string[]>?> ApplyAsync(WorkspaceInput input, Workspace workspace, CancellationToken cancellationToken)
+    /// <summary>A copy of the workspace as read, for the audit entry (the change replaces its lists).</summary>
+    private static WorkspaceView Snapshot(Workspace workspace) => View(workspace) with
+    {
+        Workspace = new Workspace
+        {
+            Id = workspace.Id,
+            Title = workspace.Title,
+            OwnerId = workspace.OwnerId,
+            Queries = [.. workspace.Queries.Select(q => new SavedQuery { Title = q.Title, Kind = q.Kind, Query = q.Query, SignalIds = [.. q.SignalIds] })],
+            CreatedAt = workspace.CreatedAt,
+            UpdatedAt = workspace.UpdatedAt,
+            Version = workspace.Version,
+        },
+    };
+
+    /// <summary>
+    /// Saves where the version is still the one read (an update) and every linked signal and dashboard still exists;
+    /// otherwise a conflict.
+    /// </summary>
+    private async Task<WorkspaceChange> SaveAsync(WorkspaceView? before, Workspace workspace, CancellationToken cancellationToken)
+    {
+        if (before is not null)
+        {
+            workspace.UpdatedAt = time.GetUtcNow();
+            workspace.Version++;
+        }
+
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // A concurrent save (version, or the same link added twice), or a signal or dashboard deleted meanwhile.
+            db.ChangeTracker.Clear();
+            return new(null, null, null, true);
+        }
+
+        return new(before, View(workspace), null, false);
+    }
+
+    /// <summary>
+    /// Copies valid input onto <paramref name="workspace"/>; returns the errors instead if any field is invalid. Saved
+    /// queries from <paramref name="firstNewQuery"/> on are checked (earlier ones were checked when saved).
+    /// </summary>
+    private async Task<Dictionary<string, string[]>?> ApplyAsync(
+        WorkspaceInput input, Workspace workspace, CancellationToken cancellationToken, int firstNewQuery = 0)
     {
         var errors = new Dictionary<string, string[]>();
 
@@ -159,10 +262,6 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
         {
             errors["signalIds"] = [$"Choose at most {Workspace.MaxItems} signals."];
         }
-        else if (Missing(signalIds, signals.Select(s => s.Id)) is { } missing)
-        {
-            errors["signalIds"] = [$"No signal has the id {missing}; it may have been deleted."];
-        }
 
         var dashboardIds = (input.DashboardIds ?? []).Distinct().ToArray();
         var dashboards = dashboardIds.Length > Workspace.MaxItems
@@ -171,10 +270,6 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
         if (dashboards is null)
         {
             errors["dashboardIds"] = [$"Choose at most {Workspace.MaxItems} dashboards."];
-        }
-        else if (Missing(dashboardIds, dashboards.Select(d => d.Id)) is { } missing)
-        {
-            errors["dashboardIds"] = [$"No dashboard has the id {missing}; it may have been deleted."];
         }
 
         var queries = new List<SavedQuery>();
@@ -187,7 +282,7 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
         {
             for (var i = 0; i < inputs.Length; i++)
             {
-                if (ValidateQuery(inputs[i], $"queries[{i}]", errors) is { } query)
+                if (ValidateQuery(inputs[i], $"queries[{i}]", errors, check: i >= firstNewQuery) is { } query)
                 {
                     queries.Add(query);
                 }
@@ -206,13 +301,7 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
         return null;
     }
 
-    private static string? Missing(int[] wanted, IEnumerable<int> found)
-    {
-        var have = found.ToHashSet();
-        return wanted.Where(id => !have.Contains(id)).Order().Select(id => (int?)id).FirstOrDefault()?.ToString(CultureInfo.InvariantCulture);
-    }
-
-    private static SavedQuery? ValidateQuery(SavedQueryInput? input, string key, Dictionary<string, string[]> errors)
+    private static SavedQuery? ValidateQuery(SavedQueryInput? input, string key, Dictionary<string, string[]> errors, bool check)
     {
         var before = errors.Count;
         var title = input?.Title?.Trim() ?? "";
@@ -242,7 +331,7 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
         {
             errors[$"{key}.query"] = [$"Use at most {QueryHistoryEntry.MaxQueryLength} characters."];
         }
-        else if (kind is { } k)
+        else if (check && kind is { } k)
         {
             try
             {
@@ -259,6 +348,19 @@ public sealed class WorkspaceService(MetadataDbContext db, TimeProvider time)
             }
         }
 
-        return errors.Count > before ? null : new SavedQuery { Title = title, Kind = kind!.Value, Query = text };
+        // Signals narrow event searches only; ids are kept as given (unknown ones are ignored when it runs, like ?signals=).
+        var signalIds = (input?.SignalIds ?? []).Where(id => id > 0).Distinct().Order().ToList();
+        if (signalIds.Count > SignalService.MaxSelected)
+        {
+            errors[$"{key}.signalIds"] = [SignalService.InvalidIdsMessage];
+        }
+        else if (signalIds.Count > 0 && kind == QueryKind.Traces)
+        {
+            errors[$"{key}.signalIds"] = ["Signals narrow event searches; a traces query takes none."];
+        }
+
+        return errors.Count > before
+            ? null
+            : new SavedQuery { Title = title, Kind = kind!.Value, Query = text, SignalIds = signalIds };
     }
 }

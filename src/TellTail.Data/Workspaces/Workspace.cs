@@ -19,6 +19,12 @@ public sealed class Workspace
 
     public const int MaxQueries = 100;
 
+    /// <summary>Most personal workspaces one user keeps.</summary>
+    public const int MaxPersonal = 50;
+
+    /// <summary>Most shared workspaces.</summary>
+    public const int MaxShared = 500;
+
     public int Id { get; set; }
 
     public required string Title { get; set; }
@@ -36,6 +42,12 @@ public sealed class Workspace
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
+
+    /// <summary>
+    /// Goes up by one on every change (a concurrency token): an edit based on an older version is refused, so two
+    /// people can't silently overwrite each other.
+    /// </summary>
+    public int Version { get; set; }
 }
 
 /// <summary>A titled TQL query kept in a workspace, run from the Events (events and aggregates) or Traces page.</summary>
@@ -49,6 +61,9 @@ public sealed class SavedQuery
 
     /// <summary>Up to <see cref="QueryHistoryEntry.MaxQueryLength"/> characters, valid TQL of <see cref="Kind"/> when saved.</summary>
     public required string Query { get; set; }
+
+    /// <summary>Signals selected when it was saved (events and aggregates); ids deleted since are ignored when it runs.</summary>
+    public List<int> SignalIds { get; set; } = [];
 }
 
 /// <summary>The workspace a user starts in (a shared one, or one of their own). Deleting either deletes the row.</summary>

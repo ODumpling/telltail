@@ -1078,16 +1078,28 @@ export const noSignals: SelectedSignals = { ids: [], key: '' }
 /** What a saved query runs as: an event filter or a `select` query (Events page), or a span filter (Traces page). */
 export type SavedQueryKind = 'events' | 'aggregates' | 'traces'
 
-export type SavedQuery = { title: string; kind: SavedQueryKind; query: string }
+/** `signalIds`: signals selected with it (events and aggregates), selected again when it runs. */
+export type SavedQuery = { title: string; kind: SavedQueryKind; query: string; signalIds?: number[] }
 
-/** `shared` is fixed once created (true while sign-in is off); an update may leave it out. */
-export type WorkspaceInput = { title: string; shared?: boolean; signalIds: number[]; dashboardIds: number[]; queries: SavedQuery[] }
+/**
+ * `shared` is fixed once created (true while sign-in is off); an update may leave it out. `version` (update only) is
+ * the one the edit started from: a newer save refuses it (409).
+ */
+export type WorkspaceInput = {
+  title: string
+  shared?: boolean
+  signalIds: number[]
+  dashboardIds: number[]
+  queries: SavedQuery[]
+  version?: number
+}
 
 /**
  * A selection of signals, dashboards and saved queries. Shared ones are everyone's (Editors manage them); personal
  * ones are the caller's own. `isDefault`: the caller starts in it.
  */
-export type Workspace = Required<WorkspaceInput> & {
+export type Workspace = Required<Omit<WorkspaceInput, 'queries'>> & {
+  queries: Required<SavedQuery>[]
   id: number
   canEdit: boolean
   isDefault: boolean
@@ -1098,6 +1110,7 @@ export type Workspace = Required<WorkspaceInput> & {
 /** Server limits (`Workspace.MaxItems` / `MaxQueries`). */
 export const maxWorkspaceItems = 500
 export const maxSavedQueries = 100
+export const maxSavedQueryTitle = 200
 
 export const workspacesQuery = queryOptions({
   queryKey: ['workspaces'],
@@ -1108,7 +1121,15 @@ export async function createWorkspace(workspace: WorkspaceInput): Promise<Worksp
   return (await (await send('POST', '/api/workspaces', workspace)).json()) as Workspace
 }
 
-/** Replaces the title and lists. */
+/** Adds items to what the workspace holds, without replacing anything (so nobody's change is lost). */
+export async function addToWorkspace(
+  id: number,
+  items: { signalIds?: number[]; dashboardIds?: number[]; queries?: SavedQuery[] },
+): Promise<Workspace> {
+  return (await (await send('POST', `/api/workspaces/${id}/items`, items)).json()) as Workspace
+}
+
+/** Replaces the title and lists; fails with 409 (`ApiError.status`) if it was changed since `version`. */
 export async function updateWorkspace(id: number, workspace: WorkspaceInput): Promise<Workspace> {
   return (await (await send('PUT', `/api/workspaces/${id}`, workspace)).json()) as Workspace
 }

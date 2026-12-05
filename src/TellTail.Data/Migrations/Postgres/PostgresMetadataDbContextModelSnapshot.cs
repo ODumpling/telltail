@@ -783,6 +783,10 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
                     b.HasKey("Id");
 
                     b.HasIndex("OwnerId");
@@ -973,6 +977,9 @@ namespace TellTail.Data.Migrations.Postgres
                                 .IsRequired();
 
                             b1.Property<string>("Query")
+                                .IsRequired();
+
+                            b1.PrimitiveCollection<string>("SignalIds")
                                 .IsRequired();
 
                             b1.Property<string>("Title")

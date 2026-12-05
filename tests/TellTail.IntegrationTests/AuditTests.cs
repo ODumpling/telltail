@@ -134,6 +134,7 @@ public sealed class AuditTests : IAsyncDisposable
                 $"/api/workspaces/{workspaceId}",
                 new { title = "Team", signalIds = new[] { signalId }, queries = new[] { new { title = "q", kind = "events", query = "'secret-ish saved'" } } },
                 Ct)),
+            ("AddToWorkspace", AuditActions.WorkspaceUpdate, () => admin.PostAsJsonAsync($"/api/workspaces/{workspaceId}/items", new { signalIds = new[] { signalId } }, Ct)),
             ("SetDefaultWorkspace", AuditActions.WorkspaceSetDefault, () => admin.PutAsJsonAsync("/api/workspaces/default", new { workspaceId }, Ct)),
             ("DeleteWorkspace", AuditActions.WorkspaceDelete, () => admin.DeleteAsync($"/api/workspaces/{workspaceId}", Ct)),
             ("DeleteSignal", AuditActions.SignalDelete, () => admin.DeleteAsync($"/api/signals/{signalId}", Ct)),

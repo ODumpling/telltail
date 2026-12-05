@@ -7,20 +7,20 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  addToWorkspace,
   authStateQuery,
   createSignal,
   deleteSignal,
   errorsFrom,
   signalsQuery,
   updateSignal,
-  updateWorkspace,
   workspacesQuery,
   type Signal,
   type Workspace,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { maxSelectedSignals } from '@/lib/signals'
-import { savedQueryLink, useWorkspace, workspaceInput } from '@/lib/workspaces'
+import { savedQueryLink, useWorkspace } from '@/lib/workspaces'
 
 /**
  * Saved, shared filters beside the Events list. Checking several narrows the list to events matching all of them (and
@@ -52,8 +52,13 @@ export function SignalsSidebar({
   const queryClient = useQueryClient()
   const remove = useMutation({
     mutationFn: (id: number) => deleteSignal(id),
-    onSettled: () => void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: signalsQuery.queryKey })
+      // Workspaces drop a deleted signal.
+      void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
+    },
   })
+  const savedQueriesHeading = useId()
 
   return (
     <aside aria-labelledby="signals-heading" className={`flex w-56 shrink-0 flex-col gap-2 overflow-y-auto ${className ?? ''}`}>
@@ -127,8 +132,8 @@ export function SignalsSidebar({
         </p>
       )}
       {workspace && workspace.queries.length > 0 && (
-        <section aria-labelledby="saved-queries-heading" className="mt-2 flex flex-col gap-1">
-          <h2 id="saved-queries-heading" className="text-sm font-medium">
+        <section aria-labelledby={savedQueriesHeading} className="mt-2 flex flex-col gap-1">
+          <h2 id={savedQueriesHeading} className="text-sm font-medium">
             Saved queries
           </h2>
           <ul className="flex flex-col gap-0.5">
@@ -215,7 +220,7 @@ function SignalForm({
       const signal = await createSignal(input)
       if (workspace?.canEdit) {
         // Best effort: the signal exists either way.
-        await updateWorkspace(workspace.id, { ...workspaceInput(workspace), signalIds: [...workspace.signalIds, signal.id] }).catch(() => undefined)
+        await addToWorkspace(workspace.id, { signalIds: [signal.id] }).catch(() => undefined)
         void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
       }
       return signal

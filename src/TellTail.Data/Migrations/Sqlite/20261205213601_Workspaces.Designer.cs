@@ -11,7 +11,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261205210859_Workspaces")]
+    [Migration("20261205213601_Workspaces")]
     partial class Workspaces
     {
         /// <inheritdoc />
@@ -757,6 +757,10 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
                     b.HasKey("Id");
 
                     b.HasIndex("OwnerId");
@@ -947,6 +951,9 @@ namespace TellTail.Data.Migrations.Sqlite
                                 .IsRequired();
 
                             b1.Property<string>("Query")
+                                .IsRequired();
+
+                            b1.PrimitiveCollection<string>("SignalIds")
                                 .IsRequired();
 
                             b1.Property<string>("Title")

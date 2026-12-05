@@ -754,6 +754,10 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
                     b.HasKey("Id");
 
                     b.HasIndex("OwnerId");
@@ -944,6 +948,9 @@ namespace TellTail.Data.Migrations.Sqlite
                                 .IsRequired();
 
                             b1.Property<string>("Query")
+                                .IsRequired();
+
+                            b1.PrimitiveCollection<string>("SignalIds")
                                 .IsRequired();
 
                             b1.Property<string>("Title")

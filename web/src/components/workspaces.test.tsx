@@ -2,8 +2,8 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
-import type { Role, Signal, Workspace } from '@/lib/api'
-import { resetWorkspaceChoices, resolveWorkspace } from '@/lib/workspaces'
+import type { Role, SavedQuery, Signal, Workspace } from '@/lib/api'
+import { resetWorkspaceChoices, resolveWorkspace, savedQueryLink } from '@/lib/workspaces'
 
 const stamp = '2026-12-03T10:00:00Z'
 
@@ -20,6 +20,7 @@ const workspace = (id: number, title: string, rest: Partial<Workspace> = {}): Wo
   queries: [],
   createdAt: stamp,
   updatedAt: stamp,
+  version: 1,
   ...rest,
 })
 
@@ -34,40 +35,62 @@ const dashboard = (id: number, title: string) => ({
   version: 1,
 })
 
+type Additions = { signalIds?: number[]; dashboardIds?: number[]; queries?: SavedQuery[] }
+
 function stubApi({ role = 'Editor', workspaces = [] as Workspace[] }: { role?: Role; workspaces?: Workspace[] } = {}) {
   let list = workspaces
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input)
     const method = init?.method ?? 'GET'
+    const body = () => JSON.parse(String(init!.body)) as unknown
     if (url === '/api/auth/state') return signedInAs(role)
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
     if (url.startsWith('/api/events')) return Response.json({ events: [] })
     if (url.startsWith('/api/query-history')) return Response.json([])
+    if (url === '/api/signals' && method === 'POST') return Response.json(signal(4, 'New'), { status: 201 })
     if (url === '/api/signals') return Response.json([signal(1, 'Errors'), signal(2, 'Api'), signal(3, 'Web')])
     if (url === '/api/dashboards') return Response.json([dashboard(5, 'Ops'), dashboard(6, 'Payments')])
     if (url === '/api/workspaces' && method === 'GET') return Response.json(list)
     if (url === '/api/workspaces' && method === 'POST') {
-      const created = workspace(50, '', { ...(JSON.parse(String(init!.body)) as Partial<Workspace>) })
+      const created = workspace(50, '', body() as Partial<Workspace>)
       list = [...list, created]
       return Response.json(created, { status: 201 })
     }
     if (url === '/api/workspaces/default') {
-      const { workspaceId } = JSON.parse(String(init!.body)) as { workspaceId: number | null }
+      const { workspaceId } = body() as { workspaceId: number | null }
       list = list.map((w) => ({ ...w, isDefault: w.id === workspaceId }))
       return new Response(null, { status: 204 })
     }
-    const match = /^\/api\/workspaces\/(\d+)$/.exec(url)
-    if (match && method === 'PUT') {
-      list = list.map((w) => (w.id === Number(match[1]) ? { ...w, ...(JSON.parse(String(init!.body)) as Partial<Workspace>) } : w))
-      return Response.json(list.find((w) => w.id === Number(match[1])))
-    }
-    return new Response(null, { status: 404 })
+    const [, id, items] = url.match(/^\/api\/workspaces\/(\d+)(\/items)?$/) ?? []
+    const current = list.find((w) => w.id === Number(id))
+    if (!current) return new Response(null, { status: 404 })
+    let changed: Workspace
+    if (items && method === 'POST') {
+      const add = body() as Additions
+      changed = {
+        ...current,
+        signalIds: [...current.signalIds, ...(add.signalIds ?? [])],
+        dashboardIds: [...current.dashboardIds, ...(add.dashboardIds ?? [])],
+        queries: [...current.queries, ...(add.queries ?? []).map((q) => ({ ...q, signalIds: q.signalIds ?? [] }))],
+      }
+    } else if (!items && method === 'PUT') {
+      const change = body() as Workspace
+      if (change.version !== current.version) return Response.json({ title: 'This workspace changed since this edit started.' }, { status: 409 })
+      changed = { ...current, ...change }
+    } else return new Response(null, { status: 404 })
+    changed = { ...changed, version: current.version + 1 }
+    list = list.map((w) => (w === current ? changed : w))
+    return Response.json(changed)
   })
   vi.stubGlobal('fetch', fetchMock)
-  return fetchMock
+  return {
+    fetchMock,
+    /** Someone else's edit, made after the page loaded. */
+    changeElsewhere: (id: number) => (list = list.map((w) => (w.id === id ? { ...w, title: `${w.title} (renamed)`, version: w.version + 1 } : w))),
+  }
 }
 
-const bodyOf = (fetchMock: ReturnType<typeof stubApi>, method: string, url: string) =>
+const bodyOf = ({ fetchMock }: ReturnType<typeof stubApi>, method: string, url: string) =>
   JSON.parse(String(fetchMock.mock.calls.find(([input, init]) => String(input) === url && init?.method === method)![1]!.body)) as unknown
 
 afterEach(() => {
@@ -90,11 +113,26 @@ describe('resolveWorkspace', () => {
   })
 })
 
+describe('savedQueryLink', () => {
+  it('opens event queries with their signals selected, and span filters on Traces', () => {
+    expect(savedQueryLink({ title: 'Api errors', kind: 'events', query: "@Level = 'Error'", signalIds: [2, 1] })).toEqual({
+      to: '/events',
+      search: { filter: "@Level = 'Error'", signals: '1,2' },
+    })
+    expect(savedQueryLink({ title: 'Slow', kind: 'traces', query: '@Duration > 500' })).toEqual({ to: '/traces', search: { filter: '@Duration > 500' } })
+  })
+})
+
 describe('Workspaces', () => {
   it('starts in the default workspace and narrows the signals and dashboards to it', async () => {
     stubApi({
       workspaces: [
-        workspace(10, 'Team', { signalIds: [2], dashboardIds: [6], isDefault: true, queries: [{ title: 'Slow spans', kind: 'traces', query: '@Duration > 500' }] }),
+        workspace(10, 'Team', {
+          signalIds: [2],
+          dashboardIds: [6],
+          isDefault: true,
+          queries: [{ title: 'Slow spans', kind: 'traces', query: '@Duration > 500', signalIds: [] }],
+        }),
         workspace(11, 'Mine', { shared: false }),
       ],
     })
@@ -117,7 +155,7 @@ describe('Workspaces', () => {
     expect(await screen.findByRole('link', { name: 'Payments' })).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Ops' })).not.toBeInTheDocument()
 
-    // All lists everything, and is remembered by this browser.
+    // All lists everything, and is remembered by this browser for this user.
     await user.selectOptions(screen.getByRole('combobox', { name: 'Workspace' }), 'All')
     expect(await screen.findByRole('link', { name: 'Ops' })).toBeInTheDocument()
     expect(window.localStorage.getItem('telltail.workspace:editor')).toBe('all')
@@ -132,23 +170,27 @@ describe('Workspaces', () => {
     expect(within(sidebar).getByRole('checkbox', { name: 'Api' })).not.toBeChecked()
   })
 
-  it('saves the applied query in the current workspace', async () => {
-    const fetchMock = stubApi({ workspaces: [workspace(10, 'Team', { isDefault: true, signalIds: [1] })] })
-    vi.spyOn(window, 'prompt').mockReturnValue(' By service ')
+  it('saves the applied query, with its selected signals, by adding it to the current workspace', async () => {
+    const api = stubApi({ workspaces: [workspace(10, 'Team', { isDefault: true, signalIds: [1] })] })
     const user = userEvent.setup()
-    renderApp('/events?filter=select%20count(*)%20group%20by%20%40Service')
+    renderApp("/events?filter=%40Level%20%3D%20'Error'&signals=1")
 
     await user.click(await screen.findByRole('button', { name: 'Save query' }))
+    const form = await screen.findByRole('form', { name: 'Save query' })
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+    expect(within(form).getByRole('alert')).toHaveTextContent('Enter a title.')
+    expect(within(form).getByText('The selected signal is saved with it.')).toBeInTheDocument()
+
+    await user.type(within(form).getByLabelText('Save in Team as'), ' Errors ')
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
 
     await waitFor(() =>
-      expect(bodyOf(fetchMock, 'PUT', '/api/workspaces/10')).toEqual({
-        title: 'Team',
-        signalIds: [1],
-        dashboardIds: [],
-        queries: [{ title: 'By service', kind: 'aggregates', query: 'select count(*) group by @Service' }],
+      expect(bodyOf(api, 'POST', '/api/workspaces/10/items')).toEqual({
+        queries: [{ title: 'Errors', kind: 'events', query: "@Level = 'Error'", signalIds: [1] }],
       }),
     )
     expect(await screen.findByRole('button', { name: 'Saved' })).toBeInTheDocument()
+    expect(screen.queryByRole('form', { name: 'Save query' })).not.toBeInTheDocument()
   })
 
   it('offers Save query only in a workspace the user may change', async () => {
@@ -159,8 +201,22 @@ describe('Workspaces', () => {
     expect(screen.queryByRole('button', { name: 'Save query' })).not.toBeInTheDocument()
   })
 
+  it('adds a new signal to the current workspace', async () => {
+    const api = stubApi({ workspaces: [workspace(10, 'Team', { isDefault: true, signalIds: [2] })] })
+    const user = userEvent.setup()
+    renderApp('/events')
+
+    const sidebar = await screen.findByRole('complementary', { name: 'Signals' })
+    await user.click(await within(sidebar).findByRole('button', { name: 'New signal' }))
+    await user.type(within(sidebar).getByLabelText('Title'), 'New')
+    await user.type(within(sidebar).getByLabelText('Filter'), 'Elapsed > 1')
+    await user.click(within(sidebar).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(bodyOf(api, 'POST', '/api/workspaces/10/items')).toEqual({ signalIds: [4] }))
+  })
+
   it('creates a workspace from chosen signals, dashboards and queries, then uses it', async () => {
-    const fetchMock = stubApi()
+    const api = stubApi()
     const user = userEvent.setup()
     renderApp('/workspaces')
 
@@ -176,7 +232,7 @@ describe('Workspaces', () => {
     await user.click(within(form).getByRole('button', { name: 'Save' }))
 
     await waitFor(() =>
-      expect(bodyOf(fetchMock, 'POST', '/api/workspaces')).toEqual({
+      expect(bodyOf(api, 'POST', '/api/workspaces')).toEqual({
         title: 'Payments',
         shared: true,
         signalIds: [2],
@@ -187,15 +243,34 @@ describe('Workspaces', () => {
     await waitFor(() => expect(screen.getByRole('combobox', { name: 'Workspace' })).toHaveValue('50'))
   })
 
-  it('makes a workspace the default', async () => {
-    const fetchMock = stubApi({ role: 'Viewer', workspaces: [workspace(10, 'Team', { canEdit: false })] })
+  it('refuses an edit over someone else’s newer change', async () => {
+    const api = stubApi({ workspaces: [workspace(10, 'Team')] })
     const user = userEvent.setup()
     renderApp('/workspaces')
 
-    await user.click(await screen.findByRole('button', { name: 'Make default' }))
+    await user.click(await screen.findByRole('button', { name: 'Edit' }))
+    const form = screen.getByRole('form', { name: 'Edit Team' })
+    api.changeElsewhere(10)
+    await user.clear(within(form).getByLabelText('Title'))
+    await user.type(within(form).getByLabelText('Title'), 'Platform')
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
 
-    expect(bodyOf(fetchMock, 'PUT', '/api/workspaces/default')).toEqual({ workspaceId: 10 })
-    expect(await screen.findByRole('button', { name: 'Clear default' })).toBeInTheDocument()
+    expect(await within(form).findByRole('alert')).toHaveTextContent('This workspace changed since this edit started.')
+    expect(bodyOf(api, 'PUT', '/api/workspaces/10')).toMatchObject({ title: 'Platform', version: 1 })
+  })
+
+  it('makes a workspace the default and uses it', async () => {
+    const api = stubApi({ role: 'Viewer', workspaces: [workspace(10, 'Team', { canEdit: false }), workspace(11, 'Other', { canEdit: false })] })
+    window.localStorage.setItem('telltail.workspace:viewer', '11')
+    const user = userEvent.setup()
+    renderApp('/workspaces')
+
+    const row = (await screen.findByRole('cell', { name: /^Team/ })).closest('tr')!
+    await user.click(within(row).getByRole('button', { name: 'Make default' }))
+
+    expect(bodyOf(api, 'PUT', '/api/workspaces/default')).toEqual({ workspaceId: 10 })
+    expect(await within(row).findByRole('button', { name: 'Clear default' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Workspace' })).toHaveValue('10')
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
   })
 })

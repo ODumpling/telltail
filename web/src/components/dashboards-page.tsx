@@ -6,10 +6,10 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { ApiError, authStateQuery, createDashboard, dashboardsQuery, updateWorkspace, workspacesQuery } from '@/lib/api'
+import { addToWorkspace, ApiError, authStateQuery, createDashboard, dashboardsQuery, workspacesQuery } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { describeTimeRange } from '@/lib/time-range'
-import { useWorkspace, workspaceInput } from '@/lib/workspaces'
+import { useWorkspace } from '@/lib/workspaces'
 
 /**
  * Every dashboard, or the current workspace's; Editors create new ones here (then add panels on the dashboard itself).
@@ -108,7 +108,7 @@ function NewDashboardForm({ onCancel }: { onCancel: () => void }) {
       const dashboard = await createDashboard({ title: title.trim(), timeRange: '24h', refreshInterval: null, panels: [] })
       if (workspace?.canEdit) {
         // Best effort: the dashboard exists either way.
-        await updateWorkspace(workspace.id, { ...workspaceInput(workspace), dashboardIds: [...workspace.dashboardIds, dashboard.id] }).catch(() => undefined)
+        await addToWorkspace(workspace.id, { dashboardIds: [dashboard.id] }).catch(() => undefined)
         void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
       }
       return dashboard

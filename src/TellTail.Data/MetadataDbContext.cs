@@ -150,6 +150,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         // personal workspace; deleting the user or the workspace deletes a default.
         var workspace = modelBuilder.Entity<Workspace>();
         workspace.Property(w => w.Title).HasMaxLength(Workspace.MaxTitleLength);
+        workspace.Property(w => w.Version).IsConcurrencyToken();
         workspace.HasIndex(w => w.OwnerId);
         workspace.HasOne<TellTailUser>().WithMany().HasForeignKey(w => w.OwnerId).OnDelete(DeleteBehavior.Cascade);
         workspace.HasMany(w => w.Signals).WithMany().UsingEntity(

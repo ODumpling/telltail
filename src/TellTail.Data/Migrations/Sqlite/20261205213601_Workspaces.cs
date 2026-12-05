@@ -21,6 +21,7 @@ namespace TellTail.Data.Migrations.Sqlite
                     OwnerId = table.Column<string>(type: "TEXT", nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
+                    Version = table.Column<int>(type: "INTEGER", nullable: false),
                     Queries = table.Column<string>(type: "TEXT", nullable: true)
                 },
                 constraints: table =>

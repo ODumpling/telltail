@@ -154,24 +154,92 @@ public sealed class WorkspaceTests : IAsyncDisposable
         var errors = await ErrorsAsync(await editor.PostAsJsonAsync("/api/workspaces", new
         {
             title = " ",
-            signalIds = new[] { 999 },
-            dashboardIds = new[] { 998 },
             queries = new object[]
             {
                 new { title = "", kind = "events", query = "Elapsed >" },
                 new { title = "agg", kind = "events", query = "select count(*)" },
                 new { title = "bad kind", kind = "metrics", query = "x = 1" },
                 new { title = "ok", kind = "aggregates", query = "select count(*)" },
+                new { title = "spans", kind = "traces", query = "@Duration > 5", signalIds = new[] { 1 } },
             },
         }, Ct));
 
         Assert.Equal(
-            ["dashboardIds", "queries[0].query", "queries[0].title", "queries[1].query", "queries[2].kind", "signalIds", "title"],
+            ["queries[0].query", "queries[0].title", "queries[1].query", "queries[2].kind", "queries[4].signalIds", "title"],
             errors.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
-        Assert.Equal("No signal has the id 999; it may have been deleted.", errors.GetProperty("signalIds")[0].GetString());
+
+        // Ids with no signal or dashboard (deleted after the caller read them) are left out; a query keeps its signals.
+        var errorsSignal = await SignalTests.CreateAsync(editor, "Errors", "@Level = 'Error'");
+        var created = await CreateAsync(editor, new
+        {
+            title = "t",
+            signalIds = new[] { 999, errorsSignal.Id },
+            dashboardIds = new[] { 998 },
+            queries = new[] { new { title = "slow", kind = "events", query = "Elapsed > 5", signalIds = new[] { errorsSignal.Id, 999 } } },
+        });
+        Assert.Equal([errorsSignal.Id], created.SignalIds);
+        Assert.Empty(created.DashboardIds);
+        Assert.Equal([errorsSignal.Id, 999], Assert.Single(created.Queries).SignalIds);
 
         var tooMany = await ErrorsAsync(await editor.PostAsJsonAsync("/api/workspaces", new { title = "t", signalIds = Enumerable.Range(1, 501) }, Ct));
         Assert.Equal("Choose at most 500 signals.", tooMany.GetProperty("signalIds")[0].GetString());
+    }
+
+    [Fact]
+    public async Task An_edit_over_a_newer_version_is_a_conflict_and_additions_keep_other_changes()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var other = _server.CreateAuthenticatedClient(Role.Admin, "other");
+        var errors = await SignalTests.CreateAsync(editor, "Errors", "@Level = 'Error'");
+        var api = await SignalTests.CreateAsync(editor, "api", "@Service = 'api'");
+        var team = await CreateAsync(editor, new { title = "Team", shared = true, signalIds = new[] { errors.Id } });
+        Assert.Equal(1, team.Version);
+
+        // Someone adds a query (an addition: their copy's lists don't matter).
+        var added = await other.PostAsJsonAsync(
+            $"/api/workspaces/{team.Id}/items",
+            new { signalIds = new[] { api.Id }, queries = new[] { new { title = "Slow", kind = "events", query = "Elapsed > 500", signalIds = new[] { errors.Id } } } },
+            Ct);
+        Assert.Equal(HttpStatusCode.OK, added.StatusCode);
+        var after = (await added.Content.ReadFromJsonAsync<WorkspaceDto>(Ct))!;
+        Assert.Equal((2, "Slow"), (after.Version, Assert.Single(after.Queries).Title));
+        Assert.Equal([errors.Id, api.Id], after.SignalIds);
+
+        // An edit started from version 1 would drop it: refused.
+        var stale = await editor.PutAsJsonAsync($"/api/workspaces/{team.Id}", new { title = "Team v2", signalIds = new[] { errors.Id }, version = 1 }, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        var fresh = await editor.PutAsJsonAsync($"/api/workspaces/{team.Id}", new { title = "Team v2", signalIds = after.SignalIds, queries = after.Queries, version = 2 }, Ct);
+        Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
+        Assert.Equal(3, (await fresh.Content.ReadFromJsonAsync<WorkspaceDto>(Ct))!.Version);
+
+        // Additions are checked like edits, and need the right to edit.
+        var bad = await ErrorsAsync(await other.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { queries = new[] { new { title = "x", kind = "events", query = "a >" } } }, Ct));
+        Assert.True(bad.TryGetProperty("queries[1].query", out _));
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync($"/api/workspaces/{team.Id}/items", new { signalIds = new[] { api.Id } }, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_user_keeps_at_most_50_personal_workspaces_and_api_keys_have_no_workspaces()
+    {
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        for (var i = 0; i < 50; i++)
+        {
+            await CreateAsync(viewer, new { title = $"w{i}" });
+        }
+
+        var refused = await viewer.PostAsJsonAsync("/api/workspaces", new { title = "one more" }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Contains("50 personal workspaces", (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString(), StringComparison.Ordinal);
+
+        // A read key reads events, not workspaces.
+        var admin = _server.CreateAuthenticatedClient();
+        var key = await admin.PostAsJsonAsync("/api/apikeys", new { title = "reader", permissions = new[] { "read" } }, Ct);
+        var token = (await key.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("token").GetString();
+        var client = _server.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/workspaces", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/workspaces", new { title = "x", shared = true }, Ct)).StatusCode);
     }
 
     [Fact]

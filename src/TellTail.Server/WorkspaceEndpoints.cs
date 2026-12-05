@@ -23,6 +23,7 @@ public static class WorkspaceEndpoints
         workspaces.MapPost("", Create).WithName("CreateWorkspace");
         workspaces.MapPut("/{id:int}", Update).WithName("UpdateWorkspace");
         workspaces.MapDelete("/{id:int}", Delete).WithName("DeleteWorkspace");
+        workspaces.MapPost("/{id:int}/items", Add).WithName("AddToWorkspace");
         workspaces.MapPut("/default", SetDefault).WithName("SetDefaultWorkspace");
         return api;
     }
@@ -70,13 +71,14 @@ public static class WorkspaceEndpoints
 
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        var (workspace, errors) = await workspaces.CreateAsync(request, shared ? null : userId, cancellationToken);
-        if (errors is not null)
+        var change = await workspaces.CreateAsync(request, shared ? null : userId, cancellationToken);
+        if (Refused(change) is { } refused)
         {
-            return Invalid(errors);
+            return refused;
         }
 
-        await audit.RecordAsync(AuditActions.WorkspaceCreate, Target(workspace!.Workspace), Summary(workspace), cancellationToken: cancellationToken);
+        var workspace = change.After!;
+        await audit.RecordAsync(AuditActions.WorkspaceCreate, Target(workspace.Workspace), Summary(workspace), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created(
             $"/api/workspaces/{workspace.Workspace.Id}",
@@ -99,30 +101,59 @@ public static class WorkspaceEndpoints
 
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await Check(id, userId, editor, workspaces, cancellationToken) is { } refused)
+        var (refused, current) = await CheckAsync(id, userId, editor, workspaces, cancellationToken);
+        if (refused is not null)
         {
             return refused;
         }
 
-        if (request.Shared is { } shared && shared != (await workspaces.GetAsync(id, userId, cancellationToken))!.Workspace.OwnerId is null)
+        if (request.Shared is { } shared && shared != current!.Workspace.OwnerId is null)
         {
             return Invalid(new() { ["shared"] = ["A workspace stays shared or personal; create a new one instead."] });
         }
 
-        var (before, workspace, errors) = await workspaces.UpdateAsync(id, request, cancellationToken);
-        if (errors is not null)
+        var change = await workspaces.UpdateAsync(id, request, cancellationToken);
+        if (Refused(change) is { } failed)
         {
-            return Invalid(errors);
+            return failed;
         }
 
-        if (workspace is null || before is null)
-        {
-            return TypedResults.NotFound();
-        }
-
-        await audit.RecordAsync(AuditActions.WorkspaceUpdate, Target(workspace.Workspace), Changes(before, workspace), cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.WorkspaceUpdate, Target(change.After!.Workspace), Changes(change.Before!, change.After), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(workspace, userId, editor, await workspaces.DefaultIdAsync(userId, cancellationToken)));
+        return TypedResults.Ok(ToDto(change.After, userId, editor, await workspaces.DefaultIdAsync(userId, cancellationToken)));
+    }
+
+    /// <summary>Adds signals, dashboards and saved queries to what the workspace holds, without replacing it.</summary>
+    private static async Task<IResult> Add(
+        int id,
+        WorkspaceAdditions request,
+        ClaimsPrincipal user,
+        IOptions<AuthOptions> auth,
+        IAuthorizationService authorization,
+        WorkspaceService workspaces,
+        IAuditLog audit,
+        MetadataDbContext db,
+        CancellationToken cancellationToken)
+    {
+        var userId = QueryHistoryEndpoints.UserId(user, auth);
+        var editor = await IsEditor(authorization, user);
+
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if ((await CheckAsync(id, userId, editor, workspaces, cancellationToken)).Refused is { } refused)
+        {
+            return refused;
+        }
+
+        var change = await workspaces.AddAsync(id, request, cancellationToken);
+        if (Refused(change) is { } failed)
+        {
+            return failed;
+        }
+
+        await audit.RecordAsync(AuditActions.WorkspaceUpdate, Target(change.After!.Workspace), Changes(change.Before!, change.After), cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return TypedResults.Ok(ToDto(change.After, userId, editor, await workspaces.DefaultIdAsync(userId, cancellationToken)));
     }
 
     private static async Task<IResult> Delete(
@@ -139,18 +170,18 @@ public static class WorkspaceEndpoints
 
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (await Check(id, userId, await IsEditor(authorization, user), workspaces, cancellationToken) is { } refused)
+        var (refused, workspace) = await CheckAsync(id, userId, await IsEditor(authorization, user), workspaces, cancellationToken);
+        if (refused is not null)
         {
             return refused;
         }
 
-        var workspace = (await workspaces.GetAsync(id, userId, cancellationToken))!;
         if (!await workspaces.DeleteAsync(id, cancellationToken))
         {
             return TypedResults.NotFound();
         }
 
-        await audit.RecordAsync(AuditActions.WorkspaceDelete, Target(workspace.Workspace), cancellationToken: cancellationToken);
+        await audit.RecordAsync(AuditActions.WorkspaceDelete, Target(workspace!.Workspace), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.NoContent();
     }
@@ -178,7 +209,11 @@ public static class WorkspaceEndpoints
             return Invalid(new() { ["workspaceId"] = [$"No workspace you can see has the id {id}; it may have been deleted."] });
         }
 
-        await workspaces.SetDefaultAsync(userId, request.WorkspaceId, cancellationToken);
+        if (!await workspaces.SetDefaultAsync(userId, request.WorkspaceId, cancellationToken))
+        {
+            return Invalid(new() { ["workspaceId"] = [$"No workspace you can see has the id {request.WorkspaceId}; it may have been deleted."] });
+        }
+
         await audit.RecordAsync(
             AuditActions.WorkspaceSetDefault,
             workspace is null ? new AuditTarget(AuditTargets.User, userId, user.Identity?.Name) : Target(workspace.Workspace),
@@ -188,13 +223,30 @@ public static class WorkspaceEndpoints
         return TypedResults.NoContent();
     }
 
-    /// <summary>404 for a workspace the caller can't see, 403 for one they see but can't manage; null if they can.</summary>
-    private static async Task<IResult?> Check(int id, string? userId, bool editor, WorkspaceService workspaces, CancellationToken cancellationToken) =>
+    /// <summary>
+    /// The workspace, or 404 for one the caller can't see and 403 for one they see but can't manage.
+    /// </summary>
+    private static async Task<(IResult? Refused, WorkspaceView? Workspace)> CheckAsync(
+        int id, string? userId, bool editor, WorkspaceService workspaces, CancellationToken cancellationToken) =>
         await workspaces.GetAsync(id, userId, cancellationToken) is not { } workspace
-            ? TypedResults.NotFound()
+            ? (TypedResults.NotFound(), null)
             : CanEdit(workspace.Workspace, userId, editor)
-                ? null
-                : TypedResults.Problem(statusCode: StatusCodes.Status403Forbidden, title: "Only Editors and Admins manage shared workspaces.");
+                ? (null, workspace)
+                : (TypedResults.Problem(statusCode: StatusCodes.Status403Forbidden, title: "Only Editors and Admins manage shared workspaces."), workspace);
+
+    /// <summary>The response for a change that didn't happen; null if it did.</summary>
+    private static IResult? Refused(WorkspaceChange change) =>
+        change.Conflict
+            ? TypedResults.Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "This workspace, or a signal or dashboard in it, changed since this edit started. Load the current version, then try again.")
+            : change.Errors is { } errors
+                ? errors.TryGetValue("", out var limit)
+                    ? TypedResults.Problem(statusCode: StatusCodes.Status400BadRequest, title: limit[0])
+                    : Invalid(errors)
+                : change.After is null
+                    ? TypedResults.NotFound()
+                    : null;
 
     private static bool CanEdit(Workspace workspace, string? userId, bool editor) =>
         workspace.OwnerId is null ? editor : workspace.OwnerId == userId;
@@ -238,9 +290,10 @@ public static class WorkspaceEndpoints
         view.Workspace.Id == defaultId,
         view.SignalIds,
         view.DashboardIds,
-        [.. view.Workspace.Queries.Select(q => new SavedQueryDto(q.Title, WorkspaceService.KindName(q.Kind), q.Query))],
+        [.. view.Workspace.Queries.Select(q => new SavedQueryDto(q.Title, WorkspaceService.KindName(q.Kind), q.Query, [.. q.SignalIds]))],
         view.Workspace.CreatedAt,
-        view.Workspace.UpdatedAt);
+        view.Workspace.UpdatedAt,
+        view.Workspace.Version);
 
     public sealed record DefaultInput(int? WorkspaceId);
 
@@ -257,8 +310,10 @@ public static class WorkspaceEndpoints
         int[] DashboardIds,
         SavedQueryDto[] Queries,
         DateTimeOffset CreatedAt,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt,
+        int Version);
 
     /// <param name="Kind"><c>events</c>, <c>aggregates</c> or <c>traces</c>.</param>
-    public sealed record SavedQueryDto(string Title, string Kind, string Query);
+    /// <param name="SignalIds">Signals selected with it, for the Events page.</param>
+    public sealed record SavedQueryDto(string Title, string Kind, string Query, int[] SignalIds);
 }

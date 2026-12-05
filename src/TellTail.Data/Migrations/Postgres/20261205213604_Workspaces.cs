@@ -22,6 +22,7 @@ namespace TellTail.Data.Migrations.Postgres
                     OwnerId = table.Column<string>(type: "text", nullable: true),
                     CreatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    Version = table.Column<int>(type: "integer", nullable: false),
                     Queries = table.Column<string>(type: "jsonb", nullable: true)
                 },
                 constraints: table =>

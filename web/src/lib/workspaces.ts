@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { authStateQuery, workspacesQuery, type AuthState, type SavedQuery, type Workspace, type WorkspaceInput } from '@/lib/api'
+import { authStateQuery, workspacesQuery, type AuthState, type SavedQuery, type Workspace } from '@/lib/api'
+import { formatSignalIds } from '@/lib/signals'
 
 /**
  * The workspace chosen in this browser: a workspace id, `'all'` (none: everything is listed), or undefined (never
@@ -76,18 +77,17 @@ export function useWorkspace(): {
   }
 }
 
-/** Where a saved query runs: the Events page for event filters and `select` queries, the Traces page for span filters. */
-export function savedQueryLink(query: SavedQuery): { to: '/events' | '/traces'; search: { filter: string } } {
-  return { to: query.kind === 'traces' ? '/traces' : '/events', search: { filter: query.query } }
+/**
+ * Where a saved query runs: the Events page for event filters and `select` queries (with its signals selected), the
+ * Traces page for span filters.
+ */
+export function savedQueryLink(
+  query: SavedQuery,
+): { to: '/events'; search: { filter: string; signals?: string } } | { to: '/traces'; search: { filter: string } } {
+  return query.kind === 'traces'
+    ? { to: '/traces', search: { filter: query.query } }
+    : { to: '/events', search: { filter: query.query, signals: formatSignalIds(query.signalIds ?? []) } }
 }
-
-/** What an update sends to keep `workspace` as it is, for changing one list. */
-export const workspaceInput = (workspace: Workspace): WorkspaceInput => ({
-  title: workspace.title,
-  signalIds: workspace.signalIds,
-  dashboardIds: workspace.dashboardIds,
-  queries: workspace.queries,
-})
 
 /** Forgets every choice kept in memory (tests). */
 export function resetWorkspaceChoices() {
