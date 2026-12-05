@@ -89,6 +89,10 @@ public sealed class ArrayTests
     [InlineData("Tags[?]", "Expected a comparison for Tags[?]", 0, 7)]
     [InlineData("Tags [?] = 'x'", "Write [ right after the name, with no space: Tags[0], Tags[?] or Tags[*]", 5, 1)]
     [InlineData("a = 1 and Items [0].Sku = 'x'", "Write [ right after the name", 16, 1)]
+    [InlineData("(Tags [0] = 'x')", "Write [ right after the name", 6, 1)]
+    [InlineData("a = Tags [0]", "Write [ right after the name", 9, 1)]
+    [InlineData("Tags or ['x']", "Expected a comparison for Tags", 0, 4)]
+    [InlineData("x in [1] and Tags and [1]", "Expected a comparison for Tags", 13, 4)]
     [InlineData("@Resource.x[0] = 'a'", "Expected a comparison for @Resource.x", 0, 11)]
     public void Reports_array_errors(string tql, string message, int start, int length)
     {

@@ -613,7 +613,19 @@ public static partial class TqlParser
                 // A quoted name is always a property.
                 case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen && token.Text[0] != '`':
                     return ParseFunction(token);
-                case TokenKind.Identifier or TokenKind.BuiltIn:
+                case TokenKind.Identifier:
+                    {
+                        // A list never follows a value, so Tags [0] is an index written with a space.
+                        var property = PropertyOf(token)!;
+                        if (_current.Kind == TokenKind.LeftBracket && string.IsNullOrWhiteSpace(text[token.Span.End.._current.Span.Start]))
+                        {
+                            throw new TqlException($"Write [ right after the name, with no space: {property}[0], {property}[?] or {property}[*].", _current.Span);
+                        }
+
+                        return property;
+                    }
+
+                case TokenKind.BuiltIn:
                     return PropertyOf(token)!;
                 case TokenKind.Duration:
                     return new DurationLiteral(Duration(token), token.Span);
@@ -1332,8 +1344,6 @@ public static partial class TqlParser
             StringLiteral text => new TextMatch(
                 new BuiltInProperty(target == TqlTarget.Spans ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
                 TextMatchOperator.CiContains, text, text.Span),
-            Property p when _current.Kind == TokenKind.LeftBracket && p is AttributeProperty or ElementProperty =>
-                throw new TqlException($"Write [ right after the name, with no space: {p}[0], {p}[?] or {p}[*].", _current.Span),
             _ => throw new TqlException(
                 node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'." : "Expected a condition, such as Elapsed > 500.",
                 node.Span),
