@@ -62,6 +62,36 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, RegexLabels(RegexEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
+    /// <summary>String and date functions, <c>typeof</c> and <c>now()</c>: the store and live tail match the same events.</summary>
+    [Theory]
+    [MemberData(nameof(Functions), MemberType = typeof(FilterCases))]
+    public async Task Functions_match_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("functions", FunctionEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, FunctionLabels(stored));
+        Assert.Equal(expected, FunctionLabels(FunctionEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
+    /// <summary><c>lower()</c> and <c>upper()</c>: live tail changes case as this store does, whatever its Unicode data.</summary>
+    [Theory]
+    [MemberData(nameof(CaseFunctions), MemberType = typeof(FilterCases))]
+    public async Task Case_functions_change_case_as_the_store_does(string filter)
+    {
+        var parsed = TqlParser.Parse(filter);
+        foreach (var (name, events) in new[] { ("functions", FunctionEvents), ("cased", CasedEvents) })
+        {
+            var data = await Backend.DatasetAsync(name, events);
+            var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+            var live = events.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)));
+
+            Assert.Equal(live.Select(e => e.Id).Order(), stored.Select(e => e.Id).Order());
+        }
+    }
+
     /// <summary>
     /// Expressions at the length and nesting limits run on the store, including filters whose attribute comparisons expand
     /// into large SQL expressions, and match what live tail matches.
@@ -211,6 +241,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] RegexLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(RegexEvents, x => x.Id == e.Id)).Order().Select(i => $"r{i + 1}")];
+
+    private static string[] FunctionLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(FunctionEvents, x => x.Id == e.Id)).Order().Select(i => $"f{i + 1}")];
 
     private static string[] CasedLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(CasedEvents, x => x.Id == e.Id)).Order().Select(i => $"c{i + 1}")];

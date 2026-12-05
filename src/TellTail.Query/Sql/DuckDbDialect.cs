@@ -69,6 +69,39 @@ public sealed class DuckDbDialect : ISqlDialect
     // DuckDB compares UUIDs by their bytes.
     public string UuidOrder(string expression) => expression;
 
+    public string ToLower(string text) => $"lower({text})";
+
+    public string ToUpper(string text) => $"upper({text})";
+
+    // length counts code points (length_grapheme counts what readers see as characters).
+    public string Length(string text) => $"CAST(length({text}) AS DOUBLE)";
+
+    public string Substring(string text, string start, string? length) =>
+        length is null ? $"substring({text}, {start})" : $"substring({text}, {start}, {length})";
+
+    // instr counts code points from 1, and is 0 when search isn't there.
+    public string IndexOf(string text, string search) => $"CAST(instr({text}, {search}) - 1 AS DOUBLE)";
+
+    public string StartsWith(string text, string prefix) => $"starts_with({text}, {prefix})";
+
+    public string EndsWith(string text, string suffix) => $"suffix({text}, {suffix})";
+
+    // From the microseconds since the epoch, so the session's time zone (TIMESTAMPTZ parts use it) plays no part; the
+    // remainder is made non-negative for times before 1970.
+    public string HourOfDay(string timestamp) =>
+        $"CAST((epoch_us({timestamp}) % {MicrosecondsPerDay} + {MicrosecondsPerDay}) % {MicrosecondsPerDay} // 3600000000 AS DOUBLE)";
+
+    // 1970-01-01 was a Thursday (4).
+    public string DayOfWeek(string timestamp) =>
+        $"CAST((((epoch_us({timestamp}) - (epoch_us({timestamp}) % {MicrosecondsPerDay} + {MicrosecondsPerDay}) % {MicrosecondsPerDay}) // {MicrosecondsPerDay} + 4) % 7 + 7) % 7 AS DOUBLE)";
+
+    public string JsonTypeName(string column, string path) =>
+        $"CASE json_type({column}, {path}) WHEN 'VARCHAR' THEN 'string' WHEN 'BIGINT' THEN 'number' WHEN 'UBIGINT' THEN 'number' "
+        + "WHEN 'HUGEINT' THEN 'number' WHEN 'DOUBLE' THEN 'number' WHEN 'BOOLEAN' THEN 'boolean' WHEN 'NULL' THEN 'null' "
+        + "WHEN 'OBJECT' THEN 'object' WHEN 'ARRAY' THEN 'array' END";
+
+    private const string MicrosecondsPerDay = "86400000000";
+
     // The key of double d: an integral value in the 64-bit integer range as integer text (so 1.0 groups with 1),
     // infinity as the largest finite double, anything else as its double text (shortest round trip).
     private static string NumberKey(string d) =>

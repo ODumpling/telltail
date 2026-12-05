@@ -8,26 +8,32 @@ using TellTail.Query;
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// <see cref="CaseMapping.Embedded"/> (live tail <c>ci_contains</c>) lower-cases exactly as the embedded store's <c>lower()</c>,
-/// whatever Unicode version the platform has. <c>UPDATE_GOLDEN=1</c> regenerates its table from the store.
+/// <see cref="CaseMapping.Embedded"/> (live tail <c>ci_contains</c>, <c>lower()</c>, <c>upper()</c>) changes case exactly as
+/// the embedded store's <c>lower()</c> and <c>upper()</c>, whatever Unicode version the platform has. <c>UPDATE_GOLDEN=1</c>
+/// regenerates its tables from the store.
 /// </summary>
 public sealed class CaseMappingTests
 {
     [Fact]
-    public void Table_matches_the_store_for_every_code_point()
+    public void Tables_match_the_store_for_every_code_point()
     {
-        var (version, store) = StoreLowerCase();
+        var (version, lower) = StoreCase("lower");
+        var (_, upper) = StoreCase("upper");
 
         var wrong = Enumerable.Range(0x80, 0x110000 - 0x80)
             .Where(code => code is < 0xD800 or > 0xDFFF)
-            .Select(code => (Code: code, Store: store.GetValueOrDefault(code, code), Table: Lower(CaseMapping.Embedded, code)))
+            .SelectMany(code => new[]
+            {
+                (Code: code, Function: "lower", Store: lower.GetValueOrDefault(code, code), Table: Single(CaseMapping.Embedded.ToLower, code)),
+                (Code: code, Function: "upper", Store: upper.GetValueOrDefault(code, code), Table: Single(CaseMapping.Embedded.ToUpper, code)),
+            })
             .Where(p => p.Store != p.Table)
-            .Select(p => $"U+{p.Code:X4}: store U+{p.Store:X4}, table U+{p.Table:X4}")
+            .Select(p => $"{p.Function} U+{p.Code:X4}: store U+{p.Store:X4}, table U+{p.Table:X4}")
             .Take(20)
             .ToList();
 
         var path = TablePath();
-        var generated = Generate(version, store);
+        var generated = Generate(version, lower, upper);
         if (Environment.GetEnvironmentVariable("UPDATE_GOLDEN") == "1")
         {
             File.WriteAllText(path, generated);
@@ -79,24 +85,34 @@ public sealed class CaseMappingTests
     [InlineData("-(1 + if a ci_contains 'x' then 1 else 2) < b", true)]
     [InlineData("@Level = 'Error' or Path matches '^/api' or a like 'X%'", false)]
     [InlineData("if a = 1 then b else c > 2", false)]
-    public void Knows_which_filters_lower_case(string filter, bool lowerCases) =>
-        Assert.Equal(lowerCases, EventPredicate.LowerCases(TqlParser.Parse(filter)));
+    [InlineData("lower(a) = 'x'", true)]
+    [InlineData("length(upper(a)) > 1", true)]
+    [InlineData("starts_with(Path, lower(Prefix))", true)]
+    [InlineData("starts_with(Path, '/api') and length(Path) > 4", false)]
+    public void Knows_which_filters_change_case(string filter, bool changesCase) =>
+        Assert.Equal(changesCase, EventPredicate.ChangesCase(TqlParser.Parse(filter)));
 
     [Fact]
-    public void A_store_mapping_lower_cases_only_what_it_lists()
+    public void A_store_mapping_changes_only_what_it_lists()
     {
-        var mapping = CaseMapping.FromCodePoints(new Dictionary<int, string> { [0x10D50] = "\U00010D70", [0xC4] = "ä", ['B'] = "x" });
+        var mapping = CaseMapping.FromCodePoints(
+            new Dictionary<int, string> { [0x10D50] = "\U00010D70", [0xC4] = "ä", ['B'] = "x" },
+            new Dictionary<int, string> { [0x10D70] = "\U00010D50", [0xDF] = "SS", ['b'] = "x" });
 
         // ASCII is built in (a listed ASCII letter is ignored); anything not listed stays as it is.
         Assert.Equal("garay \U00010D70 ä ö", mapping.ToLower("GARAY \U00010D50 Ä ö"));
         Assert.Equal("b Ö Σ", mapping.ToLower("B Ö Σ"));
+        Assert.Equal("GARAY \U00010D50 STRASSE ä", mapping.ToUpper("garay \U00010D70 straße ä"));
         Assert.Equal("\U00010D50", CaseMapping.Embedded.ToLower("\U00010D50"));
+        Assert.Equal("\U00010D70", CaseMapping.Embedded.ToUpper("\U00010D70"));
         var unchanged = "already lower";
         Assert.Same(unchanged, mapping.ToLower(unchanged));
+        var upper = "ALREADY UPPER";
+        Assert.Same(upper, mapping.ToUpper(upper));
     }
 
-    // The store's version, and every code point (U+0080 and up; ASCII is built in) its lower() changes.
-    private static (string Version, SortedDictionary<int, int> Lower) StoreLowerCase()
+    // The store's version, and every code point (U+0080 and up; ASCII is built in) its lower() or upper() changes.
+    private static (string Version, SortedDictionary<int, int> Changed) StoreCase(string function)
     {
         using var duck = new DuckDBConnection("DataSource=:memory:");
         duck.Open();
@@ -104,31 +120,45 @@ public sealed class CaseMappingTests
         command.CommandText = "SELECT version()";
         var version = (string)command.ExecuteScalar()!;
 
-        command.CommandText = "SELECT i, lower(chr(i::INTEGER)) FROM range(128, 1114112) t(i) WHERE i < 55296 OR i > 57343";
-        var lower = new SortedDictionary<int, int>();
+        command.CommandText = $"SELECT i, {function}(chr(i::INTEGER)) FROM range(128, 1114112) t(i) WHERE i < 55296 OR i > 57343";
+        var changed = new SortedDictionary<int, int>();
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {
             var code = (int)reader.GetInt64(0);
-            var lowered = reader.GetString(1);
-            var rune = Rune.GetRuneAt(lowered, 0);
-            Assert.True(rune.Utf16SequenceLength == lowered.Length, $"U+{code:X4} lower-cases to more than one code point.");
+            var mapped = reader.GetString(1);
+            var rune = Rune.GetRuneAt(mapped, 0);
+            Assert.True(rune.Utf16SequenceLength == mapped.Length, $"{function}: U+{code:X4} changes to more than one code point.");
             if (rune.Value != code)
             {
-                lower[code] = rune.Value;
+                changed[code] = rune.Value;
             }
         }
 
-        return (version, lower);
+        return (version, changed);
     }
 
-    // Runs of (first, last, delta, stride): code points first, first + stride, ... last lower-case to code + delta.
-    private static string Generate(string version, SortedDictionary<int, int> lower)
+    private static string Generate(string version, SortedDictionary<int, int> lower, SortedDictionary<int, int> upper)
+    {
+        var text = new StringBuilder()
+            .Append("// <auto-generated>\n")
+            .Append(CultureInfo.InvariantCulture, $"// From the embedded store's lower() and upper() (DuckDB {version}) by CaseMappingTests: UPDATE_GOLDEN=1 dotnet test.\n")
+            .Append("// </auto-generated>\n\n")
+            .Append("namespace TellTail.Core.Events;\n\n")
+            .Append("public sealed partial class CaseMapping\n{\n");
+        AppendRuns(text, "lower", "LowerRuns", lower);
+        text.Append('\n');
+        AppendRuns(text, "upper", "UpperRuns", upper);
+        return text.Append("}\n").ToString();
+    }
+
+    // Runs of (first, last, delta, stride): code points first, first + stride, ... last change to code + delta.
+    private static void AppendRuns(StringBuilder text, string what, string name, SortedDictionary<int, int> changed)
     {
         var runs = new List<(int First, int Last, int Delta, int Stride)>();
-        foreach (var (code, lowered) in lower)
+        foreach (var (code, mapped) in changed)
         {
-            var delta = lowered - code;
+            var delta = mapped - code;
             if (runs.Count > 0 && runs[^1] is var run && run.Delta == delta)
             {
                 var step = code - run.Last;
@@ -142,28 +172,22 @@ public sealed class CaseMappingTests
             runs.Add((code, code, delta, 1));
         }
 
-        var text = new StringBuilder()
-            .Append("// <auto-generated>\n")
-            .Append(CultureInfo.InvariantCulture, $"// From the embedded store's lower() (DuckDB {version}) by CaseMappingTests: UPDATE_GOLDEN=1 dotnet test.\n")
-            .Append("// </auto-generated>\n\n")
-            .Append("namespace TellTail.Core.Events;\n\n")
-            .Append("public sealed partial class CaseMapping\n{\n")
-            .Append("    // Runs of (first, last, delta, stride): code points first, first + stride, ... last lower-case to code + delta.\n")
-            .Append("    private static ReadOnlySpan<int> Runs =>\n    [\n");
+        text.Append(CultureInfo.InvariantCulture, $"    // Runs of (first, last, delta, stride): code points first, first + stride, ... last {what}-case to code + delta.\n")
+            .Append(CultureInfo.InvariantCulture, $"    private static ReadOnlySpan<int> {name} =>\n    [\n");
         foreach (var (first, last, delta, stride) in runs)
         {
             text.Append(CultureInfo.InvariantCulture, $"        0x{first:X4}, 0x{last:X4}, {delta}, {stride},\n");
         }
 
-        return text.Append("    ];\n}\n").ToString();
+        text.Append("    ];\n");
     }
 
-    // The one code point a mapping lower-cases code to.
-    internal static int Lower(CaseMapping mapping, int code)
+    // The one code point a mapping changes code to.
+    internal static int Single(Func<string, string> map, int code)
     {
-        var lowered = mapping.ToLower(char.ConvertFromUtf32(code));
-        var rune = Rune.GetRuneAt(lowered, 0);
-        Assert.True(rune.Utf16SequenceLength == lowered.Length, $"U+{code:X4} lower-cases to more than one code point.");
+        var mapped = map(char.ConvertFromUtf32(code));
+        var rune = Rune.GetRuneAt(mapped, 0);
+        Assert.True(rune.Utf16SequenceLength == mapped.Length, $"U+{code:X4} changes to more than one code point.");
         return rune.Value;
     }
 

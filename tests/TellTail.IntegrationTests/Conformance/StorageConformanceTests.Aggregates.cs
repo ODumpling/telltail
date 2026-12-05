@@ -93,6 +93,20 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task Groups_by_functions()
+    {
+        // 2026-12-03 is a Thursday (4).
+        var times = await QueryAsync(new { query = "select count(*) group by hour_of_day(@Timestamp), day_of_week(@Timestamp)" });
+        var users = await QueryAsync(new { query = "select count(*) where starts_with(UserId, 'u') group by upper(UserId), typeof(Elapsed)" });
+
+        Assert.Equal(
+            """[{"name":"hour_of_day(@Timestamp)","type":"number","kind":"group"},{"name":"day_of_week(@Timestamp)","type":"number","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}]""",
+            times.GetProperty("columns").GetRawText());
+        Assert.Equal("[[10,4,3],[12,4,3],[11,4,1]]", times.GetProperty("rows").GetRawText());
+        Assert.Equal("""[["U1","number",2],["U1",null,1],["U2","number",1],["U3","number",1]]""", users.GetProperty("rows").GetRawText());
+    }
+
+    [Fact]
     public async Task Zero_and_negative_zero_results_group_and_count_as_one()
     {
         var data = Backend.New();

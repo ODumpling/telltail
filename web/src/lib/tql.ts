@@ -124,7 +124,21 @@ export function pathKeys(text: string): string[] {
 }
 
 const textOperators = new Set(['like', 'ci_contains', 'matches'])
-const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time'])
+/** Functions of a value (as the server's TqlFunction, plus starts_with/ends_with and now), with their arguments. */
+const valueFunctions: readonly (readonly [name: string, args: string])[] = [
+  ['starts_with', '(text, prefix)'],
+  ['ends_with', '(text, suffix)'],
+  ['lower', '(text)'],
+  ['upper', '(text)'],
+  ['length', '(text)'],
+  ['substring', '(text, start, length)'],
+  ['index_of', '(text, search)'],
+  ['hour_of_day', '(@Timestamp)'],
+  ['day_of_week', '(@Timestamp)'],
+  ['typeof', '(attribute)'],
+  ['now', '() - 1h'],
+]
+const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
 
@@ -318,6 +332,10 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
       if (prev.text.toLowerCase() === 'matches') return null
       // like / ci_contains take text only.
       const options = valuesFor(subject, data).filter((o) => prev.type === 'operator' || o.type === 'text')
+      // @Timestamp compares with now() as well as a date.
+      if (prev.type === 'operator' && subject.text.toLowerCase() === '@timestamp' && !typing) {
+        options.push({ label: 'now', apply: 'now()', type: 'function', detail: '() - 1h' })
+      }
       return options.length > 0 ? { from, to, options } : null
     }
 
@@ -337,7 +355,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
       return { from, to, options }
     }
 
-    // A property (or not/has/aggregate) goes here.
+    // A property (or not/has/a function/aggregate) goes here.
     const quoted = word.includes('`')
     const atAggregate = select && (prev?.text.toLowerCase() === 'select' || (prev?.type === 'comma' && !/\b(where|group)\b/i.test(text)))
     const options: Completion[] = [
@@ -352,6 +370,7 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
       }),
       { label: 'not', type: 'keyword' },
       { label: 'has', apply: 'has(', type: 'function', detail: '(property)' },
+      ...valueFunctions.map(([label, detail]) => ({ label, apply: label === 'now' ? 'now()' : `${label}(`, type: 'function', detail })),
       { label: 'if', apply: 'if ', type: 'keyword', detail: '... then ... else ...' },
       ...(atAggregate ? aggregates.map((label) => ({ label, type: 'function' })) : []),
       ...(select && prev?.text.toLowerCase() === 'by' ? [{ label: 'time(5m)', type: 'function' }] : []),

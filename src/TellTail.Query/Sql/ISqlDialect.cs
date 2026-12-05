@@ -125,4 +125,48 @@ public interface ISqlDialect
     /// <c>@Id</c> ranges and keyset paging; the expression itself where the backend's UUID order already is that.
     /// </summary>
     string UuidOrder(string expression);
+
+    /// <summary>
+    /// SQL expression: <paramref name="text"/> lower-cased one code point at a time, as <see cref="ContainsIgnoreCase"/>
+    /// lower-cases it (<c>lower()</c>).
+    /// </summary>
+    string ToLower(string text);
+
+    /// <summary>SQL expression: <paramref name="text"/> upper-cased one code point at a time (<c>upper()</c>).</summary>
+    string ToUpper(string text);
+
+    /// <summary>SQL expression: the number of code points in <paramref name="text"/>, as a double; NULL for NULL.</summary>
+    string Length(string text);
+
+    /// <summary>
+    /// SQL expression: the code points of <paramref name="text"/> from <paramref name="start"/> (a placeholder bound to an
+    /// <see cref="SqlType.Integer"/> of 1 or more; 1 is the first), at most <paramref name="length"/> of them (an
+    /// <see cref="SqlType.Integer"/> placeholder of 0 or more; all the rest when null); empty past the end.
+    /// </summary>
+    string Substring(string text, string start, string? length);
+
+    /// <summary>
+    /// SQL expression: where <paramref name="search"/> first starts in <paramref name="text"/>, in code points from 0, as
+    /// a double; -1 when it doesn't; 0 for an empty <paramref name="search"/>; NULL when either is NULL.
+    /// </summary>
+    string IndexOf(string text, string search);
+
+    /// <summary>SQL condition: <paramref name="text"/> starts with <paramref name="prefix"/> (case-sensitive; NULL for NULL).</summary>
+    string StartsWith(string text, string prefix);
+
+    /// <summary>SQL condition: <paramref name="text"/> ends with <paramref name="suffix"/> (case-sensitive; NULL for NULL).</summary>
+    string EndsWith(string text, string suffix);
+
+    /// <summary>SQL expression: the hour (0 to 23) of <paramref name="timestamp"/> in UTC, as a double.</summary>
+    string HourOfDay(string timestamp);
+
+    /// <summary>SQL expression: the day of the week of <paramref name="timestamp"/> in UTC, 0 (Sunday) to 6, as a double.</summary>
+    string DayOfWeek(string timestamp);
+
+    /// <summary>
+    /// SQL expression: the JSON type of the value at <paramref name="path"/> in <paramref name="column"/>:
+    /// <c>'string'</c>, <c>'number'</c>, <c>'boolean'</c>, <c>'null'</c>, <c>'object'</c> or <c>'array'</c>; NULL when the
+    /// path is missing.
+    /// </summary>
+    string JsonTypeName(string column, string path);
 }

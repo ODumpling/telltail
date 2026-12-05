@@ -8,17 +8,19 @@ namespace TellTail.Storage.ClickHouse;
 
 public sealed partial class ClickHouseEventStore
 {
-    // One row: every code point (U+0080 and up, without surrogates) whose lower-case form as ci_contains has it differs,
-    // and that form. The server's own Unicode data decides, so it may know newer characters than ours. One row, built
-    // from arrays rather than a table, so a profile limit or result filter can only drop all of it, never a part.
+    // One row: every code point (U+0080 and up, without surrogates) whose lower-case form (as ci_contains and lower() have
+    // it) differs, and that form; then the same for the upper-case form (upper()). The server's own Unicode data
+    // decides, so it may know newer characters than ours. One row, built from arrays rather than a table, so a profile
+    // limit or result filter can only drop all of it, never a part.
     private static readonly string CaseMappingSql =
-        "SELECT arrayFilter((l, t) -> l != t, lowered, texts) AS changed, arrayFilter((c, l, t) -> l != t, codes, lowered, texts) AS changed_codes "
+        "SELECT arrayFilter((l, t) -> l != t, lowered, texts) AS changed, arrayFilter((c, l, t) -> l != t, codes, lowered, texts) AS changed_codes, "
+        + "arrayFilter((u, t) -> u != t, uppered, texts) AS upper_changed, arrayFilter((c, u, t) -> u != t, codes, uppered, texts) AS upper_codes "
         + "FROM (SELECT arrayFilter(c -> c < 0xD800 OR c > 0xDFFF, arrayMap(c -> toUInt32(c), range(128, 1114112))) AS codes, "
         + "arrayMap(c -> multiIf("
         + "c < 0x800, char(bitOr(0xC0, bitShiftRight(c, 6)), bitOr(0x80, bitAnd(c, 0x3F))), "
         + "c < 0x10000, char(bitOr(0xE0, bitShiftRight(c, 12)), bitOr(0x80, bitAnd(bitShiftRight(c, 6), 0x3F)), bitOr(0x80, bitAnd(c, 0x3F))), "
         + "char(bitOr(0xF0, bitShiftRight(c, 18)), bitOr(0x80, bitAnd(bitShiftRight(c, 12), 0x3F)), bitOr(0x80, bitAnd(bitShiftRight(c, 6), 0x3F)), bitOr(0x80, bitAnd(c, 0x3F)))"
-        + $"), codes) AS texts, arrayMap(t -> {ClickHouseDialect.Lower("t")}, texts) AS lowered)";
+        + $"), codes) AS texts, arrayMap(t -> {ClickHouseDialect.Lower("t")}, texts) AS lowered, arrayMap(t -> {ClickHouseDialect.Upper("t")}, texts) AS uppered)";
 
     private readonly Lock _caseMappingLock = new();
     private Task<CaseMapping>? _caseMapping;
@@ -77,28 +79,41 @@ public sealed partial class ClickHouseEventStore
                 throw new InvalidDataException("The server returned no row.");
             }
 
-            var changed = (IList)reader.GetValue(0);
-            var codes = (IList)reader.GetValue(1);
-            if (changed.Count != codes.Count || await reader.ReadAsync(token))
+            var lower = Mapping((IList)reader.GetValue(0), (IList)reader.GetValue(1));
+            var upper = Mapping((IList)reader.GetValue(2), (IList)reader.GetValue(3));
+            if (await reader.ReadAsync(token))
             {
                 throw new InvalidDataException("The server returned an unexpected result.");
             }
 
-            var lower = new Dictionary<int, string>(codes.Count);
-            for (var i = 0; i < codes.Count; i++)
-            {
-                lower[Convert.ToInt32(codes[i], CultureInfo.InvariantCulture)] = (string)changed[i]!;
-            }
+            // Every lowerUTF8 lower-cases Ä, and upperUTF8 upper-cases ä; a mapping without them isn't the server's.
+            return lower.GetValueOrDefault('Ä') == "ä" && upper.GetValueOrDefault('ä') == "Ä"
+                ? (lower, upper)
+                : throw new InvalidDataException("The server returned an unexpected result.");
 
-            // Every lowerUTF8 lower-cases Ä; a mapping without it isn't the server's.
-            return lower.GetValueOrDefault('Ä') == "ä" ? lower : throw new InvalidDataException("The server returned an unexpected result.");
+            static Dictionary<int, string> Mapping(IList changed, IList codes)
+            {
+                if (changed.Count != codes.Count)
+                {
+                    throw new InvalidDataException("The server returned an unexpected result.");
+                }
+
+                var mapping = new Dictionary<int, string>(codes.Count);
+                for (var i = 0; i < codes.Count; i++)
+                {
+                    mapping[Convert.ToInt32(codes[i], CultureInfo.InvariantCulture)] = (string)changed[i]!;
+                }
+
+                return mapping;
+            }
         }, token), CancellationToken.None);
 
         try
         {
             // The deadline bounds the wait, even where the driver doesn't watch the token while it reads the body; the
             // query is killed on the server, and a read left behind ends when its connection does.
-            return CaseMapping.FromCodePoints(await read.WaitAsync(token));
+            var (lower, upper) = await read.WaitAsync(token);
+            return CaseMapping.FromCodePoints(lower, upper);
         }
         catch (Exception ex)
         {

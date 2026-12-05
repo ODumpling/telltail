@@ -407,12 +407,12 @@ public sealed class TailHub(
             return null;
         }
 
-        // ci_contains lower-cases as the store does, so live tail matches what a search matches; other filters don't
-        // need the store's mapping (reading it may fail).
+        // ci_contains, lower() and upper() change case as the store does, so live tail matches what a search matches;
+        // other filters don't need the store's mapping (reading it may fail).
         CaseMapping? caseMapping = null;
         try
         {
-            if (EventPredicate.LowerCases(predicate))
+            if (EventPredicate.ChangesCase(predicate))
             {
                 caseMapping = await events.CaseMappingAsync(cancellationToken);
             }
@@ -423,10 +423,10 @@ public sealed class TailHub(
             // while: logged once.
             if (s_loggedCaseMappingErrors.TryAdd(ex, ex))
             {
-                logger.LogError(ex, "Live tail couldn't read how the event store lower-cases text");
+                logger.LogError(ex, "Live tail couldn't read how the event store changes case");
             }
 
-            throw new HubException("Couldn't read how the event store lower-cases text (for ci_contains); the server log has the details.");
+            throw new HubException("Couldn't read how the event store lower-cases text (for ci_contains, lower() and upper()); the server log has the details.");
         }
 
         return EventPredicate.Compile(predicate, caseMapping);

@@ -486,8 +486,12 @@ public static partial class TqlParser
                     var result = ParseConditional(token);
                     _depth--;
                     return result;
+                case TokenKind.Identifier when _current.Kind == TokenKind.LeftParen:
+                    return ParseFunction(token);
                 case TokenKind.Identifier or TokenKind.BuiltIn:
                     return PropertyOf(token)!;
+                case TokenKind.Duration:
+                    return new DurationLiteral(Duration(token), token.Span);
                 case TokenKind.String:
                     return new StringLiteral(token.Text, token.Span);
                 case TokenKind.Number:
@@ -541,6 +545,151 @@ public static partial class TqlParser
 
             var close = Advance();
             return new HasPredicate(property, TextSpan.Between(has.Span, close.Span));
+        }
+
+        // name(argument, ...); the caller has consumed the name and the current token is '('.
+        private TqlNode ParseFunction(Token name)
+        {
+            var open = Advance();
+            if (++_depth > MaxDepth)
+            {
+                throw new TqlException($"Query is nested too deeply (over {MaxDepth} levels).", open.Span);
+            }
+
+            var arguments = new List<TqlNode>();
+            if (_current.Kind != TokenKind.RightParen)
+            {
+                do
+                {
+                    if (_current.Kind == TokenKind.End)
+                    {
+                        throw new TqlException($"Query ends too early; expected an argument of {name.Text}().", _current.Span);
+                    }
+
+                    arguments.Add(ParseExpression(0));
+                }
+                while (TrySkip(TokenKind.Comma));
+            }
+
+            if (_current.Kind != TokenKind.RightParen)
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Missing ')' to close this '('.", open.Span)
+                    : Unexpected("Expected a comma or ')'.");
+            }
+
+            var close = Advance();
+            _depth--;
+            var span = TextSpan.Between(name.Span, close.Span);
+            return name.Text.ToLowerInvariant() switch
+            {
+                "now" => arguments.Count == 0 ? new NowLiteral(TimeSpan.Zero, span) : throw new TqlException("now() takes no arguments.", span),
+                "starts_with" => BindTextTest(TextTestOperator.StartsWith, arguments, span),
+                "ends_with" => BindTextTest(TextTestOperator.EndsWith, arguments, span),
+                "lower" => BindFunction(TqlFunction.Lower, arguments, span),
+                "upper" => BindFunction(TqlFunction.Upper, arguments, span),
+                "length" => BindFunction(TqlFunction.Length, arguments, span),
+                "substring" => BindFunction(TqlFunction.Substring, arguments, span),
+                "index_of" => BindFunction(TqlFunction.IndexOf, arguments, span),
+                "hour_of_day" => BindFunction(TqlFunction.HourOfDay, arguments, span),
+                "day_of_week" => BindFunction(TqlFunction.DayOfWeek, arguments, span),
+                "typeof" => BindFunction(TqlFunction.TypeOf, arguments, span),
+                _ => throw new TqlException(
+                    $"Unknown function {name.Text}(); use one of {string.Join(", ", FunctionNames.Select(n => n + "()"))}.", name.Span),
+            };
+        }
+
+        private static readonly string[] FunctionNames =
+        [
+            "has", "starts_with", "ends_with", .. Enum.GetValues<TqlFunction>().Select(f => f.Name()), "now",
+        ];
+
+        private static TextTest BindTextTest(TextTestOperator op, List<TqlNode> arguments, TextSpan span)
+        {
+            var name = op.Name() + "()";
+            if (arguments.Count != 2)
+            {
+                throw new TqlException($"{name} takes two arguments, such as {op.Name()}(Path, '/api/').", span);
+            }
+
+            return new TextTest(RequireText(arguments[0], name), op, RequireText(arguments[1], name), span);
+        }
+
+        private static FunctionCall BindFunction(TqlFunction function, List<TqlNode> arguments, TextSpan span)
+        {
+            var name = function.Name() + "()";
+            var (min, max, example) = function switch
+            {
+                TqlFunction.Substring => (2, 3, "substring(Path, 0, 4)"),
+                TqlFunction.IndexOf => (2, 2, "index_of(Path, '/')"),
+                TqlFunction.HourOfDay or TqlFunction.DayOfWeek => (1, 1, $"{function.Name()}(@Timestamp)"),
+                TqlFunction.TypeOf => (1, 1, "typeof(Elapsed)"),
+                _ => (1, 1, $"{function.Name()}(@Message)"),
+            };
+            if (arguments.Count < min || arguments.Count > max)
+            {
+                var count = min == max ? (min == 1 ? "one argument" : $"{min} arguments") : $"{min} or {max} arguments";
+                throw new TqlException($"{name} takes {count}, such as {example}.", span);
+            }
+
+            Operand[] bound = function switch
+            {
+                TqlFunction.HourOfDay or TqlFunction.DayOfWeek => arguments[0] is BuiltInProperty { Field: Query.BuiltIn.Timestamp } timestamp
+                    ? [timestamp]
+                    : throw new TqlException($"{name} takes @Timestamp, such as {example}.", arguments[0].Span),
+                TqlFunction.TypeOf => arguments[0] is AttributeProperty attribute
+                    ? [attribute]
+                    : throw new TqlException($"{name} takes an attribute, such as {example}; built-ins and resource attributes have fixed types.", arguments[0].Span),
+                TqlFunction.Substring => [RequireText(arguments[0], name), .. arguments.Skip(1).Select(a => RequireCount(a, name))],
+                TqlFunction.IndexOf => [RequireText(arguments[0], name), RequireText(arguments[1], name)],
+                _ => [RequireText(arguments[0], name)],
+            };
+            return CheckDepth(new FunctionCall(function, bound, span));
+        }
+
+        // A text argument: anything that can hold text (a property, a string, a text function or an if).
+        private static Operand RequireText(TqlNode node, string what)
+        {
+            if (node is Predicate)
+            {
+                throw new TqlException($"{what} takes text, not a condition.", node.Span);
+            }
+
+            var operand = RequireValueOperand((Operand)node);
+            var types = operand.Types();
+            if ((types & ValueTypes.String) != 0)
+            {
+                return operand;
+            }
+
+            throw new TqlException(
+                operand is NullLiteral
+                    ? $"{what} on null is always null; use text."
+                    : $"{what} works on text; {(operand is Literal ? operand.ToString() : operand.ToColumnText())} is {Describe(types)}.",
+                operand.Span);
+        }
+
+        // substring's start and length: whole numbers written in the query.
+        private static NumberLiteral RequireCount(TqlNode node, string what) =>
+            node is NumberLiteral { Value: >= 0 and <= int.MaxValue } number && Math.Floor(number.Value) == number.Value
+                ? number
+                : throw new TqlException($"{what} takes a start and length that are whole numbers from 0, such as substring(Path, 0, 4).", node.Span);
+
+        // A duration token's length (time(...), now() - 1h).
+        private static TimeSpan Duration(Token duration)
+        {
+            var width = duration.Text switch
+            {
+                "s" => TimeSpan.FromSeconds(1),
+                "m" => TimeSpan.FromMinutes(1),
+                "h" => TimeSpan.FromHours(1),
+                _ => TimeSpan.FromDays(1),
+            };
+
+            // Past the largest offset from now() (and the widest time bucket); kept from overflowing.
+            return duration.Number * width.Ticks is var ticks && ticks <= NowLiteral.MaxOffset.Ticks
+                ? TimeSpan.FromTicks((long)ticks)
+                : NowLiteral.MaxOffset + TimeSpan.FromTicks(1);
         }
 
         // if condition then a else b; the caller has consumed if. Branches extend over arithmetic, so a comparison after
@@ -604,13 +753,22 @@ public static partial class TqlParser
         private static Operand RequireValue(TqlNode node) => node as Operand
             ?? throw new TqlException("Expected a value here, not a condition; use if ... then ... else ... to choose between values.", node.Span);
 
-        // @Timestamp and @Id only compare with their literals; everything else can be a value in an expression.
+        // @Timestamp and @Id only compare with their literals (now() only with @Timestamp); everything else can be a
+        // value in an expression.
         private static Operand RequireValueOperand(Operand operand) => operand switch
         {
-            BuiltInProperty { Field: Query.BuiltIn.Timestamp } => throw new TqlException("@Timestamp can only be compared with a date/time string, such as @Timestamp > '2026-12-03T10:00:00Z'.", operand.Span),
+            BuiltInProperty { Field: Query.BuiltIn.Timestamp } => throw new TqlException("@Timestamp can only be compared with a date/time string or now(), such as @Timestamp > now() - 1h.", operand.Span),
             BuiltInProperty { Field: Query.BuiltIn.Id } => throw new TqlException("@Id can only be compared with a UUID string.", operand.Span),
+            NowLiteral => throw NowOnlyWithTimestamp(operand.Span),
+            DurationLiteral => throw DurationOnlyWithNow(operand.Span),
             _ => operand,
         };
+
+        private static TqlException NowOnlyWithTimestamp(TextSpan span) =>
+            new("now() can only be compared with @Timestamp, such as @Timestamp > now() - 1h.", span);
+
+        private static TqlException DurationOnlyWithNow(TextSpan span) =>
+            new("A duration such as 1h goes after now() + or -, such as @Timestamp > now() - 1h.", span);
 
         private static Operand RequireNumber(Operand operand, string what)
         {
@@ -645,6 +803,20 @@ public static partial class TqlParser
                     (left as Predicate ?? (Predicate)right).Span);
             }
 
+            // now() + or - a duration is a time.
+            if (left is NowLiteral now && right is DurationLiteral duration && symbol is ArithmeticOperator.Add or ArithmeticOperator.Subtract)
+            {
+                var offset = symbol == ArithmeticOperator.Add ? now.Offset + duration.Value : now.Offset - duration.Value;
+                return offset.Duration() <= NowLiteral.MaxOffset
+                    ? new NowLiteral(offset, TextSpan.Between(now.Span, duration.Span))
+                    : throw new TqlException($"now() is offset by at most {NowLiteral.MaxOffset.Days}d.", TextSpan.Between(now.Span, duration.Span));
+            }
+
+            if (left is NowLiteral || right is NowLiteral)
+            {
+                throw new TqlException("now() takes + or - a duration, such as now() - 1h.", opToken.Span);
+            }
+
             var l = RequireNumber((Operand)left, symbol.Symbol());
             var r = RequireNumber((Operand)right, symbol.Symbol());
             return CheckDepth(new Arithmetic(l, symbol, r, TextSpan.Between(l.Span, r.Span)));
@@ -661,6 +833,8 @@ public static partial class TqlParser
             Arithmetic a => 1 + Math.Max(Depth(a.Left), Depth(a.Right)),
             Negation n => 1 + Depth(n.Operand),
             Conditional c => 1 + Math.Max(Depth(c.Condition), Math.Max(Depth(c.Then), Depth(c.Else))),
+            FunctionCall f => 1 + f.Arguments.Max(Depth),
+            TextTest t => Math.Max(Depth(t.Text), Depth(t.Affix)),
             AndPredicate a => Math.Max(Depth(a.Left), Depth(a.Right)),
             OrPredicate o => Math.Max(Depth(o.Left), Depth(o.Right)),
             NotPredicate n => Depth(n.Operand),
@@ -900,6 +1074,11 @@ public static partial class TqlParser
                 throw new TqlException("Expected a property or value here.", right.Span);
             }
 
+            if ((left as DurationLiteral ?? right as DurationLiteral) is { } duration)
+            {
+                throw DurationOnlyWithNow(duration.Span);
+            }
+
             var op = Operator(opToken.Kind);
             var span = TextSpan.Between(left.Span, right.Span);
             var (property, literal) = (left, right) switch
@@ -932,6 +1111,11 @@ public static partial class TqlParser
         // Built-in columns have fixed types; attributes can hold any JSON value, so any literal goes.
         private static Literal Typed(Property property, ComparisonOperator op, Literal literal)
         {
+            if (literal is NowLiteral && property is not BuiltInProperty { Field: Query.BuiltIn.Timestamp })
+            {
+                throw NowOnlyWithTimestamp(literal.Span);
+            }
+
             if (property is not BuiltInProperty builtIn || literal is NullLiteral)
             {
                 return literal;
@@ -939,6 +1123,8 @@ public static partial class TqlParser
 
             switch (builtIn.Field)
             {
+                case Query.BuiltIn.Timestamp when literal is NowLiteral:
+                    return literal;
                 case Query.BuiltIn.Timestamp:
                     // A full date is required: time-only strings would otherwise take today's date.
                     return literal is StringLiteral s && IsoDate().IsMatch(s.Value) && DateTimeOffset.TryParse(

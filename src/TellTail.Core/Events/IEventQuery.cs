@@ -19,8 +19,8 @@ public interface IEventQuery
     Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// How this store lower-cases text for <c>ci_contains</c>, so live tail (<see cref="EventPredicate"/>) matches what
-    /// it matches. The embedded store's unless the store says otherwise. A store that can't say fails with an
+    /// How this store changes the case of text for <c>ci_contains</c>, <c>lower()</c> and <c>upper()</c>, so live tail
+    /// (<see cref="EventPredicate"/>) matches what it matches. The embedded store's unless the store says otherwise. A store that can't say fails with an
     /// <see cref="InvalidOperationException"/> whose message is for the server log (it may name the store's server).
     /// </summary>
     Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default) => Task.FromResult(CaseMapping.Embedded);

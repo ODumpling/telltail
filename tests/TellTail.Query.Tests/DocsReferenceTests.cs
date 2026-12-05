@@ -50,6 +50,22 @@ public sealed class DocsReferenceTests
     }
 
     [Fact]
+    public void Every_function_has_a_row()
+    {
+        var documented = Rows.Select(r => r[0]).Where(c => c.StartsWith('`')).Select(c => DocsSite.CodeSpans(c)[0]).ToList();
+        var names = Enum.GetValues<TqlFunction>().Select(f => f.Name())
+            .Concat(Enum.GetValues<TextTestOperator>().Select(op => op.Name()))
+            .Append("now");
+        foreach (var name in names)
+        {
+            Assert.True(documented.Any(d => d.StartsWith(name + "(", StringComparison.Ordinal)), $"{Page}: no functions row for {name}(...).");
+
+            // Each one parses as documented.
+            Assert.DoesNotContain("Unknown function", Record.Exception(() => TqlParser.Parse($"{name}("))?.Message ?? "", StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void Every_operator_and_keyword_is_documented()
     {
         var operators = Rows.SelectMany(r => DocsSite.CodeSpans(r[0])).ToHashSet();
@@ -92,8 +108,9 @@ public sealed class DocsReferenceTests
     {
         var limits = Rows.Where(r => r.Length == 2).ToDictionary(r => r[0], r => r[1]);
         Assert.Equal($"{TqlParser.MaxLength} characters", limits["Query length"]);
-        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses, `not`, `if` and a leading `-`"]);
-        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of arithmetic and `if` (`a + b + c` is two levels)"]);
+        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of parentheses, `not`, `if`, function calls and a leading `-`"]);
+        Assert.Equal($"{TqlParser.MaxDepth} levels", limits["Nesting of arithmetic, `if` and functions (`a + b + c` is two levels)"]);
+        Assert.Equal($"{NowLiteral.MaxOffset.TotalDays:0} days either way", limits["`now()` offset"]);
         Assert.Equal($"{TqlParser.MaxAggregates}", limits["Aggregates in one `select`"]);
         Assert.Equal($"{TqlParser.MaxGroupKeys}", limits["`group by` keys"]);
         Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);

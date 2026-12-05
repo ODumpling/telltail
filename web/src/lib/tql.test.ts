@@ -38,6 +38,7 @@ describe('tokenize', () => {
     ['a & `unterminated', ['name:a', 'error:&', 'name:`unterminated']],
     ["a not in ['x', -1]", ['name:a', 'keyword:not', 'name:in', 'open:[', "string:'x'", 'comma:,', 'operator:-', 'number:1', 'close:]']],
     ['Bytes/1024+a%2-b*3', ['name:Bytes', 'operator:/', 'number:1024', 'operator:+', 'name:a', 'operator:%', 'number:2', 'operator:-', 'name:b', 'star:*', 'number:3']],
+    ['@Timestamp > now() - 1h', ['builtin:@Timestamp', 'operator:>', 'name:now', 'open:(', 'close:)', 'operator:-', 'number:1h']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
@@ -66,6 +67,13 @@ describe('tqlCompletions', () => {
     expect(result.options).toContainEqual({ label: 'it`s', apply: '`it``s`' })
     expect(result.options).toContainEqual({ label: '@Resource.service.version', apply: '@Resource.service.version' })
     expect(result.options.map((o) => o.label)).toEqual(expect.arrayContaining(['@Level', '@Message', '@Exception', 'has']))
+  })
+
+  it('offers functions where a value goes, opening their parentheses', () => {
+    const result = complete('@Timestamp > |', true)!
+    expect(result.options).toContainEqual({ label: 'now', apply: 'now()' })
+    expect(complete('star|')!.options).toContainEqual({ label: 'starts_with', apply: 'starts_with(' })
+    expect(labels('a = 1 and |', true)).toEqual(expect.arrayContaining(['lower', 'length', 'hour_of_day', 'typeof']))
   })
 
   it('labels options in quoted form once a backtick is typed, so they still match', () => {

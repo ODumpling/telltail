@@ -10,8 +10,9 @@ namespace TellTail.Core.Events;
 /// </summary>
 /// <remarks>
 /// What the store does, and so this does: timestamps compare at microsecond precision; text orders by code point
-/// (UTF-8 byte order); <c>ci_contains</c> lower-cases both sides one code point at a time with the store's own
-/// mapping (<see cref="IEventQuery.CaseMappingAsync"/>: simple case mapping, U+0130 to <c>i</c>); <c>matches</c> runs <see cref="TqlRegex"/>'s
+/// (UTF-8 byte order); <c>ci_contains</c>, <c>lower()</c> and <c>upper()</c> change case one code point at a time with the
+/// store's own mapping (<see cref="IEventQuery.CaseMappingAsync"/>: simple case mapping, U+0130 to <c>i</c>); text
+/// functions count code points; <c>now()</c> is the time each event is tested; <c>matches</c> runs <see cref="TqlRegex"/>'s
 /// .NET translation of the RE2 pattern (time-limited per value, see <see cref="TqlRegex.Matcher"/>); attribute paths
 /// follow JSON Pointer rules (the first of duplicate keys; array elements by a canonical index); numbers compare as
 /// doubles, so a JSON number too large for one is ±infinity.
@@ -19,36 +20,42 @@ namespace TellTail.Core.Events;
 public sealed class EventPredicate
 {
     private readonly CaseMapping _caseMapping;
+    private readonly TimeProvider _time;
 
-    private EventPredicate(CaseMapping caseMapping) => _caseMapping = caseMapping;
+    private EventPredicate(CaseMapping caseMapping, TimeProvider time) => (_caseMapping, _time) = (caseMapping, time);
 
     /// <summary>
     /// Builds the test once; it is then cheap to run per event and safe to share across threads.
     /// <paramref name="caseMapping"/> is the store's (<see cref="IEventQuery.CaseMappingAsync"/>; the embedded store's when
-    /// null).
+    /// null); <paramref name="time"/> gives <c>now()</c> (the system clock when null).
     /// </summary>
-    public static Func<LogEvent, bool> Compile(Predicate filter, CaseMapping? caseMapping = null)
+    public static Func<LogEvent, bool> Compile(Predicate filter, CaseMapping? caseMapping = null, TimeProvider? time = null)
     {
         ArgumentNullException.ThrowIfNull(filter);
-        return new EventPredicate(caseMapping ?? CaseMapping.Embedded).Build(filter);
+        return new EventPredicate(caseMapping ?? CaseMapping.Embedded, time ?? TimeProvider.System).Build(filter);
     }
 
-    /// <summary>Whether the filter lower-cases text (<c>ci_contains</c>), and so needs the store's case mapping.</summary>
-    public static bool LowerCases(Predicate filter) => filter switch
+    /// <summary>
+    /// Whether the filter changes the case of text (<c>ci_contains</c>, <c>lower()</c>, <c>upper()</c>), and so needs the
+    /// store's case mapping.
+    /// </summary>
+    public static bool ChangesCase(Predicate filter) => filter switch
     {
-        AndPredicate both => LowerCases(both.Left) || LowerCases(both.Right),
-        OrPredicate either => LowerCases(either.Left) || LowerCases(either.Right),
-        NotPredicate negated => LowerCases(negated.Operand),
+        AndPredicate both => ChangesCase(both.Left) || ChangesCase(both.Right),
+        OrPredicate either => ChangesCase(either.Left) || ChangesCase(either.Right),
+        NotPredicate negated => ChangesCase(negated.Operand),
         TextMatch m => m.Operator == TextMatchOperator.CiContains,
-        ValueComparison c => LowerCases(c.Left) || LowerCases(c.Right),
+        ValueComparison c => ChangesCase(c.Left) || ChangesCase(c.Right),
+        TextTest t => ChangesCase(t.Text) || ChangesCase(t.Affix),
         _ => false,
     };
 
-    private static bool LowerCases(Operand operand) => operand switch
+    private static bool ChangesCase(Operand operand) => operand switch
     {
-        Arithmetic a => LowerCases(a.Left) || LowerCases(a.Right),
-        Negation n => LowerCases(n.Operand),
-        Conditional c => LowerCases(c.Condition) || LowerCases(c.Then) || LowerCases(c.Else),
+        Arithmetic a => ChangesCase(a.Left) || ChangesCase(a.Right),
+        Negation n => ChangesCase(n.Operand),
+        Conditional c => ChangesCase(c.Condition) || ChangesCase(c.Then) || ChangesCase(c.Else),
+        FunctionCall f => f.Function.ChangesCase() || f.Arguments.Any(ChangesCase),
         _ => false,
     };
 
@@ -99,6 +106,14 @@ public sealed class EventPredicate
 
             case ValueComparison c:
                 return ValueComparison(c);
+            case TextTest test:
+                {
+                    var (text, affix) = (Text(test.Text), Text(test.Affix));
+                    return test.Operator == TextTestOperator.StartsWith
+                        ? e => text(e) is { } t && affix(e) is { } a && t.StartsWith(a, StringComparison.Ordinal)
+                        : e => text(e) is { } t && affix(e) is { } a && t.EndsWith(a, StringComparison.Ordinal);
+                }
+
             case InList list:
                 {
                     // Exactly the OR of property = value for each value.
@@ -127,6 +142,12 @@ public sealed class EventPredicate
                     // Severity, not alphabetical; a level outside the scale has no rank, so it never matches.
                     var rank = BuiltInExtensions.Severity(((StringLiteral)c.Value).Value);
                     return e => BuiltInExtensions.Severity(e.Level) is var r && r >= 0 && Holds(r.CompareTo(rank), op);
+                }
+
+            case BuiltInProperty { Field: BuiltIn.Timestamp } when c.Value is NowLiteral { Offset: var offset }:
+                {
+                    var time = _time;
+                    return e => Holds(Microseconds(e.Timestamp).CompareTo(Microseconds(time.GetUtcNow() + offset)), op);
                 }
 
             case BuiltInProperty { Field: BuiltIn.Timestamp }:
@@ -264,6 +285,24 @@ public sealed class EventPredicate
                     return e => condition(e) ? then(e) : otherwise(e);
                 }
 
+            case FunctionCall { Function: TqlFunction.Length } f:
+                {
+                    var text = Text(f.Arguments[0]);
+                    return e => text(e) is { } t ? CodePoints(t, t.Length) : null;
+                }
+
+            case FunctionCall { Function: TqlFunction.IndexOf } f:
+                {
+                    var (text, search) = (Text(f.Arguments[0]), Text(f.Arguments[1]));
+                    return e => text(e) is { } t && search(e) is { } s
+                        ? t.IndexOf(s, StringComparison.Ordinal) is var at && at < 0 ? -1 : CodePoints(t, at)
+                        : null;
+                }
+
+            case FunctionCall { Function: TqlFunction.HourOfDay }:
+                return e => e.Timestamp.UtcDateTime.Hour;
+            case FunctionCall { Function: TqlFunction.DayOfWeek }:
+                return e => (int)e.Timestamp.UtcDateTime.DayOfWeek;
             default:
                 return _ => null;
         }
@@ -287,6 +326,38 @@ public sealed class EventPredicate
                     var (condition, then, otherwise) = (Build(c.Condition), Text(c.Then), Text(c.Else));
                     return e => condition(e) ? then(e) : otherwise(e);
                 }
+
+            case FunctionCall { Function: TqlFunction.Lower } f:
+                {
+                    var (text, mapping) = (Text(f.Arguments[0]), _caseMapping);
+                    return e => text(e) is { } t ? mapping.ToLower(t) : null;
+                }
+
+            case FunctionCall { Function: TqlFunction.Upper } f:
+                {
+                    var (text, mapping) = (Text(f.Arguments[0]), _caseMapping);
+                    return e => text(e) is { } t ? mapping.ToUpper(t) : null;
+                }
+
+            case FunctionCall { Function: TqlFunction.Substring } f:
+                {
+                    var text = Text(f.Arguments[0]);
+                    var start = (int)((NumberLiteral)f.Arguments[1]).Value;
+                    var length = f.Arguments.Count > 2 ? (int)((NumberLiteral)f.Arguments[2]).Value : int.MaxValue;
+                    return e => text(e) is { } t ? Substring(t, start, length) : null;
+                }
+
+            case FunctionCall { Function: TqlFunction.TypeOf, Arguments: [AttributeProperty { Path: var path }] }:
+                return e => Resolve(e, path)?.ValueKind switch
+                {
+                    JsonValueKind.String => "string",
+                    JsonValueKind.Number => "number",
+                    JsonValueKind.True or JsonValueKind.False => "boolean",
+                    JsonValueKind.Null => "null",
+                    JsonValueKind.Object => "object",
+                    JsonValueKind.Array => "array",
+                    _ => null,
+                };
 
             default:
                 return _ => null;
@@ -487,6 +558,42 @@ public sealed class EventPredicate
 
         // Surrogates (U+10000 and up) sort after the rest of the BMP.
         static int Weight(char c) => char.IsSurrogate(c) ? c + 0x10000 : c;
+    }
+
+    // The number of code points in text[..end] (a surrogate pair is one).
+    private static int CodePoints(string text, int end)
+    {
+        var count = end;
+        for (var i = 0; i < end - 1; i++)
+        {
+            if (char.IsHighSurrogate(text[i]) && char.IsLowSurrogate(text[i + 1]))
+            {
+                count--;
+                i++;
+            }
+        }
+
+        return count;
+    }
+
+    // At most length code points from code point start; empty past the end.
+    private static string Substring(string text, int start, int length)
+    {
+        var (from, codePoint) = (0, 0);
+        for (; from < text.Length && codePoint < start; codePoint++)
+        {
+            from += IsPair(text, from) ? 2 : 1;
+        }
+
+        var to = from;
+        for (var taken = 0; to < text.Length && taken < length; taken++)
+        {
+            to += IsPair(text, to) ? 2 : 1;
+        }
+
+        return text[from..to];
+
+        static bool IsPair(string text, int i) => char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]);
     }
 
     // Lower-cases one code point at a time (simple case mapping), as the store does.
