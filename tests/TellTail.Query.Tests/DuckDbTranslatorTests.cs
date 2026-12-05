@@ -90,6 +90,9 @@ public sealed class DuckDbTranslatorTests
         { "@SpanId = null", "(span_id IS NULL)", [] },
         { "@MessageTemplate = 'Hi {Name}'", "(message_template = $tql0)", ["Hi {Name}"] },
         { "@EventType = 3735928559", "(template_hash = $tql0)", [3735928559.0] },
+        { "@EventType = 4.5", "(CAST(template_hash AS DOUBLE) = CAST($tql0 AS DOUBLE))", [4.5] },
+        { "@EventType >= 4294967296", "(CAST(template_hash AS DOUBLE) >= CAST($tql0 AS DOUBLE))", [4294967296.0] },
+        { "@EventType in [4.5, -1]", "false", [] },
         {
             "@Id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'", "(id = $tql0)",
             [Guid.Parse("0193a5c2-7d1e-7c3a-8f00-123456789abc")]

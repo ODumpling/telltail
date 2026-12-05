@@ -427,6 +427,12 @@ public static class SqlTranslator
             {
                 (expression, bound) = (dialect.UuidOrder(expression), dialect.UuidOrder(bound));
             }
+            else if (c.Property is BuiltInProperty { Field: BuiltIn.EventType } && value is double number && !IsEventType(number))
+            {
+                // template_hash is an unsigned 32-bit column: a number it can't hold (negative, fractional, too large)
+                // would be converted to the column's type (an error, or rounded), so compare both as doubles, like live tail.
+                (expression, bound) = (dialect.Double(expression), dialect.Double(bound));
+            }
 
             var comparison = $"{expression} {Symbol(c.Operator)} {bound}";
             return nullable ? $"coalesce({comparison}, false)" : $"({comparison})";
@@ -451,7 +457,10 @@ public static class SqlTranslator
         private string InListTerms(InList list)
         {
             var terms = new List<string>();
-            foreach (var group in list.Values.GroupBy(v => v is NullLiteral ? null : (SqlType?)Value(v).Type))
+            var listed = list.Property is BuiltInProperty { Field: BuiltIn.EventType }
+                ? list.Values.Where(v => v is not NumberLiteral n || IsEventType(n.Value)) // no event type equals the others
+                : list.Values;
+            foreach (var group in listed.GroupBy(v => v is NullLiteral ? null : (SqlType?)Value(v).Type))
             {
                 var values = group.ToList();
                 if (list.Property is ResourceProperty && group.Key is { } other && other != SqlType.String)
@@ -570,6 +579,9 @@ public static class SqlTranslator
             UuidLiteral u => (u.Value, SqlType.Uuid),
             _ => throw new NotSupportedException($"Unsupported literal {literal.GetType().Name}."),
         };
+
+        // A number the unsigned 32-bit event type column holds exactly.
+        private static bool IsEventType(double value) => value is >= 0 and <= uint.MaxValue && Math.Floor(value) == value;
 
         private static NotSupportedException Unsupported(Property property) => new($"Unsupported property {property.GetType().Name}.");
     }
