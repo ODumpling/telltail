@@ -365,7 +365,9 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
     // An aggregate, a group by key or a function's argument is a value: no conditions, and no now() (it only compares
     // with @Timestamp). has() takes a property only.
     const atGroupKey = select && !call && /\bgroup\s+by\b/i.test(text) && (prev?.text.toLowerCase() === 'by' || prev?.type === 'comma')
-    const conditions = !atAggregate && !atGroupKey && !call
+    // An if's then and else branches are values too.
+    const atBranch = !!prev && /^(then|else)$/i.test(prev.text) && keywords.has(before.length - 1)
+    const conditions = !atAggregate && !atGroupKey && !call && !atBranch
     const values = call !== 'has'
     const options: Completion[] = [
       ...names.map((name) => ({ label: `@${name}`, type: 'constant' })),

@@ -167,6 +167,12 @@ describe('tqlCompletions', () => {
     expect(labels('has(l|')).not.toEqual(expect.arrayContaining(['lower']))
     expect(labels('has(l|')).not.toEqual(expect.arrayContaining(['if']))
     expect(labels('a in [1, 2] and s|')).toEqual(expect.arrayContaining(['starts_with', 'now']))
+    // An if's branches are values; its condition isn't.
+    expect(labels('if a = 1 then s|')).toEqual(expect.arrayContaining(['lower', 'if']))
+    expect(labels('if a = 1 then s|')).not.toEqual(expect.arrayContaining(['starts_with']))
+    expect(labels("lower(if a = 1 then 'x' else n|")).not.toEqual(expect.arrayContaining(['now']))
+    expect(labels("lower(if a = 1 then 'x' else n|")).not.toEqual(expect.arrayContaining(['has']))
+    expect(labels('lower(if s|')).toEqual(expect.arrayContaining(['starts_with', 'has']))
   })
 
   it('stays quiet until something is typed, unless asked', () => {
