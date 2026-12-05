@@ -17,6 +17,7 @@ using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
 using TellTail.Data.Signals;
 using TellTail.Data.Users;
+using TellTail.Data.Workspaces;
 
 namespace TellTail.Data;
 
@@ -48,6 +49,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<PinnedEvent> PinnedEvents => Set<PinnedEvent>();
 
     public DbSet<QueryHistoryEntry> QueryHistory => Set<QueryHistoryEntry>();
+
+    public DbSet<Workspace> Workspaces => Set<Workspace>();
+
+    public DbSet<WorkspaceDefault> WorkspaceDefaults => Set<WorkspaceDefault>();
 
     /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
@@ -140,6 +145,33 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         queryHistory.Property(q => q.Query).HasMaxLength(QueryHistoryEntry.MaxQueryLength);
         queryHistory.HasIndex(q => new { q.UserId, q.Kind, q.Id });
         queryHistory.HasOne<TellTailUser>().WithMany().HasForeignKey(q => q.UserId).OnDelete(DeleteBehavior.Cascade);
+
+        // A workspace's signals and dashboards: deleting either side drops the link. Deleting the owner deletes a
+        // personal workspace; deleting the user or the workspace deletes a default.
+        var workspace = modelBuilder.Entity<Workspace>();
+        workspace.Property(w => w.Title).HasMaxLength(Workspace.MaxTitleLength);
+        workspace.HasIndex(w => w.OwnerId);
+        workspace.HasOne<TellTailUser>().WithMany().HasForeignKey(w => w.OwnerId).OnDelete(DeleteBehavior.Cascade);
+        workspace.HasMany(w => w.Signals).WithMany().UsingEntity(
+            "WorkspaceSignals",
+            l => l.HasOne(typeof(Signal)).WithMany().HasForeignKey("SignalId").OnDelete(DeleteBehavior.Cascade),
+            r => r.HasOne(typeof(Workspace)).WithMany().HasForeignKey("WorkspaceId").OnDelete(DeleteBehavior.Cascade),
+            j => j.HasKey("WorkspaceId", "SignalId"));
+        workspace.HasMany(w => w.Dashboards).WithMany().UsingEntity(
+            "WorkspaceDashboards",
+            l => l.HasOne(typeof(Dashboard)).WithMany().HasForeignKey("DashboardId").OnDelete(DeleteBehavior.Cascade),
+            r => r.HasOne(typeof(Workspace)).WithMany().HasForeignKey("WorkspaceId").OnDelete(DeleteBehavior.Cascade),
+            j => j.HasKey("WorkspaceId", "DashboardId"));
+        workspace.OwnsMany(w => w.Queries, query =>
+        {
+            query.ToJson();
+            query.Property(q => q.Kind).HasConversion<string>();
+        });
+
+        var workspaceDefault = modelBuilder.Entity<WorkspaceDefault>();
+        workspaceDefault.HasKey(d => d.UserId);
+        workspaceDefault.HasOne<TellTailUser>().WithMany().HasForeignKey(d => d.UserId).OnDelete(DeleteBehavior.Cascade);
+        workspaceDefault.HasOne<Workspace>().WithMany().HasForeignKey(d => d.WorkspaceId).OnDelete(DeleteBehavior.Cascade);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

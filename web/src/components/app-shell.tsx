@@ -1,10 +1,12 @@
-import { useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bell, LayoutDashboard, ListTree, LogOut, ScrollText, Settings, type LucideIcon } from 'lucide-react'
+import { Bell, Layers, LayoutDashboard, ListTree, LogOut, ScrollText, Settings, type LucideIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { authStateQuery, logout, versionQuery } from '@/lib/api'
+import { hasRole } from '@/lib/auth'
+import { useWorkspace } from '@/lib/workspaces'
 
 type NavItem = { to: string; label: string; icon: LucideIcon }
 
@@ -12,6 +14,7 @@ const navItems: NavItem[] = [
   { to: '/events', label: 'Events', icon: ScrollText },
   { to: '/traces', label: 'Traces', icon: ListTree },
   { to: '/dashboards', label: 'Dashboards', icon: LayoutDashboard },
+  { to: '/workspaces', label: 'Workspaces', icon: Layers },
   { to: '/alerts', label: 'Alerts', icon: Bell },
   { to: '/settings', label: 'Settings', icon: Settings },
 ]
@@ -24,6 +27,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <img src="/favicon.svg" alt="" className="size-6" />
           <span className="font-semibold tracking-tight">TellTail</span>
         </div>
+        <WorkspaceSwitcher />
         <nav aria-label="Main" className="flex flex-1 flex-col gap-0.5 px-2">
           {navItems.map(({ to, label, icon: Icon }) => (
             <Link
@@ -43,6 +47,53 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </aside>
       <main className="min-w-0 flex-1">{children}</main>
+    </div>
+  )
+}
+
+/**
+ * Chooses the workspace whose signals, dashboards and saved queries the pages list (this browser only); "All" lists
+ * everything.
+ */
+function WorkspaceSwitcher() {
+  const id = useId()
+  const { data: auth } = useQuery(authStateQuery)
+  const { workspaces, current, choose } = useWorkspace()
+  if (!hasRole(auth, 'Viewer')) return null
+  const shared = workspaces?.filter((w) => w.shared) ?? []
+  const personal = workspaces?.filter((w) => !w.shared) ?? []
+
+  return (
+    <div className="flex flex-col gap-1 px-4 pb-3">
+      <label htmlFor={id} className="text-xs text-muted-foreground">
+        Workspace
+      </label>
+      <select
+        id={id}
+        className="h-8 w-full rounded-md border bg-background px-2 text-sm"
+        value={current?.id ?? ''}
+        onChange={(e) => choose(e.target.value ? Number(e.target.value) : null)}
+      >
+        <option value="">All</option>
+        {shared.length > 0 && (
+          <optgroup label="Shared">
+            {shared.map((w) => (
+              <option key={w.id} value={w.id}>
+                {w.title}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {personal.length > 0 && (
+          <optgroup label="Personal">
+            {personal.map((w) => (
+              <option key={w.id} value={w.id}>
+                {w.title}
+              </option>
+            ))}
+          </optgroup>
+        )}
+      </select>
     </div>
   )
 }

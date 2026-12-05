@@ -56,6 +56,7 @@ export default defineConfig({
           { text: 'Live tail and signals', link: '/features/live-tail-signals' },
           { text: 'Dashboards and alerts', link: '/features/dashboards-alerts' },
           { text: 'Pinned events', link: '/features/pinned-events' },
+          { text: 'Workspaces', link: '/features/workspaces' },
         ],
       },
       {

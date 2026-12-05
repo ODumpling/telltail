@@ -50,6 +50,7 @@ public sealed class AuditTests : IAsyncDisposable
         var alertId = 0;
         var dashboardId = 0;
         var signalId = 0;
+        var workspaceId = 0;
         var channelId = 0;
         var eventId = Guid.Empty;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
@@ -123,6 +124,18 @@ public sealed class AuditTests : IAsyncDisposable
                 return response;
             }),
             ("UpdateSignal", AuditActions.SignalUpdate, () => admin.PutAsJsonAsync($"/api/signals/{signalId}", new { title = "Errors", filter = "@Level >= 'Error'" }, Ct)),
+            ("CreateWorkspace", AuditActions.WorkspaceCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/workspaces", new { title = "Team", shared = true, signalIds = new[] { signalId } }, Ct);
+                workspaceId = (await response.Content.ReadFromJsonAsync<WorkspaceEndpoints.WorkspaceDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateWorkspace", AuditActions.WorkspaceUpdate, () => admin.PutAsJsonAsync(
+                $"/api/workspaces/{workspaceId}",
+                new { title = "Team", signalIds = new[] { signalId }, queries = new[] { new { title = "q", kind = "events", query = "'secret-ish saved'" } } },
+                Ct)),
+            ("SetDefaultWorkspace", AuditActions.WorkspaceSetDefault, () => admin.PutAsJsonAsync("/api/workspaces/default", new { workspaceId }, Ct)),
+            ("DeleteWorkspace", AuditActions.WorkspaceDelete, () => admin.DeleteAsync($"/api/workspaces/{workspaceId}", Ct)),
             ("DeleteSignal", AuditActions.SignalDelete, () => admin.DeleteAsync($"/api/signals/{signalId}", Ct)),
             ("PinEvent", AuditActions.EventPin, async () =>
             {
@@ -162,6 +175,9 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceCreate, TargetType: AuditTargets.Workspace, TargetName: "Team", Details: "Shared; 1 signal, 0 dashboards, 0 queries" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceUpdate, Details: "Changed queries; 1 signal, 0 dashboards, 1 query" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceSetDefault, TargetType: AuditTargets.Workspace, TargetName: "Team" });
         Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, Details: null } && e.TargetName!.StartsWith("Information event at ", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.QueryHistoryClear, TargetType: AuditTargets.User, Details: "1 query (events)" } && e.TargetId == adminUser.Id);
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
@@ -169,7 +185,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

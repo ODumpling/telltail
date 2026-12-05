@@ -281,7 +281,23 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(HttpStatusCode.Created, alert.StatusCode);
             var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
             dashboardId = await CreateDashboard(admin, "Ops");
-            (await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+            var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
+            Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
+            var signalId = (await signal.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            var workspace = await admin.PostAsJsonAsync(
+                "/api/workspaces",
+                new
+                {
+                    title = "Team",
+                    shared = true,
+                    signalIds = new[] { signalId },
+                    dashboardIds = new[] { dashboardId },
+                    queries = new[] { new { title = "Errors", kind = "events", query = "@Level = 'Error'" } },
+                },
+                Ct);
+            Assert.Equal(HttpStatusCode.Created, workspace.StatusCode);
+            var workspaceId = (await workspace.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            (await admin.PutAsJsonAsync("/api/workspaces/default", new { workspaceId }, Ct)).EnsureSuccessStatusCode();
             await Ingest(server.CreateClient(), token);
             var eventId = (await admin.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Single().Id;
             Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "kept" }, Ct)).StatusCode);
@@ -342,6 +358,9 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
             Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
             Assert.Equal("Errors", (await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct))[0].GetProperty("title").GetString());
+            var team = (await admin.GetFromJsonAsync<JsonElement>("/api/workspaces", Ct))[0];
+            Assert.Equal(("Team", true, 1, 1), (team.GetProperty("title").GetString(), team.GetProperty("isDefault").GetBoolean(), team.GetProperty("signalIds").GetArrayLength(), team.GetProperty("dashboardIds").GetArrayLength()));
+            Assert.Equal("@Level = 'Error'", team.GetProperty("queries")[0].GetProperty("query").GetString());
             var retention = await admin.GetFromJsonAsync<JsonElement>("/api/retention", Ct);
             Assert.Equal(30, retention.GetProperty("eventsDays").GetInt32());
             var audit = await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=apikey&limit=500", Ct);

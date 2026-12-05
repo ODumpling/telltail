@@ -6,13 +6,19 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { ApiError, authStateQuery, createDashboard, dashboardsQuery } from '@/lib/api'
+import { ApiError, authStateQuery, createDashboard, dashboardsQuery, updateWorkspace, workspacesQuery } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
 import { describeTimeRange } from '@/lib/time-range'
+import { useWorkspace, workspaceInput } from '@/lib/workspaces'
 
-/** Every dashboard; Editors create new ones here (then add panels on the dashboard itself). */
+/**
+ * Every dashboard, or the current workspace's; Editors create new ones here (then add panels on the dashboard itself).
+ * A new one joins the current workspace when the user may change it.
+ */
 export function DashboardsPage() {
-  const { data, isPending, isError } = useQuery(dashboardsQuery)
+  const { data: all, isPending, isError } = useQuery(dashboardsQuery)
+  const { current: workspace, choose } = useWorkspace()
+  const data = workspace && all ? all.filter((d) => workspace.dashboardIds.includes(d.id)) : all
   const { data: auth } = useQuery(authStateQuery)
   const canEdit = hasRole(auth, 'Editor')
   const [creating, setCreating] = useState(false)
@@ -36,14 +42,25 @@ export function DashboardsPage() {
 
       {creating && <NewDashboardForm onCancel={() => setCreating(false)} />}
 
+      {workspace && all && (
+        <p role="status" className="text-sm text-muted-foreground">
+          Showing the {data!.length === 1 ? 'dashboard' : `${data!.length} dashboards`} in {workspace.title} ({all.length} in all).{' '}
+          <Button variant="link" size="sm" className="h-auto p-0" onClick={() => choose(null)}>
+            Show all
+          </Button>
+        </p>
+      )}
+
       {isPending ? (
         <p className="text-sm text-muted-foreground">Loading dashboards…</p>
       ) : isError ? (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t load dashboards. Check that the server is running, then reload.
         </p>
-      ) : data.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No dashboards yet.{canEdit ? ' Create one to chart your events.' : ''}</p>
+      ) : data!.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          {workspace ? 'This workspace has no dashboards.' : `No dashboards yet.${canEdit ? ' Create one to chart your events.' : ''}`}
+        </p>
       ) : (
         <Table>
           <TableHeader>
@@ -55,7 +72,7 @@ export function DashboardsPage() {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {data.map((dashboard) => (
+            {data!.map((dashboard) => (
               <TableRow key={dashboard.id}>
                 <TableCell className="font-medium">
                   <Link
@@ -81,12 +98,21 @@ export function DashboardsPage() {
 
 function NewDashboardForm({ onCancel }: { onCancel: () => void }) {
   const queryClient = useQueryClient()
+  const { current: workspace } = useWorkspace()
   const navigate = useNavigate()
   const id = useId()
   const [title, setTitle] = useState('')
   const [error, setError] = useState<string | null>(null)
   const create = useMutation({
-    mutationFn: () => createDashboard({ title: title.trim(), timeRange: '24h', refreshInterval: null, panels: [] }),
+    mutationFn: async () => {
+      const dashboard = await createDashboard({ title: title.trim(), timeRange: '24h', refreshInterval: null, panels: [] })
+      if (workspace?.canEdit) {
+        // Best effort: the dashboard exists either way.
+        await updateWorkspace(workspace.id, { ...workspaceInput(workspace), dashboardIds: [...workspace.dashboardIds, dashboard.id] }).catch(() => undefined)
+        void queryClient.invalidateQueries({ queryKey: workspacesQuery.queryKey })
+      }
+      return dashboard
+    },
     onSuccess: (dashboard) => {
       void queryClient.invalidateQueries({ queryKey: dashboardsQuery.queryKey })
       void navigate({ to: '/dashboards/$dashboardId', params: { dashboardId: String(dashboard.id) }, search: {} })

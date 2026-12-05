@@ -119,6 +119,19 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | `PUT` | `/api/signals/{id}` | Editor | `{ title, filter }` |
 | `DELETE` | `/api/signals/{id}` | Editor | Delete |
 
+## Workspaces
+
+Shared workspaces are seen by everyone and managed by Editors; personal ones only by their owner (another user's answers 404). See [Workspaces](/features/workspaces).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/workspaces` | Viewer | The shared workspaces and the caller's own → `[{ id, title, shared, canEdit, isDefault, signalIds, dashboardIds, queries, createdAt, updatedAt }]` |
+| `GET` | `/api/workspaces/{id}` | Viewer | One workspace |
+| `POST` | `/api/workspaces` | Viewer (shared: Editor) | `{ title, shared, signalIds, dashboardIds, queries: [{ title, kind, query }] }`; `shared` is false by default (true while sign-in is off); `kind` is `events`, `aggregates` or `traces` |
+| `PUT` | `/api/workspaces/{id}` | Owner (shared: Editor) | Same body; replaces the title and lists (shared or personal can't change) |
+| `DELETE` | `/api/workspaces/{id}` | Owner (shared: Editor) | Delete |
+| `PUT` | `/api/workspaces/default` | Viewer | `{ workspaceId }`: the caller's default workspace (null for none); needs sign-in |
+
 ## Pinned events
 
 See [Pinned events](/features/pinned-events).

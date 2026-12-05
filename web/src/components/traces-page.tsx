@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { FilterForm } from '@/components/events-page'
+import { SaveQueryButton } from '@/components/save-query-button'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { InvalidFilterError, isTraceId, queryErrorMessage, tracesQuery, type TraceSort } from '@/lib/api'
 import type { TimeRange } from '@/lib/time-range'
@@ -54,6 +55,7 @@ export function TracesPage() {
         </div>
         <div className="flex shrink-0 gap-2">
           <TimeRangePicker value={range} onChange={applyRange} />
+          <SaveQueryButton key={filter} query={filter} kind="traces" />
           <Button variant="outline" size="sm" onClick={reload} disabled={isFetching}>
             <RefreshCw className={isFetching ? 'animate-spin' : undefined} aria-hidden />
             Refresh
