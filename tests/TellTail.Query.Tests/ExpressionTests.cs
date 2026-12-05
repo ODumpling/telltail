@@ -241,7 +241,7 @@ public sealed class ExpressionTests
     [Fact]
     public void Translates_to_clickhouse()
     {
-        var number = $"multiIf(JSONType({ChRaw}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({ChRaw}), JSONType({ChRaw}) = 'Null' AND match({ChRaw}, '^-?[0-9]+$'), toFloat64OrNull({ChRaw}), NULL)";
+        var number = $"arrayMap(tql_r -> multiIf(JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat(tql_r), JSONType(tql_r) = 'Null' AND match(tql_r, '^-?[0-9]+$'), toFloat64OrNull(tql_r), NULL), [{ChRaw}])[1]";
 
         var result = SqlTranslator.Translate(TqlParser.Parse("a / b % 2 > 1"), ClickHouseDialect.Instance);
 
