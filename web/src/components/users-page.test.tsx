@@ -171,7 +171,7 @@ describe('Role-based UI', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings/storage'))
     const nav = await screen.findByRole('navigation', { name: 'Settings' })
-    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Storage', 'Pinned events'])
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Storage', 'Pinned events', 'Access tokens'])
     expect(screen.getByText(role)).toBeInTheDocument()
     expect(await screen.findByText('Retention hasn’t run since the server started.')).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Retention settings' })).not.toBeInTheDocument()
@@ -204,7 +204,7 @@ describe('Role-based UI', () => {
 
     expect(await screen.findByText(/Only Admins can use this page/)).toBeInTheDocument()
     const nav = screen.getByRole('navigation', { name: 'Settings' })
-    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Storage', 'Pinned events'])
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['Storage', 'Pinned events', 'Access tokens'])
   })
 
   it('Admin sees every Settings section', async () => {
@@ -214,6 +214,6 @@ describe('Role-based UI', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings/api-keys'))
     const nav = await screen.findByRole('navigation', { name: 'Settings' })
-    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Redaction', 'Ingest filters', 'Forwarding', 'Retention', 'Audit log', 'Storage', 'Pinned events'])
+    expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual(['API keys', 'Users', 'Redaction', 'Ingest filters', 'Forwarding', 'Retention', 'Audit log', 'Storage', 'Pinned events', 'Access tokens'])
   })
 })

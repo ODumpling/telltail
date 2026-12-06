@@ -7,8 +7,8 @@ The UI and API need a signed-in user. On a new server, the first visit creates t
 - Passwords need at least 12 characters.
 - Five wrong passwords lock the account for 5 minutes. Setup and sign-in are also rate limited per client IP (`Auth:LoginAttemptsPerMinute`, default 10).
 - Sessions use the `TellTail.Auth` cookie (HttpOnly, SameSite=Strict), valid for 7 days and renewed while in use.
-- Every request reloads the user: role changes apply immediately, and disabling, deleting or resetting a user's password ends their sessions.
-- `Auth:Enabled=false` turns sign-in off entirely: every API is open and the UI skips setup and sign-in. Only for local development; ingest API keys are unaffected.
+- Every request reloads the user: role changes apply immediately, and disabling, deleting or resetting a user's password ends their sessions and revokes their [access tokens](#access-tokens).
+- `Auth:Enabled=false` turns sign-in off entirely: every API is open and the UI skips setup and sign-in, and there are no access tokens (none are needed). Only for local development; ingest API keys are unaffected.
 
 ## Roles
 
@@ -26,18 +26,34 @@ The UI hides what a role can't do, and the server enforces it. Admins can't chan
 ## API access
 
 - **Ingest** uses [API keys](/ingest/#api-keys), never the sign-in cookie. [Syslog](/ingest/syslog) and [GELF](/ingest/gelf) listeners (UDP, TCP and TLS) are the exception: they can't carry a key, so anyone who reaches their ports can send events (GELF over HTTP, `POST /ingest/gelf`, takes a key like other ingest). They are off by default; when on, bind them to an internal address and firewall them. TCP and TLS listeners cap open connections (`MaxConnections`) and close any that go quiet for `IdleTimeout`; while more than half the slots are taken, they also close any that have sent no complete message within `FirstMessageTimeout` (30 seconds; TLS: after the handshake), so silent connections can't hold every slot. GELF UDP listeners drop messages larger than `MaxMessageSize` once decompressed (128 KiB by default); that guard is per message, so a flood of small compressed datagrams is bounded by the listeners' memory budget (`MaxBufferedBytes`) and, once queued, by the ingest queue's count of events (`Ingest:QueueCapacity`), not their size.
-- **Reading** (`GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces`, `/api/traces/{id}`, `/api/properties`) accepts a signed-in user or an API key with the **Read events** permission. Use a read key for scripts.
-- Everything else needs a signed-in user with the right role.
+- **Reading** (`GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces`, `/api/traces/{id}`, `/api/properties`, live tail) accepts a signed-in user or an API key with the **Read events** permission. Use a read key for scripts that only read.
+- Everything else needs a signed-in user with the right role: the sign-in cookie, or for scripts and the [command-line client](/guide/cli) a personal access token.
 - **Outbound requests:** [event forwarding](/operations/forwarding) posts events from the server to the URLs Admins save, private and loopback addresses included (the `Alerts:Webhook:*` address rules apply only to alert webhooks), so only Admins can set outputs up. Redirects aren't followed and the output's API key is never returned or logged.
 
 ### CSRF header
 
-Requests that use the sign-in cookie and change something (anything but `GET`/`HEAD`), and every `POST` to `/api/auth/*`, must send the header `X-TellTail-Csrf` (any value). Browsers can't add it to cross-site requests without a CORS preflight, which the server never grants. Requests without it get `400`. Ingest is exempt.
+Requests that use the sign-in cookie and change something (anything but `GET`/`HEAD`), and every `POST` to `/api/auth/*` without an access token, must send the header `X-TellTail-Csrf` (any value). Browsers can't add it to cross-site requests without a CORS preflight, which the server never grants. Requests without it get `400`. Ingest is exempt, and so are requests with an access token and no cookie: a cross-site page can't add the `Authorization` header either. A request with both the cookie and a token still needs the header (and acts as the token's user).
 
 ```sh
 curl -c jar -b jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
   -d '{"userName":"admin","password":"..."}' http://localhost:5341/api/auth/login
 ```
+
+### Access tokens
+
+A personal access token lets a script or the [command-line client](/guide/cli) act as you, with your role: everything you can do in the UI, including managing signals, dashboards, alerts and (as an Admin) API keys and users. Create one under **Settings › Access tokens** (any role) and send it as `Authorization: Bearer ttu_…`.
+
+```sh
+curl -H "Authorization: Bearer $TELLTAIL_TOKEN" http://localhost:5341/api/signals
+```
+
+- The token is shown once; the server keeps only its SHA-256 hash. Tokens start with `ttu_` (API keys with `tt_`).
+- Tokens always expire: 90 days by default, at most 365.
+- Each request reloads the user and their role, so a role change applies at once. Disabling the user, resetting their password or deleting them revokes all their tokens (re-enabling doesn't bring them back). Revoke a single token under **Settings › Access tokens**; Admins see and revoke anyone's under **Settings › Users › Tokens**.
+- A token can't create tokens: that needs a password or single sign-on sign-in, so a leaked token can't be turned into a longer-lived one. It can revoke itself (`telltail logout`).
+- A token isn't an ingest key; ingest endpoints refuse it. Use an [API key](/ingest/#api-keys) to send events.
+- On the live tail hub (`/hubs/tail`) only, a token may also come as the `access_token` query parameter, since browsers can't put headers on WebSockets. Elsewhere a token in the URL is ignored.
+- When the token was last used is shown to within 5 minutes.
 
 ## HTTPS
 
@@ -94,6 +110,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 
 - Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user), `auth.logout`
 - Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity linked to a user)
+- Access tokens: `access_token.create`, `access_token.revoke` (the token's name and expiry; never the token)
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`
 - Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)

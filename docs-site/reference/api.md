@@ -11,10 +11,10 @@ Everything the UI does goes through this JSON API, so scripts can do the same. A
 | --- | --- |
 | Public | No sign-in |
 | Ingest | An API key with ingest permission (`Authorization: Bearer <key>`, the compat header or `?apiKey=<key>`), or none when `Ingest:RequireApiKey=false` |
-| Read | A signed-in user, or an API key with read permission |
-| Viewer, Editor, Admin | A signed-in user with at least that role |
+| Read | A signed-in user (cookie or access token), or an API key with read permission |
+| Viewer, Editor, Admin | A signed-in user (cookie or [access token](#access-tokens)) with at least that role |
 
-- **Sign-in** is the `TellTail.Auth` cookie from `POST /api/auth/login`. Cookie requests with any method but `GET`, `HEAD` and `OPTIONS` (`POST /api/query` included), and every `POST /api/auth/*`, need the `X-TellTail-Csrf` header; ingest is exempt ([Security](/operations/security#csrf-header)).
+- **Sign-in** is the `TellTail.Auth` cookie from `POST /api/auth/login`, or for scripts a personal [access token](#access-tokens) (`Authorization: Bearer ttu_…`). Cookie requests with any method but `GET`, `HEAD` and `OPTIONS` (`POST /api/query` included), and every `POST /api/auth/*` without an access token, need the `X-TellTail-Csrf` header; ingest, and access token requests without the cookie, are exempt ([Security](/operations/security#csrf-header)).
 - **Errors** with a body are RFC 9457 problem details (`401`, `403` and `404` may have none), except on ingest: CLEF returns its ingest result and OTLP a `google.rpc.Status`. Validation errors are `400` with `errors: { field: [message] }`; an invalid TQL query adds `position` and `length`. Query timeouts are `503` with `code: query_timeout`, and a range wider than `Query:MaxRange` (or no `from` while it is set) is `400` with `code: range_too_large`.
 - **Times** are ISO 8601. `from` is inclusive and `to` exclusive; no `from` means all time.
 
@@ -58,8 +58,8 @@ See [Sending data](/ingest/).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET`, `POST` | `/hubs/tail` | Viewer | SignalR hub (WebSockets): stream `Tail(filter, signals)` yields `{ events, dropped }` batches |
-| `POST` | `/hubs/tail/negotiate` | Viewer | SignalR connection negotiation |
+| `GET`, `POST` | `/hubs/tail` | Read | SignalR hub (WebSockets): stream `Tail(filter, signals)` yields `{ events, dropped }` batches. An access token may also come as `?access_token=` here (only here) |
+| `POST` | `/hubs/tail/negotiate` | Read | SignalR connection negotiation |
 
 ## Sign-in
 
@@ -71,14 +71,26 @@ See [Sending data](/ingest/).
 | `POST` | `/api/auth/logout` | Public | Clears the cookie |
 | `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
 
+## Access tokens
+
+A personal access token signs scripts and the [command-line client](/guide/cli) in as you, with your current role: send `Authorization: Bearer ttu_…`. Tokens expire (default 90 days, at most 365), can only be created from a cookie sign-in (not with another token), and end when you revoke them, when an Admin disables you, resets your password or deletes you. With `Auth:Enabled=false` there are no tokens (and none are needed). They are not ingest keys: ingest takes [API keys](#users-and-api-keys).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/auth/tokens` | Viewer | Your tokens → `[{ id, name, prefix, createdAt, expiresAt, lastUsedAt }]` (`lastUsedAt` to within 5 minutes; never the token) |
+| `POST` | `/api/auth/tokens` | Viewer | `{ name, expiresInDays? }` (1–365, default 90) → `201 { accessToken, token }` (the only time the token is returned); `403` with an access token |
+| `DELETE` | `/api/auth/tokens/{id}` | Viewer | Revoke one of your tokens (works with that token too) |
+| `GET` | `/api/users/{id}/tokens` | Admin | A user's tokens |
+| `DELETE` | `/api/users/{id}/tokens/{tokenId}` | Admin | Revoke a user's token |
+
 ## Users and API keys
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/users` | Admin | List users |
 | `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters |
-| `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }` |
-| `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions |
+| `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens |
+| `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens |
 | `DELETE` | `/api/users/{id}` | Admin | Delete a user |
 | `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
 | `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties? }` → `201 { apiKey, token }` (the only time the token is returned) |

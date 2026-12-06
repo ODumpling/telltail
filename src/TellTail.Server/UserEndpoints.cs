@@ -124,6 +124,7 @@ public static class UserEndpoints
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         IAuditLog audit,
+        UserAccessTokenService tokens,
         CancellationToken cancellationToken)
     {
         string? newRole = null;
@@ -192,7 +193,10 @@ public static class UserEndpoints
                 return ValidationProblem(changed);
             }
 
-            await audit.RecordAsync(disabled ? AuditActions.UserDisable : AuditActions.UserEnable, Target(user), cancellationToken: cancellationToken);
+            // Disabling also deletes the user's access tokens (re-enabling doesn't bring them back).
+            var revoked = disabled ? await tokens.DeleteAllAsync(user.Id, cancellationToken) : 0;
+            await audit.RecordAsync(
+                disabled ? AuditActions.UserDisable : AuditActions.UserEnable, Target(user), RevokedTokens(revoked), cancellationToken: cancellationToken);
         }
 
         await held.CommitAsync(cancellationToken);
@@ -209,6 +213,7 @@ public static class UserEndpoints
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         IAuditLog audit,
+        UserAccessTokenService tokens,
         CancellationToken cancellationToken)
     {
         await using var held = await gate.EnterAsync(db, cancellationToken);
@@ -245,7 +250,13 @@ public static class UserEndpoints
             return ValidationProblem(updated);
         }
 
-        await audit.RecordAsync(AuditActions.UserPasswordReset, Target(user), "Sessions ended, lockout cleared", cancellationToken: cancellationToken);
+        // Like the sessions, the user's access tokens end.
+        var revoked = await tokens.DeleteAllAsync(user.Id, cancellationToken);
+        await audit.RecordAsync(
+            AuditActions.UserPasswordReset,
+            Target(user),
+            revoked > 0 ? $"Sessions ended, lockout cleared, {RevokedTokens(revoked)}" : "Sessions ended, lockout cleared",
+            cancellationToken: cancellationToken);
         await held.CommitAsync(cancellationToken);
 
         if (id == users.GetUserId(http.User))
@@ -346,6 +357,13 @@ public static class UserEndpoints
             .GroupBy(a => a.UserId)
             .ToDictionary(g => g.Key, g => Role.All.First(r => g.Any(a => a.Role == r)));
     }
+
+    private static string? RevokedTokens(int count) => count switch
+    {
+        0 => null,
+        1 => "1 access token revoked",
+        _ => $"{count} access tokens revoked",
+    };
 
     /// <summary>Audit target for <paramref name="user"/> (id and a snapshot of the user name).</summary>
     internal static AuditTarget Target(TellTailUser user) => new(AuditTargets.User, user.Id, user.UserName);

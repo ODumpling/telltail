@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Data.ApiKeys;
 using TellTail.Data.Users;
 using TellTail.Query;
 
@@ -253,9 +254,10 @@ public sealed class LiveTailSubscription : IDisposable
 /// SignalR hub at <see cref="Path"/>: <c>Tail(filter, signals)</c> streams <see cref="LiveTailBatch"/>es of newly
 /// committed events matching the TQL filter AND the selected signals' filters (ids; unknown ones ignored; all events if
 /// neither; first an empty batch once subscribed) until the client cancels the stream or disconnects. An invalid filter
-/// or a <c>select</c> query fails the stream before it starts. Viewer cookie only.
+/// or a <c>select</c> query fails the stream before it starts. A signed-in user (cookie or access token) or an API key
+/// with read permission (<see cref="UserAuthentication.ReadPolicy"/>).
 /// </summary>
-[Authorize(Policy = UserAuthentication.ViewerPolicy)]
+[Authorize(Policy = UserAuthentication.ReadPolicy)]
 public sealed class TailHub(
     LiveTailBroadcaster broadcaster,
     IEventQuery events,
@@ -328,8 +330,8 @@ public sealed class TailHub(
         public long At;
     }
 
-    // The cookie was checked when the connection opened; re-check once RecheckInterval has passed so a disabled or
-    // deleted user, one whose sessions were ended, or one who lost the Viewer role, stops receiving events. (Expiry:
+    // The cookie, token or key was checked when the connection opened; re-check once RecheckInterval has passed so a disabled or
+    // deleted user, one whose sessions or token were ended, one who lost the Viewer role, or a revoked key stops receiving events. (Expiry:
     // CloseOnAuthenticationExpiration.)
     private async Task<bool> SignInHoldsAsync(SignInCheck check)
     {
@@ -338,7 +340,7 @@ public sealed class TailHub(
             return true;
         }
 
-        if (!await IsStillViewerAsync(Context.User))
+        if (!await IsStillAllowedAsync(Context.User))
         {
             return false;
         }
@@ -432,7 +434,9 @@ public sealed class TailHub(
         return EventPredicate.Compile(predicate, caseMapping, time);
     }
 
-    private async Task<bool> IsStillViewerAsync(ClaimsPrincipal? user)
+    // A read API key must still be active with read permission; a user (cookie or access token) still enabled with the
+    // same security stamp and the Viewer role, and an access token still unrevoked.
+    private async Task<bool> IsStillAllowedAsync(ClaimsPrincipal? user)
     {
         if (!auth.Value.Enabled)
         {
@@ -446,6 +450,16 @@ public sealed class TailHub(
 
         // A fresh scope: the hub's lives as long as the stream, and its context would serve a cached user.
         await using var scope = scopes.CreateAsyncScope();
+        if (user.GetRole() is null && ApiKeyAuthentication.GetApiKeyId(user) is { } keyId)
+        {
+            return await scope.ServiceProvider.GetRequiredService<ApiKeyService>().IsActiveAsync(keyId, ApiKeyPermissions.Read);
+        }
+
+        if (user.GetAccessTokenId() is { } tokenId && !await scope.ServiceProvider.GetRequiredService<UserAccessTokenService>().IsActiveAsync(tokenId))
+        {
+            return false;
+        }
+
         var signIn = scope.ServiceProvider.GetRequiredService<SignInManager<TellTailUser>>();
         if (await signIn.ValidateSecurityStampAsync(user) is not { } current)
         {

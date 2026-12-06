@@ -78,6 +78,8 @@ public static class AuditActions
     public const string UserLink = "user.link";
     public const string ApiKeyCreate = "apikey.create";
     public const string ApiKeyRevoke = "apikey.revoke";
+    public const string AccessTokenCreate = "access_token.create";
+    public const string AccessTokenRevoke = "access_token.revoke";
     public const string ApiKeyRedactionUpdate = "apikey.redaction_update";
     public const string RedactionUpdate = "redaction.update";
     public const string ApiKeyIngestFilterUpdate = "apikey.ingest_filter_update";
@@ -122,6 +124,7 @@ public static class AuditTargets
 {
     public const string User = "user";
     public const string ApiKey = "apikey";
+    public const string AccessToken = "access_token";
     public const string Settings = "settings";
     public const string Alert = "alert";
     public const string Dashboard = "dashboard";

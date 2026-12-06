@@ -17,6 +17,7 @@ public static class ApiEndpoints
             .AllowAnonymous();
 
         app.MapAuthEndpoints();
+        app.MapAccessTokenEndpoints();
         api.MapEventEndpoints();
         api.MapTraceEndpoints();
         api.MapQueryEndpoints();

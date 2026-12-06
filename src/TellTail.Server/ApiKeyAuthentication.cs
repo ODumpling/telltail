@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Options;
 using TellTail.Data.ApiKeys;
+using TellTail.Data.Users;
 
 namespace TellTail.Server;
 
@@ -37,6 +38,13 @@ public static class ApiKeyAuthentication
 
     /// <summary>The API key the current request authenticated with, if any.</summary>
     public static ApiKey? GetApiKey(this HttpContext context) => context.Items[typeof(ApiKey)] as ApiKey;
+
+    /// <summary>The id of the API key <paramref name="user"/> authenticated with, if any (also where the request's items are gone, as in a hub).</summary>
+    public static int? GetApiKeyId(ClaimsPrincipal user) =>
+        user.Identities.FirstOrDefault(i => i.IsAuthenticated && i.AuthenticationType == Scheme)?.FindFirst(ClaimTypes.NameIdentifier)?.Value is { } id
+        && int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            ? value
+            : null;
 
     internal static bool TryGetToken(HttpRequest request, [NotNullWhen(true)] out string? token)
     {
@@ -71,7 +79,8 @@ public static class ApiKeyAuthentication
     {
         protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
         {
-            if (!TryGetToken(Request, out var token))
+            // An access token (ttu_) is a user's, not a key (AccessTokenAuthentication); ingest still rejects it.
+            if (!TryGetToken(Request, out var token) || UserAccessTokenService.IsAccessToken(token))
             {
                 return AuthenticateResult.NoResult();
             }
