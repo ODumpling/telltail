@@ -549,7 +549,7 @@ public static class FilterCases
             """{"a":"x","b":"X"}""",
             // A whole double ClickHouse re-serializes as digits it can't read back, beside the value (#218).
             """{"a":{"x":1e20,"y":"q"},"b":"q","s":[1e20,"z"]}""",
-        }.Select((json, i) => Event($"50000000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
+        }.Select((json, i) => Event($"51000000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
     ];
 
     /// <summary>Over <see cref="ComparisonEvents"/>: the labels (p1 = the first event, ...) of the matches.</summary>
@@ -596,6 +596,16 @@ public static class FilterCases
         { "items[?] = 9007199254740993", ["p2"] },
         { "items[?] in [18446744073709551615, 'x']", ["p1", "p7"] },
         { "n[?] = 9007199254740993", ["p10"] },
+
+        // The same comparisons as an if's condition (a CASE WHEN on the store), and length() in its branches.
+        { "if a = b then 1 else 0 = 1", ["p1", "p2", "p4", "p5", "p15", "p16"] },
+        { "if a = b then 0 else 1 = 1", ["p3", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p17", "p18"] },
+        { "if length(s) > 1 then 1 else 0 = 1", ["p1", "p2", "p3", "p11", "p12", "p18"] },
+        { "if a in [1, 'x', true, null] then 1 else 0 = 1", ["p1", "p2", "p4", "p5", "p6", "p7", "p8", "p9", "p17"] },
+        { "if n = 9007199254740993 then 1 else 0 = 1", ["p1", "p4"] },
+        { "if a = b then length(s) else -1 = 2", ["p2"] },
+        { "if length(s) > 1 then a else b = 1", ["p1", "p2"] },
+        { "if a = b then 1 else 0 = if length(s) > 1 then 1 else 0", ["p1", "p2", "p6", "p7", "p8", "p9", "p10", "p13", "p14", "p17"] },
     };
 
     /// <summary>Letters with upper and lower case only since Unicode 16, which stores may or may not lower-case (#186).</summary>

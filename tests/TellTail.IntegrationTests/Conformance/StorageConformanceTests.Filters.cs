@@ -179,7 +179,8 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>
     /// Expressions at the length and nesting limits run on the store, including filters whose attribute comparisons expand
-    /// into large SQL expressions, and match what live tail matches.
+    /// into large SQL expressions, and match what live tail matches. On ClickHouse, the test output (and a GitHub Actions
+    /// job summary) reports the time each took on the server, most of it analysis (#223).
     /// </summary>
     [Theory]
     [MemberData(nameof(ExtremeExpressions))]
@@ -189,7 +190,12 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = await Backend.DatasetAsync("live", LiveEvents);
         var parsed = TqlParser.Parse(filter);
 
+        var since = Backend is ClickHouseBackend ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+        if (Backend is ClickHouseBackend)
+        {
+            await ClickHouseQueryLog.ReportAsync(data, since, filter, Ct);
+        }
 
         Assert.Equal(Labels(LiveEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))), Labels(stored));
     }
@@ -228,6 +234,8 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // Many attribute comparisons: each one reads the attribute from the JSON in SQL (#197).
             UpToTheLimit(_ => "a=b"), // the most SQL per character: equality of two attributes reads each as every type
+            UpToTheLimit(_ => "a[*][?].b[*][?]=1"), // #223's shapes, as measured there
+            UpToTheLimit(_ => "length(a)=1"),
             UpToTheLimit(_ => "Elapsed=@Message"),
             ModuloChains,
             UpToTheLimit(i => $"a = {i}"),
