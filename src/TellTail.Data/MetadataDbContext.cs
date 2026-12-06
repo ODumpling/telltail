@@ -197,7 +197,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
             v => JsonSerializer.Deserialize<List<AlertGroupChannel>>(v, (JsonSerializerOptions?)null) ?? new(),
             new ValueComparer<List<AlertGroupChannel>>(
-                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, c) => HashCode.Combine(hash, c)), v => v.Select(c => new AlertGroupChannel { ChannelId = c.ChannelId, Revision = c.Revision, FiringNotified = c.FiringNotified, LastNotifiedAt = c.LastNotifiedAt, FiringSince = c.FiringSince }).ToList()));
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, c) => HashCode.Combine(hash, c)), v => v.Select(c => new AlertGroupChannel { ChannelId = c.ChannelId, Revision = c.Revision, FiringNotified = c.FiringNotified, LastNotifiedAt = c.LastNotifiedAt, FiringSince = c.FiringSince, ResolveDueSince = c.ResolveDueSince }).ToList()));
 
         var history = modelBuilder.Entity<AlertHistoryEntry>();
         history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);

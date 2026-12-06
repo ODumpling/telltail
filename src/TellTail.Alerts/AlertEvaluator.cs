@@ -50,12 +50,11 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// attempt, and none at all once one of those fails too, so a channel that hangs or refuses everything (a wrong
 /// password) costs one series' retries and one more attempt per evaluation, not every group's. A group's resolve a
 /// channel doesn't get that way stays due on that channel and is sent on the next evaluation (until it gets through,
-/// the group fires again, it is dropped, or <see cref="GroupExpiry"/> passes since the channel's last firing
-/// notification: then it is given up, recorded with <see cref="GivenUpResolveDetail"/>; a channel within its
+/// the group fires again, it is dropped, or <see cref="GroupExpiry"/> passes since it became due, however long the
+/// group fired before: then it is given up, recorded with <see cref="GivenUpResolveDetail"/>; a channel within its
 /// suppression when the group fires again isn't sent the firing, still showing the last one, and gets reminders and the
-/// resolve of the new firing saying when the one it shows started). A channel that rejects one
-/// group's notification is still tried for the others, and its error stays on the rule even if a later group's
-/// notification gets through.
+/// resolve of the new firing saying when the one it shows started). A channel that rejects one group's notification
+/// is still tried for the others, and its error stays on the rule even if a later group's notification gets through.
 /// A failed evaluation (including a query that runs past <c>Query:AlertTimeout</c>) keeps the status and records an
 /// error once until it succeeds again. Cancelled after a notification got through, it still returns the state (so the
 /// caller saves it and the notification isn't sent again); cancelled before, it throws.
@@ -79,8 +78,9 @@ public sealed partial class AlertEvaluator(
 
     /// <summary>
     /// The start of the detail of the history entry of a group whose resolve, still due to some channels, is given up
-    /// because <see cref="GroupExpiry"/> has passed since their last firing notification; the span and the channels' names
-    /// follow (<c>Given up after 1d: the resolve still due is not sent to Pager.</c>).
+    /// because at least <see cref="GroupExpiry"/> has passed since it became due to them (when the group resolved),
+    /// however long the group fired before; that span and the channels' names follow
+    /// (<c>Given up after 1d: the resolve still due is not sent to Pager.</c>).
     /// </summary>
     public const string GivenUpResolveDetail = "Given up after";
 
@@ -89,8 +89,8 @@ public sealed partial class AlertEvaluator(
 
     /// <summary>
     /// How long an OK (or muted firing) group may be missing from a grouped rule's results before it is dropped, and how
-    /// long after a channel's last firing notification a resolve still due to it is sent again before it is given up: a
-    /// day, or three of the rule's intervals if longer.
+    /// long after a group's resolve became due to a channel (it failed, or was skipped, when the group resolved) it is
+    /// sent again before it is given up: a day, or three of the rule's intervals if longer.
     /// </summary>
     public static TimeSpan GroupExpiry(TimeSpan interval) => TimeSpan.FromTicks(Math.Max(TimeSpan.FromDays(1).Ticks, interval.Ticks * 3));
 
@@ -543,9 +543,14 @@ public sealed partial class AlertEvaluator(
 
                 delivery.FiringNotified = showing;
                 state.FiringNotified |= showing;
-                if (!showing && delivery is AlertGroupChannel channel)
+                if (delivery is AlertGroupChannel channel)
                 {
-                    channel.FiringSince = null;
+                    // Firing, no resolve is due (one that shows the earlier firing gets it, due afresh, when this clears).
+                    channel.ResolveDueSince = null;
+                    if (!showing)
+                    {
+                        channel.FiringSince = null;
+                    }
                 }
             }
 
@@ -600,6 +605,7 @@ public sealed partial class AlertEvaluator(
                 if (delivery is AlertGroupChannel channel)
                 {
                     channel.FiringSince = null;
+                    channel.ResolveDueSince = null;
                 }
             }
 
@@ -616,10 +622,16 @@ public sealed partial class AlertEvaluator(
         else if (series.Group is not null && series.Deliveries.Where(l => l.FiringNotified).ToList() is { Count: > 0 } unresolved)
         {
             // A group's resolve that a channel didn't get (it failed, or was skipped): sent again (saying when the firing
-            // started), unless now muted, or GroupExpiry has passed since the channel's last firing notification (a
-            // channel that stays down would cost retries and history on every evaluation); then given up, and recorded so.
+            // started), unless now muted, or GroupExpiry has passed since it became due (a channel that stays down would
+            // cost retries and history on every evaluation); then given up, and recorded so. One due in a state stored
+            // before that was kept is taken as due from now.
             var expiry = GroupExpiry(rule.Interval);
-            var givenUp = muted ? unresolved : [.. unresolved.Where(l => l.LastNotifiedAt is not { } last || now - last >= expiry)];
+            foreach (var channel in unresolved.OfType<AlertGroupChannel>().Where(c => c.ResolveDueSince is null))
+            {
+                channel.ResolveDueSince = now;
+            }
+
+            var givenUp = muted ? unresolved : [.. unresolved.Where(l => l is AlertGroupChannel { ResolveDueSince: { } since } && now - since >= expiry)];
             if (givenUp.Count > 0)
             {
                 foreach (var delivery in givenUp)
@@ -628,6 +640,7 @@ public sealed partial class AlertEvaluator(
                     if (delivery is AlertGroupChannel channel)
                     {
                         channel.FiringSince = null;
+                        channel.ResolveDueSince = null;
                     }
                 }
 
@@ -742,6 +755,7 @@ public sealed partial class AlertEvaluator(
                     {
                         // Now shows the group's current firing.
                         current.FiringSince = null;
+                        current.ResolveDueSince = null;
                     }
                 }
                 else if (resolve)
@@ -806,7 +820,7 @@ public sealed partial class AlertEvaluator(
         return outcome == AlertDelivery.Sent;
 
         // Whether the channel has this resolve due: a group's is kept with the start of the firing it told the channel
-        // about, so that sending it again says so.
+        // about, so that sending it again says so, and with when it first became due, which its give-up counts from.
         void Owe(IChannelDelivery delivery, bool due)
         {
             delivery.FiringNotified = due;
@@ -815,6 +829,7 @@ public sealed partial class AlertEvaluator(
                 channel.FiringSince = !due ? null
                     : shown is not null && shown.TryGetValue(channel.ChannelId, out var since) ? since
                     : notification.FiringSince;
+                channel.ResolveDueSince = due ? channel.ResolveDueSince ?? now : null;
             }
         }
     }

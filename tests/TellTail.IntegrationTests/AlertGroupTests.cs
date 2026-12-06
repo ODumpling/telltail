@@ -889,18 +889,123 @@ public sealed class AlertGroupTests : IAsyncLifetime
         await Runner.EvaluateAsync(id, T0.AddHours(1), Ct);
         Assert.Equal(1 + 3 + 3, DownGot());
 
-        // A day after Down's firing notification (the group expiry for a 10s interval), the resolve is given up and
-        // recorded once; Down isn't tried again.
+        // A day after Down's firing notification, but not yet a day after its resolve became due: sent again.
         await Errors("api", 1, T0.AddDays(1).AddSeconds(-10));
         await Runner.EvaluateAsync(id, T0.AddDays(1), Ct);
-        Assert.Equal(1 + 3 + 3, DownGot());
+        Assert.Equal(1 + 3 + 3 + 3, DownGot());
+
+        // A day after the resolve became due (the group expiry for a 10s interval), it is given up and recorded once;
+        // Down isn't tried again.
+        var expired = T0.AddMinutes(5).AddDays(1);
+        await Errors("api", 1, expired.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, expired, Ct);
+        Assert.Equal(1 + 3 + 3 + 3, DownGot());
         Assert.Equal(("resolved", "failed", $"{AlertEvaluator.GivenUpResolveDetail} 1d: the resolve still due is not sent to Down."), (await Details(id, "@Service = api"))[0]);
         var count = (await Details(id)).Count;
-        await Errors("api", 1, T0.AddDays(1).AddMinutes(1).AddSeconds(-10));
-        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(1), Ct);
-        Assert.Equal((1 + 3 + 3, count), (DownGot(), (await Details(id)).Count));
+        await Errors("api", 1, expired.AddMinutes(1).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, expired.AddMinutes(1), Ct);
+        Assert.Equal((1 + 3 + 3 + 3, count), (DownGot(), (await Details(id)).Count));
         Assert.Equal("ok", (await Groups(id))["@Service = api"].GetProperty("status").GetString());
         Assert.Equal(["firing - 12:00", "resolved - 12:00"], Got("/hook"));
+    }
+
+    [Fact]
+    public async Task A_resolve_that_fails_once_after_a_firing_of_over_a_day_without_reminders_is_sent_again()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(suppressFor: "0s", channels: [_hook, down]));
+
+        // Notified once per firing (no reminders), the group fires for over a day: the channels' last firing notification
+        // is a day old when it resolves (missing) while Down fails once.
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Errors("api", 4, T0.AddDays(1).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddDays(1), Ct);
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(1), Ct);
+        failing = false;
+
+        // Down answers again: the resolve, due for a minute, is sent again rather than given up.
+        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(2), Ct);
+        Assert.Equal(["firing - 12:00", "resolved - 12:00", "resolved - 12:00", "resolved - 12:00", "resolved - 12:00"], Got("/down"));
+        Assert.Equal(["firing - 12:00", "resolved - 12:00"], Got("/hook"));
+        Assert.Equal(("resolved", "sent", null), (await Details(id, "@Service = api"))[0]);
+        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(3), Ct);
+        Assert.Equal(5, Got("/down").Length);
+    }
+
+    [Fact]
+    public async Task Resolves_skipped_for_a_channel_down_when_day_long_firings_resolve_are_sent_once_it_answers()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [down]));
+        foreach (var service in new[] { "a", "b", "c" })
+        {
+            await Errors(service, 1, T0.AddSeconds(-10));
+            await Errors(service, 1, T0.AddDays(1).AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddDays(1), Ct);
+        Assert.Equal(3, _receiver.Deliveries.Count);
+
+        // All three resolve while Down fails: a's resolve is tried 3 times, b's once, c's skipped untried. All three are
+        // sent once Down answers, none given up.
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(1), Ct);
+        Assert.Equal(3 + 4, _receiver.Deliveries.Count);
+        failing = false;
+        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(2), Ct);
+        var resent = _receiver.Deliveries.Skip(7).ToList();
+        Assert.Equal(["@Service = a", "@Service = b", "@Service = c"], resent.Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Order());
+        Assert.All(resent, d => Assert.Equal(("resolved", T0), (d.Json.GetProperty("status").GetString(), d.Json.GetProperty("firingSince").GetDateTimeOffset())));
+        Assert.DoesNotContain(await Details(id), d => d.Detail?.StartsWith(AlertEvaluator.GivenUpResolveDetail, StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task One_evaluation_gives_up_a_resolve_due_for_the_group_expiry_and_sends_again_one_due_since_later()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(suppressFor: "0s", channels: [_hook, down]));
+
+        // Fires to both, then resolves while both fail: due to both since 12:05.
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        failing = true;
+        await Errors("api", 1, T0.AddMinutes(5).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(5), Ct);
+
+        // Hook's as stored before the time it became due was kept: taken as due from the next evaluation (13:00), not
+        // given up at once.
+        using (var scope = _server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+            var group = await db.AlertGroups.SingleAsync(g => g.RuleId == id, Ct);
+            Assert.All(group.Channels, c => Assert.Equal(T0.AddMinutes(5), c.ResolveDueSince));
+            group.Channels = [.. group.Channels.Select(c => c.ChannelId == _hook ? c with { ResolveDueSince = null } : c)];
+            await db.SaveChangesAsync(Ct);
+        }
+
+        await Errors("api", 1, T0.AddHours(1).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddHours(1), Ct);
+        Assert.Equal(("resolved", "failed"), (await Details(id, "@Service = api")).Select(d => (d.Kind, d.Delivery)).First());
+
+        // A day after 12:05, both answer: Down's resolve is given up, Hook's (due since 13:00) is sent.
+        failing = false;
+        var count = _receiver.Deliveries.Count;
+        var expired = T0.AddMinutes(5).AddDays(1);
+        await Errors("api", 1, expired.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, expired, Ct);
+        Assert.Equal(["/hook"], _receiver.Deliveries.Skip(count).Select(d => d.Path));
+        Assert.Equal(
+            [("resolved", "sent", null), ("resolved", "failed", $"{AlertEvaluator.GivenUpResolveDetail} 1d: the resolve still due is not sent to Down.")],
+            (await Details(id, "@Service = api")).Take(2));
     }
 
     [Fact]

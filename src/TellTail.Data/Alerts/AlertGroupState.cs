@@ -114,4 +114,12 @@ public sealed record AlertGroupChannel : IChannelDelivery
     /// its suppression when the group fired again), that firing, so its reminders and resolve say so. Null otherwise.
     /// </summary>
     public DateTimeOffset? FiringSince { get; set; }
+
+    /// <summary>
+    /// While the group is OK and this channel still has its resolve due (<see cref="FiringNotified"/>): when it became
+    /// due (the group resolved), kept while it is sent again; the resolve is given up once the group expiry has passed
+    /// since then. Null otherwise; a resolve due in a state stored before this was kept is taken as due from the next
+    /// evaluation.
+    /// </summary>
+    public DateTimeOffset? ResolveDueSince { get; set; }
 }
