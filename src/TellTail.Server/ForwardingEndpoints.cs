@@ -21,7 +21,7 @@ public static partial class ForwardingEndpoints
     public const string ClefKind = "clef";
 
     /// <summary>The path a URL without one gets: OTLP/HTTP's logs path, or TellTail's CLEF ingest endpoint.</summary>
-    public static string DefaultPath(ForwardingKind kind) => kind == ForwardingKind.Otlp ? "/v1/logs" : "/ingest/clef";
+    public static string DefaultPath(ForwardingKind kind) => ShippingTarget.DefaultPath(kind == ForwardingKind.Otlp ? ShippingKind.Otlp : ShippingKind.Clef);
 
     /// <summary>Headers HTTP itself sets, which an API key can't go in.</summary>
     private static readonly HashSet<string> ReservedHeaders = new(StringComparer.OrdinalIgnoreCase)
@@ -233,26 +233,12 @@ public static partial class ForwardingEndpoints
     /// </summary>
     internal static string? NormalizeUrl(string text, ForwardingKind kind, out string? error)
     {
-        error = null;
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        var url = ShippingTarget.NormalizeUrl(text, kind == ForwardingKind.Otlp ? ShippingKind.Otlp : ShippingKind.Clef, out error);
+        if (url is null)
         {
-            error = "Enter an absolute http:// or https:// URL.";
             return null;
         }
 
-        if (uri.UserInfo.Length > 0)
-        {
-            error = "Put credentials in the API key, not the URL.";
-            return null;
-        }
-
-        if (uri.Fragment.Length > 0)
-        {
-            error = "Remove the #fragment: it isn't sent.";
-            return null;
-        }
-
-        var url = uri.AbsolutePath == "/" && uri.Query.Length == 0 ? new UriBuilder(uri) { Path = DefaultPath(kind) }.Uri.AbsoluteUri : text;
         if (url.Length > ForwardingOutput.MaxUrlLength)
         {
             error = $"Use at most {ForwardingOutput.MaxUrlLength} characters.";

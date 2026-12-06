@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 
-namespace TellTail.Server;
+namespace TellTail.Shipping;
 
 /// <summary>
 /// One forwarding output's durable FIFO on this node: append-only segment files of records and a persisted read cursor.
@@ -27,7 +27,7 @@ namespace TellTail.Server;
 /// </para>
 /// <para>Thread-safe: one writer (<see cref="Append"/>) and one reader (<see cref="Peek"/> / <see cref="Commit"/>).</para>
 /// </remarks>
-internal sealed class ForwardingQueue : IDisposable
+public sealed class ForwardingQueue : IDisposable
 {
     public const int MaxRecordBytes = 64 * 1024 * 1024;
 

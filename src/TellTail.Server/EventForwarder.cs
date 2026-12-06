@@ -841,15 +841,7 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
         /// </summary>
         private async Task BackOffAsync(int failures, TimeSpan? retryAfter, CancellationToken changed, CancellationToken stopping)
         {
-            var max = Options.MaxRetryDelay;
-            var exponential = Options.RetryDelay.TotalMilliseconds * Math.Pow(2, Math.Min(failures - 1, 30));
-            var capped = Math.Min(exponential, max.TotalMilliseconds);
-            var delay = TimeSpan.FromMilliseconds(capped * (0.5 + (Random.Shared.NextDouble() * 0.5)));
-            if (retryAfter is { } wait && wait > delay)
-            {
-                delay = wait < max ? wait : max;
-            }
-
+            var delay = RetryBackoff.Delay(failures, Options.RetryDelay, Options.MaxRetryDelay, retryAfter);
             if (changed.IsCancellationRequested)
             {
                 // Saved while the request was in flight: retry with the new settings now.
