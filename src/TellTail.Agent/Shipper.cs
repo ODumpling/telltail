@@ -39,7 +39,14 @@ internal sealed partial class Shipper(EventBuffer buffer, ShippingSender sender,
             catch (Exception ex)
             {
                 LogSendLoopFailed(logger, ex);
-                await BackOffAsync(++failures, null, "unexpected error", stoppingToken);
+                try
+                {
+                    await BackOffAsync(++failures, null, "unexpected error", stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
             }
         }
     }

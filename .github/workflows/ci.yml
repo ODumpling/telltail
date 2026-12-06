@@ -21,7 +21,7 @@ jobs:
   dotnet:
     name: .NET build and test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -45,8 +45,38 @@ jobs:
       - name: Format check
         run: dotnet format --verify-no-changes --no-restore
 
+      # A test host with no test finishing for 5 minutes is dumped and stopped (failing the run) instead of running into the
+      # job's timeout; the tests still running then are listed in a *_hang.log next to the dump.
       - name: Test
-        run: dotnet test --no-build -c Release
+        run: >-
+          dotnet test --no-build -c Release
+          --results-directory "${{ runner.temp }}/test-results"
+          --hangdump --hangdump-timeout 5m --hangdump-type Heap
+
+      # Also when cancelled: a late hang's dump can run into the job's timeout.
+      - name: List tests running at a hang
+        if: failure() || cancelled()
+        run: |
+          shopt -s globstar nullglob
+          for log in "${{ runner.temp }}"/test-results/**/*_hang.log; do
+            message="$(basename "$log"):"$'\n'"$(cat "$log")"
+            message=${message//'%'/%25}
+            message=${message//$'\r'/%0D}
+            message=${message//$'\n'/%0A}
+            echo "::error title=Test host hung::$message"
+            cat "$log"
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: failure() || cancelled()
+        with:
+          name: hang-dumps
+          compression-level: 1
+          path: |
+            ${{ runner.temp }}/test-results/**/*_hang.log
+            ${{ runner.temp }}/test-results/**/*_hang.dmp
+          if-no-files-found: ignore
+          retention-days: 7
 
       # Server-side time of the ClickHouse filters at the length limit (ClickHouseQueryLog), for comparing runs.
       - uses: actions/upload-artifact@v7

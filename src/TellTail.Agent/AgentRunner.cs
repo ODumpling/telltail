@@ -104,10 +104,18 @@ internal sealed partial class AgentRunner(
         {
         }
 
-        // Inputs first, so what they handed over is buffered before the buffer closes.
+        // Inputs first, so what they handed over is buffered before the buffer closes; the shipper before it too, so it never
+        // uses a closed buffer.
         await Task.WhenAll(inputs);
-        await buffer.DisposeAsync();
-        await shipping;
+        try
+        {
+            await shipping;
+        }
+        finally
+        {
+            await buffer.DisposeAsync();
+        }
+
         LogStopped(_logger, shipper.Sent, queue.Events);
     }
 
