@@ -48,7 +48,7 @@ if ($service) {
     $ids = @(Get-CimInstance Win32_Process -Filter "Name='TellTail.Server.exe'" |
         Where-Object { $_.ProcessId -eq $service.ProcessId -or $_.ExecutablePath -eq $exe } | ForEach-Object ProcessId)
     if ($ids) {
-        # Polled rather than Wait-Process, which can return at once with an error (swallowed here) while the process still runs.
+        # Polled by listing processes: Wait-Process needs a handle to the process and, without one (Access is denied), returns at once with an error SilentlyContinue would hide.
         $deadline = [DateTime]::UtcNow.AddSeconds(60)
         while ((Get-Process -Id $ids -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250 }
         if (Get-Process -Id $ids -ErrorAction SilentlyContinue) { throw "TellTail.Server.exe ($ids) did not exit within 60 s of stopping the service" }
