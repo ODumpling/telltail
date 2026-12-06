@@ -456,6 +456,8 @@ public sealed class TemplateTests : IAsyncDisposable
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%E9%C3%28Ab12Cd34Ef56Gh78Ij90%", true)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/secure%20area%20for%20ops", false)]
     [InlineData(ChannelKind.Jira, "https://jira.example.test/caf%C3%A9-notifications", false)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/Ab1%2FCd2%2BEf3%2FGh4%2BIj5%2FKl%3D%3D", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/release%20notes%20for%202024%20q1", false)]
     public void Which_channel_urls_are_secrets(ChannelKind kind, string url, bool secret) =>
         Assert.Equal(secret, TemplateService.UrlIsSecret(kind, url));
 
@@ -493,22 +495,30 @@ public sealed class TemplateTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.BadRequest, edit.StatusCode);
     }
 
-    [Fact]
-    public async Task A_jira_template_without_its_site_nor_listing_it_is_refused_and_leaves_the_channel_as_it_is()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task A_jira_template_without_its_site_nor_listing_it_is_refused_and_leaves_the_channel_as_it_is(string? url)
     {
         var server = Server();
         var client = server.CreateAuthenticatedClient();
         const string site = "https://jira.example.test";
         await ChannelAsync(client, new { name = "Tickets", kind = "jira", url = site, project = "OPS", token = PagerToken });
 
+        // An empty or blank URL is no URL.
         var response = await client.PostAsync(
             "/api/templates/import",
-            Content("""
-                {"kind":"Bundle","version":1,"channels":[
-                  {"name":"Tickets","kind":"jira","project":"OPS"},
-                  {"name":"New tickets","kind":"jira","project":"OPS"}
-                ]}
-                """),
+            Content(JsonSerializer.Serialize(new
+            {
+                kind = "Bundle",
+                version = 1,
+                channels = new[]
+                {
+                    new { name = "Tickets", kind = "jira", url, project = "OPS" },
+                    new { name = "New tickets", kind = "jira", url, project = "OPS" },
+                },
+            })),
             Ct);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
         var result = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
@@ -524,6 +534,32 @@ public sealed class TemplateTests : IAsyncDisposable
         }
 
         // The working channel keeps its site and token, and nothing was created.
+        var channel = (await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!.Single();
+        Assert.Equal(site, channel.Url);
+        Assert.True(channel.HasToken);
+        Assert.Null(channel.NeedsSecret);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task A_jira_template_listing_its_site_as_a_secret_keeps_the_site_and_token_even_with_an_empty_url(string? url)
+    {
+        var client = Server().CreateAuthenticatedClient();
+        const string site = "https://jira.example.test";
+        await ChannelAsync(client, new { name = "Tickets", kind = "jira", url = site, project = "OPS", token = PagerToken });
+
+        var result = await ImportAsync(client, JsonSerializer.Serialize(new
+        {
+            kind = "Bundle",
+            version = 1,
+            channels = new[] { new { name = "Tickets", kind = "jira", url, project = "OPS", secrets = new[] { "url", "token" } } },
+        }));
+        Assert.True(result.Applied);
+        Assert.Equal("unchanged", Item(result, "channel", "Tickets").Action);
+        Assert.Empty(Item(result, "channel", "Tickets").Warnings);
+
         var channel = (await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!.Single();
         Assert.Equal(site, channel.Url);
         Assert.True(channel.HasToken);
@@ -636,16 +672,22 @@ public sealed class TemplateTests : IAsyncDisposable
         var client = server.CreateAuthenticatedClient();
         await ChannelAsync(client, new { name = "Plain hook", kind = "webhook", url = "http://127.0.0.1:9/plain" });
         await ChannelAsync(client, new { name = "Other hook", kind = "webhook", url = "http://127.0.0.1:9/other" });
+        await ChannelAsync(client, new { name = "Empty hook", kind = "webhook", url = "http://127.0.0.1:9/empty" });
 
-        // Written by hand, or exported where the URL was a secret: the URL on this server stays, whatever it is.
+        // Written by hand, or exported where the URL was a secret: the URL on this server stays, whatever it is. An
+        // empty URL is no URL.
         var result = await ImportAsync(client, """
             {"kind":"Bundle","version":1,"channels":[
               {"name":"Plain hook","kind":"webhook","secrets":["url"]},
-              {"name":"Other hook","kind":"slack","secrets":["url"]}
+              {"name":"Other hook","kind":"slack","secrets":["url"]},
+              {"name":"Empty hook","kind":"webhook","url":"","secrets":["url"]}
             ]}
             """);
-        Assert.Equal("unchanged", Item(result, "channel", "Plain hook").Action);
-        Assert.Empty(Item(result, "channel", "Plain hook").Warnings);
+        foreach (var name in new[] { "Plain hook", "Empty hook" })
+        {
+            Assert.Equal("unchanged", Item(result, "channel", name).Action);
+            Assert.Empty(Item(result, "channel", name).Warnings);
+        }
 
         // Another kind doesn't take the old kind's URL.
         Assert.Contains("Needs its URL", Assert.Single(Item(result, "channel", "Other hook").Warnings), StringComparison.Ordinal);
@@ -653,6 +695,7 @@ public sealed class TemplateTests : IAsyncDisposable
         await using var scope = server.Services.CreateAsyncScope();
         var saved = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().NotificationChannels.AsNoTracking().ToDictionaryAsync(c => c.Name, Ct);
         Assert.Equal("http://127.0.0.1:9/plain", saved["Plain hook"].Url);
+        Assert.Equal("http://127.0.0.1:9/empty", saved["Empty hook"].Url);
         Assert.Null(saved["Other hook"].Url);
     }
 

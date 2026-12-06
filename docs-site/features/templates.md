@@ -187,15 +187,16 @@ The paging and issue kinds (PagerDuty, Opsgenie, GitHub, Jira) sign in with thei
 - a key in its path. The path is read as written (before `..` is resolved), percent-decoded, and cut at every character
   other than letters, digits, `-` and `_` (so at `/`, `.`, `:`, `~`, `+`, `;` and `=`). A piece of 20 or more letters,
   digits, `-` or `_` that mixes letters and digits is a key, such as a token, a hash, part of a JWT or a UUID
-  (`/v2/3f2504e0-4f89-11d3-9a0c-0305e82c3301`). Each piece between `/`s is also checked whole, as written (without its
-  `%XX` escapes, so `/secure%20area%20for%20ops` isn't a key) and percent-decoded, allowing `+` and `=` too, so a
-  standard base64 key (`Ab12Cd34+Ef56Gh78Ij90==`) or one with percent escapes isn't hidden by the cutting. Words
+  (`/v2/3f2504e0-4f89-11d3-9a0c-0305e82c3301`). Each piece between `/`s (or `\`s) as written is also percent-decoded
+  and checked whole, allowing `+`, `=` and `/` (from `%2F`) too, so a standard base64 key (`Ab12Cd34+Ef56Gh78Ij90==`,
+  or escaped, `Ab1%2FCd2%2BEf3%2FGh4%2BIj5%2FKl%3D%3D`) isn't hidden by the cutting, while words joined by escaped
+  spaces stay apart (`/secure%20area%20for%20ops` isn't a key). Words
   joined by hyphens, without digits (`/rest-api`), and long numbers (ids) aren't keys.
 
 Keep a URL that holds a key some other way (a short key, a key in the host name) out of the templates you write, and
 list `"url"` in its `secrets` instead. An import keeps the URL of an existing channel of the same kind when the
-template leaves `url` out and either lists `"url"` in `secrets` or the server's URL is a secret. A template that both
-sets `url` and lists it in `secrets` is an error on `secrets`.
+template leaves `url` out (an empty or blank `url` counts as left out) and either lists `"url"` in `secrets` or the
+server's URL is a secret. A template that both sets `url` and lists it in `secrets` is an error on `secrets`.
 
 When an import **updates** a channel, it keeps the channel's secrets. The token is kept only while the channel keeps
 its kind and sends it to the same address: a template that changes the URL, the Opsgenie region or the Jira site drops
@@ -218,6 +219,15 @@ since an empty URL means the service's default address: created from a template 
 changed by one to have no URL), it has no URL, and the import warns that the template's address was a secret.
 Enter the URL with the token under **Alerts › Channels**; otherwise, once the token is entered, alerts go to the
 service's default address (`api.github.com`, not your GitHub Enterprise host).
+
+Some of this isn't carried by a second export, from the server the template was imported into to a third one:
+
+- A PagerDuty, Opsgenie or GitHub channel created from a template without its URL exports as using the service's
+  default address, and the third server isn't warned. Enter its URL (and token) before exporting it again.
+- A webhook created without its signing secret is unsigned, so its template no longer lists `"secret"` and the third
+  server doesn't warn that it was signed. Enter the signing secret before exporting it again.
+- A Jira channel created without its site lists only `"url"` in `secrets`, not `"token"`, though it needs both; the
+  import still warns that it needs its URL and token.
 
 ## Startup apply
 

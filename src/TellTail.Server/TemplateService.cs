@@ -257,10 +257,10 @@ public sealed partial class TemplateService(
     /// Whether the path of <paramref name="url"/>, as written (not as <see cref="Uri"/> normalises it, which drops
     /// <c>..</c> and what it undoes) and percent-decoded, holds a piece that looks like a key (<see cref="LooksLikeKey"/>):
     /// the path is cut at every character other than letters, digits, <c>-</c> and <c>_</c>, so a key between dots (a
-    /// JWT), after a <c>:</c>, <c>~</c>, <c>+</c> or <c>;key=</c> counts as one. Each <c>/</c>-separated segment is
-    /// also checked whole, as written (without its <c>%XX</c> escapes, so the hex digits of escaped spaces or accents
-    /// don't count) and percent-decoded (<see cref="SegmentLooksLikeKey"/>), so cutting doesn't hide a
-    /// standard base64 key (with <c>+</c> and <c>=</c>) or one with percent escapes in it.
+    /// JWT), after a <c>:</c>, <c>~</c>, <c>+</c> or <c>;key=</c> counts as one. Each segment between <c>/</c> and
+    /// <c>\</c> as written is also percent-decoded and checked whole (<see cref="SegmentLooksLikeKey"/>), so cutting
+    /// doesn't hide a standard base64 key (with <c>+</c>, <c>=</c>, and <c>/</c> escaped as <c>%2F</c>); words joined
+    /// by escaped spaces stay apart, as a space isn't a key character.
     /// </summary>
     public static bool PathHoldsKey(string url)
     {
@@ -274,7 +274,7 @@ public sealed partial class TemplateService(
 
         // UnescapeDataString leaves a malformed escape as written, never throws.
         return NotKeyChars().Split(Uri.UnescapeDataString(path)).Any(LooksLikeKey)
-            || path.Split('/', '\\').Any(s => SegmentLooksLikeKey(PercentEscape().Replace(s, "")) || SegmentLooksLikeKey(Uri.UnescapeDataString(s)));
+            || path.Split('/', '\\').Any(s => SegmentLooksLikeKey(Uri.UnescapeDataString(s)));
     }
 
     /// <summary>
@@ -285,22 +285,19 @@ public sealed partial class TemplateService(
     public static bool LooksLikeKey(string segment) => KeyLike().IsMatch(segment);
 
     /// <summary>
-    /// As <see cref="LooksLikeKey"/> for a whole path segment, which may also hold <c>+</c>, <c>=</c> (standard base64)
-    /// and <c>%</c> (percent escapes).
+    /// As <see cref="LooksLikeKey"/> for a whole, percent-decoded path segment, which may also hold <c>+</c>, <c>/</c>,
+    /// <c>=</c> (standard base64; a <c>/</c> only from <c>%2F</c>) and <c>%</c> (an escape left as written).
     /// </summary>
     public static bool SegmentLooksLikeKey(string segment) => SegmentKeyLike().IsMatch(segment);
 
     [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9_-]{20,}$")]
     private static partial Regex KeyLike();
 
-    [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9+_=%-]{20,}$")]
+    [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9+/_=%-]{20,}$")]
     private static partial Regex SegmentKeyLike();
 
     [GeneratedRegex("[^A-Za-z0-9_-]+")]
     private static partial Regex NotKeyChars();
-
-    [GeneratedRegex("%[0-9A-Fa-f]{2}")]
-    private static partial Regex PercentEscape();
 
     public static AlertRuleTemplate ToTemplate(AlertRule rule) => new(
         rule.Title,
@@ -594,6 +591,12 @@ public sealed partial class TemplateService(
         private async Task<bool> ImportChannelAsync(
             ChannelTemplate template, List<NotificationChannel> existing, List<Data.Plugins.PluginInstance> plugins, string? error, CancellationToken cancellationToken)
         {
+            // An empty or blank URL is no URL: the existing one is kept when it is a secret, and Jira asks for its site.
+            if (template.Url is not null && string.IsNullOrWhiteSpace(template.Url))
+            {
+                template = template with { Url = null };
+            }
+
             var (match, ambiguous) = Match(existing, c => c.Name, template.Name, "channels");
             var errors = new Dictionary<string, string[]>();
             if ((error ?? ambiguous) is { } problem)
