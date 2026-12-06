@@ -51,7 +51,7 @@ curl -H "Authorization: Bearer $TELLTAIL_TOKEN" http://localhost:5341/api/signal
 - Tokens always expire: 90 days by default, at most 365.
 - Each request reloads the user and their role, so a role change applies at once. Disabling the user, resetting their password or deleting them revokes all their tokens (re-enabling doesn't bring them back). Revoke a single token under **Settings › Access tokens**; Admins see and revoke anyone's under **Settings › Users › Tokens**.
 - A token can't create tokens, create users, set anyone's password (its own user's included), enable a disabled user or raise a user's role (Viewer → Editor → Admin): those need a password or single sign-on sign-in, and the server answers a token with `403`. So a leaked token can't be turned into a longer-lived token, a password or a sign-in cookie, nor give an account whose password the holder may know (a disabled one, or one with a lower role) its sign-in back or more access, and it never gets a cookie back. It can still demote and disable users (to contain an incident). It can create API keys (as an Admin), which can only send or read events. It can revoke itself (`telltail logout`); `POST /api/auth/logout` with a token signs nothing out.
-- Single sign-on users' tokens are checked against TellTail, not the identity provider: removing someone at the provider doesn't end their tokens before they expire. Disable (or delete) the user in TellTail too, which revokes them.
+- Single sign-on and LDAP users' tokens are checked against TellTail, not the identity provider or directory: removing someone there doesn't end their tokens before they expire. Disable (or delete) the user in TellTail too, which revokes them.
 - The audit log records actions taken with a token under the token's user, with the token's name and id in the details (`Via access token 'cli on build-01' (#12)`).
 - A token isn't an ingest key; ingest endpoints refuse it. Use an [API key](/ingest/#api-keys) to send events.
 - On the live tail hub (`/hubs/tail`) only, a token may also come as the `access_token` query parameter, since browsers can't put headers on WebSockets. Elsewhere a token in the URL is ignored.
@@ -106,12 +106,58 @@ As environment variables, replace `:` with `__` (`Auth__Oidc__Authority`). Keep 
 - OIDC is refused until setup has created the first Admin.
 - Behind a TLS proxy, set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` (see [HTTPS](#https)) so the redirect URI uses `https`.
 
+## Directory sign-in (LDAP)
+
+Optional, alongside passwords and OIDC: users of a directory server (Active Directory, OpenLDAP, 389 Directory Server, FreeIPA, ...) sign in on the same form with their directory user name and password. TellTail binds as a service account, searches for the user, then binds as the user's entry with the password they typed (bind and search).
+
+| Setting | Meaning |
+| --- | --- |
+| `Auth:Ldap:Url` | `ldaps://dc1.example.com` (port 636) or `ldap://...` (389) with `StartTls=true`. Setting it turns LDAP on |
+| `Auth:Ldap:BindDn`, `Auth:Ldap:BindPassword` (or `BindPasswordFile`) | Service account that searches for users. Unset: search anonymously |
+| `Auth:Ldap:SearchBase` | Where users are, for example `ou=people,dc=example,dc=com` |
+| `Auth:Ldap:UserFilter`, `Auth:Ldap:UserNameAttribute` | How a user name finds its entry, and the attribute that names a new user (default `(uid={0})` and `uid`) |
+| `Auth:Ldap:AutoProvision` | `true` creates unknown users on their first sign-in; default `false` (only users already linked) |
+| `Auth:Ldap:DefaultRole` | Role for new users, and for mapped users whose groups match nothing: `Viewer` (default), `Editor`, `Admin` or `none` (refused) |
+| `Auth:Ldap:Roles:Admin:0` (`Editor`, `Viewer`; `:1`, ...) | Groups granting that role, as DNs (`cn=telltail-admins,ou=groups,dc=example,dc=com`) or group names (`telltail-admins`, the value of the group's first RDN). When any are set, the directory owns the roles of users who sign in with it: each sign-in applies the highest match, else `DefaultRole` (the last enabled Admin is never demoted) |
+
+All settings, with their defaults, are in the [configuration reference](/reference/configuration#auth). Typical values:
+
+```sh
+# Active Directory
+Auth__Ldap__Url=ldaps://corp.example.com
+Auth__Ldap__BindDn=CN=svc-telltail,OU=Service Accounts,DC=corp,DC=example,DC=com
+Auth__Ldap__BindPasswordFile=/run/secrets/ldap-bind-password
+Auth__Ldap__SearchBase=DC=corp,DC=example,DC=com
+Auth__Ldap__UserFilter='(&(objectClass=user)(sAMAccountName={0}))'
+Auth__Ldap__UserNameAttribute=sAMAccountName
+Auth__Ldap__Roles__Admin__0=TellTail Admins
+
+# OpenLDAP with groupOfNames groups (no memberOf overlay)
+Auth__Ldap__Url=ldap://ldap.example.com
+Auth__Ldap__StartTls=true
+Auth__Ldap__BindDn=cn=telltail,ou=services,dc=example,dc=com
+Auth__Ldap__BindPassword=...
+Auth__Ldap__SearchBase=ou=people,dc=example,dc=com
+Auth__Ldap__GroupSearchBase=ou=groups,dc=example,dc=com
+Auth__Ldap__Roles__Editor__0=telltail-editors
+```
+
+- **Encryption:** `ldaps://` or StartTLS, with the server certificate checked against the operating system's trusted CAs and the host name. There is no setting to skip the check: for a private CA, add it to the system trust store (Linux: or point `LDAPTLS_CACERT` at it, which the OpenLDAP client reads; in the container image, mount it and set that variable). Plain `ldap://` would send every password in clear text, so startup refuses it unless `Auth:Ldap:AllowUnencrypted=true` (testing only).
+- **Groups:** by default from the user entry's `memberOf` attribute (Active Directory, and OpenLDAP with the memberOf overlay). Otherwise set `Auth:Ldap:GroupSearchBase`: groups are searched for with `Auth:Ldap:GroupFilter` (default `(member={0})`, `{0}` = the user's DN; `(uniqueMember={0})` for `groupOfUniqueNames`, `(memberUid={1})` for `posixGroup`, `{1}` = the user name). Active Directory's nested groups: `(member:1.2.840.113556.1.4.1941:={0})` with a group search.
+- **Which accounts the directory checks:** a user name that is a local user's (not linked to the directory) keeps signing in with its TellTail password, and the directory isn't asked. Any other user name is checked with the directory. A directory account whose user name a local user already has is refused, unless `Auth:Ldap:LinkLocalUsers=true`: then the local user is linked to it on its first sign-in and their TellTail password is removed (until then, a password the directory turns down is checked as their TellTail password). Each directory account is linked to one TellTail user by its `objectGUID` (Active Directory) or `entryUUID` (OpenLDAP), else its DN; a deleted and recreated directory account is a new one.
+- **Linked users** sign in only through the directory while LDAP is on: an Admin can't set their TellTail password. Users created by LDAP have none; turn LDAP off and set one to make them local users.
+- **Injection and anonymous binds:** the user name is escaped in the filter (RFC 4515), so `*` or `)` can't widen the search, and a user name matching several entries is refused. An empty password is refused before reaching the directory, since directories accept a DN with an empty password as an anonymous bind.
+- **Lockout:** sign-ins share the login rate limit (`Auth:LoginAttemptsPerMinute`), and a linked user's wrong passwords count toward the same lockout as a local password (5 failures: 5 minutes). A locked-out or disabled user's password isn't sent to the directory, so attempts against TellTail don't lock their directory account.
+- **Disabling:** disable (or delete) the user in TellTail to end their sessions and tokens at once; removing them in the directory stops new sign-ins only. With `Roles` set, removing them from every mapped group (with `DefaultRole=none`) refuses their next sign-in.
+- If the directory can't be reached, sign-in answers `503` and the reason is logged. LDAP is refused until setup has created the first Admin.
+- **Client library:** on Linux and macOS the server uses OpenLDAP's `libldap`: it is in the container image; for the Linux service install it (`libldap2` on Ubuntu 24.04 and Debian 13, `libldap-2.5-0` on Debian 12, `openldap` on RHEL). Startup fails with that hint when LDAP is configured and the library is missing. Windows has its own.
+
 ## Audit log
 
-Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
+Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC and LDAP provisioning, linking and role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
 
-- Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user), `auth.logout`
-- Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity linked to a user)
+- Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user; LDAP sign-ins say `LDAP` and why one was refused), `auth.logout`
+- Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity or directory account linked to a user)
 - Access tokens: `access_token.create`, `access_token.revoke` (the token's name and expiry; never the token)
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.group_mute`, `alert.group_unmute`, `alert.group_delete`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`

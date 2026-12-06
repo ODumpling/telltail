@@ -214,6 +214,21 @@ jobs:
           docker rm -f telltail-fail
           test "$code" = 1
 
+      # LDAP sign-in loads libldap: startup checks it can, and a sign-in against an unreachable directory is a 503
+      # (a missing library would fail startup, or the sign-in with a 500).
+      - name: LDAP client library
+        run: |
+          docker run -d --name telltail-ldap -p 5342:80 -e Auth__Ldap__Url=ldap://127.0.0.1:1 \
+            -e Auth__Ldap__AllowUnencrypted=true -e Auth__Ldap__SearchBase=dc=example,dc=org telltail:ci
+          for _ in $(seq 1 30); do curl -fs http://localhost:5342/health/ready && break; sleep 1; done
+          curl -fsS -o /dev/null -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+            -d '{"userName":"admin","password":"smoke-test-password"}' http://localhost:5342/api/auth/setup
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+            -d '{"userName":"dana","password":"directory-password"}' http://localhost:5342/api/auth/login)
+          docker logs telltail-ldap 2>&1 | tail -5
+          docker rm -f telltail-ldap
+          test "$code" = 503
+
       - name: Container logs
         if: failure()
         run: docker logs telltail

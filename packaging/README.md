@@ -4,7 +4,7 @@ Self-contained build: no .NET runtime needed. One process; all data in one folde
 
 ## Linux (systemd)
 
-Needs glibc, systemd and ICU (`libicu` package; most server installs have it).
+Needs glibc, systemd and ICU (`libicu` package; most server installs have it). LDAP sign-in also needs OpenLDAP's client library (`libldap2` on Ubuntu 24.04 and Debian 13, `libldap-2.5-0` on Debian 12, `openldap` on RHEL).
 
 ```sh
 tar -xzf telltail-<version>-linux-x64.tar.gz
