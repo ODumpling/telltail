@@ -155,6 +155,93 @@ public sealed class ForwardingTests
     }
 
     [Fact]
+    public async Task A_Retry_After_of_zero_does_not_shorten_the_back_off()
+    {
+        var receiver = new FakeReceiver
+        {
+            Respond = _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Headers = { RetryAfter = new(TimeSpan.Zero) } },
+        };
+        await using var factory = Factory(receiver, new() { ["Forwarding:RetryDelay"] = "00:00:00.200", ["Forwarding:MaxRetryDelay"] = "00:00:05" });
+        var admin = factory.CreateAuthenticatedClient();
+        await CreateAsync(admin, new { name = "Busy", kind = "clef", url = "http://busy.example" });
+
+        await IngestAsync(factory, new { message = "waits" });
+        await WaitUntilAsync(() => receiver.Requests.Count > 0);
+        await Task.Delay(TimeSpan.FromSeconds(1.5), Ct);
+
+        // Back-off from 0.1–0.2 s, doubling: a handful of requests in 1.5 s, not a request per loop.
+        var requests = receiver.Requests;
+        Assert.InRange(requests.Count, 2, 8);
+        Assert.All(requests.Zip(requests.Skip(1)), pair => Assert.True(pair.Second.At - pair.First.At >= TimeSpan.FromMilliseconds(90)));
+    }
+
+    [Fact]
+    public async Task Saving_an_output_while_a_request_is_under_way_skips_the_back_off_after_it()
+    {
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receiver = new FakeReceiver
+        {
+            RespondAsync = async r =>
+            {
+                if (r.Url.Host != "old.example")
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK);
+                }
+
+                arrived.TrySetResult();
+                await release.Task;
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            },
+        };
+
+        // A back-off far longer than the wait below.
+        await using var factory = Factory(receiver, new() { ["Forwarding:RetryDelay"] = "00:02:00", ["Forwarding:MaxRetryDelay"] = "00:05:00" });
+        var admin = factory.CreateAuthenticatedClient();
+        var output = await CreateAsync(admin, new { name = "Moving", kind = "clef", url = "http://old.example" });
+        await IngestAsync(factory, new { message = "moved" });
+        await arrived.Task.WaitAsync(TimeSpan.FromSeconds(20), Ct);
+
+        var saved = await admin.PutAsJsonAsync($"/api/forwarding/outputs/{output.Id}", new { name = "Moving", kind = "clef", url = "http://new.example" }, Ct);
+        saved.EnsureSuccessStatusCode();
+        release.SetResult();
+
+        await WaitUntilAsync(() => Delivered(receiver).Contains("moved"));
+        Assert.Equal(["old.example", "new.example"], receiver.Requests.Select(r => r.Url.Host));
+    }
+
+    [Fact]
+    public async Task A_deleted_outputs_queue_still_in_use_is_deleted_at_a_later_refresh()
+    {
+        var receiver = new FakeReceiver { Respond = _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) };
+        await using var factory = Factory(receiver);
+        var admin = factory.CreateAuthenticatedClient();
+        var output = await CreateAsync(admin, new { name = "Gone", kind = "clef", url = "http://gone.example" });
+        await IngestAsync(factory, new { message = "queued" });
+        await WaitUntilAsync(async () => (await ListAsync(admin)).Outputs.Single().Status!.QueueEvents == 1);
+
+        var queue = Path.Combine(factory.DataPath, "forwarding", output.Id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var held = new FileStream(Path.Combine(queue, "held"), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            (await admin.DeleteAsync($"/api/forwarding/outputs/{output.Id}", Ct)).EnsureSuccessStatusCode();
+            if (OperatingSystem.IsWindows())
+            {
+                // An open file can't be deleted on Windows (elsewhere the folder is already gone).
+                Assert.True(Directory.Exists(queue));
+            }
+        }
+        finally
+        {
+            await held.DisposeAsync();
+        }
+
+        // Any later refresh deletes it; a change on this node refreshes at once.
+        await CreateAsync(admin, new { name = "Other", kind = "clef", url = "http://other.example" });
+        Assert.False(Directory.Exists(queue));
+    }
+
+    [Fact]
     public async Task Requests_too_large_are_split_and_a_single_event_the_receiver_refuses_is_dropped()
     {
         var receiver = new FakeReceiver
@@ -503,6 +590,9 @@ public sealed class ForwardingTests
 
         public Func<Received, HttpResponseMessage> Respond { get; init; } = _ => new HttpResponseMessage(HttpStatusCode.OK);
 
+        /// <summary>When set, answers in place of <see cref="Respond"/> (and may wait).</summary>
+        public Func<Received, Task<HttpResponseMessage>>? RespondAsync { get; init; }
+
         public IReadOnlyList<Received> Requests => [.. _requests];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -515,7 +605,7 @@ public sealed class ForwardingTests
                 ? OtlpLogNormalizer.Normalize(ExportLogsServiceRequest.Parser.ParseFrom(body), DateTimeOffset.UtcNow).Events
                 : (await ClefReader.ReadAsync(new MemoryStream(body), DateTimeOffset.UtcNow, cancellationToken)).Events;
             var received = new Received(request.RequestUri!, contentType, headers, body, events, DateTimeOffset.UtcNow);
-            var response = Respond(received);
+            var response = RespondAsync is { } respond ? await respond(received) : Respond(received);
             received.Status = (int)response.StatusCode;
             _requests.Enqueue(received);
             return response;

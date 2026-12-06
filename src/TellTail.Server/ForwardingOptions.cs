@@ -10,7 +10,8 @@ public sealed class ForwardingOptions
 
     /// <summary>
     /// Most disk space each output's queue on this node takes (bytes); beyond it the oldest queued events are dropped and
-    /// counted, never ingest slowed.
+    /// counted, never ingest slowed. Whole segment files are dropped after each write, so the queue can exceed it by about
+    /// one segment (an eighth of it, 64 KiB to 16 MiB) plus one write.
     /// </summary>
     public long MaxQueueBytes { get; set; } = 256L * 1024 * 1024;
 

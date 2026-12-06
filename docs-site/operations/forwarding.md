@@ -29,17 +29,20 @@ An output's filter is tested on each event as it is queued, with the same semant
 - **CLEF**: `@t`, `@mt`, `@m`, `@l`, `@x`, `@i`, `@tr` and `@sp`, plus every property; the service, environment and resource are added as `Service`, `Environment` and `Resource` properties (unless an event has properties of those names). `Content-Type: application/vnd.serilog.clef`.
 - **OTLP**: one `ResourceLogs` per resource, with `service.name` and `deployment.environment.name` taken from the event's service and environment when the resource doesn't have them. In each log record the timestamp is `time_unix_nano`, the ingest time `observed_time_unix_nano`, the level the severity number and text, the message a string body, the properties attributes (whole numbers as ints, objects as key/value lists), the template the `{OriginalFormat}` attribute (when it differs from the message), the exception `exception.stacktrace` and the trace and span ids bytes. `Content-Type: application/x-protobuf`.
 
-TellTail's own CLEF and OTLP ingest read either format back as the same event, so TellTail to TellTail works with either kind.
+TellTail's own CLEF and OTLP ingest read either format back, so TellTail to TellTail works with either kind. The copy matches the original except that:
+
+- neither format carries the event's id or ingest time: the receiver gives each event a new id and its own ingest time, so it can't tell a duplicate (see [at-least-once](#delivery)) from a new event;
+- with OTLP, a whole number too large for a 64-bit integer arrives as a floating-point number, and the resource gets `service.name` (and `deployment.environment.name`) when the event has a service (or environment).
 
 ## Delivery
 
 Each output has a **queue on disk** on every node, under `<Storage:DataPath>/forwarding/<output id>`. Committed events are handed to the queues off the ingest path, so forwarding never slows ingest or makes it fail. A sender per output posts from its queue in order, up to `Forwarding:MaxBatchEvents` events and `Forwarding:MaxBatchBytes` bytes per request, and removes events only once the output accepted them (any `2xx`).
 
-- **Retries:** a failed request (network error, timeout, `5xx`, `429`, other `4xx` such as a wrong key, or a redirect, which isn't followed) is retried after `Forwarding:RetryDelay`, doubling with each failure, with jitter, up to `Forwarding:MaxRetryDelay`. A `429` or `503` with `Retry-After` waits that long instead (up to `MaxRetryDelay`). Saving the output retries at once, so fixing a wrong URL or key takes effect immediately. Nothing is dropped while an output is down; its queue grows instead.
+- **Retries:** a failed request (network error, timeout, `5xx`, `429`, other `4xx` such as a wrong key, or a redirect, which isn't followed) is retried after `Forwarding:RetryDelay`, doubling with each failure, with jitter, up to `Forwarding:MaxRetryDelay`. A `429` or `503` with `Retry-After` waits that long when it is longer than the back-off (up to `MaxRetryDelay`); a shorter one, `Retry-After: 0` included, doesn't shorten the back-off. Saving the output retries at once, also when it is saved while a request is under way, so fixing a wrong URL or key takes effect immediately. Nothing is dropped while an output is down; its queue grows instead.
 - **Too large:** on `413`, the sender halves the number of events per request until the receiver accepts them; a single event the receiver still refuses is dropped and counted (`rejected`).
-- **At-least-once:** queued events survive restarts and crashes. After a crash, events sent just before it may be sent again, so the receiver can see duplicates. A record torn by the crash is skipped (`damaged`).
-- **Queue limit:** each output's queue takes at most `Forwarding:MaxQueueBytes` of disk on a node (256 MiB by default). When an output is down long enough to fill it, the oldest queued events are dropped to make room and counted (`queue_full`). Events are also dropped (`queue_full`) if ingest outpaces writing to the queues for long, rather than slowing ingest down.
-- Deleting an output deletes its queues and the events still in them.
+- **At-least-once:** queued events survive restarts and crashes. After a crash, events sent just before it may be sent again, so the receiver can see duplicates. A record torn by the crash is skipped (`damaged`). Events are handed to the queues in memory just after they are stored: if the process crashes (or is killed) in that moment, events it had just stored are kept on this server but never forwarded. A normal shutdown queues them first.
+- **Queue limit:** each output's queue takes about `Forwarding:MaxQueueBytes` of disk on a node (256 MiB by default). When an output is down long enough to fill it, the oldest queued events are dropped to make room and counted (`queue_full`). The queue is made of segment files (an eighth of the limit each, 64 KiB to 16 MiB) and whole segments are dropped after each write, so it can exceed the limit by about one segment plus one write. Events are also dropped (`queue_full`) when more than 100,000 events wait to be written to the queues, if ingest outpaces writing to them for long, rather than slowing ingest down; these are counted for every enabled output, whether or not its filter would have kept them.
+- Deleting an output deletes its queues and the events still in them. A queue whose files are still in use is deleted at a later refresh.
 
 Changing an output's URL, kind or key applies to the events already queued, which go to the output as it is when they are sent.
 
@@ -67,7 +70,7 @@ Meter `TellTail.Forwarding`, every instrument tagged `output` (the output's name
 | --- | --- |
 | `telltail.forwarding.events.sent` | Events an output accepted |
 | `telltail.forwarding.requests.failed` | Requests that failed and will be retried |
-| `telltail.forwarding.events.dropped` | Events not forwarded, by `reason`: `queue_full` (the queue's size limit, or ingest outpacing the queues), `rejected` (`413` for a single event), `filter_error` (the filter doesn't compile, or failed on the event), `error` (the queue couldn't be written or read) and `damaged` (a record torn by a crash) |
+| `telltail.forwarding.events.dropped` | Events not forwarded, by `reason`: `queue_full` (the queue's size limit, or ingest outpacing the queues: counted before the output's filter), `rejected` (`413` for a single event), `filter_error` (the filter doesn't compile, or failed on the event), `error` (the queue couldn't be written or read) and `damaged` (a record torn by a crash) |
 | `telltail.forwarding.queue.bytes` | Disk space of the output's queue on this node |
 | `telltail.forwarding.queue.events` | Events queued on this node and not yet accepted |
 | `telltail.forwarding.lag` | Age in seconds of the oldest queued event on this node (0 when the queue is empty) |

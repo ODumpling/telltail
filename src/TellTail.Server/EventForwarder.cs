@@ -19,9 +19,10 @@ namespace TellTail.Server;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Delivery is at-least-once: an event is removed from the queue only once the output accepted it, and a crash may send
-/// some again. Ingest never waits: when the hand-off or a queue is full, events are dropped and counted
-/// (<see cref="ForwardingMetrics"/>). Spans aren't forwarded.
+/// Delivery is at-least-once once an event is in its output's queue: it is removed only once the output accepted it, and a
+/// crash may send some again. The hand-off before that is in memory: events committed (stored here) but not yet queued
+/// when the process crashes are not forwarded (a normal shutdown queues them first). Ingest never waits: when the hand-off
+/// or a queue is full, events are dropped and counted (<see cref="ForwardingMetrics"/>). Spans aren't forwarded.
 /// </para>
 /// <para>
 /// In scaled mode every node forwards the events it ingested itself, from its own queues (partitioned, no coordination).
@@ -34,8 +35,12 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
 {
     public static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(10);
 
-    /// <summary>Committed batches waiting to be queued on disk; beyond it they are dropped (counted per output).</summary>
-    private const int InboxCapacity = 1024;
+    /// <summary>
+    /// Most committed events waiting in memory to be queued on disk (twice the default ingest queue); beyond it a batch is
+    /// dropped and counted (<c>queue_full</c>) for every enabled output, before any output's filter is applied. A batch is
+    /// always taken when none is waiting, however large.
+    /// </summary>
+    internal const int InboxEvents = 100_000;
 
     private const int MaxEventsPerWrite = 20_000;
 
@@ -47,11 +52,15 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
     private readonly TimeProvider _time;
     private readonly ILogger<EventForwarder> _logger;
     private readonly string _root;
-    private readonly Channel<IReadOnlyList<LogEvent>> _inbox = Channel.CreateBounded<IReadOnlyList<LogEvent>>(
-        new BoundedChannelOptions(InboxCapacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+    private readonly Channel<IReadOnlyList<LogEvent>> _inbox = Channel.CreateUnbounded<IReadOnlyList<LogEvent>>(
+        new UnboundedChannelOptions { SingleReader = true });
 
     private readonly ConcurrentDictionary<int, OutputWorker> _workers = new();
     private readonly SemaphoreSlim _reload = new(1, 1);
+
+    /// <summary>Folders of deleted outputs' queues still to delete (a file was in use), with the failed attempts; under <see cref="_reload"/>.</summary>
+    private readonly Dictionary<string, int> _pendingDeletes = [];
+    private long _inboxEvents;
     private volatile OutputWorker[] _enabled = [];
     private volatile bool _loaded;
 
@@ -93,8 +102,12 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
             return;
         }
 
-        if (!_inbox.Writer.TryWrite(events))
+        var waiting = Interlocked.Add(ref _inboxEvents, events.Count);
+        if ((waiting > InboxEvents && waiting != events.Count) || !_inbox.Writer.TryWrite(events))
         {
+            Interlocked.Add(ref _inboxEvents, -events.Count);
+
+            // Counted before the outputs' filters (testing them here would slow ingest just when it is busiest).
             foreach (var worker in enabled)
             {
                 worker.Drop("queue_full", events.Count);
@@ -123,6 +136,22 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
             }
 
             var ids = outputs.Select(o => o.Id).ToHashSet();
+            foreach (var (id, worker) in _workers)
+            {
+                if (!ids.Contains(id) && _workers.TryRemove(id, out _))
+                {
+                    await worker.StopAsync();
+                    _pendingDeletes.TryAdd(worker.Queue.Directory, 0);
+                }
+            }
+
+            if (!_loaded)
+            {
+                AddOrphans(ids);
+            }
+
+            // Once per refresh, never waiting: a folder still in use is tried again at the next.
+            DeletePendingQueues();
             foreach (var output in outputs)
             {
                 var settings = OutputSettings.From(output);
@@ -133,6 +162,12 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
                         await worker.ConfigureAsync(settings, cancellationToken);
                     }
 
+                    continue;
+                }
+
+                if (_pendingDeletes.ContainsKey(QueueDirectory(output.Id)))
+                {
+                    // An earlier output's queue with the same id isn't deleted yet.
                     continue;
                 }
 
@@ -154,20 +189,7 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
             }
 
             _enabled = [.. _workers.Values.Where(w => w.Settings.Enabled)];
-            foreach (var (id, worker) in _workers)
-            {
-                if (!ids.Contains(id) && _workers.TryRemove(id, out _))
-                {
-                    await worker.StopAsync();
-                    worker.Queue.Delete();
-                }
-            }
-
-            if (!_loaded)
-            {
-                DeleteOrphans(ids);
-                _loaded = true;
-            }
+            _loaded = true;
         }
         finally
         {
@@ -294,15 +316,23 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
             events = all;
         }
 
-        var payloads = new byte[]?[events.Count];
-        var now = _time.GetUtcNow().ToUnixTimeMilliseconds();
-        foreach (var worker in _enabled)
+        try
         {
-            worker.Enqueue(events, payloads, now);
+            var payloads = new byte[]?[events.Count];
+            var now = _time.GetUtcNow().ToUnixTimeMilliseconds();
+            foreach (var worker in _enabled)
+            {
+                worker.Enqueue(events, payloads, now);
+            }
+        }
+        finally
+        {
+            Interlocked.Add(ref _inboxEvents, -events.Count);
         }
     }
 
-    private void DeleteOrphans(HashSet<int> ids)
+    /// <summary>Queues of outputs deleted while this node was down (or on another node) are to be deleted.</summary>
+    private void AddOrphans(HashSet<int> ids)
     {
         if (!Directory.Exists(_root))
         {
@@ -313,14 +343,25 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
         {
             if (int.TryParse(Path.GetFileName(directory), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && !ids.Contains(id))
             {
-                try
-                {
-                    Directory.Delete(directory, recursive: true);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    LogOrphanDeleteFailed(_logger, ex, directory);
-                }
+                _pendingDeletes.TryAdd(directory, 0);
+            }
+        }
+    }
+
+    private void DeletePendingQueues()
+    {
+        foreach (var (directory, failures) in _pendingDeletes.ToList())
+        {
+            if (ForwardingQueue.TryDeleteDirectory(directory, out var error))
+            {
+                _pendingDeletes.Remove(directory);
+                continue;
+            }
+
+            _pendingDeletes[directory] = failures + 1;
+            if (failures == 0)
+            {
+                LogQueueDeleteFailed(_logger, error!, directory);
             }
         }
     }
@@ -331,8 +372,8 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
     [LoggerMessage(LogLevel.Error, "Forwarding output {Output}: couldn't open its queue; retrying at the next refresh")]
     private static partial void LogQueueOpenFailed(ILogger logger, Exception exception, string output);
 
-    [LoggerMessage(LogLevel.Warning, "Forwarding: couldn't delete the queue of a deleted output ({Directory})")]
-    private static partial void LogOrphanDeleteFailed(ILogger logger, Exception exception, string directory);
+    [LoggerMessage(LogLevel.Warning, "Forwarding: couldn't delete the queue of a deleted output ({Directory}); retrying at each refresh")]
+    private static partial void LogQueueDeleteFailed(ILogger logger, Exception exception, string directory);
 
     [LoggerMessage(LogLevel.Warning, "Forwarding output {Output}: its filter is not valid (error at position {Position}); nothing is forwarded until it is fixed")]
     private static partial void LogInvalidFilter(ILogger logger, string output, int? position);
@@ -602,9 +643,11 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
             var limit = Options.MaxBatchEvents;
             while (!stopping.IsCancellationRequested)
             {
+                // Taken before the settings are read: a change saved while a request is in flight ends the back-off after it.
+                var changed = Volatile.Read(ref _changed).Token;
                 try
                 {
-                    (failures, limit) = await SendNextAsync(failures, limit, stopping);
+                    (failures, limit) = await SendNextAsync(failures, limit, changed, stopping);
                 }
                 catch (OperationCanceledException) when (stopping.IsCancellationRequested)
                 {
@@ -619,13 +662,13 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
                     // Never leaves the output stuck: logged, then retried like a failed request.
                     LogSendLoopFailed(owner._logger, ex, _settings.Name);
                     RecordError("Unexpected error on this node; see its log.");
-                    await BackOffAsync(++failures, null, stopping);
+                    await BackOffAsync(++failures, null, changed, stopping);
                 }
             }
         }
 
         /// <summary>One step: waits for events, or sends the next batch and handles the outcome; returns the updated state.</summary>
-        private async Task<(int Failures, int Limit)> SendNextAsync(int failures, int limit, CancellationToken stopping)
+        private async Task<(int Failures, int Limit)> SendNextAsync(int failures, int limit, CancellationToken changed, CancellationToken stopping)
         {
             var settings = _settings;
             if (!settings.Enabled)
@@ -643,7 +686,7 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
             {
                 LogQueueReadFailed(owner._logger, ex, settings.Name);
                 RecordError("Couldn't read the queue on this node.");
-                await BackOffAsync(++failures, null, stopping);
+                await BackOffAsync(++failures, null, changed, stopping);
                 return (failures, limit);
             }
 
@@ -699,29 +742,40 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
                 default:
                     owner._metrics.Failed(settings.Name);
                     RecordError(result.Error);
-                    await BackOffAsync(++failures, result.RetryAfter, stopping);
+                    await BackOffAsync(++failures, result.RetryAfter, changed, stopping);
                     return (failures, limit);
             }
         }
 
-        /// <summary>Waits before retrying: <paramref name="retryAfter"/> if given, else exponential with jitter; a settings change ends it.</summary>
-        private async Task BackOffAsync(int failures, TimeSpan? retryAfter, CancellationToken stopping)
+        /// <summary>
+        /// Waits before retrying: exponential with jitter, or the receiver's <paramref name="retryAfter"/> when longer (so
+        /// <c>Retry-After: 0</c> can't make it retry in a loop), at most <see cref="ForwardingOptions.MaxRetryDelay"/>;
+        /// <paramref name="changed"/> (a settings change) ends it.
+        /// </summary>
+        private async Task BackOffAsync(int failures, TimeSpan? retryAfter, CancellationToken changed, CancellationToken stopping)
         {
             var max = Options.MaxRetryDelay;
-            TimeSpan delay;
-            if (retryAfter is { } wait)
+            var exponential = Options.RetryDelay.TotalMilliseconds * Math.Pow(2, Math.Min(failures - 1, 30));
+            var capped = Math.Min(exponential, max.TotalMilliseconds);
+            var delay = TimeSpan.FromMilliseconds(capped * (0.5 + (Random.Shared.NextDouble() * 0.5)));
+            if (retryAfter is { } wait && wait > delay)
             {
                 delay = wait < max ? wait : max;
             }
-            else
+
+            if (changed.IsCancellationRequested)
             {
-                var exponential = Options.RetryDelay.TotalMilliseconds * Math.Pow(2, Math.Min(failures - 1, 30));
-                var capped = Math.Min(exponential, max.TotalMilliseconds);
-                delay = TimeSpan.FromMilliseconds(capped * (0.5 + (Random.Shared.NextDouble() * 0.5)));
+                // Saved while the request was in flight: retry with the new settings now.
+                delay = TimeSpan.Zero;
             }
 
             LogSendFailed(owner._logger, _settings.Name, _lastError?.Message, delay);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(stopping, Volatile.Read(ref _changed).Token);
+            if (delay == TimeSpan.Zero)
+            {
+                return;
+            }
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(stopping, changed);
             try
             {
                 await Task.Delay(delay, owner._time, linked.Token);

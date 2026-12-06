@@ -189,6 +189,102 @@ public sealed class ForwardingQueueTests : IDisposable
     }
 
     [Fact]
+    public void Events_queued_after_the_queue_emptied_and_restarted_survive_the_next_restart()
+    {
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited, segmentBytes: 60))
+        {
+            for (var i = 0; i < 10; i++)
+            {
+                queue.Append([Payload(i)], 1);
+            }
+
+            Assert.Equal(10, Drain(queue).Count);
+        }
+
+        var drained = Segments();
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited, segmentBytes: 60))
+        {
+            Assert.Equal(0, queue.Events);
+            queue.Append([Payload(10), Payload(11), Payload(12)], 2);
+        }
+
+        // New segments are numbered after the old ones, never from 1 again (the saved cursor would drop them).
+        Assert.True(string.CompareOrdinal(Path.GetFileName(Segments()[0]), Path.GetFileName(drained[^1])) > 0);
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited, segmentBytes: 60))
+        {
+            Assert.Equal(3, queue.Events);
+            Assert.Equal(["10", "11", "12"], Drain(queue));
+        }
+    }
+
+    [Fact]
+    public void A_new_segment_never_gets_the_old_cursors_offset()
+    {
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited))
+        {
+            queue.Append([Payload(0)], 1);
+            Assert.Equal(["0"], Drain(queue));
+        }
+
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited))
+        {
+            // Same sizes as before: had the segment number been reused, the old cursor would land on the second record.
+            queue.Append([Payload(1), Payload(2), Payload(3)], 2);
+        }
+
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited))
+        {
+            Assert.Equal(["1", "2", "3"], Drain(queue));
+        }
+    }
+
+    [Fact]
+    public void A_segment_that_cannot_be_read_fails_the_open_and_is_kept()
+    {
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited))
+        {
+            queue.Append([Payload(0), Payload(1)], 1);
+        }
+
+        var segment = Segments().Single();
+        using (new FileStream(segment, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.ThrowsAny<IOException>(() => ForwardingQueue.Open(_directory, Unlimited));
+        }
+
+        Assert.True(File.Exists(segment));
+        using var reopened = ForwardingQueue.Open(_directory, Unlimited);
+        Assert.Equal(["0", "1"], Drain(reopened));
+    }
+
+    [Fact]
+    public void A_file_that_is_not_a_segment_is_deleted()
+    {
+        Directory.CreateDirectory(_directory);
+        var foreign = Path.Combine(_directory, "0000000000000001.seg");
+        File.WriteAllText(foreign, "not a segment");
+
+        using var queue = ForwardingQueue.Open(_directory, Unlimited);
+        Assert.False(File.Exists(foreign));
+        queue.Append([Payload(0)], 1);
+        Assert.Equal(["0"], Drain(queue));
+    }
+
+    [Fact]
+    public void After_a_restart_the_lag_is_measured_from_the_first_event_not_sent()
+    {
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited))
+        {
+            queue.Append([Payload(0)], 1000);
+            queue.Append([Payload(1)], 2000);
+            queue.Commit(queue.Peek(1, Unlimited)!, 1);
+        }
+
+        using var reopened = ForwardingQueue.Open(_directory, Unlimited);
+        Assert.Equal(2000, reopened.OldestEnqueuedAt);
+    }
+
+    [Fact]
     public void Delete_removes_the_folder()
     {
         var queue = ForwardingQueue.Open(_directory, Unlimited);

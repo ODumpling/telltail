@@ -46,10 +46,12 @@ public sealed class ForwardingSender : IDisposable
 
     private readonly HttpClient _http;
     private readonly TimeSpan _timeout;
+    private readonly TimeProvider _time;
 
-    public ForwardingSender([FromKeyedServices(HandlerKey)] HttpMessageHandler handler, IOptions<ForwardingOptions> options)
+    public ForwardingSender([FromKeyedServices(HandlerKey)] HttpMessageHandler handler, IOptions<ForwardingOptions> options, TimeProvider time)
     {
         _timeout = options.Value.RequestTimeout;
+        _time = time;
         _http = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("TellTail-Forwarding/1.0");
     }
@@ -113,10 +115,11 @@ public sealed class ForwardingSender : IDisposable
         }
     }
 
-    private static TimeSpan? RetryAfter(RetryConditionHeaderValue? header) => header switch
+    /// <summary>The wait the receiver asks for (zero for a date in the past); the sender waits at least its own back-off.</summary>
+    private TimeSpan? RetryAfter(RetryConditionHeaderValue? header) => header switch
     {
         { Delta: { } delta } => delta,
-        { Date: { } date } => date - DateTimeOffset.UtcNow is var wait && wait > TimeSpan.Zero ? wait : TimeSpan.Zero,
+        { Date: { } date } => date - _time.GetUtcNow() is var wait && wait > TimeSpan.Zero ? wait : TimeSpan.Zero,
         _ => null,
     };
 
@@ -155,7 +158,8 @@ public sealed class ForwardingMetrics
     internal void Failed(string output) => _failed.Add(1, Tag(output));
 
     /// <param name="reason">
-    /// <c>queue_full</c> (the queue's size limit, or the hand-off to it), <c>rejected</c> (413 for a single event),
+    /// <c>queue_full</c> (the queue's size limit, or the hand-off to it: then counted for every enabled output, before its
+    /// filter), <c>rejected</c> (413 for a single event),
     /// <c>filter_error</c> (the output's filter is invalid or failed on the event), <c>error</c> (the queue couldn't be
     /// written or read) or <c>damaged</c> (a torn or corrupt record in the queue); the <c>reason</c> tag.
     /// </param>

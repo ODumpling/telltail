@@ -11,11 +11,18 @@ namespace TellTail.Server;
 /// CRC-32 of the payload, enqueue time in Unix milliseconds) and the payload (one event). Appends are flushed to disk
 /// before <see cref="Append"/> returns; a segment is never appended to after a restart (a new one is started), so a record
 /// torn by a crash is only ever at the end of an old segment, where reading stops: the rest of that segment is skipped.
+/// Segment numbers only grow, also across restarts and when the queue empties, so a saved cursor never refers to a newer
+/// segment that reused its number.
 /// </para>
 /// <para>
 /// The cursor (<c>cursor</c>: segment, offset) moves when a batch is committed and is written through a temporary file
 /// without flushing, so after a crash some sent events may be sent again (at-least-once). Fully read segments are deleted.
-/// Over <c>maxBytes</c> of segment files, whole segments are dropped oldest first (the one being written is kept).
+/// Over <c>maxBytes</c> of segment files, whole segments are dropped oldest first (the one being written is kept), after
+/// each write: the files can exceed <c>maxBytes</c> by up to about one segment plus one write.
+/// </para>
+/// <para>
+/// Opening fails (<see cref="IOException"/>) when a segment file can't be read, so that opening again retries rather than
+/// losing it; only a file that isn't a segment (a wrong header) is deleted.
 /// </para>
 /// <para>Thread-safe: one writer (<see cref="Append"/>) and one reader (<see cref="Peek"/> / <see cref="Commit"/>).</para>
 /// </remarks>
@@ -41,6 +48,7 @@ internal sealed class ForwardingQueue : IDisposable
     private FileStream? _writer;
     private long _cursorSequence;
     private long _cursorOffset;
+    private long _nextSequence = 1;
     private long? _headEnqueuedAt;
     private bool _disposed;
 
@@ -62,6 +70,7 @@ internal sealed class ForwardingQueue : IDisposable
         /// <summary>No more appends: a fully read sealed segment is deleted.</summary>
         public bool Sealed { get; set; }
 
+        /// <summary>When the first record not committed when the segment was opened (or started) was queued.</summary>
         public long? FirstEnqueuedAt { get; set; }
     }
 
@@ -188,31 +197,39 @@ internal sealed class ForwardingQueue : IDisposable
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
-            Segment head;
-            long start, end;
+            Segment? head = null;
+            long start = 0, end = 0;
             lock (_lock)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                while (true)
+                var removed = false;
+                while (_segments.Count > 0)
                 {
-                    if (_segments.Count == 0)
+                    var first = _segments[0];
+                    if (_cursorOffset < first.Length)
                     {
-                        return null;
+                        (head, start, end) = (first, _cursorOffset, first.Length);
+                        break;
                     }
 
-                    head = _segments[0];
-                    (start, end) = (_cursorOffset, head.Length);
-                    if (start < end)
+                    if (!first.Sealed)
                     {
                         break;
                     }
 
-                    if (!head.Sealed)
-                    {
-                        return null;
-                    }
-
                     RemoveHead();
+                    removed = true;
+                }
+
+                if (removed)
+                {
+                    // Never left pointing at a deleted segment.
+                    SaveCursor();
+                }
+
+                if (head is null)
+                {
+                    return null;
                 }
             }
 
@@ -291,26 +308,30 @@ internal sealed class ForwardingQueue : IDisposable
         }
     }
 
-    /// <summary>Closes the queue and deletes its folder.</summary>
-    public void Delete()
+    /// <summary>Closes the queue and deletes its folder (once, see <see cref="TryDeleteDirectory"/>).</summary>
+    public bool Delete()
     {
         Dispose();
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                if (System.IO.Directory.Exists(Directory))
-                {
-                    System.IO.Directory.Delete(Directory, recursive: true);
-                }
+        return TryDeleteDirectory(Directory, out _);
+    }
 
-                return;
-            }
-            catch (IOException) when (attempt < 5)
+    /// <summary>Deletes a queue's folder, without waiting or retrying; false (and why) when it couldn't, say a file is still open.</summary>
+    public static bool TryDeleteDirectory(string directory, out Exception? error)
+    {
+        error = null;
+        try
+        {
+            if (System.IO.Directory.Exists(directory))
             {
-                // A read that is still finishing holds a file open (Windows).
-                Thread.Sleep(50 * (attempt + 1));
+                System.IO.Directory.Delete(directory, recursive: true);
             }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = ex;
+            return false;
         }
     }
 
@@ -394,7 +415,7 @@ internal sealed class ForwardingQueue : IDisposable
         }
 
         SealActive();
-        var sequence = _segments.Count == 0 ? NextSequenceOnDisk() : _segments[^1].Sequence + 1;
+        var sequence = _nextSequence;
         var segment = new Segment(sequence, Path.Combine(Directory, sequence.ToString("D16", System.Globalization.CultureInfo.InvariantCulture) + Extension));
         System.IO.Directory.CreateDirectory(Directory);
         var writer = new FileStream(segment.Path, FileMode.CreateNew, FileAccess.Write, FileShare.Read | FileShare.Delete, 1);
@@ -411,6 +432,7 @@ internal sealed class ForwardingQueue : IDisposable
         }
 
         _writer = writer;
+        _nextSequence = sequence + 1;
         _segments.Add(segment);
         if (_segments.Count == 1)
         {
@@ -426,10 +448,6 @@ internal sealed class ForwardingQueue : IDisposable
 
         return segment;
     }
-
-    private long NextSequenceOnDisk() => System.IO.Directory.Exists(Directory)
-        ? System.IO.Directory.EnumerateFiles(Directory, "*" + Extension).Select(ParseSequence).DefaultIfEmpty(0).Max() + 1
-        : 1;
 
     private void SealActive()
     {
@@ -460,7 +478,10 @@ internal sealed class ForwardingQueue : IDisposable
         return dropped;
     }
 
-    /// <summary>Deletes the first segment and moves the cursor to the start of the next (or nowhere).</summary>
+    /// <summary>
+    /// Deletes the first segment and moves the cursor to the start of the next, or of the next one to be started when it was
+    /// the last (so a restart drops a file whose delete failed, rather than reading it again).
+    /// </summary>
     private void RemoveHead()
     {
         var head = _segments[0];
@@ -472,7 +493,7 @@ internal sealed class ForwardingQueue : IDisposable
 
         TryDelete(head.Path);
         _headEnqueuedAt = null;
-        (_cursorSequence, _cursorOffset) = _segments.Count > 0 ? (_segments[0].Sequence, FileHeaderBytes) : (0, 0);
+        (_cursorSequence, _cursorOffset) = _segments.Count > 0 ? (_segments[0].Sequence, FileHeaderBytes) : (_nextSequence, FileHeaderBytes);
     }
 
     private static void TryDelete(string path)
@@ -529,6 +550,7 @@ internal sealed class ForwardingQueue : IDisposable
             : -1;
 
     /// <summary>Reads the segments on disk (all sealed: appends start a new one) and the cursor.</summary>
+    /// <exception cref="IOException">A segment file couldn't be read: nothing was deleted, and opening again retries.</exception>
     private void Load()
     {
         System.IO.Directory.CreateDirectory(Directory);
@@ -538,62 +560,101 @@ internal sealed class ForwardingQueue : IDisposable
             .OrderBy(f => f.Sequence)
             .ToList();
         var cursor = ReadCursor();
+
+        // New segments are numbered past every number in use, the cursor's included even when its segment is gone.
+        _nextSequence = Math.Max(files.Select(f => f.Sequence).DefaultIfEmpty(0).Max(), Math.Max(cursor?.Sequence ?? 0, 0)) + 1;
+        var found = new List<(Segment Segment, long Resume)>();
+        var stale = new List<string>();
         foreach (var (sequence, path) in files)
         {
             if (cursor is { } c && sequence < c.Sequence)
             {
-                TryDelete(path);
+                stale.Add(path);
                 continue;
             }
 
             var segment = new Segment(sequence, path) { Sealed = true };
             var readFrom = cursor is { } at && at.Sequence == sequence ? at.Offset : FileHeaderBytes;
-            if (Walk(segment, readFrom, out var resume))
+            switch (Walk(segment, readFrom, out var resume))
             {
-                if (_segments.Count == 0)
-                {
-                    (_cursorSequence, _cursorOffset) = (sequence, resume);
-                }
-
-                _segments.Add(segment);
-            }
-            else
-            {
-                TryDelete(path);
+                case WalkResult.Segment:
+                    found.Add((segment, resume));
+                    break;
+                case WalkResult.NotSegment:
+                    stale.Add(path);
+                    break;
             }
         }
 
-        if (_segments.Count == 0)
+        // Only once every segment was read: an IOException above leaves the folder as it was.
+        stale.ForEach(TryDelete);
+        foreach (var (segment, resume) in found)
         {
-            (_cursorSequence, _cursorOffset) = (0, 0);
-            return;
+            if (_segments.Count == 0)
+            {
+                (_cursorSequence, _cursorOffset) = (segment.Sequence, resume);
+            }
+
+            _segments.Add(segment);
         }
 
         while (_segments.Count > 0 && _cursorOffset >= _segments[0].Length)
         {
             RemoveHead();
         }
+
+        if (_segments.Count == 0)
+        {
+            (_cursorSequence, _cursorOffset) = (_nextSequence, FileHeaderBytes);
+        }
+
+        // Never left pointing at a segment that is gone.
+        if (cursor != (_cursorSequence, _cursorOffset))
+        {
+            SaveCursor();
+        }
+    }
+
+    private enum WalkResult
+    {
+        Segment,
+
+        /// <summary>Not a segment file (a wrong header): deleted.</summary>
+        NotSegment,
+
+        /// <summary>Deleted meanwhile.</summary>
+        Missing,
     }
 
     /// <summary>
     /// Counts the segment's whole records by their headers (payloads are checked when read), and those before
-    /// <paramref name="cursor"/>; false when it isn't a segment file. <paramref name="resume"/> is where reading resumes: the
-    /// cursor, the end of the whole records when it is past them, or the start when it isn't on a record boundary (some events
-    /// are then sent again).
+    /// <paramref name="cursor"/>. <paramref name="resume"/> is where reading resumes: the cursor, the end of the whole records
+    /// when it is past them, or the start when it isn't on a record boundary (some events are then sent again).
     /// </summary>
-    private static bool Walk(Segment segment, long cursor, out long resume)
+    /// <exception cref="IOException">The file couldn't be read; it is left as it is.</exception>
+    private static WalkResult Walk(Segment segment, long cursor, out long resume)
     {
         resume = FileHeaderBytes;
+        FileStream stream;
         try
         {
-            using var stream = new FileStream(segment.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096);
+            stream = new FileStream(segment.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return WalkResult.Missing;
+        }
+
+        using (stream)
+        {
             Span<byte> header = stackalloc byte[RecordHeaderBytes];
             if (!Fill(stream, header[..FileHeaderBytes]) || !header[..FileHeaderBytes].SequenceEqual(Magic))
             {
-                return false;
+                return WalkResult.NotSegment;
             }
 
             long position = FileHeaderBytes, consumed = 0;
+            long? first = null, firstUnread = null;
             var onBoundary = cursor == FileHeaderBytes;
             var size = stream.Length;
             while (position + RecordHeaderBytes <= size)
@@ -610,7 +671,13 @@ internal sealed class ForwardingQueue : IDisposable
                     break;
                 }
 
-                segment.FirstEnqueuedAt ??= BinaryPrimitives.ReadInt64LittleEndian(header[8..]);
+                var enqueuedAt = BinaryPrimitives.ReadInt64LittleEndian(header[8..]);
+                first ??= enqueuedAt;
+                if (position >= cursor)
+                {
+                    firstUnread ??= enqueuedAt;
+                }
+
                 position += RecordHeaderBytes + length;
                 segment.Events++;
                 if (position <= cursor)
@@ -623,12 +690,11 @@ internal sealed class ForwardingQueue : IDisposable
             segment.Length = position;
             var valid = onBoundary || cursor >= position;
             segment.Consumed = valid ? consumed : 0;
+
+            // The lag is measured from the first event not sent yet.
+            segment.FirstEnqueuedAt = valid ? firstUnread : first;
             resume = valid ? Math.Min(cursor, position) : FileHeaderBytes;
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
+            return WalkResult.Segment;
         }
     }
 }

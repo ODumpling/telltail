@@ -22,8 +22,10 @@ namespace TellTail.Server;
 /// log record: timestamp → <c>time_unix_nano</c>, ingest time → <c>observed_time_unix_nano</c>, level → severity number
 /// and text, message → string body, properties → attributes (whole numbers as ints, objects as key/value lists), the
 /// template (when it differs from the message) → the <c>{OriginalFormat}</c> attribute, the exception →
-/// <c>exception.stacktrace</c>, trace and span ids → bytes. OTLP ingest maps these back.
+/// <c>exception.stacktrace</c>, trace and span ids → bytes. OTLP ingest maps these back, except that whole numbers beyond
+/// 64 bits become doubles and the resource keeps the added <c>service.name</c>.
 /// </para>
+/// <para>Neither format carries the event's id or ingest time: a receiver can't recognize an event sent twice.</para>
 /// </remarks>
 public static class ForwardingEncoding
 {
@@ -187,6 +189,7 @@ public static class ForwardingEncoding
             case JsonValueKind.String:
                 return new AnyValue { StringValue = value.GetString() };
             case JsonValueKind.Number:
+                // Beyond 64 bits (or with a fraction) a double: a very large whole number loses precision.
                 return value.TryGetInt64(out var integer) ? new AnyValue { IntValue = integer } : new AnyValue { DoubleValue = value.GetDouble() };
             case JsonValueKind.True:
                 return new AnyValue { BoolValue = true };

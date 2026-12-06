@@ -98,7 +98,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Forwarding:Enabled` | `true` | This node forwards events to the outputs. `false` keeps the outputs (and their queues) but forwards nothing from this node |
-| `Forwarding:MaxQueueBytes` | `268435456` | Most disk space each output's queue takes on this node (bytes). Beyond it the oldest queued events are dropped and counted; ingest never waits |
+| `Forwarding:MaxQueueBytes` | `268435456` | Most disk space each output's queue takes on this node (bytes), possibly over by about one segment file (an eighth of it) plus one write. Beyond it the oldest queued events are dropped and counted; ingest never waits |
 | `Forwarding:MaxBatchEvents` | `1000` | Most events in one request to an output |
 | `Forwarding:MaxBatchBytes` | `4194304` | Most event bytes (as queued) in one request; a larger single event is sent alone |
 | `Forwarding:RequestTimeout` | `00:00:30` | A request that takes longer is abandoned and retried |
