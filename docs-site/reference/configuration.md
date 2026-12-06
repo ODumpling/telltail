@@ -171,7 +171,7 @@ See [Dashboards and alerts](/features/dashboards-alerts).
 | `Alerts:MaxConcurrency` | `4` | Most rules evaluated at once |
 | `Alerts:MaxGroupsPerRule` | `100` | Most groups a [grouped rule](/features/dashboards-alerts#grouped-rules) evaluates (taken as 1 to 1000); with more, only the ones furthest past the threshold are. A rule keeps at most twice this many groups between evaluations |
 | `Alerts:PublicUrl` | — | The address users reach TellTail at (`https://logs.example.com`); notifications then link to the matching events |
-| `Alerts:Webhook:Timeout` | `00:00:10` | Per attempt, for webhook, Slack and Teams channels |
+| `Alerts:Webhook:Timeout` | `00:00:10` | Per attempt, for webhook, Slack, Teams, PagerDuty, Opsgenie, GitHub and Jira channels (they all follow the `Alerts:Webhook:*` settings) |
 | `Alerts:Webhook:MaxAttempts` | `3` | Attempts per notification (network errors, timeouts, `5xx` and `429` are retried) |
 | `Alerts:Webhook:RetryDelay` | `00:00:02` | Wait before the second attempt; doubles for each later one |
 | `Alerts:Webhook:AllowLoopback` | `false` | Allow `127.0.0.0/8` and `::1` |

@@ -12,7 +12,10 @@ namespace TellTail.Alerts.Webhooks;
 /// request: http(s) only, no proxy, no redirects, connects only to addresses <see cref="OutboundAddressPolicy"/> allows
 /// (checked on the resolved address), a timeout per attempt and a cap on how much of a response is read.
 /// Retries network errors, timeouts, 5xx, 408 and 429 with exponential backoff (<c>Alerts:Webhook:*</c>); a 400, 413 or 422
-/// is <see cref="DeliveryResult.Rejected"/> (the body refused, not the channel failing).
+/// is <see cref="DeliveryResult.Rejected"/> (the body refused, not the channel failing). Senders can narrow both: which
+/// statuses refuse the body (<see cref="PayloadTooLarge"/> for the paging and issue kinds, whose 400 and 422 mostly mean
+/// the channel is set up wrong), and whether to retry an attempt the receiver may have acted on (a timeout, a 5xx, a
+/// connection lost after sending), which would repeat a request that isn't idempotent, such as opening an issue.
 /// </summary>
 public sealed partial class AlertHttpSender : IDisposable
 {
@@ -37,6 +40,12 @@ public sealed partial class AlertHttpSender : IDisposable
         };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("TellTail-Alerts/1.0");
     }
+
+    /// <summary>The statuses that refuse a webhook's, Slack's or Teams' body: 400, 413 and 422.</summary>
+    public static readonly IReadOnlySet<int> BodyRefused = new HashSet<int> { 400, 413, 422 };
+
+    /// <summary>Only 413: for receivers whose 400 and 422 mostly mean the channel is set up wrong (a bad key, project or issue type).</summary>
+    public static readonly IReadOnlySet<int> PayloadTooLarge = new HashSet<int> { 413 };
 
     /// <summary>Attempts per notification (<c>Alerts:Webhook:MaxAttempts</c>).</summary>
     public int MaxAttempts => _options.MaxAttempts;
@@ -65,24 +74,30 @@ public sealed partial class AlertHttpSender : IDisposable
     /// <paramref name="gate"/> (if any) allows first. Makes <paramref name="maxAttempts"/> attempts (default
     /// <c>Alerts:Webhook:MaxAttempts</c>).
     /// </summary>
+    /// <param name="rejectedStatuses">The statuses that refuse this body (<see cref="DeliveryResult.Rejected"/>); default <see cref="BodyRefused"/>.</param>
+    /// <param name="retryUnsure">
+    /// Whether to retry an attempt the receiver may have acted on: a timeout, a 5xx, or a connection lost after the
+    /// request went out. False for requests that aren't idempotent; failing to connect, 408 and 429 are still retried.
+    /// </param>
     public async Task<DeliveryResult> PostJsonAsync(
         string channel, string url, byte[] body, Action<HttpRequestMessage>? configure, DeliveryGate? gate, CancellationToken cancellationToken,
-        int? maxAttempts = null)
+        int? maxAttempts = null, IReadOnlySet<int>? rejectedStatuses = null, bool retryUnsure = true)
     {
         if (Validate(url, int.MaxValue) is { } invalid)
         {
             return new DeliveryResult(0, invalid);
         }
 
-        // Whether the last attempt's answer refused this body (400, 413, 422), rather than the channel failing.
+        // Whether the last attempt's answer refused this body (by default 400, 413, 422), rather than the channel failing.
         var rejected = false;
+        var refused = rejectedStatuses ?? BodyRefused;
         var result = await DeliveryRetry.RunAsync(
             maxAttempts ?? _options.MaxAttempts,
             _options.RetryDelay,
             _time,
             async ct =>
             {
-                (var error, var retry, rejected) = await AttemptAsync(url, body, configure, ct);
+                (var error, var retry, rejected) = await AttemptAsync(url, body, configure, refused, retryUnsure, ct);
                 return (error, retry);
             },
             (attempt, error) => LogAttemptFailed(channel, attempt, error),
@@ -92,7 +107,7 @@ public sealed partial class AlertHttpSender : IDisposable
     }
 
     private async Task<(string? Error, bool Retry, bool Rejected)> AttemptAsync(
-        string url, byte[] body, Action<HttpRequestMessage>? configure, CancellationToken cancellationToken)
+        string url, byte[] body, Action<HttpRequestMessage>? configure, IReadOnlySet<int> refused, bool retryUnsure, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_options.Timeout);
@@ -116,11 +131,13 @@ public sealed partial class AlertHttpSender : IDisposable
 
             var text = await ReadSnippetAsync(response, timeout.Token);
             var message = $"HTTP {status}{(text.Length > 0 ? ": " + text : "")}";
-            return (message, status >= 500 || status == 429 || status == 408, status is 400 or 413 or 422);
+            return (message, (status >= 500 && retryUnsure) || status == 429 || status == 408, refused.Contains(status));
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", true, false);
+            // The handler's connect timeout (a TimeoutException, shorter than the attempt's) means nothing went out.
+            var unsent = ex.InnerException is TimeoutException && !timeout.IsCancellationRequested;
+            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", retryUnsure || unsent, false);
         }
         catch (HttpRequestException ex) when (OutboundConnection.Blocked(ex) is { } blocked)
         {
@@ -128,7 +145,9 @@ public sealed partial class AlertHttpSender : IDisposable
         }
         catch (HttpRequestException ex)
         {
-            return (ex.InnerException is SocketException socket ? $"{ex.Message} ({socket.SocketErrorCode})" : ex.Message, true, false);
+            // Failing to connect means nothing went out; losing the connection later may not.
+            var unsent = ex.HttpRequestError is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError;
+            return (ex.InnerException is SocketException socket ? $"{ex.Message} ({socket.SocketErrorCode})" : ex.Message, retryUnsure || unsent, false);
         }
     }
 
@@ -157,13 +176,20 @@ public sealed partial class AlertHttpSender : IDisposable
     /// <summary>The address policy for <c>Alerts:Webhook:*</c>.</summary>
     public static OutboundAddressPolicy Policy(WebhookOptions options) => new(options, "Alerts:Webhook", "webhooks");
 
+    /// <summary>
+    /// How long connecting (and the TLS handshake) may take: a little less than the attempt's
+    /// <paramref name="timeout"/>, so a connection that never opens is told apart from a request that got no answer.
+    /// </summary>
+    public static TimeSpan ConnectTimeout(TimeSpan timeout) =>
+        timeout <= TimeSpan.Zero ? timeout : timeout - TimeSpan.FromTicks(Math.Min(timeout.Ticks / 10, TimeSpan.TicksPerSecond));
+
     private static SocketsHttpHandler CreateHandler(OutboundAddressPolicy policy, TimeSpan timeout) => new()
     {
         AllowAutoRedirect = false,
         UseProxy = false,
         UseCookies = false,
         AutomaticDecompression = DecompressionMethods.None,
-        ConnectTimeout = timeout,
+        ConnectTimeout = ConnectTimeout(timeout),
         MaxResponseHeadersLength = 64,
         MaxResponseDrainSize = 0,
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),

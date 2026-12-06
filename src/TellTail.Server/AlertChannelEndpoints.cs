@@ -10,8 +10,9 @@ namespace TellTail.Server;
 
 /// <summary>
 /// Notification channels, shared by alert rules: <c>/api/alerts/channels</c>. Viewers see names and kinds; Editors
-/// also see and change the URL, secret and recipients (URLs of Slack and Teams webhooks are credentials), test-send
-/// and delete unused channels.
+/// also see and change the URL, secret, recipients and other settings (URLs of Slack and Teams webhooks are
+/// credentials), set the token of the paging and issue kinds (write-only: only whether one is saved is returned),
+/// test-send and delete unused channels.
 /// </summary>
 public static class AlertChannelEndpoints
 {
@@ -132,6 +133,14 @@ public static class AlertChannelEndpoints
             ("secret", before.Secret != after.Secret),
             ("recipients", before.Recipients != after.Recipients),
             ("plugin instance", before.PluginInstanceId != after.PluginInstanceId),
+            ("token", before.Token != after.Token),
+            (after.Kind == ChannelKind.Opsgenie ? "priority" : "severity", before.Severity != after.Severity),
+            (after.Kind == ChannelKind.GitHub ? "repository" : "project", before.Project != after.Project),
+            ("issue type", before.IssueType != after.IssueType),
+            ("labels", before.Labels != after.Labels),
+            ("username", before.Username != after.Username),
+            ("title template", before.TitleTemplate != after.TitleTemplate),
+            ("body template", before.BodyTemplate != after.BodyTemplate),
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
         return changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}";
     }
@@ -147,15 +156,34 @@ public static class AlertChannelEndpoints
         editor ? channel.Secret : null,
         editor ? channel.Recipients : null,
         editor ? channel.PluginInstanceId : null,
+        editor ? channel.Token is not null : null,
+        editor ? channel.Severity : null,
+        editor ? channel.Project : null,
+        editor ? channel.IssueType : null,
+        editor ? channel.Labels : null,
+        editor ? channel.Username : null,
+        editor ? channel.TitleTemplate : null,
+        editor ? channel.BodyTemplate : null,
         [.. channel.Rules.Select(r => r.Id).Order()],
         channel.CreatedAt,
         channel.UpdatedAt);
 
-    /// <param name="Kind"><c>webhook</c>, <c>email</c>, <c>slack</c>, <c>teams</c> or <c>plugin</c>.</param>
-    /// <param name="Url">Webhook, Slack, Teams; null for Viewers.</param>
+    /// <param name="Kind">
+    /// <c>webhook</c>, <c>email</c>, <c>slack</c>, <c>teams</c>, <c>plugin</c>, <c>pagerduty</c>, <c>opsgenie</c>,
+    /// <c>github</c> or <c>jira</c>.
+    /// </param>
+    /// <param name="Url">Webhook, Slack, Teams; the API address of the paging and issue kinds (null: the default); null for Viewers.</param>
     /// <param name="Secret">Webhook signing secret; null for Viewers.</param>
     /// <param name="Recipients">Email, comma-separated; null for Viewers.</param>
     /// <param name="PluginInstanceId">Plugin: the plugin instance that delivers; null for Viewers.</param>
+    /// <param name="HasToken">Whether a token is saved (paging and issue kinds; the token is never returned); null for Viewers.</param>
+    /// <param name="Severity">PagerDuty severity or Opsgenie priority; null for Viewers.</param>
+    /// <param name="Project">GitHub repository (<c>owner/repo</c>) or Jira project key; null for Viewers.</param>
+    /// <param name="IssueType">Jira issue type; null for Viewers.</param>
+    /// <param name="Labels">GitHub and Jira labels, comma-separated; null for Viewers.</param>
+    /// <param name="Username">Jira account email (basic authentication); null for Viewers.</param>
+    /// <param name="TitleTemplate">Paging and issue kinds; null for the default (and for Viewers).</param>
+    /// <param name="BodyTemplate">Paging and issue kinds; null for the default (and for Viewers).</param>
     /// <param name="RuleIds">Rules that notify this channel.</param>
     public sealed record ChannelDto(
         int Id,
@@ -165,6 +193,14 @@ public static class AlertChannelEndpoints
         string? Secret,
         string? Recipients,
         int? PluginInstanceId,
+        bool? HasToken,
+        string? Severity,
+        string? Project,
+        string? IssueType,
+        string? Labels,
+        string? Username,
+        string? TitleTemplate,
+        string? BodyTemplate,
         int[] RuleIds,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);

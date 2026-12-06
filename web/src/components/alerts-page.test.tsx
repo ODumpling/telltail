@@ -416,6 +416,180 @@ describe('Alerts', () => {
       pluginInstanceId: 4,
     })
   })
+  it('sets up paging channels with a write-only key, a severity and the region', async () => {
+    const actor = userEvent.setup()
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'POST /api/alerts/channels': (init) =>
+        Response.json({ ...channels[1], ...(JSON.parse(String(init?.body)) as Partial<Channel>), id: 12, hasToken: true }, { status: 201 }),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New channel' }))
+    let form = screen.getByRole('form', { name: 'New channel' })
+    await actor.type(within(form).getByLabelText('Name'), 'On call')
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'pagerduty')
+    expect(within(form).queryByLabelText('Webhook URL')).not.toBeInTheDocument()
+    expect(within(form).getByLabelText('Severity')).toHaveValue('error')
+    expect(within(form).getByLabelText('Title template')).toHaveAttribute('placeholder', '{{summary}}')
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    expect(within(form).getByText('Enter the routing key.')).toBeInTheDocument()
+
+    await actor.type(within(form).getByLabelText('Routing key'), 'R0UTING')
+    await actor.selectOptions(within(form).getByLabelText('Severity'), 'critical')
+    await actor.type(within(form).getByLabelText('Title template'), '{{{{title}} paged')
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    await screen.findByRole('button', { name: 'New channel' })
+    expect(body(fetchMock, 'POST', '/api/alerts/channels')).toEqual({
+      name: 'On call',
+      kind: 'pagerduty',
+      url: null,
+      secret: null,
+      recipients: null,
+      token: 'R0UTING',
+      severity: 'critical',
+      project: null,
+      issueType: null,
+      labels: null,
+      username: null,
+      titleTemplate: '{{title}} paged',
+      bodyTemplate: null,
+    })
+
+    fetchMock.mockClear()
+    await actor.click(screen.getByRole('button', { name: 'New channel' }))
+    form = screen.getByRole('form', { name: 'New channel' })
+    await actor.type(within(form).getByLabelText('Name'), 'Genie')
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'opsgenie')
+    await actor.type(within(form).getByLabelText('API key'), 'k')
+    await actor.selectOptions(within(form).getByLabelText('Region'), 'eu')
+    await actor.selectOptions(within(form).getByLabelText('Priority'), 'P1')
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    await screen.findByRole('button', { name: 'New channel' })
+    expect(body(fetchMock, 'POST', '/api/alerts/channels')).toMatchObject({
+      kind: 'opsgenie',
+      url: 'https://api.eu.opsgenie.com',
+      token: 'k',
+      severity: 'P1',
+    })
+  })
+
+  it('edits an issue channel without showing or resending its token', async () => {
+    const actor = userEvent.setup()
+    const jira: Channel = {
+      ...channels[1],
+      id: 13,
+      name: 'Tickets',
+      kind: 'jira',
+      url: 'https://example.atlassian.net',
+      hasToken: true,
+      project: 'OPS',
+      issueType: 'Bug',
+      labels: 'alerts',
+      username: 'bot@example.com',
+      titleTemplate: null,
+      bodyTemplate: 'Rule {{rule.name}}',
+    }
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'GET /api/alerts/channels': () => Response.json([jira]),
+      'PUT /api/alerts/channels/13': (init) => Response.json({ ...jira, ...(JSON.parse(String(init?.body)) as Partial<Channel>) }),
+    })
+
+    renderApp('/alerts')
+    const table = await screen.findByRole('table', { name: 'Channels' })
+    expect(within(table).getByText('Jira issues')).toBeInTheDocument()
+    expect(within(table).getByText('example.atlassian.net · OPS')).toBeInTheDocument()
+    await actor.click(within(table).getByRole('button', { name: 'Edit Tickets' }))
+    const form = screen.getByRole('form', { name: 'Edit Tickets' })
+    expect(within(form).getByLabelText('API token')).toHaveValue('')
+    expect(within(form).getByLabelText('API token')).toHaveAttribute('placeholder', 'Saved; leave empty to keep it')
+    expect(within(form).getByLabelText('Project key')).toHaveValue('OPS')
+    await actor.clear(within(form).getByLabelText('Labels'))
+    await actor.type(within(form).getByLabelText('Labels'), 'alerts, ops')
+    await actor.click(within(form).getByRole('button', { name: 'Save channel' }))
+
+    await screen.findByRole('button', { name: 'New channel' })
+    expect(body(fetchMock, 'PUT', '/api/alerts/channels/13')).toEqual({
+      name: 'Tickets',
+      kind: 'jira',
+      url: 'https://example.atlassian.net',
+      secret: null,
+      recipients: null,
+      token: null,
+      severity: null,
+      project: 'OPS',
+      issueType: 'Bug',
+      labels: 'alerts, ops',
+      username: 'bot@example.com',
+      titleTemplate: null,
+      bodyTemplate: 'Rule {{rule.name}}',
+    })
+  })
+
+  it('asks for the token again when the address it goes to changes', async () => {
+    const actor = userEvent.setup()
+    const pager: Channel = {
+      ...channels[1],
+      id: 14,
+      name: 'Pager',
+      kind: 'pagerduty',
+      url: null,
+      hasToken: true,
+      severity: 'error',
+      project: null,
+      issueType: null,
+      labels: null,
+      username: null,
+      titleTemplate: null,
+      bodyTemplate: null,
+    }
+    stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'GET /api/alerts/channels': () => Response.json([pager]),
+    })
+
+    renderApp('/alerts')
+    const table = await screen.findByRole('table', { name: 'Channels' })
+    await actor.click(within(table).getByRole('button', { name: 'Edit Pager' }))
+    const form = screen.getByRole('form', { name: 'Edit Pager' })
+    const token = within(form).getByLabelText('Routing key')
+    // The service's own address typed out is the same address.
+    await actor.type(within(form).getByLabelText('Events API URL'), 'https://events.pagerduty.com/v2/enqueue/')
+    expect(token).toHaveAttribute('placeholder', 'Saved; leave empty to keep it')
+
+    await actor.clear(within(form).getByLabelText('Events API URL'))
+    await actor.type(within(form).getByLabelText('Events API URL'), 'https://events.example.com/v2/enqueue')
+    expect(token).toHaveAttribute('placeholder', 'Re-enter the token')
+    expect(within(form).getByText(/The address changed: re-enter the token/)).toBeInTheDocument()
+    await actor.click(within(form).getByRole('button', { name: 'Save channel' }))
+    expect(within(form).getByText('Enter the token again: it is sent to the new address.')).toBeInTheDocument()
+
+    // Another kind starts without the URL meant for this one.
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'slack')
+    expect(within(form).getByLabelText('Webhook URL')).toHaveValue('')
+  })
+
+  it('asks for the repository, site and project of issue channels', async () => {
+    const actor = userEvent.setup()
+    stubApi('Editor', { 'GET /api/alerts': () => Response.json([]) })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New channel' }))
+    const form = screen.getByRole('form', { name: 'New channel' })
+    await actor.type(within(form).getByLabelText('Name'), 'Issues')
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'github')
+    await actor.type(within(form).getByLabelText('Repository'), 'just-a-name')
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    expect(within(form).getByText('Enter the repository as owner/name.')).toBeInTheDocument()
+    expect(within(form).getByText('Enter a token.')).toBeInTheDocument()
+
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'jira')
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    expect(within(form).getByText('Enter your Jira site’s address.')).toBeInTheDocument()
+    expect(within(form).getByText('Enter an API token or a personal access token.')).toBeInTheDocument()
+  })
+
   it('shows a grouped rule per group, with history by group, and lets Editors mute one group', async () => {
     const actor = userEvent.setup()
     const group = (id: string, name: string, status: 'ok' | 'firing', muted = false): AlertGroup => ({

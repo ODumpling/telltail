@@ -1457,22 +1457,55 @@ export async function deleteDashboard(id: number): Promise<void> {
   await send('DELETE', `/api/dashboards/${id}`)
 }
 
-export type ChannelKind = 'webhook' | 'email' | 'slack' | 'teams' | 'plugin'
+export type ChannelKind = 'webhook' | 'email' | 'slack' | 'teams' | 'plugin' | 'pagerduty' | 'opsgenie' | 'github' | 'jira'
 
 export const channelKinds: readonly { kind: ChannelKind; label: string }[] = [
   { kind: 'email', label: 'Email' },
   { kind: 'slack', label: 'Slack' },
   { kind: 'teams', label: 'Microsoft Teams' },
   { kind: 'webhook', label: 'Webhook' },
+  { kind: 'pagerduty', label: 'PagerDuty' },
+  { kind: 'opsgenie', label: 'Opsgenie' },
+  { kind: 'github', label: 'GitHub issues' },
+  { kind: 'jira', label: 'Jira issues' },
   { kind: 'plugin', label: 'Plugin' },
 ]
 
 export const channelKindLabel = (kind: ChannelKind) => channelKinds.find((k) => k.kind === kind)?.label ?? kind
 
+/** The kinds that page (trigger and resolve) or open issues: they take a write-only token and templates. */
+export type ApiChannelKind = 'pagerduty' | 'opsgenie' | 'github' | 'jira'
+
+export const isApiChannelKind = (kind: ChannelKind): kind is ApiChannelKind =>
+  kind === 'pagerduty' || kind === 'opsgenie' || kind === 'github' || kind === 'jira'
+
+/** The placeholders title and body templates take (`{{name}}`). */
+export const templatePlaceholders = [
+  'title',
+  'summary',
+  'status',
+  'rule.id',
+  'rule.name',
+  'rule.query',
+  'group.id',
+  'group.name',
+  'value',
+  'threshold',
+  'condition',
+  'window',
+  'firingSince',
+  'at',
+  'link',
+  'signals',
+] as const
+
 /**
- * A notification channel, shared by rules. `url`: webhook, Slack and Teams; `secret`: webhook signing secret;
- * `recipients`: email addresses, comma or line separated; `pluginInstanceId`: the plugin instance a `plugin` channel
- * delivers through (see `pluginNotifiersQuery`).
+ * A notification channel, shared by rules. `url`: webhook, Slack and Teams (the API address of the paging and issue
+ * kinds; empty for the default, required for Jira); `secret`: webhook signing secret; `recipients`: email addresses,
+ * comma or line separated; `pluginInstanceId`: the plugin instance a `plugin` channel delivers through (see
+ * `pluginNotifiersQuery`). The paging and issue kinds take `token` (write-only: null keeps the saved one of the same
+ * kind), `severity` (PagerDuty severity or Opsgenie priority), `project` (GitHub `owner/repo` or Jira project key),
+ * `issueType` and `username` (Jira), `labels` (comma-separated) and `titleTemplate` / `bodyTemplate` (null: the default).
  */
 export type ChannelInput = {
   name: string
@@ -1481,11 +1514,20 @@ export type ChannelInput = {
   secret: string | null
   recipients: string | null
   pluginInstanceId?: number | null
+  token?: string | null
+  severity?: string | null
+  project?: string | null
+  issueType?: string | null
+  labels?: string | null
+  username?: string | null
+  titleTemplate?: string | null
+  bodyTemplate?: string | null
 }
 
-/** `url`, `secret` and `recipients` are null for Viewers. */
-export type Channel = ChannelInput & {
+/** Settings are null for Viewers; the token is never returned, only `hasToken` (Editors). */
+export type Channel = Omit<ChannelInput, 'token'> & {
   id: number
+  hasToken?: boolean | null
   /** Rules that notify this channel. */
   ruleIds: number[]
   createdAt: string

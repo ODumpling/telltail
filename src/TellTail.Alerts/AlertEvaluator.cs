@@ -72,6 +72,9 @@ public sealed partial class AlertEvaluator(
     /// <summary>What a channel skipped for a group reports, because it failed for another group of the same evaluation.</summary>
     public const string SkippedError = "Not sent: this channel failed for another group in this evaluation.";
 
+    /// <summary>The detail of a reminder or resolve whose channels all take nothing for it (issue channels).</summary>
+    public const string NothingSentDetail = "Nothing to send: issue channels open an issue only when the rule starts firing.";
+
     /// <summary>
     /// The start of the detail of the history entry of a group whose resolve, still due to some channels (it failed, or
     /// was skipped), is given up because the group or rule is now muted; the channels' names follow.
@@ -800,8 +803,14 @@ public sealed partial class AlertEvaluator(
                     delivery.FiringNotified = true;
                     delivery.LastNotifiedAt = now;
                     series.State.FiringNotified = true;
-                    series.State.LastNotifiedAt = now;
-                    rule.LastNotifiedAt = now;
+                    if (!result.NothingSent)
+                    {
+                        // Shown as when a notification last went out: not moved by a reminder an issue channel doesn't take
+                        // (the channel's own value is, as it schedules the next reminder).
+                        series.State.LastNotifiedAt = now;
+                        rule.LastNotifiedAt = now;
+                    }
+
                     if (!reminder && delivery is AlertGroupChannel current)
                     {
                         // Now shows the group's current firing.
@@ -860,14 +869,19 @@ public sealed partial class AlertEvaluator(
             return false;
         }
 
+        // Channels that took nothing (an issue channel's reminder or resolve) count neither way: the entry says what the
+        // others did, or that there was nothing to send if there are no others.
         var (outcome, error) = AlertNotifications.Summarize(
         [
-            .. results.Concat(skipped.Select(c => (c, new DeliveryResult(0, SkippedError))))
+            .. results.Where(r => !r.Result.NothingSent).Concat(skipped.Select(c => (c, new DeliveryResult(0, SkippedError))))
                 .OrderBy(r => r.Item1.Name, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.Item1.Id),
         ]);
         var historyKind = kind == AlertNotificationKind.Resolved ? AlertHistoryKind.Resolved
             : reminder ? AlertHistoryKind.Reminder : AlertHistoryKind.Fired;
-        entries.Add(Entry(rule, series.Group, now, historyKind, value, outcome, error));
+        var nothingSent = outcome == AlertDelivery.None && results.Count > 0;
+        entries.Add(nothingSent
+            ? Entry(rule, series.Group, now, historyKind, value, AlertDelivery.None, NothingSentDetail)
+            : Entry(rule, series.Group, now, historyKind, value, outcome, error));
         return outcome == AlertDelivery.Sent;
 
         // Whether the channel has this resolve due: a group's is kept with the start of the firing it told the channel

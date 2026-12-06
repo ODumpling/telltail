@@ -262,6 +262,12 @@ public sealed class AuditTests : IAsyncDisposable
             Assert.True(await CountAsync(action) > before, $"{endpoint} recorded no {action} entry");
         }
 
+        // A paging channel's token (write-only) is never audited either: a change is named, not shown.
+        var pager = await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Pager", kind = "pagerduty", url = "http://127.0.0.1:9/v2/enqueue", token = "pager-routing-key-secret" }, Ct);
+        var pagerId = (await pager.Content.ReadFromJsonAsync<AlertChannelEndpoints.ChannelDto>(Ct))!.Id;
+        (await admin.PutAsJsonAsync($"/api/alerts/channels/{pagerId}", new { name = "Pager", kind = "pagerduty", url = "http://127.0.0.1:9/v2/enqueue", token = "pager-routing-key-secret-2", severity = "critical" }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PostAsync($"/api/alerts/channels/{pagerId}/test", null, Ct)).EnsureSuccessStatusCode();
+
         // A failed sign-in too; then nothing secret anywhere in the log.
         await anonymous.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = "a wrong password guess" }, Ct);
         var entries = await EntriesAsync();
@@ -281,6 +287,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, Details: null } && e.TargetName!.StartsWith("Information event at ", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.QueryHistoryClear, TargetType: AuditTargets.User, Details: "1 query (events)" } && e.TargetId == adminUser.Id);
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, TargetName: "Pager", Details: "Changed token, severity" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingCreate, TargetType: AuditTargets.ForwardingOutput, TargetName: "DR copy", Details: "Kind: clef, filtered, API key set, disabled" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingUpdate, Details: "Changed kind, API key, filter; Enabled" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingTest, Outcome: AuditOutcome.Failure, Details: "Test event: failed" });
@@ -297,7 +304,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {
