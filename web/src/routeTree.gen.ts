@@ -32,6 +32,7 @@ import { Route as SettingsPluginsRouteImport } from './routes/settings.plugins'
 import { Route as SettingsRedactionRouteImport } from './routes/settings.redaction'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
+import { Route as SettingsTemplatesRouteImport } from './routes/settings.templates'
 import { Route as SettingsUsersRouteImport } from './routes/settings.users'
 import { Route as TracesIndexRouteImport } from './routes/traces.index'
 import { Route as TracesTraceIdRouteImport } from './routes/traces.$traceId'
@@ -152,6 +153,11 @@ const SettingsStorageRoute = SettingsStorageRouteImport.update({
   path: '/storage',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsTemplatesRoute = SettingsTemplatesRouteImport.update({
+  id: '/templates',
+  path: '/templates',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsUsersRoute = SettingsUsersRouteImport.update({
   id: '/users',
   path: '/users',
@@ -194,6 +200,7 @@ export interface FileRoutesByFullPath {
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
+  '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
@@ -222,6 +229,7 @@ export interface FileRoutesByTo {
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
+  '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards': typeof DashboardsIndexRoute
@@ -252,6 +260,7 @@ export interface FileRoutesById {
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
+  '/settings/templates': typeof SettingsTemplatesRoute
   '/settings/users': typeof SettingsUsersRoute
   '/traces/$traceId': typeof TracesTraceIdRoute
   '/dashboards/': typeof DashboardsIndexRoute
@@ -283,6 +292,7 @@ export interface FileRouteTypes {
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
+    | '/settings/templates'
     | '/settings/users'
     | '/traces/$traceId'
     | '/dashboards/'
@@ -311,6 +321,7 @@ export interface FileRouteTypes {
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
+    | '/settings/templates'
     | '/settings/users'
     | '/traces/$traceId'
     | '/dashboards'
@@ -340,6 +351,7 @@ export interface FileRouteTypes {
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
+    | '/settings/templates'
     | '/settings/users'
     | '/traces/$traceId'
     | '/dashboards/'
@@ -530,6 +542,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsStorageRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/templates': {
+      id: '/settings/templates'
+      path: '/templates'
+      fullPath: '/settings/templates'
+      preLoaderRoute: typeof SettingsTemplatesRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/users': {
       id: '/settings/users'
       path: '/users'
@@ -572,6 +591,7 @@ interface SettingsRouteChildren {
   SettingsRedactionRoute: typeof SettingsRedactionRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
   SettingsStorageRoute: typeof SettingsStorageRoute
+  SettingsTemplatesRoute: typeof SettingsTemplatesRoute
   SettingsUsersRoute: typeof SettingsUsersRoute
   SettingsIndexRoute: typeof SettingsIndexRoute
 }
@@ -587,6 +607,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsRedactionRoute: SettingsRedactionRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
   SettingsStorageRoute: SettingsStorageRoute,
+  SettingsTemplatesRoute: SettingsTemplatesRoute,
   SettingsUsersRoute: SettingsUsersRoute,
   SettingsIndexRoute: SettingsIndexRoute,
 }

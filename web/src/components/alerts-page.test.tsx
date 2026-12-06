@@ -570,6 +570,23 @@ describe('Alerts', () => {
     expect(within(form).getByLabelText('Webhook URL')).toHaveValue('')
   })
 
+  it('flags channels imported from templates that still need their secret', async () => {
+    stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'GET /api/alerts/channels': () =>
+        Response.json([
+          { ...channels[1], url: null, needsSecret: 'url' },
+          { ...channels[0], id: 15, name: 'Pager', kind: 'pagerduty', recipients: null, hasToken: false, needsSecret: 'token' },
+          { ...channels[0], needsSecret: null },
+        ] satisfies Channel[]),
+    })
+
+    renderApp('/alerts')
+    const table = await screen.findByRole('table', { name: 'Channels' })
+    const rows = within(table).getAllByRole('row').slice(1)
+    expect(rows.map((row) => within(row).getAllByRole('cell')[0].textContent)).toEqual(['Team chatNeeds URL', 'PagerNeeds token', 'Ops mail'])
+  })
+
   it('asks for the repository, site and project of issue channels', async () => {
     const actor = userEvent.setup()
     stubApi('Editor', { 'GET /api/alerts': () => Response.json([]) })
