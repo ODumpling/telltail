@@ -46,6 +46,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 - Saving a dashboard that someone else saved since you started editing it is refused (`409`) instead of overwriting their changes. Dashboards carry a `version`; API clients can send it back with `PUT /api/dashboards/{id}` to get the same check.
 - Clicking a dashboard panel's chart, table or value opens its query in Events, like its title.
 - The Signals sidebar stops at 50 selected signals, the most one search combines, and says so.
+- On ClickHouse, a comparison reads each attribute's JSON path once, however many types it compares it as: two properties (`a = b`, `Retries > MaxRetries`), `length()`, `in` lists of mixed types (`a in [1, 'x', true, null]`) and integers beyond 2^53 (`n = 9007199254740993`). Long filters translate to less SQL for ClickHouse to analyze: a 4,096-character filter of `a=b` terms takes 1.2 MB instead of 2.7 MB. Results are unchanged.
 - New user names are limited to 256 characters (the column's length; SQLite didn't enforce it). Existing longer names keep working, and `migrate metadata` names them instead of failing partway.
 
 ### Fixed

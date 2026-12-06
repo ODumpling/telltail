@@ -79,6 +79,35 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("sum(if (@Level = 'Error') then 1 else 0)", result.GetProperty("columns")[1].GetProperty("name").GetString());
     }
 
+    /// <summary>
+    /// Aggregates and groups of comparisons that read a value as more than one type, and of <c>length()</c>, which
+    /// ClickHouse reads once for all of them (#223): over <see cref="FilterCases.ComparisonEvents"/>.
+    /// </summary>
+    [Fact]
+    public async Task Aggregates_comparisons_of_every_type()
+    {
+        var data = await Backend.DatasetAsync("comparisons", FilterCases.ComparisonEvents);
+        async Task<JsonElement> Query(string query)
+        {
+            var response = await data.Client.PostAsJsonAsync("/api/query", new { query }, Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        }
+
+        // length(s): 5, 2, 3, 0, 0, 1, 2, 2, 2 (text and arrays), null for the other 9 events.
+        var totals = await Query(
+            "select count(*), sum(if a = b then 1 else 0), sum(if length(s) > 1 then 1 else 0), sum(length(s)), count(length(s)), "
+            + "count(distinct length(s)), sum(if a in [1, 'x', true, null] then 1 else 0), sum(if n = 9007199254740993 then 1 else 0)");
+        var filtered = await Query("select count(*), max(length(s)) where length(s) > 1 and a != b");
+        var compared = await Query("select count(*) group by if a = b then 'equal' else 'other'");
+        var lengths = await Query("select count(*) where a = b group by length(s)");
+
+        Assert.Equal("[[18,6,6,17,9,5,9,2]]", totals.GetProperty("rows").GetRawText());
+        Assert.Equal("[[4,3]]", filtered.GetProperty("rows").GetRawText());
+        Assert.Equal(["equal|6", "other|12"], Rows(compared).Order());
+        Assert.Equal(["0|2", "2|1", "5|1", "null|2"], Rows(lengths).Order(StringComparer.Ordinal));
+    }
+
     [Fact]
     public async Task Groups_by_expressions()
     {

@@ -115,6 +115,9 @@ public sealed class DuckDbDialect : ISqlDialect
     public string JsonArrayLength(string column, string path) =>
         $"CASE WHEN json_type({column}, {path}) = 'ARRAY' THEN CAST(json_array_length({column}, {path}) AS DOUBLE) END";
 
+    // json_type and the other JSON functions read a path where it is used.
+    public string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body) => body(values);
+
     // list_bool_or/and of an empty list is NULL; so is the list of a value that isn't an array.
     public string AnyElement(string column, string path, string element, string condition) =>
         $"coalesce(list_bool_or(list_transform({Elements(column, path)}, lambda {element}: {condition})), false)";

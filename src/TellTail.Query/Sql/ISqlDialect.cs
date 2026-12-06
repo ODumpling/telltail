@@ -12,6 +12,13 @@ public enum SqlType
 }
 
 /// <summary>
+/// The JSON value at <paramref name="Path"/> (a placeholder) in <paramref name="Column"/>, as the JSON functions of
+/// <see cref="ISqlDialect"/> take them; <paramref name="Keys"/> are the path's keys when it is also read with
+/// <see cref="ISqlDialect.JsonInteger"/>, else null (see <see cref="ISqlDialect.ReadEach"/>).
+/// </summary>
+public sealed record JsonRead(string Column, string Path, IReadOnlyList<string>? Keys);
+
+/// <summary>
 /// The backend-specific SQL that <see cref="SqlTranslator"/> needs. Everything else (boolean structure,
 /// comparison semantics, the column layout of the logical event schema) is shared.
 /// </summary>
@@ -200,6 +207,17 @@ public interface ISqlDialect
     /// <paramref name="column"/>; NULL when the value there isn't an array (or is missing).
     /// </summary>
     string JsonArrayLength(string column, string path);
+
+    /// <summary>
+    /// SQL expression: <paramref name="body"/>'s value, with each of <paramref name="values"/> read once for it. The body is
+    /// given, for each value, a column and path to read it at instead, with <see cref="JsonValue"/>, <see cref="JsonText"/>,
+    /// <see cref="JsonIsNull"/>, <see cref="JsonTypeName"/>, <see cref="JsonArrayLength"/> and (for a value with
+    /// <see cref="JsonRead.Keys"/>) <see cref="JsonInteger"/> only. A backend that walks a path to read it walks each one
+    /// once here, rather than once per read (a comparison reads a value as each type it can be); another may give back
+    /// the values as they are. Names the backend gives the values start with <paramref name="name"/>, which no other
+    /// call around the body uses.
+    /// </summary>
+    string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body);
 
     /// <summary>
     /// SQL condition: whether the value at <paramref name="path"/> in <paramref name="column"/> is a JSON array with an

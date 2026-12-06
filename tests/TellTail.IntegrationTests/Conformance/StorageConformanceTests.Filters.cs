@@ -63,6 +63,23 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, IntegerLabels(IntegerEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
+    /// <summary>
+    /// Comparisons that read a value as more than one type (two properties, <c>length()</c>, mixed in lists, exact
+    /// integers): the stores and live tail match the same events (#223).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Comparisons), MemberType = typeof(FilterCases))]
+    public async Task Comparisons_of_every_type_match_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("comparisons", ComparisonEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, ComparisonLabels(stored));
+        Assert.Equal(expected, ComparisonLabels(ComparisonEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
     /// <summary>Regular expressions: the stores (RE2) and live tail (the .NET translation) match the same events.</summary>
     [Theory]
     [MemberData(nameof(FilterCases.Regex), MemberType = typeof(FilterCases))]
@@ -162,7 +179,8 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     /// <summary>
     /// Expressions at the length and nesting limits run on the store, including filters whose attribute comparisons expand
-    /// into large SQL expressions, and match what live tail matches.
+    /// into large SQL expressions, and match what live tail matches. On ClickHouse, the test output (and a GitHub Actions
+    /// job summary) reports the time each took on the server, most of it analysis (#223).
     /// </summary>
     [Theory]
     [MemberData(nameof(ExtremeExpressions))]
@@ -172,7 +190,12 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = await Backend.DatasetAsync("live", LiveEvents);
         var parsed = TqlParser.Parse(filter);
 
+        var since = Backend is ClickHouseBackend ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
         var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+        if (Backend is ClickHouseBackend)
+        {
+            await ClickHouseQueryLog.ReportAsync(data, since, filter, Ct);
+        }
 
         Assert.Equal(Labels(LiveEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))), Labels(stored));
     }
@@ -211,6 +234,8 @@ public abstract partial class StorageConformanceTests<TBackend>
 
             // Many attribute comparisons: each one reads the attribute from the JSON in SQL (#197).
             UpToTheLimit(_ => "a=b"), // the most SQL per character: equality of two attributes reads each as every type
+            UpToTheLimit(_ => "a[*][?].b[*][?]=1"), // #223's shapes, as measured there
+            UpToTheLimit(_ => "length(a)=1"),
             UpToTheLimit(_ => "Elapsed=@Message"),
             ModuloChains,
             UpToTheLimit(i => $"a = {i}"),
@@ -342,6 +367,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] IntegerLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(IntegerEvents, x => x.Id == e.Id)).Order().Select(i => $"i{i + 1}")];
+
+    private static string[] ComparisonLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(ComparisonEvents, x => x.Id == e.Id)).Order().Select(i => $"p{i + 1}")];
 
     private static string[] CasedLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(CasedEvents, x => x.Id == e.Id)).Order().Select(i => $"c{i + 1}")];

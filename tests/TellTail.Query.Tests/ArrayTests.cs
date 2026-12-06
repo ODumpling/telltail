@@ -175,6 +175,9 @@ public sealed class ArrayTests
     [InlineData("length(Items[?]) > 2 and typeof(Items[*]) = 'number'")]
     [InlineData("if Items[?] = 1 then A[*] % 2 else 0 = 1")]
     [InlineData("Items[*].n * 2 > A.b % 7 and n = 18446744073709551615")]
+    [InlineData("(if a = b then 'x' else c) = e and Items[?].x = Items[0].y and if Items[?] = Items[0] then 1 else 0 = 1")]
+    [InlineData("if Items[?] in [1, 'x', null, 18446744073709551615] then length(a) else b = length(Items[?])")]
+    [InlineData("Items[?][?] = Items[0] and Items[*] in [9007199254740993, 'x'] and length(Items[*]) > 1")]
     public void Clickhouse_lambdas_never_nest_inside_one_of_the_same_name(string filter)
     {
         AssertNoSameNamedNesting(SqlTranslator.Translate(TqlParser.Parse(filter), ClickHouseDialect.Instance).Sql);

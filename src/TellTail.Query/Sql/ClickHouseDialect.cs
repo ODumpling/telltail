@@ -34,24 +34,44 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string JsonPath(IReadOnlyList<string> keys) => JsonSerializer.Serialize(keys);
 
-    // Each of these reads the value's raw text once (ReadOnce), and tests it as tql_r.
-    public string JsonValue(string column, string path, SqlType type) => ReadOnce(column, path, type switch
+    // Each of these reads the value's raw text once (ReadOnce), and tests it as r.
+    public string JsonValue(string column, string path, SqlType type) => ReadOnce(column, path, r => type switch
     {
-        SqlType.String => "if(JSONType(tql_r) = 'String', JSONExtractString(tql_r), NULL)",
-        SqlType.Number => $"multiIf(JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat(tql_r), {Overflowed("tql_r")}, toFloat64OrNull(tql_r), NULL)",
-        SqlType.Boolean => "if(JSONType(tql_r) = 'Bool', JSONExtractBool(tql_r) = 1, NULL)",
+        SqlType.String => $"if(JSONType({r}) = 'String', JSONExtractString({r}), NULL)",
+        SqlType.Number => $"multiIf(JSONType({r}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({r}), {Overflowed(r)}, toFloat64OrNull({r}), NULL)",
+        SqlType.Boolean => $"if(JSONType({r}) = 'Bool', JSONExtractBool({r}) = 1, NULL)",
         _ => throw new NotSupportedException($"JSON values are never compared as {type}."),
     });
 
-    // The raw text at path in column, walked once (a filter at the length limit repeats paths hundreds of times), as
-    // tql_r in expression.
-    private static string ReadOnce(string column, string path, string expression) => $"arrayMap(tql_r -> {expression}, [{Raw(column, path)}])[1]";
+    // expression of the raw text at path in column, walked once (a filter at the length limit repeats paths hundreds of
+    // times) as tql_r; a value ReadEach read is walked already.
+    private static string ReadOnce(string column, string path, Func<string, string> expression) => path switch
+    {
+        ReadText or ReadExact => expression(Raw(column, path)),
+        _ => $"arrayMap(tql_r -> {expression("tql_r")}, [{Raw(column, path)}])[1]",
+    };
+
+    // The path of a value ReadEach read (no placeholder is either): its column holds the raw text (ReadText), or
+    // (ReadExact) a tuple of the raw text and the value as JsonInteger reads it.
+    private const string ReadText = "";
+    private const string ReadExact = "()";
+
+    // Each value is walked once, into a lambda parameter (name_0, name_1, ...); one read with JsonInteger is walked with
+    // the positions that needs, into (raw text, exact integer or NULL).
+    public string ReadEach(IReadOnlyList<JsonRead> values, string name, Func<IReadOnlyList<JsonRead>, string> body)
+    {
+        var parameters = values.Select((_, i) => $"{name}_{i}").ToList();
+        var read = values.Select((v, i) => new JsonRead(parameters[i], v.Keys is null ? ReadText : ReadExact, v.Keys)).ToList();
+        var arrays = values.Select(v => v.Keys is null ? Raw(v.Column, v.Path) : Exact(v.Column, v.Path, v.Keys, integer => $"(tupleElement(t, 1), {integer})"));
+        var lambda = parameters.Count == 1 ? parameters[0] : $"({string.Join(", ", parameters)})";
+        return $"arrayMap({lambda} -> {body(read)}, {string.Join(", ", arrays.Select(a => $"[{a}]"))})[1]";
+    }
 
     public string MapValue(string column, string key) => $"if(mapContains({column}, {key}), {column}[{key}], NULL)";
 
     // A missing path yields empty text, whose JSONType is 'Null' like a JSON null's (but not an Overflowed number's).
     public string JsonIsNull(string column, string path) =>
-        ReadOnce(column, path, "JSONType(tql_r) = 'Null' AND NOT match(tql_r, '^-?[0-9]+$')");
+        ReadOnce(column, path, r => $"JSONType({r}) = 'Null' AND NOT match({r}, '^-?[0-9]+$')");
 
     public string LikePattern(string pattern) => string.Join('%', pattern.Split('%').Select(EscapeLike));
 
@@ -71,9 +91,9 @@ public sealed class ClickHouseDialect : ISqlDialect
     // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
     // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.
     // An object or array holding a whole double of 2^64 to 1e21 has it with a fraction (see Repair).
-    public string JsonText(string column, string path) => ReadOnce(column, path,
-        $"multiIf(JSONType(tql_r) = 'Double', {NumberKey("JSONExtractFloat(tql_r)")}, {Overflowed("tql_r")}, {NumberKey("toFloat64OrNull(tql_r)")}, "
-        + "JSONType(tql_r) = 'Null', NULL, JSONType(tql_r) = 'Int64', toString(JSONExtractInt(tql_r)), tql_r)");
+    public string JsonText(string column, string path) => ReadOnce(column, path, r =>
+        $"multiIf(JSONType({r}) = 'Double', {NumberKey($"JSONExtractFloat({r})")}, {Overflowed(r)}, {NumberKey($"toFloat64OrNull({r})")}, "
+        + $"JSONType({r}) = 'Null', NULL, JSONType({r}) = 'Int64', toString(JSONExtractInt({r})), {r})");
 
     // A whole double from 2^64 to 1e21 (1e20) re-serializes as plain digits that JSONType can't read ('Null'); missing
     // values and JSON null are never digits.
@@ -107,7 +127,15 @@ public sealed class ClickHouseDialect : ISqlDialect
     // parent (an element's index + 1; a member's place among the keys, the first of equal ones), found walking the
     // returned text (which keeps order and keys), and the positions are passed as one argument each (0: missing). The
     // same walk gives the leaf's text, as Raw does.
-    public string JsonInteger(string column, string path, IReadOnlyList<string> keys)
+    public string JsonInteger(string column, string path, IReadOnlyList<string> keys) => path switch
+    {
+        ReadExact => $"tupleElement({column}, 2)",
+        ReadText => throw new InvalidOperationException("A value ReadEach read without its keys is never read as an exact integer."),
+        _ => Exact(column, path, keys, integer => integer),
+    };
+
+    // result of the exact integer (Int128, or NULL), with the walk as t (its leaf's text as tupleElement(t, 1)).
+    private static string Exact(string column, string path, IReadOnlyList<string> keys, Func<string, string> result)
     {
         var walk = $"arrayFold((acc, k) -> ({Step("acc.1", "k")}, arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
             + $"if({IsIndex("k")}, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), "
@@ -115,7 +143,7 @@ public sealed class ClickHouseDialect : ISqlDialect
         var positions = "tupleElement(t, 2)";
         var arguments = string.Concat(Enumerable.Range(1, keys.Count).Select(i => $", {positions}[{i}]"));
         var type = $"if(has({positions}, 0), '', toString(JSONType({column}{arguments})))";
-        return $"arrayMap(t -> if({type} IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL), [{walk}])[1]";
+        return $"arrayMap(t -> {result($"if({type} IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL)")}, [{walk}])[1]";
     }
 
     public string ExactInteger(string text) => $"toInt128({text})";
@@ -157,13 +185,13 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string DayOfWeek(string timestamp) => $"toFloat64(toDayOfWeek({timestamp}) % 7)";
 
     // The raw text is read once: empty when missing, digits JSONType can't read when a whole number overflowed.
-    public string JsonTypeName(string column, string path) => ReadOnce(column, path,
-        $"multiIf(tql_r = '', NULL, {Overflowed("tql_r")}, 'number', JSONType(tql_r) = 'String', 'string', "
-        + "JSONType(tql_r) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType(tql_r) = 'Bool', 'boolean', JSONType(tql_r) = 'Null', 'null', "
-        + "JSONType(tql_r) = 'Object', 'object', JSONType(tql_r) = 'Array', 'array', NULL)");
+    public string JsonTypeName(string column, string path) => ReadOnce(column, path, r =>
+        $"multiIf({r} = '', NULL, {Overflowed(r)}, 'number', JSONType({r}) = 'String', 'string', "
+        + $"JSONType({r}) IN ('Int64', 'UInt64', 'Double'), 'number', JSONType({r}) = 'Bool', 'boolean', JSONType({r}) = 'Null', 'null', "
+        + $"JSONType({r}) = 'Object', 'object', JSONType({r}) = 'Array', 'array', NULL)");
 
     public string JsonArrayLength(string column, string path) =>
-        ReadOnce(column, path, "if(JSONType(tql_r) = 'Array', toFloat64(JSONLength(tql_r)), NULL)");
+        ReadOnce(column, path, r => $"if(JSONType({r}) = 'Array', toFloat64(JSONLength({r})), NULL)");
 
     // JSONExtractArrayRaw gives each element's raw text ([] for a value that isn't an array). Like JSONExtractRaw, it
     // writes a whole double as an integer (1.0 → 1); ingest stores no whole double that an exact integer comparison
@@ -193,7 +221,12 @@ public sealed class ClickHouseDialect : ISqlDialect
     // The raw JSON text at the path (a placeholder holding a JSON array of keys); empty when missing. Like a JSON
     // Pointer, a key steps into an array when it is a canonical index (0, 1, ... without leading zeros);
     // JSONExtractRaw counts array elements from 1.
-    private static string Raw(string column, string path) => Fold(column, $"JSONExtract({path}, 'Array(String)')");
+    private static string Raw(string column, string path) => path switch
+    {
+        ReadText => column,
+        ReadExact => $"tupleElement({column}, 1)",
+        _ => Fold(column, $"JSONExtract({path}, 'Array(String)')"),
+    };
 
     // The raw JSON at keys (an Array(String) expression) in column, '' where there is none.
     private static string Fold(string column, string keys) => $"arrayFold((acc, k) -> {Step("acc", "k")}, {keys}, {column})";

@@ -202,13 +202,13 @@ public sealed class ExpressionTests
         { "@EventType + 1 = 2", $"coalesce((CAST(template_hash AS DOUBLE) + {D(0)}) = {D(1)}, false)", [1.0, 2.0] },
         {
             "Retries > MaxRetries",
-            $"(coalesce({S(0)} > {S(1)}, false) OR coalesce({N(2)} > {N(3)}, false))",
-            ["/Retries", "/MaxRetries", "/Retries", "/MaxRetries"]
+            $"(coalesce({S(0)} > {S(1)}, false) OR coalesce({N(0)} > {N(1)}, false))",
+            ["/Retries", "/MaxRetries"]
         },
         {
             "a = b",
-            $"(coalesce({S(0)} = {S(1)}, false) OR coalesce({N(2)} = {N(3)}, false) OR coalesce({B(4)} = {B(5)}, false))",
-            ["/a", "/b", "/a", "/b", "/a", "/b"]
+            $"(coalesce({S(0)} = {S(1)}, false) OR coalesce({N(0)} = {N(1)}, false) OR coalesce({B(0)} = {B(1)}, false))",
+            ["/a", "/b"]
         },
         { "a != b + 1", $"(NOT coalesce({N(0)} = ({N(1)} + {D(2)}), false))", ["/a", "/b", 1.0] },
         { "@Service = Service", $"coalesce(service = {S(0)}, false)", ["/Service"] },
