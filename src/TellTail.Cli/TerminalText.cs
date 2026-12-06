@@ -7,7 +7,8 @@ namespace TellTail.Cli;
 /// Makes text from the server or a log (messages, exceptions, table cells, error details) safe to print on a terminal:
 /// control characters that could move the cursor, rewrite the screen, change the window title or reorder text are shown
 /// as visible escapes such as <c>\u001b</c>. That covers C0 controls (except, in multi-line text, line feed and tab), DEL,
-/// C1 controls and the Unicode bidirectional overrides and isolates. Only the <c>text</c> and table outputs and
+/// C1 controls, the Unicode bidirectional controls, zero-width characters (U+200B-U+200D, U+2060, U+FEFF) and the line
+/// and paragraph separators (U+2028, U+2029). Only the <c>text</c> and table outputs and
 /// messages are escaped; <c>json</c>, <c>csv</c> and <c>clef</c> output keep the data exactly.
 /// </summary>
 public static class TerminalText
@@ -65,7 +66,11 @@ public static class TerminalText
         '\n' or '\t' => !multiline,
         < ' ' => true,
         >= '\u007f' and <= '\u009f' => true,
-        '\u061c' or '\u200e' or '\u200f' => true,
+        '\u061c' => true,
+
+        // Zero-width characters (and the byte order mark), which hide text, and the line and paragraph separators.
+        >= '\u200b' and <= '\u200f' => true,
+        '\u2028' or '\u2029' or '\u2060' or '\ufeff' => true,
         >= '\u202a' and <= '\u202e' => true,
         >= '\u2066' and <= '\u2069' => true,
         _ => false,

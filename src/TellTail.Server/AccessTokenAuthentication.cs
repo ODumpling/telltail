@@ -51,8 +51,8 @@ public static class AccessTokenAuthentication
 
     /// <summary>
     /// <c>403</c> when <paramref name="user"/> signed in with an access token, else null. Guards what only a password or
-    /// single sign-on sign-in may do (create tokens, set passwords, create users), so a leaked token can't be turned into
-    /// a password, a sign-in cookie or a longer-lived token.
+    /// single sign-on sign-in may do (create tokens, set passwords, create users, enable users or raise a role), so a
+    /// leaked token can't be turned into a password, a sign-in cookie or a longer-lived token.
     /// </summary>
     internal static IResult? RefuseAccessToken(ClaimsPrincipal user, string title) =>
         user.GetAccessTokenId() is null
@@ -60,7 +60,7 @@ public static class AccessTokenAuthentication
             : TypedResults.Problem(
                 statusCode: StatusCodes.Status403Forbidden,
                 title: title,
-                detail: "Sign in with your password (or single sign-on) to do this: an access token can't create tokens, set passwords or create users.");
+                detail: "Sign in with your password (or single sign-on) to do this: an access token can't create tokens, set passwords, create users, enable users or raise a user's role.");
 
     /// <summary>The request's access token: a <c>ttu_</c> bearer token, or on the live tail hub the <see cref="QueryParameter"/>.</summary>
     internal static bool TryGetToken(HttpRequest request, [NotNullWhen(true)] out string? token)

@@ -120,15 +120,15 @@ public sealed class AccessTokenTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, (await token.GetAsync("/api/apikeys", Ct)).StatusCode);
 
         // Admin-only user changes made with a token are attributed to the token's user, naming the token.
-        (await admin.PostAsJsonAsync("/api/users", new { userName = "dave", password = TellTailFactory.AdminPassword, role = "Viewer" }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PostAsJsonAsync("/api/users", new { userName = "dave", password = TellTailFactory.AdminPassword, role = "Editor" }, Ct)).EnsureSuccessStatusCode();
         var dave = await UserIdAsync(admin, "dave");
-        Assert.Equal(HttpStatusCode.OK, (await token.PatchAsJsonAsync($"/api/users/{dave}", new { role = "Editor" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await token.PatchAsJsonAsync($"/api/users/{dave}", new { role = "Viewer" }, Ct)).StatusCode);
         var tokenId = Assert.Single((await viewer.GetFromJsonAsync<List<TokenDto>>("/api/auth/tokens", Ct))!).Id;
         await using var scope = _server.Services.CreateAsyncScope();
         var entry = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking()
             .SingleAsync(e => e.Action == AuditActions.UserRoleChange && e.TargetName == "dave", Ct);
         Assert.Equal((AuditActorType.User, id, "viewer"), (entry.ActorType, entry.ActorId, entry.ActorName));
-        Assert.Equal($"Role: Viewer → Editor; via access token 'script' (#{tokenId})", entry.Details);
+        Assert.Equal($"Role: Editor → Viewer; via access token 'script' (#{tokenId})", entry.Details);
     }
 
     [Fact]
@@ -164,6 +164,52 @@ public sealed class AccessTokenTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, (await token.GetAsync("/api/users", Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Created, (await token.PostAsJsonAsync("/api/apikeys", new { title = "ci", permissions = new[] { "ingest" } }, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync($"/api/users/{erin}/password", new { password = "a fresh admin-set password" }, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_token_cannot_enable_users_or_raise_roles_but_can_demote_and_disable()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var token = Bearer((await CreateAsync(admin, "leaked")).Token);
+        foreach (var (name, role) in new[] { ("frank", "Viewer"), ("grace", "Admin"), ("heidi", "Editor") })
+        {
+            (await admin.PostAsJsonAsync("/api/users", new { userName = name, password = TellTailFactory.AdminPassword, role }, Ct)).EnsureSuccessStatusCode();
+        }
+
+        var frank = await UserIdAsync(admin, "frank");
+        var grace = await UserIdAsync(admin, "grace");
+        var heidi = await UserIdAsync(admin, "heidi");
+        (await admin.PatchAsJsonAsync($"/api/users/{frank}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+
+        // Each would let an account's password (which the thief may know) sign in, or sign in with more access.
+        foreach (var (id, body) in new (string, object)[]
+        {
+            (frank, new { disabled = false }),
+            (frank, new { disabled = false, role = "Viewer" }),
+            (heidi, new { role = "Admin" }),
+            (frank, new { role = "Editor" }),
+        })
+        {
+            var refused = await token.PatchAsJsonAsync($"/api/users/{id}", body, Ct);
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.Equal("Access tokens can't enable users or raise roles", (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
+        }
+
+        var users = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!;
+        Assert.True(users.Single(u => u.Id == frank).Disabled);
+        Assert.Equal(Role.Viewer, users.Single(u => u.Id == frank).Role);
+        Assert.Equal(Role.Editor, users.Single(u => u.Id == heidi).Role);
+
+        // Demoting and disabling (to contain an incident) still work with a token, and a no-op change is fine.
+        Assert.Equal(HttpStatusCode.OK, (await token.PatchAsJsonAsync($"/api/users/{grace}", new { role = "Viewer" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await token.PatchAsJsonAsync($"/api/users/{heidi}", new { disabled = true, role = "Viewer" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await token.PatchAsJsonAsync($"/api/users/{frank}", new { disabled = true, role = "Viewer" }, Ct)).StatusCode);
+        users = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!;
+        Assert.Equal(Role.Viewer, users.Single(u => u.Id == grace).Role);
+        Assert.Equal((Role.Viewer, true), (users.Single(u => u.Id == heidi).Role, users.Single(u => u.Id == heidi).Disabled));
+
+        // With the cookie, an Admin still enables and promotes.
+        Assert.Equal(HttpStatusCode.OK, (await admin.PatchAsJsonAsync($"/api/users/{frank}", new { disabled = false, role = "Admin" }, Ct)).StatusCode);
     }
 
     [Fact]

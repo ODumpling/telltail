@@ -166,6 +166,14 @@ public static class UserEndpoints
             return Conflict("You can't change your own role or disable yourself.");
         }
 
+        // Enabling a user or raising their role gives an account's password (or single sign-on) more access, which a
+        // leaked token mustn't do; demoting and disabling stay allowed, to contain an incident.
+        if (((user.Disabled && !disabled) || RoleRank(newRole) < RoleRank(currentRole))
+            && AccessTokenAuthentication.RefuseAccessToken(http.User, "Access tokens can't enable users or raise roles") is { } refused)
+        {
+            return refused;
+        }
+
         if (await RemovesLastAdminAsync(db, user, currentRole, cancellationToken) && (newRole != Role.Admin || disabled))
         {
             return Conflict("At least one enabled Admin must remain.");
@@ -207,6 +215,20 @@ public static class UserEndpoints
 
         await held.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(user, newRole, sso));
+    }
+
+    /// <summary>Position in <see cref="Role.All"/> (0 = Admin, the highest); no role ranks below every role.</summary>
+    private static int RoleRank(string? role)
+    {
+        for (var rank = 0; rank < Role.All.Count; rank++)
+        {
+            if (Role.All[rank] == role)
+            {
+                return rank;
+            }
+        }
+
+        return Role.All.Count;
     }
 
     private static async Task<IResult> ResetPassword(

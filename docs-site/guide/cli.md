@@ -70,8 +70,10 @@ token too. Redirects aren't followed (they would carry the token elsewhere), by 
 included; use the final address. For HTTPS with a private certificate authority, trust it in the operating system's store.
 
 The `text` output, tables and error messages show control characters from events or the server as escapes such as
-`\u001b` (C0 controls except line feed and tab, DEL, C1 controls and Unicode bidirectional controls), so a log line can't
-move the cursor, rewrite the screen or change the terminal's title. `json`, `csv` and `clef` output keep the data as it is.
+`\u001b` (C0 controls except line feed and tab, DEL, C1 controls, Unicode bidirectional controls, zero-width characters
+and the line and paragraph separators), so a log line can't move the cursor, rewrite the screen, hide text or change the
+terminal's title. Lines after an event's first (in a message or exception) are indented by two spaces, so a message can't
+pass a line off as another event. `json`, `csv` and `clef` output keep the data as it is.
 
 ## Search
 
@@ -87,7 +89,7 @@ telltail search "@Exception is not null" --signals 3,7 --output csv --columns @S
   offset is given), `now`, or a duration ago (`--from 2d --to 1d`).
 - `--signals` narrows by [signals](/features/live-tail-signals) (ids, as `telltail signals list` shows them).
 - `--output` (`-o`):
-  - `text` (default): `2026-12-06T10:00:00.000Z [ERR] message`, the exception below.
+  - `text` (default): `2026-12-06T10:00:00.000Z [ERR] message`, the exception below (lines after the first indented).
   - `json`: one event per line, as the API returns it.
   - `csv`: `timestamp,level,message`, then `--columns`: properties by name, or `@Service`, `@Environment`, `@Exception`,
     `@MessageTemplate`, `@TraceId`, `@SpanId`, `@Id` or `@Resource.<name>`. Cells a spreadsheet would run as a formula

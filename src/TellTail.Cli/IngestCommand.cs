@@ -153,8 +153,7 @@ public static class IngestCommand
                         Take(line);
                         while (_batch.Count >= size)
                         {
-                            await shipper.SendAsync(_batch.GetRange(0, size), cancellationToken);
-                            _batch.RemoveRange(0, size);
+                            await shipper.SendAsync(_batch, size, cancellationToken);
                             heldSince = null;
                         }
                     }
@@ -202,25 +201,28 @@ public static class IngestCommand
 
             while (_batch.Count > 0)
             {
-                var count = Math.Min(size, _batch.Count);
-                await shipper.SendAsync(_batch.GetRange(0, count), cancellationToken);
-                _batch.RemoveRange(0, count);
+                await shipper.SendAsync(_batch, Math.Min(size, _batch.Count), cancellationToken);
             }
         }
 
         // Ctrl+C: the lines already read and the events held are sent, for at most InterruptGrace.
         private async Task SendOnInterruptAsync()
         {
-            try
+            // A line that isn't JSON (--format json) isn't sent (and is counted as not sent); the lines after it still are.
+            var rejected = 0;
+            while (_lines.Reader.TryRead(out var line))
             {
-                while (_lines.Reader.TryRead(out var line))
+                try
                 {
                     Take(line);
                 }
-            }
-            catch (CliException)
-            {
-                // A line that isn't JSON (--format json): send what came before it.
+                catch (CliException ex)
+                {
+                    if (rejected++ == 0)
+                    {
+                        await host.Error.WriteLineAsync($"telltail: {TerminalText.Escape(ex.Message)}");
+                    }
+                }
             }
 
             using var grace = new CancellationTokenSource(InterruptGrace, host.Time);
@@ -236,7 +238,7 @@ public static class IngestCommand
                 await host.Error.WriteLineAsync($"telltail: {TerminalText.Escape(ex.Message)}");
             }
 
-            Unsent = _batch.Count;
+            Unsent = _batch.Count + rejected;
         }
 
         // True: lines to read; false: no more input; null: the wait passed first.
@@ -443,20 +445,27 @@ public static class IngestCommand
     {
         public long Sent { get; private set; }
 
-        public async Task SendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
+        /// <summary>
+        /// Sends the first <paramref name="count"/> events of <paramref name="batch"/>, removing each part from it once
+        /// sent: when this throws (Ctrl+C included) after a split, <paramref name="batch"/> still holds just what wasn't sent.
+        /// </summary>
+        public async Task SendAsync(List<LogEvent> batch, int count, CancellationToken cancellationToken)
         {
+            var events = batch.GetRange(0, count);
             for (var attempt = 1; ; attempt++)
             {
                 var result = await sender.SendAsync(target, events, cancellationToken);
                 switch (result.Outcome)
                 {
                     case SendOutcome.Sent:
-                        Sent += events.Count;
+                        batch.RemoveRange(0, count);
+                        Sent += count;
                         return;
-                    case SendOutcome.TooLarge when events.Count > 1:
-                        var half = events.Count / 2;
-                        await SendAsync([.. events.Take(half)], cancellationToken);
-                        await SendAsync([.. events.Skip(half)], cancellationToken);
+                    case SendOutcome.TooLarge when count > 1:
+                        // The first half is removed once sent, so the second is then at the front.
+                        var half = count / 2;
+                        await SendAsync(batch, half, cancellationToken);
+                        await SendAsync(batch, count - half, cancellationToken);
                         return;
                     case SendOutcome.TooLarge:
                         throw new CliException(ExitCodes.Invalid, $"The server refused an event as too large ({result.Error}).");

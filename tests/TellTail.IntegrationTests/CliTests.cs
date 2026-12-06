@@ -426,19 +426,65 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task Ingest_on_ctrl_c_after_a_split_resends_only_the_unsent_part()
+    {
+        // 413 for the batch of 4; its first half is taken, the second half's request hangs until Ctrl+C.
+        var server = new IngestHandler(tooLarge: [1], block: [3]);
+        var stdin = new System.IO.Pipelines.Pipe();
+        var error = new LockedWriter();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var host = Host([], [], TextWriter.Null, error, openStdin: () => stdin.Reader.AsStream(), handler: server);
+        var ingest = CliApp.RunAsync(["ingest", "--api-key", "tt_x", "--batch-size", "4", "--flush-interval", "1h"], host, stop.Token);
+
+        await stdin.Writer.WriteAsync(Encoding.UTF8.GetBytes("a1\nb2\nc3\nd4\n"), Ct);
+        await server.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(20), Ct);
+        await stop.CancelAsync();
+        Assert.Equal(ExitCodes.Interrupted, await ingest.WaitAsync(TimeSpan.FromSeconds(20), Ct));
+
+        Assert.Equal([["a1", "b2"], ["c3", "d4"]], server.Taken);
+        Assert.Contains("Interrupted: sent 4 events", error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("not sent", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Ingest_on_ctrl_c_skips_a_line_that_isnt_json_and_sends_the_rest()
+    {
+        // The first request hangs until Ctrl+C, while more lines (one not JSON) wait to be sent.
+        var server = new IngestHandler(tooLarge: [], block: [1]);
+        var stdin = new System.IO.Pipelines.Pipe();
+        var error = new LockedWriter();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var host = Host([], [], TextWriter.Null, error, openStdin: () => stdin.Reader.AsStream(), handler: server);
+        var ingest = CliApp.RunAsync(["ingest", "--api-key", "tt_x", "--format", "json", "--batch-size", "1"], host, stop.Token);
+
+        await stdin.Writer.WriteAsync(Encoding.UTF8.GetBytes("{\"message\":\"m1\"}\n"), Ct);
+        await server.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(20), Ct);
+        await stdin.Writer.WriteAsync(Encoding.UTF8.GetBytes("not json\n{\"message\":\"m3\"}\n{\"message\":\"m4\"}\n"), Ct);
+        await Task.Delay(300, Ct);
+        await stop.CancelAsync();
+        Assert.Equal(ExitCodes.Interrupted, await ingest.WaitAsync(TimeSpan.FromSeconds(20), Ct));
+
+        Assert.Equal([["m1"], ["m3"], ["m4"]], server.Taken);
+        Assert.Contains("standard input, line 2: not JSON", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Interrupted: sent 3 events", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains("1 not sent", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Text_and_table_output_show_control_characters_instead_of_running_them()
     {
         var run = Guid.NewGuid().ToString("N");
         var key = await ApiKeyAsync("ingest", "read");
-        var line = JsonSerializer.Serialize(new { message = "red \u001b[31mtext\u0007 c1\u009b bidi\u202e\r\nnext\tline", exception = "Boom\u001b]0;title\u0007", run });
+        var line = JsonSerializer.Serialize(new { message = "red \u001b[31mtext\u0007 c1\u009b bidi\u202e zw\u200b\u2060\ufeff sep\u2028\r\nnext\tline\n2026-12-06T10:00:00.000Z [ERR] forged", exception = "Boom\u001b]0;title\u0007\n   at Forged()", run });
         Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "--format", "json"], stdin: line + "\n")).Code);
         await SearchAsync(key, run, 1);
 
         var text = await RunAsync(["search", $"run = '{run}'", "--token", key]);
         Assert.Equal(0, text.Code);
-        Assert.Contains(@"red \u001b[31mtext\u0007 c1\u009b bidi\u202e" + "\nnext\tline", text.Out, StringComparison.Ordinal);
-        Assert.Contains(@"Boom\u001b]0;title\u0007", text.Out, StringComparison.Ordinal);
-        Assert.DoesNotContain(text.Out, c => c is '\u001b' or '\u0007' or '\u009b' or '\u202e');
+        Assert.Contains(@"red \u001b[31mtext\u0007 c1\u009b bidi\u202e zw\u200b\u2060\ufeff sep\u2028" + "\n  next\tline\n  2026-12-06T10:00:00.000Z [ERR] forged", text.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain("\n2026-12-06T10:00:00.000Z [ERR] forged", text.Out, StringComparison.Ordinal);
+        Assert.Contains(@"  Boom\u001b]0;title\u0007" + "\n     at Forged()", text.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain(text.Out, c => c is '\u001b' or '\u0007' or '\u009b' or '\u202e' or '\u200b' or '\u2060' or '\ufeff' or '\u2028');
 
         // JSON keeps the data as it is.
         Assert.Contains(@"\u001b[31m", (await RunAsync(["search", $"run = '{run}'", "--token", key, "-o", "json"])).Out, StringComparison.OrdinalIgnoreCase);
@@ -553,7 +599,8 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
         return (code, output.ToString(), error.ToString());
     }
 
-    private CliHost Host(byte[] stdin, string[] secrets, TextWriter output, TextWriter error, int pageSize = 1000, Func<Stream>? openStdin = null)
+    private CliHost Host(
+        byte[] stdin, string[] secrets, TextWriter output, TextWriter error, int pageSize = 1000, Func<Stream>? openStdin = null, HttpMessageHandler? handler = null)
     {
         var answers = new Queue<string>(secrets);
         return new CliHost
@@ -564,7 +611,7 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
             IsInputRedirected = () => openStdin is not null || stdin.Length > 0,
             GetEnvironmentVariable = name => _environment.GetValueOrDefault(name),
             DefaultConfigPath = ConfigPath,
-            CreateHandler = () => factory.Server.CreateHandler(),
+            CreateHandler = () => handler ?? factory.Server.CreateHandler(),
             ConfigureHub = options =>
             {
                 options.Transports = HttpTransportType.LongPolling;
@@ -625,6 +672,42 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
                 RequestMessage = request,
                 Content = new StringContent(json, Encoding.UTF8, "application/problem+json"),
             });
+    }
+
+    /// <summary>
+    /// An ingest endpoint: request numbers (from 1) in <paramref name="tooLarge"/> get 413, those in <paramref name="block"/>
+    /// hang until cancelled, the rest are taken (<see cref="Taken"/>: each request's event messages).
+    /// </summary>
+    private sealed class IngestHandler(int[] tooLarge, int[] block) : HttpMessageHandler
+    {
+        private int _requests;
+
+        public List<string[]> Taken { get; } = [];
+
+        public TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var number = Interlocked.Increment(ref _requests);
+            if (tooLarge.Contains(number))
+            {
+                return new HttpResponseMessage(HttpStatusCode.RequestEntityTooLarge) { RequestMessage = request };
+            }
+
+            if (block.Contains(number))
+            {
+                Blocked.TrySetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            lock (Taken)
+            {
+                Taken.Add([.. body.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonDocument.Parse(l).RootElement.GetProperty("@m").GetString()!)]);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Created) { RequestMessage = request };
+        }
     }
 
     /// <summary>Output written by a running command (tail) and read by the test meanwhile.</summary>

@@ -9,11 +9,15 @@ namespace TellTail.Cli;
 
 /// <summary>
 /// Writes events as the API returns them (JSON objects) in an output format: <c>text</c> (a line per event, the exception
-/// below it; control characters escaped by <see cref="TerminalText"/>), <c>json</c> (one JSON object per line), <c>csv</c> (<c>timestamp,level,message</c> and the chosen columns) or
-/// <c>clef</c> (re-ingestible with <c>telltail ingest</c>).
+/// below it, lines after the first indented; control characters escaped by <see cref="TerminalText"/>), <c>json</c> (one
+/// JSON object per line), <c>csv</c> (<c>timestamp,level,message</c> and the chosen columns) or <c>clef</c> (re-ingestible
+/// with <c>telltail ingest</c>).
 /// </summary>
 public sealed class EventOutput
 {
+    /// <summary>How the lines after an event's first are indented in <c>text</c> output.</summary>
+    private const string Continuation = "  ";
+
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     private readonly TextWriter _out;
@@ -58,19 +62,23 @@ public sealed class EventOutput
                 break;
             default:
                 // For a terminal: control characters (escape sequences) in the event are shown, not run (TerminalText).
+                // Lines after an event's first are indented, so a message can't print a line that looks like another event.
                 _out.Write(TerminalText.Escape(Timestamp(e)));
                 _out.Write(" [");
                 _out.Write(TerminalText.Escape(Abbreviation(String(e, "level"))));
                 _out.Write("] ");
-                _out.WriteLine(TerminalText.Escape(String(e, "message"), multiline: true));
+                _out.WriteLine(Indent(TerminalText.Escape(String(e, "message"), multiline: true)));
                 if (String(e, "exception") is { Length: > 0 } exception)
                 {
-                    _out.WriteLine(TerminalText.Escape(exception.TrimEnd(), multiline: true));
+                    _out.Write(Continuation);
+                    _out.WriteLine(Indent(TerminalText.Escape(exception.TrimEnd(), multiline: true)));
                 }
 
                 break;
         }
     }
+
+    private static string Indent(string text) => text.Replace("\n", "\n" + Continuation, StringComparison.Ordinal);
 
     /// <summary>
     /// A column's value: an event property by name (<c>@Service</c>, <c>@Environment</c>, <c>@Exception</c>, <c>@TraceId</c>,

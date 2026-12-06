@@ -73,7 +73,7 @@ See [Sending data](/ingest/).
 
 ## Access tokens
 
-A personal access token signs scripts and the [command-line client](/guide/cli) in as you, with your current role: send `Authorization: Bearer ttu_…`. Tokens expire (default 90 days, at most 365), can only be created from a cookie sign-in (not with another token; nor can a token create users or set passwords), and end when you revoke them, when an Admin disables you, resets your password or deletes you. With `Auth:Enabled=false` there are no tokens (and none are needed). They are not ingest keys: ingest takes [API keys](#users-and-api-keys).
+A personal access token signs scripts and the [command-line client](/guide/cli) in as you, with your current role: send `Authorization: Bearer ttu_…`. Tokens expire (default 90 days, at most 365), can only be created from a cookie sign-in (not with another token; nor can a token create users, set passwords, enable users or raise roles), and end when you revoke them, when an Admin disables you, resets your password or deletes you. With `Auth:Enabled=false` there are no tokens (and none are needed). They are not ingest keys: ingest takes [API keys](#users-and-api-keys).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
@@ -89,7 +89,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | --- | --- | --- | --- |
 | `GET` | `/api/users` | Admin | List users |
 | `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters; `403` with an access token |
-| `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens |
+| `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens; `403` with an access token for enabling a user or raising a role (demoting and disabling work) |
 | `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token |
 | `DELETE` | `/api/users/{id}` | Admin | Delete a user |
 | `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
