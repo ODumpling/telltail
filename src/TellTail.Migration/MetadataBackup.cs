@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
@@ -81,6 +82,9 @@ public static class MetadataBackup
 
     private const int BatchSize = 1000;
 
+    /// <summary>The name of each SQLite copy's folder in <see cref="WorkFolder"/> starts with this.</summary>
+    internal const string CopyFolderPrefix = "telltail-backup-";
+
     /// <summary>
     /// Never backed up or replaced: the audit log (an append-only record of what happened on this server; a restore
     /// is recorded in it, never rewrites it) and the sign-in cookie keys (the deployment's own, so restoring keeps
@@ -106,6 +110,8 @@ public static class MetadataBackup
     /// Refuses (with a <see cref="BackupException"/>, <see cref="BackupError.TooLarge"/>) a backup larger than a restore
     /// takes, and (<see cref="BackupError.Busy"/>) one whose snapshot couldn't be taken in time.
     /// <paramref name="iterations"/>: PBKDF2 iterations (tests use fewer; at least <see cref="BackupCipher.MinIterations"/>).
+    /// <paramref name="busyTimeout"/>: on SQLite, how long the copy keeps trying while a writer holds the database (default:
+    /// <paramref name="db"/>'s command timeout if set, else its connection's; zero: until cancelled).
     /// </summary>
     public static Task<(byte[] Archive, BackupSummary Summary)> CreateAsync(
         MetadataDbContext db,
@@ -113,8 +119,9 @@ public static class MetadataBackup
         string? serverVersion,
         DateTimeOffset now,
         CancellationToken cancellationToken = default,
-        int iterations = BackupCipher.DefaultIterations) =>
-        CreateAsync(db, passphrase, serverVersion, now, iterations, afterSnapshot: null, cancellationToken);
+        int iterations = BackupCipher.DefaultIterations,
+        TimeSpan? busyTimeout = null) =>
+        CreateAsync(db, passphrase, serverVersion, now, iterations, afterSnapshot: null, cancellationToken, busyTimeout);
 
     /// <param name="afterSnapshot">Runs once the snapshot is taken, before it is read (tests).</param>
     internal static async Task<(byte[] Archive, BackupSummary Summary)> CreateAsync(
@@ -124,13 +131,16 @@ public static class MetadataBackup
         DateTimeOffset now,
         int iterations,
         Func<Task>? afterSnapshot,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? busyTimeout = null)
     {
+        // The compressed document's size isn't known up front: the arrays the buffer outgrows as it grows are let go
+        // without being cleared (only the last one is, below).
         using var buffer = new MemoryStream();
         try
         {
             BackupSummary summary;
-            await using (var snapshot = await SnapshotAsync(db, cancellationToken))
+            await using (var snapshot = await SnapshotAsync(db, busyTimeout, cancellationToken))
             {
                 if (afterSnapshot is not null)
                 {
@@ -211,9 +221,10 @@ public static class MetadataBackup
     /// repeatable-read transaction; on SQLite a copy of the database file taken with SQLite's online backup (which holds
     /// the database's shared lock only while its pages are copied, not while the copy is read and compressed: a reader
     /// lock held longer would make a writer that reaches its commit hold back every new reader until the backup ends).
-    /// The copy is in a new temporary folder only the server's user can read (on Linux), deleted when the backup ends.
+    /// The copy is in a new folder beside the database (<see cref="WorkFolder"/>: the same volume and protection) that only
+    /// the server's user can read (on Unix), deleted when the backup ends.
     /// </summary>
-    private static async Task<Snapshot> SnapshotAsync(MetadataDbContext db, CancellationToken cancellationToken)
+    private static async Task<Snapshot> SnapshotAsync(MetadataDbContext db, TimeSpan? busyTimeout, CancellationToken cancellationToken)
     {
         if (db.Database.CurrentTransaction is not null)
         {
@@ -225,22 +236,25 @@ public static class MetadataBackup
             return new Snapshot(db, await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken), null, null);
         }
 
-        var folder = Directory.CreateTempSubdirectory("telltail-backup-");
+        DirectoryInfo? folder = null;
         SqliteConnection? copy = null;
+        await db.Database.OpenConnectionAsync(cancellationToken);
         try
         {
+            var source = (SqliteConnection)db.Database.GetDbConnection();
+            folder = CreateCopyFolder(source);
             copy = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(folder.FullName, "metadata.db"), Pooling = false }.ToString());
             await copy.OpenAsync(cancellationToken);
-            await db.Database.OpenConnectionAsync(cancellationToken);
-            try
+
+            // Thrown away after the backup: no journal or syncing, so the copy (and the source's lock) takes less time.
+            await using (var pragmas = copy.CreateCommand())
             {
-                await CopyAsync((SqliteConnection)db.Database.GetDbConnection(), copy, cancellationToken);
-            }
-            finally
-            {
-                await db.Database.CloseConnectionAsync();
+                pragmas.CommandText = "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;";
+                await pragmas.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            var timeout = busyTimeout ?? TimeSpan.FromSeconds(db.Database.GetCommandTimeout() ?? source.DefaultTimeout);
+            await CopyAsync(source, copy, timeout, cancellationToken);
             var context = new SqliteMetadataDbContext(new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(copy).Options);
             return new Snapshot(context, null, copy, folder);
         }
@@ -249,25 +263,87 @@ public static class MetadataBackup
             await Snapshot.DeleteAsync(copy, folder);
             throw;
         }
+        finally
+        {
+            await db.Database.CloseConnectionAsync();
+        }
+    }
+
+    /// <summary>
+    /// Where a SQLite backup's copies are made: <c>.backup-tmp</c> in the database's folder (for a database in memory, in
+    /// the system's temporary folder).
+    /// </summary>
+    internal static string WorkFolder(SqliteConnection source) =>
+        source.DataSource is { Length: > 0 } file && Path.IsPathRooted(file) && Path.GetDirectoryName(file) is { Length: > 0 } folder
+            ? Path.Combine(folder, ".backup-tmp")
+            : Path.Combine(Path.GetTempPath(), "telltail-backup-tmp");
+
+    /// <summary>
+    /// A new folder for a copy in <see cref="WorkFolder"/> (both only the server's user can read, on Unix), after deleting
+    /// copies a crash left there (an hour old; best effort).
+    /// </summary>
+    private static DirectoryInfo CreateCopyFolder(SqliteConnection source)
+    {
+        var parent = WorkFolder(source);
+        CreatePrivateDirectory(parent);
+        try
+        {
+            var stale = DateTime.UtcNow - TimeSpan.FromHours(1);
+            foreach (var left in new DirectoryInfo(parent).EnumerateDirectories(CopyFolderPrefix + "*"))
+            {
+                if (left.LastWriteTimeUtc < stale)
+                {
+                    try
+                    {
+                        left.Delete(recursive: true);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Still open, or not ours: the next backup tries again.
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The folder couldn't be listed: the next backup tries again.
+        }
+
+        var folder = Path.Combine(parent, CopyFolderPrefix + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8)));
+        CreatePrivateDirectory(folder);
+        return new DirectoryInfo(folder);
+    }
+
+    private static void CreatePrivateDirectory(string folder)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(folder);
+        }
+        else
+        {
+            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     /// <summary>
     /// Copies <paramref name="source"/> into <paramref name="target"/> in one step, trying again while a writer holds the
-    /// database (as long as a command would wait for it).
+    /// database for up to <paramref name="timeout"/> (zero: until cancelled).
     /// </summary>
-    private static async Task CopyAsync(SqliteConnection source, SqliteConnection target, CancellationToken cancellationToken)
+    private static async Task CopyAsync(SqliteConnection source, SqliteConnection target, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var waited = Stopwatch.StartNew();
         while (true)
         {
             try
             {
+                // Synchronous, and can't be cancelled once started: cancellation is checked between attempts.
                 source.BackupDatabase(target);
                 return;
             }
             catch (SqliteException ex) when (IsBusy(ex))
             {
-                if (waited.Elapsed.TotalSeconds >= source.DefaultTimeout)
+                if (timeout > TimeSpan.Zero && waited.Elapsed >= timeout)
                 {
                     throw new BackupException(BackupError.Busy, "The metadata store is busy (its lock couldn't be taken); no backup was made. Try again.", ex);
                 }
@@ -713,7 +789,11 @@ public static class MetadataBackup
     /// <summary>The document, read from <paramref name="compressed"/> (which is cleared: it holds every secret).</summary>
     private static MemoryStream Decompress(byte[] compressed)
     {
-        var output = new MemoryStream();
+        // Sized up front from gzip's trailer (the size mod 4 GiB, far above the limit), so the buffer doesn't grow: the
+        // arrays a growing buffer outgrows are let go without being cleared. The archive is authenticated, so only a
+        // passphrase holder's forged trailer could make it grow.
+        var expected = compressed.Length >= 18 ? BinaryPrimitives.ReadUInt32LittleEndian(compressed.AsSpan(^4)) : 0;
+        var output = new MemoryStream((int)Math.Min(expected, MaxDocumentBytes));
         var chunk = new byte[81920];
         try
         {
@@ -792,7 +872,7 @@ public static class MetadataBackup
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // A temporary folder: the system's cleanup takes it.
+                // The next backup deletes it once it's an hour old.
             }
         }
     }

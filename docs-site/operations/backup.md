@@ -42,11 +42,14 @@ characters. Keep it: **without it a backup can't be restored**, and there is no 
 
 The backup is a consistent snapshot, and making one holds back neither reads nor writes while it is read and
 compressed. On PostgreSQL all tables are read in one transaction. On SQLite the database file is first copied with
-SQLite's online backup (a page copy, usually well under a second; writes wait for it as for any other reader) into a
-new temporary folder that only the server's user can read (on Linux; on Windows, the user's own temporary folder), the
-backup is read from the copy, and the copy is deleted. The copy is of the whole file, audit log included, so the
-temporary folder needs room for it. A backup larger than a restore takes (see below) is refused when it is made (`409`, `too_large`), so
-you don't find out when restoring it.
+SQLite's online backup (a page copy that reads the database like any other reader and takes time in proportion to
+the file's size, audit log included) into a new folder under `.backup-tmp` beside the database, in the data folder (the same
+volume and protection as the database; on Unix only the server's user can read it), the backup is read from the copy,
+and the copy is deleted. The copy is of the whole file, so the data folder's volume needs room for it; a copy a crash
+left behind is deleted by the next backup once it is an hour old. While the store is locked for longer than a command
+waits (30 seconds by default), the backup is refused (`409`, `busy`; try again): the copy can't be taken, or the backup
+can't be recorded in the audit log (a backup is never handed out unrecorded). A backup larger than a restore takes
+(see below) is refused when it is made (`409`, `too_large`), so you don't find out when restoring it.
 
 ## Restore
 
@@ -77,7 +80,8 @@ ids and the ones used before, so no id is handed out twice. Afterwards:
   To avoid that, send the restore to the leader itself rather than through the load balancer (for example with
   `kubectl port-forward` to its pod): the leader logs `Node <name> is now the cluster leader` when it takes over.
 - The restore is audit-logged with the number of rows and when the backup was taken (never the passphrase); a refused
-  or failed restore is audit-logged as a failure.
+  or failed restore is audit-logged as a failure (when the store was too busy to take the restore, recording that is
+  best effort: if it is still busy a moment later, the refusal is logged instead).
 
 A restore is refused, changing nothing, when:
 
@@ -89,7 +93,7 @@ A restore is refused, changing nothing, when:
 | Its rows don't fit the metadata store (such as a value too long for PostgreSQL, or two rows with one key) | `400` |
 | It is from a newer TellTail (a newer metadata schema or file format) | `409` |
 | It is from a TellTail too old to restore (see [Versions](#versions)) | `409` |
-| The file is larger than 256 MiB, or its contents larger than 256 MiB uncompressed | `409` |
+| The file is larger than 256 MiB, or its contents larger than 256 MiB uncompressed | `409` (a request well over the limit may get `413` from the server's request size limit instead) |
 | Another restore is running, or the database couldn't take its locks or commit | `409` (try again) |
 
 ### Versions

@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Migration;
 
@@ -10,7 +12,7 @@ namespace TellTail.Server;
 /// replaces the metadata with one (multipart: <c>archive</c> and <c>passphrase</c>), <c>GET /api/admin/backup</c> shows the
 /// scheduled backups. The passphrase is never recorded or logged.
 /// </summary>
-public static class BackupEndpoints
+public static partial class BackupEndpoints
 {
     internal static readonly AuditTarget Target = new(AuditTargets.Metadata, null, "Metadata");
 
@@ -48,7 +50,13 @@ public static class BackupEndpoints
     }
 
     private static async Task<IResult> Create(
-        CreateBackupRequest request, MetadataBackups backups, IAuditLog audit, HttpContext http, CancellationToken cancellationToken)
+        CreateBackupRequest request,
+        MetadataBackups backups,
+        IAuditLog audit,
+        MetadataDbContext db,
+        ILoggerFactory loggers,
+        HttpContext http,
+        CancellationToken cancellationToken)
     {
         if (MetadataBackups.CheckPassphrase(request.Passphrase) is { } problem)
         {
@@ -63,21 +71,34 @@ public static class BackupEndpoints
         }
         catch (BackupException ex)
         {
-            await audit.RecordAsync(AuditActions.BackupCreate, Target, $"Refused: {Reason(ex.Error)}", AuditOutcome.Failure, cancellationToken: cancellationToken);
-            return Problem(ex);
+            return await RefuseAsync(AuditActions.BackupCreate, ex, audit, db, backups, loggers, cancellationToken);
         }
 
-        await audit.RecordAsync(
-            AuditActions.BackupCreate,
-            Target,
-            $"{MetadataBackups.Rows(summary.Rows)} in {summary.Tables.Count} tables; schema {summary.Schema}",
-            cancellationToken: cancellationToken);
+        try
+        {
+            await audit.RecordAsync(
+                AuditActions.BackupCreate,
+                Target,
+                $"{MetadataBackups.Rows(summary.Rows)} in {summary.Tables.Count} tables; schema {summary.Schema}",
+                cancellationToken: cancellationToken);
+        }
+        catch (Exception ex) when (MetadataBackup.IsBusy(ex))
+        {
+            // A writer held the store past the command timeout: a backup isn't handed out unrecorded.
+            db.ChangeTracker.Clear();
+            var busy = new BackupException(BackupError.Busy, "The metadata store is busy (the backup couldn't be recorded); no backup was handed out. Try again.", ex);
+            return await RefuseAsync(AuditActions.BackupCreate, busy, audit, db, backups, loggers, cancellationToken);
+        }
+
         http.Response.Headers.CacheControl = "no-store";
         return TypedResults.File(archive, "application/octet-stream", MetadataBackups.FileName(summary.CreatedAt));
     }
 
-    private static async Task<IResult> Restore(HttpRequest request, MetadataBackups backups, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Restore(
+        HttpRequest request, MetadataBackups backups, IAuditLog audit, MetadataDbContext db, ILoggerFactory loggers, CancellationToken cancellationToken)
     {
+        // The same refusal as an archive whose contents are too large (a request well over it gets 413 from the body size limit).
+        var tooLarge = new BackupException(BackupError.TooLarge, $"A backup can be at most {MetadataBackups.MaxArchiveBytes / (1024 * 1024)} MiB.");
         if (request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } size)
         {
             size.MaxRequestBodySize = MetadataBackups.MaxArchiveBytes + (1024 * 1024);
@@ -95,7 +116,7 @@ public static class BackupEndpoints
         }
         catch (InvalidDataException)
         {
-            return Invalid("archive", $"A backup can be at most {MetadataBackups.MaxArchiveBytes / (1024 * 1024)} MiB.");
+            return await RefuseAsync(AuditActions.BackupRestore, tooLarge, audit, db, backups, loggers, cancellationToken);
         }
 
         var passphrase = form["passphrase"].ToString();
@@ -111,7 +132,7 @@ public static class BackupEndpoints
 
         if (file.Length > MetadataBackups.MaxArchiveBytes)
         {
-            return Invalid("archive", $"A backup can be at most {MetadataBackups.MaxArchiveBytes / (1024 * 1024)} MiB.");
+            return await RefuseAsync(AuditActions.BackupRestore, tooLarge, audit, db, backups, loggers, cancellationToken);
         }
 
         // Recorded with the restore, in its transaction; a refusal or failure is recorded here.
@@ -123,8 +144,7 @@ public static class BackupEndpoints
         }
         catch (BackupException ex)
         {
-            await audit.RecordAsync(AuditActions.BackupRestore, Target, $"Refused: {Reason(ex.Error)}", AuditOutcome.Failure, cancellationToken: cancellationToken);
-            return Problem(ex);
+            return await RefuseAsync(AuditActions.BackupRestore, ex, audit, db, backups, loggers, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -142,6 +162,48 @@ public static class BackupEndpoints
 
         return TypedResults.Ok(new RestoredDto(summary.CreatedAt, summary.Schema, summary.ServerVersion, summary.Provider, summary.Rows, summary.Tables));
     }
+
+    /// <summary>
+    /// Records the refusal and returns its problem. A busy store's refusal is recorded best effort: recording needs the
+    /// lock that was busy, so it waits only <see cref="MetadataBackups.RefusalAuditTimeout"/>, then is logged instead.
+    /// </summary>
+    private static async Task<IResult> RefuseAsync(
+        string action,
+        BackupException ex,
+        IAuditLog audit,
+        MetadataDbContext db,
+        MetadataBackups backups,
+        ILoggerFactory loggers,
+        CancellationToken cancellationToken)
+    {
+        var details = $"Refused: {Reason(ex.Error)}";
+        if (ex.Error is not BackupError.Busy)
+        {
+            await audit.RecordAsync(action, Target, details, AuditOutcome.Failure, cancellationToken: cancellationToken);
+            return Problem(ex);
+        }
+
+        var timeout = db.Database.GetCommandTimeout();
+        db.Database.SetCommandTimeout(Math.Max(1, (int)Math.Ceiling(backups.RefusalAuditTimeout.TotalSeconds)));
+        try
+        {
+            await audit.RecordAsync(action, Target, details, AuditOutcome.Failure, cancellationToken: cancellationToken);
+        }
+        catch (Exception auditError) when (MetadataBackup.IsBusy(auditError))
+        {
+            db.ChangeTracker.Clear();
+            LogRefusalNotAudited(loggers.CreateLogger(typeof(BackupEndpoints)), action, auditError);
+        }
+        finally
+        {
+            db.Database.SetCommandTimeout(timeout);
+        }
+
+        return Problem(ex);
+    }
+
+    [LoggerMessage(LogLevel.Warning, "Couldn't audit a {Action} refused as busy: the metadata store is still busy")]
+    private static partial void LogRefusalNotAudited(ILogger logger, string action, Exception exception);
 
     private static IResult Problem(BackupException ex) => TypedResults.Problem(
         statusCode: ex.Error is BackupError.NewerSchema or BackupError.NewerFormat or BackupError.OlderSchema or BackupError.Busy or BackupError.TooLarge

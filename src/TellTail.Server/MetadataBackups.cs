@@ -86,6 +86,15 @@ public sealed partial class MetadataBackups(
     /// <summary>PBKDF2 iterations for new backups (tests use fewer).</summary>
     internal int Iterations { get; set; } = BackupCipher.DefaultIterations;
 
+    /// <summary>
+    /// How long a backup's copy (SQLite) keeps trying while the metadata store is locked, and the most a busy refusal's
+    /// audit entry waits (tests shorten it). Null: the store's command timeout (and 5 s for the refusal's entry).
+    /// </summary>
+    internal TimeSpan? BusyTimeout { get; set; }
+
+    /// <summary>How long recording a refusal waits for the metadata store after it was found busy (best effort).</summary>
+    internal TimeSpan RefusalAuditTimeout => BusyTimeout is { } wait && wait < TimeSpan.FromSeconds(5) ? wait : TimeSpan.FromSeconds(5);
+
     /// <summary>This node's last scheduled backup, if it ran one since it started.</summary>
     public BackupRun? LastRun => _lastRun;
 
@@ -107,7 +116,7 @@ public sealed partial class MetadataBackups(
     {
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        return await MetadataBackup.CreateAsync(db, passphrase, Version, time.GetUtcNow(), cancellationToken, Iterations);
+        return await MetadataBackup.CreateAsync(db, passphrase, Version, time.GetUtcNow(), cancellationToken, Iterations, BusyTimeout);
     }
 
     /// <summary>
@@ -269,9 +278,17 @@ public sealed partial class MetadataBackups(
         var before = time.GetUtcNow() - age;
         foreach (var stale in System.IO.Directory.EnumerateFiles(folder, FilePrefix + "*" + MetadataBackup.FileExtension + ".tmp"))
         {
-            if (File.GetLastWriteTimeUtc(stale) < before.UtcDateTime)
+            try
             {
-                File.Delete(stale);
+                if (File.GetLastWriteTimeUtc(stale) < before.UtcDateTime)
+                {
+                    File.Delete(stale);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Still open (or not ours): the next backup tries again; this one goes ahead.
+                LogStaleNotDeleted(stale, ex);
             }
         }
     }
@@ -387,6 +404,9 @@ public sealed partial class MetadataBackups(
 
     [LoggerMessage(LogLevel.Error, "Scheduled metadata backup failed")]
     private partial void LogFailed(Exception exception);
+
+    [LoggerMessage(LogLevel.Warning, "Couldn't delete the stale temporary backup file {Path}")]
+    private partial void LogStaleNotDeleted(string path, Exception exception);
 
     [LoggerMessage(LogLevel.Warning, "Couldn't audit the scheduled metadata backup")]
     private partial void LogAuditFailed(Exception exception);

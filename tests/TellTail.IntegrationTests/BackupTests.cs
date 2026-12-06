@@ -370,6 +370,103 @@ public sealed class BackupTests : IDisposable
     }
 
     [Fact]
+    public async Task A_backup_or_restore_while_a_writer_holds_the_store_is_refused_as_busy_and_leaves_no_copy()
+    {
+        byte[] archive;
+        await using (var server = BackupServer(_dataPath))
+        {
+            archive = await CreateAsync(server.CreateAuthenticatedClient());
+        }
+
+        // Requests wait a second for a lock (not 30), and with sign-in off nothing else reads the store while it's held.
+        var database = new SqliteConnectionStringBuilder(SqliteMetadataDbContext.ConnectionString(_dataPath)) { DefaultTimeout = 1, Pooling = false }.ToString();
+        await using var open = BackupServer(
+            _dataPath,
+            new Dictionary<string, string> { ["Auth:Enabled"] = "false" },
+            services: services => services.ConfigureDbContext<SqliteMetadataDbContext>(options => options.UseSqlite(database)));
+        open.Services.GetRequiredService<MetadataBackups>().BusyTimeout = TimeSpan.FromSeconds(1);
+        var client = open.CreateClient();
+        var copies = Path.Combine(_dataPath, ".backup-tmp");
+
+        async Task AssertBusyAsync(string backupRefused)
+        {
+            // The refusal itself is recorded best effort (the store is still busy): 409, never 500.
+            var created = await client.PostAsJsonAsync("/api/admin/backup", new { passphrase = Passphrase }, Ct);
+            Assert.Equal(HttpStatusCode.Conflict, created.StatusCode);
+            var problem = await created.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.Equal("busy", problem.GetProperty("code").GetString());
+            Assert.Contains(backupRefused, problem.GetProperty("title").GetString(), StringComparison.Ordinal);
+            Assert.Empty(Directory.Exists(copies) ? Directory.EnumerateDirectories(copies, MetadataBackup.CopyFolderPrefix + "*") : []);
+            await AssertRefusedAsync(client, archive, Passphrase, HttpStatusCode.Conflict, "busy");
+        }
+
+        // A writer holds the store (WAL: readers go on): the copy is taken, but the backup can't be recorded, so it isn't
+        // handed out; the restore can't take the write lock.
+        await using (var writer = await LockAsync(database, "BEGIN EXCLUSIVE"))
+        {
+            await AssertBusyAsync("couldn't be recorded");
+        }
+
+        // Readers are held back too: the copy can't be taken.
+        await using (var holder = await LockAsync(database, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE \"RetentionSettings\" SET \"Id\" = \"Id\""))
+        {
+            await AssertBusyAsync("no backup was made");
+        }
+
+        // Once the lock is gone both work, and the copy is made beside the database and deleted.
+        Assert.True(BackupCipher.LooksLikeArchive(await CreateAsync(client)));
+        Assert.True(Directory.Exists(copies));
+        Assert.Empty(Directory.EnumerateDirectories(copies, MetadataBackup.CopyFolderPrefix + "*"));
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(client, archive)).StatusCode);
+
+        static async Task<SqliteConnection> LockAsync(string database, string sql)
+        {
+            var connection = new SqliteConnection(database);
+            await connection.OpenAsync(Ct);
+            await using var command = connection.CreateCommand();
+            command.CommandText = sql;
+            await command.ExecuteNonQueryAsync(Ct);
+            return connection;
+        }
+    }
+
+    [Fact]
+    public async Task A_backup_deletes_copies_a_crash_left_once_they_are_an_hour_old()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var copies = Path.Combine(_dataPath, ".backup-tmp");
+        var stale = Directory.CreateDirectory(Path.Combine(copies, MetadataBackup.CopyFolderPrefix + "stale"));
+        File.WriteAllText(Path.Combine(stale.FullName, "metadata.db"), "left behind");
+        stale.LastWriteTimeUtc = DateTime.UtcNow.AddHours(-2);
+        var recent = Directory.CreateDirectory(Path.Combine(copies, MetadataBackup.CopyFolderPrefix + "recent"));
+        var other = Directory.CreateDirectory(Path.Combine(copies, "not-a-copy"));
+        other.LastWriteTimeUtc = DateTime.UtcNow.AddHours(-2);
+
+        await CreateAsync(admin);
+
+        Assert.Equal([other.FullName, recent.FullName], Directory.EnumerateDirectories(copies).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_backup_file_larger_than_a_restore_takes_is_refused_as_too_large()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        using var form = new MultipartFormDataContent
+        {
+            { new StreamContent(new ZeroStream(MetadataBackup.MaxArchiveBytes + 1)), "archive", "backup.ttbackup" },
+            { new StringContent(Passphrase), "passphrase" },
+        };
+
+        var response = await admin.PostAsync("/api/admin/backup/restore", form, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("too_large", problem.GetProperty("code").GetString());
+        Assert.Contains("256 MiB", problem.GetProperty("title").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_restore_waits_for_saves_in_progress_runs_one_at_a_time_and_drops_what_was_read_before_it()
     {
         await using var server = BackupServer(_dataPath);
@@ -728,6 +825,44 @@ public sealed class BackupTests : IDisposable
             Recorded.Enqueue((action, outcome, details));
             return Task.CompletedTask;
         }
+    }
+
+    /// <summary><paramref name="length"/> zero bytes, read without holding them.</summary>
+    private sealed class ZeroStream(long length) : Stream
+    {
+        private long _position;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => length;
+
+        public override long Position
+        {
+            get => _position;
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = (int)Math.Min(count, length - _position);
+            Array.Clear(buffer, offset, read);
+            _position += read;
+            return read;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)
