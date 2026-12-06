@@ -35,6 +35,7 @@ public static class ApiEndpoints
         api.MapQueryHistoryEndpoints();
         api.MapAuditEndpoints();
         app.MapClefIngest();
+        app.MapGelfIngest();
         app.MapOtlpHttp();
         app.MapOtlpGrpc();
 

@@ -70,6 +70,27 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:Syslog:Listeners:<n>:Certificate:Password` | — | TLS: the PFX password, or the encrypted PEM key's |
 | `Ingest:Syslog:MaxBufferedBytes` | `67108864` | Roughly how much memory (bytes) messages received but not yet queued for storage may take, across listeners, estimated from the parsed messages (at most 10000 messages either way). Past it, TCP and TLS connections stop being read and UDP datagrams are dropped. At least the most one message of each listener's `MaxMessageSize` can take once parsed (about 670 KB for 64 KiB) |
 
+### GELF
+
+[GELF](/ingest/gelf) listeners, none by default. Each is `Ingest:Gelf:Listeners:<n>` (`0`, `1`, ...); read at startup. The listeners carry no API key: keep the ports internal. `POST /ingest/gelf` is always on and takes an API key like other ingest.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Ingest:Gelf:Listeners:<n>:Protocol` | `Udp` | `Udp` (plain, GZIP or ZLIB, chunked or not), `Tcp` (NUL-delimited) or `Tls` |
+| `Ingest:Gelf:Listeners:<n>:Port` | — | Required. `0` takes any free port (logged at startup) |
+| `Ingest:Gelf:Listeners:<n>:Address` | — | IP address to listen on. Unset: every address, IPv6 and IPv4 |
+| `Ingest:Gelf:Listeners:<n>:MinimumLevel` | — | Messages below this level are dropped on arrival |
+| `Ingest:Gelf:Listeners:<n>:Properties:<Property>` | — | Added to every event as text, overriding a property of the same name (`Ingest:Gelf:Listeners:0:Properties:cluster=prod`) |
+| `Ingest:Gelf:Listeners:<n>:MaxMessageSize` | `131072` for Udp, 1048576 for Tcp and Tls | Larger messages are dropped: decompressed, and for a chunked UDP message also its chunks together (1024 to 8388608) |
+| `Ingest:Gelf:Listeners:<n>:MaxConnections` | `100` | TCP and TLS: more connections at once are closed on arrival |
+| `Ingest:Gelf:Listeners:<n>:IdleTimeout` | `01:00:00` | TCP and TLS: a connection that completes no message for this long is closed (at most `49.17:02:47`) |
+| `Ingest:Gelf:Listeners:<n>:FirstMessageTimeout` | `00:00:30` | TCP and TLS: while more than half of `MaxConnections` are open, a connection that has completed no message this long after it opened (TLS: after its handshake) is closed (checked every `FirstMessageTimeout` until its first message). With slots to spare, quiet connections stay until `IdleTimeout`. `IdleTimeout` when shorter |
+| `Ingest:Gelf:Listeners:<n>:Certificate:Path` | — | TLS (required): a PFX file, or a PEM certificate when `KeyPath` is set; relative to the content root. Intermediate certificates in the file are sent with it |
+| `Ingest:Gelf:Listeners:<n>:Certificate:KeyPath` | — | TLS: the PEM private key file |
+| `Ingest:Gelf:Listeners:<n>:Certificate:Password` | — | TLS: the PFX password, or the encrypted PEM key's |
+| `Ingest:Gelf:MaxBufferedBytes` | `67108864` | Like `Ingest:Syslog:MaxBufferedBytes`, for the GELF listeners (a budget of their own). At least the most one message of each listener's `MaxMessageSize` can take once parsed (about 1.8 MB for 128 KiB, 13.7 MB for 1 MiB) |
+| `Ingest:Gelf:HttpMaxMessageSize` | `1048576` | `POST /ingest/gelf`: the largest message (decompressed) in bytes; a larger one gets `413` (1024 to 8388608) |
+
 ## Query
 
 | Key | Default | Meaning |

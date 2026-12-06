@@ -285,7 +285,7 @@ public static partial class EventNormalizer
     // - a whole double of 2^53 or more in size, inside the 64-bit integer range, written as a double (1.2e17,
     //   9223372036854775808.0): its exact integer, which is that double's value. ClickHouse re-serializes such a
     //   double with trailing zeros (123456789012345660), a different integer than the embedded store reads.
-    private static bool HasNumberToRewrite(JsonElement value) => value.ValueKind switch
+    internal static bool HasNumberToRewrite(JsonElement value) => value.ValueKind switch
     {
         JsonValueKind.Number => Rewritten(value) is not null,
         JsonValueKind.Object => value.EnumerateObject().Any(p => HasNumberToRewrite(p.Value)),
@@ -330,7 +330,7 @@ public static partial class EventNormalizer
         }
     }
 
-    private static JsonElement RewriteNumbers(JsonElement value)
+    internal static JsonElement RewriteNumbers(JsonElement value)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
@@ -375,7 +375,7 @@ public static partial class EventNormalizer
     }
 
     // Escaped lone surrogates (e.g. "\ud800") parse as JSON but cannot be read or re-serialized as text.
-    private static void EnsureValidUnicode(JsonElement json)
+    internal static void EnsureValidUnicode(JsonElement json)
     {
         try
         {

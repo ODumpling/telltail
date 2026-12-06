@@ -39,6 +39,7 @@ export default defineConfig({
           { text: 'CLEF and JSON over HTTP', link: '/ingest/http' },
           { text: 'OpenTelemetry (OTLP)', link: '/ingest/otlp' },
           { text: 'Syslog', link: '/ingest/syslog' },
+          { text: 'GELF', link: '/ingest/gelf' },
           { text: 'Logging library setups', link: '/ingest/examples' },
           { text: 'Redaction', link: '/ingest/redaction' },
         ],

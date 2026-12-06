@@ -46,7 +46,8 @@ public static class IngestPipeline
     /// </summary>
     /// <remarks>
     /// Redaction rules (<see cref="IngestRedaction"/>) are applied here, so every ingest format and live tail see redacted
-    /// events. Syslog, which has no request, applies the default rules itself (<see cref="SyslogListeners"/>).
+    /// events. The syslog and GELF listeners, which have no request, apply the default rules themselves
+    /// (<see cref="NetworkListeners{TOptions}"/>).
     /// </remarks>
     public static async Task<StoreFailure?> TryStoreAsync(
         this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)

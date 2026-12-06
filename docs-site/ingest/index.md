@@ -9,6 +9,7 @@ TellTail accepts structured log events and trace spans over these endpoints:
 | [OTLP over HTTP](/ingest/otlp#otlp-http) (protobuf or JSON) | `POST /v1/logs`, `POST /v1/traces` | Logs, traces |
 | [OTLP over gRPC](/ingest/otlp#otlp-grpc) | port `4317` | Logs, traces |
 | [Syslog](/ingest/syslog) (RFC 5424, RFC 3164) | UDP, TCP or TLS ports you configure (off by default; no API key) | Logs |
+| [GELF](/ingest/gelf) (GELF 1.1 JSON) | `POST /ingest/gelf`; UDP (compressed, chunked), TCP or TLS ports you configure (off by default; no API key) | Logs |
 
 Every format ends up as the same event model, so queries, alerts and dashboards don't care how an event arrived.
 

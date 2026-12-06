@@ -1,10 +1,4 @@
-using System.Buffers;
-
 namespace TellTail.Ingest.Syslog;
-
-/// <summary>One syslog message read from a stream; <see cref="Data"/> is valid until the next read.</summary>
-/// <param name="Truncated">The message was longer than the reader's limit and was cut to it.</param>
-public readonly record struct SyslogFrame(ReadOnlyMemory<byte> Data, bool Truncated);
 
 /// <summary>
 /// Splits a syslog stream (TCP or TLS) into messages, per RFC 6587. A frame that starts with a digit and a length
@@ -13,9 +7,8 @@ public readonly record struct SyslogFrame(ReadOnlyMemory<byte> Data, bool Trunca
 /// rest skipped, so the stream stays in step. At the end of the stream, an unterminated or short last frame is returned
 /// as it is.
 /// </summary>
-public sealed class SyslogFrameReader : IDisposable
+public sealed class SyslogFrameReader : INetworkFrameReader
 {
-    private const int InitialBuffer = 16 * 1024;
     private const int MaxLengthDigits = 9;
 
     private readonly Stream _stream;
@@ -32,7 +25,7 @@ public sealed class SyslogFrameReader : IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(maxMessageSize, 1);
         _stream = stream;
         _maxMessageSize = maxMessageSize;
-        _buffer = ArrayPool<byte>.Shared.Rent(Math.Min(InitialBuffer, Capacity));
+        _buffer = FrameBuffer.Rent(Capacity);
     }
 
     // Room for the largest frame the reader keeps: the length prefix, its space and the message.
@@ -41,7 +34,7 @@ public sealed class SyslogFrameReader : IDisposable
     private int Available => _end - _start;
 
     /// <summary>The next message, or null at the end of the stream.</summary>
-    public async ValueTask<SyslogFrame?> ReadAsync(CancellationToken cancellationToken = default)
+    public async ValueTask<NetworkFrame?> ReadAsync(CancellationToken cancellationToken = default)
     {
         while (true)
         {
@@ -109,7 +102,7 @@ public sealed class SyslogFrameReader : IDisposable
                         continue;
                     }
 
-                    var frame = new SyslogFrame(_buffer.AsMemory(_start + header, take), length > take);
+                    var frame = new NetworkFrame(_buffer.AsMemory(_start + header, take), length > take);
                     _start += header + take;
                     _skip = length - take;
                     return frame;
@@ -127,14 +120,14 @@ public sealed class SyslogFrameReader : IDisposable
                     length--;
                 }
 
-                var frame = new SyslogFrame(_buffer.AsMemory(_start, length), false);
+                var frame = new NetworkFrame(_buffer.AsMemory(_start, length), false);
                 _start = delimiter + 1;
                 return frame;
             }
 
             if (Available > _maxMessageSize && !(crAtLimit && Available == _maxMessageSize + 1 && !_eof))
             {
-                var frame = new SyslogFrame(_buffer.AsMemory(_start, _maxMessageSize), true);
+                var frame = new NetworkFrame(_buffer.AsMemory(_start, _maxMessageSize), true);
                 _start += _maxMessageSize;
                 _skipToDelimiter = true;
                 return frame;
@@ -147,14 +140,7 @@ public sealed class SyslogFrameReader : IDisposable
         }
     }
 
-    public void Dispose()
-    {
-        if (_buffer.Length > 0)
-        {
-            ArrayPool<byte>.Shared.Return(_buffer);
-            _buffer = [];
-        }
-    }
+    public void Dispose() => FrameBuffer.Return(ref _buffer);
 
     /// <summary>
     /// The octet-counting header (its length with the space, and the message length), (0, 0) when the frame is
@@ -195,7 +181,7 @@ public sealed class SyslogFrameReader : IDisposable
     }
 
     /// <summary>What is left at the end of the stream, as one last frame (cut to the limit), or null when nothing is.</summary>
-    private SyslogFrame? Rest()
+    private NetworkFrame? Rest()
     {
         if (Available == 0)
         {
@@ -205,12 +191,12 @@ public sealed class SyslogFrameReader : IDisposable
         var length = Math.Min(Available, _maxMessageSize);
         // Only a carriage return past the limit (an unterminated CR LF) cuts nothing.
         var cut = Available > length && !(Available == length + 1 && _buffer[_start + length] == '\r');
-        var frame = new SyslogFrame(_buffer.AsMemory(_start, length), cut);
+        var frame = new NetworkFrame(_buffer.AsMemory(_start, length), cut);
         _start = _end;
         return frame;
     }
 
-    /// <summary>Reads more bytes after those buffered (compacting or growing the buffer); false at the end of the stream.</summary>
+    /// <summary>Reads more bytes after those buffered (see <see cref="FrameBuffer.MakeRoom"/>); false at the end of the stream.</summary>
     private async ValueTask<bool> FillAsync(CancellationToken cancellationToken)
     {
         if (_eof)
@@ -218,20 +204,7 @@ public sealed class SyslogFrameReader : IDisposable
             return false;
         }
 
-        if (_start > 0)
-        {
-            _buffer.AsSpan(_start, Available).CopyTo(_buffer);
-            _end -= _start;
-            _start = 0;
-        }
-
-        if (_end == _buffer.Length)
-        {
-            var grown = ArrayPool<byte>.Shared.Rent(Math.Min(_buffer.Length * 2, Math.Max(Capacity, _buffer.Length + 1)));
-            _buffer.AsSpan(0, _end).CopyTo(grown);
-            ArrayPool<byte>.Shared.Return(_buffer);
-            _buffer = grown;
-        }
+        FrameBuffer.MakeRoom(ref _buffer, ref _start, ref _end, Capacity);
 
         var read = await _stream.ReadAsync(_buffer.AsMemory(_end), cancellationToken);
         if (read == 0)

@@ -91,6 +91,32 @@ syslog:
   #    maxConnections: 100    # optional, tcp and tls
   #    idleTimeout: "01:00:00" # optional, tcp and tls
   #    firstMessageTimeout: "00:00:30" # optional, tcp and tls: while over half of maxConnections are open, closes connections that sent no message this long
+  # maxBufferedBytes: 67108864  # optional: memory for messages received but not yet queued, across the listeners
+  service:
+    type: ClusterIP
+    annotations: {}
+    # LoadBalancer: `Local` keeps the senders' addresses (the host of messages that name none).
+    externalTrafficPolicy: ""
+    loadBalancerSourceRanges: []
+
+# GELF ingest over UDP, TCP and TLS (off while `listeners` is empty; POST /ingest/gelf is always on, through the main
+# Service). Every pod listens on each listener's port; the ports are exposed on their own Service (<fullname>-gelf).
+# These listeners carry no API key: keep the Service off the public internet. Chunked UDP messages need every chunk on
+# one pod: Services keep a sender's flow on one pod.
+gelf:
+  listeners: []
+  #  - protocol: udp          # udp, tcp or tls
+  #    port: 12201            # container port; above 1023, as the pod runs unprivileged
+  #    servicePort: 12201     # the Service's port (default: port)
+  #    minimumLevel: ""       # events below it are dropped, e.g. Warning
+  #    properties: {}         # added to every event, e.g. { cluster: prod } (names as for syslog)
+  #    tlsSecret: ""          # tls only: a kubernetes.io/tls Secret (tls.crt, tls.key) mounted as the certificate
+  #    maxMessageSize: 131072 # optional: larger messages (decompressed, reassembled) are dropped; 1024 to 8388608
+  #                           # (default 131072 for udp, 1048576 for tcp and tls)
+  #    maxConnections: 100    # optional, tcp and tls
+  #    idleTimeout: "01:00:00" # optional, tcp and tls
+  #    firstMessageTimeout: "00:00:30" # optional, tcp and tls
+  # maxBufferedBytes: 67108864  # optional: as for syslog; one 8 MiB message needs about 109 MB
   service:
     type: ClusterIP
     annotations: {}

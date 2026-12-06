@@ -34,6 +34,7 @@ See [Sending data](/ingest/).
 | --- | --- | --- | --- |
 | `POST` | `/ingest/clef` | Ingest | Newline-delimited CLEF events → `201 { MinimumLevelAccepted, ingested, rejected, errors }` |
 | `POST` | `/api/events/raw` | Ingest | Same as `/ingest/clef` |
+| `POST` | `/ingest/gelf` | Ingest | One GELF message (JSON; gzip or deflate `Content-Encoding`, or a GZIP or ZLIB body) → `202`; `400` invalid, `413` larger than `Ingest:Gelf:HttpMaxMessageSize` |
 | `POST` | `/api/ingest/json` | Ingest | JSON array of events → `200 { ingested }` |
 | `POST` | `/v1/logs` | Ingest | OTLP/HTTP logs (protobuf or JSON) |
 | `POST` | `/v1/traces` | Ingest | OTLP/HTTP traces (protobuf or JSON) |
