@@ -61,7 +61,7 @@ public sealed class JiraNotifier(AlertHttpSender http) : IAlertNotifier
             ["project"] = new JsonObject { ["key"] = channel.Project },
             ["issuetype"] = new JsonObject { ["name"] = string.IsNullOrEmpty(channel.IssueType) ? DefaultIssueType : channel.IssueType },
             ["summary"] = AlertTemplate.Truncate(title.Length > 0 ? title : m.Title, MaxSummaryLength),
-            ["description"] = AlertTemplate.Truncate(AlertTemplate.Render(channel.BodyTemplate ?? AlertTemplate.DefaultBody, m, Escape), MaxDescriptionLength),
+            ["description"] = AlertTemplate.Render(channel.BodyTemplate ?? AlertTemplate.DefaultBody, m, Escape, MaxDescriptionLength),
         };
         if (IssueNotifier.Labels(channel.Labels) is { Length: > 0 } labels)
         {

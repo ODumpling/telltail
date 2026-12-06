@@ -803,8 +803,14 @@ public sealed partial class AlertEvaluator(
                     delivery.FiringNotified = true;
                     delivery.LastNotifiedAt = now;
                     series.State.FiringNotified = true;
-                    series.State.LastNotifiedAt = now;
-                    rule.LastNotifiedAt = now;
+                    if (!result.NothingSent)
+                    {
+                        // Shown as when a notification last went out: not moved by a reminder an issue channel doesn't take
+                        // (the channel's own value is, as it schedules the next reminder).
+                        series.State.LastNotifiedAt = now;
+                        rule.LastNotifiedAt = now;
+                    }
+
                     if (!reminder && delivery is AlertGroupChannel current)
                     {
                         // Now shows the group's current firing.
@@ -863,14 +869,16 @@ public sealed partial class AlertEvaluator(
             return false;
         }
 
+        // Channels that took nothing (an issue channel's reminder or resolve) count neither way: the entry says what the
+        // others did, or that there was nothing to send if there are no others.
         var (outcome, error) = AlertNotifications.Summarize(
         [
-            .. results.Concat(skipped.Select(c => (c, new DeliveryResult(0, SkippedError))))
+            .. results.Where(r => !r.Result.NothingSent).Concat(skipped.Select(c => (c, new DeliveryResult(0, SkippedError))))
                 .OrderBy(r => r.Item1.Name, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.Item1.Id),
         ]);
         var historyKind = kind == AlertNotificationKind.Resolved ? AlertHistoryKind.Resolved
             : reminder ? AlertHistoryKind.Reminder : AlertHistoryKind.Fired;
-        var nothingSent = skipped.Count == 0 && results.Count > 0 && results.All(r => r.Result.NothingSent);
+        var nothingSent = outcome == AlertDelivery.None && results.Count > 0;
         entries.Add(nothingSent
             ? Entry(rule, series.Group, now, historyKind, value, AlertDelivery.None, NothingSentDetail)
             : Entry(rule, series.Group, now, historyKind, value, outcome, error));

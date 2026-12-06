@@ -110,6 +110,23 @@ public static partial class AlertTemplate
         return string.Join('\n', output).Trim();
     }
 
+    /// <summary>
+    /// <see cref="Render(string, AlertMessage, Func{string, string, string}?)"/> in at most <paramref name="max"/>
+    /// characters: when too long, the values are cut (before <paramref name="escape"/>, shorter each time until it fits)
+    /// rather than the result, so an escape sequence or code span is never split.
+    /// </summary>
+    public static string Render(string template, AlertMessage message, Func<string, string, string> escape, int max)
+    {
+        var text = Render(template, message, escape);
+        for (var limit = max / 2; text.Length > max && limit > 0; limit /= 2)
+        {
+            text = Render(template, message, (name, value) => escape(name, Truncate(value, limit)));
+        }
+
+        // Only the template's own text is left (a template is far shorter than the receivers' limits).
+        return Truncate(text, max);
+    }
+
     /// <summary><paramref name="text"/> cut to at most <paramref name="max"/> characters, ending with … when cut.</summary>
     public static string Truncate(string text, int max)
     {

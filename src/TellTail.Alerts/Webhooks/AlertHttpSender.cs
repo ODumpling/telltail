@@ -133,9 +133,11 @@ public sealed partial class AlertHttpSender : IDisposable
             var message = $"HTTP {status}{(text.Length > 0 ? ": " + text : "")}";
             return (message, (status >= 500 && retryUnsure) || status == 429 || status == 408, refused.Contains(status));
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", retryUnsure, false);
+            // The handler's connect timeout (a TimeoutException, shorter than the attempt's) means nothing went out.
+            var unsent = ex.InnerException is TimeoutException && !timeout.IsCancellationRequested;
+            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", retryUnsure || unsent, false);
         }
         catch (HttpRequestException ex) when (OutboundConnection.Blocked(ex) is { } blocked)
         {
@@ -174,13 +176,20 @@ public sealed partial class AlertHttpSender : IDisposable
     /// <summary>The address policy for <c>Alerts:Webhook:*</c>.</summary>
     public static OutboundAddressPolicy Policy(WebhookOptions options) => new(options, "Alerts:Webhook", "webhooks");
 
+    /// <summary>
+    /// How long connecting (and the TLS handshake) may take: a little less than the attempt's
+    /// <paramref name="timeout"/>, so a connection that never opens is told apart from a request that got no answer.
+    /// </summary>
+    public static TimeSpan ConnectTimeout(TimeSpan timeout) =>
+        timeout <= TimeSpan.Zero ? timeout : timeout - TimeSpan.FromTicks(Math.Min(timeout.Ticks / 10, TimeSpan.TicksPerSecond));
+
     private static SocketsHttpHandler CreateHandler(OutboundAddressPolicy policy, TimeSpan timeout) => new()
     {
         AllowAutoRedirect = false,
         UseProxy = false,
         UseCookies = false,
         AutomaticDecompression = DecompressionMethods.None,
-        ConnectTimeout = timeout,
+        ConnectTimeout = ConnectTimeout(timeout),
         MaxResponseHeadersLength = 64,
         MaxResponseDrainSize = 0,
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),

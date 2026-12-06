@@ -5,8 +5,8 @@ public static class IssueNotifier
 {
     /// <summary>
     /// Whether <paramref name="message"/> opens an issue: a firing (not a reminder: one issue per firing) or a test.
-    /// Reminders and resolves aren't sent to issue channels; they count as delivered (<see cref="NothingToSend"/>), so the
-    /// rule's state moves on as for any channel.
+    /// Reminders and resolves aren't sent to issue channels: <see cref="NothingToSend"/>, so the rule's state moves on as
+    /// for any channel, while the history and the rule's last notified time go by its other channels.
     /// </summary>
     public static bool Opens(AlertMessage message) =>
         message.Kind == AlertNotificationKind.Test || (message.Kind == AlertNotificationKind.Firing && !message.Notification.Reminder);

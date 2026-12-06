@@ -7,6 +7,8 @@ using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Alerts.Issues;
 using TellTail.Alerts.Paging;
+using TellTail.Alerts.Webhooks;
+using TellTail.Core.Net;
 using TellTail.Data.Alerts;
 
 namespace TellTail.IntegrationTests;
@@ -111,6 +113,8 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
 
         // A plain http API URL only to a local or private address (the token goes with it); no "." or ".." repository.
         Assert.Equal(["url"], await Errors(new { name = "Pager", kind = "pagerduty", token = "t", url = "http://events.example.com/v2/enqueue" }));
+        Assert.Equal(["url"], await Errors(new { name = "Pager", kind = "pagerduty", token = "t", url = "http://100.64.0.1/v2/enqueue" }));
+        Assert.Equal(["url"], await Errors(new { name = "Pager", kind = "pagerduty", token = "t", url = "http://[2002:a00:1::1]/v2/enqueue" }));
         Assert.Equal(["project"], await Errors(new { name = "Issues", kind = "github", token = "t", project = "acme/.." }));
         Assert.Equal(["project"], await Errors(new { name = "Issues", kind = "github", token = "t", project = "acme/." }));
 
@@ -314,6 +318,98 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_reminder_an_issue_channel_takes_nothing_of_is_recorded_as_the_others_went()
+    {
+        // The webhook fails the reminder and GitHub has nothing to send: Failed, as for a rule with only the webhook.
+        var hook = await Channel(new { name = "Hook", kind = "webhook", url = _receiver.Url + "/hook" });
+        var issues = await Channel(GitHub());
+        var id = await Rule("select count(*) where @Level = 'Error'", "1m", hook, issues);
+        await Errors(null, 4);
+        await Runner.EvaluateAsync(id, T0, Ct);
+
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(d.Path == "/hook" ? HttpStatusCode.InternalServerError : null);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+
+        var history = await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct);
+        Assert.Equal(
+            [("reminder", "failed"), ("fired", "sent")],
+            history.EnumerateArray().Select(h => (h.GetProperty("kind").GetString(), h.GetProperty("delivery").GetString())));
+        Assert.StartsWith("Hook: HTTP 500", history[0].GetProperty("detail").GetString());
+
+        // Nothing went out: the rule still shows the firing as when it was last notified.
+        var state = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.Equal(T0, state.GetProperty("lastNotifiedAt").GetDateTimeOffset());
+
+        // Once the webhook takes it again, a reminder is sent (and shown).
+        _receiver.OnDelivery = null;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(4), Ct);
+        Assert.Equal(("reminder", "sent"), (await History(id))[0]);
+        state = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.Equal(T0.AddMinutes(4), state.GetProperty("lastNotifiedAt").GetDateTimeOffset());
+    }
+
+    [Fact]
+    public async Task A_reminder_to_issue_channels_alone_leaves_when_the_rule_was_last_notified()
+    {
+        var issues = await Channel(GitHub());
+        var id = await Rule("select count(*) where @Level = 'Error'", "1m", issues);
+        await Errors(null, 4);
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+
+        var state = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.Equal(T0, state.GetProperty("lastNotifiedAt").GetDateTimeOffset());
+
+        // Reminders are still scheduled from the channel's own last one: one per SuppressFor, not one per evaluation.
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2.5), Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(4), Ct);
+        Assert.Equal(["reminder", "reminder", "fired"], (await History(id)).Select(h => h.Kind));
+    }
+
+    [Fact]
+    public async Task An_issue_channel_retries_a_connection_that_never_opened()
+    {
+        // TLS that never completes: the connect timeout, a little shorter than the attempt's, says nothing was sent.
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:Webhook:Timeout"] = "00:00:00.500" });
+        using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var accepted = 0;
+        var open = new List<System.Net.Sockets.TcpClient>();
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                var connection = await listener.AcceptTcpClientAsync(Ct);
+                lock (open)
+                {
+                    open.Add(connection);
+                }
+
+                Interlocked.Increment(ref accepted);
+            }
+        }, Ct);
+
+        try
+        {
+            var client = server.CreateAuthenticatedClient();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var created = await client.PostAsJsonAsync(
+                "/api/alerts/channels", new { name = "Issues", kind = "github", url = $"https://127.0.0.1:{port}/api/v3", token = "t", project = "acme/app" }, Ct);
+            var channel = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            var result = await (await client.PostAsync($"/api/alerts/channels/{channel}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.False(result.GetProperty("delivered").GetBoolean());
+            Assert.Equal(3, Volatile.Read(ref accepted));
+        }
+        finally
+        {
+            lock (open)
+            {
+                open.ForEach(c => c.Dispose());
+            }
+        }
+    }
+
+    [Fact]
     public async Task A_new_Opsgenie_key_is_a_new_receiver()
     {
         var genie = await Channel(Opsgenie());
@@ -423,6 +519,59 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
         Assert.Equal("``a ` b``", GitHubIssueNotifier.Escape("rule.query", "a ` b"));
         Assert.Equal("``` ``a`` ```", GitHubIssueNotifier.Escape("rule.query", "``a``"));
         Assert.Equal("`a b`", GitHubIssueNotifier.Escape("rule.query", "a\nb"));
+    }
+
+    [Fact]
+    public void Plain_http_goes_only_to_the_servers_own_network()
+    {
+        foreach (var local in new[] { "127.0.0.1", "::1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "fd00::1", "fc00::1", "::ffff:10.0.0.1" })
+        {
+            Assert.True(OutboundAddressPolicy.IsLocalNetwork(IPAddress.Parse(local)), local);
+        }
+
+        // Not shared address space (carrier NAT), nor an IPv4 address inside a 6to4, NAT64 or IPv4-compatible address.
+        foreach (var remote in new[] { "100.64.0.1", "172.32.0.1", "8.8.8.8", "2002:a00:1::1", "64:ff9b::a00:1", "::a00:1", "2001:db8::1" })
+        {
+            Assert.False(OutboundAddressPolicy.IsLocalNetwork(IPAddress.Parse(remote)), remote);
+        }
+    }
+
+    [Fact]
+    public void A_body_too_long_is_cut_in_its_values_not_inside_an_escape()
+    {
+        var rule = new AlertRule
+        {
+            Id = 7,
+            Title = string.Concat(Enumerable.Repeat("[x]\\", 50)),
+            Query = string.Concat(Enumerable.Repeat("a`b ", 50)),
+            Operator = AlertOperator.GreaterThan,
+            Threshold = 3,
+            Window = TimeSpan.FromMinutes(1),
+        };
+        var message = AlertMessage.From(new AlertNotification(AlertNotificationKind.Firing, rule, 4, T0, T0), null);
+
+        // GitHub: the query stays a closed code span, the title's escapes whole (a cut value, then escaped).
+        var github = AlertTemplate.Render("{{rule.query}}\n{{rule.name}}", message, GitHubIssueNotifier.Escape, 100);
+        Assert.True(github.Length <= 100, github);
+        var lines = github.Split('\n');
+        Assert.Matches("^``[^`]+(`[^`]+)*…``$", lines[0]);
+        Assert.Matches(@"^(\\\[x\\\]\\\\)+(\\\[|\\\[x|\\\[x\\\]|\\\[x\\\]\\\\)?…$", lines[1]);
+
+        // Jira: no backslash left at the end to escape what follows.
+        var jira = AlertTemplate.Render("{{rule.name}}", message, JiraNotifier.Escape, 31);
+        Assert.True(jira.Length <= 31, jira);
+        Assert.Matches(@"^(\\\[x\\\]\\​)+(\\\[|\\\[x|\\\[x\\\]|\\\[x\\\]\\​)?…$", jira);
+
+        // Short enough: as it is.
+        Assert.Equal("`a`", AlertTemplate.Render("{{rule.query}}", AlertMessage.From(new AlertNotification(AlertNotificationKind.Firing, new AlertRule { Query = "a", Title = "t" }, 4, T0, T0), null), GitHubIssueNotifier.Escape, 100));
+    }
+
+    [Fact]
+    public void Connecting_may_take_a_little_less_than_the_attempt()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(9), AlertHttpSender.ConnectTimeout(TimeSpan.FromSeconds(10)));
+        Assert.Equal(TimeSpan.FromMilliseconds(450), AlertHttpSender.ConnectTimeout(TimeSpan.FromMilliseconds(500)));
+        Assert.Equal(Timeout.InfiniteTimeSpan, AlertHttpSender.ConnectTimeout(Timeout.InfiniteTimeSpan));
     }
 
     [Fact]

@@ -57,7 +57,7 @@ public sealed class GitHubIssueNotifier(AlertHttpSender http) : IAlertNotifier
         var body = new JsonObject
         {
             ["title"] = AlertTemplate.Truncate(title.Length > 0 ? title : m.Title, MaxTitleLength),
-            ["body"] = AlertTemplate.Truncate(AlertTemplate.Render(channel.BodyTemplate ?? AlertTemplate.DefaultBody, m, Escape), MaxBodyLength),
+            ["body"] = AlertTemplate.Render(channel.BodyTemplate ?? AlertTemplate.DefaultBody, m, Escape, MaxBodyLength),
         };
         if (IssueNotifier.Labels(channel.Labels) is { Length: > 0 } labels)
         {

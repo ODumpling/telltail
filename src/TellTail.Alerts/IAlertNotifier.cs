@@ -54,7 +54,7 @@ public sealed record AlertNotification(
 /// </param>
 /// <param name="NothingSent">
 /// Delivered without sending anything: the channel doesn't take this notification (an issue channel's reminder or
-/// resolve).
+/// resolve). Counts neither as sent nor as failed in the history.
 /// </param>
 public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Rejected = false, bool NothingSent = false)
 {

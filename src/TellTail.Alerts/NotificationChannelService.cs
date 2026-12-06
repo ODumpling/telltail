@@ -343,7 +343,7 @@ public sealed partial class NotificationChannelService(
         var uri = new Uri(url);
         return uri.Scheme == Uri.UriSchemeHttps
             || uri.IsLoopback
-            || (IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) && OutboundAddressPolicy.IsLoopbackOrPrivate(ip))
+            || (IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) && OutboundAddressPolicy.IsLocalNetwork(ip))
             ? null
             : "Use an https:// URL (http:// only to localhost or a private IP address): the token is sent with each request.";
     }
