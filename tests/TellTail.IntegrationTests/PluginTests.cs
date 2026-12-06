@@ -525,6 +525,84 @@ public sealed class PluginTests
         }
     }
 
+    [Fact]
+    public async Task Input_batches_larger_than_a_line_are_split_and_an_event_too_large_alone_is_dropped()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        var record = plugins.File("record.jsonl");
+        await using var factory = Factory(plugins, new() { ["Plugins:MaxLineBytes"] = "65536" });
+        var admin = factory.CreateAuthenticatedClient();
+
+        // 40 events of about 8 KB: far more than one 64 KiB line, well under MaxBatchEvents.
+        await CreateAsync(admin, new { name = "Bulky", pluginId = TestPlugin, settings = new { mode = "input", count = 40, padBytes = 8000, hugeEvent = true, recordPath = record } });
+
+        await WaitUntilAsync(() => Records(record).Any(r => r["sent"] is not null));
+        var sent = Records(record).Single(r => r["sent"] is not null);
+        Assert.Equal((40, 2), (sent["sent"]!.GetValue<int>(), sent["rejected"]!.GetValue<int>()));
+        await WaitUntilAsync(async () =>
+            (await admin.GetFromJsonAsync<EventPageDto>($"/api/events?limit=100&filter={Uri.EscapeDataString("@Resource.telltail.plugin.instance = 'Bulky'")}", Ct))!.Events.Count == 40);
+    }
+
+    [Fact]
+    public async Task Saving_an_instance_without_settings_keeps_them_and_checks_them_against_the_manifest()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        var record = plugins.File("record.jsonl");
+        await using var factory = Factory(plugins);
+        var admin = factory.CreateAuthenticatedClient();
+        var created = await CreateAsync(admin, new { name = "Keeper", pluginId = TestPlugin, settings = new { mode = "output", recordPath = record, count = 9, token = "kept-token" } });
+
+        // Left out, or null: every setting is kept (as a node without the plugin sends it).
+        foreach (var body in new object[] { new { name = "Keeper 2", enabled = false }, new { name = "Keeper 3", settings = (object?)null } })
+        {
+            var kept = await UpdateAsync(admin, created.Id, body);
+            Assert.Equal(("output", record, 9), (kept.Settings["mode"]!.GetValue<string>(), kept.Settings["recordPath"]!.GetValue<string>(), kept.Settings["count"]!.GetValue<int>()));
+            Assert.Equal(["token"], kept.SecretsSet);
+        }
+
+        // Saved settings that no longer suit the manifest (as after an upgrade) must be fixed first.
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var instance = await db.PluginInstances.SingleAsync(i => i.Id == created.Id, Ct);
+            instance.Settings = instance.Settings.Replace("\"output\"", "\"sideways\"", StringComparison.Ordinal);
+            await db.SaveChangesAsync(Ct);
+        }
+
+        var invalid = await admin.PutAsJsonAsync($"/api/plugins/instances/{created.Id}", new { name = "Keeper 4" }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.True((await invalid.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("settings.mode", out _));
+    }
+
+    [Fact]
+    public async Task Output_batches_a_plugin_finds_too_large_are_split_like_an_http_outputs_413()
+    {
+        using var plugins = PluginsFolder.Create("webhook");
+        await using var receiver = await WebhookReceiver.StartAsync();
+
+        // Takes one event per request, refuses more with 413.
+        receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(
+            d.Body.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length > 1 ? HttpStatusCode.RequestEntityTooLarge : null);
+        await using var factory = Factory(plugins);
+        var admin = factory.CreateAuthenticatedClient();
+        var instance = await CreateAsync(admin, new { name = "Small bites", pluginId = "webhook", settings = new { url = $"{receiver.Url}/events" } });
+        await WaitForStateAsync(admin, instance.Id, "running");
+        (await admin.PostAsJsonAsync("/api/forwarding/outputs", new { name = "Small bites", kind = "plugin", pluginInstanceId = instance.Id }, Ct)).EnsureSuccessStatusCode();
+
+        await IngestAsync(factory, [.. Enumerable.Range(1, 4).Select(n => (object)new { message = $"bite {n}", level = "Error" })]);
+
+        static IEnumerable<string> Taken(WebhookReceiver receiver) => receiver.Deliveries
+            .Select(d => d.Body.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            .Where(lines => lines.Length == 1)
+            .Select(lines => JsonDocument.Parse(lines[0]).RootElement.GetProperty("@m").GetString()!);
+        await WaitUntilAsync(() => Taken(receiver).Distinct().Count() == 4);
+        Assert.Equal(["bite 1", "bite 2", "bite 3", "bite 4"], Taken(receiver).Distinct().Order());
+        Assert.Contains(receiver.Deliveries, d => d.Body.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length > 1);
+        var status = (await admin.GetFromJsonAsync<ForwardingEndpoints.ForwardingDto>("/api/forwarding/outputs", Ct))!.Outputs.Single().Status!;
+        Assert.Equal(0L, status.Dropped);
+        Assert.Contains("sending fewer events per request", status.LastError, StringComparison.Ordinal);
+    }
+
     private static string Manifest(string id, string command = "dotnet") =>
         $$"""{ "id": "{{id}}", "name": "{{id}}", "version": "1", "protocol": 1, "capabilities": ["output"], "command": "{{command}}", "args": ["TellTail.Plugins.TestPlugin.dll"] }""";
 

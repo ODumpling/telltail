@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -7,7 +8,11 @@ namespace TellTail.Plugins;
 /// <summary>The instance a plugin process runs for, and its way to talk back to the server.</summary>
 public sealed class PluginContext
 {
+    /// <summary>Room left in a line for the <c>events</c> request around the events (its other members, brackets, newline).</summary>
+    private const int EnvelopeBytes = 256;
+
     private readonly PluginConnection _connection;
+    private readonly SemaphoreSlim _sending;
 
     internal PluginContext(PluginConnection connection, JsonElement initialize)
     {
@@ -19,6 +24,9 @@ public sealed class PluginContext
             : [];
         Settings = new PluginSettings(initialize.TryGetProperty("settings", out var settings) ? settings.Clone() : default);
         MaxBatchEvents = initialize.TryGetProperty("maxBatchEvents", out var max) && max.TryInt32(out var m) && m > 0 ? m : 1000;
+        MaxLineBytes = initialize.TryGetProperty("maxLineBytes", out var line) && line.TryInt32(out var l) && l >= 4096 ? l : 1024 * 1024;
+        MaxConcurrentRequests = initialize.TryGetProperty("maxConcurrentRequests", out var concurrent) && concurrent.TryInt32(out var c) && c > 0 ? c : 4;
+        _sending = new SemaphoreSlim(MaxConcurrentRequests, MaxConcurrentRequests);
     }
 
     public int InstanceId { get; }
@@ -34,36 +42,65 @@ public sealed class PluginContext
     public int MaxBatchEvents { get; }
 
     /// <summary>
-    /// Sends events (CLEF objects, see <see cref="PluginEvents"/>) to the server and waits until they are queued for
-    /// storage: while the server's ingest queue is full, this waits (back-pressure).
+    /// Longest line the server reads (<c>Plugins:MaxLineBytes</c>); <see cref="SendEventsAsync"/> keeps each message within
+    /// it, and drops (as rejected) an event that alone doesn't fit.
     /// </summary>
+    public int MaxLineBytes { get; }
+
+    /// <summary>Most <c>events</c> requests the server stores at once; <see cref="SendEventsAsync"/> never has more outstanding.</summary>
+    public int MaxConcurrentRequests { get; }
+
+    /// <summary>
+    /// How long one <c>events</c> message may take to be sent and answered (the server waits while its ingest queue is
+    /// full) before <see cref="SendEventsAsync"/> throws <see cref="TimeoutException"/>; 5 minutes by default.
+    /// </summary>
+    public TimeSpan EventsTimeout { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// Sends events (CLEF objects, see <see cref="PluginEvents"/>) to the server and waits until they are queued for
+    /// storage: while the server's ingest queue is full, this waits (back-pressure). The events go in messages of at most
+    /// <see cref="MaxBatchEvents"/> events and <see cref="MaxLineBytes"/> bytes; an event that alone is larger is dropped,
+    /// counted as rejected and logged.
+    /// </summary>
+    /// <exception cref="PluginRpcException">The server answered with an error: the events of that message may not be stored.</exception>
+    /// <exception cref="TimeoutException">A message wasn't answered within <see cref="EventsTimeout"/>: its events may or may not be stored.</exception>
+    /// <exception cref="PluginConnectionClosedException">The server closed the connection (it is stopping the plugin).</exception>
     public async Task<PluginEventsResult> SendEventsAsync(IReadOnlyList<JsonObject> events, CancellationToken cancellationToken)
     {
         int accepted = 0, rejected = 0;
-        for (var i = 0; i < events.Count; i += MaxBatchEvents)
+        var batch = new List<byte[]>();
+        var batchBytes = 0;
+        var room = MaxLineBytes - EnvelopeBytes;
+        foreach (var e in events)
         {
-            var batch = events.Skip(i).Take(MaxBatchEvents).ToList();
-            var result = await _connection.RequestAsync(
-                PluginProtocol.Events,
-                writer =>
-                {
-                    writer.WriteStartObject();
-                    writer.WriteStartArray("events");
-                    foreach (var e in batch)
-                    {
-                        e.WriteTo(writer);
-                    }
+            var bytes = Serialize(e);
+            if (bytes.Length > room)
+            {
+                rejected++;
+                Log(PluginLogLevel.Warning, $"An event of {bytes.Length} bytes was dropped: a message to the server is at most {MaxLineBytes} bytes (Plugins:MaxLineBytes).");
+                continue;
+            }
 
-                    writer.WriteEndArray();
-                    writer.WriteEndObject();
-                },
-                Timeout.InfiniteTimeSpan,
-                cancellationToken);
-            accepted += result.TryMember("accepted", out var a) && a.TryInt32(out var na) ? na : 0;
-            rejected += result.TryMember("rejected", out var r) && r.TryInt32(out var nr) ? nr : 0;
+            if (batch.Count == MaxBatchEvents || batchBytes + bytes.Length + 1 > room)
+            {
+                (accepted, rejected) = Add((accepted, rejected), await SendAsync(batch, cancellationToken));
+                batch = [];
+                batchBytes = 0;
+            }
+
+            batch.Add(bytes);
+            batchBytes += bytes.Length + 1;
+        }
+
+        if (batch.Count > 0)
+        {
+            (accepted, rejected) = Add((accepted, rejected), await SendAsync(batch, cancellationToken));
         }
 
         return new PluginEventsResult(accepted, rejected);
+
+        static (int, int) Add((int Accepted, int Rejected) total, (int Accepted, int Rejected) more) =>
+            (total.Accepted + more.Accepted, total.Rejected + more.Rejected);
     }
 
     /// <summary>Writes a line to the server's log (prefixed with the instance); never blocks for long, never throws.</summary>
@@ -79,6 +116,71 @@ public sealed class PluginContext
         catch (Exception ex) when (ex is PluginConnectionClosedException or ObjectDisposedException)
         {
         }
+    }
+
+    private static byte[] Serialize(JsonObject e)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            e.WriteTo(writer);
+        }
+
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    /// <summary>One <c>events</c> message; one the server finds too large anyway is sent again in halves.</summary>
+    private async Task<(int Accepted, int Rejected)> SendAsync(List<byte[]> batch, CancellationToken cancellationToken)
+    {
+        JsonElement result;
+        PluginRpcException? tooLarge = null;
+        await _sending.WaitAsync(cancellationToken);
+        try
+        {
+            result = await _connection.RequestAsync(
+                PluginProtocol.Events,
+                writer =>
+                {
+                    writer.WriteStartObject();
+                    writer.WriteStartArray("events");
+                    foreach (var e in batch)
+                    {
+                        writer.WriteRawValue(e, skipInputValidation: true);
+                    }
+
+                    writer.WriteEndArray();
+                    writer.WriteEndObject();
+                },
+                EventsTimeout,
+                cancellationToken);
+        }
+        catch (PluginRpcException ex) when (ex.TooLarge)
+        {
+            tooLarge = ex;
+            result = default;
+        }
+        finally
+        {
+            _sending.Release();
+        }
+
+        if (tooLarge is not null)
+        {
+            if (batch.Count == 1)
+            {
+                Log(PluginLogLevel.Warning, $"An event was dropped: {tooLarge.Message}");
+                return (0, 1);
+            }
+
+            var half = batch.Count / 2;
+            var first = await SendAsync(batch[..half], cancellationToken);
+            var second = await SendAsync(batch[half..], cancellationToken);
+            return (first.Accepted + second.Accepted, first.Rejected + second.Rejected);
+        }
+
+        return (
+            result.TryMember("accepted", out var a) && a.TryInt32(out var na) ? na : 0,
+            result.TryMember("rejected", out var r) && r.TryInt32(out var nr) ? nr : 0);
     }
 }
 

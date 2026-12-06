@@ -17,7 +17,11 @@ public sealed class PluginOptions
     /// <summary>How long a starting plugin may take to answer <c>initialize</c>.</summary>
     public TimeSpan StartTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
-    /// <summary>How long a plugin may take to take (read) and answer an <c>events</c> or <c>notify</c> request; one it hasn't read by then gets it killed and restarted.</summary>
+    /// <summary>
+    /// How long a plugin may take to take (read) and answer an <c>events</c> or <c>notify</c> request, from when the server
+    /// starts writing it (waiting for earlier writes is limited separately, by the same time); one it hasn't read by then
+    /// gets it killed and restarted.
+    /// </summary>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>How long a stopping plugin may take to exit after <c>shutdown</c> before it and the processes it started are killed.</summary>

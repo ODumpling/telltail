@@ -17,6 +17,8 @@
       "options": ["input", "output", "notifier", "crash-on-start", "crash-after", "garbage", "huge-line", "hang", "hang-start", "env", "no-read", "close-stdout", "spawn-child", "reject"]
     },
     { "name": "count", "label": "Events to send", "type": "number", "default": 3 },
+    { "name": "padBytes", "label": "Padding per input event", "type": "number", "default": 0 },
+    { "name": "hugeEvent", "label": "Send an event larger than a line", "type": "boolean", "default": false },
     { "name": "failTimes", "label": "Requests to fail first", "type": "number", "default": 0 },
     { "name": "delayMs", "label": "Delay (ms)", "type": "number", "default": 200 },
     { "name": "recordPath", "label": "Record to", "type": "string", "help": "File the plugin appends what it receives to." },

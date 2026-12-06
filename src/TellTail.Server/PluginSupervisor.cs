@@ -190,8 +190,9 @@ public sealed partial class PluginSupervisor : BackgroundService
 
     /// <summary>
     /// Sends a forwarding batch to an output instance (CLEF objects in an <c>events</c> request); fails (to be retried)
-    /// when the instance isn't running here, errs or doesn't answer in time; <see cref="SendOutcome.Rejected"/> (dropped by
-    /// forwarding) when the plugin errs with <c>retry: false</c>.
+    /// when the instance isn't running here, errs or doesn't answer in time; <see cref="SendOutcome.TooLarge"/> (the batch
+    /// split in half) when the plugin errs with <c>tooLarge: true</c>; <see cref="SendOutcome.Rejected"/> (dropped by
+    /// forwarding) when it errs with <c>retry: false</c>.
     /// </summary>
     public async Task<SendResult> SendEventsAsync(int instanceId, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
     {
@@ -201,7 +202,7 @@ public sealed partial class PluginSupervisor : BackgroundService
         }
 
         var clef = ForwardingEncoding.ToClef(events);
-        var (failure, retry) = await RequestAsync(
+        var (failure, retry, tooLarge) = await RequestAsync(
             process,
             PluginProtocol.Events,
             writer =>
@@ -219,18 +220,19 @@ public sealed partial class PluginSupervisor : BackgroundService
             cancellationToken);
         return failure is null
             ? new SendResult(SendOutcome.Sent)
-            : new SendResult(retry ? SendOutcome.Failed : SendOutcome.Rejected, failure);
+            : new SendResult(tooLarge ? SendOutcome.TooLarge : retry ? SendOutcome.Failed : SendOutcome.Rejected, failure);
     }
 
     /// <summary>Sends a <c>notify</c> request to a notifier instance: the error (null when delivered) and whether to retry.</summary>
-    public Task<(string? Error, bool Retry)> NotifyAsync(int instanceId, Action<Utf8JsonWriter> writeParameters, CancellationToken cancellationToken)
+    public async Task<(string? Error, bool Retry)> NotifyAsync(int instanceId, Action<Utf8JsonWriter> writeParameters, CancellationToken cancellationToken)
     {
         if (Running(instanceId, PluginProtocol.NotifierCapability, out var error) is not { } process)
         {
-            return Task.FromResult<(string?, bool)>((error, true));
+            return (error, true);
         }
 
-        return RequestAsync(process, PluginProtocol.Notify, writeParameters, cancellationToken);
+        var (failure, retry, _) = await RequestAsync(process, PluginProtocol.Notify, writeParameters, cancellationToken);
+        return (failure, retry);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -410,28 +412,29 @@ public sealed partial class PluginSupervisor : BackgroundService
         return runner.Running(capability, out error);
     }
 
-    private async Task<(string? Error, bool Retry)> RequestAsync(
+    /// <summary>A request to a running process: the error (null when it succeeded), whether to retry, and whether it was too large.</summary>
+    private async Task<(string? Error, bool Retry, bool TooLarge)> RequestAsync(
         PluginProcess process, string method, Action<Utf8JsonWriter> writeParameters, CancellationToken cancellationToken)
     {
         try
         {
             await process.RequestAsync(method, writeParameters, cancellationToken);
-            return (null, false);
+            return (null, false, false);
         }
         catch (PluginRpcException ex)
         {
-            return (Short(ex.Message), ex.Retry);
+            return (Short(ex.Message), ex.Retry, ex.TooLarge);
         }
         catch (TimeoutException)
         {
             var seconds = _options.RequestTimeout.TotalSeconds.ToString(CultureInfo.InvariantCulture);
             return (process.Broken
                 ? $"The plugin didn't take the request within {seconds} s (it isn't reading its input); it is restarted."
-                : $"The plugin didn't answer within {seconds} s.", true);
+                : $"The plugin didn't answer within {seconds} s.", true, false);
         }
         catch (PluginConnectionClosedException)
         {
-            return ("The plugin exited before answering.", true);
+            return ("The plugin exited before answering.", true, false);
         }
     }
 
@@ -1137,6 +1140,25 @@ public static class PluginInstanceSettings
         }
 
         return errors.Count > 0 ? null : result;
+    }
+
+    /// <summary>
+    /// The saved values of the settings <paramref name="manifest"/> declares, as input to <see cref="Validate"/> (to check
+    /// that saved settings still suit it).
+    /// </summary>
+    public static JsonElement AsInput(PluginManifest manifest, JsonObject saved)
+    {
+        var values = new JsonObject();
+        foreach (var field in manifest.Settings)
+        {
+            if (saved[field.Name] is { } value)
+            {
+                values[field.Name] = value.DeepClone();
+            }
+        }
+
+        using var document = JsonDocument.Parse(values.ToJsonString());
+        return document.RootElement.Clone();
     }
 
     /// <summary>The settings a process starts with: the saved values of the manifest's settings, defaults for the rest.</summary>

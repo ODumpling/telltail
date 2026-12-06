@@ -13,8 +13,9 @@ if (args is ["sleep", var childPidPath])
     return 0;
 }
 
-// As PluginRunner.RunAsync(create) does, with standard input that "no-read" can stop reading.
-var stdout = Console.OpenStandardOutput();
+// As PluginRunner.RunAsync(create) does, with standard input that "no-read" can stop reading and standard output that
+// "close-stdout" can close.
+var stdout = StandardOutput.Open();
 Console.SetOut(Console.Error);
 var stdin = new PausableStream(Console.OpenStandardInput());
 return await PluginRunner.RunAsync(stdin, stdout, context => new TestPlugin(context, stdin));
@@ -73,9 +74,9 @@ internal sealed class TestPlugin : IInputPlugin, IOutputPlugin, INotifierPlugin
                 stdin.Pause();
                 break;
             case "close-stdout":
-                // Its output ends before it exits (and before initialize is answered).
+                // Its output ends (before initialize is answered), then it exits.
                 StandardOutput.Close();
-                _ = Task.Delay(300).ContinueWith(_ => Environment.Exit(5), TaskScheduler.Default);
+                Environment.Exit(5);
                 break;
             case "spawn-child":
                 // Starts a child that outlives it, then exits.
@@ -99,11 +100,17 @@ internal sealed class TestPlugin : IInputPlugin, IOutputPlugin, INotifierPlugin
         }
 
         var count = (int)(context.Settings.GetNumber("count") ?? 3);
+        var padding = new string('p', (int)(context.Settings.GetNumber("padBytes") ?? 0));
         var events = Enumerable.Range(1, count).Select(n => PluginEvents.Create(
             "Test event {N} from {Instance}",
             level: n == 1 ? "Warning" : null,
-            properties: [new("N", n), new("Instance", context.InstanceName), new("Secretish", "password=hunter2")])).ToList();
+            properties: [new("N", n), new("Instance", context.InstanceName), new("Secretish", "password=hunter2"), new("Padding", padding)])).ToList();
         events.Add(new JsonObject { ["not"] = "an event" });
+        if (context.Settings.GetBoolean("hugeEvent") == true)
+        {
+            // Larger than a line the server reads, alone: dropped by the SDK, counted as rejected.
+            events.Add(PluginEvents.Create("Huge", properties: [new("Padding", new string('h', context.MaxLineBytes))]));
+        }
         var result = await context.SendEventsAsync(events, cancellationToken);
         Record(new JsonObject { ["sent"] = result.Accepted, ["rejected"] = result.Rejected });
         await Task.Delay(Timeout.Infinite, cancellationToken);
@@ -222,11 +229,21 @@ internal sealed class PausableStream(Stream inner) : Stream
     }
 }
 
-/// <summary>Closes the process's standard output for real (disposing the console stream leaves the handle open).</summary>
+/// <summary>
+/// The process's standard output, and closing it for real: on Linux and macOS <see cref="Console.OpenStandardOutput()"/>
+/// wraps a duplicate of descriptor 1 (so both must be closed for the pipe to end), on Windows the handle itself (which
+/// disposing the stream leaves open).
+/// </summary>
 internal static class StandardOutput
 {
+    private static Stream? _stream;
+
+    /// <summary>The stream the plugin writes its messages to.</summary>
+    public static Stream Open() => _stream = Console.OpenStandardOutput();
+
     public static void Close()
     {
+        _stream?.Dispose();
         if (OperatingSystem.IsWindows())
         {
             CloseHandle(GetStdHandle(-11));

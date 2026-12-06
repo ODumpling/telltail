@@ -36,8 +36,9 @@ internal sealed record PluginStart(
 internal sealed class PluginProcess : IAsyncDisposable
 {
     /// <summary>
-    /// Input <c>events</c> requests being stored at once; while that many are, the server stops reading the plugin's
-    /// output until one is answered, so a plugin that doesn't wait for answers blocks on writing (back-pressure).
+    /// Input <c>events</c> requests being stored at once; while that many are, as many more wait (answers to the server's
+    /// own requests are still read), and beyond those the server stops reading the plugin's output until one is answered,
+    /// so a plugin that doesn't wait for answers blocks on writing (back-pressure). Sent in <c>initialize</c>.
     /// </summary>
     internal const int MaxConcurrentRequests = 4;
 
@@ -128,6 +129,12 @@ internal sealed class PluginProcess : IAsyncDisposable
             info.ArgumentList.Add(arg);
         }
 
+        if (!File.Exists(start.Plugin.CommandPath))
+        {
+            // Removed since it was found (checked here too: through setsid, a missing program would look like a crash).
+            throw new PluginStartException($"Couldn't start {Path.GetFileName(start.Plugin.CommandPath)}: it doesn't exist (any more).");
+        }
+
         var ownSession = PluginProcessTree.Prepare(info, start.Plugin.CommandPath);
         ScrubEnvironment(info.Environment);
         info.Environment[PluginProtocol.InstanceEnvironmentVariable] = start.InstanceId.ToString(CultureInfo.InvariantCulture);
@@ -155,11 +162,15 @@ internal sealed class PluginProcess : IAsyncDisposable
                 ["capabilities"] = new JsonArray([.. start.Capabilities.Select(c => (JsonNode)c)]),
                 ["settings"] = start.Settings.DeepClone(),
                 ["maxBatchEvents"] = start.Options.MaxBatchEvents,
+                ["maxLineBytes"] = start.Options.MaxLineBytes,
+                ["maxConcurrentRequests"] = MaxConcurrentRequests,
             };
             var initialize = plugin._connection.RequestAsync(PluginProtocol.Initialize, parameters, start.Options.StartTimeout, cancellationToken);
             await Task.WhenAny(initialize, plugin.Exited);
             if (!initialize.IsCompleted)
             {
+                // It fails once the connection is disposed (below): observed, so its failure isn't unobserved.
+                _ = initialize.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 throw new PluginStartException($"{plugin.ExitDescription} while starting.");
             }
 
@@ -195,8 +206,9 @@ internal sealed class PluginProcess : IAsyncDisposable
     }
 
     /// <summary>
-    /// Sends a request, all of it (writing included) within <see cref="PluginOptions.RequestTimeout"/>; failures are thrown
-    /// as <see cref="PluginRpcException"/>, <see cref="TimeoutException"/> (then <see cref="Broken"/> says whether the
+    /// Sends a request: waiting for earlier writes to the plugin, and then writing it and the answer, each within
+    /// <see cref="PluginOptions.RequestTimeout"/>; failures are thrown as
+    /// <see cref="PluginRpcException"/>, <see cref="TimeoutException"/> (then <see cref="Broken"/> says whether the
     /// plugin wasn't reading) or <see cref="PluginConnectionClosedException"/>.
     /// </summary>
     public Task<JsonElement> RequestAsync(string method, Action<Utf8JsonWriter> writeParameters, CancellationToken cancellationToken) =>

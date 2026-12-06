@@ -13,6 +13,11 @@ namespace TellTail.Server;
 /// of its own (through <c>setsid</c>, when installed), and killing kills every process of that session. Elsewhere (or
 /// when neither works) only the process tree of a running plugin is killed.
 /// </summary>
+/// <remarks>
+/// When the server itself is killed outright (no chance to stop), the job object closes with it on Windows and its
+/// processes die; on Linux nothing tells the plugin (no parent-death signal is set), but its standard input reaches end of
+/// file, which ends an SDK plugin (and should end any plugin). Children a plugin started and left running are orphaned.
+/// </remarks>
 internal sealed class PluginProcessTree : IDisposable
 {
     private static readonly string? Setsid = OperatingSystem.IsLinux()
@@ -45,6 +50,11 @@ internal sealed class PluginProcessTree : IDisposable
     }
 
     /// <summary>Tracks a started process: on Windows assigns it to a new job; <paramref name="ownSession"/> from <see cref="Prepare"/>.</summary>
+    /// <remarks>
+    /// Windows: the process runs before it is assigned (<see cref="Process.Start()"/> doesn't start it suspended), so a
+    /// child it starts in that first moment isn't in the job and isn't killed with it. Plugins start children (if at all)
+    /// after <c>initialize</c>, well after this.
+    /// </remarks>
     public static PluginProcessTree Track(Process process, bool ownSession)
     {
         if (OperatingSystem.IsWindows())

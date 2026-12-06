@@ -15,7 +15,8 @@ namespace TellTail.Plugins.Webhook;
 /// (<c>sha256=</c> + hex HMAC-SHA256 of <c>{timestamp}.{body}</c>). Events (output): newline-delimited CLEF, signed the
 /// same way, with <c>X-TellTail-Event: events</c>. No redirects are followed. Network errors, timeouts, 408, 429 and 5xx
 /// are retried by the server; other statuses fail notifications for good, while forwarded events are always retried (as
-/// forwarding retries HTTP outputs: an output answering <c>retry: false</c> would have its batch dropped).
+/// forwarding retries HTTP outputs: an output answering <c>retry: false</c> would have its batch dropped), except that a
+/// 413 answers <c>tooLarge</c>, so forwarding splits the batch as it does for an HTTP output.
 /// </summary>
 /// <remarks>
 /// Unlike the built-in channel this plugin doesn't restrict which addresses it connects to: plugins run as trusted code on
@@ -134,6 +135,12 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
             if (status is >= 300 and < 400)
             {
                 throw new PluginRpcException(PluginErrorCodes.Failed, $"HTTP {status}: redirects are not followed; use the final URL.", retry: alwaysRetry);
+            }
+
+            if (response.StatusCode == HttpStatusCode.RequestEntityTooLarge && alwaysRetry)
+            {
+                // Forwarded events: the server sends fewer per request (an event too large alone is dropped).
+                throw new PluginRpcException(PluginErrorCodes.Failed, $"HTTP {status}", retry: true, tooLarge: true);
             }
 
             var retry = alwaysRetry || status >= 500 || response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout;

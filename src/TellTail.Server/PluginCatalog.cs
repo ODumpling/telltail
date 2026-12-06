@@ -167,7 +167,7 @@ public sealed partial class PluginCatalog
                 return null;
             }
 
-            if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(file) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) == 0)
+            if (!IsExecutable(file))
             {
                 error = $"command: {command} isn't executable (chmod +x it).";
                 return null;
@@ -201,6 +201,15 @@ public sealed partial class PluginCatalog
         return false;
     }
 
+    /// <summary>Whether a file can be run: on Linux and macOS it needs an execute bit; on Windows any file can.</summary>
+    private static bool IsExecutable(string file) =>
+        OperatingSystem.IsWindows()
+        || (File.GetUnixFileMode(file) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+
+    /// <summary>
+    /// The first executable file of that name in a folder on <c>PATH</c>. Relative entries (an empty one, <c>.</c>) are
+    /// skipped: they would resolve against the server's working directory.
+    /// </summary>
     private static string? FindOnPath(string name)
     {
         var extensions = OperatingSystem.IsWindows() && System.IO.Path.GetExtension(name).Length == 0
@@ -208,12 +217,18 @@ public sealed partial class PluginCatalog
             : [""];
         foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(System.IO.Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
+            var folder = directory.Trim('"');
+            if (!System.IO.Path.IsPathFullyQualified(folder))
+            {
+                continue;
+            }
+
             foreach (var extension in extensions)
             {
                 try
                 {
-                    var candidate = System.IO.Path.Combine(directory.Trim('"'), name + extension);
-                    if (File.Exists(candidate))
+                    var candidate = System.IO.Path.Combine(folder, name + extension);
+                    if (File.Exists(candidate) && IsExecutable(candidate))
                     {
                         return candidate;
                     }

@@ -52,7 +52,7 @@ A manifest that isn't valid is listed with its error under **Settings › Plugin
 
 Each message is one JSON object on one line, UTF-8, ending with `\n` (a `\r` before it is ignored). Both sides send **requests** (with an `id`; the other side answers with a response carrying the same `id`), and **notifications** (no `id`, no answer). Requests can overlap: answer each when it is done, in any order. Write only protocol messages to standard output; standard error is for anything else and goes to the server's log.
 
-Lines from the plugin may be at most `Plugins:MaxLineBytes` (1 MiB by default); a longer one is skipped, and so is a line that isn't a JSON object or a message that can't be handled (such as a response whose members have the wrong types). Lines from the server are as long as the events they carry (a forwarding batch is at most `Forwarding:MaxBatchBytes`). Keep reading standard input while you work: a request the server can't finish writing within `Plugins:RequestTimeout` fails, and the server kills and restarts the plugin (a pipe holds only a few KiB).
+Lines from the plugin may be at most `Plugins:MaxLineBytes` bytes (1 MiB by default, sent as `maxLineBytes` in `initialize`); a longer one is skipped and logged. A request that is too long is still answered, with an error whose `data.retry` is `false` and `data.tooLarge` is `true`, when its `id` and `method` are within that many bytes from the start of the line (write them first); a response that is too long fails the server's request. A line that isn't a JSON object, or a message that can't be handled (such as a response whose members have the wrong types), is skipped too. Lines from the server are as long as the events they carry (a forwarding batch is at most `Forwarding:MaxBatchBytes`). Keep reading standard input while you work: a request the server can't finish writing within `Plugins:RequestTimeout` (counted from when its write starts) fails, and the server kills and restarts the plugin (a pipe holds only a few KiB).
 
 ### Lifecycle
 
@@ -64,12 +64,14 @@ Lines from the plugin may be at most `Plugins:MaxLineBytes` (1 MiB by default); 
 ### `initialize` (server → plugin)
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"instanceId":7,"instanceName":"Orders archive","plugin":"file-output","capabilities":["output"],"settings":{"path":"orders.clef","format":"clef"},"maxBatchEvents":1000}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"instanceId":7,"instanceName":"Orders archive","plugin":"file-output","capabilities":["output"],"settings":{"path":"orders.clef","format":"clef"},"maxBatchEvents":1000,"maxLineBytes":1048576,"maxConcurrentRequests":4}}
 ```
 
 - `capabilities`: what this process should do, the manifest's capabilities minus `input` on a node that isn't the leader. Start an input only when it is listed.
 - `settings`: the instance's values, secrets included, with defaults filled in. Settings it doesn't set and that have no default are missing.
 - `maxBatchEvents`: the most events an input may send in one `events` message.
+- `maxLineBytes`: the longest line the server reads (`Plugins:MaxLineBytes`). An input must keep each `events` message within it, newline excluded: split by size as well as by count, and drop (or shorten) an event that doesn't fit alone.
+- `maxConcurrentRequests`: how many `events` requests of an input the server stores at once (see below).
 
 Answer with any object; a `version` in it is shown in the instance's status:
 
@@ -87,7 +89,7 @@ A batch of forwarded events, as CLEF objects (`@t`, `@mt`, `@m`, `@l`, `@x`, `@i
 {"jsonrpc":"2.0","id":12,"method":"events","params":{"events":[{"@t":"2026-12-06T10:15:00.123Z","@mt":"Order {OrderId} paid","@l":"Information","OrderId":42,"Service":"shop"}]}}
 ```
 
-Answer once the batch is delivered (any `result`). Answering with an error, not answering within `Plugins:RequestTimeout` or exiting fails the batch, and forwarding sends it again later (with back-off), so events can arrive more than once. An error with `data.retry` `false` means the batch can never be delivered: forwarding drops it (counted as `rejected`) and goes on with the next, so use it only for that, never for an outage. Batches for one instance can overlap when several forwarding outputs use it.
+Answer once the batch is delivered (any `result`). Answering with an error, not answering within `Plugins:RequestTimeout` or exiting fails the batch, and forwarding sends it again later (with back-off), so events can arrive more than once. An error with `data.tooLarge` `true` says the batch is too large for the destination (an HTTP 413): forwarding sends fewer events per batch, halving until it fits, and drops an event that is too large alone (counted as `rejected`). An error with `data.retry` `false` means the batch can never be delivered: forwarding drops it (counted as `rejected`) and goes on with the next, so use it only for that, never for an outage. Batches for one instance can overlap when several forwarding outputs use it.
 
 ### `notify` (server → notifier)
 
@@ -106,7 +108,7 @@ Answer once delivered. An error with `data.retry` `false` fails the notification
 
 ### `events` (input → server)
 
-An input sends what it produced as CLEF objects, at most `maxBatchEvents` per message, as a request:
+An input sends what it produced as CLEF objects, at most `maxBatchEvents` per message and at most `maxLineBytes` bytes per line, as a request:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"events","params":{"events":[{"@t":"2026-12-06T10:15:00Z","@mt":"Queue {Queue} is {Depth} deep","@l":"Warning","Queue":"orders","Depth":5200}]}}
@@ -120,7 +122,7 @@ The server answers once they are queued for storage, and waits while its ingest 
 
 `rejected` counts objects that aren't valid CLEF events, listed in `errors` as `{ index, error }` (the first 100). The events are read like [CLEF ingest](/ingest/http), get the resource attributes `telltail.plugin` and `telltail.plugin.instance`, and go through the global ingest filters and default redaction rules; `accepted` counts those read, before filters drop any. An error answer means the events may not have been stored (one sent while the plugin is being stopped may still be): sending them again can store them twice.
 
-At most 4 `events` requests of one instance are stored at once; while 4 are, the server stops reading the plugin's output until one is answered, so a plugin that sends without waiting for answers blocks on writing.
+At most `maxConcurrentRequests` (4) `events` requests of one instance are stored at once, and as many more wait their turn while the server goes on reading (so the plugin's answers to the server's own `events` and `notify` requests still arrive). Beyond that the server stops reading the plugin's output until one is answered, so a plugin that sends without waiting for answers blocks on writing, and its answers to the server wait too: requests to an output or notifier of the same instance can then time out. Keep at most `maxConcurrentRequests` `events` requests outstanding.
 
 `events` can also be sent as a notification (no `id`, no answer, no back-pressure); if more than 4 are being stored at once, the rest are dropped and logged.
 
@@ -159,7 +161,7 @@ An error answer:
 | `-32603` | Internal error |
 | `-32000` | The operation failed |
 
-Any `error` other than `null` fails the request: an object's `code`, `message` and `data.retry` are used when they have the right types, and a string is taken as the message. `data.retry` (default `true`) says whether trying again may succeed. For outputs, `false` drops the batch (see above). The message is shown as the instance's last error (or the forwarding output's or channel's), so make it useful and keep secrets out of it.
+Any `error` other than `null` fails the request: an object's `code`, `message`, `data.retry` and `data.tooLarge` are used when they have the right types, and a string is taken as the message. `data.retry` (default `true`) says whether trying again may succeed. For outputs, `false` drops the batch, and `data.tooLarge` `true` (default `false`) has it split (see above). The message is shown as the instance's last error (or the forwarding output's or channel's), so make it useful and keep secrets out of it.
 
 ## Example in Python
 
@@ -169,34 +171,55 @@ The output plugin from the manifest above:
 #!/usr/bin/env python3
 import json
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+write_lock = threading.Lock()  # one message at a time on standard output
+file_lock = threading.Lock()
+settings = {}
 
 def send(message):
-    sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(message, separators=(",", ":")) + "\n"
+    with write_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
-settings = {}
+def answer(id, result=None, error=None, retry=True):
+    if error is None:
+        send({"jsonrpc": "2.0", "id": id, "result": result or {}})
+    else:
+        send({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": error, "data": {"retry": retry}}})
+
+def write_events(id, events):
+    try:
+        with file_lock, open(settings["path"], "a", encoding="utf-8") as f:
+            for event in events:
+                f.write(json.dumps(event) + "\n")
+        answer(id)
+    except OSError as e:
+        answer(id, error=str(e))
+
+# Requests can overlap: each is handled on a worker, so reading never stops.
+workers = ThreadPoolExecutor(max_workers=4)
 for line in sys.stdin:
+    if not line.strip():
+        continue
     message = json.loads(line)
     method, id = message.get("method"), message.get("id")
     if method == "initialize":
         settings = message["params"]["settings"]
-        send({"jsonrpc": "2.0", "id": id, "result": {"version": "1.0.0"}})
+        answer(id, {"version": "1.0.0"})
     elif method == "events":
-        try:
-            with open(settings["path"], "a", encoding="utf-8") as f:
-                for event in message["params"]["events"]:
-                    f.write(json.dumps(event) + "\n")
-            send({"jsonrpc": "2.0", "id": id, "result": {}})
-        except OSError as e:
-            send({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": str(e), "data": {"retry": True}}})
+        workers.submit(write_events, id, message["params"]["events"])
     elif method == "shutdown":
-        send({"jsonrpc": "2.0", "id": id, "result": {}})
+        workers.shutdown(wait=True)
+        answer(id)
         break
     elif id is not None:
         send({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": f"Unknown method {method}", "data": {"retry": False}}})
 ```
 
-It handles one request at a time, which is fine for an output; a plugin that sends its own requests (an input) also needs to read the server's responses, so reads and writes usually go on separate threads.
+The main loop only reads and hands requests to worker threads, so a slow file write never stops it from taking the next request (the server kills a plugin that doesn't take a request within `Plugins:RequestTimeout`); the lock keeps the answers from interleaving on standard output. A plugin that sends its own requests (an input) reads the server's responses in the same loop: keep the requests it is waiting for by `id` and complete them there.
 
 ## The .NET SDK
 
@@ -233,8 +256,9 @@ sealed class QueueDepth(PluginSettings settings) : IInputPlugin
 
 - The factory runs when `initialize` arrives; throwing fails the start with the exception's message.
 - `IInputPlugin.RunAsync` starts only when `input` is among the capabilities this process got, and is cancelled on shutdown. Throwing from it ends the process (exit code 1) and the server restarts it.
-- `IOutputPlugin.SendAsync` gets each batch; `INotifierPlugin.NotifyAsync` each notification (`MessageUtf8` is the webhook body, byte for byte). Return when delivered, throw to fail: a `PluginRpcException` sets the code and `retry`, any other exception fails with `retry` true.
-- `PluginContext.SendEventsAsync` splits into messages of `MaxBatchEvents` and waits for the server; `PluginContext.Log` writes to the server's log. The runner sends `Console.Out` to standard error, so stray writes don't break the protocol.
+- `IOutputPlugin.SendAsync` gets each batch; `INotifierPlugin.NotifyAsync` each notification (`MessageUtf8` is the webhook body, byte for byte). Return when delivered, throw to fail: a `PluginRpcException` sets the code, `retry` and `tooLarge` (an output's batch is too large: it is split), any other exception fails with `retry` true.
+- `PluginContext.SendEventsAsync` splits the events into messages of at most `MaxBatchEvents` events and `MaxLineBytes` bytes, keeps at most `MaxConcurrentRequests` of them outstanding, and waits for the server. An event too large alone is dropped, counted as rejected and logged. Each message may take up to `PluginContext.EventsTimeout` (5 minutes by default; settable) to be answered, else it throws `TimeoutException`: its events may or may not be stored.
+- `PluginContext.Log` writes to the server's log. The runner sends `Console.Out` to standard error, so stray writes don't break the protocol.
 - A plugin object that is `IAsyncDisposable` or `IDisposable` is disposed when the process stops.
 
 Publish the program with its manifest next to it (`<None Update="telltail-plugin.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />`). With `"command": "dotnet"` and `"args": ["MyPlugin.dll"]` it runs on the host's .NET runtime; a self-contained publish runs without one, with `command` set to the executable's name.

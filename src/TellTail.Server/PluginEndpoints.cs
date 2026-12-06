@@ -259,7 +259,23 @@ public static class PluginEndpoints
             return (null, errors);
         }
 
-        var settings = PluginInstanceSettings.Validate(manifest, input.Settings, PluginInstanceSettings.Parse(instance.Settings), errors);
+        var saved = PluginInstanceSettings.Parse(instance.Settings);
+        if (instance.Id != 0 && input.Settings is not { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) })
+        {
+            // Left out: kept as saved (as for a plugin that isn't installed: a node without it sends none), but they must
+            // still suit the manifest (an upgrade may have made a setting required).
+            PluginInstanceSettings.Validate(manifest, PluginInstanceSettings.AsInput(manifest, saved), saved, errors);
+            if (errors.Count > 0)
+            {
+                return (manifest, errors);
+            }
+
+            instance.Name = name;
+            instance.Enabled = input.Enabled ?? instance.Enabled;
+            return (manifest, null);
+        }
+
+        var settings = PluginInstanceSettings.Validate(manifest, input.Settings, saved, errors);
         var json = settings is null ? null : PluginInstanceSettings.Serialize(settings);
         if (json is not null && PluginInstanceSettings.Utf8Length(json) > PluginInstance.MaxSettingsLength)
         {
