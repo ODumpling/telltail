@@ -211,6 +211,57 @@ namespace TellTail.Data.Migrations.Postgres
                     b.ToTable("AspNetUserTokens", (string)null);
                 });
 
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
+                {
+                    b.Property<int>("RuleId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Id")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("Channels")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<bool>("FiringNotified")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset?>("FiringSince")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("LastNotifiedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<double?>("LastValue")
+                        .HasColumnType("double precision");
+
+                    b.Property<bool>("Muted")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Values")
+                        .IsRequired()
+                        .HasMaxLength(4000)
+                        .HasColumnType("character varying(4000)");
+
+                    b.HasKey("RuleId", "Id");
+
+                    b.ToTable("AlertGroups", (string)null);
+                });
+
             modelBuilder.Entity("TellTail.Data.Alerts.AlertHistoryEntry", b =>
                 {
                     b.Property<long>("Id")
@@ -229,6 +280,14 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.Property<string>("Detail")
                         .HasColumnType("text");
+
+                    b.Property<string>("GroupId")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("GroupName")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
 
                     b.Property<string>("Kind")
                         .IsRequired()
@@ -264,6 +323,9 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.Property<DateTimeOffset?>("FiringSince")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("GroupsCapped")
+                        .HasColumnType("boolean");
 
                     b.Property<TimeSpan>("Interval")
                         .HasColumnType("interval");
@@ -1200,6 +1262,15 @@ namespace TellTail.Data.Migrations.Postgres
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
+                {
+                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
+                        .WithMany("Groups")
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("TellTail.Data.Alerts.AlertHistoryEntry", b =>
                 {
                     b.HasOne("TellTail.Data.Alerts.AlertRule", null)
@@ -1383,6 +1454,8 @@ namespace TellTail.Data.Migrations.Postgres
             modelBuilder.Entity("TellTail.Data.Alerts.AlertRule", b =>
                 {
                     b.Navigation("ChannelStates");
+
+                    b.Navigation("Groups");
                 });
 #pragma warning restore 612, 618
         }

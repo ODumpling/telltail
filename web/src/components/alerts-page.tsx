@@ -10,6 +10,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { ChannelsSection, selectClass } from '@/components/alert-channels'
 import { SignalChecklist } from '@/components/signal-picker'
 import {
+  alertGroupsQuery,
   alertHistoryQuery,
   alertOperators,
   alertsQuery,
@@ -19,10 +20,12 @@ import {
   createAlert,
   deleteAlert,
   errorsFrom,
+  setAlertGroupMuted,
   setAlertMuted,
   signalsQuery,
   testAlert,
   updateAlert,
+  type AlertGroup,
   type AlertHistoryEntry,
   type AlertOperator,
   type AlertRule,
@@ -118,7 +121,7 @@ export function AlertsPage() {
         </Table>
       )}
 
-      {selected && <RuleDetails rule={selected} />}
+      {selected && <RuleDetails key={selected.id} rule={selected} canEdit={canEdit} />}
 
       <ChannelsSection canEdit={canEdit} />
     </div>
@@ -135,6 +138,14 @@ function StatusBadges({ rule }: { rule: AlertRule }) {
       ) : (
         <Badge variant="outline">Pending</Badge>
       )}
+      {rule.state.groups && (
+        <Badge variant="outline">
+          {rule.state.groups.firing > 0
+            ? `${rule.state.groups.firing} of ${rule.state.groups.count} groups firing`
+            : `${rule.state.groups.count} ${rule.state.groups.count === 1 ? 'group' : 'groups'}`}
+        </Badge>
+      )}
+      {rule.state.groups?.capped && <Badge variant="outline">Too many groups</Badge>}
       {rule.state.lastError && <Badge variant="outline">Query error</Badge>}
       {rule.state.notificationError && <Badge variant="outline">Notifications failing</Badge>}
       {rule.muted && <Badge variant="outline">Muted</Badge>}
@@ -256,6 +267,7 @@ const kindLabels: Record<AlertHistoryEntry['kind'], string> = {
   resolved: 'Resolved',
   error: 'Query error',
   test: 'Test',
+  capped: 'Too many groups',
 }
 
 const deliveryLabels: Record<AlertHistoryEntry['delivery'], string> = {
@@ -276,8 +288,12 @@ const signalsText = (rule: AlertRule, signals: Signal[] | undefined) =>
     ? undefined
     : (signals && describeSignals(signals.filter((s) => rule.signalIds.includes(s.id)))) ?? `${rule.signalIds.length} signals`
 
-function RuleDetails({ rule }: { rule: AlertRule }) {
-  const { data, isPending, isError } = useQuery(alertHistoryQuery(rule.id))
+function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
+  const grouped = !!rule.state.groups
+  // The history of one group (its id), or of the whole rule.
+  const [groupFilter, setGroupFilter] = useState('')
+  const { data, isPending, isError } = useQuery(alertHistoryQuery(rule.id, groupFilter || undefined))
+  const { data: groups } = useQuery({ ...alertGroupsQuery(rule.id), enabled: grouped })
   const { data: channels } = useQuery(channelsQuery)
   const { data: signals } = useQuery(signalsQuery)
   const state = rule.state
@@ -328,7 +344,26 @@ function RuleDetails({ rule }: { rule: AlertRule }) {
         )}
       </dl>
 
-      <h3 className="text-sm font-semibold">History</h3>
+      {grouped && <GroupsSection rule={rule} canEdit={canEdit} />}
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">History</h3>
+        {grouped && groups && groups.length > 0 && (
+          <select
+            aria-label="Show history of"
+            value={groupFilter}
+            onChange={(e) => setGroupFilter(e.target.value)}
+            className={`${selectClass} w-64`}
+          >
+            <option value="">All groups</option>
+            {groups.map((g) => (
+              <option key={g.id} value={g.id}>
+                {g.name}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
       {isPending ? (
         <p className="text-sm text-muted-foreground">Loading history…</p>
       ) : isError ? (
@@ -343,6 +378,7 @@ function RuleDetails({ rule }: { rule: AlertRule }) {
             <TableRow>
               <TableHead>Time</TableHead>
               <TableHead>Event</TableHead>
+              {grouped && <TableHead>Group</TableHead>}
               <TableHead className="text-right">Value</TableHead>
               <TableHead>Notification</TableHead>
               <TableHead>Detail</TableHead>
@@ -353,6 +389,7 @@ function RuleDetails({ rule }: { rule: AlertRule }) {
               <TableRow key={entry.id}>
                 <TableCell className="whitespace-nowrap">{formatTime(entry.at)}</TableCell>
                 <TableCell>{kindLabels[entry.kind]}</TableCell>
+                {grouped && <TableCell className="max-w-xs text-xs break-all">{entry.groupName ?? '—'}</TableCell>}
                 <TableCell className="text-right tabular-nums">{formatValue(entry.value)}</TableCell>
                 <TableCell className={entry.delivery === 'failed' ? 'text-destructive' : undefined}>
                   {deliveryLabels[entry.delivery]}
@@ -364,6 +401,98 @@ function RuleDetails({ rule }: { rule: AlertRule }) {
         </Table>
       )}
     </section>
+  )
+}
+
+/** A grouped rule's groups, each with its own state; Editors mute and unmute them one by one. */
+function GroupsSection({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
+  const { data, isPending, isError } = useQuery(alertGroupsQuery(rule.id))
+
+  return (
+    <>
+      <h3 className="text-sm font-semibold">Groups</h3>
+      {rule.state.groups?.capped && (
+        <p role="status" className="text-sm text-muted-foreground">
+          The query returned more groups than are evaluated per rule: only the ones furthest past the threshold are
+          tracked and notified. Narrow the query or group by fewer values.
+        </p>
+      )}
+      {isPending ? (
+        <p className="text-sm text-muted-foreground">Loading groups…</p>
+      ) : isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t load the groups.
+        </p>
+      ) : data.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No groups yet. They show up once an evaluation returns some.</p>
+      ) : (
+        <Table aria-label={`Groups of ${rule.title}`}>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Group</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead className="text-right">Last value</TableHead>
+              <TableHead>Firing since</TableHead>
+              <TableHead>Last seen</TableHead>
+              {canEdit && (
+                <TableHead>
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              )}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {data.map((group) => (
+              <GroupRow key={group.id} rule={rule} group={group} canEdit={canEdit} />
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </>
+  )
+}
+
+function GroupRow({ rule, group, canEdit }: { rule: AlertRule; group: AlertGroup; canEdit: boolean }) {
+  const queryClient = useQueryClient()
+  const [error, setError] = useState<string | null>(null)
+  const mute = useMutation({
+    mutationFn: () => setAlertGroupMuted(rule.id, group.id, !group.muted),
+    onMutate: () => setError(null),
+    onError: (e) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.'),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: alertGroupsQuery(rule.id).queryKey }),
+  })
+
+  return (
+    <TableRow>
+      <TableCell className="max-w-xs font-mono text-xs break-all">{group.name}</TableCell>
+      <TableCell>
+        <div className="flex flex-wrap gap-1">
+          {group.status === 'firing' ? <Badge variant="destructive">Firing</Badge> : <Badge variant="secondary">OK</Badge>}
+          {group.muted && <Badge variant="outline">Muted</Badge>}
+        </div>
+      </TableCell>
+      <TableCell className="text-right tabular-nums">{formatValue(group.lastValue)}</TableCell>
+      <TableCell className="whitespace-nowrap">{formatTime(group.firingSince)}</TableCell>
+      <TableCell className="whitespace-nowrap text-muted-foreground">{formatTime(group.lastSeenAt)}</TableCell>
+      {canEdit && (
+        <TableCell className="text-right">
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={mute.isPending}
+            aria-label={`${group.muted ? 'Unmute' : 'Mute'} ${group.name}`}
+            onClick={() => mute.mutate()}
+          >
+            {group.muted ? 'Unmute' : 'Mute'}
+          </Button>
+          {error && (
+            <p role="alert" className="mt-1 text-xs text-destructive">
+              {error}
+            </p>
+          )}
+        </TableCell>
+      )}
+    </TableRow>
   )
 }
 
@@ -524,8 +653,10 @@ function RuleForm({ rule, onDone }: { rule: AlertRule | null; onDone: (saved: Al
         />,
         <>
           A filter counts the events it matches (<code className="font-mono">@Level = 'Error'</code>). For another
-          number, use one aggregate without group by (
-          <code className="font-mono">select avg(Elapsed) where @Service = 'api'</code>).
+          number, use one aggregate (<code className="font-mono">select avg(Elapsed) where @Service = 'api'</code>).
+          Add <code className="font-mono">group by @Service</code> to check each service on its own: each group fires,
+          resolves and notifies separately, and at most a server-set number of groups (100 by default) is checked, those
+          furthest past the threshold first.
         </>,
       )}
 

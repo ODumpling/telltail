@@ -7,13 +7,16 @@ namespace TellTail.Data.Alerts;
 /// tracked on its own, so one that failed (or was added, or pointed somewhere new) is caught up without re-sending to
 /// the others. Written by the scheduler; reset by channel changes (see <see cref="Revision"/>).
 /// </summary>
-public sealed class AlertRuleChannel
+public sealed class AlertRuleChannel : IChannelDelivery
 {
     public int RuleId { get; set; }
 
     public int ChannelId { get; set; }
 
-    /// <summary>Whether this channel got a firing notification for the current firing (so it gets the resolve).</summary>
+    /// <summary>
+    /// Whether this channel got a firing notification for the rule's current firing (so it gets the resolve). Grouped
+    /// rules track this per group (<see cref="AlertGroupState.Channels"/>).
+    /// </summary>
     public bool FiringNotified { get; set; }
 
     /// <summary>When this channel last got a firing notification (its suppression starts here).</summary>

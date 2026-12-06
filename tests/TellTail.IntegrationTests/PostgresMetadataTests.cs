@@ -348,6 +348,22 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 Kind = AlertHistoryKind.Fired,
                 Value = 5,
                 Delivery = AlertDelivery.Sent,
+                GroupId = "0123456789abcdef0123456789abcdef",
+                GroupName = "@Service = checkout",
+            });
+            db.AlertGroups.Add(new AlertGroupState
+            {
+                RuleId = alertId,
+                Id = "0123456789abcdef0123456789abcdef",
+                Name = "@Service = checkout",
+                Values = """{"@Service":"checkout"}""",
+                Status = AlertStatus.Firing,
+                LastValue = 5,
+                LastSeenAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(2)),
+                FiringSince = new DateTimeOffset(2026, 12, 1, 11, 59, 0, TimeSpan.FromHours(2)),
+                FiringNotified = true,
+                Muted = true,
+                Channels = [new AlertGroupChannel { ChannelId = channelId, Revision = 7, FiringNotified = true, LastNotifiedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero) }],
             });
             db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
             await db.SaveChangesAsync(Ct);

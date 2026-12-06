@@ -127,6 +127,7 @@
     "condition": "avg(Elapsed) >= 250 in 5m",
     "signals": []
   },
+  "group": null,
   "value": 280,
   "operator": ">=",
   "threshold": 250,

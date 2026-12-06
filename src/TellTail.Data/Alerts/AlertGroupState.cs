@@ -1,0 +1,93 @@
+namespace TellTail.Data.Alerts;
+
+/// <summary>
+/// What one alert series tracks: the rule itself (an ungrouped rule, <see cref="AlertRule"/>) or one group of a grouped
+/// rule (<see cref="AlertGroupState"/>). Written by the scheduler.
+/// </summary>
+public interface IAlertSeriesState
+{
+    AlertStatus Status { get; set; }
+
+    /// <summary>The last evaluated value; null if there was none.</summary>
+    double? LastValue { get; set; }
+
+    /// <summary>When the current firing started; null when not firing.</summary>
+    DateTimeOffset? FiringSince { get; set; }
+
+    /// <summary>Whether any channel got a firing notification for the current firing.</summary>
+    bool FiringNotified { get; set; }
+
+    /// <summary>When a firing notification was last delivered to any channel.</summary>
+    DateTimeOffset? LastNotifiedAt { get; set; }
+}
+
+/// <summary>What one channel got of a series' current firing (<see cref="AlertRuleChannel"/>, <see cref="AlertGroupChannel"/>).</summary>
+public interface IChannelDelivery
+{
+    int ChannelId { get; }
+
+    /// <summary>Whether this channel got a firing notification for the current firing (so it gets the resolve).</summary>
+    bool FiringNotified { get; set; }
+
+    /// <summary>When this channel last got a firing notification (its suppression starts here).</summary>
+    DateTimeOffset? LastNotifiedAt { get; set; }
+}
+
+/// <summary>
+/// One group of a grouped rule (<c>select count(*) where … group by @Service</c>): its own state, mute and per-channel
+/// delivery, like an ungrouped rule's. Keyed by <see cref="Id"/>, a hash of the group's key columns and values. Written
+/// by the scheduler, except <see cref="Muted"/>; dropped once the group has been missing from the results for a day.
+/// </summary>
+public sealed class AlertGroupState : IAlertSeriesState
+{
+    /// <summary>Length of <see cref="Id"/>: 32 lowercase hex digits.</summary>
+    public const int IdLength = 32;
+    public const int MaxNameLength = 1000;
+    public const int MaxValuesLength = 4000;
+
+    public int RuleId { get; set; }
+
+    /// <summary>The first 128 bits of the SHA-256 of the canonical key (column names and full values), in hex.</summary>
+    public required string Id { get; set; }
+
+    /// <summary>The group in words: <c>@Service = checkout, Status = 500</c> (missing values read <c>(none)</c>).</summary>
+    public required string Name { get; set; }
+
+    /// <summary>The key as a JSON object, column name → value (null when missing; very long values shortened to text).</summary>
+    public required string Values { get; set; }
+
+    public AlertStatus Status { get; set; }
+
+    public double? LastValue { get; set; }
+
+    /// <summary>The last evaluation that returned this group.</summary>
+    public DateTimeOffset LastSeenAt { get; set; }
+
+    public DateTimeOffset? FiringSince { get; set; }
+
+    public bool FiringNotified { get; set; }
+
+    public DateTimeOffset? LastNotifiedAt { get; set; }
+
+    /// <summary>Still evaluated, but this group sends nothing (the rule's own mute silences every group).</summary>
+    public bool Muted { get; set; }
+
+    /// <summary>
+    /// Each channel's delivery state for this group, matched to the rule's links by <see cref="AlertGroupChannel.Revision"/>:
+    /// a channel added again or pointed somewhere new starts afresh.
+    /// </summary>
+    public List<AlertGroupChannel> Channels { get; set; } = [];
+}
+
+/// <summary>A channel's delivery state for one group (stored as JSON with the group).</summary>
+public sealed record AlertGroupChannel : IChannelDelivery
+{
+    public int ChannelId { get; set; }
+
+    /// <summary>The rule's link revision (<see cref="AlertRuleChannel.Revision"/>) this state is for.</summary>
+    public int Revision { get; set; }
+
+    public bool FiringNotified { get; set; }
+
+    public DateTimeOffset? LastNotifiedAt { get; set; }
+}

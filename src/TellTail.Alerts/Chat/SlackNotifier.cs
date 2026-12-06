@@ -16,6 +16,11 @@ public sealed class SlackNotifier(AlertHttpSender http) : IAlertNotifier
     public static JsonObject Payload(AlertMessage m)
     {
         var fields = new JsonArray();
+        if (m.Group is { } group)
+        {
+            fields.Add(Field("Group", Truncate(Escape(group), 1900)));
+        }
+
         if (m.Value is { } value)
         {
             fields.Add(Field("Value", Escape($"{m.ValueName} = {value}")));

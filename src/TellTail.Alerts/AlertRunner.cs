@@ -110,8 +110,10 @@ public sealed partial class AlertRunner(
             return false;
         }
 
-        // The signals narrowing its query, as they are now (a statement of their own: no rows multiplied by the channels').
+        // The signals narrowing its query, as they are now, and a grouped rule's groups (statements of their own: no rows
+        // multiplied by the channels').
         await db.Entry(rule).Collection(r => r.Signals).LoadAsync(cancellationToken);
+        await db.Entry(rule).Collection(r => r.Groups).LoadAsync(cancellationToken);
 
         IReadOnlyList<AlertHistoryEntry> entries;
         try

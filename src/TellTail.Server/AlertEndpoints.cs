@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Claims;
+using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using TellTail.Alerts;
 using TellTail.Data;
@@ -21,11 +22,13 @@ public static class AlertEndpoints
         alerts.MapGet("", List).WithName("ListAlerts");
         alerts.MapGet("/{id:int}", Get).WithName("GetAlert");
         alerts.MapGet("/{id:int}/history", History).WithName("GetAlertHistory");
+        alerts.MapGet("/{id:int}/groups", Groups).WithName("ListAlertGroups");
 
         var manage = alerts.MapGroup("").RequireAuthorization(UserAuthentication.EditorPolicy);
         manage.MapPost("", Create).WithName("CreateAlert");
         manage.MapPut("/{id:int}", Update).WithName("UpdateAlert");
         manage.MapPut("/{id:int}/muted", Mute).WithName("MuteAlert");
+        manage.MapPut("/{id:int}/groups/{groupId}/muted", MuteGroup).WithName("MuteAlertGroup");
         manage.MapDelete("/{id:int}", Delete).WithName("DeleteAlert");
         manage.MapPost("/{id:int}/test", Test).WithName("TestAlert");
         alerts.MapAlertChannelEndpoints();
@@ -36,17 +39,19 @@ public static class AlertEndpoints
         AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
     {
         var editor = await IsEditor(authorization, user);
-        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor)));
+        var counts = await rules.GroupCountsAsync(cancellationToken: cancellationToken);
+        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts)));
     }
 
     private static async Task<IResult> Get(
         int id, AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken) =>
         await rules.GetAsync(id, cancellationToken) is { } rule
-            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user)))
+            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken)))
             : TypedResults.NotFound();
 
+    /// <summary>Newest first: <c>limit</c> entries (default 50, at most 200); <c>group</c>: only those about that group.</summary>
     private static async Task<IResult> History(
-        int id, AlertRuleService rules, int? limit, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
+        int id, AlertRuleService rules, int? limit, string? group, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
     {
         if (await rules.GetAsync(id, cancellationToken) is null)
         {
@@ -54,7 +59,35 @@ public static class AlertEndpoints
         }
 
         var editor = await IsEditor(authorization, user);
-        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, cancellationToken)).Select(e => ToDto(e, editor)));
+        return TypedResults.Ok((await rules.HistoryAsync(id, limit ?? 50, string.IsNullOrEmpty(group) ? null : group, cancellationToken)).Select(e => ToDto(e, editor)));
+    }
+
+    /// <summary>A grouped rule's groups with their state, firing first (none for an ungrouped rule).</summary>
+    private static async Task<IResult> Groups(int id, AlertRuleService rules, CancellationToken cancellationToken)
+    {
+        if (await rules.GetAsync(id, cancellationToken) is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        return TypedResults.Ok((await rules.GroupsAsync(id, cancellationToken)).Select(ToDto));
+    }
+
+    private static async Task<IResult> MuteGroup(
+        int id, string groupId, MuteRequest request, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await rules.GetAsync(id, cancellationToken) is not { } rule
+            || await rules.SetGroupMutedAsync(id, groupId, request.Muted, cancellationToken) is not { } group)
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(
+            request.Muted ? AuditActions.AlertGroupMute : AuditActions.AlertGroupUnmute, Target(rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return TypedResults.Ok(ToDto(group));
     }
 
     private static async Task<IResult> Create(
@@ -71,7 +104,7 @@ public static class AlertEndpoints
         var signals = rule!.Signals.Count > 0 ? $"; signals: {string.Join(", ", rule.Signals.Select(s => s.Title).Order())}" : "";
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), $"Query: {rule.Query}{signals}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true));
+        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken)));
     }
 
     private static async Task<IResult> Update(
@@ -92,7 +125,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken)));
     }
 
     private static async Task<IResult> Mute(
@@ -107,7 +140,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken)));
     }
 
     private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
@@ -214,8 +247,11 @@ public static class AlertEndpoints
     private static async Task<bool> IsEditor(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
 
-    private static AlertRuleDto ToDto(AlertRule rule, bool editor)
+    private static AlertRuleDto ToDto(AlertRule rule, bool editor, IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts)
     {
+        var groups = AlertQuery.IsGrouped(rule.Query)
+            ? new AlertGroupsDto(groupCounts.GetValueOrDefault(rule.Id).Count, groupCounts.GetValueOrDefault(rule.Id).Firing, rule.GroupsCapped)
+            : null;
         // From the channels' current errors: a channel's clears when it is pointed somewhere new.
         var error = AlertEvaluator.DescribeErrors(rule);
         return new(
@@ -237,7 +273,8 @@ public static class AlertEndpoints
             rule.LastError,
             rule.FiringSince,
             rule.LastNotifiedAt,
-            editor || error is null ? error : ViewerDeliveryError(rule)),
+            editor || error is null ? error : ViewerDeliveryError(rule),
+            groups),
         rule.CreatedAt,
         rule.UpdatedAt);
     }
@@ -255,6 +292,17 @@ public static class AlertEndpoints
     /// <summary>What Viewers see when some of a rule's channels failed.</summary>
     internal const string SomeDeliveriesFailed = "Delivery failed for some channels.";
 
+    private static AlertGroupDto ToDto(AlertGroupState group) => new(
+        group.Id,
+        group.Name,
+        JsonDocument.Parse(group.Values).RootElement.Clone(),
+        group.Status == AlertStatus.Firing ? "firing" : "ok",
+        group.LastValue,
+        group.LastSeenAt,
+        group.FiringSince,
+        group.LastNotifiedAt,
+        group.Muted);
+
     private static AlertHistoryDto ToDto(AlertHistoryEntry entry, bool editor) => new(
         entry.Id,
         entry.At,
@@ -262,7 +310,9 @@ public static class AlertEndpoints
         entry.Value,
         entry.Delivery.ToString().ToLower(CultureInfo.InvariantCulture),
         editor || entry.Detail is null || entry.Delivery is not (AlertDelivery.Failed or AlertDelivery.Sent) ? entry.Detail
-            : entry.Delivery == AlertDelivery.Failed ? DeliveryFailed : SomeDeliveriesFailed);
+            : entry.Delivery == AlertDelivery.Failed ? DeliveryFailed : SomeDeliveriesFailed,
+        entry.GroupId,
+        entry.GroupName);
 
     public sealed record MuteRequest(bool Muted);
 
@@ -284,7 +334,9 @@ public static class AlertEndpoints
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);
 
-    /// <param name="Status"><c>ok</c> or <c>firing</c>.</param>
+    /// <param name="Status"><c>ok</c> or <c>firing</c> (a grouped rule: firing while any group is).</param>
+    /// <param name="LastValue">A grouped rule: the value of the group furthest past the threshold.</param>
+    /// <param name="Groups">A grouped rule's groups in brief; null for an ungrouped rule.</param>
     public sealed record AlertStateDto(
         string Status,
         DateTimeOffset? LastEvaluatedAt,
@@ -292,9 +344,33 @@ public static class AlertEndpoints
         string? LastError,
         DateTimeOffset? FiringSince,
         DateTimeOffset? LastNotifiedAt,
-        string? NotificationError);
+        string? NotificationError,
+        AlertGroupsDto? Groups = null);
 
-    /// <param name="Kind"><c>fired</c>, <c>reminder</c>, <c>resolved</c>, <c>error</c> or <c>test</c>.</param>
+    /// <param name="Count">Groups tracked (seen in the last day).</param>
+    /// <param name="Capped">The last evaluation returned more groups than <c>Alerts:MaxGroupsPerRule</c>.</param>
+    public sealed record AlertGroupsDto(int Count, int Firing, bool Capped);
+
+    /// <param name="Id">Stable for the group's key (a hash of its key columns and values).</param>
+    /// <param name="Name">The group in words: <c>@Service = checkout</c>; a missing value reads <c>(none)</c>.</param>
+    /// <param name="Values">The key: column name → value (null when missing).</param>
+    /// <param name="Status"><c>ok</c> or <c>firing</c>.</param>
+    /// <param name="LastSeenAt">The last evaluation whose results had this group.</param>
+    public sealed record AlertGroupDto(
+        string Id,
+        string Name,
+        JsonElement Values,
+        string Status,
+        double? LastValue,
+        DateTimeOffset LastSeenAt,
+        DateTimeOffset? FiringSince,
+        DateTimeOffset? LastNotifiedAt,
+        bool Muted);
+
+    /// <param name="Kind"><c>fired</c>, <c>reminder</c>, <c>resolved</c>, <c>error</c>, <c>test</c> or <c>capped</c>.</param>
     /// <param name="Delivery"><c>none</c>, <c>sent</c>, <c>failed</c>, <c>muted</c> or <c>suppressed</c>.</param>
-    public sealed record AlertHistoryDto(long Id, DateTimeOffset At, string Kind, double? Value, string Delivery, string? Detail);
+    /// <param name="GroupId">The group of a grouped rule the entry is about; null for the rule as a whole.</param>
+    /// <param name="GroupName">That group in words.</param>
+    public sealed record AlertHistoryDto(
+        long Id, DateTimeOffset At, string Kind, double? Value, string Delivery, string? Detail, string? GroupId = null, string? GroupName = null);
 }

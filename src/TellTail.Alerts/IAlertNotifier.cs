@@ -17,8 +17,9 @@ public delegate Task<string?> DeliveryGate(CancellationToken cancellationToken);
 /// <summary>One notification for a rule; it goes to the rule's channels (or the ones the sender picks).</summary>
 /// <param name="Value">The evaluated value (null for a test, or an aggregate without a value).</param>
 /// <param name="Reminder">A repeat notification for a rule that is still firing.</param>
+/// <param name="Group">The group of a grouped rule this is about; null for an ungrouped rule (and tests).</param>
 public sealed record AlertNotification(
-    AlertNotificationKind Kind, AlertRule Rule, double? Value, DateTimeOffset At, DateTimeOffset? FiringSince, bool Reminder = false)
+    AlertNotificationKind Kind, AlertRule Rule, double? Value, DateTimeOffset At, DateTimeOffset? FiringSince, bool Reminder = false, AlertGroupKey? Group = null)
 {
     /// <summary>Checked before each attempt to each channel (none for tests): stops deliveries that are no longer wanted.</summary>
     public Func<NotificationChannel, DeliveryGate>? Gate { get; init; }

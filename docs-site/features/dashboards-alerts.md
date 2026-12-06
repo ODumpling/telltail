@@ -29,7 +29,7 @@ An alert rule turns a query into one number, compares it with a threshold on a s
 
 | Field | Meaning |
 | --- | --- |
-| Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one number aggregate (not `first` or `last`) and no `group by`, `having`, `order by` or `limit` |
+| Query | A filter (its matching events are **counted**; empty counts every event) or a `select` with exactly one number aggregate (not `first` or `last`) and no `having`, `order by` or `limit`; it may `group by` properties to evaluate [each group on its own](#grouped-rules) |
 | Condition | `>`, `>=`, `<` or `<=` a threshold |
 | Window | How far back each evaluation looks: 10s to 30d |
 | Interval | How often the rule is evaluated: 10s to 1d |
@@ -61,7 +61,24 @@ A rule is **OK** or **Firing**. Each channel of a rule is tracked on its own: **
 - A delivery waiting to retry stops if the rule is muted or deleted, or the channel is changed or removed from the rule, before the next attempt.
 - A query that fails or times out (`Query:AlertTimeout`, default 10 s) records an error instead.
 
-Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, error and test, with the value and delivery result. State survives restarts. With several nodes, only one node evaluates rules at a time. A node that stops (or hands over leadership) first lets running evaluations finish the delivery attempts in progress and save what they sent, so the next leader doesn't send it again. Delivery is at least once: a node that is killed may leave a notification to be sent again.
+Each rule keeps a history of its newest 200 entries: fired, reminder, resolved, error, test and capped (a [grouped rule](#grouped-rules) with too many groups), with the value and delivery result. State survives restarts. With several nodes, only one node evaluates rules at a time. A node that stops (or hands over leadership) first lets running evaluations finish the delivery attempts in progress and save what they sent, so the next leader doesn't send it again. Delivery is at least once: a node that is killed may leave a notification to be sent again.
+
+### Grouped rules
+
+A `select` that groups by one or more properties is evaluated per group: "error count per service > 10" is one rule instead of one per service.
+
+```tql
+select count(*) where @Level >= 'Error' group by @Service
+select percentile(Elapsed, 95) where @Service = 'checkout' group by `http.route`, Region
+```
+
+- Each group has its own **OK** or **Firing** state, suppression, reminders and resolve, exactly as an ungrouped rule's above; one group firing never holds back or repeats another's notifications. The rule shows as firing while any group is.
+- Notifications name the group: the title becomes `Errors — @Service = checkout`, they list it as **Group**, and the Events link is narrowed to it. Events without a grouped property form a group of their own, shown as `(none)`.
+- Group by properties only: not `time()` or expressions.
+- A group missing from an evaluation's results had no matching events in the window: it takes the value of no events (0 for `count`, no value for the other aggregates) and is judged as usual, so `count(*) > 10` resolves while `count(*) < 1` fires (a service that stopped logging, until its group is dropped). A group missing for a day is dropped (resolved first if firing). Changing the rule's `group by` keys drops the old groups the same way; turning a grouped rule into an ungrouped one (or back) resolves what the old form fired.
+- At most `Alerts:MaxGroupsPerRule` (100) groups are evaluated, those furthest past the threshold first (the highest values for `>` and `>=`, the lowest for `<` and `<=`; ties by group). When there are more, the rule shows that it is capped and records it in its history once (and the server logs a warning); groups left out keep their state, unless the last group evaluated isn't past the threshold (nor is a group with no events): then neither are they, and they resolve.
+- **Mute** on a group (Editors) silences just that group; muting the rule silences all of them. The rule's page lists its groups with their state, value and since when; its history (200 entries shared by its groups) labels each entry with its group and can be narrowed to one.
+- The [webhook payload](#webhook-payload) carries `group`, whose `id` is stable for the group's values (`rule.id` and `group.id` together identify what fired).
 
 **Test** sends a test notification to a rule's channels, or to one channel.
 
@@ -99,6 +116,7 @@ Teams cards are markdown: formatting characters in rule titles and queries (`*`,
     "condition": "count(*) > 10 in 5m",
     "signals": [{ "id": 3, "title": "Checkout", "group": "Service", "filter": "@Service = 'checkout'" }]
   },
+  "group": { "id": "9f0c2b6e4d1a7c35e8b2f4a6d0c9e1b3", "name": "@Service = checkout", "values": { "@Service": "checkout" } },
   "value": 12,
   "operator": ">",
   "threshold": 10,
@@ -109,7 +127,7 @@ Teams cards are markdown: formatting characters in rule titles and queries (`*`,
 }
 ```
 
-`status` is `firing`, `resolved` or `test`; `rule.signals` lists the signals narrowing the query (empty for none); `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
+`status` is `firing`, `resolved` or `test`; `rule.signals` lists the signals narrowing the query (empty for none); `group` is the group of a [grouped rule](#grouped-rules) (`id`: stable for its values; `name`; `values`: each group key and its value, null when missing), null otherwise; `url` is null without `Alerts:PublicUrl`. Headers: `X-TellTail-Event` (the status) and `X-TellTail-Delivery` (a unique id per delivery). With a secret, `X-TellTail-Timestamp` (Unix seconds) and `X-TellTail-Signature: sha256=<hex>`, the lowercase hex HMAC-SHA256 of `{timestamp}.{body}` keyed with the secret. Verify it and reject old timestamps:
 
 ```python
 import hmac, hashlib, time

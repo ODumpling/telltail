@@ -90,6 +90,8 @@ public static class AuditActions
     public const string AlertUpdate = "alert.update";
     public const string AlertMute = "alert.mute";
     public const string AlertUnmute = "alert.unmute";
+    public const string AlertGroupMute = "alert.group_mute";
+    public const string AlertGroupUnmute = "alert.group_unmute";
     public const string AlertDelete = "alert.delete";
     public const string AlertTest = "alert.test";
     public const string DashboardCreate = "dashboard.create";

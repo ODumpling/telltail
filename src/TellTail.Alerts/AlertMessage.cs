@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using TellTail.Data.Signals;
 using TellTail.Query;
 
@@ -8,15 +9,17 @@ namespace TellTail.Alerts;
 /// What every channel says about a notification, already formatted: each notifier lays these out its own way.
 /// </summary>
 /// <param name="Status"><c>Firing</c>, <c>Still firing</c>, <c>Resolved</c> or <c>Test</c>.</param>
+/// <param name="Title">The rule's title; for a group, with the group: <c>Errors — @Service = checkout</c>.</param>
 /// <param name="Summary">One line: <c>[FIRING] Errors: count(*) = 4 (count(*) &gt; 3 in 1m)</c>.</param>
 /// <param name="Value">The value as text (<c>no value</c> if none); null for a test.</param>
 /// <param name="Link">
-/// The Events page filtered by the rule's query and signals over its window; null without <c>Alerts:PublicUrl</c>.
+/// The Events page filtered by the rule's query (and group) and signals over its window; null without <c>Alerts:PublicUrl</c>.
 /// </param>
 /// <param name="Signals">
 /// The signals narrowing the query, in words (<c>Errors · Service: api or web</c>, see <see cref="SignalFilter.Describe"/>);
 /// null if none.
 /// </param>
+/// <param name="Group">The group of a grouped rule, in words (<c>@Service = checkout</c>); null for an ungrouped rule.</param>
 public sealed record AlertMessage(
     AlertNotification Notification,
     string Title,
@@ -30,28 +33,31 @@ public sealed record AlertMessage(
     string? FiringSince,
     string Query,
     string? Link,
-    string? Signals = null)
+    string? Signals = null,
+    string? Group = null)
 {
     public AlertNotificationKind Kind => Notification.Kind;
 
     public static AlertMessage From(AlertNotification n, string? publicUrl)
     {
         var rule = n.Rule;
+        var title = n.Group is { } group ? $"{rule.Title} — {group.Name}" : rule.Title;
         var valueName = ValueNameOf(rule.Query);
         var condition = AlertCondition.Describe(rule, valueName);
         var value = n.Kind == AlertNotificationKind.Test ? null : n.Value?.ToString(CultureInfo.InvariantCulture) ?? "no value";
         var (status, summary) = n.Kind switch
         {
             AlertNotificationKind.Firing => (n.Reminder ? "Still firing" : "Firing",
-                $"[FIRING] {rule.Title}: {valueName} = {value} ({condition}){(n.Reminder ? ", still firing" : "")}"),
-            AlertNotificationKind.Resolved => ("Resolved", $"[RESOLVED] {rule.Title}: {valueName} = {value} ({condition})"),
+                $"[FIRING] {title}: {valueName} = {value} ({condition}){(n.Reminder ? ", still firing" : "")}"),
+            AlertNotificationKind.Resolved => ("Resolved", $"[RESOLVED] {title}: {valueName} = {value} ({condition})"),
             _ => ("Test", $"[TEST] {rule.Title}: test notification from TellTail"),
         };
         return new AlertMessage(
-            n, rule.Title, status, summary, valueName, value, condition, AlertDuration.Format(rule.Window), Time(n.At),
+            n, title, status, summary, valueName, value, condition, AlertDuration.Format(rule.Window), Time(n.At),
             n.FiringSince is { } since ? Time(since) : null, rule.Query,
-            EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)]),
-            SignalFilter.Describe(rule.Signals));
+            EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)], n.Group),
+            SignalFilter.Describe(rule.Signals),
+            n.Group?.Name);
     }
 
     /// <summary><c>2026-12-03 12:00:00 UTC</c>.</summary>
@@ -59,11 +65,12 @@ public sealed record AlertMessage(
 
     /// <summary>
     /// <c>{publicUrl}/events?filter=…&amp;signals=…&amp;from=…&amp;to=…</c>: the events the rule counts (a
-    /// <c>select</c>'s <c>where</c>, else the filter itself, narrowed by <paramref name="signalIds"/>). Null if
+    /// <c>select</c>'s <c>where</c>, else the filter itself, narrowed by <paramref name="signalIds"/>), and for a
+    /// <paramref name="group"/> its key values (those that are text, numbers, booleans or missing). Null if
     /// <paramref name="publicUrl"/> isn't an absolute http(s) URL.
     /// </summary>
     public static string? EventsLink(
-        string? publicUrl, string query, DateTimeOffset from, DateTimeOffset to, IReadOnlyCollection<int>? signalIds = null)
+        string? publicUrl, string query, DateTimeOffset from, DateTimeOffset to, IReadOnlyCollection<int>? signalIds = null, AlertGroupKey? group = null)
     {
         if (string.IsNullOrWhiteSpace(publicUrl) || !Uri.TryCreate(publicUrl.Trim(), UriKind.Absolute, out var root)
             || (root.Scheme != Uri.UriSchemeHttp && root.Scheme != Uri.UriSchemeHttps))
@@ -72,6 +79,12 @@ public sealed record AlertMessage(
         }
 
         var filter = Filter(query);
+        if (group is not null && GroupFilter(group) is { } narrowed)
+        {
+            var combined = filter is { Length: > 0 } ? $"({filter}) and {narrowed}" : narrowed;
+            filter = Parses(combined) ? combined : filter;
+        }
+
         var signals = signalIds is { Count: > 0 }
             ? $"signals={string.Join(',', signalIds.Distinct().Order())}&"
             : "";
@@ -97,6 +110,52 @@ public sealed record AlertMessage(
         catch (TqlException)
         {
             return null;
+        }
+    }
+
+    /// <summary><c>@Service = 'checkout' and Status = 500</c> for a group's key values; null if none can be written.</summary>
+    private static string? GroupFilter(AlertGroupKey group)
+    {
+        try
+        {
+            using var values = JsonDocument.Parse(group.Values);
+            var parts = new List<string>();
+            foreach (var key in values.RootElement.EnumerateObject())
+            {
+                var literal = key.Value.ValueKind switch
+                {
+                    JsonValueKind.String => new StringLiteral(key.Value.GetString()!, default).ToString(),
+                    JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => key.Value.GetRawText(),
+                    JsonValueKind.Null => "null",
+                    _ => null,
+                };
+
+                // Each condition on its own, so one that doesn't parse (a value shortened, a type the property can't
+                // compare with) only leaves its key out.
+                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part))
+                {
+                    parts.Add(part);
+                }
+            }
+
+            return parts.Count == 0 ? null : string.Join(" and ", parts);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool Parses(string filter)
+    {
+        try
+        {
+            TqlParser.Parse(filter);
+            return true;
+        }
+        catch (TqlException)
+        {
+            return false;
         }
     }
 

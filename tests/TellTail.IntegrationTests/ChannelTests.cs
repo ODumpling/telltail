@@ -208,7 +208,7 @@ public sealed class ChannelTests : IAsyncLifetime
         Assert.Contains("Alerts:Email:Host", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("kind")[0].GetString());
     }
 
-    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test"];
+    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test", "group-firing", "group-resolved"];
 
     /// <summary>Each channel's rendering of a notification, against <c>Golden/alert-{case}.txt</c> (set <c>UPDATE_GOLDEN=1</c> to rewrite).</summary>
     [Theory]
@@ -219,7 +219,9 @@ public sealed class ChannelTests : IAsyncLifetime
         {
             Id = 7,
             Title = "Checkout <errors> & timeouts",
-            Query = "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
+            Query = name.StartsWith("group-", StringComparison.Ordinal)
+                ? "select avg(Elapsed) where Elapsed > 100 group by @Service, Region"
+                : "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
             Operator = AlertOperator.GreaterThanOrEqual,
             Threshold = 250,
             Window = TimeSpan.FromMinutes(5),
@@ -235,8 +237,12 @@ public sealed class ChannelTests : IAsyncLifetime
             ];
         }
 
+        // A group of a grouped rule: named in the title, a fact of its own and the payload; the link narrowed to it.
+        var group = AlertGroupKey.From([("@Service", JsonSerializer.SerializeToElement("checkout")), ("Region", JsonSerializer.SerializeToElement<string?>(null))]);
         var notification = name switch
         {
+            "group-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0, Group: group),
+            "group-resolved" => new AlertNotification(AlertNotificationKind.Resolved, rule, null, T0.AddHours(1), T0, Group: group),
             "firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0),
             "reminder" => new AlertNotification(AlertNotificationKind.Firing, rule, 280, T0.AddMinutes(30), T0, Reminder: true),
             "resolved" => new AlertNotification(AlertNotificationKind.Resolved, rule, null, T0.AddHours(1), T0),

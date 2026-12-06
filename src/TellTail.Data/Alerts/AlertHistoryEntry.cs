@@ -17,6 +17,9 @@ public enum AlertHistoryKind
 
     /// <summary>A test notification was sent from the UI.</summary>
     Test,
+
+    /// <summary>A grouped rule returned more groups than <c>Alerts:MaxGroupsPerRule</c> (recorded when that starts).</summary>
+    Capped,
 }
 
 /// <summary>What became of the notification for a history entry.</summary>
@@ -53,4 +56,10 @@ public sealed class AlertHistoryEntry
     public AlertDelivery Delivery { get; set; }
 
     public string? Detail { get; set; }
+
+    /// <summary>The group (<see cref="AlertGroupState.Id"/>) of a grouped rule this entry is about; null for the rule as a whole.</summary>
+    public string? GroupId { get; set; }
+
+    /// <summary>The group in words (<see cref="AlertGroupState.Name"/>), kept with the entry.</summary>
+    public string? GroupName { get; set; }
 }

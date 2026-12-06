@@ -57,7 +57,11 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
         return "sha256=" + Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), message));
     }
 
-    /// <summary>The JSON body: generic fields plus a one-line <c>text</c> summary for chat-style receivers.</summary>
+    /// <summary>
+    /// The JSON body: generic fields plus a one-line <c>text</c> summary for chat-style receivers. <c>group</c> is the
+    /// group of a grouped rule (<c>id</c>: stable for its key, so <c>rule.id</c> + <c>group.id</c> identifies what fired;
+    /// <c>name</c>; <c>values</c>: key column → value), null otherwise.
+    /// </summary>
     public static object Payload(AlertMessage m)
     {
         var n = m.Notification;
@@ -75,6 +79,7 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
                 condition = m.Condition,
                 signals = rule.Signals.OrderBy(s => s.Id).Select(s => new { id = s.Id, title = s.Title, group = s.Group, filter = s.Filter }),
             },
+            group = n.Group is { } group ? new { id = group.Id, name = group.Name, values = GroupValues(group) } : null,
             value = n.Value,
             @operator = AlertCondition.Symbol(rule.Operator),
             threshold = rule.Threshold,
@@ -83,5 +88,17 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
             at = n.At,
             url = m.Link,
         };
+    }
+
+    private static JsonElement GroupValues(AlertGroupKey group)
+    {
+        try
+        {
+            return JsonElement.Parse(group.Values);
+        }
+        catch (JsonException)
+        {
+            return JsonElement.Parse("{}");
+        }
     }
 }

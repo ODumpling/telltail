@@ -21,6 +21,11 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
     public static JsonObject Payload(AlertMessage m)
     {
         var facts = new JsonArray();
+        if (m.Group is { } group)
+        {
+            facts.Add(Fact("Group", Escape(group)));
+        }
+
         if (m.Value is { } value)
         {
             facts.Add(Fact("Value", Escape($"{m.ValueName} = {value}")));

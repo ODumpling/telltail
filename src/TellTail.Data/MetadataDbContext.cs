@@ -53,6 +53,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<AlertHistoryEntry> AlertHistory => Set<AlertHistoryEntry>();
 
+    public DbSet<AlertGroupState> AlertGroups => Set<AlertGroupState>();
+
     public DbSet<AuditEntry> AuditEntries => Set<AuditEntry>();
 
     public DbSet<Dashboard> Dashboards => Set<Dashboard>();
@@ -177,9 +179,26 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         channel.Property(c => c.Recipients).HasMaxLength(NotificationChannel.MaxRecipientsLength);
         channel.HasOne<PluginInstance>().WithMany().HasForeignKey(c => c.PluginInstanceId).OnDelete(DeleteBehavior.Restrict);
 
+        // A grouped rule's groups: deleting the rule drops them.
+        var group = modelBuilder.Entity<AlertGroupState>();
+        group.ToTable("AlertGroups");
+        group.HasKey(g => new { g.RuleId, g.Id });
+        group.HasOne<AlertRule>().WithMany(r => r.Groups).HasForeignKey(g => g.RuleId).OnDelete(DeleteBehavior.Cascade);
+        group.Property(g => g.Id).HasMaxLength(AlertGroupState.IdLength);
+        group.Property(g => g.Name).HasMaxLength(AlertGroupState.MaxNameLength);
+        group.Property(g => g.Values).HasMaxLength(AlertGroupState.MaxValuesLength);
+        group.Property(g => g.Status).HasConversion<string>().HasMaxLength(16);
+        group.Property(g => g.Channels).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<List<AlertGroupChannel>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<List<AlertGroupChannel>>(
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, c) => HashCode.Combine(hash, c)), v => v.Select(c => new AlertGroupChannel { ChannelId = c.ChannelId, Revision = c.Revision, FiringNotified = c.FiringNotified, LastNotifiedAt = c.LastNotifiedAt }).ToList()));
+
         var history = modelBuilder.Entity<AlertHistoryEntry>();
         history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);
         history.Property(h => h.Delivery).HasConversion<string>().HasMaxLength(16);
+        history.Property(h => h.GroupId).HasMaxLength(AlertGroupState.IdLength);
+        history.Property(h => h.GroupName).HasMaxLength(AlertGroupState.MaxNameLength);
         history.HasIndex(h => new { h.RuleId, h.Id });
         history.HasOne<AlertRule>().WithMany().HasForeignKey(h => h.RuleId).OnDelete(DeleteBehavior.Cascade);
 
