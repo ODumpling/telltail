@@ -1,18 +1,39 @@
 using System.Net;
 using System.Net.Sockets;
 
-namespace TellTail.Alerts.Webhooks;
+namespace TellTail.Core.Net;
 
 /// <summary>
-/// Which IP addresses webhooks may connect to (see <see cref="WebhookOptions"/>). Checked on the addresses a host
-/// actually resolves to, at connect time, so a name can't be pointed somewhere else after the URL was saved.
-/// Order: <see cref="WebhookOptions.AllowedNetworks"/> allow; <see cref="WebhookOptions.DeniedNetworks"/> deny;
-/// always-blocked ranges (unspecified, link-local incl. cloud metadata, multicast, reserved, broadcast) deny;
+/// Which addresses a request the server makes on a user's behalf may reach (alert webhooks, HTTP checks). The server
+/// is inside the network, so these settings keep a saved URL from reaching what only the server should: cloud metadata
+/// services, link-local and reserved ranges, and by choice loopback and private networks.
+/// </summary>
+public class OutboundNetworkOptions
+{
+    /// <summary>Allow 127.0.0.0/8 and ::1 (e.g. a service on the same host).</summary>
+    public bool AllowLoopback { get; set; }
+
+    /// <summary>Allow private ranges: 10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT), fc00::/7.</summary>
+    public bool AllowPrivateNetworks { get; set; } = true;
+
+    /// <summary>CIDRs always allowed, even in otherwise blocked ranges (e.g. <c>169.254.10.0/24</c>).</summary>
+    public string[]? AllowedNetworks { get; set; }
+
+    /// <summary>CIDRs always blocked, unless also in <see cref="AllowedNetworks"/>.</summary>
+    public string[]? DeniedNetworks { get; set; }
+}
+
+/// <summary>
+/// Which IP addresses outgoing requests may connect to (see <see cref="OutboundNetworkOptions"/>). Checked on the
+/// addresses a host actually resolves to, at connect time (<see cref="OutboundConnection"/>), so a name can't be pointed
+/// somewhere else after the URL was saved.
+/// Order: <see cref="OutboundNetworkOptions.AllowedNetworks"/> allow; <see cref="OutboundNetworkOptions.DeniedNetworks"/>
+/// deny; always-blocked ranges (unspecified, link-local incl. cloud metadata, multicast, reserved, broadcast) deny;
 /// loopback and private ranges follow their switches; everything else is allowed.
 /// IPv6 addresses that embed an IPv4 address (mapped, NAT64, 6to4) are judged by that IPv4 address (the network
 /// lists match either form).
 /// </summary>
-public sealed class WebhookAddressPolicy
+public sealed class OutboundAddressPolicy
 {
     private static readonly IPNetwork[] Blocked =
     [
@@ -45,18 +66,24 @@ public sealed class WebhookAddressPolicy
     private static readonly IPNetwork SixToFour = IPNetwork.Parse("2002::/16");
     private static readonly IPNetwork Ipv4Compatible = IPNetwork.Parse("::/96");
 
-    private readonly WebhookOptions _options;
+    private readonly OutboundNetworkOptions _options;
+    private readonly string _section;
+    private readonly string _what;
     private readonly IPNetwork[] _allowed;
     private readonly IPNetwork[] _denied;
 
-    public WebhookAddressPolicy(WebhookOptions options)
+    /// <param name="section">The settings' section, named in messages (e.g. <c>Alerts:Webhook</c>).</param>
+    /// <param name="what">What makes the requests, plural, for messages (e.g. <c>webhooks</c>).</param>
+    public OutboundAddressPolicy(OutboundNetworkOptions options, string section, string what)
     {
         _options = options;
-        _allowed = ParseAll(options.AllowedNetworks, "Alerts:Webhook:AllowedNetworks");
-        _denied = ParseAll(options.DeniedNetworks, "Alerts:Webhook:DeniedNetworks");
+        _section = section;
+        _what = what;
+        _allowed = ParseAll(options.AllowedNetworks, $"{section}:AllowedNetworks");
+        _denied = ParseAll(options.DeniedNetworks, $"{section}:DeniedNetworks");
     }
 
-    /// <summary>Null if webhooks may connect to <paramref name="address"/>, else why not.</summary>
+    /// <summary>Null if requests may connect to <paramref name="address"/>, else why not.</summary>
     public string? Check(IPAddress address)
     {
         var ip = Normalize(address);
@@ -67,29 +94,35 @@ public sealed class WebhookAddressPolicy
 
         if (_denied.Any(n => n.Contains(ip) || n.Contains(address)))
         {
-            return $"{ip} is in a blocked network (Alerts:Webhook:DeniedNetworks).";
+            return $"{ip} is in a blocked network ({_section}:DeniedNetworks).";
         }
 
         if (Blocked.Any(n => n.Contains(ip)) || IPAddress.Broadcast.Equals(ip))
         {
-            return $"{ip} is a link-local, metadata or reserved address, which webhooks can't reach.";
+            return $"{ip} is a link-local, metadata or reserved address, which {_what} can't reach.";
         }
 
         if (Loopback.Any(n => n.Contains(ip)))
         {
-            return _options.AllowLoopback ? null : $"{ip} is a loopback address; set Alerts:Webhook:AllowLoopback to allow it.";
+            return _options.AllowLoopback ? null : $"{ip} is a loopback address; set {_section}:AllowLoopback to allow it.";
         }
 
         if (Private.Any(n => n.Contains(ip)))
         {
-            return _options.AllowPrivateNetworks ? null : $"{ip} is a private address; set Alerts:Webhook:AllowPrivateNetworks to allow it.";
+            return _options.AllowPrivateNetworks ? null : $"{ip} is a private address; set {_section}:AllowPrivateNetworks to allow it.";
         }
 
         return null;
     }
 
+    /// <summary>
+    /// Null if <paramref name="uri"/>'s host is a name (checked when connecting) or an IP address the policy allows,
+    /// else why not.
+    /// </summary>
+    public string? CheckHost(Uri uri) => IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) ? Check(ip) : null;
+
     /// <summary>The IPv4 address an IPv6 address stands for, if any; else the address itself.</summary>
-    internal static IPAddress Normalize(IPAddress address)
+    public static IPAddress Normalize(IPAddress address)
     {
         if (address.AddressFamily != AddressFamily.InterNetworkV6)
         {
