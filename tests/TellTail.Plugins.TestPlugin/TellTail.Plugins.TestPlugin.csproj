@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- A plugin for the integration tests (PluginTests): its "mode" setting makes it an input, an output, a notifier or a
+       misbehaving process (crashes, garbage output, an over-long line, hangs). Built with the tests and copied next to
+       them (TestPlugins/testplugin) by TellTail.IntegrationTests. -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\TellTail.Plugins\TellTail.Plugins.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="telltail-plugin.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

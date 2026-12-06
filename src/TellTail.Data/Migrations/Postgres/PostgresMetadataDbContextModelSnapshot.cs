@@ -372,6 +372,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");
 
+                    b.Property<int?>("PluginInstanceId")
+                        .HasColumnType("integer");
+
                     b.Property<string>("Recipients")
                         .HasMaxLength(2000)
                         .HasColumnType("character varying(2000)");
@@ -388,6 +391,8 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasColumnType("character varying(2000)");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("PluginInstanceId");
 
                     b.ToTable("NotificationChannels");
                 });
@@ -591,6 +596,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasMaxLength(200)
                         .HasColumnType("character varying(200)");
 
+                    b.Property<int?>("PluginInstanceId")
+                        .HasColumnType("integer");
+
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -603,6 +611,8 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.HasIndex("Name")
                         .IsUnique();
+
+                    b.HasIndex("PluginInstanceId");
 
                     b.ToTable("ForwardingOutputs");
                 });
@@ -770,6 +780,49 @@ namespace TellTail.Data.Migrations.Postgres
                     b.HasKey("EventId");
 
                     b.ToTable("PinnedEvents");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Plugins.PluginInstance", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<string>("PluginId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("Settings")
+                        .IsRequired()
+                        .HasMaxLength(65536)
+                        .HasColumnType("character varying(65536)");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Version")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Name")
+                        .IsUnique();
+
+                    b.ToTable("PluginInstances");
                 });
 
             modelBuilder.Entity("TellTail.Data.QueryHistory.QueryHistoryEntry", b =>
@@ -1171,6 +1224,14 @@ namespace TellTail.Data.Migrations.Postgres
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TellTail.Data.Alerts.NotificationChannel", b =>
+                {
+                    b.HasOne("TellTail.Data.Plugins.PluginInstance", null)
+                        .WithMany()
+                        .HasForeignKey("PluginInstanceId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
             modelBuilder.Entity("TellTail.Data.Dashboards.Dashboard", b =>
                 {
                     b.OwnsMany("TellTail.Data.Dashboards.DashboardPanel", "Panels", b1 =>
@@ -1206,6 +1267,14 @@ namespace TellTail.Data.Migrations.Postgres
                         });
 
                     b.Navigation("Panels");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Forwarding.ForwardingOutput", b =>
+                {
+                    b.HasOne("TellTail.Data.Plugins.PluginInstance", null)
+                        .WithMany()
+                        .HasForeignKey("PluginInstanceId")
+                        .OnDelete(DeleteBehavior.Restrict);
                 });
 
             modelBuilder.Entity("TellTail.Data.QueryHistory.QueryHistoryEntry", b =>

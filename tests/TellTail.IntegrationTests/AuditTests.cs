@@ -29,9 +29,13 @@ public sealed class AuditTests : IAsyncDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    // The HTTP check recipes save a POST check.
+    // The HTTP check recipes save a POST check; the plugin recipes use the plugins built with the tests (instances disabled: no process).
     private readonly TellTailFactory _server = TellTailFactory.With(
-        new Dictionary<string, string>(AlertTests.Settings()) { ["HttpChecks:AllowedMethods"] = "GET, POST" },
+        new Dictionary<string, string>(AlertTests.Settings())
+        {
+            ["HttpChecks:AllowedMethods"] = "GET, POST",
+            ["Plugins:Path"] = Path.Combine(AppContext.BaseDirectory, "TestPlugins"),
+        },
         services => services.AddSingleton<IStartupFilter>(new FixedClientIp()));
 
     public async ValueTask DisposeAsync()
@@ -55,6 +59,7 @@ public sealed class AuditTests : IAsyncDisposable
         var channelId = 0;
         var outputId = 0;
         var checkId = 0;
+        var pluginInstanceId = 0;
         var accessTokenId = 0;
         var accessToken = "";
         var eventId = Guid.Empty;
@@ -194,6 +199,21 @@ public sealed class AuditTests : IAsyncDisposable
             // localhost is loopback, which checks can't reach here: the run fails, and is audited as a failure.
             ("RunHttpCheck", AuditActions.HttpCheckRun, () => admin.PostAsync($"/api/http-checks/{checkId}/run", null, Ct)),
             ("DeleteHttpCheck", AuditActions.HttpCheckDelete, () => admin.DeleteAsync($"/api/http-checks/{checkId}", Ct)),
+            ("CreatePluginInstance", AuditActions.PluginInstanceCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync(
+                    "/api/plugins/instances",
+                    new { name = "Hook plugin", pluginId = "webhook", enabled = false, settings = new { url = "http://127.0.0.1:9/hook", secret = "plugin-secret-value" } },
+                    Ct);
+                pluginInstanceId = (await response.Content.ReadFromJsonAsync<PluginEndpoints.InstanceDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdatePluginInstance", AuditActions.PluginInstanceUpdate, () => admin.PutAsJsonAsync(
+                $"/api/plugins/instances/{pluginInstanceId}",
+                new { name = "Hook plugin", settings = new { url = "http://127.0.0.1:9/hook", secret = "plugin-secret-value-2", timeoutSeconds = 5 } },
+                Ct)),
+            ("RestartPluginInstance", AuditActions.PluginInstanceRestart, () => admin.PostAsync($"/api/plugins/instances/{pluginInstanceId}/restart", null, Ct)),
+            ("DeletePluginInstance", AuditActions.PluginInstanceDelete, () => admin.DeleteAsync($"/api/plugins/instances/{pluginInstanceId}", Ct)),
             ("CreateAccessToken", AuditActions.AccessTokenCreate, async () =>
             {
                 var response = await admin.PostAsJsonAsync("/api/auth/tokens", new { name = "laptop" }, Ct);
@@ -247,13 +267,15 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.HttpCheckCreate, TargetType: AuditTargets.HttpCheck, TargetName: "Login", Details: "POST every 2m, 1 header, body" });
         Assert.Contains(entries, e => e is { Action: AuditActions.HttpCheckUpdate, Details: "Changed headers, body; Disabled" });
         Assert.Contains(entries, e => e is { Action: AuditActions.HttpCheckRun, Outcome: AuditOutcome.Failure, Details: "Run: blocked" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.PluginInstanceCreate, TargetType: AuditTargets.PluginInstance, TargetName: "Hook plugin", Details: "Plugin: webhook, 1 secret set, disabled" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.PluginInstanceUpdate, Details: "Changed settings (secret, timeoutSeconds)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

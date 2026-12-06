@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The webhook alert channel as a plugin (notifier + output), built on the plugin SDK: the same JSON body and
+       HMAC-SHA256 signature as the built-in webhook channel. Install: dotnet publish -c Release -o <plugins>/webhook -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\TellTail.Plugins\TellTail.Plugins.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="telltail-plugin.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

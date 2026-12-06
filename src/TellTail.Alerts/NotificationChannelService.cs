@@ -9,13 +9,19 @@ namespace TellTail.Alerts;
 
 /// <summary>
 /// A channel as submitted for create or update: name and kind always; <c>Url</c> for webhook, Slack and Teams;
-/// optional <c>Secret</c> for webhook; <c>Recipients</c> (comma or line separated) for email.
+/// optional <c>Secret</c> for webhook; <c>Recipients</c> (comma or line separated) for email; <c>PluginInstanceId</c> (a
+/// plugin instance with the notifier capability) for plugin.
 /// </summary>
-public sealed record NotificationChannelInput(string? Name, string? Kind, string? Url, string? Secret, string? Recipients);
+public sealed record NotificationChannelInput(string? Name, string? Kind, string? Url, string? Secret, string? Recipients, int? PluginInstanceId = null);
 
 /// <summary>Validates, stores and lists notification channels.</summary>
 public sealed class NotificationChannelService(
-    MetadataDbContext db, AlertHttpSender http, AlertNotifications notifications, IOptions<AlertOptions> options, TimeProvider time)
+    MetadataDbContext db,
+    AlertHttpSender http,
+    AlertNotifications notifications,
+    IOptions<AlertOptions> options,
+    TimeProvider time,
+    IPluginNotifierCheck? plugins = null)
 {
     /// <summary>Channel kinds as the API names them.</summary>
     public static string KindName(ChannelKind kind) => kind.ToString().ToLowerInvariant();
@@ -36,7 +42,7 @@ public sealed class NotificationChannelService(
     {
         var now = time.GetUtcNow();
         var channel = new NotificationChannel { Name = "", CreatedAt = now, UpdatedAt = now };
-        if (Apply(input, channel) is { } errors)
+        if (await ApplyAsync(input, channel, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
@@ -67,11 +73,12 @@ public sealed class NotificationChannelService(
             Url = channel.Url,
             Secret = channel.Secret,
             Recipients = channel.Recipients,
+            PluginInstanceId = channel.PluginInstanceId,
             CreatedAt = channel.CreatedAt,
             UpdatedAt = channel.UpdatedAt,
         };
-        var (kind, url, recipients) = (channel.Kind, channel.Url, channel.Recipients);
-        if (Apply(input, channel) is { } errors)
+        var (kind, url, recipients, plugin) = (channel.Kind, channel.Url, channel.Recipients, channel.PluginInstanceId);
+        if (await ApplyAsync(input, channel, cancellationToken) is { } errors)
         {
             return (null, null, errors);
         }
@@ -79,7 +86,7 @@ public sealed class NotificationChannelService(
         channel.UpdatedAt = time.GetUtcNow();
         await using var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         await db.SaveChangesAsync(cancellationToken);
-        if (channel.Kind != kind || channel.Url != url || channel.Recipients != recipients)
+        if (channel.Kind != kind || channel.Url != url || channel.Recipients != recipients || channel.PluginInstanceId != plugin)
         {
             // A new receiver hasn't seen its rules' current firings: each rule notifies it afresh (and doesn't send it a
             // resolve it can't match). The new revision stops a delivery to the old receiver that is waiting to retry,
@@ -148,7 +155,7 @@ public sealed class NotificationChannelService(
         return await notifications.SendAsync(new AlertNotification(AlertNotificationKind.Test, rule, null, now, null), cancellationToken);
     }
 
-    private Dictionary<string, string[]>? Apply(NotificationChannelInput input, NotificationChannel channel)
+    private async Task<Dictionary<string, string[]>?> ApplyAsync(NotificationChannelInput input, NotificationChannel channel, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var name = input.Name?.Trim() ?? "";
@@ -160,10 +167,11 @@ public sealed class NotificationChannelService(
         var kind = ParseKind(input.Kind);
         if (kind is null)
         {
-            errors["kind"] = ["Choose webhook, email, slack or teams."];
+            errors["kind"] = ["Choose webhook, email, slack, teams or plugin."];
         }
 
         string? url = null, secret = null, recipients = null;
+        int? pluginInstanceId = null;
         if (kind is ChannelKind.Webhook or ChannelKind.Slack or ChannelKind.Teams)
         {
             url = input.Url?.Trim() ?? "";
@@ -197,6 +205,18 @@ public sealed class NotificationChannelService(
             }
         }
 
+        if (kind is ChannelKind.Plugin)
+        {
+            pluginInstanceId = input.PluginInstanceId;
+            var pluginError = plugins is null
+                ? "Plugins aren't available on this server."
+                : await plugins.CheckNotifierAsync(pluginInstanceId, cancellationToken);
+            if (pluginError is not null)
+            {
+                errors["pluginInstanceId"] = [pluginError];
+            }
+        }
+
         if (errors.Count > 0)
         {
             return errors;
@@ -207,6 +227,7 @@ public sealed class NotificationChannelService(
         channel.Url = url;
         channel.Secret = secret;
         channel.Recipients = recipients;
+        channel.PluginInstanceId = pluginInstanceId;
         return null;
     }
 }

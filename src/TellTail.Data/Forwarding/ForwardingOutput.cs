@@ -8,6 +8,9 @@ public enum ForwardingKind
 
     /// <summary>Newline-delimited CLEF, as CLEF ingest endpoints take it.</summary>
     Clef,
+
+    /// <summary>A plugin instance with the <c>output</c> capability (<see cref="ForwardingOutput.PluginInstanceId"/>), sent CLEF objects over its connection.</summary>
+    Plugin,
 }
 
 /// <summary>
@@ -30,7 +33,7 @@ public sealed class ForwardingOutput
 
     public ForwardingKind Kind { get; set; }
 
-    /// <summary>The absolute http(s) URL events are POSTed to.</summary>
+    /// <summary>The absolute http(s) URL events are POSTed to; empty for <see cref="ForwardingKind.Plugin"/>.</summary>
     public required string Url { get; set; }
 
     /// <summary>Sent with every request in <see cref="ApiKeyHeader"/>; none when null.</summary>
@@ -41,6 +44,9 @@ public sealed class ForwardingOutput
 
     /// <summary>A TQL filter: only matching events are forwarded; null forwards every event.</summary>
     public string? Filter { get; set; }
+
+    /// <summary>Plugin only: the plugin instance events are sent to (an output); an instance in use can't be deleted.</summary>
+    public int? PluginInstanceId { get; set; }
 
     public bool Enabled { get; set; } = true;
 

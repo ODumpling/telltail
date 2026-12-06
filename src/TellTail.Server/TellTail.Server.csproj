@@ -16,6 +16,7 @@
     <ProjectReference Include="..\TellTail.ServiceDefaults\TellTail.ServiceDefaults.csproj" />
     <ProjectReference Include="..\TellTail.Migration\TellTail.Migration.csproj" />
     <ProjectReference Include="..\TellTail.Shipping\TellTail.Shipping.csproj" />
+    <ProjectReference Include="..\TellTail.Plugins\TellTail.Plugins.csproj" />
   </ItemGroup>
 
   <ItemGroup>

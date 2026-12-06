@@ -1,0 +1,15 @@
+{
+  "id": "webhook",
+  "name": "Webhook",
+  "version": "1.0.0",
+  "description": "POSTs alert notifications (the built-in webhook channel's JSON body and signature) and forwarded events (newline-delimited CLEF) to a URL, optionally signed with HMAC-SHA256.",
+  "protocol": 1,
+  "capabilities": ["notifier", "output"],
+  "command": "dotnet",
+  "args": ["TellTail.Plugins.Webhook.dll"],
+  "settings": [
+    { "name": "url", "label": "URL", "type": "string", "required": true, "help": "The absolute http(s) URL requests are POSTed to. The plugin connects to any address the host can reach." },
+    { "name": "secret", "label": "Signing secret", "type": "secret", "help": "Signs each request: X-TellTail-Signature: sha256=<hex HMAC-SHA256 of '{timestamp}.{body}'> with X-TellTail-Timestamp." },
+    { "name": "timeoutSeconds", "label": "Timeout (seconds)", "type": "number", "default": 10 }
+  ]
+}

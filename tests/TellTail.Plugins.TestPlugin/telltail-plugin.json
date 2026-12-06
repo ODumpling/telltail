@@ -1,0 +1,27 @@
+{
+  "id": "test-plugin",
+  "name": "Test plugin",
+  "version": "1.0.0",
+  "description": "Integration test plugin.",
+  "protocol": 1,
+  "capabilities": ["input", "output", "notifier"],
+  "command": "dotnet",
+  "args": ["TellTail.Plugins.TestPlugin.dll"],
+  "settings": [
+    {
+      "name": "mode",
+      "label": "Mode",
+      "type": "select",
+      "required": true,
+      "default": "output",
+      "options": ["input", "output", "notifier", "crash-on-start", "crash-after", "garbage", "huge-line", "hang", "hang-start", "env"]
+    },
+    { "name": "count", "label": "Events to send", "type": "number", "default": 3 },
+    { "name": "failTimes", "label": "Requests to fail first", "type": "number", "default": 0 },
+    { "name": "delayMs", "label": "Delay (ms)", "type": "number", "default": 200 },
+    { "name": "recordPath", "label": "Record to", "type": "string", "help": "File the plugin appends what it receives to." },
+    { "name": "pidPath", "label": "PID file", "type": "string" },
+    { "name": "token", "label": "Token", "type": "secret" },
+    { "name": "verbose", "label": "Verbose", "type": "boolean", "default": false }
+  ]
+}
