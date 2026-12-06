@@ -218,7 +218,7 @@ See [HTTP checks](/features/http-checks).
 | `Plugins:MaxRestartDelay` | `00:05:00` | Longest wait before a restart (at least `RestartDelay`) |
 | `Plugins:MaxCrashes` | `5` | Crashes within `CrashWindow` after which an instance is `failed` and not restarted until it is changed or restarted |
 | `Plugins:CrashWindow` | `00:10:00` | See `MaxCrashes` |
-| `Plugins:MaxLineBytes` | `1048576` | Longest line read from a plugin (64 KiB to 64 MiB), sent to it in `initialize`; longer lines are skipped and logged, and a request that long is answered with an error (`tooLarge`). The SDK keeps an input's messages within it |
+| `Plugins:MaxLineBytes` | `1048576` | Longest line read from a plugin (64 KiB to 64 MiB), sent to it in `initialize`; longer lines are skipped and logged, and a request that long is answered with an error (`tooLarge`). The SDK keeps an input's messages within it. An input instance can hold about 9 lines of this size at once (4 requests being stored, 4 waiting, and the line being read) |
 | `Plugins:MaxBatchEvents` | `1000` | Most events an input sends in one `events` message |
 | `Plugins:MaxLogLinesPerMinute` | `600` | Most lines (standard error and `log` messages) logged per instance per minute; the rest are counted |
 

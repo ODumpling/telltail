@@ -52,7 +52,9 @@ public sealed class PluginContext
 
     /// <summary>
     /// How long one <c>events</c> message may take to be sent and answered (the server waits while its ingest queue is
-    /// full) before <see cref="SendEventsAsync"/> throws <see cref="TimeoutException"/>; 5 minutes by default.
+    /// full) before <see cref="SendEventsAsync"/> throws <see cref="TimeoutException"/>; 5 minutes by default. It applies
+    /// twice at most: to waiting for earlier messages to be written, then to writing the message and its answer (after any
+    /// wait for a free request slot, see <see cref="MaxConcurrentRequests"/>).
     /// </summary>
     public TimeSpan EventsTimeout { get; set; } = TimeSpan.FromMinutes(5);
 
@@ -62,6 +64,10 @@ public sealed class PluginContext
     /// <see cref="MaxBatchEvents"/> events and <see cref="MaxLineBytes"/> bytes; an event that alone is larger is dropped,
     /// counted as rejected and logged.
     /// </summary>
+    /// <remarks>
+    /// The messages are sent in order. When one fails, the events of the messages before it were stored: a caller that
+    /// sends the whole list again stores those twice.
+    /// </remarks>
     /// <exception cref="PluginRpcException">The server answered with an error: the events of that message may not be stored.</exception>
     /// <exception cref="TimeoutException">A message wasn't answered within <see cref="EventsTimeout"/>: its events may or may not be stored.</exception>
     /// <exception cref="PluginConnectionClosedException">The server closed the connection (it is stopping the plugin).</exception>
@@ -81,7 +87,7 @@ public sealed class PluginContext
                 continue;
             }
 
-            if (batch.Count == MaxBatchEvents || batchBytes + bytes.Length + 1 > room)
+            if (batch.Count > 0 && (batch.Count == MaxBatchEvents || batchBytes + bytes.Length + 1 > room))
             {
                 (accepted, rejected) = Add((accepted, rejected), await SendAsync(batch, cancellationToken));
                 batch = [];

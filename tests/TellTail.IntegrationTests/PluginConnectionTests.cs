@@ -167,14 +167,14 @@ public sealed class PluginConnectionTests
     [Fact]
     public async Task Waiting_for_earlier_writes_doesnt_use_up_a_requests_time_to_write()
     {
-        // Every write takes 1 s; each request may take 1.5 s.
+        // Every write takes 2 s; each request may take 3 s (a shared budget would need 4 s for the second).
         var toPeer = new Pipe();
         var fromConnection = new Pipe();
-        await using var connection = new PluginConnection(toPeer.Reader.AsStream(), new SlowStream(fromConnection.Writer.AsStream(), TimeSpan.FromSeconds(1)), 64 * 1024);
+        await using var connection = new PluginConnection(toPeer.Reader.AsStream(), new SlowStream(fromConnection.Writer.AsStream(), TimeSpan.FromSeconds(2)), 64 * 1024);
         _ = Task.Run(() => connection.RunAsync(CancellationToken.None), Ct);
-        var timeout = TimeSpan.FromMilliseconds(1500);
+        var timeout = TimeSpan.FromSeconds(3);
 
-        // The second waits about 1 s for the first's write, then gets its own 1.5 s (not 0.5 s) to be written and answered.
+        // The second waits about 2 s for the first's write, then gets its own 3 s (not 1 s) to be written and answered.
         var first = connection.RequestAsync("events", (JsonNode?)null, timeout, Ct);
         var second = connection.RequestAsync("events", (JsonNode?)null, timeout, Ct);
         using var reader = new StreamReader(fromConnection.Reader.AsStream(), Encoding.UTF8);

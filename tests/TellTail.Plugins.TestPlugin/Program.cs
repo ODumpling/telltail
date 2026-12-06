@@ -250,7 +250,15 @@ internal static class StandardOutput
         }
         else if (OperatingSystem.IsLinux())
         {
-            CloseLinux(1);
+            try
+            {
+                CloseLinux(1);
+            }
+            catch (DllNotFoundException)
+            {
+                // musl (e.g. Alpine) has no libc.so.6.
+                CloseUnix(1);
+            }
         }
         else
         {
