@@ -11,7 +11,7 @@ namespace TellTail.Ingest.Syslog;
 /// </summary>
 public enum SyslogFormat
 {
-    /// <summary>RFC 5424 when the header has a version (<c>&lt;PRI&gt;1 </c>), else RFC 3164.</summary>
+    /// <summary>RFC 5424 when the header starts <c>&lt;PRI&gt;1 </c> and a timestamp (or <c>-</c>), else RFC 3164.</summary>
     Auto = 0,
 
     /// <summary>RFC 3164 (BSD): <c>&lt;PRI&gt;Mmm dd hh:mm:ss HOST TAG[pid]: MSG</c>.</summary>
@@ -33,10 +33,11 @@ public enum SyslogFormat
 /// </para>
 /// <para>
 /// Parsing is lenient, as real devices deviate: the PRI may be missing (no level, facility or severity then), RFC 3164
-/// may lack the hostname or the tag, or carry an ISO 8601 timestamp or a year. Its timestamp has no year or zone: UTC
-/// of the current year, or of the year before when that would be more than a day ahead of <c>receivedAt</c>. A missing
-/// or unreadable timestamp, or one outside 1970 to 2149-06-06, is <c>receivedAt</c>. Whatever can't be parsed is the
-/// message. NUL characters (which stored text can't hold) become U+FFFD; trailing line ends and NULs are dropped.
+/// may lack the hostname or the tag, or carry an ISO 8601 timestamp or a year. Its timestamp has no zone: it is read in
+/// the given time zone (UTC by default), as is an ISO 8601 timestamp without an offset. Without a year, it takes the
+/// latest of next year, this year and last year that is at most 31 days after <c>receivedAt</c>. A missing or unreadable
+/// timestamp, or one outside 1970 to 2149-06-06, is <c>receivedAt</c>. Whatever can't be parsed is the message. NUL
+/// characters (which stored text can't hold) become U+FFFD; trailing line ends and NULs are dropped.
 /// </para>
 /// </remarks>
 public static partial class SyslogParser
@@ -71,22 +72,27 @@ public static partial class SyslogParser
 
     /// <summary>Parses one message (UTF-8; invalid bytes become U+FFFD).</summary>
     /// <param name="defaultHost">Resource <c>host.name</c> when the message names no host (e.g. the sender's address).</param>
-    public static LogEvent Parse(ReadOnlySpan<byte> message, DateTimeOffset receivedAt, SyslogFormat format = SyslogFormat.Auto, string? defaultHost = null) =>
-        Parse(Encoding.UTF8.GetString(message), receivedAt, format, defaultHost);
+    /// <param name="timeZone">The zone of timestamps without an offset (RFC 3164's); null is UTC.</param>
+    public static LogEvent Parse(
+        ReadOnlySpan<byte> message, DateTimeOffset receivedAt, SyslogFormat format = SyslogFormat.Auto, string? defaultHost = null, TimeZoneInfo? timeZone = null) =>
+        Parse(Encoding.UTF8.GetString(message), receivedAt, format, defaultHost, timeZone);
 
-    /// <inheritdoc cref="Parse(ReadOnlySpan{byte}, DateTimeOffset, SyslogFormat, string?)"/>
-    public static LogEvent Parse(string message, DateTimeOffset receivedAt, SyslogFormat format = SyslogFormat.Auto, string? defaultHost = null)
+    /// <inheritdoc cref="Parse(ReadOnlySpan{byte}, DateTimeOffset, SyslogFormat, string?, TimeZoneInfo?)"/>
+    public static LogEvent Parse(
+        string message, DateTimeOffset receivedAt, SyslogFormat format = SyslogFormat.Auto, string? defaultHost = null, TimeZoneInfo? timeZone = null)
     {
         var text = Clean(message);
         var parsed = new Parsed();
         var pos = 0;
+        var zone = timeZone ?? TimeZoneInfo.Utc;
         parsed.Pri = ReadPri(text, ref pos);
 
         var versionEnd = pos;
-        var hasVersion = parsed.Pri is not null && ReadVersion(text, ref versionEnd);
+        var hasVersion = parsed.Pri is not null && ReadVersion(text, ref versionEnd)
+            && (format == SyslogFormat.Rfc5424 || Looks5424(text, pos, versionEnd));
         if (format != SyslogFormat.Rfc3164 && hasVersion)
         {
-            Parse5424(text, versionEnd, parsed);
+            Parse5424(text, versionEnd, zone, parsed);
         }
         else if (format == SyslogFormat.Rfc5424)
         {
@@ -94,7 +100,7 @@ public static partial class SyslogParser
         }
         else
         {
-            Parse3164(text, pos, receivedAt, parsed);
+            Parse3164(text, pos, receivedAt, zone, parsed);
         }
 
         return ToEvent(parsed, receivedAt, defaultHost);
@@ -214,10 +220,59 @@ public static partial class SyslogParser
         return true;
     }
 
-    private static void Parse5424(string text, int pos, Parsed parsed)
+    /// <summary>
+    /// Auto: whether a header with a VERSION is RFC 5424 rather than RFC 3164 text that starts with a number
+    /// (<c>&lt;13&gt;2 errors found</c>): VERSION <c>1</c>, then <c>-</c> or a timestamp.
+    /// </summary>
+    private static bool Looks5424(string text, int versionStart, int afterVersion)
+    {
+        if (afterVersion - versionStart != 2 || text[versionStart] != '1' || afterVersion >= text.Length)
+        {
+            return false;
+        }
+
+        var end = text.IndexOf(' ', afterVersion);
+        var token = text.AsSpan(afterVersion, (end < 0 ? text.Length : end) - afterVersion);
+        return token is "-" || (IsDateTime(token) && TryIsoTime(token.ToString(), TimeZoneInfo.Utc, out _));
+    }
+
+    /// <summary>An ISO 8601 date with a time (<c>yyyy-mm-ddThh:mm</c>...).</summary>
+    private static bool IsDateTime(ReadOnlySpan<char> token) => token.Length >= 16 && token[10] is 'T' or 't';
+
+    /// <summary>An ISO 8601 date/time; without an offset, read in <paramref name="zone"/>.</summary>
+    private static bool TryIsoTime(string token, TimeZoneInfo zone, out DateTimeOffset at)
+    {
+        if (!EventNormalizer.TryParseIsoDateTime(token, out at))
+        {
+            return false;
+        }
+
+        // Parsed as UTC when it has no offset: Z, or a sign after the date.
+        var hasOffset = token[^1] is 'Z' or 'z' || (token.Length > 10 && token.AsSpan(10).IndexOfAny('+', '-') >= 0);
+        if (!hasOffset && zone != TimeZoneInfo.Utc)
+        {
+            at = InZone(at.DateTime, zone) ?? at;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// A wall-clock time in <paramref name="zone"/>, or null when that is out of range. A time made ambiguous or skipped
+    /// by a clock change is read at the zone's standard offset.
+    /// </summary>
+    private static DateTimeOffset? InZone(DateTime local, TimeZoneInfo zone)
+    {
+        local = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
+        var offset = zone.IsInvalidTime(local) ? zone.BaseUtcOffset : zone.GetUtcOffset(local);
+        var utc = local.Ticks - offset.Ticks;
+        return utc < DateTime.MinValue.Ticks || utc > DateTime.MaxValue.Ticks ? null : new DateTimeOffset(local, offset);
+    }
+
+    private static void Parse5424(string text, int pos, TimeZoneInfo zone, Parsed parsed)
     {
         var timestamp = Token(text, ref pos);
-        if (timestamp is not null && EventNormalizer.TryParseIsoDateTime(timestamp, out var at))
+        if (timestamp is not null && TryIsoTime(timestamp, zone, out var at))
         {
             parsed.Timestamp = at;
         }
@@ -373,10 +428,10 @@ public static partial class SyslogParser
         return pos > start ? text[start..pos] : null;
     }
 
-    private static void Parse3164(string text, int pos, DateTimeOffset receivedAt, Parsed parsed)
+    private static void Parse3164(string text, int pos, DateTimeOffset receivedAt, TimeZoneInfo zone, Parsed parsed)
     {
         var hasTimestamp = false;
-        if (BsdTimestamp().Match(text, pos) is { Success: true } bsd && TryBsdTime(bsd, receivedAt, out var at))
+        if (BsdTimestamp().Match(text, pos) is { Success: true } bsd && TryBsdTime(bsd, receivedAt, zone, out var at))
         {
             parsed.Timestamp = at;
             pos += bsd.Length;
@@ -386,7 +441,7 @@ public static partial class SyslogParser
         {
             var end = pos;
             if (Token(text, ref end) is { } token && token.Length >= 10 && char.IsAsciiDigit(token[0])
-                && EventNormalizer.TryParseIsoDateTime(token, out var iso))
+                && TryIsoTime(token, zone, out var iso))
             {
                 parsed.Timestamp = iso;
                 pos = end;
@@ -395,6 +450,17 @@ public static partial class SyslogParser
         }
 
         pos = SkipSpaces(text, pos);
+
+        // Network devices send `HOST: %FACILITY-SEVERITY-MNEMONIC: text`: a `word:` followed by `%` is the host, not
+        // the tag, and the rest (from the `%`) is the message.
+        if (hasTimestamp && Tag().Match(text, pos) is { Success: true } device && !device.Groups["pid"].Success
+            && device.Groups["name"].ValueSpan.ContainsAnyExcept(Digits)
+            && SkipSpaces(text, pos + device.Length) is var next && next < text.Length && text[next] == '%')
+        {
+            parsed.Host = device.Groups["name"].Value;
+            parsed.Message = text[next..];
+            return;
+        }
 
         // HOSTNAME follows the timestamp, unless the next word is already the tag.
         if (hasTimestamp && !Tag().Match(text, pos).Success && !IsColon(text, pos))
@@ -445,7 +511,10 @@ public static partial class SyslogParser
 
     private static readonly string[] Months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-    private static bool TryBsdTime(Match match, DateTimeOffset receivedAt, out DateTimeOffset at)
+    /// <summary>How far after its receipt a timestamp without a year may be (a sender's clock or zone ahead).</summary>
+    private static readonly TimeSpan MaxAhead = TimeSpan.FromDays(31);
+
+    private static bool TryBsdTime(Match match, DateTimeOffset receivedAt, TimeZoneInfo zone, out DateTimeOffset at)
     {
         at = default;
         var month = Array.IndexOf(Months, match.Groups["month"].Value.ToLowerInvariant()) + 1;
@@ -468,9 +537,20 @@ public static partial class SyslogParser
         }
         else
         {
-            // No year: this year, unless that is more than a day ahead (a December message read in January).
-            var now = receivedAt.ToUniversalTime();
-            date = Date(now.Year) is { } current && current <= now.AddDays(1) ? current : Date(now.Year - 1);
+            // No year: the latest of next year, this year and last year that is at most MaxAhead after it was
+            // received. A December message read on 1 January is last year's; a 1 January one read late on 31 December
+            // (a clock or zone ahead) is next year's; one a few days ahead stays in this year; an old one is in the
+            // past, not months ahead. A 29 February with no such year near is not read as a date.
+            var year = TimeZoneInfo.ConvertTime(receivedAt, zone).Year;
+            date = null;
+            foreach (var candidate in (ReadOnlySpan<int>)[year + 1, year, year - 1])
+            {
+                if (Date(candidate) is { } d && d - receivedAt <= MaxAhead)
+                {
+                    date = d;
+                    break;
+                }
+            }
         }
 
         at = date.GetValueOrDefault();
@@ -478,7 +558,7 @@ public static partial class SyslogParser
 
         DateTimeOffset? Date(int year) => year is < 1 or > 9999 || day < 1 || day > DateTime.DaysInMonth(year, month)
             ? null
-            : new DateTimeOffset(year, month, day, hour, minute, second, TimeSpan.Zero).AddTicks(fraction);
+            : InZone(new DateTime(year, month, day, hour, minute, second).AddTicks(fraction), zone);
     }
 
     /// <summary><c>Mmm dd hh:mm:ss</c> (day space- or zero-padded), optionally with a year before the time and a fraction.</summary>

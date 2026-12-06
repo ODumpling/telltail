@@ -115,7 +115,9 @@ public sealed class SyslogFrameReader : IDisposable
                     return frame;
             }
 
-            var limit = Math.Min(Available, _maxMessageSize + 1);
+            // A message of the limit's length may end in CR LF: look one byte further for its line feed.
+            var crAtLimit = Available > _maxMessageSize && _buffer[_start + _maxMessageSize] == '\r';
+            var limit = Math.Min(Available, _maxMessageSize + (crAtLimit ? 2 : 1));
             var delimiter = Delimiter(_start, limit);
             if (delimiter >= 0)
             {
@@ -130,7 +132,7 @@ public sealed class SyslogFrameReader : IDisposable
                 return frame;
             }
 
-            if (Available > _maxMessageSize)
+            if (Available > _maxMessageSize && !(crAtLimit && Available == _maxMessageSize + 1 && !_eof))
             {
                 var frame = new SyslogFrame(_buffer.AsMemory(_start, _maxMessageSize), true);
                 _start += _maxMessageSize;
@@ -201,7 +203,9 @@ public sealed class SyslogFrameReader : IDisposable
         }
 
         var length = Math.Min(Available, _maxMessageSize);
-        var frame = new SyslogFrame(_buffer.AsMemory(_start, length), Available > length);
+        // Only a carriage return past the limit (an unterminated CR LF) cuts nothing.
+        var cut = Available > length && !(Available == length + 1 && _buffer[_start + length] == '\r');
+        var frame = new SyslogFrame(_buffer.AsMemory(_start, length), cut);
         _start = _end;
         return frame;
     }

@@ -57,15 +57,18 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:Syslog:Listeners:<n>:Protocol` | `Udp` | `Udp`, `Tcp` or `Tls` |
 | `Ingest:Syslog:Listeners:<n>:Port` | — | Required. `0` takes any free port (logged at startup) |
 | `Ingest:Syslog:Listeners:<n>:Address` | — | IP address to listen on. Unset: every address, IPv6 and IPv4 |
-| `Ingest:Syslog:Listeners:<n>:Format` | `Auto` | `Auto` (RFC 5424 when the header has a version, else RFC 3164), `Rfc5424` (or `5424`) or `Rfc3164` (or `3164`) |
+| `Ingest:Syslog:Listeners:<n>:Format` | `Auto` | `Auto` (RFC 5424 when the header has version `1` and a timestamp or `-`, else RFC 3164), `Rfc5424` (or `5424`) or `Rfc3164` (or `3164`) |
+| `Ingest:Syslog:Listeners:<n>:TimeZone` | `UTC` | Time zone (IANA or Windows id, e.g. `Europe/Berlin`) of timestamps without an offset: RFC 3164's, and ISO 8601 ones without one |
 | `Ingest:Syslog:Listeners:<n>:MinimumLevel` | — | Messages below this level are dropped on arrival |
 | `Ingest:Syslog:Listeners:<n>:Properties:<Property>` | — | Added to every event as text, overriding a property of the same name (`Ingest:Syslog:Listeners:0:Properties:site=dc1`) |
 | `Ingest:Syslog:Listeners:<n>:MaxMessageSize` | `65536` | Longer messages are cut to this many bytes (480 to 1048576) |
 | `Ingest:Syslog:Listeners:<n>:MaxConnections` | `100` | TCP and TLS: more connections at once are closed on arrival |
-| `Ingest:Syslog:Listeners:<n>:IdleTimeout` | `01:00:00` | TCP and TLS: a connection that completes no message for this long is closed |
-| `Ingest:Syslog:Listeners:<n>:Certificate:Path` | — | TLS (required): a PFX file, or a PEM certificate when `KeyPath` is set; relative to the content root |
+| `Ingest:Syslog:Listeners:<n>:IdleTimeout` | `01:00:00` | TCP and TLS: a connection that completes no message for this long is closed (at most `49.17:02:47`) |
+| `Ingest:Syslog:Listeners:<n>:FirstMessageTimeout` | `00:00:30` | TCP and TLS: a connection that completes no message this long after it opens (TLS: after its handshake) is closed, so silent connections can't hold the `MaxConnections` slots. `IdleTimeout` when shorter |
+| `Ingest:Syslog:Listeners:<n>:Certificate:Path` | — | TLS (required): a PFX file, or a PEM certificate when `KeyPath` is set; relative to the content root. Intermediate certificates in the file are sent with it |
 | `Ingest:Syslog:Listeners:<n>:Certificate:KeyPath` | — | TLS: the PEM private key file |
 | `Ingest:Syslog:Listeners:<n>:Certificate:Password` | — | TLS: the PFX password, or the encrypted PEM key's |
+| `Ingest:Syslog:MaxBufferedBytes` | `67108864` | Roughly how much memory (bytes) messages received but not yet queued for storage may take, across listeners (at most 10000 messages either way). Past it, TCP and TLS connections stop being read and UDP datagrams are dropped |
 
 ## Query
 

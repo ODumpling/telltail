@@ -13,7 +13,11 @@ using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
 
-/// <summary>A server with syslog listeners on free loopback ports: UDP, TCP (minimum level Warning, 1 KiB messages), TLS from a PFX and TLS from PEM files.</summary>
+/// <summary>
+/// A server with syslog listeners on free loopback ports: UDP (Europe/Berlin time), TCP (minimum level Warning, 1 KiB
+/// messages), TLS from a PFX and TLS from PEM files. Both TLS certificates are issued by an intermediate CA, whose
+/// certificate is in the PFX and the PEM bundle; clients trust only the root.
+/// </summary>
 public sealed class SyslogFixture : IAsyncDisposable
 {
     private const string PfxPassword = "pfx-secret";
@@ -22,14 +26,39 @@ public sealed class SyslogFixture : IAsyncDisposable
 
     public SyslogFixture()
     {
+        var now = DateTimeOffset.UtcNow;
+        using var rootKey = RSA.Create(2048);
+        var rootRequest = CaRequest("CN=TellTail Test Root", rootKey);
+        using var root = rootRequest.CreateSelfSigned(now.AddDays(-2), now.AddDays(3));
+        Root = X509CertificateLoader.LoadCertificate(root.RawData);
+
+        using var intermediateKey = RSA.Create(2048);
+        var intermediateRequest = CaRequest("CN=TellTail Test Intermediate", intermediateKey);
+        intermediateRequest.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(root, true, false));
+        using var intermediatePublic = intermediateRequest.Create(root, now.AddDays(-1), now.AddDays(2), Serial());
+        using var intermediate = intermediatePublic.CopyWithPrivateKey(intermediateKey);
+        IntermediateThumbprint = intermediate.Thumbprint;
+
         using var key = RSA.Create(2048);
         var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.1")], false));
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName("localhost");
+        request.CertificateExtensions.Add(names.Build());
+        request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(intermediate, true, false));
+        using var leafPublic = request.Create(intermediate, now.AddHours(-1), now.AddDays(1), Serial());
+        using var leaf = leafPublic.CopyWithPrivateKey(key);
+
+        // The PFX: the leaf with its key, and the intermediate.
         var pfx = Path.Combine(_certificates, "syslog.pfx");
-        File.WriteAllBytes(pfx, certificate.Export(X509ContentType.Pfx, PfxPassword));
+        File.WriteAllBytes(pfx, new X509Certificate2Collection { leaf, intermediatePublic }.Export(X509ContentType.Pfx, PfxPassword)!);
+
+        // The PEM bundle, intermediate first: the leaf is the one that matches the key.
         var pem = Path.Combine(_certificates, "syslog.crt");
         var pemKey = Path.Combine(_certificates, "syslog.key");
-        File.WriteAllText(pem, certificate.ExportCertificatePem());
+        File.WriteAllText(pem, intermediatePublic.ExportCertificatePem() + "\n" + leafPublic.ExportCertificatePem() + "\n");
         File.WriteAllText(pemKey, key.ExportPkcs8PrivateKeyPem());
 
         Server = TellTailFactory.With(new Dictionary<string, string>
@@ -37,6 +66,7 @@ public sealed class SyslogFixture : IAsyncDisposable
             ["Ingest:Syslog:Listeners:0:Protocol"] = "Udp",
             ["Ingest:Syslog:Listeners:0:Port"] = "0",
             ["Ingest:Syslog:Listeners:0:Address"] = "127.0.0.1",
+            ["Ingest:Syslog:Listeners:0:TimeZone"] = "Europe/Berlin",
             ["Ingest:Syslog:Listeners:0:Properties:Source"] = "udp-listener",
             ["Ingest:Syslog:Listeners:1:Protocol"] = "tcp",
             ["Ingest:Syslog:Listeners:1:Port"] = "0",
@@ -67,11 +97,28 @@ public sealed class SyslogFixture : IAsyncDisposable
     /// <summary>UDP, TCP, TLS (PFX), TLS (PEM).</summary>
     public IReadOnlyList<IPEndPoint> EndPoints { get; }
 
+    /// <summary>The CA the TLS certificates chain to (public part).</summary>
+    public X509Certificate2 Root { get; }
+
+    public string IntermediateThumbprint { get; }
+
     public async ValueTask DisposeAsync()
     {
         await Server.DisposeAsync();
+        Root.Dispose();
         Directory.Delete(_certificates, recursive: true);
     }
+
+    private static CertificateRequest CaRequest(string subject, RSA key)
+    {
+        var request = new CertificateRequest(subject, key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+        return request;
+    }
+
+    private static byte[] Serial() => RandomNumberGenerator.GetBytes(8);
 }
 
 public sealed class SyslogIngestTests(SyslogFixture fixture) : IClassFixture<SyslogFixture>
@@ -162,13 +209,32 @@ public sealed class SyslogIngestTests(SyslogFixture fixture) : IClassFixture<Sys
     [Theory]
     [InlineData(2)]
     [InlineData(3)]
-    public async Task Tls_listener_takes_messages_over_tls(int listener)
+    public async Task Tls_listener_sends_its_chain_and_takes_messages_over_tls(int listener)
     {
         var run = Run();
         using var tcp = new TcpClient();
         await tcp.ConnectAsync(fixture.EndPoints[listener], Ct);
-        await using var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, (_, _, _, _) => true);
+
+        // The client trusts only the root: the chain builds only with the intermediate the server sent.
+        var sentIntermediate = false;
+        var chainBuilt = false;
+        await using var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false, (_, certificate, chain, _) =>
+        {
+            var sent = chain!.ChainPolicy.ExtraStore;
+            sentIntermediate = sent.Any(c => c.Thumbprint == fixture.IntermediateThumbprint);
+            using var custom = new X509Chain();
+            custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            custom.ChainPolicy.CustomTrustStore.Add(fixture.Root);
+            custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            custom.ChainPolicy.DisableCertificateDownloads = true;
+            custom.ChainPolicy.ExtraStore.AddRange(sent);
+            using var leaf = X509CertificateLoader.LoadCertificate(certificate!.GetRawCertData());
+            chainBuilt = custom.Build(leaf);
+            return chainBuilt;
+        });
         await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "localhost" }, Ct);
+        Assert.True(sentIntermediate, "the server did not send the intermediate certificate");
+        Assert.True(chainBuilt);
         await tls.WriteAsync(Encoding.UTF8.GetBytes(Octets($"<11>1 2026-12-03T10:00:00Z tls-host secure - - [m@1 run=\"{run}\"] over tls")), Ct);
         await tls.FlushAsync(Ct);
 
@@ -176,6 +242,36 @@ public sealed class SyslogIngestTests(SyslogFixture fixture) : IClassFixture<Sys
         Assert.Equal("over tls", e.Message);
         Assert.Equal("secure", e.Service);
         Assert.Equal("tls-host", e.Resource["host.name"]);
+    }
+
+    [Fact]
+    public async Task Timestamps_without_an_offset_are_read_in_the_listeners_time_zone()
+    {
+        var run = Run();
+        using var udp = new UdpClient();
+        await udp.SendAsync(Encoding.UTF8.GetBytes($"<13>Jul 01 2026 10:00:00 host app: summer {run}"), Udp, Ct);
+        await udp.SendAsync(Encoding.UTF8.GetBytes($"<13>1 2026-12-03T10:00:00 host app - - - winter {run}"), Udp, Ct);
+
+        var events = await WaitForEventsAsync(run, 2);
+        Assert.Equal(new DateTimeOffset(2026, 7, 1, 8, 0, 0, TimeSpan.Zero), events.Single(e => e.Message.StartsWith("summer", StringComparison.Ordinal)).Timestamp);
+        Assert.Equal(new DateTimeOffset(2026, 12, 3, 9, 0, 0, TimeSpan.Zero), events.Single(e => e.Message.StartsWith("winter", StringComparison.Ordinal)).Timestamp);
+    }
+
+    [Fact]
+    public async Task Default_redaction_rules_apply_to_the_message_and_structured_data()
+    {
+        var saved = await fixture.Client.PutAsJsonAsync("/api/redaction", new { rules = new[] { new { pattern = "*ssn*", action = "mask" } } }, Ct);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+
+        var run = Run();
+        using var udp = new UdpClient();
+        await udp.SendAsync(Encoding.UTF8.GetBytes(
+            $"<13>1 2026-12-03T10:00:00Z host app - - [person@1 ssn=\"123-45-6789\"] checked ssn 123-45-6789 for {run}"), Udp, Ct);
+
+        var e = Assert.Single(await WaitForEventsAsync(run, 1));
+        Assert.Equal("[REDACTED]", e.Attributes["person@1.ssn"].GetString());
+        Assert.Equal($"checked ssn [REDACTED] for {run}", e.Message);
+        Assert.DoesNotContain("123-45-6789", e.MessageTemplate, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -250,6 +346,25 @@ public sealed class SyslogStartupTests
     }
 
     [Fact]
+    public async Task Timeouts_too_long_for_a_timer_and_unknown_time_zones_fail_startup()
+    {
+        var error = await StartupErrorAsync(new()
+        {
+            ["Ingest:Syslog:Listeners:0:Protocol"] = "Tcp",
+            ["Ingest:Syslog:Listeners:0:Port"] = "0",
+            ["Ingest:Syslog:Listeners:0:IdleTimeout"] = "50.00:00:00",
+            ["Ingest:Syslog:Listeners:0:FirstMessageTimeout"] = "00:00:00",
+            ["Ingest:Syslog:Listeners:0:TimeZone"] = "Mars/Olympus_Mons",
+            ["Ingest:Syslog:MaxBufferedBytes"] = "0",
+        });
+
+        Assert.Contains("Ingest:Syslog:Listeners:0:IdleTimeout must be at most 49.17:02:47 (about 49.7 days).", error);
+        Assert.Contains("Ingest:Syslog:Listeners:0:FirstMessageTimeout must be positive.", error);
+        Assert.Contains("Ingest:Syslog:Listeners:0:TimeZone 'Mars/Olympus_Mons' is not a known time zone", error);
+        Assert.Contains("Ingest:Syslog:MaxBufferedBytes must be positive.", error);
+    }
+
+    [Fact]
     public async Task Unknown_protocol_fails_startup()
     {
         var error = await StartupErrorAsync(new()
@@ -287,7 +402,7 @@ public sealed class SyslogStartupTests
             ["Ingest:Syslog:Listeners:0:Port"] = "0",
             ["Ingest:Syslog:Listeners:0:Address"] = "127.0.0.1",
             ["Ingest:Syslog:Listeners:0:MaxConnections"] = "1",
-            ["Ingest:Syslog:Listeners:0:IdleTimeout"] = "00:00:01",
+            ["Ingest:Syslog:Listeners:0:IdleTimeout"] = "00:00:03",
         });
         IPEndPoint endPoint;
         using var first = new TcpClient();
@@ -297,10 +412,10 @@ public sealed class SyslogStartupTests
             await first.ConnectAsync(endPoint, Ct);
             await first.GetStream().WriteAsync("<13>1 - - - - - - keeps the connection busy\n"u8.ToArray(), Ct);
 
-            // The second connection is over MaxConnections: closed at once.
+            // The second connection is over MaxConnections: closed at once (well before the first goes idle).
             using var second = new TcpClient();
             await second.ConnectAsync(endPoint, Ct);
-            Assert.Equal(0, await ReadAsync(second, TimeSpan.FromSeconds(5)));
+            Assert.Equal(0, await ReadAsync(second, TimeSpan.FromSeconds(2)));
 
             // The first is closed once idle for IdleTimeout.
             Assert.Equal(0, await ReadAsync(first, TimeSpan.FromSeconds(10)));
@@ -313,6 +428,33 @@ public sealed class SyslogStartupTests
         // Stopped: the port is free again.
         using var again = new TcpListener(endPoint);
         again.Start();
+    }
+
+    [Fact]
+    public async Task Connection_that_sends_no_message_is_closed_after_the_first_message_timeout()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string>
+        {
+            ["Ingest:Syslog:Listeners:0:Protocol"] = "Tcp",
+            ["Ingest:Syslog:Listeners:0:Port"] = "0",
+            ["Ingest:Syslog:Listeners:0:Address"] = "127.0.0.1",
+            ["Ingest:Syslog:Listeners:0:FirstMessageTimeout"] = "00:00:01",
+        });
+        var endPoint = Assert.Single(server.Services.GetRequiredService<SyslogListeners>().EndPoints);
+        using var silent = new TcpClient();
+        await silent.ConnectAsync(endPoint, Ct);
+        using var talking = new TcpClient();
+        await talking.ConnectAsync(endPoint, Ct);
+        await talking.GetStream().WriteAsync("<13>1 - - - - - - hello\n"u8.ToArray(), Ct);
+
+        // An unfinished message doesn't count.
+        await silent.GetStream().WriteAsync("<13>1 - - - - - - no line feed"u8.ToArray(), Ct);
+        Assert.Equal(0, await ReadAsync(silent, TimeSpan.FromSeconds(10)));
+
+        // One that sent a message is kept until IdleTimeout (an hour).
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        wait.CancelAfter(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => Assert.Equal(0, await talking.GetStream().ReadAsync(new byte[16], wait.Token)));
     }
 
     [Fact]
@@ -388,5 +530,56 @@ public sealed class SyslogStartupTests
         var listeners = host.Services.GetRequiredService<SyslogListeners>();
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => listeners.StartAsync(TestContext.Current.CancellationToken));
         return error.Message;
+    }
+}
+
+public sealed class SyslogByteBudgetTests
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public void Takes_until_the_limit_and_always_lets_one_message_in()
+    {
+        var budget = new SyslogByteBudget(1000);
+
+        Assert.True(budget.TryTake(600));
+        Assert.True(budget.TryTake(400));
+        Assert.False(budget.TryTake(1));
+        Assert.Equal(1000, budget.Used);
+
+        budget.Release(1000);
+        Assert.True(budget.TryTake(5000)); // larger than the budget, but nothing else is held
+        Assert.False(budget.TryTake(1));
+        budget.Release(5000);
+        Assert.Equal(0, budget.Used);
+    }
+
+    [Fact]
+    public async Task Waiting_take_goes_on_once_room_is_released()
+    {
+        var budget = new SyslogByteBudget(1000);
+        Assert.True(budget.TryTake(900));
+
+        var waiting = budget.TakeAsync(500, Ct).AsTask();
+        await Task.Delay(100, Ct);
+        Assert.False(waiting.IsCompleted);
+
+        budget.Release(900);
+        await waiting.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        Assert.Equal(500, budget.Used);
+    }
+
+    [Fact]
+    public async Task Waiting_take_stops_on_cancel_without_taking()
+    {
+        var budget = new SyslogByteBudget(1000);
+        Assert.True(budget.TryTake(1000));
+        using var cancel = new CancellationTokenSource();
+
+        var waiting = budget.TakeAsync(10, cancel.Token).AsTask();
+        await cancel.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        Assert.Equal(1000, budget.Used);
     }
 }

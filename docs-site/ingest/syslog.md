@@ -49,17 +49,21 @@ The same in `appsettings.json`:
 | `Protocol` | `Udp` | `Udp`, `Tcp` or `Tls` |
 | `Port` | — | Required. `0` takes any free port (logged at startup) |
 | `Address` | — | IP address to listen on; unset is every address, IPv6 and IPv4 |
-| `Format` | `Auto` | `Auto` (RFC 5424 when the header has a version, else RFC 3164), `Rfc5424` (or `5424`) or `Rfc3164` (or `3164`) |
+| `Format` | `Auto` | `Auto` (RFC 5424 when the header has version `1` followed by a timestamp or `-`, else RFC 3164), `Rfc5424` (or `5424`) or `Rfc3164` (or `3164`), in any case |
+| `TimeZone` | `UTC` | The time zone of timestamps without an offset (RFC 3164's, and ISO 8601 ones without one): an IANA or Windows id such as `Europe/Berlin` |
 | `MinimumLevel` | — | Messages below this level are dropped on arrival |
 | `Properties:<name>` | — | Added to every event as text, overriding a property of the same name |
 | `MaxMessageSize` | `65536` | Longer messages are cut to this many bytes (480 to 1048576) |
 | `MaxConnections` | `100` | TCP and TLS: more connections at once are closed on arrival |
-| `IdleTimeout` | `01:00:00` | TCP and TLS: a connection that completes no message for this long is closed |
-| `Certificate:Path` | — | TLS: a PFX file, or a PEM certificate when `KeyPath` is set. Relative paths resolve against the content root |
+| `IdleTimeout` | `01:00:00` | TCP and TLS: a connection that completes no message for this long is closed (at most `49.17:02:47`) |
+| `FirstMessageTimeout` | `00:00:30` | TCP and TLS: a connection that completes no message this long after it opens (TLS: after its handshake) is closed, so silent connections can't hold the `MaxConnections` slots. `IdleTimeout` when that is shorter |
+| `Certificate:Path` | — | TLS: a PFX file, or a PEM certificate when `KeyPath` is set; either may hold the intermediate certificates too. Relative paths resolve against the content root |
 | `Certificate:KeyPath` | — | TLS: the PEM private key |
 | `Certificate:Password` | — | TLS: the PFX password, or the PEM key's |
 
-Startup fails, naming the setting, when a listener is invalid: an unknown protocol, no port, a port that is already taken, a TLS listener without a readable certificate, and so on.
+Startup fails, naming the setting, when a listener is invalid: an unknown protocol, no port, a port that is already taken, an unknown time zone, a TLS listener without a readable certificate, and so on.
+
+`Ingest:Syslog:MaxBufferedBytes` (64 MiB by default) caps the memory taken by messages received but not yet queued for storage, across listeners; see [Limits and delivery](#limits-and-delivery).
 
 Use ports above 1023 (`5514`, `6514`) unless the server may bind privileged ports: the Linux service and the Kubernetes chart run unprivileged. The Docker image can bind any port; publish it with its protocol, e.g. `-p 514:5514/udp -p 5514:5514/tcp`. On Windows, open the port in the firewall (the installer opens the HTTP ports only).
 
@@ -105,8 +109,11 @@ Structured-data names hold `@` and `.`, so quote them in queries:
 BSD syslog is loosely specified and devices deviate from it, so it is read leniently:
 
 - `<PRI>Mmm dd hh:mm:ss HOST TAG[pid]: MSG`, where the PRI, hostname, tag and pid may each be missing. The timestamp may also carry a year (`Mmm dd yyyy hh:mm:ss`) and fractional seconds, or be ISO 8601 (`2026-12-05T10:00:00+01:00`).
-- A timestamp without a year is taken as UTC in the current year, or in the year before when that would put it more than a day in the future (a December message read in January).
+- The timestamp has no zone: it is read in the listener's `TimeZone` (UTC unless set). Set it to the devices' zone when they log local time.
+- Without a year, the timestamp takes the latest of next year, this year and last year that is at most 31 days after the message arrived: a December message read in January is last year's, a 1 January message read late on 31 December (a clock or zone ahead) is next year's, and an old message stays in the past rather than months ahead. A 29 February with no leap year that near is not read as a timestamp.
 - A word ending in `:` (or `[pid]:`) right after the timestamp is the tag, not the host. An all-digit tag (a sequence number some devices send) is left in the message.
+- Network devices often send `HOST: %FACILITY-SEVERITY-MNEMONIC: text` (`router1: %LINK-3-UPDOWN: down`): a word ending in `:` followed by `%` is the host, there is no service, and the message starts at the `%`.
+- In `Auto` format, a message is RFC 5424 only when its header is `<PRI>1 ` followed by a timestamp or `-`; `<13>2 errors found` is RFC 3164 text.
 - Anything that can't be read this way is kept as the message, with the defaults above.
 
 ## Senders
@@ -156,11 +163,14 @@ Point several devices at one listener and tell them apart by `@Resource.host.nam
 
 Give a `Tls` listener a certificate its senders trust: a PFX file (`Certificate:Path` + `Certificate:Password`), or a PEM certificate (`Certificate:Path`) with its PEM key (`Certificate:KeyPath`, and `Certificate:Password` if the key is encrypted). The certificate is read at startup; restart the server after replacing it.
 
+Include the intermediate certificates, so senders that trust only the root CA can build the chain: in the PFX, or after the certificate in the PEM file (a "full chain" file). The server certificate is the one with the private key (PFX) or the one matching the key (PEM); the others are sent with it.
+
 ## Limits and delivery
 
 - Messages longer than `MaxMessageSize` (64 KiB by default) are cut to it; the rest of the frame is skipped, so the connection carries on.
 - Every message goes through the same ingest queue as HTTP ingest, with the default [redaction](/ingest/redaction) rules (key rules don't apply: there is no key) and the listener's minimum level and properties.
-- Syslog has no acknowledgements. While the ingest queue is full, received messages wait (up to 10000) and are retried; when that fills too, TCP and TLS connections stop being read (senders buffer or block) and UDP datagrams are dropped.
+- Syslog has no acknowledgements. While the ingest queue is full, received messages wait (up to 10000, and up to roughly `Ingest:Syslog:MaxBufferedBytes` of memory, 64 MiB by default) and are retried; when that fills too, TCP and TLS connections stop being read (senders buffer or block) and UDP datagrams are dropped.
+- A TCP or TLS connection must complete its first message within `FirstMessageTimeout` (30 seconds) and then one at least every `IdleTimeout`, or it is closed.
 - Messages received but not yet queued when the server stops are lost. The server stops listening first.
 - Message contents are never written to the server's log.
 

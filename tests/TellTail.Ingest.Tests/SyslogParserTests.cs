@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Ingest.Syslog;
@@ -127,12 +128,12 @@ public sealed class SyslogParserTests
     }
 
     [Theory]
-    [InlineData("<13>1 not-a-time host app - - - msg")]
-    [InlineData("<13>1 1969-12-31T23:59:59Z host app - - - msg")]
-    [InlineData("<13>1 2200-01-01T00:00:00Z host app - - - msg")]
-    public void Rfc5424_unreadable_or_out_of_range_time_is_the_receipt_time(string message)
+    [InlineData("<13>1 not-a-time host app - - - msg", SyslogFormat.Rfc5424)] // Auto: RFC 3164
+    [InlineData("<13>1 1969-12-31T23:59:59Z host app - - - msg", SyslogFormat.Auto)]
+    [InlineData("<13>1 2200-01-01T00:00:00Z host app - - - msg", SyslogFormat.Auto)]
+    public void Rfc5424_unreadable_or_out_of_range_time_is_the_receipt_time(string message, SyslogFormat format)
     {
-        var e = SyslogParser.Parse(message, Now);
+        var e = SyslogParser.Parse(message, Now, format);
 
         Assert.Equal(Now, e.Timestamp);
         Assert.Equal("msg", e.Message);
@@ -232,6 +233,7 @@ public sealed class SyslogParserTests
     [InlineData("<013>text", "<013>text")]
     [InlineData("<189>123: *Mar  1 18:46:11.123: %SYS-5-CONFIG_I: Configured", "123: *Mar  1 18:46:11.123: %SYS-5-CONFIG_I: Configured")]
     [InlineData("<13>Feb 30 10:00:00 host app: x", "Feb 30 10:00:00 host app: x")]
+    [InlineData("<13>Feb 29 10:00:00 host app: x", "Feb 29 10:00:00 host app: x")]
     [InlineData("", "")]
     public void Unparsable_input_is_the_message(string message, string expected)
     {
@@ -263,15 +265,67 @@ public sealed class SyslogParserTests
 
     [Theory]
     [InlineData("2027-01-01T00:00:05Z", "Dec 31 23:59:58", "2026-12-31T23:59:58Z")]
+    [InlineData("2027-01-01T01:00:00Z", "Dec 31 23:00:00", "2026-12-31T23:00:00Z")]
+    [InlineData("2026-12-31T22:00:00Z", "Jan  1 08:00:00", "2027-01-01T08:00:00Z")]
     [InlineData("2026-06-15T22:00:00Z", "Jun 15 23:00:00", "2026-06-15T23:00:00Z")]
-    [InlineData("2026-06-15T00:00:00Z", "Jun 16 10:00:00", "2025-06-16T10:00:00Z")]
+    [InlineData("2026-06-15T00:00:00Z", "Jun 16 10:00:00", "2026-06-16T10:00:00Z")]
+    [InlineData("2026-06-15T00:00:00Z", "Jun 17 00:00:00", "2026-06-17T00:00:00Z")] // a clock two days fast
+    [InlineData("2026-12-05T12:00:00Z", "Feb  5 17:32:18", "2026-02-05T17:32:18Z")] // an old message, not one months ahead
     [InlineData("2028-03-01T00:00:00Z", "Feb 29 10:00:00", "2028-02-29T10:00:00Z")]
+    [InlineData("2029-01-15T00:00:00Z", "Feb 29 10:00:00", "2028-02-29T10:00:00Z")]
     [InlineData("2027-03-01T00:00:00Z", "Feb 28 10:00:00", "2027-02-28T10:00:00Z")]
-    public void Rfc3164_time_takes_the_current_year_unless_more_than_a_day_ahead(string receivedAt, string stamp, string expected)
+    public void Rfc3164_time_without_a_year_takes_the_latest_year_at_most_a_month_ahead(string receivedAt, string stamp, string expected)
     {
-        var e = SyslogParser.Parse($"<13>{stamp} host app: x", DateTimeOffset.Parse(receivedAt));
+        var e = SyslogParser.Parse($"<13>{stamp} host app: x", DateTimeOffset.Parse(receivedAt, CultureInfo.InvariantCulture));
 
-        Assert.Equal(DateTimeOffset.Parse(expected), e.Timestamp);
+        Assert.Equal(DateTimeOffset.Parse(expected, CultureInfo.InvariantCulture), e.Timestamp);
+        Assert.Equal("x", e.Message);
+    }
+
+    [Fact]
+    public void Timestamps_without_an_offset_are_read_in_the_time_zone()
+    {
+        var berlin = TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin");
+
+        Assert.Equal(At("2026-12-05T09:00:00Z"), SyslogParser.Parse("<13>Dec  5 10:00:00 host app: x", Now, timeZone: berlin).Timestamp);
+        Assert.Equal(At("2026-07-01T08:00:00Z"), SyslogParser.Parse("<13>Jul 01 2026 10:00:00 host app: x", Now, timeZone: berlin).Timestamp);
+        Assert.Equal(At("2026-12-05T09:00:00Z"), SyslogParser.Parse("<13>2026-12-05T10:00:00 host app: x", Now, timeZone: berlin).Timestamp);
+        Assert.Equal(At("2026-12-05T09:00:00Z"), SyslogParser.Parse("<13>1 2026-12-05T10:00:00 host app - - - x", Now, timeZone: berlin).Timestamp);
+
+        // An offset (or Z) wins over the zone.
+        Assert.Equal(At("2026-12-05T10:00:00Z"), SyslogParser.Parse("<13>1 2026-12-05T10:00:00Z host app - - - x", Now, timeZone: berlin).Timestamp);
+        Assert.Equal(At("2026-12-05T08:00:00Z"), SyslogParser.Parse("<13>2026-12-05T10:00:00+02:00 host app: x", Now, timeZone: berlin).Timestamp);
+
+        // The year is chosen in the zone: just after midnight on 1 January there, still 31 December in UTC.
+        var e = SyslogParser.Parse("<13>Jan  1 00:20:00 host app: x", At("2026-12-31T23:30:00Z"), timeZone: berlin);
+        Assert.Equal(At("2026-12-31T23:20:00Z"), e.Timestamp);
+        Assert.Equal(TimeSpan.Zero, e.Timestamp.Offset);
+    }
+
+    [Theory]
+    [InlineData("<13>2 errors found on disk", "2 errors found on disk")]
+    [InlineData("<13>3 users logged in", "3 users logged in")]
+    [InlineData("<13>1 users logged in", "1 users logged in")]
+    [InlineData("<13>10 2026-12-01T10:00:00Z host app - - - msg", "10 2026-12-01T10:00:00Z host app - - - msg")]
+    public void Auto_reads_text_starting_with_a_number_as_rfc3164(string message, string expected)
+    {
+        var e = SyslogParser.Parse(message, Now);
+
+        Assert.Equal(expected, e.Message);
+        Assert.Null(e.Service);
+        Assert.Empty(e.Resource);
+        Assert.Equal("user", Text(e, "facility"));
+    }
+
+    [Fact]
+    public void Rfc3164_network_device_host_before_a_percent_message_is_the_host()
+    {
+        var e = SyslogParser.Parse("<187>Jan 1 00:00:00 router1: %LINK-3-UPDOWN: down", Now);
+
+        Assert.Equal("router1", e.Resource["host.name"]);
+        Assert.Null(e.Service);
+        Assert.Equal("%LINK-3-UPDOWN: down", e.Message);
+        Assert.Equal(LogLevels.Error, e.Level);
     }
 
     [Fact]
@@ -316,4 +370,6 @@ public sealed class SyslogParserTests
     }
 
     private static string? Text(LogEvent e, string name) => e.Attributes[name].GetString();
+
+    private static DateTimeOffset At(string value) => DateTimeOffset.Parse(value, CultureInfo.InvariantCulture);
 }

@@ -118,6 +118,10 @@ spec:
             - name: {{ $key }}Format
               value: {{ . | toString | quote }}
             {{- end }}
+            {{- with $listener.timeZone }}
+            - name: {{ $key }}TimeZone
+              value: {{ . | quote }}
+            {{- end }}
             {{- with $listener.minimumLevel }}
             - name: {{ $key }}MinimumLevel
               value: {{ . | quote }}
@@ -136,6 +140,10 @@ spec:
             {{- end }}
             {{- with $listener.idleTimeout }}
             - name: {{ $key }}IdleTimeout
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $listener.firstMessageTimeout }}
+            - name: {{ $key }}FirstMessageTimeout
               value: {{ . | quote }}
             {{- end }}
             {{- if eq $listener.protocol "tls" }}

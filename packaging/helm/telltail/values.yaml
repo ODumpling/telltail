@@ -80,13 +80,17 @@ syslog:
   #  - protocol: udp          # udp, tcp or tls
   #    port: 5514             # container port; above 1023, as the pod runs unprivileged
   #    servicePort: 514       # the Service's port (default: port)
-  #    format: auto           # auto, 5424 or 3164
+  #    format: auto           # auto, 5424 or 3164 (also rfc5424, rfc3164; any case)
+  #    timeZone: UTC          # zone of timestamps without an offset (IANA or Windows id), e.g. Europe/Berlin
   #    minimumLevel: ""       # events below it are dropped, e.g. Warning
-  #    properties: {}         # added to every event, e.g. { source: network }
-  #    tlsSecret: ""          # tls only: a kubernetes.io/tls Secret (tls.crt, tls.key) mounted as the certificate
+  #    properties: {}         # added to every event, e.g. { source: network }. Names become env var names: letters,
+  #                           # digits, `.`, `-` and single `_` between them (no `__`, `:` or leading/trailing `_`)
+  #    tlsSecret: ""          # tls only: a kubernetes.io/tls Secret (tls.crt, tls.key) mounted as the certificate;
+  #                           # put the intermediates after the certificate in tls.crt
   #    maxMessageSize: 65536  # optional: longer messages are cut
   #    maxConnections: 100    # optional, tcp and tls
   #    idleTimeout: "01:00:00" # optional, tcp and tls
+  #    firstMessageTimeout: "00:00:30" # optional, tcp and tls: closes connections that send no message this long
   service:
     type: ClusterIP
     annotations: {}

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
@@ -10,8 +11,16 @@ public sealed class SyslogOptions
 {
     public const string SectionName = "Ingest:Syslog";
 
+    public const long DefaultMaxBufferedBytes = 64 * 1024 * 1024;
+
     /// <summary>The ports to listen on; read at startup.</summary>
     public List<SyslogListenerOptions> Listeners { get; set; } = [];
+
+    /// <summary>
+    /// Roughly how much memory messages received but not yet queued for storage may take, across listeners; past it,
+    /// TCP and TLS stop being read and UDP datagrams are dropped.
+    /// </summary>
+    public long MaxBufferedBytes { get; set; } = DefaultMaxBufferedBytes;
 }
 
 /// <summary>The transport of a syslog listener.</summary>
@@ -42,6 +51,11 @@ public sealed class SyslogListenerOptions
 
     public SyslogFormat Format { get; set; } = SyslogFormat.Auto;
 
+    /// <summary>
+    /// The time zone (IANA or Windows id) of timestamps that carry no offset: RFC 3164's, and ISO 8601 ones without one.
+    /// </summary>
+    public string TimeZone { get; set; } = "UTC";
+
     /// <summary>Messages below this level are dropped on arrival.</summary>
     public string? MinimumLevel { get; set; }
 
@@ -57,16 +71,43 @@ public sealed class SyslogListenerOptions
     /// <summary>TCP and TLS: a connection that completes no message for this long is closed.</summary>
     public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// TCP and TLS: a connection that completes no message this long after it opens (TLS: after its handshake) is
+    /// closed, so idle connections can't hold the <see cref="MaxConnections"/> slots.
+    /// </summary>
+    public TimeSpan FirstMessageTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>TLS: the server certificate.</summary>
     public SyslogCertificateOptions Certificate { get; set; } = new();
 
     /// <summary>The configuration key (<c>&lt;n&gt;</c>), for messages.</summary>
     internal string? Key { get; set; }
 
-    internal string Setting(int index) => $"{SyslogOptions.SectionName}:Listeners:{Key ?? index.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+    internal string Setting(int index) => $"{SyslogOptions.SectionName}:Listeners:{Key ?? index.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>The <see cref="TimeZone"/>, or null when it is not a known zone.</summary>
+    internal TimeZoneInfo? FindTimeZone()
+    {
+        if (string.IsNullOrWhiteSpace(TimeZone))
+        {
+            return TimeZoneInfo.Utc;
+        }
+
+        try
+        {
+            return TimeZoneInfo.FindSystemTimeZoneById(TimeZone.Trim());
+        }
+        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)
+        {
+            return null;
+        }
+    }
 }
 
-/// <summary>A TLS listener's certificate: a PFX file, or a PEM certificate with its key in <see cref="KeyPath"/>.</summary>
+/// <summary>
+/// A TLS listener's certificate: a PFX file, or a PEM certificate with its key in <see cref="KeyPath"/>. Either may
+/// hold the intermediate certificates too, which are sent with it.
+/// </summary>
 public sealed class SyslogCertificateOptions
 {
     /// <summary>PFX or PEM file, relative to the content root.</summary>
@@ -89,9 +130,17 @@ internal sealed class SyslogOptionsValidator(IHostEnvironment environment) : IVa
     /// <summary>RFC 5424 receivers must take messages of at least this many bytes.</summary>
     internal const int MinMessageSize = 480;
 
+    /// <summary>The longest timeout a <see cref="CancellationTokenSource"/> can take (about 49.7 days).</summary>
+    internal static readonly TimeSpan MaxTimeout = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+
     public ValidateOptionsResult Validate(string? name, SyslogOptions options)
     {
         var errors = new List<string>();
+        if (options.MaxBufferedBytes < 1)
+        {
+            errors.Add($"{SyslogOptions.SectionName}:MaxBufferedBytes must be positive.");
+        }
+
         for (var i = 0; i < options.Listeners.Count; i++)
         {
             var listener = options.Listeners[i];
@@ -120,6 +169,11 @@ internal sealed class SyslogOptionsValidator(IHostEnvironment environment) : IVa
                 errors.Add($"{at}:Format must be Auto, Rfc5424 (5424) or Rfc3164 (3164).");
             }
 
+            if (listener.FindTimeZone() is null)
+            {
+                errors.Add($"{at}:TimeZone '{listener.TimeZone}' is not a known time zone (an IANA or Windows id, such as Europe/Berlin or UTC).");
+            }
+
             if (!string.IsNullOrWhiteSpace(listener.MinimumLevel) && LogLevels.Rank(LogLevels.Normalize(listener.MinimumLevel)) is null)
             {
                 errors.Add($"{at}:MinimumLevel '{listener.MinimumLevel}' is not a level ({string.Join(", ", LogLevels.All)}).");
@@ -140,10 +194,8 @@ internal sealed class SyslogOptionsValidator(IHostEnvironment environment) : IVa
                 errors.Add($"{at}:MaxConnections must be at least 1.");
             }
 
-            if (listener.IdleTimeout <= TimeSpan.Zero)
-            {
-                errors.Add($"{at}:IdleTimeout must be positive.");
-            }
+            CheckTimeout(errors, $"{at}:IdleTimeout", listener.IdleTimeout);
+            CheckTimeout(errors, $"{at}:FirstMessageTimeout", listener.FirstMessageTimeout);
 
             var certificate = listener.Certificate;
             if (listener.Protocol == SyslogProtocol.Tls)
@@ -172,4 +224,16 @@ internal sealed class SyslogOptionsValidator(IHostEnvironment environment) : IVa
     }
 
     internal string ResolvePath(string path) => Path.GetFullPath(path.Trim(), environment.ContentRootPath);
+
+    private static void CheckTimeout(List<string> errors, string setting, TimeSpan value)
+    {
+        if (value <= TimeSpan.Zero)
+        {
+            errors.Add($"{setting} must be positive.");
+        }
+        else if (value > MaxTimeout)
+        {
+            errors.Add($"{setting} must be at most {MaxTimeout.ToString(@"d\.hh\:mm\:ss", CultureInfo.InvariantCulture)} (about 49.7 days).");
+        }
+    }
 }

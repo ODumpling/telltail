@@ -234,23 +234,31 @@
                 "maximum": 65535
               },
               "format": {
-                "type": [
-                  "string",
-                  "integer"
-                ],
-                "enum": [
-                  "auto",
-                  "5424",
-                  "3164",
-                  5424,
-                  3164
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^([Aa][Uu][Tt][Oo]|([Rr][Ff][Cc])?(5424|3164))$"
+                  },
+                  {
+                    "type": "integer",
+                    "enum": [
+                      5424,
+                      3164
+                    ]
+                  }
                 ]
+              },
+              "timeZone": {
+                "type": "string"
               },
               "minimumLevel": {
                 "type": "string"
               },
               "properties": {
                 "type": "object",
+                "propertyNames": {
+                  "pattern": "^[A-Za-z0-9.-]+(_[A-Za-z0-9.-]+)*$"
+                },
                 "additionalProperties": {
                   "type": "string"
                 }
@@ -268,6 +276,9 @@
                 "minimum": 1
               },
               "idleTimeout": {
+                "type": "string"
+              },
+              "firstMessageTimeout": {
                 "type": "string"
               }
             },

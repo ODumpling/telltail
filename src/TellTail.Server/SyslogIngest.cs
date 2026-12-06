@@ -51,8 +51,9 @@ public static class SyslogIngest
 /// </summary>
 /// <remarks>
 /// Back-pressure: while the ingest queue is full, batches wait and are retried; once <see cref="SinkCapacity"/> messages
-/// wait, TCP and TLS connections stop being read and UDP datagrams are dropped (counted). Messages still waiting when
-/// the server stops are dropped (counted). Message contents are never logged.
+/// or <see cref="SyslogOptions.MaxBufferedBytes"/> (estimated) wait, TCP and TLS connections stop being read and UDP
+/// datagrams are dropped (counted). Messages still waiting when the server stops are dropped (counted). Message
+/// contents are never logged.
 /// </remarks>
 public sealed partial class SyslogListeners(
     IOptions<SyslogOptions> options,
@@ -70,12 +71,15 @@ public sealed partial class SyslogListeners(
     private const int MaxBatch = 1_000;
     private const int MaxDatagram = 64 * 1024;
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan RefusedLogInterval = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan WarningInterval = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan ErrorBackOff = TimeSpan.FromSeconds(1);
 
     private readonly CancellationTokenSource _stopping = new();
     private readonly CancellationTokenSource _abort = new();
-    private readonly Channel<LogEvent> _sink = Channel.CreateBounded<LogEvent>(
+    private readonly Channel<(LogEvent Event, long Size)> _sink = Channel.CreateBounded<(LogEvent, long)>(
         new BoundedChannelOptions(SinkCapacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+
+    private readonly SyslogByteBudget _budget = new(options.Value.MaxBufferedBytes);
 
     private readonly List<Listener> _listeners = [];
     private readonly ConcurrentDictionary<Task, byte> _tasks = new();
@@ -181,11 +185,12 @@ public sealed partial class SyslogListeners(
     }
 
     private sealed class Listener(
-        string setting, SyslogListenerOptions options, Socket socket, X509Certificate2? certificate, int? minimumRank,
+        string setting, SyslogListenerOptions options, Socket socket, ServerCertificate? certificate, int? minimumRank,
         List<(string Name, JsonElement Value)> properties)
     {
         public int Connections;
         public long RefusedLoggedAt = long.MinValue;
+        public long FailedLoggedAt = long.MinValue;
 
         public SyslogListenerOptions Options { get; } = options;
 
@@ -193,7 +198,14 @@ public sealed partial class SyslogListeners(
 
         public IPEndPoint EndPoint { get; } = (IPEndPoint)socket.LocalEndPoint!;
 
-        public X509Certificate2? Certificate { get; } = certificate;
+        public ServerCertificate? Certificate { get; } = certificate;
+
+        /// <summary>The zone of timestamps without an offset (checked at startup).</summary>
+        public TimeZoneInfo TimeZone { get; } = options.FindTimeZone() ?? TimeZoneInfo.Utc;
+
+        /// <summary>No complete message this long after a connection opens (TLS: its handshake) closes it.</summary>
+        public TimeSpan FirstMessageTimeout { get; } =
+            options.FirstMessageTimeout < options.IdleTimeout ? options.FirstMessageTimeout : options.IdleTimeout;
 
         public int? MinimumRank { get; } = minimumRank;
 
@@ -203,6 +215,20 @@ public sealed partial class SyslogListeners(
         public string Name { get; } = options.Protocol.ToString().ToLowerInvariant();
 
         public string Setting { get; } = setting;
+    }
+
+    /// <summary>A TLS listener's certificate with its chain (sent to clients), and the certificates to dispose.</summary>
+    private sealed class ServerCertificate(SslStreamCertificateContext context, X509Certificate2Collection certificates) : IDisposable
+    {
+        public SslStreamCertificateContext Context { get; } = context;
+
+        public void Dispose()
+        {
+            foreach (var certificate in certificates)
+            {
+                certificate.Dispose();
+            }
+        }
     }
 
     private Listener Open(int index, SyslogListenerOptions listener)
@@ -290,42 +316,88 @@ public sealed partial class SyslogListeners(
         }
     }
 
-    private X509Certificate2 LoadCertificate(SyslogCertificateOptions options, string setting)
+    /// <summary>
+    /// The certificate and the intermediates found with it (a PFX's other certificates, or a PEM bundle's), so clients
+    /// that know only the root can build the chain. The leaf is the certificate with the private key (PFX) or the one
+    /// matching <see cref="SyslogCertificateOptions.KeyPath"/> (PEM).
+    /// </summary>
+    private ServerCertificate LoadCertificate(SyslogCertificateOptions options, string setting)
     {
         var path = Path.GetFullPath(options.Path!.Trim(), environment.ContentRootPath);
-        X509Certificate2 certificate;
+        var certificates = new X509Certificate2Collection();
+        X509Certificate2? leaf = null;
         try
         {
             if (!string.IsNullOrWhiteSpace(options.KeyPath))
             {
-                var keyPath = Path.GetFullPath(options.KeyPath.Trim(), environment.ContentRootPath);
-                certificate = string.IsNullOrEmpty(options.Password)
-                    ? X509Certificate2.CreateFromPemFile(path, keyPath)
-                    : X509Certificate2.CreateFromEncryptedPemFile(path, options.Password, keyPath);
+                certificates.ImportFromPemFile(path);
+                leaf = PemLeaf(certificates, File.ReadAllText(Path.GetFullPath(options.KeyPath.Trim(), environment.ContentRootPath)), options.Password, setting);
                 if (OperatingSystem.IsWindows())
                 {
                     // SChannel can't use the ephemeral key of a PEM-loaded certificate.
-                    using var pem = certificate;
-                    certificate = X509CertificateLoader.LoadPkcs12(pem.Export(X509ContentType.Pkcs12), null);
+                    using var pem = leaf;
+                    leaf = X509CertificateLoader.LoadPkcs12(pem.Export(X509ContentType.Pkcs12), null);
                 }
             }
             else
             {
-                certificate = X509CertificateLoader.LoadPkcs12FromFile(path, options.Password);
+                certificates = X509CertificateLoader.LoadPkcs12CollectionFromFile(path, options.Password);
+                leaf = certificates.FirstOrDefault(c => c.HasPrivateKey);
+                if (leaf is null)
+                {
+                    throw new InvalidOperationException($"{setting}:Certificate has no private key (set KeyPath for a PEM certificate).");
+                }
+
+                certificates.Remove(leaf);
+            }
+
+            var context = SslStreamCertificateContext.Create(leaf, certificates, offline: true);
+            certificates.Add(leaf);
+            return new ServerCertificate(context, certificates);
+        }
+        catch (Exception ex)
+        {
+            leaf?.Dispose();
+            foreach (var certificate in certificates)
+            {
+                certificate.Dispose();
+            }
+
+            if (ex is CryptographicException or IOException or UnauthorizedAccessException)
+            {
+                throw new InvalidOperationException($"{setting}:Certificate could not be loaded: {ex.Message}", ex);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>The certificate of a PEM bundle that matches the key, with it (removed from <paramref name="certificates"/>).</summary>
+    private static X509Certificate2 PemLeaf(X509Certificate2Collection certificates, string keyPem, string? password, string setting)
+    {
+        Exception? mismatch = null;
+        foreach (var certificate in certificates)
+        {
+            try
+            {
+                var pem = certificate.ExportCertificatePem();
+                var leaf = string.IsNullOrEmpty(password)
+                    ? X509Certificate2.CreateFromPem(pem, keyPem)
+                    : X509Certificate2.CreateFromEncryptedPem(pem, keyPem, password);
+                certificates.Remove(certificate);
+                certificate.Dispose();
+                return leaf;
+            }
+            catch (Exception ex) when (ex is CryptographicException or ArgumentException)
+            {
+                // Not this certificate's key (or a key that can't be read: reported if none matches).
+                mismatch ??= ex;
             }
         }
-        catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException)
-        {
-            throw new InvalidOperationException($"{setting}:Certificate could not be loaded: {ex.Message}", ex);
-        }
 
-        if (!certificate.HasPrivateKey)
-        {
-            certificate.Dispose();
-            throw new InvalidOperationException($"{setting}:Certificate has no private key (set KeyPath for a PEM certificate).");
-        }
-
-        return certificate;
+        throw new InvalidOperationException(certificates.Count == 0
+            ? $"{setting}:Certificate:Path holds no PEM certificate."
+            : $"{setting}:Certificate: no certificate in Path matches the key in KeyPath ({mismatch?.Message})", mismatch);
     }
 
     private async Task ReceiveAsync(Listener listener)
@@ -351,8 +423,11 @@ public sealed partial class SyslogListeners(
             }
             catch (SocketException ex)
             {
-                LogReceiveFailed(listener.Setting, ex.SocketErrorCode);
-                await Task.Delay(TimeSpan.FromSeconds(1), time, CancellationToken.None);
+                if (!await BackOffAsync(listener, ex.SocketErrorCode, stopping))
+                {
+                    break;
+                }
+
                 continue;
             }
 
@@ -361,10 +436,19 @@ public sealed partial class SyslogListeners(
             metrics.SyslogReceived(listener.Name, truncated);
             try
             {
-                if (ToEvent(listener, buffer.AsSpan(0, Math.Min(received.ReceivedBytes, max)), received.RemoteEndPoint) is { } e
-                    && !_sink.Writer.TryWrite(e))
+                var message = buffer.AsSpan(0, Math.Min(received.ReceivedBytes, max));
+                if (ToEvent(listener, message, received.RemoteEndPoint) is { } e)
                 {
-                    metrics.SyslogDropped(stopping.IsCancellationRequested ? "shutdown" : "queue_full", 1);
+                    var size = SyslogByteBudget.Estimate(message.Length);
+                    if (!_budget.TryTake(size))
+                    {
+                        metrics.SyslogDropped("queue_full", 1);
+                    }
+                    else if (!_sink.Writer.TryWrite((e, size)))
+                    {
+                        _budget.Release(size);
+                        metrics.SyslogDropped(stopping.IsCancellationRequested ? "shutdown" : "queue_full", 1);
+                    }
                 }
             }
             catch (Exception ex)
@@ -389,9 +473,19 @@ public sealed partial class SyslogListeners(
             {
                 break;
             }
+            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.OperationAborted)
+            {
+                // The client went away before it was accepted.
+                continue;
+            }
             catch (SocketException ex)
             {
-                LogReceiveFailed(listener.Setting, ex.SocketErrorCode);
+                // Out of file descriptors (TooManyOpenSockets) and the like: wait rather than spin.
+                if (!await BackOffAsync(listener, ex.SocketErrorCode, stopping))
+                {
+                    break;
+                }
+
                 continue;
             }
 
@@ -399,10 +493,7 @@ public sealed partial class SyslogListeners(
             {
                 Interlocked.Decrement(ref listener.Connections);
                 metrics.SyslogRefused(listener.Name);
-                var now = time.GetTimestamp();
-                var last = Interlocked.Read(ref listener.RefusedLoggedAt);
-                if ((last == long.MinValue || time.GetElapsedTime(last, now) >= RefusedLogInterval)
-                    && Interlocked.CompareExchange(ref listener.RefusedLoggedAt, now, last) == last)
+                if (Due(ref listener.RefusedLoggedAt))
                 {
                     LogRefused(listener.Setting, listener.Options.MaxConnections);
                 }
@@ -415,13 +506,42 @@ public sealed partial class SyslogListeners(
         }
     }
 
+    /// <summary>After a socket error: logs it (at most once a minute per listener) and waits a second; false when stopping.</summary>
+    private async Task<bool> BackOffAsync(Listener listener, SocketError error, CancellationToken stopping)
+    {
+        if (Due(ref listener.FailedLoggedAt))
+        {
+            LogReceiveFailed(listener.Setting, error);
+        }
+
+        try
+        {
+            await Task.Delay(ErrorBackOff, time, stopping);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Whether a rate-limited warning last logged at <paramref name="loggedAt"/> is due again (and marks it logged).</summary>
+    private bool Due(ref long loggedAt)
+    {
+        var now = time.GetTimestamp();
+        var last = Interlocked.Read(ref loggedAt);
+        return (last == long.MinValue || time.GetElapsedTime(last, now) >= WarningInterval)
+            && Interlocked.CompareExchange(ref loggedAt, now, last) == last;
+    }
+
     private async Task ServeAsync(Listener listener, Socket client)
     {
         metrics.SyslogConnection(listener.Name, 1);
         var stopping = _stopping.Token;
-        var remote = client.RemoteEndPoint;
+        EndPoint? remote = null;
         try
         {
+            remote = client.RemoteEndPoint;
             client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
             await using var network = new NetworkStream(client, ownsSocket: true);
             await using var tls = listener.Certificate is null ? null : new SslStream(network, leaveInnerStreamOpen: true);
@@ -432,7 +552,7 @@ public sealed partial class SyslogListeners(
                 await tls.AuthenticateAsServerAsync(
                     new SslServerAuthenticationOptions
                     {
-                        ServerCertificate = listener.Certificate,
+                        ServerCertificateContext = listener.Certificate!.Context,
                         ClientCertificateRequired = false,
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     },
@@ -441,19 +561,23 @@ public sealed partial class SyslogListeners(
 
             using var reader = new SyslogFrameReader((Stream?)tls ?? network, listener.Options.MaxMessageSize);
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+
+            // The first message must come soon, so connections that send nothing can't hold the MaxConnections slots.
+            var timeout = listener.FirstMessageTimeout;
             while (true)
             {
-                idle.CancelAfter(listener.Options.IdleTimeout);
+                idle.CancelAfter(timeout);
                 if (await reader.ReadAsync(idle.Token) is not { } frame)
                 {
                     break;
                 }
 
                 idle.CancelAfter(Timeout.InfiniteTimeSpan);
+                timeout = listener.Options.IdleTimeout;
                 metrics.SyslogReceived(listener.Name, frame.Truncated);
                 if (ToEvent(listener, frame.Data.Span, remote) is { } e)
                 {
-                    await _sink.Writer.WriteAsync(e, stopping);
+                    await WriteAsync(e, SyslogByteBudget.Estimate(frame.Data.Length), stopping);
                 }
             }
         }
@@ -477,10 +601,38 @@ public sealed partial class SyslogListeners(
         }
     }
 
+    /// <summary>
+    /// Hands a TCP or TLS message to the sink, waiting while it is full (by count or bytes): the connection isn't read
+    /// meanwhile. A message still waiting when the server stops is dropped (counted).
+    /// </summary>
+    private async ValueTask WriteAsync(LogEvent e, long size, CancellationToken stopping)
+    {
+        try
+        {
+            await _budget.TakeAsync(size, stopping);
+        }
+        catch (OperationCanceledException)
+        {
+            metrics.SyslogDropped("shutdown", 1);
+            throw;
+        }
+
+        try
+        {
+            await _sink.Writer.WriteAsync((e, size), stopping);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or ChannelClosedException)
+        {
+            _budget.Release(size);
+            metrics.SyslogDropped("shutdown", 1);
+            throw;
+        }
+    }
+
     /// <summary>The event for one message, or null when it is below the listener's minimum level.</summary>
     private LogEvent? ToEvent(Listener listener, ReadOnlySpan<byte> message, EndPoint? remote)
     {
-        var e = SyslogParser.Parse(message, time.GetUtcNow(), listener.Options.Format, Host(remote));
+        var e = SyslogParser.Parse(message, time.GetUtcNow(), listener.Options.Format, Host(remote), listener.TimeZone);
         if (listener.MinimumRank is { } minimum && LogLevels.Rank(e.Level) is { } rank && rank < minimum)
         {
             return null;
@@ -516,11 +668,16 @@ public sealed partial class SyslogListeners(
             while (await reader.WaitToReadAsync(_abort.Token))
             {
                 batch = new List<LogEvent>(Math.Min(limit, reader.Count));
-                while (batch.Count < limit && reader.TryRead(out var e))
+                long size = 0;
+                while (batch.Count < limit && reader.TryRead(out var item))
                 {
-                    batch.Add(e);
+                    batch.Add(item.Event);
+                    size += item.Size;
                 }
 
+                // Taken from the sink: the room is free again (a batch that waits for the ingest queue stops the pump,
+                // so at most one is held outside the budget).
+                _budget.Release(size);
                 await StoreAsync(batch);
                 batch = [];
             }

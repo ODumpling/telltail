@@ -68,6 +68,19 @@ public sealed class SyslogFrameReaderTests
         Assert.Equal([true, false, false], frames.Select(f => f.Truncated));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Delimited_frame_of_exactly_the_limit_ending_in_crlf_is_not_cut(bool trickle)
+    {
+        var exact = new string('e', 500);
+
+        var frames = await Read($"{exact}\r\n<13>next\r\n{exact}\r", trickle, maxMessageSize: 500);
+
+        Assert.Equal([exact, "<13>next", exact], frames.Select(f => f.Text));
+        Assert.Equal([false, false, false], frames.Select(f => f.Truncated));
+    }
+
     [Fact]
     public async Task Frames_larger_than_the_initial_buffer_are_read_whole()
     {
