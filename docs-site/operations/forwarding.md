@@ -7,7 +7,7 @@ Forwarding sends a copy of the events TellTail stores to other servers: a disast
 | Setting | Meaning |
 | --- | --- |
 | **Name** | Unique; tags the output's [metrics](#metrics) |
-| **Kind** | `clef`: newline-delimited CLEF, as CLEF ingest endpoints take it. `otlp`: OTLP/HTTP logs, binary protobuf |
+| **Kind** | `clef`: newline-delimited CLEF, as CLEF ingest endpoints take it. `otlp`: OTLP/HTTP logs, binary protobuf. `plugin`: batches of CLEF objects sent to a [plugin](/features/plugins) instance with the `output` capability, chosen instead of a URL and key |
 | **URL** | Where requests are POSTed (`http://` or `https://`). A URL with no path gets the kind's usual one: `/ingest/clef` for CLEF, `/v1/logs` for OTLP. Otherwise it is used exactly as given |
 | **API key** | Optional, sent with every request. Write-only: it is never shown again, and saving without a new one keeps it |
 | **API key header** | Where the key goes. Empty: `Authorization: Bearer <key>` (a key that already has a scheme, such as `Basic …`, is sent as given). Or a header name, such as `X-Api-Key`, that gets the key as is |

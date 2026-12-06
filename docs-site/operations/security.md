@@ -119,5 +119,6 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - Query history: `query_history.clear` (how many queries and of which kinds; not the queries). Running a query and recording it in your history aren't audited.
 - Storage migration: `storage.migration_test`, `storage.migration_start`, `storage.migration_pause`, `storage.migration_resume`, `storage.cutover`
 - Event forwarding: `forwarding.create`, `forwarding.update`, `forwarding.delete`, `forwarding.test` (the output's name, kind and which settings changed; never its URL, API key or filter)
+- Plugins: `plugin_instance.create`, `plugin_instance.update`, `plugin_instance.delete`, `plugin_instance.restart` (the instance's name and plugin, and which settings changed; never their values)
 
 Admins browse it under **Settings › Audit log**, filtering by action, actor, target, outcome and time, or via `GET /api/audit`. Entries are kept 365 days by default ([Retention](/operations/retention)).
