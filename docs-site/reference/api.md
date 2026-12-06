@@ -124,6 +124,16 @@ See [Event forwarding](/operations/forwarding). Each output's `status` is the an
 | `DELETE` | `/api/forwarding/outputs/{id}` | Admin | Delete the output and its queues (other nodes' at their next refresh) |
 | `POST` | `/api/forwarding/outputs/{id}/test` | Admin | Send one test event to the output as saved → `{ delivered, error }` |
 
+## Backups
+
+See [Backup and restore](/operations/backup). The passphrase is never recorded.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/admin/backup` | Admin | Scheduled backups: `{ schedule: { enabled, directory, intervalSeconds, retain, maxAgeSeconds }, lastRun: { at, succeeded, file, rows, error }, lastSuccessAt, nextRunAt, files: [{ name, size, createdAt }], filesError }` (`lastRun` is the answering node's) |
+| `POST` | `/api/admin/backup` | Admin | `{ passphrase }` (at least 12 characters) → the encrypted backup file (`application/octet-stream`, `telltail-metadata-<time>.ttbackup`); `409` with `code` `too_large` when it would be larger than a restore takes, `busy` when the metadata store stayed locked (try again) |
+| `POST` | `/api/admin/backup/restore` | Admin | Multipart form: `archive` (the file, at most 256 MiB) and `passphrase`. Replaces all metadata → `{ createdAt, schema, serverVersion, provider, rows, tables: [{ table, rows }] }`; refused with `400` or `409` and a `code`: `wrong_passphrase`, `not_a_backup`, `damaged`, `invalid`, `no_admin` (`400`); `newer_schema`, `newer_format`, `older_schema`, `too_large` (the file over 256 MiB, or its contents uncompressed; a request well over it may get `413`), `busy` (another restore is running, or a database lock couldn't be taken; try again) (`409`) |
+
 ## Storage migration
 
 See [Migration](/operations/migration#from-the-ui). Only while the server runs on the embedded store.

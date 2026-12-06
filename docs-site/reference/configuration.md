@@ -214,6 +214,20 @@ See [HTTP checks](/features/http-checks).
 | `Templates:CreateOnly` | `false` | Only create what is missing: objects that exist (by name) are left as they are, so changes made in the UI stay |
 | `Templates:Strict` | `false` | A startup apply that fails (a file that isn't valid templates, an invalid object) stops the server. Off: it is logged (and audited) and the server starts without it |
 
+## Backup
+
+Scheduled, encrypted [metadata backups](/operations/backup). Read at startup.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Backup:Enabled` | `false` | Write a backup every `Interval` (on the leader). Needs `Passphrase` or `PassphraseFile` |
+| `Backup:Directory` | `backups` | Folder for scheduled backups, relative to `Storage:DataPath` (or absolute) |
+| `Backup:Interval` | `1.00:00:00` | Time between backups, from `00:01:00` to `30.00:00:00`; the first is due an interval after the newest in the folder |
+| `Backup:Retain` | `7` | Backups kept, newest first; older ones are deleted after each backup |
+| `Backup:MaxAge` | `00:00:00` | Also delete backups older than this (never the one just written); `00:00:00` keeps them by count only |
+| `Backup:Passphrase` | — | Passphrase backups are encrypted with, at least 12 characters. Never logged |
+| `Backup:PassphraseFile` | — | A file whose first line is the passphrase (relative to the content root), read before each backup; used instead of `Passphrase` |
+
 ## Plugins
 
 [Plugins](/features/plugins): programs installed in a folder on each node, run as separate processes. Instances are set up under **Settings › Plugins**.

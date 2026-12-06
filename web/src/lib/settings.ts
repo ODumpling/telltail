@@ -10,6 +10,7 @@ export const settingsSections: readonly {
     | '/settings/forwarding'
     | '/settings/plugins'
     | '/settings/retention'
+    | '/settings/backup'
     | '/settings/audit-log'
     | '/settings/storage'
     | '/settings/templates'
@@ -25,6 +26,7 @@ export const settingsSections: readonly {
   { to: '/settings/forwarding', label: 'Forwarding', minimum: 'Admin' },
   { to: '/settings/plugins', label: 'Plugins', minimum: 'Admin' },
   { to: '/settings/retention', label: 'Retention', minimum: 'Admin' },
+  { to: '/settings/backup', label: 'Backup', minimum: 'Admin' },
   { to: '/settings/audit-log', label: 'Audit log', minimum: 'Admin' },
   { to: '/settings/storage', label: 'Storage', minimum: 'Viewer' },
   { to: '/settings/templates', label: 'Templates', minimum: 'Editor' },

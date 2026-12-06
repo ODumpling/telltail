@@ -64,6 +64,7 @@ the profile:
 | Access token or API key | `--token` | `TELLTAIL_TOKEN` |
 | Profile | `--profile` | `TELLTAIL_PROFILE` (default: the current profile, else `default`) |
 | Ingest API key | `--api-key` (ingest) | `TELLTAIL_API_KEY` |
+| Backup passphrase | `--passphrase-file` (admin backup) | `TELLTAIL_BACKUP_PASSPHRASE` |
 | Profiles file | | `TELLTAIL_CONFIG` |
 
 A profile's token is only sent to that profile's server: with `--server` or `TELLTAIL_SERVER` pointing elsewhere, give a
@@ -197,6 +198,23 @@ telltail templates import templates                  # create or update each obj
   needs its secret entered) and errors, and a line with the counts; `--output json` prints the server's result.
   `--dry-run` saves nothing; `--create-only` leaves objects that exist alone. If any object is invalid, nothing is
   saved and the exit code is 5.
+
+## Backups
+
+Encrypted backups of the server's metadata (Admin; see [Backup and restore](/operations/backup)):
+
+```sh
+telltail admin backup create --out telltail.ttbackup              # asks for a passphrase twice
+telltail admin backup restore telltail.ttbackup --passphrase-file ./passphrase
+telltail admin backup status                                      # scheduled backups: settings, last run, files
+```
+
+The passphrase is never a command-line argument (it would land in the shell history): `--passphrase-file <file>` (its
+first line, or `-` for standard input), else `TELLTAIL_BACKUP_PASSPHRASE`, else it is asked for without echo. `create`
+writes the file the server names (`telltail-metadata-<time>.ttbackup`) in the current folder unless `--out` is given,
+refuses to overwrite a file without `--force`, and writes it readable by you only. `restore` replaces everything on the
+server, so it asks you to type `restore` first; in scripts, pass `--yes`. Afterwards your profile's access token works
+only if it is in the backup: if not, `telltail login` again.
 
 ## Exit codes
 

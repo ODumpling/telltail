@@ -130,6 +130,8 @@ public static class AuditActions
     public const string PluginInstanceUpdate = "plugin_instance.update";
     public const string PluginInstanceDelete = "plugin_instance.delete";
     public const string PluginInstanceRestart = "plugin_instance.restart";
+    public const string BackupCreate = "backup.create";
+    public const string BackupRestore = "backup.restore";
 }
 
 public static class AuditTargets
@@ -149,4 +151,5 @@ public static class AuditTargets
     public const string ForwardingOutput = "forwarding_output";
     public const string HttpCheck = "http_check";
     public const string PluginInstance = "plugin_instance";
+    public const string Metadata = "metadata";
 }
