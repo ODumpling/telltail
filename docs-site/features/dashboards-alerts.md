@@ -99,9 +99,13 @@ Channels are set up once and shared by rules. A channel in use can't be deleted.
 | Slack | Incoming webhook URL | A message with blocks |
 | Microsoft Teams | Incoming webhook URL | An Adaptive Card |
 | Webhook | URL, optional secret | A JSON `POST` |
+| PagerDuty | Routing key, severity, optional Events API URL, templates | Events API v2: `trigger` on firing, `resolve` on resolve (see [Paging and issue channels](#paging-and-issue-channels)) |
+| Opsgenie | API key, priority, region (US, EU or another API address), templates | Alert API: create on firing, close on resolve |
+| GitHub issues | Repository (`owner/repo`), token, optional labels and API URL (GitHub Enterprise Server), templates | One issue per firing |
+| Jira issues | Site URL, project key, issue type, email and API token (or a personal access token), optional labels, templates | One issue per firing (REST API v2: Jira Cloud and Data Center) |
 | Plugin | A [plugin](/features/plugins) instance with the `notifier` capability (Admins set instances up) | A `notify` request to the plugin, carrying the [webhook payload](#webhook-payload); retried like a webhook |
 
-Viewers see channel names and kinds only; URLs, secrets and recipients are visible to Editors and Admins. Instead of delivery errors they see "Delivery failed." when every channel failed and "Delivery failed for some channels." when only some did.
+Viewers see channel names and kinds only; URLs, secrets, recipients and the other settings are visible to Editors and Admins. The token of the paging and issue kinds is write-only: no one sees it once saved (the API says only whether one is set), and leaving it empty when editing keeps it. Instead of delivery errors they see "Delivery failed." when every channel failed and "Delivery failed for some channels." when only some did.
 
 Teams cards are markdown: formatting characters in rule titles and queries (`*`, `_`, `[`, and so on) are escaped so they show as typed.
 
@@ -141,6 +145,58 @@ def verify(secret: str, headers, body: bytes) -> bool:
     return hmac.compare_digest(expected, headers["X-TellTail-Signature"]) and abs(time.time() - int(ts)) < 300
 ```
 
+### Paging and issue channels
+
+**Paging** channels (PagerDuty, Opsgenie) keep one alert open per rule, or per group of a [grouped rule](#grouped-rules), under a dedup key: `telltail-rule-{rule id}`, or `telltail-rule-{rule id}-group-{group id}` for a group (the group `id` of the [webhook payload](#webhook-payload)). Both ids are stored, so the key is the same after a restart and on every node of a cluster. Two TellTail servers sending to the same integration should use different integrations, as their rule ids can be the same.
+
+| | PagerDuty | Opsgenie |
+| --- | --- | --- |
+| Firing | `POST https://events.pagerduty.com/v2/enqueue` with `event_action: trigger`, `dedup_key`, and `payload` (`summary`: the title, `source: TellTail`, `severity`, `timestamp`, `class`: the rule, `group`, `custom_details`: the body and the rule, group, value, condition, query, firing start and signals), `links` to the events | `POST {api}/v2/alerts` with `Authorization: GenieKey <key>`: `alias` (the key), `message` (the title, up to 130 characters), `description` (the body), `priority`, `source: TellTail`, `entity` (the rule and group), `details` |
+| Reminder | The same `trigger` again: PagerDuty adds it to the open alert (and opens it again if someone resolved it while the rule still fires) | The same create: Opsgenie counts it on the open alert |
+| Resolve | `event_action: resolve` with the same `dedup_key` | `POST {api}/v2/alerts/{alias}/close?identifierType=alias` |
+| Severity | `error` (default), `critical`, `warning` or `info` | `P3` (default), `P1`, `P2`, `P4` or `P5` |
+| Address | The Events API URL can be changed for another region or a compatible receiver | US (`https://api.opsgenie.com`, default), EU (`https://api.eu.opsgenie.com`) or another API address |
+
+**Issue** channels (GitHub, Jira) open an issue when a rule, or a group, starts firing: reminders don't open another, and resolves aren't sent (close the issue yourself; both are recorded as sent, so the rule's state moves on as for any channel). A rule or group that resolves and fires again opens a new issue (held back while within the rule's **Suppress for** of the last notification, as for any channel). GitHub: `POST {api}/repos/{owner}/{repo}/issues` with `Authorization: Bearer <token>` (a fine-grained token with Issues read and write on the repository, or a classic token with `repo`), the title, body and labels; the API is `https://api.github.com`, or `https://HOST/api/v3` for GitHub Enterprise Server. Jira: `POST {site}/rest/api/2/issue` (Jira Cloud and Data Center) with the project key, issue type (default `Task`), summary (the title, one line), description (the body, wiki markup) and labels (no spaces), signing in with the account email and an API token (Jira Cloud) or, without an email, with a personal access token as a bearer token (Data Center).
+
+**Test** sends what a firing would, marked as a test: paging channels open an alert with a key of its own (`telltail-test-…`) and resolve or close it straight away, so whoever is on call is notified; issue channels open a real issue titled "[Test] Test from TellTail".
+
+#### Templates
+
+::: v-pre
+
+Paging and issue channels take a title and a body template; leave them empty for the defaults. Placeholders are `{{name}}` (spaces inside the braces are allowed); nothing else is interpreted, and values are inserted as text, never read as placeholders themselves. Saving a template with an unknown placeholder is refused. A line whose placeholders all come out empty is left out, so `Group: {{group.name}}` disappears for an ungrouped rule.
+
+| Placeholder | Value |
+| --- | --- |
+| `{{title}}` | The rule's title, with the group for a grouped rule (`Errors — @Service = checkout`) |
+| `{{summary}}` | One line: `[FIRING] Errors: count(*) = 4 (count(*) > 3 in 1m)` |
+| `{{status}}` | `Firing`, `Still firing`, `Resolved` or `Test` |
+| `{{rule.id}}`, `{{rule.name}}`, `{{rule.query}}` | The rule's id, title and query |
+| `{{group.id}}`, `{{group.name}}` | The group's id and name; empty for an ungrouped rule |
+| `{{value}}` | The evaluated value (`no value` if none); empty for a test |
+| `{{threshold}}`, `{{condition}}`, `{{window}}` | `3`, `count(*) > 3 in 1m`, `1m` |
+| `{{firingSince}}`, `{{at}}` | When the firing started (empty for a test) and when the rule was evaluated, as `2026-12-03 12:00:00 UTC` |
+| `{{link}}` | The Events page for the rule's events; empty without `Alerts:PublicUrl` |
+| `{{signals}}` | The signals narrowing the query, in words; empty for none |
+
+The default title is `{{summary}}` for paging channels and `[{{status}}] {{title}}` for issue channels; the default body is:
+
+```text
+{{status}}: {{title}}
+Value: {{value}}
+Condition: {{condition}}
+Group: {{group.name}}
+Firing since: {{firingSince}}
+Signals: {{signals}}
+Query: {{rule.query}}
+Events: {{link}}
+```
+
+Titles and bodies are cut to what each service takes (an Opsgenie message to 130 characters, a GitHub title to 256, a Jira summary to 255). In GitHub issue bodies an `@` in a value is followed by a zero-width space, so a query such as `@Level = 'Error'` mentions no one; in Jira descriptions `[`, `]`, `{` and `}` in values are escaped, so they make no links, mentions or macros.
+
+:::
+
 ### Delivery and network policy
 
-HTTP channels (webhook, Slack, Teams) retry network errors, timeouts, `5xx` and `429` (`Alerts:Webhook:MaxAttempts`, default 3, with doubling delays), don't follow redirects and don't use a proxy. Because the server makes these requests, the destination address is checked when connecting: loopback is blocked unless `Alerts:Webhook:AllowLoopback=true`; private networks are allowed unless `Alerts:Webhook:AllowPrivateNetworks=false`; link-local (cloud metadata), and other reserved ranges are always blocked unless listed in `Alerts:Webhook:AllowedNetworks`. `Alerts:Webhook:DeniedNetworks` blocks more. Email retries connection errors, timeouts and `4xx` replies the same way. Plugin channels retry the same way unless the plugin says retrying won't help; the plugin makes its own requests, so this network policy doesn't apply to them. Signing in to SMTP with `Alerts:Email:Security=None` sends the password unencrypted; the server logs a warning at startup. See [Configuration](/reference/configuration#alerts).
+HTTP channels (webhook, Slack, Teams, PagerDuty, Opsgenie, GitHub, Jira) retry network errors, timeouts, `5xx` and `429` (`Alerts:Webhook:MaxAttempts`, default 3, with doubling delays), don't follow redirects and don't use a proxy. A `400`, `413` or `422` refuses just that notification and isn't retried. Because the server makes these requests, the destination address is checked when connecting: loopback is blocked unless `Alerts:Webhook:AllowLoopback=true`; private networks are allowed unless `Alerts:Webhook:AllowPrivateNetworks=false`; link-local (cloud metadata), and other reserved ranges are always blocked unless listed in `Alerts:Webhook:AllowedNetworks`. `Alerts:Webhook:DeniedNetworks` blocks more. Email retries connection errors, timeouts and `4xx` replies the same way. Plugin channels retry the same way unless the plugin says retrying won't help; the plugin makes its own requests, so this network policy doesn't apply to them. Signing in to SMTP with `Alerts:Email:Security=None` sends the password unencrypted; the server logs a warning at startup. See [Configuration](/reference/configuration#alerts).
