@@ -17,6 +17,7 @@ const key: ApiKey = {
   appliedProperties: {},
   permissions: ['ingest'],
   redactionRules: [{ pattern: 'password', action: 'keep' }],
+  ingestFilters: [],
   createdAt: '2026-12-01T00:00:00Z',
   revokedAt: null,
 }

@@ -1,3 +1,4 @@
+using TellTail.Core.Filters;
 using TellTail.Core.Redaction;
 
 namespace TellTail.Data.ApiKeys;
@@ -37,6 +38,9 @@ public sealed class ApiKey
 
     /// <summary>Redaction rules for events ingested with this key; they override the default rules for the names they match.</summary>
     public List<RedactionRule> RedactionRules { get; set; } = [];
+
+    /// <summary>Ingest filters for events ingested with this key, tested after the global filters.</summary>
+    public List<IngestFilter> IngestFilters { get; set; } = [];
 
     public ApiKeyPermissions Permissions { get; set; } = ApiKeyPermissions.Ingest;
 

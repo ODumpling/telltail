@@ -6,11 +6,13 @@ using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using TellTail.Core.Filters;
 using TellTail.Core.Redaction;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
+using TellTail.Data.IngestFilters;
 using TellTail.Data.Pins;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Redaction;
@@ -33,6 +35,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<RetentionSettings> RetentionSettings => Set<RetentionSettings>();
 
     public DbSet<RedactionSettings> RedactionSettings => Set<RedactionSettings>();
+
+    public DbSet<IngestFilterSettings> IngestFilterSettings => Set<IngestFilterSettings>();
 
     public DbSet<AlertRule> AlertRules => Set<AlertRule>();
 
@@ -75,6 +79,11 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         redaction.Property(r => r.Id).ValueGeneratedNever();
         redaction.Property(r => r.Rules).HasConversion(RulesConverter, RulesComparer);
         redaction.HasData(new RedactionSettings { Rules = [.. RedactionRule.Defaults] });
+
+        var filters = modelBuilder.Entity<IngestFilterSettings>();
+        filters.Property(f => f.Id).ValueGeneratedNever();
+        filters.Property(f => f.Filters).HasConversion(FiltersConverter, FiltersComparer);
+        filters.HasData(new IngestFilterSettings());
 
         modelBuilder.Entity<IdentityRole>().HasData(Role.All.Select(role => new IdentityRole(role)
         {
@@ -213,6 +222,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
                     v => v.Aggregate(0, (hash, kv) => HashCode.Combine(hash, kv.Key, kv.Value)),
                     v => new Dictionary<string, string>(v)));
         apiKey.Property(k => k.RedactionRules).HasConversion(RulesConverter, RulesComparer).HasDefaultValue(new List<RedactionRule>());
+        apiKey.Property(k => k.IngestFilters).HasConversion(FiltersConverter, FiltersComparer).HasDefaultValue(new List<IngestFilter>());
     }
 
     // Rule lists are stored as one JSON text column: [{"Pattern":"*password*","Action":"Mask"}, ...].
@@ -226,4 +236,14 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         (a, b) => a!.SequenceEqual(b!),
         v => v.Aggregate(0, (hash, rule) => HashCode.Combine(hash, rule)),
         v => new List<RedactionRule>(v));
+
+    // Filter lists likewise: [{"Filter":"RequestPath = '/health'","Mode":"Drop"}, ...].
+    private static readonly ValueConverter<List<IngestFilter>, string> FiltersConverter = new(
+        v => JsonSerializer.Serialize(v, RulesJson),
+        v => JsonSerializer.Deserialize<List<IngestFilter>>(v, RulesJson) ?? new());
+
+    private static readonly ValueComparer<List<IngestFilter>> FiltersComparer = new(
+        (a, b) => a!.SequenceEqual(b!),
+        v => v.Aggregate(0, (hash, filter) => HashCode.Combine(hash, filter)),
+        v => new List<IngestFilter>(v));
 }

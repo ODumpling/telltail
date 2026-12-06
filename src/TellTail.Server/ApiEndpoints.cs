@@ -26,6 +26,7 @@ public static class ApiEndpoints
         api.MapStorageMigrationEndpoints();
         api.MapRetentionEndpoints();
         api.MapRedactionEndpoints();
+        api.MapIngestFilterEndpoints();
         api.MapUserEndpoints();
         api.MapAlertEndpoints();
         api.MapDashboardEndpoints();

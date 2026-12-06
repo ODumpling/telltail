@@ -17,7 +17,7 @@ namespace TellTail.Server;
 /// The configured UDP, TCP and TLS listeners of one network ingest format (syslog: <see cref="SyslogListeners"/>, GELF:
 /// <see cref="GelfListeners"/>). The format turns a datagram or a frame (split by its <see cref="INetworkFrameReader"/>)
 /// into an event; here it is filtered by the listener's minimum level, given its properties, and handed to the
-/// <see cref="IngestQueue"/> in batches with the default redaction rules applied, like HTTP ingest. There is no API key
+/// <see cref="IngestQueue"/> in batches with the global ingest filters and default redaction rules applied, like HTTP ingest. There is no API key
 /// on the wire.
 /// </summary>
 /// <remarks>
@@ -45,6 +45,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
     private readonly IOptions<IngestOptions> _ingestOptions;
     private readonly IngestQueue _queue;
     private readonly IngestRedaction _redaction;
+    private readonly IngestFilters _filters;
     private readonly IHostEnvironment _environment;
     private readonly ILogger _logger;
 
@@ -71,6 +72,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
         IOptions<IngestOptions> ingestOptions,
         IngestQueue queue,
         IngestRedaction redaction,
+        IngestFilters filters,
         IHostEnvironment environment,
         TimeProvider time,
         ILogger logger)
@@ -83,6 +85,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
         _ingestOptions = ingestOptions;
         _queue = queue;
         _redaction = redaction;
+        _filters = filters;
         _environment = environment;
         Time = time;
         _logger = logger;
@@ -864,7 +867,19 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
         IReadOnlyList<LogEvent> events;
         try
         {
-            events = (await _redaction.GetAsync(null, _abort.Token)).Apply(batch);
+            // The global ingest filters, then the default redaction rules (as for HTTP ingest without a key).
+            events = await _filters.ApplyAsync(batch, null, _abort.Token);
+            if (events.Count < batch.Count)
+            {
+                Metrics.Dropped("filtered", batch.Count - events.Count);
+            }
+
+            if (events.Count == 0)
+            {
+                return;
+            }
+
+            events = (await _redaction.GetAsync(null, _abort.Token)).Apply(events);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -909,6 +924,6 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
     [LoggerMessage(LogLevel.Warning, "{Format} listener {Setting}: a message could not be handled")]
     private partial void LogMessageFailed(Exception exception, string format, string setting);
 
-    [LoggerMessage(LogLevel.Error, "Storing {Count} {Format} messages failed (redaction rules could not be read); they were dropped")]
+    [LoggerMessage(LogLevel.Error, "Storing {Count} {Format} messages failed (ingest filters or redaction rules could not be read); they were dropped")]
     private partial void LogStoreFailed(Exception exception, int count, string format);
 }

@@ -24,6 +24,7 @@ public static class IngestPipeline
         builder.Services.AddSingleton<IngestMetrics>();
         builder.Services.AddSingleton<IngestQueue>();
         builder.Services.AddSingleton<IngestRedaction>();
+        builder.Services.AddSingleton<IngestFilters>();
         builder.Services.AddHostedService<BatchWriter>();
         builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
         return builder;
@@ -45,13 +46,20 @@ public static class IngestPipeline
     /// (<c>Retry-After</c> is already set), or <c>null</c> once stored.
     /// </summary>
     /// <remarks>
-    /// Redaction rules (<see cref="IngestRedaction"/>) are applied here, so every ingest format and live tail see redacted
-    /// events. The syslog and GELF listeners, which have no request, apply the default rules themselves
+    /// Ingest filters (<see cref="IngestFilters"/>) and then redaction rules (<see cref="IngestRedaction"/>) are applied
+    /// here, so every ingest format and live tail see filtered, redacted events; filtered events still count as accepted.
+    /// The syslog and GELF listeners, which have no request, apply the global filters and default rules themselves
     /// (<see cref="NetworkListeners{TOptions}"/>).
     /// </remarks>
     public static async Task<StoreFailure?> TryStoreAsync(
         this HttpContext http, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
     {
+        if (events.Count == 0)
+        {
+            return null;
+        }
+
+        events = await http.RequestServices.GetRequiredService<IngestFilters>().ApplyAsync(events, http.GetApiKey(), cancellationToken);
         if (events.Count == 0)
         {
             return null;

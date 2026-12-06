@@ -14,6 +14,7 @@ function apiKey(overrides: Partial<ApiKey>): ApiKey {
     appliedProperties: {},
     permissions: ['ingest'],
     redactionRules: [],
+    ingestFilters: [],
     createdAt: '2026-12-03T10:00:00Z',
     revokedAt: null,
     ...overrides,
