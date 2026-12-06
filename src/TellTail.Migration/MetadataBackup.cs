@@ -1,0 +1,478 @@
+using System.IO.Compression;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Storage;
+using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
+using TellTail.Data;
+using TellTail.Data.Audit;
+using TellTail.Data.Users;
+
+namespace TellTail.Migration;
+
+/// <summary>What a backup holds: its format, schema and where it came from, and the rows of each table.</summary>
+/// <param name="Schema">The metadata schema: the name of the last migration (the same for every database provider).</param>
+/// <param name="Provider">The database it was taken from (<c>Sqlite</c> or <c>Postgres</c>); restores go to either.</param>
+public sealed record BackupSummary(
+    int Format, string Schema, DateTimeOffset CreatedAt, string? ServerVersion, string Provider, IReadOnlyList<TableCopy> Tables)
+{
+    public int Rows => Tables.Sum(t => t.Rows);
+}
+
+/// <summary>A decrypted, checked backup, ready for <see cref="MetadataBackup.RestoreAsync"/>.</summary>
+public sealed class BackupContents
+{
+    internal BackupContents(BackupSummary summary, bool olderSchema, IReadOnlyList<(IEntityType Type, List<object> Rows)> tables)
+    {
+        Summary = summary;
+        OlderSchema = olderSchema;
+        Tables = tables;
+    }
+
+    public BackupSummary Summary { get; }
+
+    /// <summary>Taken before the last schema change: tables and columns added since are left at their defaults (and seed rows).</summary>
+    public bool OlderSchema { get; }
+
+    internal IReadOnlyList<(IEntityType Type, List<object> Rows)> Tables { get; }
+}
+
+/// <summary>
+/// Encrypted backups of the metadata store (<see cref="BackupCipher"/>) and restoring them, on SQLite or PostgreSQL in
+/// either direction. Every table of the EF model is included (enumerated from the model, so new entities are included
+/// without changes here) except <see cref="Excluded"/>. Inside the envelope is a gzip-compressed JSON document:
+/// <c>{ format, createdAt, serverVersion, provider, schema, migration, tables: { "&lt;table&gt;": [ { "&lt;property&gt;": value, ... } ] } }</c>,
+/// values as the model's .NET values (not a provider's column values), so it doesn't depend on the database.
+/// </summary>
+public static class MetadataBackup
+{
+    /// <summary>The JSON document's format; a newer one is refused.</summary>
+    public const int Format = 1;
+
+    public const string FileExtension = ".ttbackup";
+
+    /// <summary>Largest decompressed document read (a forged archive can't expand without bound).</summary>
+    public const long MaxDocumentBytes = 1L << 30;
+
+    private const int BatchSize = 1000;
+
+    /// <summary>
+    /// Never backed up or replaced: the audit log (an append-only record of what happened on this server; a restore
+    /// is recorded in it, never rewrites it) and the sign-in cookie keys (the deployment's own, so restoring keeps
+    /// sessions signed in as the restored users allow).
+    /// </summary>
+    public static readonly IReadOnlyList<Type> Excluded = [typeof(AuditEntry), typeof(DataProtectionKey)];
+
+    private static readonly JsonSerializerOptions Values = new() { Converters = { new JsonStringEnumConverter() } };
+
+    private static readonly MethodInfo ReadMethod = typeof(MetadataBackup).GetMethod(nameof(ReadRows), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    private static readonly MethodInfo AddMethod = typeof(MetadataBackup).GetMethod(nameof(AddRowsAsync), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    /// <summary>The tables a backup holds, principals before dependents (the design-time model of <paramref name="db"/>).</summary>
+    public static IReadOnlyList<IEntityType> Tables(DbContext db) =>
+        [.. MetadataMigrator.CopyOrder(MetadataMigrator.DesignModel(db)).Where(t => !Excluded.Contains(t.ClrType))];
+
+    /// <summary>The current schema: the name of <paramref name="db"/>'s last migration.</summary>
+    public static string CurrentSchema(DbContext db) => SchemaName(db.Database.GetMigrations().Last());
+
+    /// <summary>
+    /// Reads every backed-up table in one snapshot (a transaction) and returns the encrypted archive.
+    /// <paramref name="iterations"/>: PBKDF2 iterations (tests use fewer; at least <see cref="BackupCipher.MinIterations"/>).
+    /// </summary>
+    public static async Task<(byte[] Archive, BackupSummary Summary)> CreateAsync(
+        MetadataDbContext db,
+        string passphrase,
+        string? serverVersion,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default,
+        int iterations = BackupCipher.DefaultIterations)
+    {
+        var provider = db.Database.IsNpgsql() ? "Postgres" : "Sqlite";
+        var migration = db.Database.GetMigrations().Last();
+        var counts = new List<TableCopy>();
+        using var buffer = new MemoryStream();
+        await using (var snapshot = db.Database.CurrentTransaction is null
+            ? await db.Database.BeginTransactionAsync(db.Database.IsNpgsql() ? System.Data.IsolationLevel.RepeatableRead : System.Data.IsolationLevel.Serializable, cancellationToken)
+            : null)
+        {
+            await using var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true);
+            await using var writer = new Utf8JsonWriter(gzip);
+            writer.WriteStartObject();
+            writer.WriteNumber("format", Format);
+            writer.WriteString("createdAt", now);
+            writer.WriteString("serverVersion", serverVersion);
+            writer.WriteString("provider", provider);
+            writer.WriteString("schema", SchemaName(migration));
+            writer.WriteString("migration", migration);
+            writer.WriteStartObject("tables");
+            foreach (var design in Tables(db))
+            {
+                var type = db.Model.FindEntityType(design.Name)!;
+                var members = Members(type);
+                writer.WriteStartArray(design.GetTableName()!);
+                var rows = 0;
+                var read = (IAsyncEnumerable<object>)ReadMethod.MakeGenericMethod(type.ClrType).Invoke(null, [db, type])!;
+                await foreach (var row in read.WithCancellation(cancellationToken))
+                {
+                    writer.WriteStartObject();
+                    foreach (var member in members)
+                    {
+                        writer.WritePropertyName(member.Name);
+                        JsonSerializer.Serialize(writer, member.GetGetter().GetClrValue(row), member.ClrType, Values);
+                    }
+
+                    writer.WriteEndObject();
+                    rows++;
+                    if (writer.BytesPending > 64 * 1024)
+                    {
+                        await writer.FlushAsync(cancellationToken);
+                    }
+                }
+
+                writer.WriteEndArray();
+                counts.Add(new TableCopy(design.GetTableName()!, rows));
+            }
+
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+        }
+
+        var archive = BackupCipher.Encrypt(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), passphrase, iterations);
+        return (archive, new BackupSummary(Format, SchemaName(migration), now, serverVersion, provider, counts));
+    }
+
+    /// <summary>
+    /// Decrypts and checks a backup for <paramref name="db"/>'s schema, without changing anything: refuses (with a
+    /// <see cref="BackupException"/>) a wrong passphrase, a changed or damaged archive, a newer format or schema, rows
+    /// that don't fit the model, and a backup without an enabled Admin.
+    /// </summary>
+    public static BackupContents Open(MetadataDbContext db, ReadOnlySpan<byte> archive, string passphrase)
+    {
+        var document = Decompress(BackupCipher.Decrypt(archive, passphrase));
+        try
+        {
+            using var json = JsonDocument.Parse(document);
+            return Read(db, json.RootElement);
+        }
+        catch (JsonException ex)
+        {
+            throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.", ex);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            // A JSON value of the wrong kind (GetString on a number, ...).
+            throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.", ex);
+        }
+    }
+
+    /// <summary>
+    /// Replaces every backed-up table with the backup's rows (ids kept) in the caller's transaction, which must be open
+    /// on <paramref name="db"/>; then moves PostgreSQL identity sequences past both the restored ids and the ids used
+    /// before (an id is never handed out twice).
+    /// </summary>
+    public static async Task RestoreAsync(MetadataDbContext db, BackupContents contents, CancellationToken cancellationToken = default)
+    {
+        if (db.Database.CurrentTransaction is null)
+        {
+            throw new InvalidOperationException("Restore runs in the caller's transaction.");
+        }
+
+        var types = Tables(db);
+        var helper = db.GetService<ISqlGenerationHelper>();
+        string Table(IEntityType type) => helper.DelimitIdentifier(type.GetTableName()!, type.GetSchema());
+        if (db.Database.IsNpgsql())
+        {
+            // Nothing else reads a half-restored store or writes in between.
+            var lockTables = $"LOCK TABLE {string.Join(", ", types.Select(Table))} IN ACCESS EXCLUSIVE MODE";
+            await db.Database.ExecuteSqlRawAsync(lockTables, cancellationToken);
+        }
+
+        var before = db.Database.IsNpgsql() ? await SequencesAsync(db, types, cancellationToken) : [];
+        foreach (var type in types.Reverse())
+        {
+            var delete = $"DELETE FROM {Table(type)}";
+            await db.Database.ExecuteSqlRawAsync(delete, cancellationToken);
+        }
+
+        db.ChangeTracker.Clear();
+        var rows = contents.Tables.ToDictionary(t => t.Type.Name, t => t.Rows, StringComparer.Ordinal);
+        try
+        {
+            foreach (var type in types)
+            {
+                var runtime = db.Model.FindEntityType(type.Name)!;
+                if (rows.TryGetValue(type.Name, out var tableRows) && tableRows.Count > 0)
+                {
+                    await (Task)AddMethod.MakeGenericMethod(runtime.ClrType).Invoke(null, [db, runtime, tableRows, cancellationToken])!;
+                }
+            }
+        }
+        catch (DbUpdateException ex)
+        {
+            db.ChangeTracker.Clear();
+            throw new BackupException(BackupError.Invalid, $"The backup's rows don't fit this server's metadata store: {(ex.InnerException ?? ex).Message}", ex);
+        }
+
+        if (db.Database.IsNpgsql())
+        {
+            foreach (var (table, column, used) in before)
+            {
+                var max = $"SELECT COALESCE(MAX({column}), 0) AS \"Value\" FROM {table}";
+                var next = Math.Max(used, await db.Database.SqlQueryRaw<long>(max).SingleAsync(cancellationToken)) + 1;
+
+                // Unlike setval, this is undone if the transaction rolls back.
+                var restart = $"ALTER TABLE {table} ALTER COLUMN {column} RESTART WITH {next}";
+                await db.Database.ExecuteSqlRawAsync(restart, cancellationToken);
+            }
+        }
+    }
+
+    /// <summary>Each PostgreSQL identity column of <paramref name="types"/> (delimited) and the last id its sequence handed out (0: none yet).</summary>
+    private static async Task<List<(string Table, string Column, long Used)>> SequencesAsync(
+        DbContext db, IReadOnlyList<IEntityType> types, CancellationToken cancellationToken)
+    {
+        var helper = db.GetService<ISqlGenerationHelper>();
+        var sequences = new List<(string, string, long)>();
+        foreach (var type in types)
+        {
+            var table = StoreObjectIdentifier.Table(type.GetTableName()!, type.GetSchema());
+            var qualified = helper.DelimitIdentifier(table.Name, table.Schema);
+            var identities = type.GetDerivedTypesInclusive().SelectMany(t => t.GetDeclaredProperties())
+                .Where(p => NpgsqlPropertyExtensions.GetValueGenerationStrategy(p, table) is NpgsqlValueGenerationStrategy.IdentityByDefaultColumn
+                    or NpgsqlValueGenerationStrategy.IdentityAlwaysColumn);
+            foreach (var property in identities)
+            {
+                var column = property.GetColumnName(table)!;
+
+                // pg_get_serial_sequence takes the table as SQL text (delimited) and the column as a plain name.
+                var last = $"SELECT COALESCE(pg_sequence_last_value(pg_get_serial_sequence('{qualified.Replace("'", "''", StringComparison.Ordinal)}', '{column.Replace("'", "''", StringComparison.Ordinal)}')::regclass), 0) AS \"Value\"";
+                sequences.Add((qualified, helper.DelimitIdentifier(column), await db.Database.SqlQueryRaw<long>(last).SingleAsync(cancellationToken)));
+            }
+        }
+
+        return sequences;
+    }
+
+    private static BackupContents Read(MetadataDbContext db, JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("format", out var format) || format.ValueKind != JsonValueKind.Number)
+        {
+            throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.");
+        }
+
+        if (format.GetInt32() > Format)
+        {
+            throw new BackupException(BackupError.NewerFormat, $"The backup's format ({format.GetInt32()}) is newer than this server reads; restore it with a newer TellTail.");
+        }
+
+        var migration = root.GetProperty("migration").GetString() ?? "";
+        var schema = SchemaName(migration);
+        var current = CurrentSchema(db);
+        var olderSchema = schema != current;
+        if (olderSchema && !KnownSchemas.Contains(schema))
+        {
+            throw new BackupException(
+                BackupError.NewerSchema,
+                $"The backup is from a newer TellTail (metadata schema {schema}; this server has {current}). Upgrade this server first, then restore.");
+        }
+
+        var tables = root.GetProperty("tables");
+        var tableNames = tables.EnumerateObject().Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
+        var result = new List<(IEntityType, List<object>)>();
+        var counts = new List<TableCopy>();
+        foreach (var design in Tables(db))
+        {
+            var type = db.Model.FindEntityType(design.Name)!;
+            var name = design.GetTableName()!;
+            var rows = new List<object>();
+            if (tables.TryGetProperty(name, out var array))
+            {
+                tableNames.Remove(name);
+                if (array.ValueKind != JsonValueKind.Array)
+                {
+                    throw new BackupException(BackupError.Damaged, $"The backup's {name} table isn't valid.");
+                }
+
+                var members = Members(type);
+                foreach (var element in array.EnumerateArray())
+                {
+                    rows.Add(Materialize(type, members, element, name, olderSchema));
+                }
+
+                counts.Add(new TableCopy(name, rows.Count));
+            }
+            else if (olderSchema)
+            {
+                // Added since the backup was taken: what a new database starts with.
+                foreach (var seed in design.GetSeedData())
+                {
+                    var row = New(type);
+                    foreach (var (member, value) in seed)
+                    {
+                        Set(row, type.FindProperty(member)!, value);
+                    }
+
+                    rows.Add(row);
+                }
+            }
+            else
+            {
+                throw new BackupException(BackupError.Damaged, $"The backup has no {name} table.");
+            }
+
+            result.Add((type, rows));
+        }
+
+        if (!olderSchema && tableNames.Count > 0)
+        {
+            throw new BackupException(BackupError.Damaged, $"The backup has tables this schema doesn't: {string.Join(", ", tableNames.Order(StringComparer.Ordinal))}.");
+        }
+
+        var users = result.SelectMany(t => t.Item2).OfType<TellTailUser>().Where(u => !u.Disabled).Select(u => u.Id).ToHashSet(StringComparer.Ordinal);
+        if (!result.SelectMany(t => t.Item2).OfType<IdentityUserRole<string>>().Any(r => r.RoleId == Role.Id(Role.Admin) && users.Contains(r.UserId)))
+        {
+            throw new BackupException(BackupError.NoAdmin, "The backup has no enabled Admin, so no one could manage the server after restoring it.");
+        }
+
+        var createdAt = root.TryGetProperty("createdAt", out var created) && created.ValueKind == JsonValueKind.String ? created.GetDateTimeOffset() : default;
+        var summary = new BackupSummary(
+            format.GetInt32(),
+            schema,
+            createdAt,
+            root.TryGetProperty("serverVersion", out var version) && version.ValueKind == JsonValueKind.String ? version.GetString() : null,
+            root.TryGetProperty("provider", out var provider) && provider.ValueKind == JsonValueKind.String ? provider.GetString()! : "",
+            counts);
+        return new BackupContents(summary, olderSchema, result);
+    }
+
+    private static object Materialize(IEntityType type, IReadOnlyList<IPropertyBase> members, JsonElement element, string table, bool olderSchema)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            throw new BackupException(BackupError.Damaged, $"A row of the backup's {table} table isn't valid.");
+        }
+
+        var row = New(type);
+        foreach (var member in members)
+        {
+            if (!element.TryGetProperty(member.Name, out var value))
+            {
+                // Added to the model since the backup was taken: its default.
+                if (!olderSchema)
+                {
+                    throw new BackupException(BackupError.Damaged, $"A row of the backup's {table} table has no {member.Name}.");
+                }
+
+                continue;
+            }
+
+            try
+            {
+                Set(row, member, value.Deserialize(member.ClrType, Values));
+            }
+            catch (Exception ex) when (ex is JsonException or NotSupportedException or ArgumentException)
+            {
+                throw new BackupException(BackupError.Invalid, $"A {table}.{member.Name} value in the backup isn't valid.", ex);
+            }
+        }
+
+        if (!olderSchema && element.EnumerateObject().Select(p => p.Name).Except(members.Select(m => m.Name)).FirstOrDefault() is { } unknown)
+        {
+            throw new BackupException(BackupError.Damaged, $"A row of the backup's {table} table has {unknown}, which this schema doesn't.");
+        }
+
+        return row;
+    }
+
+    /// <summary>The values a row is made of: its properties and the owned values stored with it (dashboard panels, ...).</summary>
+    private static List<IPropertyBase> Members(IEntityType type) =>
+        [.. type.GetProperties(), .. type.GetNavigations().Where(n => n.ForeignKey.IsOwnership && !n.IsOnDependent)];
+
+    private static object New(IEntityType type) =>
+        type.HasSharedClrType ? new Dictionary<string, object>(StringComparer.Ordinal) : Activator.CreateInstance(type.ClrType, nonPublic: true)!;
+
+    private static void Set(object row, IPropertyBase member, object? value)
+    {
+        if (row is Dictionary<string, object> bag)
+        {
+            bag[member.Name] = value!;
+        }
+        else if (member.FieldInfo is { } field)
+        {
+            field.SetValue(row, value);
+        }
+        else if (member.PropertyInfo is { SetMethod: not null } property)
+        {
+            property.SetValue(row, value);
+        }
+        else
+        {
+            throw new NotSupportedException($"{member.DeclaringType.DisplayName()}.{member.Name} can't be set; the metadata backup can't restore it.");
+        }
+    }
+
+    private static IAsyncEnumerable<T> ReadRows<T>(DbContext db, IEntityType type)
+        where T : class =>
+        (type.HasSharedClrType ? db.Set<T>(type.Name) : db.Set<T>()).AsNoTracking().AsAsyncEnumerable();
+
+    private static async Task AddRowsAsync<T>(DbContext db, IEntityType type, List<object> rows, CancellationToken cancellationToken)
+        where T : class
+    {
+        var set = type.HasSharedClrType ? db.Set<T>(type.Name) : db.Set<T>();
+        for (var i = 0; i < rows.Count; i++)
+        {
+            set.Add((T)rows[i]);
+            if ((i + 1) % BatchSize == 0)
+            {
+                await db.SaveChangesAsync(cancellationToken);
+                db.ChangeTracker.Clear();
+            }
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+        db.ChangeTracker.Clear();
+    }
+
+    private static byte[] Decompress(byte[] compressed)
+    {
+        try
+        {
+            using var gzip = new GZipStream(new MemoryStream(compressed), CompressionMode.Decompress);
+            using var output = new MemoryStream();
+            var chunk = new byte[81920];
+            int read;
+            while ((read = gzip.Read(chunk)) > 0)
+            {
+                if (output.Length + read > MaxDocumentBytes)
+                {
+                    throw new BackupException(BackupError.Damaged, "The backup is larger than a metadata backup can be.");
+                }
+
+                output.Write(chunk, 0, read);
+            }
+
+            return output.ToArray();
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.", ex);
+        }
+    }
+
+    /// <summary><c>20261206142435_AlertGroups</c> → <c>AlertGroups</c>: the same on every provider (their timestamps differ).</summary>
+    private static string SchemaName(string migrationId) => migrationId[(migrationId.IndexOf('_', StringComparison.Ordinal) + 1)..];
+
+    /// <summary>Every schema this build knows (both providers' migrations): one not among them is newer.</summary>
+    private static readonly HashSet<string> KnownSchemas = typeof(MetadataDbContext).Assembly.GetTypes()
+        .Select(t => t.GetCustomAttribute<MigrationAttribute>()?.Id)
+        .OfType<string>()
+        .Select(SchemaName)
+        .ToHashSet(StringComparer.Ordinal);
+}
