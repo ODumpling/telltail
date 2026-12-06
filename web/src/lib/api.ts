@@ -831,6 +831,15 @@ export const httpChecksQuery = queryOptions({
   queryFn: () => getJson<HttpCheck[]>('/api/http-checks'),
 })
 
+/** What this server lets checks do: the methods an Admin allows (`HttpChecks:AllowedMethods`). */
+export type HttpCheckConfig = { allowedMethods: HttpCheckMethod[] }
+
+export const httpCheckConfigQuery = queryOptions({
+  queryKey: ['http-checks', 'config'],
+  queryFn: () => getJson<HttpCheckConfig>('/api/http-checks/config'),
+  staleTime: Infinity,
+})
+
 export async function createHttpCheck(check: HttpCheckInput): Promise<HttpCheck> {
   return (await (await send('POST', '/api/http-checks', check)).json()) as HttpCheck
 }

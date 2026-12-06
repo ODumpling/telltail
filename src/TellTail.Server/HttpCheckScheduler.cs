@@ -14,6 +14,10 @@ public static class HttpCheckServices
         builder.Services.AddOptions<HttpCheckOptions>()
             .BindConfiguration(HttpCheckOptions.SectionName)
             .Validate(o => o.MaxConcurrency > 0 && o.RefreshInterval > TimeSpan.Zero, "HttpChecks: MaxConcurrency and RefreshInterval must be positive.")
+            .Validate(o => o.RefreshInterval <= HttpCheckOptions.MaxRefreshInterval, "HttpChecks: RefreshInterval can be at most 1 day.")
+            .Validate(
+                o => HttpCheckOptions.ParseMethods(o.AllowedMethods) is not null,
+                $"HttpChecks: AllowedMethods must list one or more of {string.Join(", ", HttpCheckOptions.SupportedMethods)}, comma-separated.")
             .Validate(ValidNetworks, "HttpChecks: AllowedNetworks and DeniedNetworks must be CIDRs such as 10.1.0.0/16.")
             .ValidateOnStart();
         builder.Services.AddSingleton<HttpCheckRunner>();
@@ -67,7 +71,9 @@ public sealed partial class HttpCheckScheduler(
     private async Task RunTermAsync(CancellationToken cancellationToken)
     {
         LogLeading();
-        var refresh = options.Value.RefreshInterval > TimeSpan.Zero ? options.Value.RefreshInterval : TimeSpan.FromSeconds(10);
+        var refresh = options.Value.RefreshInterval > TimeSpan.Zero && options.Value.RefreshInterval <= HttpCheckOptions.MaxRefreshInterval
+            ? options.Value.RefreshInterval
+            : TimeSpan.FromSeconds(10);
         using var slots = new SemaphoreSlim(Math.Max(1, options.Value.MaxConcurrency));
         var schedule = new Dictionary<int, Scheduled>();
         var running = new List<Task>();

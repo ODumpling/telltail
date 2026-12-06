@@ -19,7 +19,8 @@ public static partial class HttpCheckEndpoints
     /// <summary>Most checks a server has.</summary>
     public const int MaxChecks = 200;
 
-    public static readonly IReadOnlyList<string> Methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "OPTIONS"];
+    /// <summary>Methods a check can use, if <c>HttpChecks:AllowedMethods</c> allows them.</summary>
+    public static IReadOnlyList<string> Methods => HttpCheckOptions.SupportedMethods;
 
     /// <summary>Headers HTTP itself sets (or the content type field does), which a check can't send.</summary>
     private static readonly HashSet<string> ReservedHeaders = new(StringComparer.OrdinalIgnoreCase)
@@ -28,10 +29,17 @@ public static partial class HttpCheckEndpoints
         "Proxy-Connection", "Proxy-Authorization", "Upgrade", "Expect", "TE", "Trailer",
     };
 
+    /// <summary>Headers that describe a request body (sent with it), so only checks with a body can send them.</summary>
+    private static readonly HashSet<string> ContentHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Allow", "Content-Disposition", "Content-Language", "Content-Location", "Content-MD5", "Content-Range", "Expires", "Last-Modified",
+    };
+
     public static RouteGroupBuilder MapHttpCheckEndpoints(this RouteGroupBuilder api)
     {
         var checks = api.MapGroup("/http-checks").RequireAuthorization(UserAuthentication.ViewerPolicy);
         checks.MapGet("", List).WithName("ListHttpChecks");
+        checks.MapGet("/config", Config).WithName("GetHttpCheckConfig");
         checks.MapGet("/{id:int}", Get).WithName("GetHttpCheck");
 
         var manage = checks.MapGroup("").RequireAuthorization(UserAuthentication.EditorPolicy);
@@ -52,6 +60,10 @@ public static partial class HttpCheckEndpoints
             .ToList();
         return TypedResults.Ok(checks);
     }
+
+    /// <summary>What this server lets checks do: the methods (<c>HttpChecks:AllowedMethods</c>), in the order of <see cref="Methods"/>.</summary>
+    private static IResult Config(HttpCheckRunner runner) =>
+        TypedResults.Ok(new HttpCheckConfigDto([.. Methods.Where(runner.AllowedMethods.Contains)]));
 
     private static async Task<IResult> Get(
         int id, MetadataDbContext db, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken) =>
@@ -122,6 +134,12 @@ public static partial class HttpCheckEndpoints
             return Invalid(errors);
         }
 
+        // The latest result was of another request.
+        if (check.Url != before.Url || check.Method != before.Method)
+        {
+            (check.LastRunAt, check.LastOutcome, check.LastStatusCode, check.LastDurationMs, check.LastError) = (null, null, null, null, null);
+        }
+
         // Saved only where the version is still the one read above.
         check.UpdatedAt = time.GetUtcNow();
         check.Version++;
@@ -139,6 +157,7 @@ public static partial class HttpCheckEndpoints
 
         await audit.RecordAsync(AuditActions.HttpCheckUpdate, Target(check), Changes(before, Settings.From(check)), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        runner.Forget(id);
         scheduler.Invalidate();
         return TypedResults.Ok(ToDto(check, editor: true));
     }
@@ -209,6 +228,10 @@ public static partial class HttpCheckEndpoints
         {
             errors["method"] = [$"Choose {string.Join(", ", Methods.SkipLast(1))} or {Methods[^1]}."];
         }
+        else if (!runner.AllowedMethods.Contains(method))
+        {
+            errors["method"] = [HttpCheckRunner.MethodNotAllowed(method)];
+        }
 
         var headers = ValidHeaders(input.Headers, check.Headers, out var headerError);
         if (headerError is not null)
@@ -227,6 +250,11 @@ public static partial class HttpCheckEndpoints
             {
                 errors["body"] = [$"Use at most {HttpCheck.MaxBodyLength} characters."];
             }
+        }
+
+        if (headers?.FirstOrDefault(h => ContentHeaders.Contains(h.Name)) is { } contentHeader && body is null)
+        {
+            errors["headers"] = [$"{contentHeader.Name} describes a request body; only a check that sends a body (POST, PUT or PATCH) can send it."];
         }
 
         var contentType = string.IsNullOrWhiteSpace(input.ContentType) ? null : input.ContentType.Trim();
@@ -600,7 +628,7 @@ public static partial class HttpCheckEndpoints
     /// <param name="Value">Null keeps the saved value of the header with this name.</param>
     public sealed record HttpCheckHeaderInput(string? Name, string? Value);
 
-    /// <param name="Method">GET (default), HEAD, POST, PUT, PATCH or OPTIONS.</param>
+    /// <param name="Method">GET (default), HEAD, POST, PUT, PATCH or OPTIONS, if <c>HttpChecks:AllowedMethods</c> allows it.</param>
     /// <param name="Headers">Null keeps the saved headers (none for a new check); a list replaces them.</param>
     /// <param name="Body">POST, PUT and PATCH only; null or empty: none.</param>
     /// <param name="ContentType">The body's media type; null: <c>application/json</c>.</param>
@@ -652,6 +680,9 @@ public static partial class HttpCheckEndpoints
         DateTimeOffset UpdatedAt,
         int Version,
         HttpCheckLastRunDto? LastRun);
+
+    /// <param name="AllowedMethods">The methods checks may use on this server (<c>HttpChecks:AllowedMethods</c>).</param>
+    public sealed record HttpCheckConfigDto(IReadOnlyList<string> AllowedMethods);
 
     public sealed record HttpCheckLastRunDto(DateTimeOffset At, bool Success, string Outcome, int? StatusCode, int? DurationMs, string? Error);
 

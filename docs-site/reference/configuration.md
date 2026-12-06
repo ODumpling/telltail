@@ -195,7 +195,8 @@ See [HTTP checks](/features/http-checks).
 | --- | --- | --- |
 | `HttpChecks:Enabled` | `true` | Run checks on their schedule (on the leader). `false`: checks are kept and can be run by hand |
 | `HttpChecks:MaxConcurrency` | `16` | Most checks running at once |
-| `HttpChecks:RefreshInterval` | `00:00:10` | How often the scheduler reads the checks again (changes made on another node) |
+| `HttpChecks:RefreshInterval` | `00:00:10` | How often the scheduler reads the checks again (changes made on another node); at most `1.00:00:00` |
+| `HttpChecks:AllowedMethods` | `GET, HEAD, OPTIONS` | Methods Editors may save and run checks with, comma-separated, among `GET`, `HEAD`, `POST`, `PUT`, `PATCH` and `OPTIONS`. Add `POST`, `PUT` or `PATCH` to let Editors send a body; a saved check whose method is no longer listed is `blocked` |
 | `HttpChecks:AllowLoopback` | `false` | Allow `127.0.0.0/8` and `::1` |
 | `HttpChecks:AllowPrivateNetworks` | `true` | Allow `10/8`, `172.16/12`, `192.168/16`, `100.64/10` and `fc00::/7` |
 | `HttpChecks:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |

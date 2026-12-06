@@ -11,9 +11,14 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using TellTail.Core.Cluster;
+using TellTail.Data;
+using TellTail.Data.HttpChecks;
 using TellTail.Data.Users;
 using TellTail.Server;
 using static TellTail.Server.HttpCheckEndpoints;
@@ -32,6 +37,7 @@ public sealed class HttpCheckTests : IAsyncLifetime
     {
         ["HttpChecks:Enabled"] = "false",
         ["HttpChecks:AllowLoopback"] = "true",
+        ["HttpChecks:AllowedMethods"] = "GET, HEAD, POST, PUT, PATCH, OPTIONS",
     };
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
@@ -95,6 +101,15 @@ public sealed class HttpCheckTests : IAsyncLifetime
         Assert.True(run.Success, run.Error);
         Assert.Equal("Bearer check-secret-token", _target.Requests.Last().Headers["Authorization"]);
 
+        // The latest result stays through an edit of the same request, and goes when the URL or method changes.
+        var renamed = await editor.PutAsJsonAsync(
+            $"/api/http-checks/{created.Id}", new { name = "Login", url = _target.Url + "/echo", method = "POST", body = "{}", version = 2 }, Ct);
+        Assert.NotNull((await renamed.Content.ReadFromJsonAsync<HttpCheckDto>(Ct))!.LastRun);
+        var moved = await editor.PutAsJsonAsync(
+            $"/api/http-checks/{created.Id}", new { name = "Login API", url = _target.Url + "/ok", method = "GET", version = 3 }, Ct);
+        Assert.Null((await moved.Content.ReadFromJsonAsync<HttpCheckDto>(Ct))!.LastRun);
+        Assert.Null((await editor.GetFromJsonAsync<HttpCheckDto>($"/api/http-checks/{created.Id}", Ct))!.LastRun);
+
         // An edit from an older version is refused.
         var stale = await editor.PutAsJsonAsync($"/api/http-checks/{created.Id}", new { name = "Login API", url = _target.Url, version = 1 }, Ct);
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
@@ -123,6 +138,7 @@ public sealed class HttpCheckTests : IAsyncLifetime
     [InlineData("body", "only with POST")]
     [InlineData("headers", "Host")]
     [InlineData("headers", "Bad Header")]
+    [InlineData("headers", "Content-Language")]
     [InlineData("properties", "Outcome")]
     [InlineData("expectedBody", "(unclosed")]
     [InlineData("contentType", "not a type")]
@@ -155,6 +171,58 @@ public sealed class HttpCheckTests : IAsyncLifetime
         var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
         Assert.True(errors.TryGetProperty(field, out _), $"{field}: {errors}");
     }
+
+    [Fact]
+    public async Task Only_the_allowed_methods_can_be_saved_and_run()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["HttpChecks:Enabled"] = "false", ["HttpChecks:AllowLoopback"] = "true" });
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        var viewer = server.CreateAuthenticatedClient(Role.Viewer);
+
+        // GET, HEAD and OPTIONS by default.
+        Assert.Equal(["GET", "HEAD", "OPTIONS"], (await viewer.GetFromJsonAsync<HttpCheckConfigDto>("/api/http-checks/config", Ct))!.AllowedMethods);
+        var refused = await editor.PostAsJsonAsync("/api/http-checks", new { name = "post", url = _target.Url + "/echo", method = "POST", body = "{}" }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        var errors = (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        Assert.Equal(HttpCheckRunner.MethodNotAllowed("POST"), errors.GetProperty("method")[0].GetString());
+        Assert.Contains("HttpChecks:AllowedMethods", HttpCheckRunner.MethodNotAllowed("POST"), StringComparison.Ordinal);
+
+        // A check saved while its method was allowed is blocked once it isn't, and its latest result says why.
+        int id;
+        using (var scope = server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var check = new HttpCheck { Name = "older", Url = _target.Url + "/echo", Method = "POST", Body = "{}", Version = 1 };
+            db.HttpChecks.Add(check);
+            await db.SaveChangesAsync(Ct);
+            id = check.Id;
+        }
+
+        var result = await RunAsync(editor, id);
+        Assert.Equal((false, "blocked", null), (result.Success, result.Outcome, result.StatusCode));
+        Assert.Equal("Blocked: " + HttpCheckRunner.MethodNotAllowed("POST"), result.Error);
+        Assert.DoesNotContain(_target.Requests, r => r.Path == "/echo");
+        Assert.Equal("blocked", (await editor.GetFromJsonAsync<HttpCheckDto>($"/api/http-checks/{id}", Ct))!.LastRun!.Outcome);
+    }
+
+    [Theory]
+    [InlineData("AllowedMethods", "GET, DELETE", "AllowedMethods must list one or more of GET, HEAD, POST, PUT, PATCH, OPTIONS")]
+    [InlineData("AllowedMethods", " , ", "AllowedMethods must list one or more of")]
+    [InlineData("RefreshInterval", "1.00:00:01", "RefreshInterval can be at most 1 day")]
+    [InlineData("RefreshInterval", "00:00:00", "MaxConcurrency and RefreshInterval must be positive")]
+    public void Invalid_settings_stop_the_server(string key, string value, string message)
+    {
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { EnvironmentName = "Testing" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { [$"HttpChecks:{key}"] = value });
+        builder.AddHttpChecks();
+        using var host = builder.Build();
+        var error = Assert.Throws<OptionsValidationException>(() => host.Services.GetRequiredService<IOptions<HttpCheckOptions>>().Value);
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Allowed_methods_are_read_ignoring_case_and_spaces() =>
+        Assert.Equal(["GET", "POST"], HttpCheckOptions.ParseMethods(" get,POST ,, post")!.Order(StringComparer.Ordinal));
 
     [Fact]
     public async Task A_timeout_longer_than_the_interval_is_refused()
@@ -223,6 +291,33 @@ public sealed class HttpCheckTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_body_is_read_to_its_end_or_64_KiB_within_the_timeout()
+    {
+        await using var server = TellTailFactory.With(Manual);
+        var admin = server.CreateAuthenticatedClient();
+
+        // Headers, then a body that stalls: the timeout covers reading it, and so does the duration.
+        var stalled = await CreateAsync(admin, new { name = "stalled", url = _target.Url + "/stall", timeoutSeconds = 1 });
+        var result = await RunAsync(admin, stalled.Id);
+        Assert.Equal((false, "timeout", 200), (result.Success, result.Outcome, result.StatusCode));
+        Assert.Equal("The response didn't finish within 1 s.", result.Error);
+        Assert.InRange(result.DurationMs, 900, 5000);
+
+        // Text after the first 64 KiB isn't read (and the rest of a large body isn't either).
+        var within = await CreateAsync(admin, new { name = "within", url = _target.Url + "/big", expectedBody = "xxxx", timeoutSeconds = 5 });
+        Assert.Equal("ok", (await RunAsync(admin, within.Id)).Outcome);
+        var past = await CreateAsync(admin, new { name = "past", url = _target.Url + "/big", expectedBody = "marker", timeoutSeconds = 5 });
+        result = await RunAsync(admin, past.Id);
+        Assert.Equal(("body", "The body doesn't contain the expected text."), (result.Outcome, result.Error));
+
+        // A pattern that takes too long stops at 200 ms.
+        var slow = await CreateAsync(admin, new { name = "slow pattern", url = _target.Url + "/letters", expectedBody = @"^(\w+\s?)*$", expectedBodyIsRegex = true });
+        result = await RunAsync(admin, slow.Id);
+        Assert.Equal((false, "body", "Matching the expected pattern took too long."), (result.Success, result.Outcome, result.Error));
+        Assert.Equal("ok", (await RunAsync(admin, (await CreateAsync(admin, new { name = "quick pattern", url = _target.Url + "/letters", expectedBody = "^a+!$", expectedBodyIsRegex = true })).Id)).Outcome);
+    }
+
+    [Fact]
     public async Task Redirects_are_followed_only_when_asked_and_headers_stay_on_the_origin()
     {
         await using var server = TellTailFactory.With(Manual);
@@ -253,6 +348,63 @@ public sealed class HttpCheckTests : IAsyncLifetime
         var post = await CreateAsync(admin, new { name = "post", url = _target.Url + "/see-other", method = "POST", body = "{}", followRedirects = true });
         Assert.True((await RunAsync(admin, post.Id)).Success);
         Assert.Equal("GET", _target.Requests.Last(r => r.Path == "/echo").Method);
+
+        // 307 keeps the method and body (and content headers go with the body) on the same origin...
+        var language = new[] { new { name = "Content-Language", value = "en" } };
+        var kept = await CreateAsync(admin, new { name = "kept", url = _target.Url + "/temporary", method = "POST", body = "{}", headers = language, followRedirects = true });
+        Assert.True((await RunAsync(admin, kept.Id)).Success);
+        var echoed = _target.Requests.Last(r => r.Path == "/echo");
+        Assert.Equal(("POST", "en"), (echoed.Method, echoed.Headers["Content-Language"]));
+
+        // ...but isn't followed to another origin, which would get the body.
+        var echoes = _target.Requests.Count(r => r.Path == "/echo");
+        var away307 = await CreateAsync(admin, new { name = "away 307", url = _target.Url + "/temporary-away", method = "POST", body = "{}", followRedirects = true });
+        result = await RunAsync(admin, away307.Id);
+        Assert.Equal((false, "redirect", 307), (result.Success, result.Outcome, result.StatusCode));
+        Assert.Equal("HTTP 307 redirects to another origin with a request body; not followed.", result.Error);
+        Assert.Equal(echoes, _target.Requests.Count(r => r.Path == "/echo"));
+    }
+
+    [Fact]
+    public async Task The_scheduler_runs_at_most_MaxConcurrency_checks_and_skips_a_turn_while_a_run_is_going()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["HttpChecks:AllowLoopback"] = "true", ["HttpChecks:MaxConcurrency"] = "2" },
+            UseFastClock);
+        var admin = server.CreateAuthenticatedClient();
+        string[] names = ["a", "b", "c"];
+        foreach (var name in names)
+        {
+            await CreateAsync(admin, new { name, url = $"{_target.Url}/hold?check={name}", intervalSeconds = 10, timeoutSeconds = 10 });
+        }
+
+        // The scheduler's clock runs 10 times faster: each check is due every second (the runs' 10 s timeout is real).
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 2), TimeSpan.FromSeconds(10));
+        await Task.Delay(TimeSpan.FromSeconds(3), Ct);
+        Assert.Equal(2, _target.Requests.Count(r => r.Path == "/hold"));
+        Assert.Equal(2, _target.MaxHolding);
+
+        _target.Gate.TrySetResult();
+        await WaitUntilAsync(
+            () => Task.FromResult(names.All(n => _target.Requests.Count(r => r.Query == $"?check={n}") >= 2)), TimeSpan.FromSeconds(20));
+        Assert.Equal(2, _target.MaxHolding);
+    }
+
+    [Fact]
+    public async Task The_scheduler_reads_a_change_at_once()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["HttpChecks:AllowLoopback"] = "true", ["HttpChecks:RefreshInterval"] = "1.00:00:00" },
+            UseFastClock);
+        var admin = server.CreateAuthenticatedClient();
+        var check = await CreateAsync(admin, new { name = "daily", url = _target.Url + "/ok", intervalSeconds = 86_400 });
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Any(r => r.Path == "/ok")), TimeSpan.FromSeconds(10));
+
+        // Neither its interval nor the refresh comes round in this test: only the change can schedule the new URL.
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", new { name = "daily", url = _target.Url + "/echo", intervalSeconds = 86_400, version = 1 }, Ct))
+            .EnsureSuccessStatusCode();
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Any(r => r.Path == "/echo")), TimeSpan.FromSeconds(10));
+        Assert.Single(_target.Requests, r => r.Path == "/ok");
     }
 
     [Fact]
@@ -356,6 +508,29 @@ public sealed class HttpCheckTests : IAsyncLifetime
         }
     }
 
+    /// <summary>The leader from the start, with a scheduler whose clock runs 10 times faster (<see cref="FastClock"/>).</summary>
+    private static void UseFastClock(IServiceCollection services)
+    {
+        var election = new GatedLeaderElection();
+        election.Lead();
+        services.AddSingleton<ILeaderElection>(election);
+        services.AddSingleton(sp => ActivatorUtilities.CreateInstance<HttpCheckScheduler>(sp, (TimeProvider)new FastClock(10)));
+    }
+
+    /// <summary>A clock that runs <paramref name="factor"/> times faster than real time (timers fire that much sooner).</summary>
+    private sealed class FastClock(double factor) : TimeProvider
+    {
+        private readonly DateTimeOffset _start = DateTimeOffset.UtcNow;
+        private readonly long _started = TimeProvider.System.GetTimestamp();
+
+        public override DateTimeOffset GetUtcNow() => _start + (TimeProvider.System.GetElapsedTime(_started) * factor);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            TimeProvider.System.CreateTimer(callback, state, Scale(dueTime), Scale(period));
+
+        private TimeSpan Scale(TimeSpan span) => span == Timeout.InfiniteTimeSpan ? span : span / factor;
+    }
+
     /// <summary>Leads only once <see cref="Lead"/> is called.</summary>
     private sealed class GatedLeaderElection : ILeaderElection
     {
@@ -377,7 +552,18 @@ public sealed class HttpCheckTests : IAsyncLifetime
 
         private CheckTarget(WebApplication app) => _app = app;
 
+        private int _holding;
+        private int _maxHolding;
+
         public ConcurrentQueue<Seen> Requests { get; } = new();
+
+        /// <summary>Requests to <c>/hold</c> wait for this.</summary>
+        public TaskCompletionSource Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Requests to <c>/hold</c> waiting now, and the most at once.</summary>
+        public int Holding => Volatile.Read(ref _holding);
+
+        public int MaxHolding => Volatile.Read(ref _maxHolding);
 
         public string Url { get; private set; } = "";
 
@@ -399,7 +585,8 @@ public sealed class HttpCheckTests : IAsyncLifetime
             {
                 target.Requests.Enqueue(new Seen(
                     http.Request.Method, http.Request.Path, http.Request.Host.Value ?? "",
-                    http.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString(), StringComparer.OrdinalIgnoreCase)));
+                    http.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString(), StringComparer.OrdinalIgnoreCase),
+                    http.Request.QueryString.Value ?? ""));
                 await next(http);
             });
             app.MapMethods("/ok", ["GET", "HEAD"], () => Results.Text("status: healthy"));
@@ -418,6 +605,45 @@ public sealed class HttpCheckTests : IAsyncLifetime
                 return Results.StatusCode(303);
             });
             app.MapMethods("/echo", ["GET", "POST"], () => Results.Text("probe"));
+            app.MapPost("/temporary", () => Results.Redirect("/echo", permanent: false, preserveMethod: true));
+            app.MapPost("/temporary-away", (HttpContext http) =>
+                Results.Redirect($"http://localhost:{http.Connection.LocalPort}/echo", permanent: false, preserveMethod: true));
+            app.MapGet("/stall", async (HttpContext http, CancellationToken ct) =>
+            {
+                await http.Response.WriteAsync("partial", ct);
+                await http.Response.Body.FlushAsync(ct);
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            });
+            app.MapGet("/big", async (HttpContext http, CancellationToken ct) =>
+            {
+                // 64 KiB, the text past it, then 1 MiB more.
+                http.Response.ContentType = "text/plain";
+                await http.Response.WriteAsync(new string('x', HttpCheckRunner.MaxResponseBytes) + "marker", ct);
+                for (var i = 0; i < 16; i++)
+                {
+                    await http.Response.WriteAsync(new string('y', 64 * 1024), ct);
+                }
+            });
+            app.MapGet("/letters", () => Results.Text(new string('a', 40) + "!"));
+            app.MapGet("/hold", async (CancellationToken ct) =>
+            {
+                var holding = Interlocked.Increment(ref target._holding);
+                for (var max = target.MaxHolding; holding > max; max = target.MaxHolding)
+                {
+                    Interlocked.CompareExchange(ref target._maxHolding, holding, max);
+                }
+
+                try
+                {
+                    await target.Gate.Task.WaitAsync(ct);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref target._holding);
+                }
+
+                return Results.Text("held");
+            });
             await app.StartAsync();
             var port = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
             target.Url = $"{(https ? "https" : "http")}://127.0.0.1:{port}";
@@ -440,5 +666,5 @@ public sealed class HttpCheckTests : IAsyncLifetime
         }
     }
 
-    private sealed record Seen(string Method, string Path, string Host, Dictionary<string, string> Headers);
+    private sealed record Seen(string Method, string Path, string Host, Dictionary<string, string> Headers, string Query);
 }

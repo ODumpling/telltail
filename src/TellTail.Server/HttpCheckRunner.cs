@@ -56,9 +56,9 @@ public static class HttpCheckOutcome
 
 /// <summary>One run of a check.</summary>
 /// <param name="StatusCode">The final response's status; null without a response.</param>
-/// <param name="DurationMs">From the start of the request to the end of the response (or the failure).</param>
+/// <param name="DurationMs">From the start of the request to the end of the response or the first 64 KiB of its body (or the failure).</param>
 /// <param name="Error">Why it failed; null on success. Never the response body.</param>
-/// <param name="CertificateExpiresInDays">HTTPS: whole days until the server certificate's expiry (negative once expired).</param>
+/// <param name="CertificateExpiresInDays">The last hop is HTTPS: whole days until its server certificate's expiry (negative once expired).</param>
 public sealed record HttpCheckResult(
     DateTimeOffset At,
     bool Success,
@@ -76,9 +76,11 @@ public sealed record HttpCheckResult(
 /// <remarks>
 /// Every run uses a new connection (no pooling: the latency includes connecting, and the TLS certificate is seen each
 /// time), no proxy and no cookies, connects only to addresses <see cref="OutboundAddressPolicy"/> allows (checked on the
-/// resolved address of every connection, redirects included), and reads at most <see cref="MaxResponseBytes"/> of a body,
-/// only when the check expects body text. Redirects (when followed) keep the method for 307 and 308 and become GET for
-/// 303 (and 301/302 after POST); the check's headers go only to the URL's own origin.
+/// resolved address of every connection, redirects included), and reads the final response to its end or to the first
+/// <see cref="MaxResponseBytes"/> of its body (never more). Redirects (when followed) keep the method and body for 307
+/// and 308 and become GET for 303 (and 301/302 after POST); the check's headers, and a body, go only to the URL's own
+/// origin (a 307/308 that would resend a body to another origin isn't followed). Only methods in
+/// <see cref="HttpCheckOptions.AllowedMethods"/> are sent.
 /// </remarks>
 public sealed partial class HttpCheckRunner(
     IngestQueue queue,
@@ -90,7 +92,7 @@ public sealed partial class HttpCheckRunner(
     TimeProvider time,
     ILogger<HttpCheckRunner> logger)
 {
-    /// <summary>Most response body bytes read to match the expected body; the rest is ignored.</summary>
+    /// <summary>Most response body bytes read (and matched against the expected body); the rest is never read.</summary>
     public const int MaxResponseBytes = 64 * 1024;
 
     /// <summary>Most redirects a check follows.</summary>
@@ -113,12 +115,22 @@ public sealed partial class HttpCheckRunner(
 
     private readonly OutboundAddressPolicy _policy = Policy(options.Value);
     private readonly ConcurrentDictionary<int, (string Outcome, DateTimeOffset At)> _saved = new();
+    private readonly ConcurrentDictionary<int, Regex> _patterns = new();
+    private readonly IReadOnlySet<string> _allowedMethods =
+        HttpCheckOptions.ParseMethods(options.Value.AllowedMethods) ?? HttpCheckOptions.ParseMethods(new HttpCheckOptions().AllowedMethods)!;
+
+    /// <summary>The methods checks may use on this server (<c>HttpChecks:AllowedMethods</c>).</summary>
+    public IReadOnlySet<string> AllowedMethods => _allowedMethods;
 
     /// <summary>The address policy for <c>HttpChecks:*</c>.</summary>
     public static OutboundAddressPolicy Policy(HttpCheckOptions options) => new(options, "HttpChecks", "HTTP checks");
 
     /// <summary>Null if checks may reach <paramref name="uri"/>'s host as far as can be told before connecting (an IP address), else why not.</summary>
     public string? CheckHost(Uri uri) => _policy.CheckHost(uri);
+
+    /// <summary>Why a check can't use <paramref name="method"/> (not in <c>HttpChecks:AllowedMethods</c>).</summary>
+    public static string MethodNotAllowed(string method) =>
+        $"{method} isn't allowed on this server; an admin can allow it with HttpChecks:AllowedMethods.";
 
     /// <summary>
     /// Runs <paramref name="check"/>, stores the event and saves the latest result. Storing and saving are logged when
@@ -139,7 +151,7 @@ public sealed partial class HttpCheckRunner(
 
         try
         {
-            await SaveAsync(check.Id, result, manual, cancellationToken);
+            await SaveAsync(check, result, manual, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -156,9 +168,11 @@ public sealed partial class HttpCheckRunner(
         var started = time.GetTimestamp();
         var timeout = TimeSpan.FromSeconds(check.TimeoutSeconds);
         var tls = new TlsSeen();
+        var url = new Uri(check.Url);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
 
+        // The certificate is the last hop's, and only when that hop is HTTPS.
         HttpCheckResult Finish(string outcome, int? status, string? error) => new(
             at,
             outcome == HttpCheckOutcome.Ok,
@@ -166,19 +180,24 @@ public sealed partial class HttpCheckRunner(
             status,
             (int)Math.Min(int.MaxValue, Math.Round(time.GetElapsedTime(started).TotalMilliseconds)),
             error is null ? null : Truncate(error, HttpCheck.MaxErrorLength),
-            tls.NotAfter is { } notAfter ? (int)Math.Floor((notAfter - time.GetUtcNow()).TotalDays) : null);
+            url.Scheme == Uri.UriSchemeHttps && tls.NotAfter is { } notAfter ? (int)Math.Floor((notAfter - time.GetUtcNow()).TotalDays) : null);
+
+        if (!_allowedMethods.Contains(check.Method))
+        {
+            return Finish(HttpCheckOutcome.Blocked, null, $"Blocked: {MethodNotAllowed(check.Method)}");
+        }
 
         int? status = null;
         try
         {
             using var handler = CreateHandler(_policy, tls);
             using var client = new HttpMessageInvoker(handler, disposeHandler: false);
-            var origin = new Uri(check.Url);
-            var url = origin;
+            var origin = url;
             var method = check.Method;
             var body = check.Body;
             for (var hop = 0; ; hop++)
             {
+                (status, tls.NotAfter, tls.Errors) = (null, null, null);
                 if (_policy.CheckHost(url) is { } blocked)
                 {
                     return Finish(HttpCheckOutcome.Blocked, null, $"Blocked: {blocked}");
@@ -212,10 +231,21 @@ public sealed partial class HttpCheckRunner(
                         body = null;
                     }
 
+                    // 307 and 308 resend the body; like the headers, it goes only to the check's own origin (dropping it
+                    // would change the request).
+                    if (body is not null && !SameOrigin(next, origin))
+                    {
+                        return Finish(HttpCheckOutcome.Redirect, status, $"HTTP {status} redirects to another origin with a request body; not followed.");
+                    }
+
                     url = new UriBuilder(next) { Fragment = "" }.Uri;
                     continue;
                 }
 
+                // The response to its end, or to the first MaxResponseBytes of its body, within the timeout: a stalled
+                // body times out, and the duration includes reading it. The rest is never read (disposing the response
+                // closes the connection).
+                var (buffer, read) = method == "HEAD" ? ([], 0) : await ReadBodyAsync(response, deadline.Token);
                 if (!HttpStatusRanges.Parse(check.ExpectedStatus).Matches(status.Value))
                 {
                     return Finish(HttpCheckOutcome.Status, status, $"Expected status {check.ExpectedStatus}, got {status}.");
@@ -223,7 +253,7 @@ public sealed partial class HttpCheckRunner(
 
                 if (check.ExpectedBody is { } expected)
                 {
-                    var text = await ReadBodyAsync(response, deadline.Token);
+                    var text = EncodingOf(response.Content.Headers.ContentType).GetString(buffer, 0, read);
                     if (MatchBody(check, expected, text) is { } mismatch)
                     {
                         return Finish(HttpCheckOutcome.Body, status, mismatch);
@@ -233,9 +263,13 @@ public sealed partial class HttpCheckRunner(
                 return Finish(HttpCheckOutcome.Ok, status, null);
             }
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when ((ex is OperationCanceledException || (ex is IOException or HttpRequestException && deadline.IsCancellationRequested))
+            && !cancellationToken.IsCancellationRequested)
         {
-            return Finish(HttpCheckOutcome.Timeout, status, $"No response within {check.TimeoutSeconds} s.");
+            return Finish(
+                HttpCheckOutcome.Timeout,
+                status,
+                status is null ? $"No response within {check.TimeoutSeconds} s." : $"The response didn't finish within {check.TimeoutSeconds} s.");
         }
         catch (HttpRequestException ex) when (OutboundConnection.Blocked(ex) is { } blocked)
         {
@@ -326,8 +360,13 @@ public sealed partial class HttpCheckRunner(
         }
     }
 
-    private async Task SaveAsync(int id, HttpCheckResult result, bool manual, CancellationToken cancellationToken)
+    /// <summary>
+    /// Saves the latest result, unless the check's URL or method changed since it was read (an edit that changes them
+    /// clears the latest result, and a run of the old request mustn't bring it back).
+    /// </summary>
+    private async Task SaveAsync(HttpCheck check, HttpCheckResult result, bool manual, CancellationToken cancellationToken)
     {
+        var id = check.Id;
         if (!manual && _saved.TryGetValue(id, out var saved) && saved.Outcome == result.Outcome && result.At - saved.At < SaveEvery)
         {
             return;
@@ -335,24 +374,37 @@ public sealed partial class HttpCheckRunner(
 
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        await db.HttpChecks.Where(c => c.Id == id).ExecuteUpdateAsync(
+        var updated = await db.HttpChecks.Where(c => c.Id == id && c.Url == check.Url && c.Method == check.Method).ExecuteUpdateAsync(
             u => u.SetProperty(c => c.LastRunAt, result.At)
                 .SetProperty(c => c.LastOutcome, result.Outcome)
                 .SetProperty(c => c.LastStatusCode, result.StatusCode)
                 .SetProperty(c => c.LastDurationMs, result.DurationMs)
                 .SetProperty(c => c.LastError, result.Error),
             cancellationToken);
-        _saved[id] = (result.Outcome, result.At);
+        if (updated > 0)
+        {
+            _saved[id] = (result.Outcome, result.At);
+        }
     }
 
-    /// <summary>Forgets a deleted check's save throttle.</summary>
-    public void Forget(int id) => _saved.TryRemove(id, out _);
+    /// <summary>Forgets a changed or deleted check's save throttle and expected-body pattern.</summary>
+    public void Forget(int id)
+    {
+        _saved.TryRemove(id, out _);
+        _patterns.TryRemove(id, out _);
+    }
 
     private static HttpRequestMessage CreateRequest(HttpCheck check, Uri url, string method, string? body, bool sameOrigin)
     {
         var request = new HttpRequestMessage(new HttpMethod(method), url) { Version = HttpVersion.Version11 };
         request.Headers.ConnectionClose = true;
         request.Headers.UserAgent.ParseAdd("TellTail-HttpCheck/1.0");
+        if (body is not null)
+        {
+            request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
+            request.Content.Headers.TryAddWithoutValidation("Content-Type", check.ContentType ?? "application/json");
+        }
+
         if (sameOrigin)
         {
             foreach (var header in check.Headers)
@@ -362,14 +414,13 @@ public sealed partial class HttpCheckRunner(
                     request.Headers.UserAgent.Clear();
                 }
 
-                request.Headers.TryAddWithoutValidation(header.Name, header.Value);
+                // Content headers (Content-Language, ...) describe the body: saving refuses them without one, and they
+                // go with it (not after a redirect that turned the request into a GET without a body).
+                if (!request.Headers.TryAddWithoutValidation(header.Name, header.Value))
+                {
+                    request.Content?.Headers.TryAddWithoutValidation(header.Name, header.Value);
+                }
             }
-        }
-
-        if (body is not null)
-        {
-            request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
-            request.Content.Headers.TryAddWithoutValidation("Content-Type", check.ContentType ?? "application/json");
         }
 
         return request;
@@ -381,7 +432,8 @@ public sealed partial class HttpCheckRunner(
     private static bool IsRedirect(HttpStatusCode status) => status is HttpStatusCode.MovedPermanently or HttpStatusCode.Found
         or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
 
-    private static async Task<string> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    /// <summary>The body up to its end or <see cref="MaxResponseBytes"/>, whichever comes first.</summary>
+    private static async Task<(byte[] Buffer, int Length)> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         var buffer = new byte[MaxResponseBytes];
@@ -392,7 +444,7 @@ public sealed partial class HttpCheckRunner(
             read += n;
         }
 
-        return EncodingOf(response.Content.Headers.ContentType).GetString(buffer, 0, read);
+        return (buffer, read);
     }
 
     private static Encoding EncodingOf(MediaTypeHeaderValue? contentType)
@@ -408,7 +460,7 @@ public sealed partial class HttpCheckRunner(
     }
 
     /// <summary>Null if <paramref name="text"/> has the expected body, else why not (never the body itself).</summary>
-    private static string? MatchBody(HttpCheck check, string expected, string text)
+    private string? MatchBody(HttpCheck check, string expected, string text)
     {
         if (!check.ExpectedBodyIsRegex)
         {
@@ -417,7 +469,7 @@ public sealed partial class HttpCheckRunner(
 
         try
         {
-            return Regex.IsMatch(text, expected, RegexOptions.CultureInvariant, RegexTimeout) ? null : "The body doesn't match the expected pattern.";
+            return Pattern(check.Id, expected).IsMatch(text) ? null : "The body doesn't match the expected pattern.";
         }
         catch (RegexMatchTimeoutException)
         {
@@ -427,6 +479,27 @@ public sealed partial class HttpCheckRunner(
         {
             return "The expected pattern isn't a valid regular expression.";
         }
+    }
+
+    /// <summary>
+    /// The check's expected-body pattern, parsed once per check and pattern (the static <see cref="Regex"/> cache holds
+    /// only 15). Bounded: at most a few times <see cref="HttpCheckEndpoints.MaxChecks"/> entries.
+    /// </summary>
+    private Regex Pattern(int checkId, string pattern)
+    {
+        if (_patterns.TryGetValue(checkId, out var regex) && regex.ToString() == pattern)
+        {
+            return regex;
+        }
+
+        regex = new Regex(pattern, RegexOptions.CultureInvariant, RegexTimeout);
+        if (_patterns.Count >= 4 * HttpCheckEndpoints.MaxChecks)
+        {
+            _patterns.Clear();
+        }
+
+        _patterns[checkId] = regex;
+        return regex;
     }
 
     private static (string Outcome, string Error) Classify(HttpRequestException ex, TlsSeen tls)
@@ -497,7 +570,7 @@ public sealed partial class HttpCheckRunner(
         },
     };
 
-    /// <summary>The last TLS handshake of a run: its certificate's expiry and validation errors.</summary>
+    /// <summary>The TLS handshake of the current hop (reset on every hop): its certificate's expiry and validation errors.</summary>
     private sealed class TlsSeen
     {
         public DateTimeOffset? NotAfter { get; set; }

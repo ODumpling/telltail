@@ -13,6 +13,7 @@ import {
   createHttpCheck,
   deleteHttpCheck,
   errorsFrom,
+  httpCheckConfigQuery,
   httpCheckMethods,
   httpChecksQuery,
   runHttpCheck,
@@ -288,6 +289,9 @@ function CheckForm({ check, onDone }: { check: HttpCheck | null; onDone: () => v
     enabled: check?.enabled ?? true,
   }))
   const [errors, setErrors] = useState<Record<string, string>>({})
+  // Every method is listed; those the server doesn't allow (HttpChecks:AllowedMethods) are marked. Unknown yet: all.
+  const { data: config } = useQuery(httpCheckConfigQuery)
+  const allowed = (method: HttpCheckMethod) => !config || config.allowedMethods.includes(method)
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }))
 
   const save = useMutation({
@@ -302,6 +306,7 @@ function CheckForm({ check, onDone }: { check: HttpCheck | null; onDone: () => v
   function submit(event: FormEvent) {
     event.preventDefault()
     const next = validate(form)
+    if (!allowed(form.method)) next.method = 'Choose a method this server allows.'
     setErrors(next)
     if (Object.keys(next).length > 0) return
     const body = withBody(form.method) ? form.body : ''
@@ -432,16 +437,21 @@ function CheckForm({ check, onDone }: { check: HttpCheck | null; onDone: () => v
             id={`${id}-method`}
             value={form.method}
             onChange={(e) => set('method', e.target.value as HttpCheckMethod)}
-            className={`${selectClass} w-32`}
+            className={`${selectClass} min-w-32`}
             aria-invalid={!!errors.method}
-            aria-describedby={describedBy('method')}
+            aria-describedby={describedBy('method', !allowed(form.method))}
           >
             {httpCheckMethods.map((m) => (
-              <option key={m} value={m}>
-                {m}
+              <option key={m} value={m} disabled={!allowed(m) && m !== form.method}>
+                {allowed(m) ? m : `${m} (not allowed)`}
               </option>
             ))}
           </select>,
+          !allowed(form.method) && (
+            <>
+              {form.method} isn’t allowed on this server; an admin can allow it with <code>HttpChecks:AllowedMethods</code>.
+            </>
+          ),
         )}
         <div className="flex-1">
           {field(

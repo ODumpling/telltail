@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn, signedInAs } from '@/test/render-app'
-import type { HttpCheck } from '@/lib/api'
+import { httpCheckMethods, type HttpCheck, type HttpCheckMethod } from '@/lib/api'
 import { formatEvery } from '@/lib/format'
 
 const login: HttpCheck = {
@@ -37,7 +37,12 @@ const login: HttpCheck = {
 
 type Handler = (body: unknown) => Response
 
-function stub({ checks = [login], auth = signedIn, routes = {} }: { checks?: HttpCheck[]; auth?: () => Response; routes?: Record<string, Handler> } = {}) {
+function stub({
+  checks = [login],
+  auth = signedIn,
+  routes = {},
+  allowedMethods = [...httpCheckMethods],
+}: { checks?: HttpCheck[]; auth?: () => Response; routes?: Record<string, Handler>; allowedMethods?: HttpCheckMethod[] } = {}) {
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input)
     const method = init?.method ?? 'GET'
@@ -46,6 +51,7 @@ function stub({ checks = [login], auth = signedIn, routes = {} }: { checks?: Htt
     if (url === '/api/auth/state') return auth()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
     if (url === '/api/http-checks' && method === 'GET') return Response.json(checks)
+    if (url === '/api/http-checks/config' && method === 'GET') return Response.json({ allowedMethods })
     return new Response(null, { status: 404 })
   })
   vi.stubGlobal('fetch', fetchMock)
@@ -173,6 +179,31 @@ describe('Checks', () => {
       followRedirects: true,
       version: 3,
     })
+  })
+
+  it('lists every method, marking those the server doesn’t allow, and won’t save one of them', async () => {
+    const user = userEvent.setup()
+    const fetchMock = stub({ allowedMethods: ['GET', 'HEAD', 'OPTIONS'], routes: { 'PUT /api/http-checks/7': () => Response.json(login) } })
+
+    renderApp('/checks')
+    await user.click(await screen.findByRole('button', { name: 'Edit Login API' }))
+    const form = screen.getByRole('form', { name: 'Edit Login API' })
+    const method = within(form).getByLabelText('Method')
+
+    // The saved POST stays selectable, but says why it can't be saved; other disallowed methods can't be picked.
+    expect(await within(form).findByRole('option', { name: 'POST (not allowed)' })).not.toBeDisabled()
+    expect(within(form).getByRole('option', { name: 'PUT (not allowed)' })).toBeDisabled()
+    expect(within(form).getByRole('option', { name: 'GET' })).not.toBeDisabled()
+    expect(method).toHaveAccessibleDescription(/POST isn’t allowed on this server; an admin can allow it with HttpChecks:AllowedMethods./)
+    await user.click(within(form).getByRole('button', { name: 'Save check' }))
+    expect(within(form).getByText('Choose a method this server allows.')).toBeInTheDocument()
+    expect(sent(fetchMock, 'PUT', '/api/http-checks/7')).toHaveLength(0)
+
+    await user.selectOptions(method, 'GET')
+    expect(within(form).queryByText(/isn’t allowed on this server/)).not.toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Save check' }))
+    await waitFor(() => expect(sent(fetchMock, 'PUT', '/api/http-checks/7')).toHaveLength(1))
+    expect(sent(fetchMock, 'PUT', '/api/http-checks/7')[0]).toMatchObject({ method: 'GET', body: null })
   })
 
   it('runs a check now and shows the result', async () => {

@@ -10,14 +10,14 @@ Open **Checks** in the sidebar. Everyone sees the checks and their latest result
 | --- | --- |
 | Name | Unique (ignoring case); the events' `CheckName` |
 | URL | An absolute `http://` or `https://` URL. User name and password can't be in it: send them in a header. A `#fragment` is dropped. The URL is shown to everyone and written into every event, so keep tokens out of its query string |
-| Method | `GET` (default), `HEAD`, `POST`, `PUT`, `PATCH` or `OPTIONS` |
-| Headers | Up to 20, such as `Authorization` or `X-Api-Key`. Not those HTTP sets itself (`Host`, `Content-Type`, `Content-Length`, `Connection`, ...). Values are write-only: the API and the page show only the names, and an edit keeps a header's saved value unless you type a new one |
+| Method | `GET` (default), `HEAD` or `OPTIONS`; `POST`, `PUT` and `PATCH` too where an Admin allows them (`HttpChecks:AllowedMethods`, see [below](#what-editors-can-do)). The form lists every method and marks those the server doesn't allow |
+| Headers | Up to 20, such as `Authorization` or `X-Api-Key`. Not those HTTP sets itself (`Host`, `Content-Type`, `Content-Length`, `Connection`, ...). Headers that describe a body (`Content-Language`, `Content-Disposition`, `Content-Location`, `Content-MD5`, `Content-Range`, `Allow`, `Expires`, `Last-Modified`) only with a body. Values are write-only: the API and the page show only the names, and an edit keeps a header's saved value unless you type a new one |
 | Body | `POST`, `PUT` and `PATCH` only, up to 16 KiB, with a content type (default `application/json`). Only Editors see it |
 | Interval | How often it runs: 10 seconds to 1 day |
-| Timeout | From the start of the request to the end of the response: 1 to 60 seconds, and no longer than the interval |
+| Timeout | From the start of the request to the end of the response or the first 64 KiB of its body (redirects included), so a body that stalls times out: 1 to 60 seconds, and no longer than the interval |
 | Expected status | Status codes and ranges, comma-separated: `200-299` (default), `200,204`, `200-399`, `401` |
-| Expected body | Optional text the body must contain (case-sensitive), or a regular expression it must match (.NET syntax, 200 ms limit). Only the first 64 KiB of the body is read (decompressed, decoded with the response's charset or UTF-8). Not for `HEAD` |
-| Follow redirects | Off (default): a redirect is judged by its own status. On: up to 5 redirects are followed; `303` (and `301`/`302` after a `POST`) continue with `GET`, `307`/`308` keep the method and body. The check's headers go only to the URL's own scheme, host and port |
+| Expected body | Optional text the body must contain (case-sensitive), or a regular expression it must match (.NET syntax, 200 ms limit). Only the first 64 KiB of the body is read (decompressed, decoded with the response's charset or UTF-8), whether or not a check expects text; the rest is never read. Not for `HEAD` |
+| Follow redirects | Off (default): a redirect is judged by its own status. On: up to 5 redirects are followed; `303` (and `301`/`302` after a `POST`) continue with `GET`, `307`/`308` keep the method and body. The check's headers go only to the URL's own scheme, host and port, and so does a body: a `307`/`308` that would resend a body to another origin isn't followed (the run fails with `redirect`) |
 | Properties | Up to 20 names and text values added to every event (`Team = payments`). Not the names the check sets itself |
 | Enabled | Off: the check isn't scheduled, but can still be run by hand |
 
@@ -38,11 +38,11 @@ Every run is one event:
 | `CheckId`, `CheckName` | Which check |
 | `Url`, `Method` | What was requested (the saved URL, before redirects) |
 | `Success` | `true` or `false` |
-| `Outcome` | `ok`, or why it failed: `status` (unexpected status code), `body` (the body doesn't contain or match the expected text), `timeout`, `dns` (the name didn't resolve), `connect` (refused, reset or unreachable), `tls` (the handshake failed, e.g. an untrusted or expired certificate or a name mismatch), `blocked` (an address checks may not reach, see below), `redirect` (more than 5, or to a URL that isn't http or https) or `error` |
+| `Outcome` | `ok`, or why it failed: `status` (unexpected status code), `body` (the body doesn't contain or match the expected text), `timeout`, `dns` (the name didn't resolve), `connect` (refused, reset or unreachable), `tls` (the handshake failed, e.g. an untrusted or expired certificate or a name mismatch), `blocked` (an address checks may not reach, see below), `redirect` (more than 5, to a URL that isn't http or https, or a `307`/`308` that would resend the body to another origin) or `error` |
 | `StatusCode` | The final response's status; missing without a response |
-| `DurationMs` | Milliseconds from the start of the request to the end of the response, or to the failure |
+| `DurationMs` | Milliseconds from the start of the request to the end of the response or the first 64 KiB of its body, or to the failure |
 | `Error` | Why it failed (missing on success). Never the response body |
-| `CertificateExpiresInDays` | HTTPS: whole days until the server's certificate expires (negative once it has). Also on runs that failed with `tls` |
+| `CertificateExpiresInDays` | HTTPS: whole days until the server's certificate expires (negative once it has), for the last URL requested (after redirects; missing when that one is `http://`). Also on runs that failed with `tls` |
 | your properties | As set on the check |
 
 The events go through the same pipeline as ingested events without an API key: the global [ingest filters](/ingest/filters) and the default [redaction rules](/ingest/redaction) apply, then they are stored, shown in live tail and [forwarded](/operations/forwarding). A filter that drops them hides the runs (the check still runs and its latest result is still saved). [Retention](/operations/retention) removes old runs like other events.
@@ -101,11 +101,19 @@ The server makes these requests from inside your network, so the address a check
 
 A URL whose host is an IP address is checked when you save it; a host name is checked against the addresses it resolves to on every connection, redirects included. A blocked run is an event with `Outcome = 'blocked'` and the reason, such as `127.0.0.1 is a loopback address; set HttpChecks:AllowLoopback to allow it.`
 
-Editors can make the server request any address the policy allows and learn the status, timing and whether a body matches. Tighten the settings, or limit who is an Editor, if that is more than you want.
+## What Editors can do
+
+A check is a request the server makes on an Editor's behalf, from inside your network. Editors choose:
+
+- the URL: any address the policy above allows, which by default includes your private networks;
+- the method: `GET`, `HEAD` or `OPTIONS` by default. `POST`, `PUT` and `PATCH` send a body the Editor writes, which can change things, so they are off until an Admin lists them in `HttpChecks:AllowedMethods` (for example `GET, HEAD, OPTIONS, POST`). Saving a check with a method that isn't listed is refused, and a saved check whose method is no longer listed doesn't run: its runs are `blocked` and say why;
+- headers (such as `Authorization`) and, where the method allows one, a body of up to 16 KiB.
+
+They learn the status, the timing and whether the body contains the text they expect, never the body itself. Tighten the address settings or the methods, or limit who is an Editor, if that is more than you want.
 
 ## Clusters
 
-In [scaled mode](/operations/scaling) only the leader runs checks on their schedule, so each run happens once. Checks are read again every `HttpChecks:RefreshInterval` (10 seconds) and at once after a change on the leader. A new or changed check first runs within 5 seconds (or its interval, if shorter), then every interval; when the leader changes, the new one starts its own schedule the same way, and a run the old leader didn't finish isn't made up. **Run now** runs on the node that answers the request. At most `HttpChecks:MaxConcurrency` (16) checks run at once; a check whose last run is still going when it is due again skips that turn. `HttpChecks:Enabled=false` stops the schedule (checks can still be run by hand).
+In [scaled mode](/operations/scaling) only the leader runs checks on their schedule, so each run happens once. Checks are read again every `HttpChecks:RefreshInterval` (10 seconds; at most 1 day) and at once after a change on the leader. A new or changed check first runs within 5 seconds (or its interval, if shorter), then every interval; when the leader changes, the new one starts its own schedule the same way, and a run the old leader didn't finish isn't made up. **Run now** runs on the node that answers the request. At most `HttpChecks:MaxConcurrency` (16) checks run at once; a check whose last run is still going when it is due again skips that turn. `HttpChecks:Enabled=false` stops the schedule (checks can still be run by hand).
 
 ## API
 

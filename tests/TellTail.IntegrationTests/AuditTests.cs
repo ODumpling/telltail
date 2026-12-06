@@ -29,8 +29,9 @@ public sealed class AuditTests : IAsyncDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // The HTTP check recipes save a POST check.
     private readonly TellTailFactory _server = TellTailFactory.With(
-        AlertTests.Settings(),
+        new Dictionary<string, string>(AlertTests.Settings()) { ["HttpChecks:AllowedMethods"] = "GET, POST" },
         services => services.AddSingleton<IStartupFilter>(new FixedClientIp()));
 
     public async ValueTask DisposeAsync()

@@ -34,7 +34,10 @@ public sealed class HttpCheck
     /// <summary>Absolute http(s) URL, without user info or a fragment.</summary>
     public required string Url { get; set; }
 
-    /// <summary><c>GET</c>, <c>HEAD</c>, <c>POST</c>, <c>PUT</c>, <c>PATCH</c> or <c>OPTIONS</c>.</summary>
+    /// <summary>
+    /// <c>GET</c>, <c>HEAD</c>, <c>POST</c>, <c>PUT</c>, <c>PATCH</c> or <c>OPTIONS</c>, among those the server allows
+    /// (<c>HttpChecks:AllowedMethods</c>; a run with one it no longer allows is blocked).
+    /// </summary>
     public string Method { get; set; } = "GET";
 
     /// <summary>Request headers, sent as given (values are write-only in the API).</summary>
@@ -48,7 +51,10 @@ public sealed class HttpCheck
 
     public int IntervalSeconds { get; set; } = 60;
 
-    /// <summary>Connect to the last byte read; at most <see cref="IntervalSeconds"/>.</summary>
+    /// <summary>
+    /// From the start of the request to the end of the response or the first 64 KiB of its body (redirects included);
+    /// at most <see cref="IntervalSeconds"/>.
+    /// </summary>
     public int TimeoutSeconds { get; set; } = 10;
 
     /// <summary>Status codes that pass: codes and ranges, comma-separated (<c>200-299</c>, <c>200,204,301-302</c>).</summary>
