@@ -298,8 +298,12 @@ public static class GelfParser
                 return trimmed.Length <= MaxLevelName && LogLevels.Normalize(text) is var name && LogLevels.Rank(name) is not null
                     ? (name, null, null)
                     : (LogLevels.Information, null, Cut(text));
-            default:
+            case JsonValueKind.Null:
                 return (LogLevels.Information, null, null);
+            default:
+                // true, an object or an array: kept as sent, cut like any other level that maps to none.
+                var other = JsonMarshal.GetRawUtf8Value(value);
+                return (LogLevels.Information, null, Cut(Encoding.UTF8.GetString(other[..Math.Min(other.Length, MaxRawLevel)])));
         }
 
         static (string, string?, string?) Level(double number, string raw)

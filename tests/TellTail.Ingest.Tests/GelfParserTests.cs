@@ -74,8 +74,6 @@ public sealed class GelfParserTests
     [InlineData(",\"level\":-1", "Fatal")]
     [InlineData(",\"level\":\"-3\"", "Fatal")]
     [InlineData(",\"level\":null", "Information")]
-    [InlineData(",\"level\":true", "Information")]
-    [InlineData(",\"level\":[3]", "Information")]
     [InlineData(",\"level\":\" \"", "Information")]
     public void Other_levels_are_normalized_without_a_severity(string level, string expected)
     {
@@ -112,6 +110,27 @@ public sealed class GelfParserTests
 
         Assert.Equal(LogLevels.Information, e.Level);
         Assert.Equal(new string('9', GelfParser.MaxRawLevel), e.Attributes[GelfParser.LevelProperty].GetString());
+    }
+
+    [Theory]
+    [InlineData("true", "true")]
+    [InlineData("{\"a\":1}", "{\"a\":1}")]
+    [InlineData("[3]", "[3]")]
+    public void Level_of_another_type_is_information_and_kept(string level, string kept)
+    {
+        var e = Parse($$"""{"short_message":"m","level":{{level}}}""");
+
+        Assert.Equal(LogLevels.Information, e.Level);
+        Assert.Equal(kept, e.Attributes[GelfParser.LevelProperty].GetString());
+    }
+
+    [Fact]
+    public void Null_level_is_information_with_nothing_kept()
+    {
+        var e = Parse("""{"short_message":"m","level":null}""");
+
+        Assert.Equal(LogLevels.Information, e.Level);
+        Assert.False(e.Attributes.ContainsKey(GelfParser.LevelProperty));
     }
 
     [Fact]
