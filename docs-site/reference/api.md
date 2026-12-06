@@ -100,6 +100,18 @@ See [Sending data](/ingest/).
 | `GET` | `/api/audit` | Admin | `action`, `actor`, `target`, `outcome`, `from`, `to`, `before`, `limit` (default 100, max 500) → `{ entries, next }` |
 | `GET` | `/api/admin/storage` | Viewer | Storage usage (events, and spans under `spans`) and the last retention run |
 
+## Forwarding
+
+See [Event forwarding](/operations/forwarding). Each output's `status` is the answering node's own.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/forwarding/outputs` | Admin | `{ enabled, outputs: [{ id, name, kind, url, hasApiKey, apiKeyHeader, filter, enabled, createdAt, updatedAt, status }] }`; `status`: `{ queueBytes, queueEvents, lagSeconds, lastSuccessAt, lastError, lastErrorAt, sent, dropped, filterInvalid }` (null when this node doesn't forward). The API key is never returned |
+| `POST` | `/api/forwarding/outputs` | Admin | `{ name, kind, url, apiKey?, apiKeyHeader?, filter?, enabled? }`, kinds `otlp`, `clef` → `201`; at most 20 outputs (`409`) |
+| `PUT` | `/api/forwarding/outputs/{id}` | Admin | Same body; `apiKey` left out or null keeps the saved key, `""` removes it |
+| `DELETE` | `/api/forwarding/outputs/{id}` | Admin | Delete the output and its queues (other nodes' at their next refresh) |
+| `POST` | `/api/forwarding/outputs/{id}/test` | Admin | Send one test event to the output as saved → `{ delivered, error }` |
+
 ## Storage migration
 
 See [Migration](/operations/migration#from-the-ui). Only while the server runs on the embedded store.

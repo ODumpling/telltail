@@ -25,9 +25,32 @@ public static class IngestPipeline
         builder.Services.AddSingleton<IngestQueue>();
         builder.Services.AddSingleton<IngestRedaction>();
         builder.Services.AddSingleton<IngestFilters>();
+        builder.AddEventForwarding();
         builder.Services.AddHostedService<BatchWriter>();
         builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
         return builder;
+    }
+
+    /// <summary>
+    /// <see cref="EventForwarder"/>, registered before the <see cref="BatchWriter"/> so it stops after it: the last batches
+    /// the writer commits while stopping are still queued for forwarding.
+    /// </summary>
+    private static void AddEventForwarding(this IHostApplicationBuilder builder)
+    {
+        builder.Services.AddOptions<ForwardingOptions>()
+            .BindConfiguration(ForwardingOptions.SectionName)
+            .Validate(
+                o => o.MaxQueueBytes > 0 && o.MaxBatchEvents > 0 && o.MaxBatchBytes > 0 && o.RequestTimeout > TimeSpan.Zero
+                    && o.RetryDelay >= TimeSpan.Zero && o.MaxRetryDelay >= o.RetryDelay,
+                "Forwarding: MaxQueueBytes, MaxBatchEvents, MaxBatchBytes and RequestTimeout must be positive, RetryDelay not negative and MaxRetryDelay at least RetryDelay.")
+            .ValidateOnStart();
+        builder.Services.AddKeyedSingleton<HttpMessageHandler>(ForwardingSender.HandlerKey, (_, _) => ForwardingSender.CreateHandler());
+        builder.Services.AddSingleton<ForwardingSender>();
+        builder.Services.AddSingleton<ForwardingMetrics>();
+        builder.Services.AddSingleton<EventForwarder>();
+        builder.Services.AddSingleton<ICommittedEventsListener>(sp => sp.GetRequiredService<EventForwarder>());
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<EventForwarder>());
+        builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(ForwardingMetrics.MeterName));
     }
 
     /// <summary>

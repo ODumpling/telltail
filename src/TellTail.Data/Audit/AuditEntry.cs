@@ -112,6 +112,10 @@ public static class AuditActions
     public const string StorageMigrationPause = "storage.migration_pause";
     public const string StorageMigrationResume = "storage.migration_resume";
     public const string StorageCutOver = "storage.cutover";
+    public const string ForwardingCreate = "forwarding.create";
+    public const string ForwardingUpdate = "forwarding.update";
+    public const string ForwardingDelete = "forwarding.delete";
+    public const string ForwardingTest = "forwarding.test";
 }
 
 public static class AuditTargets
@@ -126,4 +130,5 @@ public static class AuditTargets
     public const string Event = "event";
     public const string Channel = "channel";
     public const string Storage = "storage";
+    public const string ForwardingOutput = "forwarding_output";
 }

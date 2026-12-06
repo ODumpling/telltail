@@ -19,6 +19,7 @@ const actionFilters: readonly { value: string; label: string }[] = [
   { value: 'retention', label: 'Retention' },
   { value: 'alert', label: 'Alert rule changes' },
   { value: 'channel', label: 'Notification channel changes' },
+  { value: 'forwarding', label: 'Event forwarding' },
   { value: 'storage', label: 'Storage migration' },
   { value: 'event', label: 'Pinned events' },
 ]
@@ -50,6 +51,10 @@ const actionLabels: Record<string, string> = {
   'channel.update': 'Channel changed',
   'channel.delete': 'Channel deleted',
   'channel.test': 'Channel test sent',
+  'forwarding.create': 'Forwarding output created',
+  'forwarding.update': 'Forwarding output changed',
+  'forwarding.delete': 'Forwarding output deleted',
+  'forwarding.test': 'Forwarding test sent',
   'storage.migration_test': 'ClickHouse connection tested',
   'storage.migration_start': 'Migration started',
   'storage.migration_pause': 'Migration paused',

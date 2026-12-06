@@ -123,6 +123,44 @@ public sealed partial class IngestFilters(
             ? throw new TqlException("Expected a filter, not a select query.", new TextSpan(0, filter.Length))
             : TqlParser.Parse(filter);
 
+    /// <summary>Why the text can't be a filter tested on arriving events (it must parse, and be testable in memory), or null.</summary>
+    internal static string? Check(string text)
+    {
+        try
+        {
+            _ = EventPredicate.Compile(Parse(text));
+            return null;
+        }
+        catch (TqlException ex)
+        {
+            return ex.Message;
+        }
+        catch (Exception ex) when (IsInvalid(ex))
+        {
+            return "This filter can't be tested as events arrive.";
+        }
+    }
+
+    /// <summary>
+    /// Compiles a stored filter as ingest filters are (also used by event forwarding): <c>StoreCase</c> is false when it
+    /// changes case but the store's case mapping isn't available yet (the embedded store's is used; compile it again later).
+    /// </summary>
+    /// <exception cref="Exception">It isn't a valid filter (<see cref="IsInvalid"/>).</exception>
+    internal async ValueTask<(Func<LogEvent, bool> Test, bool StoreCase)> CompileAsync(string filter, CancellationToken cancellationToken)
+    {
+        var predicate = Parse(filter);
+
+        // ci_contains, lower() and upper() change case as the store does, so a filter drops what a search would find.
+        CaseMapping? caseMapping = null;
+        var storeCase = true;
+        if (EventPredicate.ChangesCase(predicate))
+        {
+            (caseMapping, storeCase) = await CaseMappingAsync(cancellationToken);
+        }
+
+        return (EventPredicate.Compile(predicate, caseMapping, time), storeCase);
+    }
+
     /// <summary>
     /// <paramref name="test"/>, except that when it throws it reports the exception and returns <paramref name="onFailure"/>:
     /// false for a drop filter (the event isn't dropped), true for a keep filter (it counts as matching).
@@ -240,19 +278,10 @@ public sealed partial class IngestFilters(
         IngestFilter filter, string scope, int index, CancellationToken cancellationToken)
     {
         Func<LogEvent, bool> test;
-        var storeCase = true;
+        bool storeCase;
         try
         {
-            var predicate = Parse(filter.Filter);
-
-            // ci_contains, lower() and upper() change case as the store does, so a filter drops what a search would find.
-            CaseMapping? caseMapping = null;
-            if (EventPredicate.ChangesCase(predicate))
-            {
-                (caseMapping, storeCase) = await CaseMappingAsync(cancellationToken);
-            }
-
-            test = EventPredicate.Compile(predicate, caseMapping, time);
+            (test, storeCase) = await CompileAsync(filter.Filter, cancellationToken);
         }
         catch (Exception ex) when (IsInvalid(ex))
         {

@@ -23,6 +23,7 @@ import { Route as EventsEventIdRouteImport } from './routes/events.$eventId'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
+import { Route as SettingsForwardingRouteImport } from './routes/settings.forwarding'
 import { Route as SettingsIngestFiltersRouteImport } from './routes/settings.ingest-filters'
 import { Route as SettingsPinnedEventsRouteImport } from './routes/settings.pinned-events'
 import { Route as SettingsRedactionRouteImport } from './routes/settings.redaction'
@@ -103,6 +104,11 @@ const SettingsAuditLogRoute = SettingsAuditLogRouteImport.update({
   path: '/audit-log',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsForwardingRoute = SettingsForwardingRouteImport.update({
+  id: '/forwarding',
+  path: '/forwarding',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsIngestFiltersRoute = SettingsIngestFiltersRouteImport.update({
   id: '/ingest-filters',
   path: '/ingest-filters',
@@ -161,6 +167,7 @@ export interface FileRoutesByFullPath {
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
@@ -185,6 +192,7 @@ export interface FileRoutesByTo {
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
@@ -211,6 +219,7 @@ export interface FileRoutesById {
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
@@ -238,6 +247,7 @@ export interface FileRouteTypes {
     | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/pinned-events'
     | '/settings/redaction'
@@ -262,6 +272,7 @@ export interface FileRouteTypes {
     | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/pinned-events'
     | '/settings/redaction'
@@ -287,6 +298,7 @@ export interface FileRouteTypes {
     | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/pinned-events'
     | '/settings/redaction'
@@ -418,6 +430,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsAuditLogRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/forwarding': {
+      id: '/settings/forwarding'
+      path: '/forwarding'
+      fullPath: '/settings/forwarding'
+      preLoaderRoute: typeof SettingsForwardingRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/ingest-filters': {
       id: '/settings/ingest-filters'
       path: '/ingest-filters'
@@ -487,6 +506,7 @@ declare module '@tanstack/react-router' {
 interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsAuditLogRoute: typeof SettingsAuditLogRoute
+  SettingsForwardingRoute: typeof SettingsForwardingRoute
   SettingsIngestFiltersRoute: typeof SettingsIngestFiltersRoute
   SettingsPinnedEventsRoute: typeof SettingsPinnedEventsRoute
   SettingsRedactionRoute: typeof SettingsRedactionRoute
@@ -499,6 +519,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsAuditLogRoute: SettingsAuditLogRoute,
+  SettingsForwardingRoute: SettingsForwardingRoute,
   SettingsIngestFiltersRoute: SettingsIngestFiltersRoute,
   SettingsPinnedEventsRoute: SettingsPinnedEventsRoute,
   SettingsRedactionRoute: SettingsRedactionRoute,

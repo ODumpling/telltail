@@ -34,6 +34,7 @@ Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Passwor
 - ClickHouse 24.3 or later. The database is created if it doesn't exist, and its schema is created on startup.
 - [Syslog](/ingest/syslog) listeners run on every node (syslog is pushed): balance their UDP and TCP ports across the nodes like the HTTP port, without stickiness.
 - [GELF](/ingest/gelf) listeners run on every node too. Balance them the same way, but keep each sender's UDP flow on one node (Kubernetes Services and most network load balancers do), or chunked messages are lost; see [GELF scaled deployments](/ingest/gelf#scaled-deployments).
+- [Event forwarding](/operations/forwarding#scaled-mode) runs on every node: each forwards the events it ingested itself, from queues in its own data folder. Give nodes persistent storage if queued events must survive losing a node.
 
 ## Docker Compose
 

@@ -641,6 +641,79 @@ export async function saveApiKeyIngestFilters(id: number, filters: IngestFilter[
   return (await (await send('PUT', `/api/apikeys/${id}/ingest-filters`, { filters })).json()) as IngestFilter[]
 }
 
+/** `otlp`: OTLP/HTTP logs (protobuf); `clef`: newline-delimited CLEF. */
+export type ForwardingKind = 'otlp' | 'clef'
+
+export const forwardingKinds: readonly { kind: ForwardingKind; label: string }[] = [
+  { kind: 'clef', label: 'CLEF' },
+  { kind: 'otlp', label: 'OTLP/HTTP' },
+]
+
+/** One output's queue and deliveries, as the node that answered sees them. */
+export type ForwardingStatus = {
+  queueBytes: number
+  queueEvents: number
+  /** Age of the oldest queued event; null when none is queued. */
+  lagSeconds: number | null
+  lastSuccessAt: string | null
+  lastError: string | null
+  lastErrorAt: string | null
+  sent: number
+  dropped: number
+  /** The saved filter doesn't compile: nothing is forwarded. */
+  filterInvalid: boolean
+}
+
+/** A server events are forwarded to. The API key is never returned: `hasApiKey` says whether one is saved. */
+export type ForwardingOutput = {
+  id: number
+  name: string
+  kind: ForwardingKind
+  url: string
+  hasApiKey: boolean
+  apiKeyHeader: string | null
+  filter: string | null
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+  /** Null when this node doesn't forward (`Forwarding:Enabled=false`). */
+  status: ForwardingStatus | null
+}
+
+/** `apiKey`: null keeps the saved key, `''` removes it. */
+export type ForwardingOutputInput = {
+  name: string
+  kind: ForwardingKind
+  url: string
+  apiKey: string | null
+  apiKeyHeader: string | null
+  filter: string | null
+  enabled: boolean
+}
+
+export const forwardingQuery = queryOptions({
+  queryKey: ['forwarding'],
+  queryFn: () => getJson<{ enabled: boolean; outputs: ForwardingOutput[] }>('/api/forwarding/outputs'),
+  refetchInterval: 5_000,
+})
+
+export async function createForwardingOutput(output: ForwardingOutputInput): Promise<ForwardingOutput> {
+  return (await (await send('POST', '/api/forwarding/outputs', output)).json()) as ForwardingOutput
+}
+
+export async function updateForwardingOutput(id: number, output: ForwardingOutputInput): Promise<ForwardingOutput> {
+  return (await (await send('PUT', `/api/forwarding/outputs/${id}`, output)).json()) as ForwardingOutput
+}
+
+export async function deleteForwardingOutput(id: number): Promise<void> {
+  await send('DELETE', `/api/forwarding/outputs/${id}`)
+}
+
+/** Sends one test event to the saved output. */
+export async function testForwardingOutput(id: number): Promise<{ delivered: boolean; error: string | null }> {
+  return (await (await send('POST', `/api/forwarding/outputs/${id}/test`)).json()) as { delivered: boolean; error: string | null }
+}
+
 /** A sealed Parquet segment from the catalog. `path` is relative to the data folder. */
 export type Segment = {
   id: string
