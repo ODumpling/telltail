@@ -40,9 +40,9 @@ public static class IngestPipeline
         builder.Services.AddOptions<ForwardingOptions>()
             .BindConfiguration(ForwardingOptions.SectionName)
             .Validate(
-                o => o.MaxQueueBytes > 0 && o.MaxBatchEvents > 0 && o.MaxBatchBytes > 0 && o.RequestTimeout > TimeSpan.Zero
-                    && o.RetryDelay >= TimeSpan.Zero && o.MaxRetryDelay >= o.RetryDelay,
-                "Forwarding: MaxQueueBytes, MaxBatchEvents, MaxBatchBytes and RequestTimeout must be positive, RetryDelay not negative and MaxRetryDelay at least RetryDelay.")
+                o => o.MaxQueueBytes >= ForwardingOptions.MinQueueBytes && o.MaxBatchEvents > 0 && o.MaxBatchBytes > 0
+                    && o.RequestTimeout > TimeSpan.Zero && o.RetryDelay > TimeSpan.Zero && o.MaxRetryDelay >= o.RetryDelay,
+                "Forwarding: MaxQueueBytes must be at least 1048576 (1 MiB); MaxBatchEvents, MaxBatchBytes, RequestTimeout and RetryDelay positive; and MaxRetryDelay at least RetryDelay.")
             .ValidateOnStart();
         builder.Services.AddKeyedSingleton<HttpMessageHandler>(ForwardingSender.HandlerKey, (_, _) => ForwardingSender.CreateHandler());
         builder.Services.AddSingleton<ForwardingSender>();

@@ -310,14 +310,14 @@ public sealed class ForwardingTests
     {
         var up = false;
         var receiver = new FakeReceiver { Respond = _ => new HttpResponseMessage(Volatile.Read(ref up) ? HttpStatusCode.OK : HttpStatusCode.ServiceUnavailable) };
-        await using var factory = Factory(receiver, new() { ["Forwarding:MaxQueueBytes"] = "150000" });
+        await using var factory = Factory(receiver, new() { ["Forwarding:MaxQueueBytes"] = "1048576" });
         var dropped = new ConcurrentDictionary<string, long>();
         using var listener = Listen(factory, "telltail.forwarding.events.dropped", (value, tags) =>
             dropped.AddOrUpdate((string)tags["reason"]!, value, (_, total) => total + value));
         var admin = factory.CreateAuthenticatedClient();
         await CreateAsync(admin, new { name = "Bounded", kind = "clef", url = "http://bounded.example" });
 
-        var padding = new string('x', 1000);
+        var padding = new string('x', 10_000);
         for (var request = 0; request < 10; request++)
         {
             await IngestAsync(factory, [.. Enumerable.Range(request * 20, 20).Select(i => new { message = $"m{i}", Padding = padding })]);
@@ -329,7 +329,7 @@ public sealed class ForwardingTests
             status = (await ListAsync(admin)).Outputs.Single().Status!;
             return status.Dropped > 0 && status.Dropped + status.QueueEvents == 200;
         });
-        Assert.InRange(status.QueueBytes, 1, 150_000);
+        Assert.InRange(status.QueueBytes, 1, 1_048_576);
         Assert.Equal(status.Dropped, dropped["queue_full"]);
 
         Volatile.Write(ref up, true);

@@ -41,7 +41,7 @@ Each output has a **queue on disk** on every node, under `<Storage:DataPath>/for
 - **Retries:** a failed request (network error, timeout, `5xx`, `429`, other `4xx` such as a wrong key, or a redirect, which isn't followed) is retried after `Forwarding:RetryDelay`, doubling with each failure, with jitter, up to `Forwarding:MaxRetryDelay`. A `429` or `503` with `Retry-After` waits that long when it is longer than the back-off (up to `MaxRetryDelay`); a shorter one, `Retry-After: 0` included, doesn't shorten the back-off. Saving the output retries at once, also when it is saved while a request is under way, so fixing a wrong URL or key takes effect immediately. Nothing is dropped while an output is down; its queue grows instead.
 - **Too large:** on `413`, the sender halves the number of events per request until the receiver accepts them; a single event the receiver still refuses is dropped and counted (`rejected`).
 - **At-least-once:** queued events survive restarts and crashes. After a crash, events sent just before it may be sent again, so the receiver can see duplicates. A record torn by the crash is skipped (`damaged`). Events are handed to the queues in memory just after they are stored: if the process crashes (or is killed) in that moment, events it had just stored are kept on this server but never forwarded. A normal shutdown queues them first.
-- **Queue limit:** each output's queue takes about `Forwarding:MaxQueueBytes` of disk on a node (256 MiB by default). When an output is down long enough to fill it, the oldest queued events are dropped to make room and counted (`queue_full`). The queue is made of segment files (an eighth of the limit each, 64 KiB to 16 MiB) and whole segments are dropped after each write, so it can exceed the limit by about one segment plus one write. Events are also dropped (`queue_full`) when more than 100,000 events wait to be written to the queues, if ingest outpaces writing to them for long, rather than slowing ingest down; these are counted for every enabled output, whether or not its filter would have kept them.
+- **Queue limit:** each output's queue takes about `Forwarding:MaxQueueBytes` of disk on a node (256 MiB by default, at least 1 MiB). When an output is down long enough to fill it, the oldest queued events are dropped to make room and counted (`queue_full`). The queue is made of segment files (an eighth of the limit each, at most 16 MiB) and whole segments are dropped after each write, so it can exceed the limit by about one segment plus one write. Events are also dropped (`queue_full`) when more than 100,000 events wait to be written to the queues, if ingest outpaces writing to them for long, rather than slowing ingest down; these are counted for every enabled output, whether or not its filter would have kept them.
 - Deleting an output deletes its queues and the events still in them. A queue whose files are still in use is deleted at a later refresh.
 
 Changing an output's URL, kind or key applies to the events already queued, which go to the output as it is when they are sent.
@@ -89,11 +89,11 @@ Alert on `telltail.forwarding.lag` growing, or on `telltail.forwarding.events.dr
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Forwarding:Enabled` | `true` | This node forwards events |
-| `Forwarding:MaxQueueBytes` | `268435456` | Most disk space per output's queue on a node |
+| `Forwarding:MaxQueueBytes` | `268435456` | Most disk space per output's queue on a node (at least 1 MiB) |
 | `Forwarding:MaxBatchEvents` | `1000` | Most events per request |
 | `Forwarding:MaxBatchBytes` | `4194304` | Most event bytes per request |
 | `Forwarding:RequestTimeout` | `00:00:30` | Timeout per request |
-| `Forwarding:RetryDelay` | `00:00:01` | First retry delay |
+| `Forwarding:RetryDelay` | `00:00:01` | First retry delay (more than zero) |
 | `Forwarding:MaxRetryDelay` | `00:05:00` | Longest retry delay |
 
 See the [configuration reference](/reference/configuration#forwarding).

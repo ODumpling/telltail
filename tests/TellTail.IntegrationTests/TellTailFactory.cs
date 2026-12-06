@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -23,6 +24,8 @@ public class TellTailFactory : WebApplicationFactory<Program>
     private readonly string _webRoot = Directory.CreateTempSubdirectory("telltail-wwwroot-").FullName;
     private readonly bool _ownsDataPath;
     private readonly IReadOnlyDictionary<string, string> _settings;
+    private readonly TaskCompletionSource _servicesDisposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool _servicesCreated;
 
     public TellTailFactory()
         : this(Directory.CreateTempSubdirectory("telltail-data-").FullName, ownsDataPath: true, settings: null)
@@ -74,6 +77,28 @@ public class TellTailFactory : WebApplicationFactory<Program>
         {
             builder.ConfigureTestServices(TestServices);
         }
+
+        // First, so it is created before (and disposed after) the stores.
+        builder.ConfigureServices(s => s.Insert(0, ServiceDescriptor.Singleton<IHostedService>(_ =>
+        {
+            Volatile.Write(ref _servicesCreated, true);
+            return new ServicesDisposed(_servicesDisposed);
+        })));
+    }
+
+    /// <summary>
+    /// Signals when the server's services are disposed. Disposing the factory stops the host, and the app's own Program,
+    /// waiting for shutdown, then stops and disposes the host too, at the same time; whichever disposes the services first
+    /// does it, and the other returns at once. So the factory's dispose can return while the app is still disposing them
+    /// (the data folder still open, say): it waits for this, disposed after the stores.
+    /// </summary>
+    private sealed class ServicesDisposed(TaskCompletionSource disposed) : IHostedService, IDisposable
+    {
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public void Dispose() => disposed.TrySetResult();
     }
 
     /// <summary>
@@ -142,6 +167,12 @@ public class TellTailFactory : WebApplicationFactory<Program>
         if (!disposing)
         {
             return;
+        }
+
+        // See ServicesDisposed.
+        if (Volatile.Read(ref _servicesCreated) && !_servicesDisposed.Task.Wait(TimeSpan.FromSeconds(60)))
+        {
+            throw new InvalidOperationException("The server's services weren't disposed within a minute of stopping it.");
         }
 
         Directory.Delete(_webRoot, recursive: true);

@@ -239,6 +239,100 @@ public sealed class ForwardingQueueTests : IDisposable
     }
 
     [Fact]
+    public void A_segment_deleted_by_something_else_is_skipped_and_counted()
+    {
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited, segmentBytes: 4096))
+        {
+            for (var i = 0; i < 2000; i++)
+            {
+                queue.Append([Payload(i)], 1);
+            }
+        }
+
+        using var reopened = ForwardingQueue.Open(_directory, Unlimited, segmentBytes: 4096);
+        Assert.True(Segments().Length > 2, "several segments");
+        File.Delete(Segments()[0]);
+
+        var damaged = reopened.Peek(100, Unlimited)!;
+        Assert.True(damaged.Damaged);
+        Assert.Empty(damaged.Records);
+        var skipped = reopened.Commit(damaged, 0);
+        Assert.InRange(skipped, 1, 1999);
+
+        // Reading goes on with the next segment, in order, and later appends are delivered.
+        var rest = Drain(reopened);
+        Assert.Equal(Enumerable.Range((int)skipped, 2000 - (int)skipped).Select(Text), rest);
+        reopened.Append([Payload(2000)], 2);
+        Assert.Equal(["2000"], Drain(reopened));
+    }
+
+    [Fact]
+    public void The_segment_being_written_deleted_by_something_else_is_skipped_and_writing_goes_on_in_a_new_one()
+    {
+        using var queue = ForwardingQueue.Open(_directory, Unlimited);
+        queue.Append([Payload(0), Payload(1)], 1);
+        File.Delete(Segments().Single());
+
+        var damaged = queue.Peek(100, Unlimited)!;
+        Assert.True(damaged.Damaged);
+        Assert.Equal(2, queue.Commit(damaged, 0));
+        Assert.Null(queue.Peek(100, Unlimited));
+
+        queue.Append([Payload(2)], 2);
+        Assert.Equal(["2"], Drain(queue));
+    }
+
+    [Fact]
+    public void After_the_folder_is_deleted_its_segments_are_skipped_and_the_next_append_creates_it_again()
+    {
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited, segmentBytes: 60))
+        {
+            for (var i = 0; i < 10; i++)
+            {
+                queue.Append([Payload(i)], 1);
+            }
+        }
+
+        using var reopened = ForwardingQueue.Open(_directory, Unlimited, segmentBytes: 60);
+        Directory.Delete(_directory, recursive: true);
+        long skipped = 0;
+        while (reopened.Peek(100, Unlimited) is { } batch)
+        {
+            Assert.True(batch.Damaged);
+            skipped += reopened.Commit(batch, 0);
+        }
+
+        Assert.Equal(10, skipped);
+        reopened.Append([Payload(10)], 2);
+        Assert.True(Directory.Exists(_directory));
+        Assert.Equal(["10"], Drain(reopened));
+    }
+
+    [Fact]
+    public void A_cursor_that_cannot_be_read_fails_the_open_rather_than_numbering_segments_from_one()
+    {
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited))
+        {
+            queue.Append([Payload(0)], 1);
+            Assert.Equal(["0"], Drain(queue));
+        }
+
+        // Only the cursor is left, pointing past the drained segment.
+        using (new FileStream(Path.Combine(_directory, "cursor"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.ThrowsAny<IOException>(() => ForwardingQueue.Open(_directory, Unlimited));
+        }
+
+        using (var queue = ForwardingQueue.Open(_directory, Unlimited))
+        {
+            queue.Append([Payload(1)], 2);
+        }
+
+        using var reopened = ForwardingQueue.Open(_directory, Unlimited);
+        Assert.Equal(["1"], Drain(reopened));
+    }
+
+    [Fact]
     public void A_segment_that_cannot_be_read_fails_the_open_and_is_kept()
     {
         using (var queue = ForwardingQueue.Open(_directory, Unlimited))

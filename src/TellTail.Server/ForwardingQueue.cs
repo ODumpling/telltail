@@ -21,8 +21,9 @@ namespace TellTail.Server;
 /// each write: the files can exceed <c>maxBytes</c> by up to about one segment plus one write.
 /// </para>
 /// <para>
-/// Opening fails (<see cref="IOException"/>) when a segment file can't be read, so that opening again retries rather than
-/// losing it; only a file that isn't a segment (a wrong header) is deleted.
+/// Opening fails (<see cref="IOException"/>) when a segment file or the cursor can't be read, so that opening again retries
+/// rather than losing it; only a file that isn't a segment (a wrong header) is deleted. A segment that something else deletes
+/// while the queue is open reads as damaged: its events are skipped (and counted), never stalling the queue.
 /// </para>
 /// <para>Thread-safe: one writer (<see cref="Append"/>) and one reader (<see cref="Peek"/> / <see cref="Commit"/>).</para>
 /// </remarks>
@@ -191,7 +192,8 @@ internal sealed class ForwardingQueue : IDisposable
 
     /// <summary>
     /// Reads up to <paramref name="maxEvents"/> records (at least one, then while within <paramref name="maxBytes"/>) from the
-    /// cursor on, without moving it; null when the queue is empty.
+    /// cursor on, without moving it; null when the queue is empty. A head segment deleted by something else gives a damaged
+    /// batch with no records.
     /// </summary>
     public Batch? Peek(int maxEvents, long maxBytes)
     {
@@ -251,7 +253,15 @@ internal sealed class ForwardingQueue : IDisposable
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
-                // Dropped meanwhile (size limit): read on from the new head.
+                lock (_lock)
+                {
+                    // Still the head: deleted by something else (or its folder was). Read as damaged, so committing it
+                    // skips the segment rather than stalling on it. Else dropped meanwhile (size limit): read on from the new head.
+                    if (!_disposed && _segments.Count > 0 && ReferenceEquals(_segments[0], head) && _cursorOffset == start)
+                    {
+                        return new Batch(head.Sequence, start, [], Damaged: true);
+                    }
+                }
             }
         }
 
@@ -335,13 +345,13 @@ internal sealed class ForwardingQueue : IDisposable
         }
     }
 
+    /// <summary>Closes the segment being written; never throws (every append was flushed already).</summary>
     public void Dispose()
     {
         lock (_lock)
         {
             _disposed = true;
-            _writer?.Dispose();
-            _writer = null;
+            CloseWriter();
         }
     }
 
@@ -449,10 +459,23 @@ internal sealed class ForwardingQueue : IDisposable
         return segment;
     }
 
+    private void CloseWriter()
+    {
+        try
+        {
+            _writer?.Dispose();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Nothing is lost: appends are flushed before they count, and bytes past a segment's Length are never read.
+        }
+
+        _writer = null;
+    }
+
     private void SealActive()
     {
-        _writer?.Dispose();
-        _writer = null;
+        CloseWriter();
         if (_segments.Count > 0)
         {
             _segments[^1].Sealed = true;
@@ -529,19 +552,24 @@ internal sealed class ForwardingQueue : IDisposable
         }
     }
 
+    /// <summary>The saved cursor; null when there is none, or it is damaged (a wrong size or checksum).</summary>
+    /// <exception cref="IOException">The cursor exists but couldn't be read: opening fails and is retried, rather than taking
+    /// the queue for new (which could number a new segment like one the cursor still refers to).</exception>
     private (long Sequence, long Offset)? ReadCursor()
     {
+        byte[] data;
         try
         {
-            var data = File.ReadAllBytes(Path.Combine(Directory, CursorFile));
-            return data.Length == 20 && Crc32.Compute(data.AsSpan(0, 16)) == BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(16))
-                ? (BinaryPrimitives.ReadInt64LittleEndian(data), BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(8)))
-                : null;
+            data = File.ReadAllBytes(Path.Combine(Directory, CursorFile));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (FileNotFoundException)
         {
             return null;
         }
+
+        return data.Length == 20 && Crc32.Compute(data.AsSpan(0, 16)) == BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(16))
+            ? (BinaryPrimitives.ReadInt64LittleEndian(data), BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(8)))
+            : null;
     }
 
     private static long ParseSequence(string path) =>

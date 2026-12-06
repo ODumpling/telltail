@@ -98,11 +98,11 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Forwarding:Enabled` | `true` | This node forwards events to the outputs. `false` keeps the outputs (and their queues) but forwards nothing from this node |
-| `Forwarding:MaxQueueBytes` | `268435456` | Most disk space each output's queue takes on this node (bytes), possibly over by about one segment file (an eighth of it) plus one write. Beyond it the oldest queued events are dropped and counted; ingest never waits |
+| `Forwarding:MaxQueueBytes` | `268435456` | Most disk space each output's queue takes on this node (bytes, at least `1048576`: 1 MiB), possibly over by about one segment file (an eighth of it, at most 16 MiB) plus one write. Beyond it the oldest queued events are dropped and counted; ingest never waits |
 | `Forwarding:MaxBatchEvents` | `1000` | Most events in one request to an output |
 | `Forwarding:MaxBatchBytes` | `4194304` | Most event bytes (as queued) in one request; a larger single event is sent alone |
 | `Forwarding:RequestTimeout` | `00:00:30` | A request that takes longer is abandoned and retried |
-| `Forwarding:RetryDelay` | `00:00:01` | Wait before the first retry of a failed request; it doubles per failure, with jitter, up to `MaxRetryDelay` |
+| `Forwarding:RetryDelay` | `00:00:01` | Wait before the first retry of a failed request (more than zero); it doubles per failure, with jitter, up to `MaxRetryDelay` |
 | `Forwarding:MaxRetryDelay` | `00:05:00` | Longest wait between retries, also when the receiver's `Retry-After` asks for longer |
 
 ## Query

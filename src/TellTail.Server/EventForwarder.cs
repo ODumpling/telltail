@@ -60,9 +60,14 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
 
     /// <summary>Folders of deleted outputs' queues still to delete (a file was in use), with the failed attempts; under <see cref="_reload"/>.</summary>
     private readonly Dictionary<string, int> _pendingDeletes = [];
+    private readonly Lock _stopLock = new();
     private long _inboxEvents;
     private volatile OutputWorker[] _enabled = [];
     private volatile bool _loaded;
+
+    /// <summary>Stopping or stopped: reloads start no sender.</summary>
+    private volatile bool _stopped;
+    private Task? _stopping;
 
     public EventForwarder(
         IServiceProvider services,
@@ -129,6 +134,11 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
         await _reload.WaitAsync(cancellationToken);
         try
         {
+            if (_stopped)
+            {
+                return;
+            }
+
             List<Data.Forwarding.ForwardingOutput> outputs;
             await using (var scope = _scopes.CreateAsyncScope())
             {
@@ -184,6 +194,13 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
 
                 worker = new OutputWorker(this, queue);
                 await worker.ConfigureAsync(settings, cancellationToken);
+                if (_stopped)
+                {
+                    // Stopping (waiting for this reload, or out of time): start no sender it won't stop. The queue stays on disk.
+                    queue.Dispose();
+                    return;
+                }
+
                 _workers[output.Id] = worker;
                 worker.Start();
             }
@@ -246,29 +263,77 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
         await refresh;
     }
 
-    /// <summary>Stops after the batch writer (registered before it), so the last committed batches are queued first.</summary>
+    /// <summary>
+    /// Stops after the batch writer (registered before it), so the last committed batches are queued first. Never throws,
+    /// returns once <paramref name="cancellationToken"/> is cancelled (senders still running then end at <see cref="Dispose"/>),
+    /// and runs once: a host can be stopped twice at once (its owner's shutdown and the app's own, as under test).
+    /// </summary>
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        await base.StopAsync(cancellationToken);
-        if (_loaded)
+        Task stopping;
+        lock (_stopLock)
         {
-            while (_inbox.Reader.TryRead(out var events))
-            {
-                Write(events);
-            }
+            stopping = _stopping ??= StopOnceAsync(cancellationToken);
         }
 
-        await Task.WhenAll(_workers.Values.Select(w => w.StopAsync()));
+        await stopping.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
+    /// <summary>Ends every sender and closes the queues; never throws.</summary>
     public override void Dispose()
     {
+        _stopped = true;
         foreach (var worker in _workers.Values)
         {
-            worker.Queue.Dispose();
+            worker.Abandon();
         }
 
         base.Dispose();
+    }
+
+    private async Task StopOnceAsync(CancellationToken cancellationToken)
+    {
+        _stopped = true;
+        try
+        {
+            await base.StopAsync(cancellationToken);
+
+            // A reload in progress (after a change on this node) finishes first; one after this starts nothing (_stopped).
+            var reloading = false;
+            try
+            {
+                await _reload.WaitAsync(cancellationToken);
+                reloading = true;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            try
+            {
+                // Not while the loop still writes (out of time): the inbox has a single reader.
+                if (_loaded && ExecuteTask is null or { IsCompleted: true })
+                {
+                    while (_inbox.Reader.TryRead(out var events))
+                    {
+                        Write(events);
+                    }
+                }
+            }
+            finally
+            {
+                if (reloading)
+                {
+                    _reload.Release();
+                }
+            }
+
+            await Task.WhenAll(_workers.Values.Select(w => w.StopAsync()));
+        }
+        catch (Exception ex)
+        {
+            LogStopFailed(_logger, ex);
+        }
     }
 
     private string QueueDirectory(int id) => Path.Combine(_root, id.ToString(CultureInfo.InvariantCulture));
@@ -365,6 +430,9 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
             }
         }
     }
+
+    [LoggerMessage(LogLevel.Error, "Forwarding: stopping failed; events not yet queued may not be forwarded")]
+    private static partial void LogStopFailed(ILogger logger, Exception exception);
 
     [LoggerMessage(LogLevel.Warning, "Forwarding: couldn't read the outputs; retrying")]
     private static partial void LogReloadFailed(ILogger logger, Exception exception);
@@ -487,6 +555,25 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
                 catch (OperationCanceledException)
                 {
                 }
+                catch (Exception ex)
+                {
+                    LogSendLoopFailed(owner._logger, ex, _settings.Name);
+                }
+            }
+
+            Queue.Dispose();
+        }
+
+        /// <summary>Ends the sender without waiting and closes the queue; never throws.</summary>
+        public void Abandon()
+        {
+            try
+            {
+                _stop.Cancel();
+            }
+            catch (AggregateException)
+            {
+                // A callback failed; the token is cancelled all the same.
             }
 
             Queue.Dispose();
@@ -735,7 +822,7 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
                     RecordError($"{result.Error}: sending fewer events per request.");
                     return (failures, Math.Max(1, events.Count / 2));
                 case SendOutcome.TooLarge:
-                    Queue.Commit(batch, 1);
+                    Drop("damaged", Queue.Commit(batch, 1));
                     Drop("rejected", 1);
                     RecordError($"{result.Error}: an event larger than the receiver accepts was dropped.");
                     return (failures, limit);
