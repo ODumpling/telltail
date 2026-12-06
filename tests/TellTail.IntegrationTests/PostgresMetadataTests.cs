@@ -279,6 +279,17 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters = new[] { new { filter = "Noise = true", mode = "drop" } } }, Ct)).EnsureSuccessStatusCode();
             var forwardTo = new { name = "Central", kind = "clef", url = "https://central.example.com/ingest/clef", apiKey = "forward-key", filter = "@Level = 'Error'", enabled = false };
             Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/forwarding/outputs", forwardTo, Ct)).StatusCode);
+            // A plugin instance (the webhook plugin built with the tests, installed in the data folder) and an output using it.
+            CopyFolder(Path.Combine(AppContext.BaseDirectory, "TestPlugins", "webhook"), Path.Combine(_dataPath, "plugins", "webhook"));
+            var plugin = await admin.PostAsJsonAsync(
+                "/api/plugins/instances",
+                new { name = "Hook plugin", pluginId = "webhook", enabled = false, settings = new { url = "https://example.com/hook", secret = "plugin-secret" } },
+                Ct);
+            Assert.Equal(HttpStatusCode.Created, plugin.StatusCode);
+            var pluginInstanceId = (await plugin.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            Assert.Equal(
+                HttpStatusCode.Created,
+                (await admin.PostAsJsonAsync("/api/forwarding/outputs", new { name = "Via plugin", kind = "plugin", pluginInstanceId, enabled = false }, Ct)).StatusCode);
             // localhost is loopback, which checks can't reach here: a run (below) is blocked at once, offline, and saves its result.
             var check = new { name = "Health", url = "http://localhost:9/health", headers = new[] { new { name = "Authorization", value = "Bearer probe" } }, properties = new { team = "ops" }, enabled = false };
             var createdCheck = await admin.PostAsJsonAsync("/api/http-checks", check, Ct);
@@ -396,6 +407,19 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal("blocked", lastRun.GetProperty("outcome").GetString());
             AssertSameTime(ranAt, lastRun.GetProperty("at").GetDateTimeOffset());
             Assert.Contains("HttpChecks:AllowLoopback", lastRun.GetProperty("error").GetString(), StringComparison.Ordinal);
+
+            var instance = (await admin.GetFromJsonAsync<JsonElement>("/api/plugins/instances", Ct)).GetProperty("instances")[0];
+            Assert.Equal(("Hook plugin", "secret", "Via plugin"), (instance.GetProperty("name").GetString(), instance.GetProperty("secretsSet")[0].GetString(), instance.GetProperty("usedBy").GetProperty("outputs")[0].GetString()));
+        }
+    }
+
+    private static void CopyFolder(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target, overwrite: true);
         }
     }
 

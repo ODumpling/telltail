@@ -7,10 +7,10 @@ namespace TellTail.Server;
 
 /// <summary>An output's settings as one node uses them (the API key included).</summary>
 public sealed record OutputSettings(
-    int Id, string Name, ForwardingKind Kind, string Url, string? ApiKey, string? ApiKeyHeader, string? Filter, bool Enabled)
+    int Id, string Name, ForwardingKind Kind, string Url, string? ApiKey, string? ApiKeyHeader, string? Filter, bool Enabled, int? PluginInstanceId = null)
 {
     public static OutputSettings From(ForwardingOutput output) =>
-        new(output.Id, output.Name, output.Kind, output.Url, output.ApiKey, output.ApiKeyHeader, output.Filter, output.Enabled);
+        new(output.Id, output.Name, output.Kind, output.Url, output.ApiKey, output.ApiKeyHeader, output.Filter, output.Enabled, output.PluginInstanceId);
 
     public ShippingTarget Target => new(Kind == ForwardingKind.Otlp ? ShippingKind.Otlp : ShippingKind.Clef, Url, ApiKey, ApiKeyHeader);
 }
@@ -18,9 +18,11 @@ public sealed record OutputSettings(
 /// <summary>
 /// POSTs batches of events to forwarding outputs (<see cref="ShippingSender"/>): no redirects, no cookies, a timeout per
 /// request (<see cref="ForwardingOptions.RequestTimeout"/>). The connection handler is the keyed
-/// <see cref="HttpMessageHandler"/> <see cref="HandlerKey"/> (tests replace it).
+/// <see cref="HttpMessageHandler"/> <see cref="HandlerKey"/> (tests replace it). Plugin outputs get the batch over their
+/// connection instead (<see cref="PluginSupervisor.SendEventsAsync"/>).
 /// </summary>
-public sealed class ForwardingSender([FromKeyedServices(ForwardingSender.HandlerKey)] HttpMessageHandler handler, IOptions<ForwardingOptions> options, TimeProvider time)
+public sealed class ForwardingSender(
+    [FromKeyedServices(ForwardingSender.HandlerKey)] HttpMessageHandler handler, IOptions<ForwardingOptions> options, PluginSupervisor plugins, TimeProvider time)
     : IDisposable
 {
     public const string HandlerKey = "TellTail.Forwarding";
@@ -33,7 +35,11 @@ public sealed class ForwardingSender([FromKeyedServices(ForwardingSender.Handler
     public static SocketsHttpHandler CreateHandler() => ShippingSender.CreateHandler();
 
     public Task<SendResult> SendAsync(OutputSettings output, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken) =>
-        _sender.SendAsync(output.Target, events, cancellationToken);
+        output.Kind == ForwardingKind.Plugin
+            ? output.PluginInstanceId is { } instance
+                ? plugins.SendEventsAsync(instance, events, cancellationToken)
+                : Task.FromResult(new SendResult(SendOutcome.Failed, "The output has no plugin instance."))
+            : _sender.SendAsync(output.Target, events, cancellationToken);
 
     public void Dispose() => _sender.Dispose();
 }
@@ -65,7 +71,7 @@ public sealed class ForwardingMetrics
 
     /// <param name="reason">
     /// <c>queue_full</c> (the queue's size limit, or the hand-off to it: then counted for every enabled output, before its
-    /// filter), <c>rejected</c> (413 for a single event),
+    /// filter), <c>rejected</c> (413 for a single event, or a batch a plugin output refused for good),
     /// <c>filter_error</c> (the output's filter is invalid or failed on the event), <c>error</c> (the queue couldn't be
     /// written or read) or <c>damaged</c> (a torn or corrupt record in the queue); the <c>reason</c> tag.
     /// </param>

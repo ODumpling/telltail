@@ -1,0 +1,30 @@
+{
+  "id": "test-plugin",
+  "name": "Test plugin",
+  "version": "1.0.0",
+  "description": "Integration test plugin.",
+  "protocol": 1,
+  "capabilities": ["input", "output", "notifier"],
+  "command": "dotnet",
+  "args": ["TellTail.Plugins.TestPlugin.dll"],
+  "settings": [
+    {
+      "name": "mode",
+      "label": "Mode",
+      "type": "select",
+      "required": true,
+      "default": "output",
+      "options": ["input", "output", "notifier", "crash-on-start", "crash-after", "garbage", "huge-line", "hang", "hang-start", "env", "no-read", "close-stdout", "spawn-child", "reject"]
+    },
+    { "name": "count", "label": "Events to send", "type": "number", "default": 3 },
+    { "name": "padBytes", "label": "Padding per input event", "type": "number", "default": 0 },
+    { "name": "hugeEvent", "label": "Send an event larger than a line", "type": "boolean", "default": false },
+    { "name": "failTimes", "label": "Requests to fail first", "type": "number", "default": 0 },
+    { "name": "delayMs", "label": "Delay (ms)", "type": "number", "default": 200 },
+    { "name": "recordPath", "label": "Record to", "type": "string", "help": "File the plugin appends what it receives to." },
+    { "name": "pidPath", "label": "PID file", "type": "string" },
+    { "name": "childPidPath", "label": "Child PID file", "type": "string" },
+    { "name": "token", "label": "Token", "type": "secret" },
+    { "name": "verbose", "label": "Verbose", "type": "boolean", "default": false }
+  ]
+}

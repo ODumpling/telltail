@@ -202,6 +202,26 @@ See [HTTP checks](/features/http-checks).
 | `HttpChecks:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |
 | `HttpChecks:DeniedNetworks` | — | List of CIDRs always blocked, unless also allowed |
 
+## Plugins
+
+[Plugins](/features/plugins): programs installed in a folder on each node, run as separate processes. Instances are set up under **Settings › Plugins**.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Plugins:Enabled` | `true` | This node runs plugin instances. `false` keeps the instances but starts no process here: their outputs and channels fail and retry |
+| `Plugins:Path` | — | The folder plugins are installed in, one sub-folder each (relative to the content root). Empty: `plugins` in `Storage:DataPath` |
+| `Plugins:RefreshInterval` | `00:00:10` | How often plugins are discovered again and instances read again (changes made on another node) |
+| `Plugins:StartTimeout` | `00:00:10` | How long a starting plugin may take to answer `initialize` |
+| `Plugins:RequestTimeout` | `00:00:30` | How long a plugin may take to take and answer an `events` or `notify` request, from when the server starts writing it (waiting for earlier writes to it is limited by this too, separately); then the delivery fails and is retried. A plugin that hasn't read a request by then (or any answer the server writes to it) is killed and restarted |
+| `Plugins:StopTimeout` | `00:00:05` | How long a stopping plugin may take to exit after `shutdown` before it and the processes it started are killed |
+| `Plugins:RestartDelay` | `00:00:01` | Wait before restarting a plugin that exited or failed to start; doubles with each crash in a row |
+| `Plugins:MaxRestartDelay` | `00:05:00` | Longest wait before a restart (at least `RestartDelay`) |
+| `Plugins:MaxCrashes` | `5` | Crashes within `CrashWindow` after which an instance is `failed` and not restarted until it is changed or restarted |
+| `Plugins:CrashWindow` | `00:10:00` | See `MaxCrashes` |
+| `Plugins:MaxLineBytes` | `1048576` | Longest line read from a plugin (64 KiB to 64 MiB), sent to it in `initialize`; longer lines are skipped and logged, and a request that long is answered with an error (`tooLarge`). The SDK keeps an input's messages within it. An input instance can hold about 9 lines of this size at once (4 requests being stored, 4 waiting, and the line being read) |
+| `Plugins:MaxBatchEvents` | `1000` | Most events an input sends in one `events` message |
+| `Plugins:MaxLogLinesPerMinute` | `600` | Most lines (standard error and `log` messages) logged per instance per minute; the rest are counted |
+
 ## Hosting settings
 
 Standard ASP.NET Core settings that matter for TellTail:

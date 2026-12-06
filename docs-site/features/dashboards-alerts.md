@@ -79,6 +79,7 @@ Channels are set up once and shared by rules. A channel in use can't be deleted.
 | Slack | Incoming webhook URL | A message with blocks |
 | Microsoft Teams | Incoming webhook URL | An Adaptive Card |
 | Webhook | URL, optional secret | A JSON `POST` |
+| Plugin | A [plugin](/features/plugins) instance with the `notifier` capability (Admins set instances up) | A `notify` request to the plugin, carrying the [webhook payload](#webhook-payload); retried like a webhook |
 
 Viewers see channel names and kinds only; URLs, secrets and recipients are visible to Editors and Admins. Instead of delivery errors they see "Delivery failed." when every channel failed and "Delivery failed for some channels." when only some did.
 
@@ -121,4 +122,4 @@ def verify(secret: str, headers, body: bytes) -> bool:
 
 ### Delivery and network policy
 
-HTTP channels (webhook, Slack, Teams) retry network errors, timeouts, `5xx` and `429` (`Alerts:Webhook:MaxAttempts`, default 3, with doubling delays), don't follow redirects and don't use a proxy. Because the server makes these requests, the destination address is checked when connecting: loopback is blocked unless `Alerts:Webhook:AllowLoopback=true`; private networks are allowed unless `Alerts:Webhook:AllowPrivateNetworks=false`; link-local (cloud metadata), and other reserved ranges are always blocked unless listed in `Alerts:Webhook:AllowedNetworks`. `Alerts:Webhook:DeniedNetworks` blocks more. Email retries connection errors, timeouts and `4xx` replies the same way. Signing in to SMTP with `Alerts:Email:Security=None` sends the password unencrypted; the server logs a warning at startup. See [Configuration](/reference/configuration#alerts).
+HTTP channels (webhook, Slack, Teams) retry network errors, timeouts, `5xx` and `429` (`Alerts:Webhook:MaxAttempts`, default 3, with doubling delays), don't follow redirects and don't use a proxy. Because the server makes these requests, the destination address is checked when connecting: loopback is blocked unless `Alerts:Webhook:AllowLoopback=true`; private networks are allowed unless `Alerts:Webhook:AllowPrivateNetworks=false`; link-local (cloud metadata), and other reserved ranges are always blocked unless listed in `Alerts:Webhook:AllowedNetworks`. `Alerts:Webhook:DeniedNetworks` blocks more. Email retries connection errors, timeouts and `4xx` replies the same way. Plugin channels retry the same way unless the plugin says retrying won't help; the plugin makes its own requests, so this network policy doesn't apply to them. Signing in to SMTP with `Alerts:Email:Security=None` sends the password unencrypted; the server logs a warning at startup. See [Configuration](/reference/configuration#alerts).

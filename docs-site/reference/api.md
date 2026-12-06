@@ -118,8 +118,8 @@ See [Event forwarding](/operations/forwarding). Each output's `status` is the an
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/forwarding/outputs` | Admin | `{ enabled, outputs: [{ id, name, kind, url, hasApiKey, apiKeyHeader, filter, enabled, createdAt, updatedAt, status }] }`; `status`: `{ queueBytes, queueEvents, lagSeconds, lastSuccessAt, lastError, lastErrorAt, sent, dropped, filterInvalid }` (null when this node doesn't forward). The API key is never returned |
-| `POST` | `/api/forwarding/outputs` | Admin | `{ name, kind, url, apiKey?, apiKeyHeader?, filter?, enabled? }`, kinds `otlp`, `clef` → `201`; at most 20 outputs (`409`) |
+| `GET` | `/api/forwarding/outputs` | Admin | `{ enabled, outputs: [{ id, name, kind, url, hasApiKey, apiKeyHeader, filter, pluginInstanceId, enabled, createdAt, updatedAt, status }] }`; `status`: `{ queueBytes, queueEvents, lagSeconds, lastSuccessAt, lastError, lastErrorAt, sent, dropped, filterInvalid }` (null when this node doesn't forward). The API key is never returned |
+| `POST` | `/api/forwarding/outputs` | Admin | `{ name, kind, url, apiKey?, apiKeyHeader?, filter?, pluginInstanceId?, enabled? }`, kinds `otlp`, `clef`, `plugin` (a [plugin](/features/plugins) instance with the `output` capability instead of `url` and key) → `201`; at most 20 outputs (`409`) |
 | `PUT` | `/api/forwarding/outputs/{id}` | Admin | Same body; `apiKey` left out or null keeps the saved key, `""` removes it |
 | `DELETE` | `/api/forwarding/outputs/{id}` | Admin | Delete the output and its queues (other nodes' at their next refresh) |
 | `POST` | `/api/forwarding/outputs/{id}/test` | Admin | Send one test event to the output as saved → `{ delivered, error }` |
@@ -206,8 +206,8 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `PUT` | `/api/alerts/{id}/muted` | Editor | `{ muted }` |
 | `DELETE` | `/api/alerts/{id}` | Editor | Delete |
 | `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |
-| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret and recipients only for Editors) |
-| `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients? }`; kinds `email`, `slack`, `teams`, `webhook` |
+| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients and plugin instance only for Editors) |
+| `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients?, pluginInstanceId? }`; kinds `email`, `slack`, `teams`, `webhook`, `plugin` (a [plugin](/features/plugins) instance with the `notifier` capability) |
 | `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel |
 | `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
 | `POST` | `/api/alerts/channels/{id}/test` | Editor | Send a test notification → `{ delivered, error }` |
@@ -225,6 +225,20 @@ See [HTTP checks](/features/http-checks). Header values are never returned: chec
 | `PUT` | `/api/http-checks/{id}` | Editor | Same body, plus `version` (the one the edit started from: `409` if it was saved since). Changing the URL or method clears `lastRun`. `headers` left out or null keeps the saved headers; a header without a `value` keeps its saved value; `enabled` left out keeps it |
 | `DELETE` | `/api/http-checks/{id}` | Editor | Delete (its events stay) |
 | `POST` | `/api/http-checks/{id}/run` | Editor | Run the saved check now on this node and store its event → `{ at, success, outcome, statusCode, durationMs, error, certificateExpiresInDays }` |
+
+## Plugins
+
+See [Plugins](/features/plugins). Plugins are installed as folders on each node, never through the API. Secret settings are never returned: instances list `secretsSet`. Each instance's `status` is the answering node's own.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/plugins` | Admin | Looks in the plugins folder again → `{ enabled, path, plugins: [{ id, name, version, description, capabilities, settings: [{ name, label, type, required, default, options, help }], folder }], errors: [{ folder, error }] }` |
+| `GET` | `/api/plugins/notifiers` | Editor | The instances an alert channel can use (their plugin has the `notifier` capability, or isn't installed on this node) → `[{ id, name, pluginName, enabled }]` |
+| `GET` | `/api/plugins/instances` | Admin | `{ enabled, leader, instances: [{ id, name, pluginId, pluginName, capabilities, enabled, settings, secretsSet, version, createdAt, updatedAt, usedBy: { outputs, channels }, status }] }`; `status`: `{ state, restarts, lastError, lastErrorAt, startedAt, capabilities, pluginVersion }` (null when this node doesn't run plugins). States: `starting`, `running`, `backoff`, `failed`, `stopped`, `standby` (an input on a node that isn't the leader), `stopping` |
+| `POST` | `/api/plugins/instances` | Admin | `{ name, pluginId, settings?, enabled? }` → `201`; settings are checked against the plugin's manifest; at most 50 instances (`409`) |
+| `PUT` | `/api/plugins/instances/{id}` | Admin | Same body (`pluginId` can't change). Within `settings`, a secret left out or null keeps its value, `""` removes it; any other setting left out is unset. Leaving `settings` out (or null) keeps them all as saved: they are checked against the manifest again when the plugin is installed, and an instance whose plugin isn't installed (on this node) can only be renamed, enabled or disabled that way. Every change restarts the instance on every node |
+| `DELETE` | `/api/plugins/instances/{id}` | Admin | Delete and stop it (`409` while forwarding outputs or alert channels use it) |
+| `POST` | `/api/plugins/instances/{id}/restart` | Admin | Restart on every node, also out of `failed` → `204` |
 
 ## Example: script a search
 

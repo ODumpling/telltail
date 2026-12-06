@@ -28,6 +28,7 @@ import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-lo
 import { Route as SettingsForwardingRouteImport } from './routes/settings.forwarding'
 import { Route as SettingsIngestFiltersRouteImport } from './routes/settings.ingest-filters'
 import { Route as SettingsPinnedEventsRouteImport } from './routes/settings.pinned-events'
+import { Route as SettingsPluginsRouteImport } from './routes/settings.plugins'
 import { Route as SettingsRedactionRouteImport } from './routes/settings.redaction'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
 import { Route as SettingsStorageRouteImport } from './routes/settings.storage'
@@ -131,6 +132,11 @@ const SettingsPinnedEventsRoute = SettingsPinnedEventsRouteImport.update({
   path: '/pinned-events',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsPluginsRoute = SettingsPluginsRouteImport.update({
+  id: '/plugins',
+  path: '/plugins',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsRedactionRoute = SettingsRedactionRouteImport.update({
   id: '/redaction',
   path: '/redaction',
@@ -184,6 +190,7 @@ export interface FileRoutesByFullPath {
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
+  '/settings/plugins': typeof SettingsPluginsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
@@ -211,6 +218,7 @@ export interface FileRoutesByTo {
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
+  '/settings/plugins': typeof SettingsPluginsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
@@ -240,6 +248,7 @@ export interface FileRoutesById {
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
+  '/settings/plugins': typeof SettingsPluginsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
   '/settings/storage': typeof SettingsStorageRoute
@@ -270,6 +279,7 @@ export interface FileRouteTypes {
     | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/pinned-events'
+    | '/settings/plugins'
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
@@ -297,6 +307,7 @@ export interface FileRouteTypes {
     | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/pinned-events'
+    | '/settings/plugins'
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
@@ -325,6 +336,7 @@ export interface FileRouteTypes {
     | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/pinned-events'
+    | '/settings/plugins'
     | '/settings/redaction'
     | '/settings/retention'
     | '/settings/storage'
@@ -490,6 +502,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsPinnedEventsRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/plugins': {
+      id: '/settings/plugins'
+      path: '/plugins'
+      fullPath: '/settings/plugins'
+      preLoaderRoute: typeof SettingsPluginsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/redaction': {
       id: '/settings/redaction'
       path: '/redaction'
@@ -549,6 +568,7 @@ interface SettingsRouteChildren {
   SettingsForwardingRoute: typeof SettingsForwardingRoute
   SettingsIngestFiltersRoute: typeof SettingsIngestFiltersRoute
   SettingsPinnedEventsRoute: typeof SettingsPinnedEventsRoute
+  SettingsPluginsRoute: typeof SettingsPluginsRoute
   SettingsRedactionRoute: typeof SettingsRedactionRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
   SettingsStorageRoute: typeof SettingsStorageRoute
@@ -563,6 +583,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsForwardingRoute: SettingsForwardingRoute,
   SettingsIngestFiltersRoute: SettingsIngestFiltersRoute,
   SettingsPinnedEventsRoute: SettingsPinnedEventsRoute,
+  SettingsPluginsRoute: SettingsPluginsRoute,
   SettingsRedactionRoute: SettingsRedactionRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
   SettingsStorageRoute: SettingsStorageRoute,

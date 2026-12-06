@@ -10,6 +10,7 @@ Self-hosted structured logs and traces. One process, one data folder. Send logs 
 - **Query**: TQL filters with typed comparisons, text search and nested properties; aggregates with `group by` and time buckets.
 - **Traces**: span list filtered by TQL, waterfall view, log ↔ trace navigation.
 - **Watch**: live tail, saved signals, dashboards of aggregate panels, HTTP health checks, alerts to email, Slack, Teams or a signed webhook.
+- **Plugins**: add inputs, forwarding outputs and alert notifiers as separate processes in any language (newline-delimited JSON-RPC over stdio), with a .NET SDK.
 - **Run it your way**: Docker, a Linux or Windows service package, or several nodes on ClickHouse, PostgreSQL and Redis (Compose or Helm). Embedded mode keeps events in DuckDB + Parquet and metadata in SQLite.
 - **Operations**: retention and compaction, online migration to ClickHouse, OIDC sign-in, roles, audit log.
 
@@ -52,9 +53,9 @@ Full walkthrough: [Quick start](docs-site/guide/getting-started.md).
 | [Install](docs-site/guide/install.md) | Docker, systemd, Windows service, from source, reverse proxy |
 | [Ingest](docs-site/ingest/index.md) | [HTTP](docs-site/ingest/http.md), [OpenTelemetry](docs-site/ingest/otlp.md), [examples](docs-site/ingest/examples.md), [redaction](docs-site/ingest/redaction.md) |
 | [Query language](docs-site/query/index.md) | [TQL reference](docs-site/query/reference.md) |
-| Features | [Traces](docs-site/features/traces.md), [live tail & signals](docs-site/features/live-tail-signals.md), [dashboards & alerts](docs-site/features/dashboards-alerts.md), [HTTP checks](docs-site/features/http-checks.md) |
+| Features | [Traces](docs-site/features/traces.md), [live tail & signals](docs-site/features/live-tail-signals.md), [dashboards & alerts](docs-site/features/dashboards-alerts.md), [HTTP checks](docs-site/features/http-checks.md), [plugins](docs-site/features/plugins.md) |
 | Operations | [Security](docs-site/operations/security.md), [retention](docs-site/operations/retention.md), [scaling](docs-site/operations/scaling.md), [migration](docs-site/operations/migration.md) |
-| Reference | [Configuration](docs-site/reference/configuration.md), [HTTP API](docs-site/reference/api.md) |
+| Reference | [Configuration](docs-site/reference/configuration.md), [HTTP API](docs-site/reference/api.md), [writing plugins](docs-site/reference/plugin-authoring.md) |
 
 Run the docs site locally: `pnpm -C docs-site install && pnpm -C docs-site dev`.
 

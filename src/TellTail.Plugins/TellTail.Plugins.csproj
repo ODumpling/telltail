@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The plugin SDK: the wire protocol between the server and a plugin process (newline-delimited JSON-RPC over
+       stdin/stdout), the manifest format, and PluginRunner for plugins written in .NET. No ASP.NET or EF dependencies;
+       the server uses the same protocol types. -->
+
+  <PropertyGroup>
+    <PackageId>TellTail.Plugins</PackageId>
+    <Description>SDK for TellTail plugins: inputs that produce log events, outputs that receive forwarded events and notifiers that deliver alert notifications, run by the TellTail server as separate processes.</Description>
+    <PackageTags>logging;telltail;plugin</PackageTags>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+  </ItemGroup>
+
+</Project>

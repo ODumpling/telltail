@@ -19,6 +19,7 @@ public static partial class ForwardingEndpoints
 
     public const string OtlpKind = "otlp";
     public const string ClefKind = "clef";
+    public const string PluginKind = "plugin";
 
     /// <summary>The path a URL without one gets: OTLP/HTTP's logs path, or TellTail's CLEF ingest endpoint.</summary>
     public static string DefaultPath(ForwardingKind kind) => ShippingTarget.DefaultPath(kind == ForwardingKind.Otlp ? ShippingKind.Otlp : ShippingKind.Clef);
@@ -41,7 +42,12 @@ public static partial class ForwardingEndpoints
         return api;
     }
 
-    public static string KindName(ForwardingKind kind) => kind == ForwardingKind.Otlp ? OtlpKind : ClefKind;
+    public static string KindName(ForwardingKind kind) => kind switch
+    {
+        ForwardingKind.Otlp => OtlpKind,
+        ForwardingKind.Plugin => PluginKind,
+        _ => ClefKind,
+    };
 
     private static async Task<IResult> List(MetadataDbContext db, EventForwarder forwarder, CancellationToken cancellationToken)
     {
@@ -54,7 +60,7 @@ public static partial class ForwardingEndpoints
     }
 
     private static async Task<IResult> Create(
-        OutputInput request, MetadataDbContext db, EventForwarder forwarder, IAuditLog audit, TimeProvider time, CancellationToken cancellationToken)
+        OutputInput request, MetadataDbContext db, EventForwarder forwarder, PluginChecks plugins, IAuditLog audit, TimeProvider time, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -65,7 +71,7 @@ public static partial class ForwardingEndpoints
 
         var now = time.GetUtcNow();
         var output = new ForwardingOutput { Name = "", Url = "", CreatedAt = now, UpdatedAt = now };
-        if (await ApplyAsync(request, output, db, cancellationToken) is { } errors)
+        if (await ApplyAsync(request, output, db, plugins, cancellationToken) is { } errors)
         {
             return Invalid(errors);
         }
@@ -84,7 +90,7 @@ public static partial class ForwardingEndpoints
     }
 
     private static async Task<IResult> Update(
-        int id, OutputInput request, MetadataDbContext db, EventForwarder forwarder, IAuditLog audit, TimeProvider time, CancellationToken cancellationToken)
+        int id, OutputInput request, MetadataDbContext db, EventForwarder forwarder, PluginChecks plugins, IAuditLog audit, TimeProvider time, CancellationToken cancellationToken)
     {
         // The change and its audit entry commit together.
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
@@ -94,7 +100,7 @@ public static partial class ForwardingEndpoints
         }
 
         var before = OutputSettings.From(output);
-        if (await ApplyAsync(request, output, db, cancellationToken) is { } errors)
+        if (await ApplyAsync(request, output, db, plugins, cancellationToken) is { } errors)
         {
             return Invalid(errors);
         }
@@ -155,7 +161,7 @@ public static partial class ForwardingEndpoints
 
     /// <summary>Validates <paramref name="input"/> into <paramref name="output"/>; returns the field errors, or null.</summary>
     private static async Task<Dictionary<string, string[]>?> ApplyAsync(
-        OutputInput input, ForwardingOutput output, MetadataDbContext db, CancellationToken cancellationToken)
+        OutputInput input, ForwardingOutput output, MetadataDbContext db, PluginChecks plugins, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var name = input.Name?.Trim() ?? "";
@@ -173,27 +179,47 @@ public static partial class ForwardingEndpoints
         {
             OtlpKind => ForwardingKind.Otlp,
             ClefKind => ForwardingKind.Clef,
+            PluginKind => ForwardingKind.Plugin,
             _ => null,
         };
         if (kind is null)
         {
-            errors["kind"] = ["Choose otlp or clef."];
+            errors["kind"] = ["Choose otlp, clef or plugin."];
         }
 
-        var url = NormalizeUrl(input.Url?.Trim() ?? "", kind ?? ForwardingKind.Clef, out var urlError);
-        if (urlError is not null)
+        string? url = "";
+        int? pluginInstanceId = null;
+        if (kind == ForwardingKind.Plugin)
         {
-            errors["url"] = [urlError];
+            // Sent over the plugin's connection: no URL, API key or header.
+            pluginInstanceId = input.PluginInstanceId;
+            if (await plugins.CheckAsync(pluginInstanceId, Plugins.PluginProtocol.OutputCapability, cancellationToken) is { } pluginError)
+            {
+                errors["pluginInstanceId"] = [pluginError];
+            }
+        }
+        else
+        {
+            url = NormalizeUrl(input.Url?.Trim() ?? "", kind ?? ForwardingKind.Clef, out var urlError);
+            if (urlError is not null)
+            {
+                errors["url"] = [urlError];
+            }
         }
 
         // Null keeps the saved key; empty removes it.
         var apiKey = input.ApiKey is null ? output.ApiKey : input.ApiKey.Trim() is { Length: > 0 } key ? key : null;
+        if (kind == ForwardingKind.Plugin)
+        {
+            apiKey = null;
+        }
+
         if (apiKey is not null && (apiKey.Length > ForwardingOutput.MaxApiKeyLength || apiKey.Any(char.IsControl)))
         {
             errors["apiKey"] = [$"Use at most {ForwardingOutput.MaxApiKeyLength} characters, without line breaks or control characters."];
         }
 
-        var header = string.IsNullOrWhiteSpace(input.ApiKeyHeader) ? null : input.ApiKeyHeader.Trim();
+        var header = string.IsNullOrWhiteSpace(input.ApiKeyHeader) || kind == ForwardingKind.Plugin ? null : input.ApiKeyHeader.Trim();
         if (header is not null && (header.Length > ForwardingOutput.MaxHeaderLength || !HeaderName().IsMatch(header) || ReservedHeaders.Contains(header)))
         {
             errors["apiKeyHeader"] = [$"Enter an HTTP header name of at most {ForwardingOutput.MaxHeaderLength} characters (such as X-Api-Key), not one HTTP sets itself."];
@@ -219,10 +245,11 @@ public static partial class ForwardingEndpoints
 
         output.Name = name;
         output.Kind = kind!.Value;
-        output.Url = url!;
+        output.Url = url ?? "";
         output.ApiKey = apiKey;
         output.ApiKeyHeader = header;
         output.Filter = filter;
+        output.PluginInstanceId = pluginInstanceId;
         output.Enabled = input.Enabled ?? output.Enabled;
         return null;
     }
@@ -295,6 +322,7 @@ public static partial class ForwardingEndpoints
             ("API key", before.ApiKey != after.ApiKey),
             ("API key header", before.ApiKeyHeader != after.ApiKeyHeader),
             ("filter", before.Filter != after.Filter),
+            ("plugin instance", before.PluginInstanceId != after.PluginInstanceId),
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
         var parts = new List<string>();
         if (changed.Count > 0)
@@ -318,6 +346,7 @@ public static partial class ForwardingEndpoints
         output.ApiKey is not null,
         output.ApiKeyHeader,
         output.Filter,
+        output.PluginInstanceId,
         output.Enabled,
         output.CreatedAt,
         output.UpdatedAt,
@@ -327,13 +356,14 @@ public static partial class ForwardingEndpoints
     [GeneratedRegex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")]
     private static partial Regex HeaderName();
 
-    /// <param name="Kind"><c>otlp</c> (OTLP/HTTP protobuf) or <c>clef</c> (newline-delimited CLEF).</param>
-    /// <param name="Url">An absolute http(s) URL; with no path, <c>/v1/logs</c> (otlp) or <c>/ingest/clef</c> (clef) is added.</param>
+    /// <param name="Kind"><c>otlp</c> (OTLP/HTTP protobuf), <c>clef</c> (newline-delimited CLEF) or <c>plugin</c> (a plugin instance).</param>
+    /// <param name="Url">An absolute http(s) URL; with no path, <c>/v1/logs</c> (otlp) or <c>/ingest/clef</c> (clef) is added. Not for plugin.</param>
     /// <param name="ApiKey">Null (or left out) keeps the saved key; empty removes it.</param>
     /// <param name="ApiKeyHeader">The header the key goes in; null: <c>Authorization: Bearer &lt;key&gt;</c>.</param>
     /// <param name="Filter">A TQL filter; only matching events are forwarded. Null or empty: every event.</param>
+    /// <param name="PluginInstanceId">Plugin: the plugin instance (with the output capability) events go to.</param>
     /// <param name="Enabled">Null: enabled for a new output, unchanged for an update.</param>
-    public sealed record OutputInput(string? Name, string? Kind, string? Url, string? ApiKey, string? ApiKeyHeader, string? Filter, bool? Enabled);
+    public sealed record OutputInput(string? Name, string? Kind, string? Url, string? ApiKey, string? ApiKeyHeader, string? Filter, bool? Enabled, int? PluginInstanceId = null);
 
     /// <param name="HasApiKey">Whether an API key is saved (it is never returned).</param>
     /// <param name="Status">This node's queue and deliveries; null when this node doesn't forward.</param>
@@ -345,6 +375,7 @@ public static partial class ForwardingEndpoints
         bool HasApiKey,
         string? ApiKeyHeader,
         string? Filter,
+        int? PluginInstanceId,
         bool Enabled,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,

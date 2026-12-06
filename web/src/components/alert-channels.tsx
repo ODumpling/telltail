@@ -13,6 +13,7 @@ import {
   createChannel,
   deleteChannel,
   errorsFrom,
+  pluginNotifiersQuery,
   testChannel,
   updateChannel,
   type Channel,
@@ -23,12 +24,16 @@ import {
 export const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
 
+type Notifier = Awaited<ReturnType<NonNullable<typeof pluginNotifiersQuery.queryFn>>>[number]
 
-const usesUrl = (kind: ChannelKind) => kind !== 'email'
+type UrlKind = Exclude<ChannelKind, 'email' | 'plugin'>
+
+const usesUrl = (kind: ChannelKind): kind is UrlKind => kind !== 'email' && kind !== 'plugin'
 
 /** Where it delivers, for Editors: the URL's host (the rest is often a token) or the recipients. */
-function destination(channel: Channel): string {
+function destination(channel: Channel, notifiers: Notifier[] | undefined): string {
   if (channel.kind === 'email') return channel.recipients ?? '—'
+  if (channel.kind === 'plugin') return notifiers?.find((n) => n.id === channel.pluginInstanceId)?.name ?? '—'
   if (!channel.url) return '—'
   try {
     return new URL(channel.url).host
@@ -41,6 +46,9 @@ function destination(channel: Channel): string {
 export function ChannelsSection({ canEdit }: { canEdit: boolean }) {
   const { data, isPending, isError } = useQuery(channelsQuery)
   const [editing, setEditing] = useState<Channel | 'new' | null>(null)
+  // Plugin channels show their instance's name, and the form lists the instances (Editors only).
+  const usesPlugins = editing !== null || (data?.some((c) => c.kind === 'plugin') ?? false)
+  const notifiers = useQuery({ ...pluginNotifiersQuery, enabled: canEdit && usesPlugins }).data
 
   return (
     <section aria-labelledby="channels-heading" className="flex flex-col gap-3">
@@ -65,6 +73,7 @@ export function ChannelsSection({ canEdit }: { canEdit: boolean }) {
         <ChannelForm
           key={editing === 'new' ? 'new' : editing.id}
           channel={editing === 'new' ? null : editing}
+          notifiers={notifiers}
           onDone={() => setEditing(null)}
         />
       )}
@@ -77,7 +86,7 @@ export function ChannelsSection({ canEdit }: { canEdit: boolean }) {
         </p>
       ) : data.length === 0 ? (
         <p className="text-sm text-muted-foreground">
-          No channels yet.{canEdit ? ' Add email, Slack, Microsoft Teams or a webhook.' : ''}
+          No channels yet.{canEdit ? ' Add email, Slack, Microsoft Teams, a webhook or a plugin.' : ''}
         </p>
       ) : (
         <Table aria-label="Channels">
@@ -96,7 +105,13 @@ export function ChannelsSection({ canEdit }: { canEdit: boolean }) {
           </TableHeader>
           <TableBody>
             {data.map((channel) => (
-              <ChannelRow key={channel.id} channel={channel} canEdit={canEdit} onEdit={() => setEditing(channel)} />
+              <ChannelRow
+                key={channel.id}
+                channel={channel}
+                notifiers={notifiers}
+                canEdit={canEdit}
+                onEdit={() => setEditing(channel)}
+              />
             ))}
           </TableBody>
         </Table>
@@ -105,7 +120,17 @@ export function ChannelsSection({ canEdit }: { canEdit: boolean }) {
   )
 }
 
-function ChannelRow({ channel, canEdit, onEdit }: { channel: Channel; canEdit: boolean; onEdit: () => void }) {
+function ChannelRow({
+  channel,
+  notifiers,
+  canEdit,
+  onEdit,
+}: {
+  channel: Channel
+  notifiers: Notifier[] | undefined
+  canEdit: boolean
+  onEdit: () => void
+}) {
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
   const remove = useMutation({
@@ -128,7 +153,7 @@ function ChannelRow({ channel, canEdit, onEdit }: { channel: Channel; canEdit: b
     <TableRow>
       <TableCell className="font-medium">{channel.name}</TableCell>
       <TableCell>{kindLabel(channel.kind)}</TableCell>
-      {canEdit && <TableCell className="max-w-xs truncate text-muted-foreground">{destination(channel)}</TableCell>}
+      {canEdit && <TableCell className="max-w-xs truncate text-muted-foreground">{destination(channel, notifiers)}</TableCell>}
       <TableCell className="text-muted-foreground">{used === 0 ? 'No rules' : used === 1 ? '1 rule' : `${used} rules`}</TableCell>
       {canEdit && (
         <TableCell className="text-right">
@@ -162,9 +187,17 @@ function ChannelRow({ channel, canEdit, onEdit }: { channel: Channel; canEdit: b
   )
 }
 
-type FormState = { name: string; kind: ChannelKind; url: string; secret: string; recipients: string }
+type FormState = {
+  name: string
+  kind: ChannelKind
+  url: string
+  secret: string
+  recipients: string
+  /** The plugin instance's id; '' for none. */
+  pluginInstanceId: string
+}
 
-const urlHints: Record<Exclude<ChannelKind, 'email'>, ReactNode> = {
+const urlHints: Record<UrlKind, ReactNode> = {
   slack: 'The incoming webhook URL from your Slack app (https://hooks.slack.com/services/…).',
   teams: 'The incoming webhook or workflow webhook URL from the Teams channel.',
   webhook: 'Receives a JSON POST when a rule fires and resolves.',
@@ -181,10 +214,19 @@ function validate(form: FormState): Record<string, string> {
   if (!form.name.trim()) errors.name = 'Enter a name.'
   if (usesUrl(form.kind) && !/^https?:\/\/\S+$/i.test(form.url.trim())) errors.url = 'Enter an http:// or https:// URL.'
   if (form.kind === 'email' && !form.recipients.trim()) errors.recipients = 'Enter at least one email address.'
+  if (form.kind === 'plugin' && !form.pluginInstanceId) errors.pluginInstanceId = 'Choose a plugin instance.'
   return errors
 }
 
-function ChannelForm({ channel, onDone }: { channel: Channel | null; onDone: () => void }) {
+function ChannelForm({
+  channel,
+  notifiers,
+  onDone,
+}: {
+  channel: Channel | null
+  notifiers: Notifier[] | undefined
+  onDone: () => void
+}) {
   const queryClient = useQueryClient()
   const id = useId()
   const [form, setForm] = useState<FormState>(() => ({
@@ -193,6 +235,7 @@ function ChannelForm({ channel, onDone }: { channel: Channel | null; onDone: () 
     url: channel?.url ?? '',
     secret: channel?.secret ?? '',
     recipients: channel?.recipients ?? '',
+    pluginInstanceId: channel?.pluginInstanceId?.toString() ?? '',
   }))
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }))
@@ -217,6 +260,7 @@ function ChannelForm({ channel, onDone }: { channel: Channel | null; onDone: () 
       url: usesUrl(form.kind) ? form.url.trim() : null,
       secret: form.kind === 'webhook' && form.secret ? form.secret : null,
       recipients: form.kind === 'email' ? form.recipients.trim() : null,
+      ...(form.kind === 'plugin' ? { pluginInstanceId: Number(form.pluginInstanceId) } : {}),
     })
   }
 
@@ -297,7 +341,30 @@ function ChannelForm({ channel, onDone }: { channel: Channel | null; onDone: () 
             />,
             'Separate addresses with commas or new lines. Mail goes through the server’s SMTP settings.',
           )
-        : field(
+        : form.kind === 'plugin'
+          ? field(
+              'pluginInstanceId',
+              'Plugin instance',
+              <select
+                id={`${id}-pluginInstanceId`}
+                value={form.pluginInstanceId}
+                onChange={(e) => set('pluginInstanceId', e.target.value)}
+                className={`${selectClass} w-72`}
+                aria-invalid={!!errors.pluginInstanceId}
+                aria-describedby={describedBy('pluginInstanceId', true)}
+              >
+                <option value="">Choose…</option>
+                {(notifiers ?? []).map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name}
+                    {n.pluginName ? ` (${n.pluginName})` : ''}
+                    {n.enabled ? '' : ' (disabled)'}
+                  </option>
+                ))}
+              </select>,
+              'An instance of a plugin that delivers notifications; it gets the webhook’s JSON body. Admins set instances up under Settings › Plugins.',
+            )
+          : field(
             'url',
             'Webhook URL',
             <Input

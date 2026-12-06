@@ -8,6 +8,7 @@ export const settingsSections: readonly {
     | '/settings/redaction'
     | '/settings/ingest-filters'
     | '/settings/forwarding'
+    | '/settings/plugins'
     | '/settings/retention'
     | '/settings/audit-log'
     | '/settings/storage'
@@ -21,6 +22,7 @@ export const settingsSections: readonly {
   { to: '/settings/redaction', label: 'Redaction', minimum: 'Admin' },
   { to: '/settings/ingest-filters', label: 'Ingest filters', minimum: 'Admin' },
   { to: '/settings/forwarding', label: 'Forwarding', minimum: 'Admin' },
+  { to: '/settings/plugins', label: 'Plugins', minimum: 'Admin' },
   { to: '/settings/retention', label: 'Retention', minimum: 'Admin' },
   { to: '/settings/audit-log', label: 'Audit log', minimum: 'Admin' },
   { to: '/settings/storage', label: 'Storage', minimum: 'Viewer' },

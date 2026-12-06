@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn, signedInAs } from '@/test/render-app'
 import { editorText, setEditorText } from '@/test/editor'
-import type { ForwardingOutput } from '@/lib/api'
+import type { ForwardingOutput, PluginInstance } from '@/lib/api'
 
 const central: ForwardingOutput = {
   id: 3,
@@ -13,6 +13,7 @@ const central: ForwardingOutput = {
   hasApiKey: true,
   apiKeyHeader: null,
   filter: "@Level >= 'Warning'",
+  pluginInstanceId: null,
   enabled: true,
   createdAt: '2026-12-06T00:00:00Z',
   updatedAt: '2026-12-06T00:00:00Z',
@@ -183,6 +184,61 @@ describe('Settings > Forwarding', () => {
     const row = screen.getByRole('cell', { name: /Central/ }).closest('tr')!
     expect(within(row).getByText('Disabled')).toBeInTheDocument()
     expect(within(row).getByText(/Filter isn’t valid/)).toBeInTheDocument()
+  })
+
+  it('sends to a plugin instance with the output capability instead of a URL', async () => {
+    const user = userEvent.setup()
+    const instance = (id: number, name: string, capabilities: PluginInstance['capabilities']): PluginInstance => ({
+      id,
+      name,
+      pluginId: 'webhook',
+      pluginName: 'Webhook',
+      capabilities,
+      enabled: true,
+      settings: {},
+      secretsSet: [],
+      version: 1,
+      createdAt: '2026-12-06T00:00:00Z',
+      updatedAt: '2026-12-06T00:00:00Z',
+      usedBy: { outputs: [], channels: [] },
+      status: null,
+    })
+    const viaPlugin: ForwardingOutput = { ...central, id: 4, name: 'Lake', kind: 'plugin', url: '', hasApiKey: false, pluginInstanceId: 7 }
+    const fetchMock = stub({
+      outputs: [viaPlugin],
+      routes: {
+        'GET /api/plugins/instances': () =>
+          Response.json({
+            enabled: true,
+            leader: true,
+            instances: [instance(7, 'Lake sink', ['output']), instance(8, 'Pager', ['notifier'])],
+          }),
+        'POST /api/forwarding/outputs': (body) => Response.json({ ...viaPlugin, ...(body as object), id: 9 }, { status: 201 }),
+      },
+    })
+
+    renderApp('/settings/forwarding')
+
+    const row = (await screen.findByRole('cell', { name: 'Lake' })).closest('tr')!
+    expect(within(row).getByText('Plugin')).toBeInTheDocument()
+    expect(await within(row).findByText('Lake sink')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'New output' }))
+    const form = screen.getByRole('form', { name: 'New output' })
+    await user.type(within(form).getByLabelText('Name'), 'Copy')
+    await user.selectOptions(within(form).getByLabelText('Kind'), 'Plugin')
+    expect(within(form).queryByLabelText('URL')).not.toBeInTheDocument()
+    expect(within(form).queryByLabelText('API key')).not.toBeInTheDocument()
+    expect(within(form).queryByRole('option', { name: /Pager/ })).not.toBeInTheDocument()
+    await user.click(within(form).getByRole('button', { name: 'Create output' }))
+    expect(within(form).getByText('Choose a plugin instance.')).toBeInTheDocument()
+    await user.selectOptions(within(form).getByLabelText('Plugin instance'), 'Lake sink (Webhook)')
+    await user.click(within(form).getByRole('button', { name: 'Create output' }))
+
+    await waitFor(() => expect(screen.queryByRole('form', { name: 'New output' })).not.toBeInTheDocument())
+    expect(sent(fetchMock, 'POST', '/api/forwarding/outputs')).toEqual([
+      { name: 'Copy', kind: 'plugin', url: '', apiKey: null, apiKeyHeader: null, filter: null, pluginInstanceId: 7, enabled: true },
+    ])
   })
 
   it('is hidden from non-Admins', async () => {

@@ -32,6 +32,7 @@ public static class ApiEndpoints
         api.MapUserEndpoints();
         api.MapAlertEndpoints();
         api.MapHttpCheckEndpoints();
+        api.MapPluginEndpoints();
         api.MapDashboardEndpoints();
         api.MapSignalEndpoints();
         api.MapWorkspaceEndpoints();

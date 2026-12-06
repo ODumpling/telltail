@@ -28,7 +28,7 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
 
     public Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, DeliveryGate? gate, CancellationToken cancellationToken)
     {
-        var body = JsonSerializer.SerializeToUtf8Bytes(Payload(message), Json);
+        var body = Body(message);
         var delivery = Guid.CreateVersion7().ToString();
         var kind = message.Kind.ToString().ToLowerInvariant();
         return http.PostJsonAsync(channel.Name, channel.Url ?? "", body, request =>
@@ -43,6 +43,9 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
             }
         }, gate, cancellationToken);
     }
+
+    /// <summary>The request body: <see cref="Payload"/> as UTF-8 JSON (plugin notifiers get exactly these bytes).</summary>
+    public static byte[] Body(AlertMessage message) => JsonSerializer.SerializeToUtf8Bytes(Payload(message), Json);
 
     /// <summary><c>sha256=</c> + lowercase hex HMAC-SHA256 of <c>{timestamp}.{body}</c>.</summary>
     public static string Sign(string secret, string timestamp, ReadOnlySpan<byte> body)

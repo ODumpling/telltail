@@ -35,6 +35,7 @@ Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Passwor
 - [Syslog](/ingest/syslog) listeners run on every node (syslog is pushed): balance their UDP and TCP ports across the nodes like the HTTP port, without stickiness.
 - [GELF](/ingest/gelf) listeners run on every node too. Balance them the same way, but keep each sender's UDP flow on one node (Kubernetes Services and most network load balancers do), or chunked messages are lost; see [GELF scaled deployments](/ingest/gelf#scaled-deployments).
 - [Event forwarding](/operations/forwarding#scaled-mode) runs on every node: each forwards the events it ingested itself, from queues in its own data folder. Give nodes persistent storage if queued events must survive losing a node.
+- [Plugins](/features/plugins#scaled-mode) must be installed on every node, at the same path. Inputs run on the leader only; outputs and notifiers on every node.
 
 ## Docker Compose
 

@@ -32,6 +32,7 @@ try
 
     builder.AddServiceDefaults();
     builder.AddCluster();
+    builder.AddPlugins();
     builder.AddEventStorage();
     builder.AddIngestPipeline();
     builder.AddSyslogIngest();

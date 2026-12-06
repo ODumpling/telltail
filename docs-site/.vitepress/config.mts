@@ -63,6 +63,7 @@ export default defineConfig({
           { text: 'HTTP checks', link: '/features/http-checks' },
           { text: 'Pinned events', link: '/features/pinned-events' },
           { text: 'Workspaces', link: '/features/workspaces' },
+          { text: 'Plugins', link: '/features/plugins' },
         ],
       },
       {
@@ -80,6 +81,7 @@ export default defineConfig({
         items: [
           { text: 'Configuration', link: '/reference/configuration' },
           { text: 'HTTP API', link: '/reference/api' },
+          { text: 'Writing plugins', link: '/reference/plugin-authoring' },
         ],
       },
     ],

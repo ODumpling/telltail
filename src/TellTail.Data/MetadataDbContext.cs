@@ -16,6 +16,7 @@ using TellTail.Data.Forwarding;
 using TellTail.Data.HttpChecks;
 using TellTail.Data.IngestFilters;
 using TellTail.Data.Pins;
+using TellTail.Data.Plugins;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
@@ -43,6 +44,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<ForwardingOutput> ForwardingOutputs => Set<ForwardingOutput>();
 
     public DbSet<HttpCheck> HttpChecks => Set<HttpCheck>();
+
+    public DbSet<PluginInstance> PluginInstances => Set<PluginInstance>();
 
     public DbSet<AlertRule> AlertRules => Set<AlertRule>();
 
@@ -101,6 +104,13 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         output.Property(o => o.ApiKey).HasMaxLength(ForwardingOutput.MaxApiKeyLength);
         output.Property(o => o.ApiKeyHeader).HasMaxLength(ForwardingOutput.MaxHeaderLength);
         output.Property(o => o.Filter).HasMaxLength(ForwardingOutput.MaxFilterLength);
+        output.HasOne<PluginInstance>().WithMany().HasForeignKey(o => o.PluginInstanceId).OnDelete(DeleteBehavior.Restrict);
+
+        var plugin = modelBuilder.Entity<PluginInstance>();
+        plugin.Property(p => p.Name).HasMaxLength(PluginInstance.MaxNameLength);
+        plugin.HasIndex(p => p.Name).IsUnique();
+        plugin.Property(p => p.PluginId).HasMaxLength(PluginInstance.MaxPluginIdLength);
+        plugin.Property(p => p.Settings).HasMaxLength(PluginInstance.MaxSettingsLength);
 
         var check = modelBuilder.Entity<HttpCheck>();
         check.Property(c => c.Name).HasMaxLength(HttpCheck.MaxNameLength);
@@ -165,6 +175,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         channel.Property(c => c.Url).HasMaxLength(NotificationChannel.MaxUrlLength);
         channel.Property(c => c.Secret).HasMaxLength(NotificationChannel.MaxSecretLength);
         channel.Property(c => c.Recipients).HasMaxLength(NotificationChannel.MaxRecipientsLength);
+        channel.HasOne<PluginInstance>().WithMany().HasForeignKey(c => c.PluginInstanceId).OnDelete(DeleteBehavior.Restrict);
 
         var history = modelBuilder.Entity<AlertHistoryEntry>();
         history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);

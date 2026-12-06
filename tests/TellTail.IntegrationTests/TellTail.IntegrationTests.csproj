@@ -39,6 +39,18 @@
     <ProjectReference Include="..\..\src\TellTail.Agent\TellTail.Agent.csproj" Aliases="agent" />
     <!-- Aliased for the same reason (CliTests). -->
     <ProjectReference Include="..\..\src\TellTail.Cli\TellTail.Cli.csproj" Aliases="cli" />
+    <!-- Plugin programs the tests run (PluginTests): built first, copied next to the tests below. -->
+    <ProjectReference Include="..\TellTail.Plugins.TestPlugin\TellTail.Plugins.TestPlugin.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\plugins\webhook\TellTail.Plugins.Webhook.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
+
+  <!-- Each plugin's build output (program and manifest) in TestPlugins/<folder>, which tests copy into a plugins folder. -->
+  <Target Name="CopyTestPlugins" AfterTargets="Build">
+    <ItemGroup>
+      <TestPluginFile Include="..\TellTail.Plugins.TestPlugin\bin\$(Configuration)\$(TargetFramework)\**\*" Folder="testplugin" />
+      <TestPluginFile Include="..\..\plugins\webhook\bin\$(Configuration)\$(TargetFramework)\**\*" Folder="webhook" />
+    </ItemGroup>
+    <Copy SourceFiles="@(TestPluginFile)" DestinationFiles="@(TestPluginFile->'$(OutDir)TestPlugins\%(Folder)\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
 
 </Project>

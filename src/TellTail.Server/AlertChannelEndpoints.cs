@@ -131,6 +131,7 @@ public static class AlertChannelEndpoints
             ("URL", before.Url != after.Url),
             ("secret", before.Secret != after.Secret),
             ("recipients", before.Recipients != after.Recipients),
+            ("plugin instance", before.PluginInstanceId != after.PluginInstanceId),
         }.Where(c => c.Changed).Select(c => c.Name).ToList();
         return changed.Count == 0 ? "No change" : $"Changed {string.Join(", ", changed)}";
     }
@@ -145,14 +146,16 @@ public static class AlertChannelEndpoints
         editor ? channel.Url : null,
         editor ? channel.Secret : null,
         editor ? channel.Recipients : null,
+        editor ? channel.PluginInstanceId : null,
         [.. channel.Rules.Select(r => r.Id).Order()],
         channel.CreatedAt,
         channel.UpdatedAt);
 
-    /// <param name="Kind"><c>webhook</c>, <c>email</c>, <c>slack</c> or <c>teams</c>.</param>
+    /// <param name="Kind"><c>webhook</c>, <c>email</c>, <c>slack</c>, <c>teams</c> or <c>plugin</c>.</param>
     /// <param name="Url">Webhook, Slack, Teams; null for Viewers.</param>
     /// <param name="Secret">Webhook signing secret; null for Viewers.</param>
     /// <param name="Recipients">Email, comma-separated; null for Viewers.</param>
+    /// <param name="PluginInstanceId">Plugin: the plugin instance that delivers; null for Viewers.</param>
     /// <param name="RuleIds">Rules that notify this channel.</param>
     public sealed record ChannelDto(
         int Id,
@@ -161,6 +164,7 @@ public static class AlertChannelEndpoints
         string? Url,
         string? Secret,
         string? Recipients,
+        int? PluginInstanceId,
         int[] RuleIds,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);
