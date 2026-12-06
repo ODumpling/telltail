@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -53,6 +54,16 @@ public sealed class ClickHouseStalledReadTests
     }
 
     [Fact]
+    public async Task A_compressed_body_that_stalls_between_rows_ends_on_cancellation_and_closes_its_connection()
+    {
+        await using var server = new StallingServer(_ => Response.StallGzip([.. CountHeader, 42, 0, 0, 0, 0, 0, 0, 0]));
+        using var store = Connect(server, compression: true);
+
+        await AssertEndsOnCancellationAsync(server, cancel =>
+            store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)") }, cancel));
+    }
+
+    [Fact]
     public async Task A_complete_body_and_a_server_error_read_as_before()
     {
         await using var server = new StallingServer(request => request.Contains("bad", StringComparison.Ordinal)
@@ -70,8 +81,8 @@ public sealed class ClickHouseStalledReadTests
         Assert.Contains("SYNTAX_ERROR", error.Message, StringComparison.Ordinal);
     }
 
-    private static ClickHouseEventStore Connect(StallingServer server) =>
-        ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={server.Port};Protocol=http;Timeout=600;Compression=false");
+    private static ClickHouseEventStore Connect(StallingServer server, bool compression = false) =>
+        ClickHouseEventStore.Connect($"Host=127.0.0.1;Port={server.Port};Protocol=http;Timeout=600;Compression={compression}");
 
     private static async Task AssertEndsOnCancellationAsync(StallingServer server, Func<CancellationToken, Task> read)
     {
@@ -91,6 +102,11 @@ public sealed class ClickHouseStalledReadTests
         Assert.True(at >= 0);
         var queryId = exchange.Request.Substring(at + "query_id=".Length, 36);
         Assert.True(Guid.TryParse(queryId, out _));
+        await WaitForKillAsync(server, queryId).WaitAsync(Bound, Ct);
+    }
+
+    private static async Task WaitForKillAsync(StallingServer server, string queryId)
+    {
         while (!server.Exchanges.Any(e => e.IsKill && e.Request.Contains(queryId, StringComparison.Ordinal)))
         {
             await Task.Delay(50, Ct);
@@ -102,11 +118,26 @@ public sealed class ClickHouseStalledReadTests
         private static readonly byte[] ChunkedOk =
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n"u8.ToArray();
 
+        private static readonly byte[] ChunkedGzip =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"u8.ToArray();
+
         private static readonly byte[] ChunkedClose =
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"u8.ToArray();
 
         /// <summary>The headers and <paramref name="body"/> (if any) as one chunk, and then nothing.</summary>
         public static Response Stall(byte[] body) => new([.. ChunkedOk, .. Chunk(body)], true);
+
+        /// <summary>As <see cref="Stall"/>, with <paramref name="body"/> gzip-compressed and flushed but the stream left open.</summary>
+        public static Response StallGzip(byte[] body)
+        {
+            using var compressed = new MemoryStream();
+            using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                gzip.Write(body);
+                gzip.Flush();
+                return new([.. ChunkedGzip, .. Chunk(compressed.ToArray())], true);
+            }
+        }
 
         public static Response Complete(byte[] body) => new([.. ChunkedClose, .. Chunk(body), .. "0\r\n\r\n"u8], false);
 
@@ -215,6 +246,41 @@ public sealed class ClickHouseStalledReadTests
                 || request.EndsWith("\r\n0\r\n\r\n", StringComparison.Ordinal) || (body == 5 && request.EndsWith("0\r\n\r\n", StringComparison.Ordinal));
         }
 
+        // A request with a gzip body (the driver's with Compression=true), with its body decompressed.
+        private static string Decompress(string request)
+        {
+            var end = request.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            var headers = request[..end];
+            if (!headers.Contains("Content-Encoding: gzip", StringComparison.OrdinalIgnoreCase))
+            {
+                return request;
+            }
+
+            var body = request[(end + 4)..];
+            if (headers.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+            {
+                var joined = new StringBuilder();
+                for (var at = 0; ;)
+                {
+                    var line = body.IndexOf("\r\n", at, StringComparison.Ordinal);
+                    var size = int.Parse(body[at..line], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+                    if (size == 0)
+                    {
+                        break;
+                    }
+
+                    joined.Append(body, line + 2, size);
+                    at = line + 2 + size + 2;
+                }
+
+                body = joined.ToString();
+            }
+
+            using var gzip = new GZipStream(new MemoryStream(Encoding.Latin1.GetBytes(body)), CompressionMode.Decompress);
+            using var text = new StreamReader(gzip, Encoding.Latin1);
+            return headers + "\r\n\r\n" + text.ReadToEnd();
+        }
+
         private async Task AnswerAsync(TcpClient client)
         {
             Exchange? exchange = null;
@@ -235,7 +301,7 @@ public sealed class ClickHouseStalledReadTests
                 }
 
                 // The query text may be URL-encoded (in the URL) or not (in the body).
-                exchange = new Exchange(Uri.UnescapeDataString(request.ToString().Replace('+', ' ')));
+                exchange = new Exchange(Uri.UnescapeDataString(Decompress(request.ToString()).Replace('+', ' ')));
                 lock (_exchanges)
                 {
                     _exchanges.Add(exchange);

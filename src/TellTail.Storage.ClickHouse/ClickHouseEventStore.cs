@@ -256,6 +256,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // leader) and the restart waits for a later pass. A change that keeps failing holds it off too, erring on keeping data.
     private async Task StartTtlMergesAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
     {
+        // The mutations count below reads a body too (CreateTableQueryAsync's bound ended when it returned).
+        ClickHouseHttp.ReadBodiesWith(cancellationToken);
         if (!HasTtl(await CreateTableQueryAsync(table, cancellationToken), TtlClause(column, age)))
         {
             return;

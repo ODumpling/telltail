@@ -17,6 +17,12 @@ namespace TellTail.Storage.ClickHouse;
 /// and the kill of its query. Here each of those reads waits for an asynchronous read that the token cancels, and the
 /// HTTP handler closes the connection when it does, so the read fails at once, on its own thread. The driver's reader
 /// (whose pooled buffer another thread mustn't release) is still disposed there, after the read has ended.
+/// <para>
+/// The cost: a blocking read whose data hasn't arrived yet now blocks its thread on a task that another pool thread
+/// completes, where the driver's own read blocked on the socket. The driver reads in 64 KiB chunks, so this is once per
+/// chunk at most, and the pool adds threads for blocked waits; many large reads at once can still add latency while it
+/// does. Disposing the response from another thread instead isn't safe while a read is draining it.
+/// </para>
 /// </remarks>
 internal static class ClickHouseHttp
 {
