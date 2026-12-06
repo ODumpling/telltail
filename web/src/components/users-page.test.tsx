@@ -63,6 +63,28 @@ describe('Settings > Users', () => {
     expect(screen.getByRole('link', { name: 'Users' })).toHaveAttribute('aria-current', 'page')
   })
 
+  it('marks directory users and offers no password reset for them while LDAP sign-in is on', async () => {
+    stubApi('Admin', {
+      'GET /api/auth/state': () =>
+        Response.json({
+          enabled: true,
+          setupRequired: false,
+          user: { userName: 'admin', role: 'Admin' },
+          ldap: { displayName: 'Acme directory' },
+        }),
+      'GET /api/users': () => Response.json([user({}), user({ id: 'u2', userName: 'dana', role: 'Viewer', ldap: true })]),
+    })
+
+    renderApp('/settings/users')
+
+    const rows = await screen.findAllByRole('row')
+    expect(within(rows[2]).getByText('LDAP')).toBeInTheDocument()
+    expect(within(rows[2]).queryByText('SSO')).not.toBeInTheDocument()
+    expect(within(rows[2]).queryByRole('button', { name: 'Reset password for dana' })).not.toBeInTheDocument()
+    expect(within(rows[2]).getByRole('button', { name: 'Disable dana' })).toBeInTheDocument()
+    expect(within(rows[1]).getByRole('button', { name: 'Reset password for admin' })).toBeInTheDocument()
+  })
+
   it('adds a user with an initial password and role', async () => {
     const actor = userEvent.setup()
     let users = [user({})]
