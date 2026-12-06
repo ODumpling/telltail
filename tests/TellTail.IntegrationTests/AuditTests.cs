@@ -62,6 +62,7 @@ public sealed class AuditTests : IAsyncDisposable
         var pluginInstanceId = 0;
         var accessTokenId = 0;
         var accessToken = "";
+        byte[] backup = [];
         var eventId = Guid.Empty;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
         const string CheckUrl = "http://localhost:9/health?token=check-url-secret";
@@ -249,6 +250,14 @@ public sealed class AuditTests : IAsyncDisposable
                 var adminId = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "admin").Id;
                 return await admin.DeleteAsync($"/api/users/{adminId}/tokens/{id}", Ct);
             }),
+            ("CreateBackup", AuditActions.BackupCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/admin/backup", new { passphrase = BackupTests.Passphrase }, Ct);
+                backup = await response.Content.ReadAsByteArrayAsync(Ct);
+                return response;
+            }),
+            // The backup just taken: the same users and stamps, so both clients stay signed in.
+            ("RestoreBackup", AuditActions.BackupRestore, () => BackupTests.RestoreAsync(admin, backup)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
 
@@ -297,7 +306,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

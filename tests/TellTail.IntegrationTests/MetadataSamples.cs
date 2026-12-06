@@ -1,0 +1,235 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data;
+using TellTail.Data.Alerts;
+using TellTail.Data.Users;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Metadata in every table of the model (shared by the metadata copy and backup tests), and a dump of it to compare.
+/// A new entity needs a row here: the tests fail on an empty table.
+/// </summary>
+internal static class MetadataSamples
+{
+    private static readonly JsonSerializerOptions DumpOptions = new() { Converters = { new UtcConverter() } };
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    /// <param name="Token">An API key (ingest) the sample created.</param>
+    /// <param name="CheckRunAt">When the sample's HTTP check last ran.</param>
+    public sealed record Sample(string Token, int DashboardId, int CheckId, DateTimeOffset CheckRunAt);
+
+    /// <summary>
+    /// Fills every metadata table through <paramref name="server"/> (whose data folder is <paramref name="dataPath"/>): an
+    /// admin and a viewer, keys, settings, outputs, a plugin instance, a check, alerts, dashboards, signals, a workspace,
+    /// a pin, query history, a token, and rows nothing in the API creates (external logins, claims, alert history, ...).
+    /// </summary>
+    public static async Task<Sample> PopulateAsync(TellTailFactory server, string dataPath)
+    {
+        string token;
+        int dashboardId;
+        int checkId;
+        DateTimeOffset checkRunAt;
+        var admin = server.CreateAuthenticatedClient();
+        server.CreateAuthenticatedClient(Role.Viewer);
+        token = await CreateApiKey(admin);
+        (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)).EnsureSuccessStatusCode();
+        (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters = new[] { new { filter = "Noise = true", mode = "drop" } } }, Ct)).EnsureSuccessStatusCode();
+        var forwardTo = new { name = "Central", kind = "clef", url = "https://central.example.com/ingest/clef", apiKey = "forward-key", filter = "@Level = 'Error'", enabled = false };
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/forwarding/outputs", forwardTo, Ct)).StatusCode);
+        // A plugin instance (the webhook plugin built with the tests, installed in the data folder) and an output using it.
+        CopyFolder(Path.Combine(AppContext.BaseDirectory, "TestPlugins", "webhook"), Path.Combine(dataPath, "plugins", "webhook"));
+        var plugin = await admin.PostAsJsonAsync(
+            "/api/plugins/instances",
+            new { name = "Hook plugin", pluginId = "webhook", enabled = false, settings = new { url = "https://example.com/hook", secret = "plugin-secret" } },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, plugin.StatusCode);
+        var pluginInstanceId = (await plugin.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        Assert.Equal(
+            HttpStatusCode.Created,
+            (await admin.PostAsJsonAsync("/api/forwarding/outputs", new { name = "Via plugin", kind = "plugin", pluginInstanceId, enabled = false }, Ct)).StatusCode);
+        // localhost is loopback, which checks can't reach here: a run (below) is blocked at once, offline, and saves its result.
+        var check = new { name = "Health", url = "http://localhost:9/health", headers = new[] { new { name = "Authorization", value = "Bearer probe" } }, properties = new { team = "ops" }, enabled = false };
+        var createdCheck = await admin.PostAsJsonAsync("/api/http-checks", check, Ct);
+        Assert.Equal(HttpStatusCode.Created, createdCheck.StatusCode);
+        checkId = (await createdCheck.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var channel = await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Hook", kind = "webhook", url = "https://example.com/hook", secret = "s3cret" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, channel.StatusCode);
+        var channelId = (await channel.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var alert = await admin.PostAsJsonAsync("/api/alerts", Alert(channelId), Ct);
+        Assert.Equal(HttpStatusCode.Created, alert.StatusCode);
+        var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        dashboardId = await CreateDashboard(admin, "Ops");
+        var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
+        var signalId = (await signal.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var narrowed = await admin.PutAsJsonAsync(
+            $"/api/alerts/{alertId}",
+            new { channelIds = new[] { channelId }, signalIds = new[] { signalId }, title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m" },
+            Ct);
+        Assert.Equal(HttpStatusCode.OK, narrowed.StatusCode);
+        var workspace = await admin.PostAsJsonAsync(
+            "/api/workspaces",
+            new
+            {
+                title = "Team",
+                shared = true,
+                signalIds = new[] { signalId },
+                dashboardIds = new[] { dashboardId },
+                queries = new[] { new { title = "Errors", kind = "events", query = "@Level = 'Error'" } },
+            },
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, workspace.StatusCode);
+        var workspaceId = (await workspace.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        (await admin.PutAsJsonAsync("/api/workspaces/default", new { workspaceId }, Ct)).EnsureSuccessStatusCode();
+        await IngestAsync(server.CreateClient(), token);
+        var eventId = (await admin.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events.Single().Id;
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "kept" }, Ct)).StatusCode);
+        (await admin.PostAsJsonAsync("/api/query-history", new { kind = "events", query = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/auth/tokens", new { name = "cli", expiresInDays = 30 }, Ct)).StatusCode);
+
+        // After the event searches above: the run stores an event too.
+        checkRunAt = await RunCheck(admin, checkId);
+
+        // Rows nothing above creates (external logins, claims, tokens, alert history), so every table has some.
+        using var scope = server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var user = await db.Users.SingleAsync(u => u.UserName == TellTailFactory.AdminUserName, Ct);
+        db.UserLogins.Add(new IdentityUserLogin<string> { LoginProvider = "oidc", ProviderKey = "sub-1", ProviderDisplayName = "SSO", UserId = user.Id });
+        db.UserClaims.Add(new IdentityUserClaim<string> { UserId = user.Id, ClaimType = "team", ClaimValue = "ops" });
+        db.UserTokens.Add(new IdentityUserToken<string> { UserId = user.Id, LoginProvider = "oidc", Name = "refresh", Value = "token" });
+        db.RoleClaims.Add(new IdentityRoleClaim<string> { RoleId = Role.Id(Role.Admin), ClaimType = "scope", ClaimValue = "all" });
+        // A group whose key has a NUL (Postgres refuses it in text): its name has it written out, its values JSON-escaped.
+        var group = TellTail.Alerts.AlertGroupKey.From([("@Service", JsonSerializer.SerializeToElement("check\0out"))]);
+        db.AlertHistory.Add(new AlertHistoryEntry
+        {
+            RuleId = alertId,
+            At = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(2)),
+            Kind = AlertHistoryKind.Fired,
+            Value = 5,
+            Delivery = AlertDelivery.Sent,
+            GroupId = group.Id,
+            GroupName = group.Name,
+        });
+        db.AlertGroups.Add(new AlertGroupState
+        {
+            RuleId = alertId,
+            Id = group.Id,
+            Name = group.Name,
+            Values = group.Values,
+            Shortened = ["@Service"],
+            Status = AlertStatus.Firing,
+            LastValue = 5,
+            LastSeenAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(2)),
+            FiringSince = new DateTimeOffset(2026, 12, 1, 11, 59, 0, TimeSpan.FromHours(2)),
+            FiringNotified = true,
+            Muted = true,
+            Channels = [new AlertGroupChannel { ChannelId = channelId, Revision = 7, FiringNotified = true, LastNotifiedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero) }],
+        });
+        db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
+        await db.SaveChangesAsync(Ct);
+        return new Sample(token, dashboardId, checkId, checkRunAt);
+    }
+
+    /// <summary>Every table in the model (owned types inside their owner) as sorted JSON rows, times in UTC to the microsecond.</summary>
+    public static async Task<Dictionary<string, List<string>>> DumpAsync(MetadataDbContext db)
+    {
+        await using (db)
+        {
+            var dump = new Dictionary<string, List<string>>();
+            var load = typeof(MetadataSamples).GetMethod(nameof(RowsAsync), BindingFlags.NonPublic | BindingFlags.Static)!;
+            foreach (var type in db.GetService<IDesignTimeModel>().Model.GetEntityTypes().Where(t => t.BaseType is null && !t.IsOwned()))
+            {
+                dump[type.GetTableName()!] = await (Task<List<string>>)load.MakeGenericMethod(type.ClrType).Invoke(null, [db, type])!;
+            }
+
+            return dump;
+        }
+    }
+
+    private static async Task<List<string>> RowsAsync<T>(DbContext db, IEntityType type)
+        where T : class
+    {
+        var rows = await (type.HasSharedClrType ? db.Set<T>(type.Name) : db.Set<T>()).AsNoTracking().ToListAsync(Ct);
+        return [.. rows.Select(r => JsonSerializer.Serialize(r, DumpOptions)).Order(StringComparer.Ordinal)];
+    }
+
+    public static void CopyFolder(string from, string to)
+    {
+        foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+        {
+            var target = Path.Combine(to, Path.GetRelativePath(from, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(file, target, overwrite: true);
+        }
+    }
+
+    /// <summary>Runs the check now; returns when the run started (its result's <c>at</c>).</summary>
+    public static async Task<DateTimeOffset> RunCheck(HttpClient admin, int id)
+    {
+        var response = await admin.PostAsync($"/api/http-checks/{id}/run", null, Ct);
+        response.EnsureSuccessStatusCode();
+        var run = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("blocked", run.GetProperty("outcome").GetString());
+        return run.GetProperty("at").GetDateTimeOffset();
+    }
+
+    public static async Task<string> CreateApiKey(HttpClient admin)
+    {
+        var response = await admin.PostAsJsonAsync("/api/apikeys", new { title = "app" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("token").GetString()!;
+    }
+
+    public static async Task IngestAsync(HttpClient client, string token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/ingest/json") { Content = JsonContent.Create(new[] { new { message = "hello" } }) };
+        request.Headers.Authorization = new("Bearer", token);
+        var response = await client.SendAsync(request, Ct);
+        Assert.True(response.IsSuccessStatusCode, $"ingest: {response.StatusCode}");
+    }
+
+    public static async Task<int> CreateDashboard(HttpClient admin, string title)
+    {
+        var response = await admin.PostAsJsonAsync("/api/dashboards", new
+        {
+            title,
+            timeRange = "1h",
+            panels = new[] { new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 } },
+        }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+    }
+
+    public static object Alert(params int[] channelIds) => new
+    {
+        channelIds,
+        title = "Errors",
+        query = "@Level = 'Error'",
+        @operator = ">",
+        threshold = 3,
+        window = "1m",
+        interval = "10s",
+        suppressFor = "5m",
+    };
+
+    private sealed class UtcConverter : JsonConverter<DateTimeOffset>
+    {
+        public override DateTimeOffset Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+
+        // Postgres keeps microseconds.
+        public override void Write(Utf8JsonWriter writer, DateTimeOffset value, JsonSerializerOptions options) =>
+            writer.WriteStringValue(value.UtcDateTime.AddTicks(-(value.Ticks % 10)).ToString("O"));
+    }
+}
