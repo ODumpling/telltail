@@ -14,7 +14,7 @@
       "type": "select",
       "required": true,
       "default": "output",
-      "options": ["input", "output", "notifier", "crash-on-start", "crash-after", "garbage", "huge-line", "hang", "hang-start", "env", "no-read", "close-stdout", "spawn-child", "reject"]
+      "options": ["input", "output", "notifier", "crash-on-start", "crash-after", "garbage", "huge-line", "hang", "hang-start", "env", "no-read", "close-stdout", "spawn-child", "reject", "too-large"]
     },
     { "name": "count", "label": "Events to send", "type": "number", "default": 3 },
     { "name": "padBytes", "label": "Padding per input event", "type": "number", "default": 0 },

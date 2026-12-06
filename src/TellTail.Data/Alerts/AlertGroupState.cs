@@ -106,4 +106,10 @@ public sealed record AlertGroupChannel : IChannelDelivery
     public bool FiringNotified { get; set; }
 
     public DateTimeOffset? LastNotifiedAt { get; set; }
+
+    /// <summary>
+    /// While the group is OK and this channel still has a resolve due (<see cref="FiringNotified"/>): when the firing it is
+    /// for started, so the resolve sent again says so. Null otherwise.
+    /// </summary>
+    public DateTimeOffset? FiringSince { get; set; }
 }

@@ -10,9 +10,10 @@ namespace TellTail.Server;
 /// Plugin channels: a <c>notify</c> request to the channel's plugin instance (on this node) with the built-in webhook's
 /// JSON body as <c>message</c>, byte for byte. Attempts are retried like webhooks (<c>Alerts:Webhook:MaxAttempts</c>,
 /// <c>RetryDelay</c>; each bounded by <c>Plugins:RequestTimeout</c>): a plugin that isn't running, doesn't answer or
-/// errs with <c>retry</c> true (the default) is tried again. An error with <c>tooLarge</c> true refuses this notification
-/// (<see cref="DeliveryResult.Rejected"/>, not retried); any other failure, <c>retry</c> false included, is taken as the
-/// channel's (it may be the plugin's configuration, such as an expired token, which every notification would hit).
+/// errs with <c>retry</c> true (the default) is tried again, whatever its <c>tooLarge</c>. A failure whose last error has
+/// <c>tooLarge</c> true refuses this notification (<see cref="DeliveryResult.Rejected"/>: a grouped rule's other groups
+/// still try the channel); any other failure, <c>retry</c> false included, is taken as the channel's (it may be the
+/// plugin's configuration, such as an expired token, which every notification would hit).
 /// </summary>
 public sealed partial class PluginNotifier(
     PluginSupervisor plugins, IOptions<AlertOptions> options, TimeProvider time, ILogger<PluginNotifier> logger) : IAlertNotifier
@@ -40,7 +41,7 @@ public sealed partial class PluginNotifier(
             async ct =>
             {
                 (var error, var retry, tooLarge) = await plugins.NotifyAsync(instanceId, writer => Write(writer, kind, delivery, channel, body), ct);
-                return (error, retry && !tooLarge);
+                return (error, retry);
             },
             (attempt, error) => LogAttemptFailed(channel.Name, attempt, error),
             gate,

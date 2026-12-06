@@ -196,9 +196,11 @@ public sealed partial class AlertRunner(
     /// </summary>
     private static async Task SummarizeStoredAsync(MetadataDbContext db, AlertRule rule, CancellationToken cancellationToken)
     {
-        var stored = await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == rule.Id).ToListAsync(cancellationToken);
+        var stored = await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == rule.Id)
+            .Select(g => new { g.Status, g.FiringSince, g.FiringNotified })
+            .ToListAsync(cancellationToken);
         var saved = (rule.Status, rule.FiringSince, rule.FiringNotified);
-        AlertEvaluator.Summarize(rule, stored);
+        AlertEvaluator.Summarize(rule, stored.Select(g => (g.Status, g.FiringSince, g.FiringNotified)));
         if ((rule.Status, rule.FiringSince, rule.FiringNotified) != saved)
         {
             await db.SaveChangesAsync(cancellationToken);

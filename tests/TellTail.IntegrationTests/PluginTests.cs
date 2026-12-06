@@ -284,6 +284,46 @@ public sealed class PluginTests
     }
 
     [Fact]
+    public async Task A_notifier_error_saying_too_large_is_retried_as_its_retry_says_and_refuses_only_that_notification()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        await using var factory = Factory(plugins);
+        var admin = factory.CreateAuthenticatedClient();
+
+        // Both say the notification is too large, leaving retry true: one twice (then delivers), one every time.
+        var twice = await CreateAsync(admin, new { name = "Twice", pluginId = TestPlugin, settings = new { mode = "too-large", failTimes = 2, recordPath = plugins.File("twice.jsonl") } });
+        var always = await CreateAsync(admin, new { name = "Always", pluginId = TestPlugin, settings = new { mode = "too-large", failTimes = 100, recordPath = plugins.File("always.jsonl") } });
+        await WaitForStateAsync(admin, twice.Id, "running");
+        await WaitForStateAsync(admin, always.Id, "running");
+        NotificationChannel first, second;
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var channels = scope.ServiceProvider.GetRequiredService<NotificationChannelService>();
+            first = (await channels.CreateAsync(new NotificationChannelInput("Twice", "plugin", null, null, null, twice.Id), Ct)).Channel!;
+            second = (await channels.CreateAsync(new NotificationChannelInput("Always", "plugin", null, null, null, always.Id), Ct)).Channel!;
+        }
+
+        var rule = new AlertRule
+        {
+            Id = 7,
+            Title = "Errors",
+            Query = "select count(*) where @Level = 'Error'",
+            Operator = AlertOperator.GreaterThan,
+            Threshold = 3,
+            Window = TimeSpan.FromMinutes(5),
+        };
+        var at = new DateTimeOffset(2026, 12, 6, 12, 0, 0, TimeSpan.Zero);
+        var results = (await factory.Services.GetRequiredService<AlertNotifications>()
+            .SendAsync(new AlertNotification(AlertNotificationKind.Firing, rule, 4, at, at), [first, second], Ct)).ToDictionary(r => r.Channel.Name, r => r.Result);
+
+        // Retried (Alerts:Webhook:MaxAttempts, 3): delivered at the third attempt, or refused after it (Rejected: this
+        // notification, not the channel).
+        Assert.True(results["Twice"].Delivered, results["Twice"].Error);
+        Assert.Equal(3, results["Twice"].Attempts);
+        Assert.Equal((false, 3, true), (results["Always"].Delivered, results["Always"].Attempts, results["Always"].Rejected));
+    }
+
+    [Fact]
     public async Task Crashing_plugins_restart_with_backoff_then_fail_while_the_server_keeps_serving()
     {
         using var plugins = PluginsFolder.Create("testplugin");
@@ -420,6 +460,18 @@ public sealed class PluginTests
         {
             Assert.Equal(a.Headers[WebhookNotifier.SignatureHeader], b.Headers[WebhookNotifier.SignatureHeader]);
         }
+
+        // A notification the receiver refuses (400, 413, 422) is refused as the built-in channel takes it: not retried,
+        // and Rejected (that notification, not the channel).
+        foreach (var status in new[] { HttpStatusCode.BadRequest, HttpStatusCode.RequestEntityTooLarge, HttpStatusCode.UnprocessableEntity })
+        {
+            receiver.OnDelivery = _ => Task.FromResult<HttpStatusCode?>(status);
+            var refused = await factory.Services.GetRequiredService<AlertNotifications>()
+                .SendAsync(new AlertNotification(AlertNotificationKind.Firing, rule, 4, at, at), [builtIn, plugin], Ct);
+            Assert.All(refused, r => Assert.Equal((false, 1, true), (r.Result.Delivered, r.Result.Attempts, r.Result.Rejected)));
+        }
+
+        receiver.OnDelivery = null;
 
         // As an output: newline-delimited CLEF, signed the same way.
         (await admin.PostAsJsonAsync("/api/forwarding/outputs", new { name = "Hooked", kind = "plugin", pluginInstanceId = instance.Id }, Ct)).EnsureSuccessStatusCode();

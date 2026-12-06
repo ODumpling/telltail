@@ -767,17 +767,93 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.Equal(20, history.Count(h => h.GetProperty("kind").GetString() == "resolved" && h.GetProperty("delivery").GetString() == "failed"));
         Assert.Equal(18, history.Count(h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true));
 
-        // Each resolve stays due (the groups are kept, OK), and goes out once the channel answers; then they go.
+        // Each resolve stays due (the groups are kept, OK). Still hanging on the next evaluation, they are sent again the
+        // same way, and only the two tried are recorded: the 18 skipped add nothing.
         var groups = await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/groups", Ct);
         Assert.Equal(20, groups.EnumerateArray().Count(g => g.GetProperty("status").GetString() == "ok"));
+        await runner.EvaluateAsync(id, T0.AddSeconds(5), Ct);
+        Assert.Equal(2 * (3 + 1), _receiver.Deliveries.Count);
+        var again = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray().ToList();
+        Assert.Equal(history.Count + 2, again.Count);
+        Assert.Equal(18, again.Count(h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true));
+
+        // They go out once the channel answers, saying when the firing started; then the groups go.
         hanging = false;
         await runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
-        Assert.Equal(4 + 20, _receiver.Deliveries.Count);
-        Assert.All(_receiver.Deliveries.Skip(4), d => Assert.Equal("resolved", d.Json.GetProperty("status").GetString()));
-        Assert.Equal(20, _receiver.Deliveries.Skip(4).Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Distinct().Count());
+        Assert.Equal(8 + 20, _receiver.Deliveries.Count);
+        Assert.All(_receiver.Deliveries.Skip(8), d => Assert.Equal("resolved", d.Json.GetProperty("status").GetString()));
+        Assert.All(_receiver.Deliveries.Skip(8), d => Assert.Equal(T0.AddMinutes(-5), d.Json.GetProperty("firingSince").GetDateTimeOffset()));
+        Assert.Equal(20, _receiver.Deliveries.Skip(8).Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Distinct().Count());
         Assert.Empty((await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/groups", Ct)).EnumerateArray());
         await runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
-        Assert.Equal(24, _receiver.Deliveries.Count);
+        Assert.Equal(28, _receiver.Deliveries.Count);
+    }
+
+    [Fact]
+    public async Task A_channel_still_due_a_resolve_and_within_its_suppression_when_the_group_fires_again_gets_the_next_resolve()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(suppressFor: "15m", channels: [_hook, down]));
+        string[] DownGot() => [.. _receiver.Deliveries.Where(d => d.Path == "/down").Select(d => d.Json.GetProperty("status").GetString()!)];
+
+        // Fires to both, then resolves while Down fails (3 attempts): its resolve stays due.
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(5), Ct);
+        Assert.Equal(["firing", "resolved", "resolved", "resolved"], DownGot());
+
+        // Fires again within both channels' suppression: nothing is sent (Down still shows the first firing). Once it
+        // clears, Down gets the resolve, rather than showing the first firing for good.
+        failing = false;
+        await Errors("api", 4, T0.AddMinutes(10).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(10), Ct);
+        Assert.Equal(["firing", "resolved", "resolved", "resolved"], DownGot());
+        Assert.Equal(("fired", "suppressed"), (await History(id)).Select(h => (h.Kind, h.Delivery)).First());
+        await Runner.EvaluateAsync(id, T0.AddMinutes(20), Ct);
+        Assert.Equal(["firing", "resolved", "resolved", "resolved", "resolved"], DownGot());
+        Assert.Equal(("resolved", "sent"), (await History(id)).Select(h => (h.Kind, h.Delivery)).First());
+        Assert.Equal(["firing @Service = api", "resolved @Service = api"], [.. _receiver.Deliveries.Where(d => d.Path == "/hook").Select(d => $"{d.Json.GetProperty("status").GetString()} {d.Json.GetProperty("group").GetProperty("name").GetString()}")]);
+    }
+
+    [Fact]
+    public async Task Resolves_sent_again_are_recorded_only_when_tried_and_given_up_and_recorded_on_a_mute()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [down]));
+        foreach (var service in new[] { "a", "b", "c" })
+        {
+            await Errors(service, 1, T0.AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Equal(3, _receiver.Deliveries.Count);
+
+        // All three resolve while Down fails: a's resolve is tried 3 times, b's once, c's skipped; each resolve is
+        // recorded. Sent again on each evaluation the same way, only the two tried are recorded.
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+        Assert.Equal((3 + 4, 3 + 3), (_receiver.Deliveries.Count, (await History(id)).Count));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(3), Ct);
+        Assert.Equal((3 + 3 * 4, 6 + 2 * 2), (_receiver.Deliveries.Count, (await History(id)).Count));
+
+        // Muting a gives its resolve up, recorded so; the others' go out once Down answers, saying when the firing started.
+        var a = (await Groups(id))["@Service = a"].GetProperty("id").GetString();
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}/groups/{a}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+        failing = false;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(4), Ct);
+        var resent = _receiver.Deliveries.Skip(15).ToList();
+        Assert.Equal(["@Service = b", "@Service = c"], resent.Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()));
+        Assert.All(resent, d => Assert.Equal(("resolved", T0), (d.Json.GetProperty("status").GetString(), d.Json.GetProperty("firingSince").GetDateTimeOffset())));
+        var muted = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history?group={a}", Ct)).EnumerateArray().First();
+        Assert.Equal(("resolved", "muted", $"{AlertEvaluator.MutedResolveDetail} Down."), (muted.GetProperty("kind").GetString(), muted.GetProperty("delivery").GetString(), muted.GetProperty("detail").GetString()));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(5), Ct);
+        Assert.Equal(17, _receiver.Deliveries.Count);
     }
 
     [Fact]
