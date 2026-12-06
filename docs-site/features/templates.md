@@ -1,0 +1,217 @@
+# Config as code
+
+Signals, dashboards, notification channels and alert rules can be exported as JSON **templates** and imported into
+another server (or the same one): keep them in git, review changes as diffs, set up a new environment from them, or
+apply them when a server starts.
+
+Templates are made to be read and edited by people:
+
+- **No secrets.** Tokens, signing secrets and URLs that hold a key are never exported, and a template can't hold them
+  ([below](#secrets)).
+- **Names, not ids.** Objects are matched by name, and refer to each other by name: an alert rule lists its channels
+  and signals by name, so templates work on any server.
+- **Stable.** Objects are sorted by name and properties come in a fixed order, so exporting the same objects again
+  gives the same text.
+
+Templates are for Editors and Admins: **Settings › Templates**, the [API](/reference/api#templates) and the
+[command-line client](/guide/cli#templates) export and import them. They don't replace backups: users, API keys,
+settings and secrets aren't in them.
+
+## Format
+
+A template file is a JSON document with a `kind` and a `version` (now `1`). A **bundle** holds any number of objects of
+each kind:
+
+```json
+{
+  "kind": "Bundle",
+  "version": 1,
+  "signals": [
+    { "title": "Checkout errors", "filter": "Service = 'checkout' and @Level = 'Error'", "group": "Checkout" }
+  ],
+  "dashboards": [
+    {
+      "title": "Checkout",
+      "timeRange": "24h",
+      "refreshInterval": "1m",
+      "panels": [
+        { "title": "Errors by route", "query": "select count(*) where @Level = 'Error' group by `http.route`", "visualization": "table", "width": 6, "height": 2 }
+      ]
+    }
+  ],
+  "channels": [
+    { "name": "On-call", "kind": "pagerduty", "severity": "critical", "secrets": ["token"] },
+    { "name": "Ops mail", "kind": "email", "recipients": "ops@example.com" }
+  ],
+  "alerts": [
+    {
+      "title": "Checkout error spike",
+      "query": "select count(*)",
+      "operator": ">",
+      "threshold": 10,
+      "window": "5m",
+      "interval": "1m",
+      "suppressFor": "15m",
+      "muted": false,
+      "signals": ["Checkout errors"],
+      "channels": ["On-call", "Ops mail"]
+    }
+  ]
+}
+```
+
+A **single-object** document holds one object in `spec`, with `kind` `Signal`, `Dashboard`, `Channel` or `AlertRule`:
+
+```json
+{
+  "kind": "Signal",
+  "version": 1,
+  "spec": { "title": "Checkout errors", "filter": "Service = 'checkout' and @Level = 'Error'", "group": "Checkout" }
+}
+```
+
+The fields are those of the API (see the [API reference](/reference/api)), without ids, timestamps or state:
+
+| Kind | Fields |
+| --- | --- |
+| Signal | `title`, `filter`, `group` |
+| Dashboard | `title`, `timeRange`, `refreshInterval`, `panels` (`title`, `query`, `visualization`, `width`, `height`, in order) |
+| Channel | `name`, `kind`, `url`, `recipients`, `plugin` (the plugin instance's name), `severity`, `project`, `issueType`, `labels`, `username`, `titleTemplate`, `bodyTemplate`, `secrets` |
+| AlertRule | `title`, `query`, `operator`, `threshold`, `window`, `interval`, `suppressFor`, `muted`, `signals` and `channels` (by name) |
+
+Fields that are empty are left out of exports; left out of a template, they are empty (`muted`: `false`).
+
+The JSON schema is published at [`/schemas/templates-v1.json`](/schemas/templates-v1.json): add
+`"$schema": "https://odumpling.github.io/telltail/schemas/templates-v1.json"` to a document (it is otherwise ignored)
+for completion and checking in your editor. The server checks every document against the same rules: an unknown
+property, a missing one, a value of the wrong type or a `kind` or `version` it doesn't know refuses the whole import,
+naming the document and the path (`[0] $.signals[2].filter`). JSON comments and trailing commas are allowed.
+
+### Directory layout
+
+`telltail templates export --dir` writes one single-object file per object, for git:
+
+```text
+templates/
+  signals/checkout-errors.json
+  dashboards/checkout.json
+  channels/on-call.json
+  channels/ops-mail.json
+  alerts/checkout-error-spike.json
+```
+
+File names come from the names (lower case, letters and digits, `-` between words; `-2` and so on when two names give
+the same file name). They don't matter to imports: every `*.json` under a directory is read (in order of the path,
+skipping files and folders whose name starts with `.`), and each file may be a bundle, a single object, or a JSON array
+of documents.
+
+## Importing
+
+An import takes any number of documents and, for each object:
+
+- **creates** it when no object of that kind has its name,
+- **updates** it when one does and it differs (renamed only in case: it takes the template's case),
+- leaves it **unchanged** when it is the same.
+
+Names are matched ignoring case. Two objects of a kind with the same name in the templates are an error; so is a name
+that matches more than one object on the server (rename one, then import again). An alert rule's `signals` and
+`channels` are looked up the same way, among the server's objects and those created by the same import. An import
+never deletes anything: an object removed from the templates stays on the server until you delete it.
+
+Imports are **all or nothing**: everything is checked and saved in one transaction, and if any object is invalid (a
+query that doesn't parse, a channel that doesn't exist, a value out of range), nothing is saved and each object's errors
+are listed by field. Imports are one at a time, also across the nodes of a scaled deployment.
+
+Each object is saved as the API would save it, with the same checks, and recorded in the audit log as the usual
+create or update (`Imported from a template; changed filter, group`); the import itself is one `template.import` entry
+with the counts.
+
+### Dry run
+
+A dry run works out and checks the whole import, then saves nothing. Its plan lists every object with what the import
+would do (create, update, unchanged, skip or the errors) and, for an update, each changed field with its value before
+and after (`panels[1].query`, `channels`). **Settings › Templates** always shows the dry run first: choose the files,
+**Preview changes**, then **Apply**. On the command line, `--dry-run`; in the API, `dryRun=true`.
+
+### Create only
+
+With **Only create what is missing** (`--create-only`, `createOnly=true`, `Templates:CreateOnly`), objects that exist
+are skipped, so changes made on the server stay: the templates seed a server once.
+
+### Who sees what
+
+Signals and dashboards belong to the server, not to a user: everyone sees them, and Editors change them, whoever
+created them. An import doesn't change that; it doesn't add them to any [workspace](/features/workspaces), which aren't
+part of templates (nor are HTTP checks, saved queries, pinned events or settings). Notification channels and alert
+rules are seen by everyone too, but only Editors see a channel's URL and settings, which is why exporting needs the
+Editor role.
+
+## Secrets
+
+Templates never carry secrets, and an import never asks for them:
+
+| Kind | Secret |
+| --- | --- |
+| Webhook | The signing secret; the URL too when it holds credentials (a user name or password, a query string or a fragment) |
+| Slack, Teams | The URL (it is the key) |
+| PagerDuty, Opsgenie, GitHub, Jira | The token (routing key, API key, token) |
+
+A channel's `secrets` field lists the ones it had where it was exported (`["token"]`), never their values; a template
+that tries to set one (`"token": "..."`) is refused.
+
+When an import **updates** a channel, it keeps the channel's secrets. The token is kept only while the channel keeps
+its kind and sends it to the same address: a template that changes the URL, the Opsgenie region or the Jira site drops
+it, as an edit in the UI would.
+
+A channel **created** by an import (or one whose token was dropped) has no secret yet. It is saved anyway, so the
+alert rules that use it can be imported too, but it doesn't deliver: its notifications are recorded as failed with
+`Not sent: the channel has no token yet.` until an Editor enters the secret under **Alerts › Channels**, where it is
+marked **Needs token** (or **Needs URL**), and `needsSecret` says so in the API. The import's result lists these as
+warnings. A webhook exported with a signing secret is created without one: it delivers, unsigned, and the import warns
+about it.
+
+## Startup apply
+
+A server can import a directory of templates when it starts, so a new environment comes up with its signals,
+dashboards and alerts, and changes reviewed in git are applied by a restart or a deploy:
+
+```json
+{
+  "Templates": {
+    "Directory": "/etc/telltail/templates",
+    "ApplyOnStartup": true
+  }
+}
+```
+
+The directory (relative to the content root unless absolute) is read as the CLI reads one (every `*.json` under it)
+and imported before the server takes requests,
+as the system (audit actor `templates`). It is an ordinary import: objects are created or updated by name, nothing is
+deleted, and secrets entered on the server stay. Applied again with nothing changed, it changes nothing, so every node
+of a scaled deployment can apply it (imports run one at a time) and a restart is harmless. With
+`Templates:CreateOnly`, objects that exist are left alone, so edits made in the UI survive restarts.
+
+The outcome is logged (`Templates applied from /etc/telltail/templates: Created 2, updated 1, unchanged 9, skipped 0`, with a warning
+for each channel that still needs its secret), and recorded in the audit log when it changed something or failed.
+If the templates are invalid, nothing is applied; the errors are logged and audited and the server starts anyway, or,
+with `Templates:Strict=true`, doesn't start. See [Configuration](/reference/configuration#templates) for the settings.
+
+With the Helm chart, put the template files in a ConfigMap and set `templates.configMap` (see
+[Scaling](/operations/scaling)): it is mounted at `/etc/telltail/templates` and applied by every pod as it starts. A
+ConfigMap's keys are file names without folders: build it from the folders (`--from-file=templates/signals/
+--from-file=templates/alerts/` and so on; names are unique across folders unless two kinds share one) or from one
+bundle. Hidden files and folders (names starting with `.`, such as `.git` and the copies a mounted ConfigMap keeps) are
+skipped.
+
+## Command line
+
+```sh
+telltail templates export > templates.json                 # a bundle
+telltail templates export --kind signals --kind dashboards -f templates.json
+telltail templates export --dir templates                  # one file per object
+telltail templates import templates --dry-run              # the plan, saving nothing
+telltail templates import templates                        # apply
+telltail templates import templates.json other.json --create-only
+```
+
+See the [command-line client](/guide/cli#templates).

@@ -107,6 +107,8 @@ Channels are set up once and shared by rules. A channel in use can't be deleted.
 
 Viewers see channel names and kinds only; URLs, secrets, recipients and the other settings are visible to Editors and Admins. The token of the paging and issue kinds is write-only: no one sees it once saved (the API says only whether one is set), and leaving it empty when editing keeps it, as long as the channel's kind and the address it sends to (its URL, Opsgenie region or Jira site; an empty URL and the service's own address are the same) stay the same: changing where the token goes asks for it again, so a saved token can't be sent to another server. An API URL of these kinds must be `https://`, or `http://` only to `localhost` or a loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or unique local (`fc00::/7`) IP address, since the token goes with every request. Instead of delivery errors they see "Delivery failed." when every channel failed and "Delivery failed for some channels." when only some did.
 
+A channel [imported from a template](/features/templates#secrets) arrives without its secrets. One that can't deliver without them (a Slack or Teams URL, a webhook URL that held credentials, a token) is marked **Needs URL** or **Needs token** in the list, and its notifications fail with `Not sent: the channel has no … yet.` until an Editor edits it and enters the secret.
+
 Teams cards are markdown: formatting characters in rule titles and queries (`*`, `_`, `[`, and so on) are escaped so they show as typed.
 
 ### Webhook payload
