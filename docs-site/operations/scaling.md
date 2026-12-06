@@ -32,6 +32,7 @@ Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Passwor
 - Connect to PostgreSQL directly, not through a transaction-pooling proxy.
 - `Cluster:NodeName` names the node in logs (default: the machine name).
 - ClickHouse 24.3 or later. The database is created if it doesn't exist, and its schema is created on startup.
+- [Syslog](/ingest/syslog) listeners run on every node (syslog is pushed): balance their UDP and TCP ports across the nodes like the HTTP port, without stickiness.
 
 ## Docker Compose
 
@@ -72,6 +73,7 @@ helm install telltail oci://ghcr.io/odumpling/charts/telltail --version <version
 - OTLP gRPC is on the Service's port 4317; use `service.type: LoadBalancer` to expose it, or `otlpGrpcIngress.enabled=true` for an Ingress on its own host (`otlpGrpcIngress.hosts`). Most controllers take gRPC only over TLS, so set `otlpGrpcIngress.tls`. The Ingress goes to its own Service, `<release>-otlp-grpc`, whose port is marked `h2c`: ingress-nginx gets its `backend-protocol: GRPC` annotation, Traefik the Service's `service.serversscheme: h2c` annotation, and `otlpGrpcIngress.serviceAnnotations` takes others.
 - Both Ingresses get ingress-nginx's `proxy-body-size: 30m` (its default, 1 MB, refuses larger ingest batches; TellTail takes up to about 30 MB) unless their `annotations` set it.
 - Scaled mode: `autoscaling.enabled=true` adds a HorizontalPodAutoscaler (`autoscaling.minReplicas`, `maxReplicas`, `targetCPUUtilizationPercentage`, `targetMemoryUtilizationPercentage`) that sets the pod count instead of `replicaCount` (the Deployment then has no `replicas`, so the first upgrade that turns it on briefly scales to 1 pod until the autoscaler acts: set `minReplicas` and upgrade when a dip is fine); it needs `resources.requests` and the cluster's metrics server. A PodDisruptionBudget lets node drains take down at most `podDisruptionBudget.maxUnavailable` pods (default 1) at a time; `podDisruptionBudget.enabled=false` drops it.
+- `syslog.listeners` turns on [syslog](/ingest/syslog#scaled-deployments) listeners (`protocol`, `port`, optional `servicePort`, `format`, `timeZone`, `minimumLevel`, `properties`, `maxMessageSize`, `maxConnections`, `idleTimeout`, `firstMessageTimeout`, and for TLS `tlsSecret`, a `kubernetes.io/tls` Secret). Their ports go on their own Service, `<release>-syslog` (`syslog.service.type`, `annotations`, `externalTrafficPolicy`, `loadBalancerSourceRanges`), so they can be exposed apart from the UI. Pods run unprivileged: use container ports above 1023 and map `servicePort: 514`.
 - Other configuration goes in `env`. Every value is listed in the chart's `values.yaml`.
 - `helm status telltail` shows how to open it and create the admin.
 

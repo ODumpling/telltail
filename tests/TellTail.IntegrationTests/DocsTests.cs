@@ -122,7 +122,16 @@ public sealed partial class DocsTests : IAsyncDisposable
             var t = property.PropertyType;
             if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Dictionary<,>))
             {
-                yield return ($"{key}:<{(property.Name.EndsWith('s') ? property.Name[..^1] : property.Name)}>", null);
+                yield return ($"{key}:<{Singular(property.Name)}>", null);
+            }
+            else if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>) && t.GetGenericArguments()[0] is { IsClass: true } item
+                && item != typeof(string))
+            {
+                // A list of options objects (Ingest:Syslog:Listeners:<n>:Port): each item's settings, with an item's defaults.
+                foreach (var nested in Settings($"{key}:<n>", item, Activator.CreateInstance(item)))
+                {
+                    yield return nested;
+                }
             }
             else if (t.IsClass && t != typeof(string) && !typeof(IEnumerable).IsAssignableFrom(t))
             {
@@ -137,6 +146,10 @@ public sealed partial class DocsTests : IAsyncDisposable
             }
         }
     }
+
+    // Roles → Role, Properties → Property.
+    private static string Singular(string name) =>
+        name.EndsWith("ies", StringComparison.Ordinal) ? name[..^3] + "y" : name.EndsWith('s') ? name[..^1] : name;
 
     private static string? Format(object? value) => value switch
     {

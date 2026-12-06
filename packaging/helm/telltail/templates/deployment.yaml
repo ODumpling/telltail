@@ -55,6 +55,11 @@ spec:
               containerPort: 8080
             - name: otlp-grpc
               containerPort: 4317
+            {{- range $i, $listener := .Values.syslog.listeners }}
+            - name: syslog-{{ $i }}
+              containerPort: {{ $listener.port | int }}
+              protocol: {{ if eq $listener.protocol "udp" }}UDP{{ else }}TCP{{ end }}
+            {{- end }}
           env:
             # Unprivileged port: no NET_BIND_SERVICE needed.
             - name: ASPNETCORE_HTTP_PORTS
@@ -103,6 +108,51 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: redis-connection-string } }
             {{- end }}
             {{- end }}
+            {{- range $i, $listener := .Values.syslog.listeners }}
+            {{- $key := printf "Ingest__Syslog__Listeners__%d__" $i }}
+            - name: {{ $key }}Protocol
+              value: {{ $listener.protocol | quote }}
+            - name: {{ $key }}Port
+              value: {{ $listener.port | int | quote }}
+            {{- with $listener.format }}
+            - name: {{ $key }}Format
+              value: {{ . | toString | quote }}
+            {{- end }}
+            {{- with $listener.timeZone }}
+            - name: {{ $key }}TimeZone
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $listener.minimumLevel }}
+            - name: {{ $key }}MinimumLevel
+              value: {{ . | quote }}
+            {{- end }}
+            {{- range $name, $value := $listener.properties }}
+            - name: {{ $key }}Properties__{{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- with $listener.maxMessageSize }}
+            - name: {{ $key }}MaxMessageSize
+              value: {{ . | int | quote }}
+            {{- end }}
+            {{- with $listener.maxConnections }}
+            - name: {{ $key }}MaxConnections
+              value: {{ . | int | quote }}
+            {{- end }}
+            {{- with $listener.idleTimeout }}
+            - name: {{ $key }}IdleTimeout
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $listener.firstMessageTimeout }}
+            - name: {{ $key }}FirstMessageTimeout
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if eq $listener.protocol "tls" }}
+            - name: {{ $key }}Certificate__Path
+              value: /etc/telltail/syslog/{{ $i }}/tls.crt
+            - name: {{ $key }}Certificate__KeyPath
+              value: /etc/telltail/syslog/{{ $i }}/tls.key
+            {{- end }}
+            {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -130,6 +180,13 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            {{- range $i, $listener := .Values.syslog.listeners }}
+            {{- if eq $listener.protocol "tls" }}
+            - name: syslog-tls-{{ $i }}
+              mountPath: /etc/telltail/syslog/{{ $i }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         - name: data
           {{- if $scaled }}
@@ -140,6 +197,13 @@ spec:
           {{- end }}
         - name: tmp
           emptyDir: {}
+        {{- range $i, $listener := .Values.syslog.listeners }}
+        {{- if eq $listener.protocol "tls" }}
+        - name: syslog-tls-{{ $i }}
+          secret:
+            secretName: {{ $listener.tlsSecret }}
+        {{- end }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
