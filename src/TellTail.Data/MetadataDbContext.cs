@@ -12,6 +12,7 @@ using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
+using TellTail.Data.Forwarding;
 using TellTail.Data.IngestFilters;
 using TellTail.Data.Pins;
 using TellTail.Data.QueryHistory;
@@ -37,6 +38,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<RedactionSettings> RedactionSettings => Set<RedactionSettings>();
 
     public DbSet<IngestFilterSettings> IngestFilterSettings => Set<IngestFilterSettings>();
+
+    public DbSet<ForwardingOutput> ForwardingOutputs => Set<ForwardingOutput>();
 
     public DbSet<AlertRule> AlertRules => Set<AlertRule>();
 
@@ -84,6 +87,15 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         filters.Property(f => f.Id).ValueGeneratedNever();
         filters.Property(f => f.Filters).HasConversion(FiltersConverter, FiltersComparer);
         filters.HasData(new IngestFilterSettings());
+
+        var output = modelBuilder.Entity<ForwardingOutput>();
+        output.Property(o => o.Name).HasMaxLength(ForwardingOutput.MaxNameLength);
+        output.HasIndex(o => o.Name).IsUnique();
+        output.Property(o => o.Kind).HasConversion<string>().HasMaxLength(16);
+        output.Property(o => o.Url).HasMaxLength(ForwardingOutput.MaxUrlLength);
+        output.Property(o => o.ApiKey).HasMaxLength(ForwardingOutput.MaxApiKeyLength);
+        output.Property(o => o.ApiKeyHeader).HasMaxLength(ForwardingOutput.MaxHeaderLength);
+        output.Property(o => o.Filter).HasMaxLength(ForwardingOutput.MaxFilterLength);
 
         modelBuilder.Entity<IdentityRole>().HasData(Role.All.Select(role => new IdentityRole(role)
         {

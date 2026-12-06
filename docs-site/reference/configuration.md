@@ -91,6 +91,20 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:Gelf:MaxBufferedBytes` | `67108864` | Like `Ingest:Syslog:MaxBufferedBytes`, for the GELF listeners (a budget of their own). At least the most one message of each listener's `MaxMessageSize` can take once parsed (about 1.8 MB for 128 KiB, 13.7 MB for 1 MiB) |
 | `Ingest:Gelf:HttpMaxMessageSize` | `1048576` | `POST /ingest/gelf`: the largest message (decompressed) in bytes; a larger one gets `413` (1024 to 8388608) |
 
+## Forwarding
+
+[Event forwarding](/operations/forwarding) to the outputs set up under **Settings › Forwarding**. Each node forwards the events it stored itself, from its own queues under `<Storage:DataPath>/forwarding`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Forwarding:Enabled` | `true` | This node forwards events to the outputs. `false` keeps the outputs (and their queues) but forwards nothing from this node |
+| `Forwarding:MaxQueueBytes` | `268435456` | Most disk space each output's queue takes on this node (bytes, at least `1048576`: 1 MiB), possibly over by about one segment file (an eighth of it, at most 16 MiB) plus one write. Beyond it the oldest queued events are dropped and counted; ingest never waits |
+| `Forwarding:MaxBatchEvents` | `1000` | Most events in one request to an output |
+| `Forwarding:MaxBatchBytes` | `4194304` | Most event bytes (as queued) in one request; a larger single event is sent alone |
+| `Forwarding:RequestTimeout` | `00:00:30` | A request that takes longer is abandoned and retried |
+| `Forwarding:RetryDelay` | `00:00:01` | Wait before the first retry of a failed request (more than zero); it doubles per failure, with jitter, up to `MaxRetryDelay` |
+| `Forwarding:MaxRetryDelay` | `00:05:00` | Longest wait between retries, also when the receiver's `Retry-After` asks for longer |
+
 ## Query
 
 | Key | Default | Meaning |

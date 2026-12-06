@@ -95,7 +95,7 @@ public static class IngestFilterEndpoints
             {
                 errors[$"filters[{i}]"] = ["Mode must be drop or keep."];
             }
-            else if (Check(text) is { } error)
+            else if (IngestFilters.Check(text) is { } error)
             {
                 errors[$"filters[{i}]"] = [error];
             }
@@ -110,24 +110,6 @@ public static class IngestFilterEndpoints
         }
 
         return errors.Count > 0 ? errors : null;
-    }
-
-    /// <summary>Why the text can't be an ingest filter (it must parse, and be testable in memory), or null.</summary>
-    private static string? Check(string text)
-    {
-        try
-        {
-            _ = EventPredicate.Compile(IngestFilters.Parse(text));
-            return null;
-        }
-        catch (TqlException ex)
-        {
-            return ex.Message;
-        }
-        catch (Exception ex) when (IngestFilters.IsInvalid(ex))
-        {
-            return "This filter can't be tested as events arrive.";
-        }
     }
 
     // Counts only: filters hold values (user ids, paths) that don't belong in the audit log.

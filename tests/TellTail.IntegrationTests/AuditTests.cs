@@ -52,8 +52,10 @@ public sealed class AuditTests : IAsyncDisposable
         var signalId = 0;
         var workspaceId = 0;
         var channelId = 0;
+        var outputId = 0;
         var eventId = Guid.Empty;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
+        const string ForwardUrl = "http://127.0.0.1:9/ingest/clef?token=forward-url-secret";
         const string NewPassword = "the reset password value";
 
         // Endpoint name → a request that should succeed, and the action it must record. Runs in this order.
@@ -158,6 +160,19 @@ public sealed class AuditTests : IAsyncDisposable
                 return await admin.DeleteAsync("/api/query-history?kind=events", Ct);
             }),
             ("DeleteAlertChannel", AuditActions.ChannelDelete, () => admin.DeleteAsync($"/api/alerts/channels/{channelId}", Ct)),
+            ("CreateForwardingOutput", AuditActions.ForwardingCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync(
+                    "/api/forwarding/outputs",
+                    new { name = "DR copy", kind = "clef", url = ForwardUrl, apiKey = "forward-api-key-secret", filter = "UserId = 'secret-ish forward filter'", enabled = false },
+                    Ct);
+                outputId = (await response.Content.ReadFromJsonAsync<ForwardingEndpoints.OutputDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateForwardingOutput", AuditActions.ForwardingUpdate, () => admin.PutAsJsonAsync(
+                $"/api/forwarding/outputs/{outputId}", new { name = "DR copy", kind = "otlp", url = ForwardUrl, apiKey = "forward-api-key-secret-2", enabled = true }, Ct)),
+            ("TestForwardingOutput", AuditActions.ForwardingTest, () => admin.PostAsync($"/api/forwarding/outputs/{outputId}/test", null, Ct)),
+            ("DeleteForwardingOutput", AuditActions.ForwardingDelete, () => admin.DeleteAsync($"/api/forwarding/outputs/{outputId}", Ct)),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
 
@@ -190,13 +205,16 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.EventPin, TargetType: AuditTargets.Event, Details: null } && e.TargetName!.StartsWith("Information event at ", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.QueryHistoryClear, TargetType: AuditTargets.User, Details: "1 query (events)" } && e.TargetId == adminUser.Id);
         Assert.Contains(entries, e => e is { Action: AuditActions.ChannelUpdate, Details: "Changed URL, secret" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingCreate, TargetType: AuditTargets.ForwardingOutput, TargetName: "DR copy", Details: "Kind: clef, filtered, API key set, disabled" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingUpdate, Details: "Changed kind, API key, filter; Enabled" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingTest, Outcome: AuditOutcome.Failure, Details: "Test event: failed" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

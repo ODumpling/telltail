@@ -66,6 +66,7 @@ export default defineConfig({
         text: 'Operations',
         items: [
           { text: 'Retention', link: '/operations/retention' },
+          { text: 'Event forwarding', link: '/operations/forwarding' },
           { text: 'Security', link: '/operations/security' },
           { text: 'Scaling', link: '/operations/scaling' },
           { text: 'Migration', link: '/operations/migration' },

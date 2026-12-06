@@ -19,7 +19,7 @@ Each user has exactly one role. Admins manage users under **Settings › Users**
 | Search events and traces, run queries, live tail | ✓ | ✓ | ✓ |
 | View signals, dashboards, alert rules and channel names, pinned events; storage usage | ✓ | ✓ | ✓ |
 | Create, edit and delete signals, dashboards, alert rules and channels; pin and unpin events |  | ✓ | ✓ |
-| Users, API keys, redaction, ingest filters, retention, storage migration, audit log |  |  | ✓ |
+| Users, API keys, redaction, ingest filters, event forwarding, retention, storage migration, audit log |  |  | ✓ |
 
 The UI hides what a role can't do, and the server enforces it. Admins can't change their own role or disable or delete themselves, and at least one enabled Admin always remains.
 
@@ -28,6 +28,7 @@ The UI hides what a role can't do, and the server enforces it. Admins can't chan
 - **Ingest** uses [API keys](/ingest/#api-keys), never the sign-in cookie. [Syslog](/ingest/syslog) and [GELF](/ingest/gelf) listeners (UDP, TCP and TLS) are the exception: they can't carry a key, so anyone who reaches their ports can send events (GELF over HTTP, `POST /ingest/gelf`, takes a key like other ingest). They are off by default; when on, bind them to an internal address and firewall them. TCP and TLS listeners cap open connections (`MaxConnections`) and close any that go quiet for `IdleTimeout`; while more than half the slots are taken, they also close any that have sent no complete message within `FirstMessageTimeout` (30 seconds; TLS: after the handshake), so silent connections can't hold every slot. GELF UDP listeners drop messages larger than `MaxMessageSize` once decompressed (128 KiB by default); that guard is per message, so a flood of small compressed datagrams is bounded by the listeners' memory budget (`MaxBufferedBytes`) and, once queued, by the ingest queue's count of events (`Ingest:QueueCapacity`), not their size.
 - **Reading** (`GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces`, `/api/traces/{id}`, `/api/properties`) accepts a signed-in user or an API key with the **Read events** permission. Use a read key for scripts.
 - Everything else needs a signed-in user with the right role.
+- **Outbound requests:** [event forwarding](/operations/forwarding) posts events from the server to the URLs Admins save, private and loopback addresses included (the `Alerts:Webhook:*` address rules apply only to alert webhooks), so only Admins can set outputs up. Redirects aren't followed and the output's API key is never returned or logged.
 
 ### CSRF header
 
@@ -98,5 +99,6 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)
 - Query history: `query_history.clear` (how many queries and of which kinds; not the queries). Running a query and recording it in your history aren't audited.
 - Storage migration: `storage.migration_test`, `storage.migration_start`, `storage.migration_pause`, `storage.migration_resume`, `storage.cutover`
+- Event forwarding: `forwarding.create`, `forwarding.update`, `forwarding.delete`, `forwarding.test` (the output's name, kind and which settings changed; never its URL, API key or filter)
 
 Admins browse it under **Settings › Audit log**, filtering by action, actor, target, outcome and time, or via `GET /api/audit`. Entries are kept 365 days by default ([Retention](/operations/retention)).
