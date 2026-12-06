@@ -43,12 +43,9 @@ public static class AccessTokenEndpoints
             return SignInOff();
         }
 
-        if (http.User.GetAccessTokenId() is not null)
+        if (AccessTokenAuthentication.RefuseAccessToken(http.User, "Access tokens can't create access tokens") is { } refused)
         {
-            return TypedResults.Problem(
-                statusCode: StatusCodes.Status403Forbidden,
-                title: "Access tokens can't create access tokens",
-                detail: "Sign in with your password (or single sign-on) to create one.");
+            return refused;
         }
 
         var errors = new Dictionary<string, string[]>();

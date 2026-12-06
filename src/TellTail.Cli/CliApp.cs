@@ -53,16 +53,25 @@ public static class CliApp
         try
         {
             return await parse.InvokeAsync(
-                new InvocationConfiguration { Output = host.Out, Error = host.Error, EnableDefaultExceptionHandler = false },
+                new InvocationConfiguration
+                {
+                    Output = host.Out,
+                    Error = host.Error,
+                    EnableDefaultExceptionHandler = false,
+
+                    // After Ctrl+C, how long a command may take to stop: ingest sends the events it holds first.
+                    ProcessTerminationTimeout = IngestCommand.InterruptGrace + TimeSpan.FromSeconds(2),
+                },
                 cancellationToken);
         }
         catch (CliException ex)
         {
+            // Messages may carry the server's words (problem details): escaped for the terminal.
             await host.Out.FlushAsync(CancellationToken.None);
-            await host.Error.WriteLineAsync($"telltail: {ex.Message}");
+            await host.Error.WriteLineAsync($"telltail: {TerminalText.Escape(ex.Message)}");
             foreach (var detail in ex.Details)
             {
-                await host.Error.WriteLineAsync($"  {detail}");
+                await host.Error.WriteLineAsync($"  {TerminalText.Escape(detail)}");
             }
 
             return ex.ExitCode;

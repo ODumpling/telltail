@@ -26,9 +26,14 @@ used once and not stored. Users who sign in with single sign-on create a token u
 it instead:
 
 ```sh
-telltail login --server https://logs.example.com --token ttu_...
+telltail login --server https://logs.example.com --token -                    # asks for it (not shown)
 echo "$TOKEN" | telltail login --server https://logs.example.com --token -    # from standard input
 ```
+
+`--token -` keeps the token off the command line and so out of your shell history: on a terminal it asks for it without
+showing it, otherwise it reads the first line of standard input. `--user` (`-u`) always signs in with a password, even when
+`TELLTAIL_TOKEN` is set (a note says it is ignored). If the profile can't be saved after `login` created a token, the token
+is revoked again.
 
 `--token` also takes an API key (`tt_...`): one with the read permission searches, tails and queries; one with only the
 ingest permission is good for `telltail ingest` alone. Keys can't manage anything.
@@ -61,8 +66,12 @@ the profile:
 | Profiles file | | `TELLTAIL_CONFIG` |
 
 A profile's token is only sent to that profile's server: with `--server` or `TELLTAIL_SERVER` pointing elsewhere, give a
-token too. Redirects aren't followed (they would carry the token elsewhere); use the final address. For HTTPS with a
-private certificate authority, trust it in the operating system's store.
+token too. Redirects aren't followed (they would carry the token elsewhere), by every command, `tail`'s connection
+included; use the final address. For HTTPS with a private certificate authority, trust it in the operating system's store.
+
+The `text` output, tables and error messages show control characters from events or the server as escapes such as
+`\u001b` (C0 controls except line feed and tab, DEL, C1 controls and Unicode bidirectional controls), so a log line can't
+move the cursor, rewrite the screen or change the terminal's title. `json`, `csv` and `clef` output keep the data as it is.
 
 ## Search
 
@@ -116,7 +125,9 @@ docker logs shop-api 2>&1 | telltail ingest --multiline --property app=shop-api
 ```
 
 Sends files, or standard input (no files, or `-`), a line at a time to [CLEF ingest](/ingest/http#clef), in batches
-(`--batch-size`, default 1000), and prints how many were sent.
+(`--batch-size`, default 1000), and prints how many were sent. A batch that isn't full is sent once its first event has
+waited `--flush-interval` (default `1s`), so `tail -f app.log | telltail ingest` sends lines as they come. Ctrl+C sends the
+events already read (for up to 5 seconds), prints how many were sent and how many weren't, and exits with `130`.
 
 - `--format auto` (default): a JSON object is read as CLEF when it has `@t`, otherwise as [JSON](/ingest/http#generic-json); any
   other line becomes a text event, as the [agent](/ingest/agent) reads files: the level from a level word in the line
@@ -170,7 +181,7 @@ show tokens.
 | 3 | Not signed in, an invalid, expired or revoked token or key, or the role or key isn't allowed (401, 403) |
 | 4 | Not found (404): no such signal, dashboard, alert or key |
 | 5 | Refused as invalid or conflicting (400, 409, 412, 422): a bad query, a validation error, a line that isn't JSON |
-| 130 | Stopped with Ctrl+C |
+| 130 | Stopped with Ctrl+C (`ingest` first sends what it has read) |
 
 Errors go to standard error as `telltail: <message>`, with the server's details below; standard output carries only
 results, so it can be piped.

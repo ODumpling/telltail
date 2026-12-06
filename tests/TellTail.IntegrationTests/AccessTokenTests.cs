@@ -119,12 +119,65 @@ public sealed class AccessTokenTests : IAsyncDisposable
         (await admin.PatchAsJsonAsync($"/api/users/{id}", new { role = "Admin" }, Ct)).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.OK, (await token.GetAsync("/api/apikeys", Ct)).StatusCode);
 
-        // Admin-only user changes made with a token are attributed to the token's user.
-        Assert.Equal(HttpStatusCode.Created, (await token.PostAsJsonAsync("/api/users", new { userName = "dave", password = TellTailFactory.AdminPassword, role = "Viewer" }, Ct)).StatusCode);
+        // Admin-only user changes made with a token are attributed to the token's user, naming the token.
+        (await admin.PostAsJsonAsync("/api/users", new { userName = "dave", password = TellTailFactory.AdminPassword, role = "Viewer" }, Ct)).EnsureSuccessStatusCode();
+        var dave = await UserIdAsync(admin, "dave");
+        Assert.Equal(HttpStatusCode.OK, (await token.PatchAsJsonAsync($"/api/users/{dave}", new { role = "Editor" }, Ct)).StatusCode);
+        var tokenId = Assert.Single((await viewer.GetFromJsonAsync<List<TokenDto>>("/api/auth/tokens", Ct))!).Id;
         await using var scope = _server.Services.CreateAsyncScope();
         var entry = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking()
-            .SingleAsync(e => e.Action == AuditActions.UserCreate && e.TargetName == "dave", Ct);
+            .SingleAsync(e => e.Action == AuditActions.UserRoleChange && e.TargetName == "dave", Ct);
         Assert.Equal((AuditActorType.User, id, "viewer"), (entry.ActorType, entry.ActorId, entry.ActorName));
+        Assert.Equal($"Role: Viewer → Editor; via access token 'script' (#{tokenId})", entry.Details);
+    }
+
+    [Fact]
+    public async Task A_token_cannot_set_passwords_create_users_or_get_a_cookie()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var created = await CreateAsync(admin, "leaked");
+        var token = Bearer(created.Token);
+        var adminId = await UserIdAsync(admin, TellTailFactory.AdminUserName);
+        (await admin.PostAsJsonAsync("/api/users", new { userName = "erin", password = TellTailFactory.AdminPassword, role = "Admin" }, Ct)).EnsureSuccessStatusCode();
+        var erin = await UserIdAsync(admin, "erin");
+
+        // Its own password, another user's, and a new user with a password: each would sign in with a cookie.
+        foreach (var (path, body, title) in new (string, object, string)[]
+        {
+            ($"/api/users/{adminId}/password", new { password = "a password the thief knows" }, "Access tokens can't set passwords"),
+            ($"/api/users/{erin}/password", new { password = "a password the thief knows" }, "Access tokens can't set passwords"),
+            ("/api/users", new { userName = "mallory", password = "a password the thief knows", role = "Admin" }, "Access tokens can't create users"),
+        })
+        {
+            var refused = await token.PostAsJsonAsync(path, body, Ct);
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.False(refused.Headers.Contains("Set-Cookie"), path);
+            Assert.Equal(title, (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString());
+        }
+
+        Assert.DoesNotContain("mallory", await admin.GetStringAsync("/api/users", Ct), StringComparison.Ordinal);
+        var browser = _server.CreateClient();
+        browser.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await browser.PostAsJsonAsync("/api/auth/login", new { userName = "erin", password = "a password the thief knows" }, Ct)).StatusCode);
+
+        // The token (and the Admin's cookie) still work; API keys (send or read events only) can still be created with it.
+        Assert.Equal(HttpStatusCode.OK, (await token.GetAsync("/api/users", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await token.PostAsJsonAsync("/api/apikeys", new { title = "ci", permissions = new[] { "ingest" } }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.PostAsJsonAsync($"/api/users/{erin}/password", new { password = "a fresh admin-set password" }, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Logout_with_a_token_signs_nothing_out_and_records_nothing()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var token = Bearer((await CreateAsync(admin, "cli")).Token);
+
+        var logout = await token.PostAsync("/api/auth/logout", null, Ct);
+        Assert.Equal(HttpStatusCode.NoContent, logout.StatusCode);
+        Assert.False(logout.Headers.Contains("Set-Cookie"));
+        Assert.Equal(HttpStatusCode.OK, (await token.GetAsync("/api/events", Ct)).StatusCode);
+        await using var scope = _server.Services.CreateAsyncScope();
+        Assert.False(await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AnyAsync(e => e.Action == AuditActions.Logout, Ct));
     }
 
     [Fact]

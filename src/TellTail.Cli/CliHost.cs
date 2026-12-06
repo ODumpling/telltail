@@ -19,6 +19,9 @@ public sealed class CliHost
     /// <summary>Standard input as bytes (ingest, <c>-f -</c>, <c>--token -</c>).</summary>
     public Func<Stream> OpenStandardInput { get; init; } = Console.OpenStandardInput;
 
+    /// <summary>Whether standard input is a pipe or file rather than a terminal (<c>--token -</c> then reads it instead of asking).</summary>
+    public Func<bool> IsInputRedirected { get; init; } = () => Console.IsInputRedirected;
+
     public Func<string, string?> GetEnvironmentVariable { get; init; } = Environment.GetEnvironmentVariable;
 
     /// <summary>The profiles file: <c>TELLTAIL_CONFIG</c>, else <see cref="CliConfig.DefaultPath"/>.</summary>

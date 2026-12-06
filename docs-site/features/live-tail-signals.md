@@ -11,7 +11,7 @@ On the Events page, **Live** streams events as they are stored, newest at the to
 
 A viewer that falls behind never slows ingest. Each viewer has a buffer (`LiveTail:BufferSize`, default 1000 events); when it is full the oldest waiting events are dropped and the page reports how many were missed. Drops are counted before filtering, so with a filter the number is an upper bound.
 
-Limits: at most 4 live tails per browser connection and `LiveTail:MaxSubscriptions` (default 100) per server. A viewer's sign-in is re-checked every `LiveTail:RecheckInterval` (default 10 s), even while no new events match, so disabled or deleted users, and users who lost the Viewer role, stop receiving events. See [Configuration](/reference/configuration#livetail).
+Limits: at most 4 live tails per browser connection, `LiveTail:MaxSubscriptionsPerClient` (default 25) per user or API key, and `LiveTail:MaxSubscriptions` (default 100) per server. A viewer's sign-in is re-checked every `LiveTail:RecheckInterval` (default 10 s), even while no new events match, so disabled or deleted users, and users who lost the Viewer role, stop receiving events. See [Configuration](/reference/configuration#livetail).
 
 Live tail uses a WebSocket on `/hubs/tail`. Behind a reverse proxy, allow WebSocket upgrades there and pass the original `Host` header through: the browser's `Origin` must match the host. With several nodes, events reach viewers on every node through Redis (see [Scaling](/operations/scaling)).
 

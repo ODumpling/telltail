@@ -147,6 +147,7 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | `LiveTail:MaxBatch` | `500` | Most events in one message to a viewer |
 | `LiveTail:RecheckInterval` | `00:00:10` | How long a viewer's sign-in is trusted before it is checked again |
 | `LiveTail:MaxSubscriptions` | `100` | Most live tails on the server |
+| `LiveTail:MaxSubscriptionsPerClient` | `25` | Most live tails one user (all their sessions and access tokens) or one API key holds, so one client can't take every slot |
 
 ## Cluster
 

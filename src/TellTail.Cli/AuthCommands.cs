@@ -33,28 +33,70 @@ public static class AuthCommands
         {
             var context = CliContext.Resolve(host, global, parse);
             var server = context.Server;
-            var token = parse.GetValue(global.Token) ?? host.GetEnvironmentVariable("TELLTAIL_TOKEN");
+            var userName = parse.GetValue(user);
+            var token = parse.GetValue(global.Token);
+            if (userName is not null)
+            {
+                if (token is not null)
+                {
+                    throw CliException.Usage("Use --user (password sign-in) or --token, not both.");
+                }
+
+                // An explicit user signs in with the password, whatever the environment holds.
+                if (host.GetEnvironmentVariable("TELLTAIL_TOKEN") is { Length: > 0 })
+                {
+                    await host.Error.WriteLineAsync("Note: TELLTAIL_TOKEN is ignored: --user signs in with a password.");
+                }
+            }
+            else
+            {
+                token ??= host.GetEnvironmentVariable("TELLTAIL_TOKEN");
+            }
+
             if (token == "-")
             {
-                using var reader = new StreamReader(host.OpenStandardInput());
-                token = (await reader.ReadLineAsync(cancellationToken))?.Trim();
+                // Never on the command line (shell history): asked for without echo on a terminal, else read from standard input.
+                if (host.IsInputRedirected())
+                {
+                    using var reader = new StreamReader(host.OpenStandardInput());
+                    token = (await reader.ReadLineAsync(cancellationToken))?.Trim();
+                }
+                else
+                {
+                    token = host.PromptSecret("Access token: ")?.Trim();
+                }
+
+                if (string.IsNullOrEmpty(token))
+                {
+                    throw CliException.Usage("--token -: no token given.");
+                }
             }
 
             using var anonymous = new ApiClient(host, server, null);
             var state = await anonymous.GetJsonAsync("api/auth/state", cancellationToken);
             var enabled = state.TryGetProperty("enabled", out var on) && on.ValueKind == JsonValueKind.True;
+            void Save(string? saved)
+            {
+                var config = context.Config;
+                config.Profiles[context.ProfileName] = new CliProfile { Server = server.AbsoluteUri, Token = string.IsNullOrEmpty(saved) ? null : saved };
+                config.CurrentProfile = context.ProfileName;
+                config.Save(host.ConfigPath);
+            }
+
             string summary;
             if (!string.IsNullOrEmpty(token))
             {
                 summary = await VerifyAsync(host, server, token, cancellationToken);
+                Save(token);
             }
             else if (!enabled)
             {
                 summary = "Sign-in is off on this server, so no token is needed";
+                Save(null);
             }
             else
             {
-                var userName = parse.GetValue(user) ?? host.Prompt("User name (leave empty to paste an access token): ")?.Trim();
+                userName ??= host.Prompt("User name (leave empty to paste an access token): ")?.Trim();
                 if (string.IsNullOrEmpty(userName))
                 {
                     token = host.PromptSecret("Access token: ")?.Trim();
@@ -64,6 +106,7 @@ public static class AuthCommands
                     }
 
                     summary = await VerifyAsync(host, server, token, cancellationToken);
+                    Save(token);
                 }
                 else
                 {
@@ -74,15 +117,11 @@ public static class AuthCommands
                         throw CliException.Usage("--expires-in-days: use 1-365.");
                     }
 
-                    (token, summary) = await SignInAsync(host, server, userName, password, expires, cancellationToken);
+                    summary = await SignInAsync(host, server, userName, password, expires, Save, cancellationToken);
                 }
             }
 
-            var config = context.Config;
-            config.Profiles[context.ProfileName] = new CliProfile { Server = server.AbsoluteUri, Token = string.IsNullOrEmpty(token) ? null : token };
-            config.CurrentProfile = context.ProfileName;
-            config.Save(host.ConfigPath);
-            await host.Error.WriteLineAsync($"{summary}. Saved as profile '{context.ProfileName}' in {host.ConfigPath}.");
+            await host.Error.WriteLineAsync(TerminalText.Escape($"{summary}. Saved as profile '{context.ProfileName}' in {host.ConfigPath}."));
             return ExitCodes.Ok;
         });
     }
@@ -123,9 +162,13 @@ public static class AuthCommands
         }
     }
 
-    /// <summary>Signs in with the password (cookie), creates an access token for this machine, and signs the cookie out.</summary>
-    private static async Task<(string Token, string Summary)> SignInAsync(
-        CliHost host, Uri server, string userName, string password, int expiresInDays, CancellationToken cancellationToken)
+    /// <summary>
+    /// Signs in with the password (cookie), creates an access token for this machine, has <paramref name="save"/> keep it,
+    /// and signs the cookie out. When saving fails the new token is revoked (best effort) before the error is passed on,
+    /// so no token is left that nobody has.
+    /// </summary>
+    private static async Task<string> SignInAsync(
+        CliHost host, Uri server, string userName, string password, int expiresInDays, Action<string> save, CancellationToken cancellationToken)
     {
         using var api = new ApiClient(host, server, null);
         using var login = new HttpRequestMessage(HttpMethod.Post, "api/auth/login") { Content = JsonContent.Create(new { userName, password }) };
@@ -139,7 +182,7 @@ public static class AuthCommands
             throw new CliException(
                 ExitCodes.Auth,
                 "Sign-in failed: wrong user name or password, or the account is locked or disabled.",
-                ["If you sign in with single sign-on, create an access token under Settings > Access tokens and run `telltail login --token <token>`."]);
+                ["If you sign in with single sign-on, create an access token under Settings > Access tokens and run `telltail login --token -`."]);
         }
 
         JsonElement signedIn;
@@ -157,8 +200,28 @@ public static class AuthCommands
             var body = JsonSerializer.Serialize(new { name, expiresInDays }, CliApp.Web);
             var created = (await api.SendJsonAsync(HttpMethod.Post, "api/auth/tokens", body, cancellationToken))!.Value;
             var expires = created.GetProperty("accessToken").GetProperty("expiresAt").GetDateTimeOffset();
-            return (created.GetProperty("token").GetString()!,
-                $"Signed in to {server} as {Describe(signedIn)} with a new access token '{name}' (expires {expires.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)})");
+            try
+            {
+                save(created.GetProperty("token").GetString()!);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CliException)
+            {
+                // Still signed in by cookie: revoke the token nobody has.
+                var id = created.GetProperty("accessToken").GetProperty("id").GetInt32();
+                var revoked = "The new access token was revoked.";
+                try
+                {
+                    await api.SendJsonAsync(HttpMethod.Delete, $"api/auth/tokens/{id.ToString(CultureInfo.InvariantCulture)}", null, CancellationToken.None);
+                }
+                catch (CliException)
+                {
+                    revoked = $"Revoking the new access token failed: revoke '{name}' under Settings > Access tokens.";
+                }
+
+                throw new CliException(ExitCodes.Error, $"Can't save the profile to {host.ConfigPath}: {ex.Message} {revoked}");
+            }
+
+            return $"Signed in to {server} as {Describe(signedIn)} with a new access token '{name}' (expires {expires.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)})";
         }
         finally
         {
@@ -240,13 +303,13 @@ public static class AuthCommands
             using var api = context.Api();
             var version = await api.GetJsonAsync("api/version", cancellationToken);
             var state = await api.GetJsonAsync("api/auth/state", cancellationToken);
-            await host.Out.WriteLineAsync($"Server:  {context.Server} (TellTail {version.GetProperty("version").GetString()})");
+            await host.Out.WriteLineAsync(TerminalText.Escape($"Server:  {context.Server} (TellTail {version.GetProperty("version").GetString()})"));
             var who = state.TryGetProperty("enabled", out var enabled) && enabled.ValueKind == JsonValueKind.False ? "anyone (sign-in is off)"
                 : state.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object ? Describe(user)
                 : context.Token is { Length: > 0 } && !IsAccessToken(context.Token) ? "an API key"
                 : context.Token is { Length: > 0 } ? "nobody: the token is invalid, expired or revoked"
                 : "nobody: not signed in";
-            await host.Out.WriteLineAsync($"User:    {who}");
+            await host.Out.WriteLineAsync(TerminalText.Escape($"User:    {who}"));
             await host.Out.WriteLineAsync($"Profile: {(context.Profile is null ? $"{context.ProfileName} (not saved)" : context.ProfileName)}");
             return ExitCodes.Ok;
         });

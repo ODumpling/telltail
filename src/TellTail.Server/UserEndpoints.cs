@@ -87,6 +87,12 @@ public static class UserEndpoints
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
+        // The new user's password signs in (a cookie, which can create tokens): not with a token.
+        if (AccessTokenAuthentication.RefuseAccessToken(http.User, "Access tokens can't create users") is { } refused)
+        {
+            return refused;
+        }
+
         if (Role.Normalize(request.Role) is not { } role)
         {
             return InvalidRole();
@@ -216,6 +222,12 @@ public static class UserEndpoints
         UserAccessTokenService tokens,
         CancellationToken cancellationToken)
     {
+        // A password (anyone's) signs in: a cookie, which can create tokens. Not with a token.
+        if (AccessTokenAuthentication.RefuseAccessToken(http.User, "Access tokens can't set passwords") is { } refused)
+        {
+            return refused;
+        }
+
         await using var held = await gate.EnterAsync(db, cancellationToken);
 
         if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
@@ -259,9 +271,9 @@ public static class UserEndpoints
             cancellationToken: cancellationToken);
         await held.CommitAsync(cancellationToken);
 
-        if (id == users.GetUserId(http.User))
+        if (id == users.GetUserId(http.User) && http.User.GetAccessTokenId() is null)
         {
-            // Keep the Admin who reset their own password signed in.
+            // Keep the Admin who reset their own password signed in (by cookie; never for a token, refused above anyway).
             await signIn.SignInAsync(user, isPersistent: false);
         }
 

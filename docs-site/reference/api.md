@@ -68,12 +68,12 @@ See [Sending data](/ingest/).
 | `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc }` |
 | `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password }` creates the first Admin and signs in |
 | `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie |
-| `POST` | `/api/auth/logout` | Public | Clears the cookie |
+| `POST` | `/api/auth/logout` | Public | Clears the cookie (with an access token: nothing to sign out, `204`) |
 | `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
 
 ## Access tokens
 
-A personal access token signs scripts and the [command-line client](/guide/cli) in as you, with your current role: send `Authorization: Bearer ttu_…`. Tokens expire (default 90 days, at most 365), can only be created from a cookie sign-in (not with another token), and end when you revoke them, when an Admin disables you, resets your password or deletes you. With `Auth:Enabled=false` there are no tokens (and none are needed). They are not ingest keys: ingest takes [API keys](#users-and-api-keys).
+A personal access token signs scripts and the [command-line client](/guide/cli) in as you, with your current role: send `Authorization: Bearer ttu_…`. Tokens expire (default 90 days, at most 365), can only be created from a cookie sign-in (not with another token; nor can a token create users or set passwords), and end when you revoke them, when an Admin disables you, resets your password or deletes you. With `Auth:Enabled=false` there are no tokens (and none are needed). They are not ingest keys: ingest takes [API keys](#users-and-api-keys).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
@@ -88,9 +88,9 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/users` | Admin | List users |
-| `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters |
+| `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters; `403` with an access token |
 | `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens |
-| `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens |
+| `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token |
 | `DELETE` | `/api/users/{id}` | Admin | Delete a user |
 | `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
 | `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties? }` → `201 { apiKey, token }` (the only time the token is returned) |

@@ -122,7 +122,8 @@ function NewTokenNotice({ created, onDismiss }: { created: CreatedAccessToken; o
       </div>
       {copy === 'failed' && <p className="text-sm text-destructive">Couldn’t copy. Select the token and copy it manually.</p>}
       <p className="text-sm text-muted-foreground">
-        Command line: <code className="font-mono">telltail login --server {window.location.origin} --token &lt;token&gt;</code>
+        Command line: <code className="font-mono">telltail login --server {window.location.origin} --token -</code>, then paste
+        the token when asked (it isn’t shown, nor kept in your shell history), or pipe it in.
       </p>
     </div>
   )

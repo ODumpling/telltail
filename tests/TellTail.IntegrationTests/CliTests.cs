@@ -359,6 +359,175 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
         Assert.Equal(ExitCodes.Auth, (await RunAsync(["tail", "--token", "ttu_not-a-token"])).Code);
     }
 
+    [Fact]
+    public async Task Tail_goes_through_the_clis_handler_and_never_follows_a_redirect()
+    {
+        var redirects = new RedirectHandler();
+        var error = new StringWriter();
+        var host = new CliHost
+        {
+            Out = TextWriter.Null,
+            Error = error,
+            GetEnvironmentVariable = name => _environment.GetValueOrDefault(name),
+            DefaultConfigPath = ConfigPath,
+            CreateHandler = () => redirects,
+        };
+
+        Assert.Equal(ExitCodes.Error, await CliApp.RunAsync(["tail", "--token", "ttu_secret"], host, Ct));
+        Assert.Equal(["http://localhost/hubs/tail/negotiate"], redirects.Requests.Select(u => u.GetLeftPart(UriPartial.Path)).Distinct());
+        Assert.Contains("can't connect", error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Ingest_sends_slow_input_before_it_ends_and_what_it_holds_on_ctrl_c()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        var stdin = new System.IO.Pipelines.Pipe();
+        var error = new LockedWriter();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var host = Host([], [], TextWriter.Null, error, openStdin: () => stdin.Reader.AsStream());
+        var ingest = CliApp.RunAsync(
+            ["ingest", "--api-key", key, "--multiline", "--flush-interval", "0.2s", "-p", $"run={run}"], host, stop.Token);
+
+        // tail -f: a line, and the input stays open. It arrives within the flush interval, not once 1000 lines are read.
+        await stdin.Writer.WriteAsync(Encoding.UTF8.GetBytes("first slow line\n"), Ct);
+        Assert.Contains("first slow line", (await SearchAsync(key, run, 1)).Out, StringComparison.Ordinal);
+        Assert.False(ingest.IsCompleted);
+
+        // Ctrl+C sends what is held: here a --multiline event still collecting lines (it would wait for the next line).
+        await stdin.Writer.WriteAsync(Encoding.UTF8.GetBytes("ERROR boom\n   at App.Main()\n"), Ct);
+        await Task.Delay(50, Ct);
+        await stop.CancelAsync();
+        Assert.Equal(ExitCodes.Interrupted, await ingest.WaitAsync(TimeSpan.FromSeconds(20), Ct));
+        Assert.Contains("Interrupted: sent 2 events", error.ToString(), StringComparison.Ordinal);
+        Assert.Contains("ERROR boom\\n   at App.Main()", (await SearchAsync(key, run, 2)).Out, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Ingest_on_ctrl_c_sends_held_events_even_with_a_long_flush_interval()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        var stdin = new System.IO.Pipelines.Pipe();
+        var error = new LockedWriter();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var host = Host([], [], TextWriter.Null, error, openStdin: () => stdin.Reader.AsStream());
+        var ingest = CliApp.RunAsync(["ingest", "--api-key", key, "--flush-interval", "1h", "-p", $"run={run}"], host, stop.Token);
+
+        await stdin.Writer.WriteAsync(Encoding.UTF8.GetBytes("one\ntwo\nthree\n"), Ct);
+        await Task.Delay(300, Ct);
+        await stop.CancelAsync();
+        Assert.Equal(ExitCodes.Interrupted, await ingest.WaitAsync(TimeSpan.FromSeconds(20), Ct));
+        Assert.Contains("Interrupted: sent 3 events", error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("not sent", error.ToString(), StringComparison.Ordinal);
+        await SearchAsync(key, run, 3);
+        Assert.Equal(ExitCodes.Usage, (await RunAsync(["ingest", "--flush-interval", "soon"])).Code);
+    }
+
+    [Fact]
+    public async Task Text_and_table_output_show_control_characters_instead_of_running_them()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        var line = JsonSerializer.Serialize(new { message = "red \u001b[31mtext\u0007 c1\u009b bidi\u202e\r\nnext\tline", exception = "Boom\u001b]0;title\u0007", run });
+        Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "--format", "json"], stdin: line + "\n")).Code);
+        await SearchAsync(key, run, 1);
+
+        var text = await RunAsync(["search", $"run = '{run}'", "--token", key]);
+        Assert.Equal(0, text.Code);
+        Assert.Contains(@"red \u001b[31mtext\u0007 c1\u009b bidi\u202e" + "\nnext\tline", text.Out, StringComparison.Ordinal);
+        Assert.Contains(@"Boom\u001b]0;title\u0007", text.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain(text.Out, c => c is '\u001b' or '\u0007' or '\u009b' or '\u202e');
+
+        // JSON keeps the data as it is.
+        Assert.Contains(@"\u001b[31m", (await RunAsync(["search", $"run = '{run}'", "--token", key, "-o", "json"])).Out, StringComparison.OrdinalIgnoreCase);
+
+        var table = new StringWriter();
+        Table.Write(table, ["name\u001b"], [["a\u001b[2Jb\tc\u009b"]]);
+        Assert.Equal("name\\u001b\na\\u001b[2Jb\\u0009c\\u009b\n", table.ToString().ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public async Task Server_messages_in_errors_are_escaped()
+    {
+        var error = new StringWriter();
+        var host = new CliHost
+        {
+            Out = TextWriter.Null,
+            Error = error,
+            GetEnvironmentVariable = name => _environment.GetValueOrDefault(name),
+            DefaultConfigPath = ConfigPath,
+            CreateHandler = () => new ProblemHandler("""{"title":"Bad \u001b[2J title","detail":"line\nforged","errors":{"name":["x\u0007"]}}"""),
+        };
+
+        Assert.Equal(ExitCodes.Invalid, await CliApp.RunAsync(["signals", "list", "--token", "ttu_x"], host, Ct));
+        var text = error.ToString();
+        Assert.Contains(@"Bad \u001b[2J title line\u000aforged", text, StringComparison.Ordinal);
+        Assert.Contains(@"name: x\u0007", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(text, c => c is '\u001b' or '\u0007');
+    }
+
+    [Fact]
+    public async Task Login_with_a_user_ignores_the_token_environment_and_asks_for_a_token_on_a_terminal()
+    {
+        await _admin.PostAsJsonAsync("/api/users", new { userName = "cli-env", password = TellTailFactory.AdminPassword, role = Role.Viewer }, Ct);
+        _environment["TELLTAIL_TOKEN"] = "ttu_from-the-environment";
+
+        var login = await RunAsync(["login", "--user", "cli-env"], secrets: [TellTailFactory.AdminPassword]);
+        Assert.Equal(0, login.Code);
+        Assert.Contains("TELLTAIL_TOKEN is ignored", login.Error, StringComparison.Ordinal);
+        Assert.Contains("as cli-env (Viewer)", login.Error, StringComparison.Ordinal);
+        Assert.Equal(ExitCodes.Usage, (await RunAsync(["login", "--user", "cli-env", "--token", "ttu_x"])).Code);
+        _environment.Remove("TELLTAIL_TOKEN");
+
+        // `--token -` on a terminal asks without echo (never on the command line, so never in shell history).
+        var token = await AccessTokenAsync();
+        var prompted = await RunAsync(["login", "--token", "-", "--profile", "prompted"], secrets: [token]);
+        Assert.Equal(0, prompted.Code);
+        Assert.Equal(token, JsonDocument.Parse(await File.ReadAllTextAsync(ConfigPath, Ct)).RootElement
+            .GetProperty("profiles").GetProperty("prompted").GetProperty("token").GetString());
+    }
+
+    [Fact]
+    public async Task Login_revokes_the_new_token_when_the_profile_cannot_be_saved()
+    {
+        await _admin.PostAsJsonAsync("/api/users", new { userName = "cli-unsaved", password = TellTailFactory.AdminPassword, role = Role.Viewer }, Ct);
+        var blocker = Path.Combine(_folder, "not-a-folder");
+        await File.WriteAllTextAsync(blocker, "", Ct);
+        _environment["TELLTAIL_CONFIG"] = Path.Combine(blocker, "cli.json");
+
+        var login = await RunAsync(["login", "--user", "cli-unsaved"], secrets: [TellTailFactory.AdminPassword]);
+        Assert.Equal(ExitCodes.Error, login.Code);
+        Assert.Contains("Can't save the profile", login.Error, StringComparison.Ordinal);
+        Assert.Contains("The new access token was revoked.", login.Error, StringComparison.Ordinal);
+        var id = (await _admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "cli-unsaved").Id;
+        Assert.Empty((await _admin.GetFromJsonAsync<List<TokenDto>>($"/api/users/{id}/tokens", Ct))!);
+    }
+
+    [Fact]
+    public void Profiles_file_is_written_through_a_new_owner_only_temporary_file()
+    {
+        var path = Path.Combine(_folder, "saved", "cli.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path + ".tmp", "left over");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path + ".tmp", (UnixFileMode)0b110_110_110);
+        }
+
+        var config = new CliConfig { CurrentProfile = "default" };
+        config.Profiles["default"] = new CliProfile { Server = Server, Token = "ttu_secret" };
+        config.Save(path);
+
+        Assert.False(File.Exists(path + ".tmp"));
+        Assert.Equal("ttu_secret", CliConfig.Load(path).Profiles["default"].Token);
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+        }
+    }
+
     /// <summary>Searches (JSON lines, newest first) until <paramref name="expected"/> events of the run are found.</summary>
     private async Task<(int Code, string Out, string Error)> SearchAsync(string key, string run, int expected)
     {
@@ -384,14 +553,15 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
         return (code, output.ToString(), error.ToString());
     }
 
-    private CliHost Host(byte[] stdin, string[] secrets, TextWriter output, TextWriter error, int pageSize = 1000)
+    private CliHost Host(byte[] stdin, string[] secrets, TextWriter output, TextWriter error, int pageSize = 1000, Func<Stream>? openStdin = null)
     {
         var answers = new Queue<string>(secrets);
         return new CliHost
         {
             Out = output,
             Error = error,
-            OpenStandardInput = () => new MemoryStream(stdin),
+            OpenStandardInput = openStdin ?? (() => new MemoryStream(stdin)),
+            IsInputRedirected = () => openStdin is not null || stdin.Length > 0,
             GetEnvironmentVariable = name => _environment.GetValueOrDefault(name),
             DefaultConfigPath = ConfigPath,
             CreateHandler = () => factory.Server.CreateHandler(),
@@ -426,6 +596,35 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
         var client = factory.CreateClient(new() { HandleCookies = false });
         client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
         return client;
+    }
+
+    /// <summary>Answers every request with a redirect elsewhere, and records what it was asked.</summary>
+    private sealed class RedirectHandler : HttpMessageHandler
+    {
+        public List<Uri> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            lock (Requests)
+            {
+                Requests.Add(request.RequestUri!);
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.Found) { RequestMessage = request };
+            response.Headers.Location = new Uri("http://elsewhere.invalid/steal");
+            return Task.FromResult(response);
+        }
+    }
+
+    /// <summary>Answers every request with a 400 problem of <paramref name="json"/>.</summary>
+    private sealed class ProblemHandler(string json) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                RequestMessage = request,
+                Content = new StringContent(json, Encoding.UTF8, "application/problem+json"),
+            });
     }
 
     /// <summary>Output written by a running command (tail) and read by the test meanwhile.</summary>

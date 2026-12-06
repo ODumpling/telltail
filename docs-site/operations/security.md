@@ -41,7 +41,7 @@ curl -c jar -b jar -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
 
 ### Access tokens
 
-A personal access token lets a script or the [command-line client](/guide/cli) act as you, with your role: everything you can do in the UI, including managing signals, dashboards, alerts and (as an Admin) API keys and users. Create one under **Settings › Access tokens** (any role) and send it as `Authorization: Bearer ttu_…`.
+A personal access token lets a script or the [command-line client](/guide/cli) act as you, with your role: everything you can do in the UI, including managing signals, dashboards, alerts and (as an Admin) API keys and users, except what would turn it into a sign-in (see below). Create one under **Settings › Access tokens** (any role) and send it as `Authorization: Bearer ttu_…`.
 
 ```sh
 curl -H "Authorization: Bearer $TELLTAIL_TOKEN" http://localhost:5341/api/signals
@@ -50,7 +50,9 @@ curl -H "Authorization: Bearer $TELLTAIL_TOKEN" http://localhost:5341/api/signal
 - The token is shown once; the server keeps only its SHA-256 hash. Tokens start with `ttu_` (API keys with `tt_`).
 - Tokens always expire: 90 days by default, at most 365.
 - Each request reloads the user and their role, so a role change applies at once. Disabling the user, resetting their password or deleting them revokes all their tokens (re-enabling doesn't bring them back). Revoke a single token under **Settings › Access tokens**; Admins see and revoke anyone's under **Settings › Users › Tokens**.
-- A token can't create tokens: that needs a password or single sign-on sign-in, so a leaked token can't be turned into a longer-lived one. It can revoke itself (`telltail logout`).
+- A token can't create tokens, create users or set anyone's password (its own user's included): those need a password or single sign-on sign-in, and the server answers a token with `403`. So a leaked token can't be turned into a longer-lived token, a password or a sign-in cookie, and it never gets a cookie back. It can create API keys (as an Admin), which can only send or read events. It can revoke itself (`telltail logout`); `POST /api/auth/logout` with a token signs nothing out.
+- Single sign-on users' tokens are checked against TellTail, not the identity provider: removing someone at the provider doesn't end their tokens before they expire. Disable (or delete) the user in TellTail too, which revokes them.
+- The audit log records actions taken with a token under the token's user, with the token's name and id in the details (`Via access token 'cli on build-01' (#12)`).
 - A token isn't an ingest key; ingest endpoints refuse it. Use an [API key](/ingest/#api-keys) to send events.
 - On the live tail hub (`/hubs/tail`) only, a token may also come as the `access_token` query parameter, since browsers can't put headers on WebSockets. Elsewhere a token in the URL is ignored.
 - When the token was last used is shown to within 5 minutes.

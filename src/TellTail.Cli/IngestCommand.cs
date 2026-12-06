@@ -2,6 +2,7 @@ using System.CommandLine;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using TellTail.Core.Events;
 using TellTail.Ingest;
 using TellTail.Shipping;
@@ -12,10 +13,15 @@ namespace TellTail.Cli;
 /// <c>ingest</c>: reads files or standard input a line at a time, turns lines into events as the agent does
 /// (<see cref="LineParser"/>: JSON objects through the server's normalizer, anything else as text) and sends them in
 /// batches to <c>/ingest/clef</c>, retrying network failures and busy servers, splitting batches the server finds too large.
+/// A batch is also sent once its first event has waited <c>--flush-interval</c>; on Ctrl+C the events held are sent
+/// (for up to <see cref="InterruptGrace"/>) and the command exits with <see cref="ExitCodes.Interrupted"/>.
 /// </summary>
 public static class IngestCommand
 {
     public const int MaxAttempts = 5;
+
+    /// <summary>After Ctrl+C, how long ingest keeps sending the events it holds (then reports those it couldn't send).</summary>
+    public static readonly TimeSpan InterruptGrace = TimeSpan.FromSeconds(5);
 
     public static Command Create(CliHost host, GlobalOptions global)
     {
@@ -30,13 +36,18 @@ public static class IngestCommand
         var properties = new Option<string[]>("--property", "-p") { Description = "Add a property to every event: name=value (repeatable)", AllowMultipleArgumentsPerToken = false };
         var multiline = new Option<bool>("--multiline") { Description = "Join indented and stack trace lines to the text event before them" };
         var batchSize = new Option<int>("--batch-size") { Description = "Events per request", DefaultValueFactory = _ => 1000 };
+        var flushInterval = new Option<string>("--flush-interval")
+        {
+            Description = "Longest an event waits for its batch to fill before it is sent anyway, such as 1s or 0.5s (for slow input, like tail -f)",
+            DefaultValueFactory = _ => "1s",
+        };
         var apiKey = new Option<string?>("--api-key")
         {
             Description = "API key with the Ingest permission (default: TELLTAIL_API_KEY, then --token when it is an API key)",
         };
         var command = new Command("ingest", "Send log events from files or standard input: JSON, CLEF or plain text lines.")
         {
-            files, format, level, properties, multiline, batchSize, apiKey,
+            files, format, level, properties, multiline, batchSize, flushInterval, apiKey,
         };
         return command.WithAction(async (parse, cancellationToken) =>
         {
@@ -44,6 +55,12 @@ public static class IngestCommand
             if (size is < 1 or > 10_000)
             {
                 throw CliException.Usage("--batch-size: use 1-10000.");
+            }
+
+            var flush = parse.GetValue(flushInterval)!;
+            if (!CliContext.TryParseDuration(flush, out var interval) || interval > TimeSpan.FromHours(1))
+            {
+                throw CliException.Usage($"--flush-interval: expected a duration up to 1h, such as 1s or 0.5s, not '{flush}'.");
             }
 
             string? textLevel = null;
@@ -69,41 +86,212 @@ public static class IngestCommand
             var shipper = new Shipper(host, sender, target, key is null && AuthCommands.IsAccessToken(context.Token));
 
             var inputs = parse.GetValue(files) is { Length: > 0 } paths ? paths : ["-"];
-            var batch = new List<LogEvent>(size);
-            foreach (var input in inputs)
+            var run = new IngestRun(host, reader, shipper, size, interval);
+            await run.RunAsync(inputs, cancellationToken);
+            var sent = $"{shipper.Sent} event{(shipper.Sent == 1 ? "" : "s")}";
+            if (run.Unsent is { } unsent)
             {
-                using var stream = Open(host, input);
-                using var lines = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                var number = 0;
-                while (await lines.ReadLineAsync(cancellationToken) is { } line)
+                await host.Error.WriteLineAsync($"Interrupted: sent {sent} to {context.Server}{(unsent > 0 ? $"; {unsent} not sent" : "")}.");
+                return ExitCodes.Interrupted;
+            }
+
+            await host.Error.WriteLineAsync($"Sent {sent} to {context.Server}.");
+            return ExitCodes.Ok;
+        });
+    }
+
+    /// <summary>
+    /// The read and send loop. Lines come from a background reader through a channel, so the events of a slow input
+    /// (<c>tail -f app.log | telltail ingest</c>) are sent within the flush interval rather than once a batch fills, and
+    /// Ctrl+C can still send what is held while a read is blocked (a console read can't always be cancelled).
+    /// </summary>
+    private sealed class IngestRun(CliHost host, LineReader reader, Shipper shipper, int size, TimeSpan interval)
+    {
+        private readonly List<LogEvent> _batch = new(size);
+        private readonly Channel<InputLine> _lines = Channel.CreateBounded<InputLine>(
+            new BoundedChannelOptions(Math.Max(size, 256)) { SingleReader = true, SingleWriter = true });
+
+        /// <summary>Set when Ctrl+C stopped the run: the held events that couldn't be sent within <see cref="InterruptGrace"/>.</summary>
+        public int? Unsent { get; private set; }
+
+        public async Task RunAsync(IReadOnlyList<string> inputs, CancellationToken cancellationToken)
+        {
+            using var stopReading = new CancellationTokenSource();
+            var reading = Task.Run(() => ReadAsync(inputs, stopReading.Token), CancellationToken.None);
+            try
+            {
+                long? heldSince = null;
+                while (true)
                 {
-                    number++;
-                    foreach (var e in reader.Read(line, input, number))
+                    bool more;
+                    if (_batch.Count == 0 && !reader.Holding)
                     {
-                        batch.Add(e);
-                        if (batch.Count >= size)
+                        heldSince = null;
+                        more = await _lines.Reader.WaitToReadAsync(cancellationToken);
+                    }
+                    else
+                    {
+                        // Something is held: send it once it has waited the flush interval, input or not.
+                        heldSince ??= host.Time.GetTimestamp();
+                        if (await WaitToReadAsync(interval - host.Time.GetElapsedTime(heldSince.Value), cancellationToken) is not { } waited)
                         {
-                            await shipper.SendAsync(batch, cancellationToken);
-                            batch.Clear();
+                            await SendHeldAsync(cancellationToken);
+                            heldSince = null;
+                            continue;
+                        }
+
+                        more = waited;
+                    }
+
+                    if (!more)
+                    {
+                        break;
+                    }
+
+                    while (_lines.Reader.TryRead(out var line))
+                    {
+                        Take(line);
+                        while (_batch.Count >= size)
+                        {
+                            await shipper.SendAsync(_batch.GetRange(0, size), cancellationToken);
+                            _batch.RemoveRange(0, size);
+                            heldSince = null;
                         }
                     }
                 }
 
+                // A file that couldn't be opened or read.
+                await reading;
+                await SendHeldAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await stopReading.CancelAsync();
+                await SendOnInterruptAsync();
+            }
+            finally
+            {
+                // On an error too: the reader mustn't wait on a channel nobody reads.
+                await stopReading.CancelAsync();
+            }
+        }
+
+        // Lines into events; the end of an input (null) ends a --multiline event there.
+        private void Take(InputLine line)
+        {
+            if (line.Text is null)
+            {
                 if (reader.Flush() is { } last)
                 {
-                    batch.Add(last);
+                    _batch.Add(last);
+                }
+
+                return;
+            }
+
+            _batch.AddRange(reader.Read(line.Text, line.Input, line.Number));
+        }
+
+        // Everything held, the event --multiline is collecting included, in batches.
+        private async Task SendHeldAsync(CancellationToken cancellationToken)
+        {
+            if (reader.Flush() is { } last)
+            {
+                _batch.Add(last);
+            }
+
+            while (_batch.Count > 0)
+            {
+                var count = Math.Min(size, _batch.Count);
+                await shipper.SendAsync(_batch.GetRange(0, count), cancellationToken);
+                _batch.RemoveRange(0, count);
+            }
+        }
+
+        // Ctrl+C: the lines already read and the events held are sent, for at most InterruptGrace.
+        private async Task SendOnInterruptAsync()
+        {
+            try
+            {
+                while (_lines.Reader.TryRead(out var line))
+                {
+                    Take(line);
                 }
             }
-
-            if (batch.Count > 0)
+            catch (CliException)
             {
-                await shipper.SendAsync(batch, cancellationToken);
+                // A line that isn't JSON (--format json): send what came before it.
             }
 
-            await host.Error.WriteLineAsync($"Sent {shipper.Sent} event{(shipper.Sent == 1 ? "" : "s")} to {context.Server}.");
-            return ExitCodes.Ok;
-        });
+            using var grace = new CancellationTokenSource(InterruptGrace, host.Time);
+            try
+            {
+                await SendHeldAsync(grace.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (CliException ex)
+            {
+                await host.Error.WriteLineAsync($"telltail: {TerminalText.Escape(ex.Message)}");
+            }
+
+            Unsent = _batch.Count;
+        }
+
+        // True: lines to read; false: no more input; null: the wait passed first.
+        private async Task<bool?> WaitToReadAsync(TimeSpan wait, CancellationToken cancellationToken)
+        {
+            if (wait <= TimeSpan.Zero)
+            {
+                return null;
+            }
+
+            using var timeout = new CancellationTokenSource(wait, host.Time);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+            try
+            {
+                return await _lines.Reader.WaitToReadAsync(linked.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+        }
+
+        private async Task ReadAsync(IReadOnlyList<string> inputs, CancellationToken cancellationToken)
+        {
+            try
+            {
+                foreach (var input in inputs)
+                {
+                    using var stream = Open(host, input);
+                    using var lines = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                    var number = 0;
+                    try
+                    {
+                        while (await lines.ReadLineAsync(cancellationToken) is { } line)
+                        {
+                            await _lines.Writer.WriteAsync(new InputLine(input, ++number, line), cancellationToken);
+                        }
+                    }
+                    catch (IOException ex)
+                    {
+                        throw new CliException(ExitCodes.Error, $"Can't read {input}: {ex.Message}");
+                    }
+
+                    await _lines.Writer.WriteAsync(new InputLine(input, number, null), cancellationToken);
+                }
+            }
+            finally
+            {
+                _lines.Writer.TryComplete();
+            }
+        }
     }
+
+    /// <summary>A line of <see cref="Input"/>; <see cref="Text"/> null marks the end of that input.</summary>
+    private readonly record struct InputLine(string Input, int Number, string? Text);
 
     private static Stream Open(CliHost host, string path)
     {
@@ -146,6 +334,9 @@ public static class IngestCommand
         string format, bool multiline, string? textLevel, IReadOnlyDictionary<string, JsonElement> added, TimeProvider time)
     {
         private StringBuilder? _pending;
+
+        /// <summary>Whether a text event is still being collected (<see cref="Flush"/> returns it).</summary>
+        public bool Holding => _pending is not null;
 
         public IEnumerable<LogEvent> Read(string line, string input, int number)
         {
@@ -290,7 +481,7 @@ public static class IngestCommand
                 }
 
                 var wait = RetryBackoff.Delay(attempt, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), result.RetryAfter);
-                await host.Error.WriteLineAsync($"Sending failed ({result.Error}); retrying in {Math.Ceiling(wait.TotalSeconds).ToString(CultureInfo.InvariantCulture)} s.");
+                await host.Error.WriteLineAsync($"Sending failed ({TerminalText.Escape(result.Error)}); retrying in {Math.Ceiling(wait.TotalSeconds).ToString(CultureInfo.InvariantCulture)} s.");
                 await Task.Delay(wait, host.Time, cancellationToken);
             }
         }

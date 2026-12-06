@@ -83,6 +83,9 @@ describe('Settings > Access tokens', () => {
     expect(await screen.findByTestId('new-access-token')).toHaveTextContent('ttu_secret-value')
     expect(screen.getByRole('status')).toHaveTextContent('won’t be shown again')
     expect(screen.getByRole('status')).toHaveTextContent('telltail login --server')
+    // The hint never puts the token on the command line (shell history): `--token -` asks for it or reads standard input.
+    expect(screen.getByRole('status')).toHaveTextContent(`telltail login --server ${window.location.origin} --token -`)
+    expect(screen.getByRole('status').textContent).not.toMatch(/--token (<token>|ttu_)/)
     const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ name: 'CI', expiresInDays: 30 })
     expect(await screen.findByRole('cell', { name: 'CI' })).toBeInTheDocument()

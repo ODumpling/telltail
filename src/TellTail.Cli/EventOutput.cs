@@ -9,7 +9,7 @@ namespace TellTail.Cli;
 
 /// <summary>
 /// Writes events as the API returns them (JSON objects) in an output format: <c>text</c> (a line per event, the exception
-/// below it), <c>json</c> (one JSON object per line), <c>csv</c> (<c>timestamp,level,message</c> and the chosen columns) or
+/// below it; control characters escaped by <see cref="TerminalText"/>), <c>json</c> (one JSON object per line), <c>csv</c> (<c>timestamp,level,message</c> and the chosen columns) or
 /// <c>clef</c> (re-ingestible with <c>telltail ingest</c>).
 /// </summary>
 public sealed class EventOutput
@@ -57,14 +57,15 @@ public sealed class EventOutput
                 _out.Write(Encoding.UTF8.GetString(buffer.WrittenSpan));
                 break;
             default:
-                _out.Write(Timestamp(e));
+                // For a terminal: control characters (escape sequences) in the event are shown, not run (TerminalText).
+                _out.Write(TerminalText.Escape(Timestamp(e)));
                 _out.Write(" [");
-                _out.Write(Abbreviation(String(e, "level")));
+                _out.Write(TerminalText.Escape(Abbreviation(String(e, "level"))));
                 _out.Write("] ");
-                _out.WriteLine(String(e, "message"));
+                _out.WriteLine(TerminalText.Escape(String(e, "message"), multiline: true));
                 if (String(e, "exception") is { Length: > 0 } exception)
                 {
-                    _out.WriteLine(exception.TrimEnd());
+                    _out.WriteLine(TerminalText.Escape(exception.TrimEnd(), multiline: true));
                 }
 
                 break;

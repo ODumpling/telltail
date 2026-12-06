@@ -65,7 +65,7 @@ public sealed class CliConfig
         }
     }
 
-    /// <summary>Writes the file whole (through a temporary file), owner-only on Unix.</summary>
+    /// <summary>Writes the file whole (through a new temporary file), owner-only on Unix.</summary>
     public void Save(string path)
     {
         var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
@@ -81,24 +81,37 @@ public sealed class CliConfig
             }
         }
 
+        // A temporary file left over by an earlier run (or put there by someone else) is never reused: it would keep its
+        // mode and owner. The new one is created exclusively, owner-only from the start, before the token is written.
         var temporary = path + ".tmp";
-        var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write, Share = FileShare.None };
+        File.Delete(temporary);
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
         if (!OperatingSystem.IsWindows())
         {
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
 
-        using (var stream = new FileStream(temporary, options))
+        try
         {
-            JsonSerializer.Serialize(stream, this, Json);
-        }
+            using (var stream = new FileStream(temporary, options))
+            {
+                JsonSerializer.Serialize(stream, this, Json);
+            }
 
-        if (!OperatingSystem.IsWindows())
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch
         {
-            // A temporary file left over by an earlier run keeps its old mode.
-            File.SetUnixFileMode(temporary, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-        }
+            try
+            {
+                File.Delete(temporary);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The first error is the one to report.
+            }
 
-        File.Move(temporary, path, overwrite: true);
+            throw;
+        }
     }
 }

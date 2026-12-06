@@ -15,7 +15,7 @@ public sealed class GlobalOptions
 
     public Option<string?> Token { get; } = new("--token")
     {
-        Description = "An access token (ttu_...) or API key (default: TELLTAIL_TOKEN, then the profile's)",
+        Description = "An access token (ttu_...) or API key (default: TELLTAIL_TOKEN, then the profile's); for login, '-' asks for it or reads standard input",
         Recursive = true,
     };
 

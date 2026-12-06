@@ -87,6 +87,10 @@ public static class EventCommands
                         .WithUrl(url, options =>
                         {
                             options.Headers["User-Agent"] = ApiClient.UserAgent;
+
+                            // Negotiate and the HTTP transports go through the CLI's own handler: no redirects (they would carry
+                            // the token elsewhere), default certificate checks. WebSockets never follow redirects either.
+                            options.HttpMessageHandlerFactory = _ => host.CreateHandler();
                             if (context.Token is { Length: > 0 } token)
                             {
                                 options.AccessTokenProvider = () => Task.FromResult<string?>(token);
@@ -151,7 +155,7 @@ public static class EventCommands
                 failures++;
                 var wait = RetryBackoff.Delay(failures, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30), null);
                 await host.Error.WriteLineAsync(
-                    $"Live tail connection lost ({lost}); retrying in {Math.Ceiling(wait.TotalSeconds).ToString(CultureInfo.InvariantCulture)} s.");
+                    $"Live tail connection lost ({TerminalText.Escape(lost)}); retrying in {Math.Ceiling(wait.TotalSeconds).ToString(CultureInfo.InvariantCulture)} s.");
                 try
                 {
                     await Task.Delay(wait, host.Time, cancellationToken);
