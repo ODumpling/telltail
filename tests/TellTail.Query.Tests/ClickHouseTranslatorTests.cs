@@ -21,12 +21,21 @@ public sealed class ClickHouseTranslatorTests
         + "JSONExtractRaw(acc.1, toInt64OrZero(k) + 1), ''), JSONExtractRaw(acc.1, k))])[1], arrayPushBack(acc.2, multiIf(JSONType(acc.1) = 'Array', "
         + "if(match(k, '^(0|[1-9][0-9]{0,9})$') AND toInt64OrZero(k) < 2147483647, toInt64OrZero(k) + 1, 0), JSONType(acc.1) = 'Object', "
         + "toInt64(indexOf(JSONExtractKeys(acc.1), k)), 0))), JSONExtract({tql0:String}, 'Array(String)'), (attributes, emptyArrayInt64()))";
-    private const string Exact = "arrayMap(t -> if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1]))) IN ('Int64', 'UInt64'), "
-        + $"toInt128OrNull(tupleElement(t, 1)), NULL), [{Walk}])[1]";
-    private const string IndexExact = "arrayMap(t -> if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1], tupleElement(t, 2)[2]))) "
-        + $"IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL), [{Walk}])[1]";
+    // The walk as (the leaf's text, its exact integer or NULL), for a value read exactly and as a double (ReadEach).
+    private const string Exact = "arrayMap(t -> (tupleElement(t, 1), if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1]))) IN ('Int64', 'UInt64'), "
+        + $"toInt128OrNull(tupleElement(t, 1)), NULL)), [{Walk}])[1]";
+    private const string IndexExact = "arrayMap(t -> (tupleElement(t, 1), if(if(has(tupleElement(t, 2), 0), '', toString(JSONType(attributes, tupleElement(t, 2)[1], tupleElement(t, 2)[2]))) "
+        + $"IN ('Int64', 'UInt64'), toInt128OrNull(tupleElement(t, 1)), NULL)), [{Walk}])[1]";
     private const string Str = "arrayMap(tql_r -> if(JSONType(tql_r) = 'String', JSONExtractString(tql_r), NULL), [" + Raw + "])[1]";
     private const string Bool = "arrayMap(tql_r -> if(JSONType(tql_r) = 'Bool', JSONExtractBool(tql_r) = 1, NULL), [" + Raw + "])[1]";
+
+    // A value read once for a whole comparison (ReadEach), as v: the raw text, or tupleElement(v, 1) of an exact read.
+    private static string StrOf(string v) => $"if(JSONType({v}) = 'String', JSONExtractString({v}), NULL)";
+    private static string NumOf(string v) =>
+        $"multiIf(JSONType({v}) IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat({v}), JSONType({v}) = 'Null' AND match({v}, '^-?[0-9]+$'), toFloat64OrNull({v}), NULL)";
+    private static string BoolOf(string v) => $"if(JSONType({v}) = 'Bool', JSONExtractBool({v}) = 1, NULL)";
+    private static string IsNullOf(string v) => $"JSONType({v}) = 'Null' AND NOT match({v}, '^-?[0-9]+$')";
+    private static string RawOf(int parameter) => Raw.Replace("{tql0:String}", $"{{tql{parameter}:String}}", StringComparison.Ordinal);
 
     private const string Rank = "(length(s) - 1) * {tql2:Float64}";
     private const string Lo = $"s[toUInt64(floor({Rank})) + 1]";
@@ -52,7 +61,42 @@ public sealed class ClickHouseTranslatorTests
         },
         { "@Message like 'a_b%'", "(message LIKE {tql0:String})", ["a\\_b%"] },
         { "@Level not in ['Error', 'Fatal']", "(NOT (level IN ({tql0:String}, {tql1:String})))", ["Error", "Fatal"] },
-        { "Service in ['a', 'b', null]", $"(coalesce({Str} IN ({{tql1:String}}, {{tql2:String}}), false) OR ({IsNull}))", ["[\"Service\"]", "a", "b"] },
+        // An in list's terms each read the value: it is walked once for all of them.
+        {
+            "Service in ['a', 'b', null]",
+            $"arrayMap(tql_v0_0 -> (coalesce({StrOf("tql_v0_0")} IN ({{tql1:String}}, {{tql2:String}}), false) OR ({IsNullOf("tql_v0_0")})), [{Raw}])[1]",
+            ["[\"Service\"]", "a", "b"]
+        },
+        {
+            "a in [1, 'x', true, null]",
+            $"arrayMap(tql_v0_0 -> (coalesce({NumOf("tql_v0_0")} = {{tql1:Float64}}, false) OR coalesce({StrOf("tql_v0_0")} = {{tql2:String}}, false) "
+                + $"OR coalesce({BoolOf("tql_v0_0")} = {{tql3:Bool}}, false) OR ({IsNullOf("tql_v0_0")})), [{Raw}])[1]",
+            ["[\"a\"]", 1.0, "x", true]
+        },
+        { "a in [1, 2]", $"coalesce(({Num} + 0) IN ({{tql1:Float64}}, {{tql2:Float64}}), false)", ["[\"a\"]", 1.0, 2.0] },
+
+        // Two properties compared as each type they can share: each is walked once for all of them.
+        {
+            "a = b",
+            $"arrayMap((tql_v0_0, tql_v0_1) -> (coalesce({StrOf("tql_v0_0")} = {StrOf("tql_v0_1")}, false) OR coalesce({NumOf("tql_v0_0")} = {NumOf("tql_v0_1")}, false) "
+                + $"OR coalesce({BoolOf("tql_v0_0")} = {BoolOf("tql_v0_1")}, false)), [{Raw}], [{RawOf(1)}])[1]",
+            ["[\"a\"]", "[\"b\"]"]
+        },
+        {
+            "a > b",
+            $"arrayMap((tql_v0_0, tql_v0_1) -> (coalesce({StrOf("tql_v0_0")} > {StrOf("tql_v0_1")}, false) OR coalesce({NumOf("tql_v0_0")} > {NumOf("tql_v0_1")}, false)), "
+                + $"[{Raw}], [{RawOf(1)}])[1]",
+            ["[\"a\"]", "[\"b\"]"]
+        },
+        { "a = b + 1", $"coalesce({Num} = ({Num.Replace("tql0", "tql1", StringComparison.Ordinal)} + toFloat64({{tql2:Float64}})), false)", ["[\"a\"]", "[\"b\"]", 1.0] },
+
+        // length(): text's code points, else an array's elements, from one walk.
+        {
+            "length(a) = 1",
+            $"coalesce(arrayMap(tql_v0_0 -> coalesce(toFloat64(lengthUTF8({StrOf("tql_v0_0")})), if(JSONType(tql_v0_0) = 'Array', toFloat64(JSONLength(tql_v0_0)), NULL)), "
+                + $"[{Raw}])[1] = toFloat64({{tql1:Float64}}), false)",
+            ["[\"a\"]", 1.0]
+        },
         { "@EventType in [-1, 4, 4.5, 5]", "(template_hash IN ({tql0:Float64}, {tql1:Float64}))", [4.0, 5.0] },
         { "@EventType = -1", "(toFloat64(template_hash) = toFloat64({tql0:Float64}))", [-1.0] },
         {
@@ -73,17 +117,22 @@ public sealed class ClickHouseTranslatorTests
         { "@Service != 'api'", "(NOT coalesce(service = {tql0:String}, false))", ["api"] },
         { "@Level >= 'Warning'", "coalesce(CASE level WHEN 'Verbose' THEN 0 WHEN 'Debug' THEN 1 WHEN 'Information' THEN 2 WHEN 'Warning' THEN 3 WHEN 'Error' THEN 4 WHEN 'Fatal' THEN 5 END >= {tql0:Float64}, false)", [3] },
         { "@EventType = 42", "(template_hash = {tql0:Float64})", [42.0] },
+        // Exactly and as a double, from one walk.
         {
             "n = 18446744073709551615",
-            $"coalesce({Exact} "
-                + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
+            $"arrayMap(tql_v0_0 -> coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = {{tql1:Float64}}, false), [{Exact}])[1]",
             ["[\"n\"]", 18446744073709551615.0, "18446744073709551615"]
         },
         {
             "a.`0` = 18446744073709551615",
-            $"coalesce({IndexExact} "
-                + $"= toInt128({{tql2:String}}), {Num} = {{tql1:Float64}}, false)",
+            $"arrayMap(tql_v0_0 -> coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = {{tql1:Float64}}, false), [{IndexExact}])[1]",
             ["[\"a\",\"0\"]", 18446744073709551615.0, "18446744073709551615"]
+        },
+        {
+            "n in [18446744073709551615, null]",
+            $"arrayMap(tql_v0_0 -> (coalesce(tupleElement(tql_v0_0, 2) = toInt128({{tql2:String}}), {NumOf("tupleElement(tql_v0_0, 1)")} = {{tql1:Float64}}, false) "
+                + $"OR ({IsNullOf("tupleElement(tql_v0_0, 1)")})), [{Exact}])[1]",
+            ["[\"n\"]", 18446744073709551615.0, "18446744073709551615"]
         },
         { "@Id = '0193a1b2-0000-7000-8000-000000000001'", "(id = {tql0:UUID})", [Guid.Parse("0193a1b2-0000-7000-8000-000000000001")] },
         // Ranges order ids by their bytes (their text), like the embedded store, not by ClickHouse's UUID order.

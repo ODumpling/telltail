@@ -63,6 +63,23 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(expected, IntegerLabels(IntegerEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
     }
 
+    /// <summary>
+    /// Comparisons that read a value as more than one type (two properties, <c>length()</c>, mixed in lists, exact
+    /// integers): the stores and live tail match the same events (#223).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Comparisons), MemberType = typeof(FilterCases))]
+    public async Task Comparisons_of_every_type_match_the_live_tail_predicate(string filter, string[] expected)
+    {
+        var data = await Backend.DatasetAsync("comparisons", ComparisonEvents);
+        var parsed = TqlParser.Parse(filter);
+
+        var stored = await data.Query.SearchAsync(new EventSearch { Filter = parsed, Limit = EventSearch.MaxLimit }, Ct);
+
+        Assert.Equal(expected, ComparisonLabels(stored));
+        Assert.Equal(expected, ComparisonLabels(ComparisonEvents.Where(EventPredicate.Compile(parsed, await data.Query.CaseMappingAsync(Ct)))));
+    }
+
     /// <summary>Regular expressions: the stores (RE2) and live tail (the .NET translation) match the same events.</summary>
     [Theory]
     [MemberData(nameof(FilterCases.Regex), MemberType = typeof(FilterCases))]
@@ -342,6 +359,9 @@ public abstract partial class StorageConformanceTests<TBackend>
 
     private static string[] IntegerLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(IntegerEvents, x => x.Id == e.Id)).Order().Select(i => $"i{i + 1}")];
+
+    private static string[] ComparisonLabels(IEnumerable<LogEvent> events) =>
+        [.. events.Select(e => Array.FindIndex(ComparisonEvents, x => x.Id == e.Id)).Order().Select(i => $"p{i + 1}")];
 
     private static string[] CasedLabels(IEnumerable<LogEvent> events) =>
         [.. events.Select(e => Array.FindIndex(CasedEvents, x => x.Id == e.Id)).Order().Select(i => $"c{i + 1}")];

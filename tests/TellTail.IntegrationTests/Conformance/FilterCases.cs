@@ -521,6 +521,83 @@ public static class FilterCases
         { "n = 9.223372036854775808e18", ["i3", "i4"] },
     };
 
+    /// <summary>
+    /// Values of every JSON type side by side: comparisons that read a value as more than one type (two properties, mixed
+    /// in lists, <c>length()</c>, exact integers), which ClickHouse reads once for all of them (#223).
+    /// </summary>
+    public static readonly LogEvent[] ComparisonEvents =
+    [
+        .. new[]
+        {
+            """{"a":1,"b":1,"s":"héllo","n":9007199254740993,"items":[1,"x"]}""",
+            """{"a":1,"b":1.0,"s":"😀x","n":9007199254740992,"items":[9007199254740993,"1",true]}""",
+            """{"a":"1","b":1,"s":[1,2,3],"n":"9007199254740993","items":[]}""",
+            // A double with the digits of an integer (stored as written, not through ingest, which writes it as one).
+            """{"a":"x","b":"x","s":[],"n":9007199254740993.0}""",
+            """{"a":true,"b":true,"s":"","n":null,"items":[null]}""",
+            """{"a":true,"b":"true","s":12345,"items":"x"}""",
+            """{"a":null,"b":null,"s":null,"n":18446744073709551615,"items":[18446744073709551615,null]}""",
+            """{"a":1,"s":{"k":"v"},"n":-9007199254740993}""",
+            "{}",
+            """{"a":[1,2],"b":[1,2],"s":["a"],"n":[9007199254740993]}""",
+            """{"a":{"k":1},"b":{"k":1},"s":"ab"}""",
+            """{"a":2,"b":1,"s":[[1],[2]]}""",
+            """{"a":"b","b":"a"}""",
+            """{"a":false,"b":true}""",
+            """{"a":9007199254740993,"b":9007199254740992}""",
+            """{"a":-0.0,"b":0}""",
+            """{"a":"x","b":"X"}""",
+            // A whole double ClickHouse re-serializes as digits it can't read back, beside the value (#218).
+            """{"a":{"x":1e20,"y":"q"},"b":"q","s":[1e20,"z"]}""",
+        }.Select((json, i) => Event($"50000000-0000-0000-0000-{i + 1:D12}", T0.AddSeconds(i), LogLevels.Information, "", (uint)i, json)),
+    ];
+
+    /// <summary>Over <see cref="ComparisonEvents"/>: the labels (p1 = the first event, ...) of the matches.</summary>
+    public static TheoryData<string, string[]> Comparisons => new()
+    {
+        // Two properties: equal as text, as numbers (doubles: 1 = 1.0, -0 = 0, integers beyond 2^53 rounded) or as
+        // booleans; null, arrays and objects never compare.
+        { "a = b", ["p1", "p2", "p4", "p5", "p15", "p16"] },
+        { "b = a", ["p1", "p2", "p4", "p5", "p15", "p16"] },
+        { "a != b", ["p3", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p17", "p18"] },
+        { "a > b", ["p12", "p13", "p17"] },
+        { "b < a", ["p12", "p13", "p17"] },
+        { "a >= b", ["p1", "p2", "p4", "p12", "p13", "p15", "p16", "p17"] },
+        { "a.y = b", ["p18"] },
+        { "items[?] = a", ["p1"] },
+        { "items[?] = n", ["p2", "p7"] },
+        { "items[*] = a", ["p3"] },
+
+        // length(): text's code points, an array's elements; null for anything else.
+        { "length(s) = 5", ["p1"] },
+        { "length(s) = 2", ["p2", "p11", "p12", "p18"] },
+        { "length(s) = 3", ["p3"] },
+        { "length(s) = 1", ["p10"] },
+        { "length(s) = 0", ["p4", "p5"] },
+        { "length(s) > 1", ["p1", "p2", "p3", "p11", "p12", "p18"] },
+        { "length(s) = null", ["p6", "p7", "p8", "p9", "p13", "p14", "p15", "p16", "p17"] },
+        { "length(items[?]) = 1", ["p1", "p2"] },
+
+        // In lists of every type.
+        { "a in [1, 'x', true, null]", ["p1", "p2", "p4", "p5", "p6", "p7", "p8", "p9", "p17"] },
+        { "a not in [1, 'x', true, null]", ["p3", "p10", "p11", "p12", "p13", "p14", "p15", "p16", "p18"] },
+        { "a in ['1', false, 0]", ["p3", "p14", "p16"] },
+        { "b in [1, 'x']", ["p1", "p2", "p3", "p4", "p12"] },
+        { "items[?] in [1, 'x', null]", ["p1", "p5", "p7"] },
+        { "items[?] in ['1', true]", ["p2"] },
+
+        // Integers beyond 2^53: exact against a stored integer, as a double against anything else.
+        { "n = 9007199254740993", ["p1", "p4"] },
+        { "n != 9007199254740993", ["p2", "p3", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16", "p17", "p18"] },
+        { "n > 9007199254740992", ["p1", "p7"] },
+        { "n = -9007199254740993", ["p8"] },
+        { "n in [9007199254740993, '9007199254740993', null]", ["p1", "p3", "p4", "p5", "p6", "p9", "p11", "p12", "p13", "p14", "p15", "p16", "p17", "p18"] },
+        { "n in [9007199254740992, 18446744073709551615]", ["p2", "p4", "p7"] },
+        { "items[?] = 9007199254740993", ["p2"] },
+        { "items[?] in [18446744073709551615, 'x']", ["p1", "p7"] },
+        { "n[?] = 9007199254740993", ["p10"] },
+    };
+
     /// <summary>Letters with upper and lower case only since Unicode 16, which stores may or may not lower-case (#186).</summary>
     public static readonly LogEvent[] CasedEvents =
     [

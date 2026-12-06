@@ -336,22 +336,26 @@ public static class SqlTranslator
                 return value is null ? "true" : $"({value} IS NULL)";
             }
 
-            var terms = new List<string>();
-            foreach (var (flag, type) in new[] { (ValueTypes.String, SqlType.String), (ValueTypes.Number, SqlType.Number), (ValueTypes.Boolean, SqlType.Boolean) })
+            var types = new[] { (ValueTypes.String, SqlType.String), (ValueTypes.Number, SqlType.Number), (ValueTypes.Boolean, SqlType.Boolean) }
+                .Where(t => (c.Types & t.Item1) != 0).Select(t => t.Item2).ToList();
+            string Terms()
             {
-                if ((c.Types & flag) != 0)
+                var terms = types.Select(type =>
                 {
                     var (left, right) = type == SqlType.Number ? (Number(c.Left), Number(c.Right)) : (Typed(c.Left, type)!, Typed(c.Right, type)!);
-                    terms.Add($"coalesce({left} {Symbol(c.Operator)} {right}, false)");
-                }
+                    return $"coalesce({left} {Symbol(c.Operator)} {right}, false)";
+                }).ToList();
+                return terms.Count switch
+                {
+                    0 => "false",
+                    1 => terms[0],
+                    _ => $"({string.Join(" OR ", terms)})",
+                };
             }
 
-            return terms.Count switch
-            {
-                0 => "false",
-                1 => terms[0],
-                _ => $"({string.Join(" OR ", terms)})",
-            };
+            // A property compared as more than one type (a = b: text, number and boolean) is read once for all of them.
+            var read = types.Count > 1 ? new[] { c.Left, c.Right }.OfType<Property>().Where(IsJson).ToList() : [];
+            return read.Count > 0 ? ReadEach(read, exact: false, Terms) : Terms();
         }
 
         // The operand as a number, NULL when it has none: arithmetic that isn't a number (inf - inf) is NULL here, at
@@ -470,7 +474,7 @@ public static class SqlTranslator
                 case TqlFunction.Upper:
                     return dialect.ToUpper(Text(arguments[0]));
                 case TqlFunction.Length when arguments[0] is AttributeProperty or ElementProperty:
-                    return SharingKeys(() =>
+                    return ReadEach([(Property)arguments[0]], exact: false, () =>
                     {
                         // Text's code points (from a typed column, when the source has one), else an array's elements.
                         var text = dialect.Length(Text(arguments[0]));
@@ -548,19 +552,11 @@ public static class SqlTranslator
 
         private string Comparison(Comparison c)
         {
-            if (_listKeys is null && c.Property is AttributeProperty or ElementProperty && c.Value is NumberLiteral { IsBeyondDouble: true })
+            if (IsJson(c.Property) && c.Value is NumberLiteral { IsBeyondDouble: true } && !_read.ContainsKey(c.Property))
             {
-                // Read twice (exactly, and as a double): both reads walk the path through the same parameters, so the
-                // backend can walk it once.
-                _listKeys = [];
-                try
-                {
-                    return Comparison(c);
-                }
-                finally
-                {
-                    _listKeys = null;
-                }
+                // Read twice (exactly, and as a double), from one read of the value. (An in list reads it for all its
+                // values: exactly too, when it holds such an integer.)
+                return ReadEach([c.Property], exact: true, () => Comparison(c));
             }
 
             // != is not(=), so it holds wherever = is false, including for a missing or differently typed value.
@@ -640,6 +636,18 @@ public static class SqlTranslator
             _listKeys = [];
             try
             {
+                if (IsJson(list.Property))
+                {
+                    // Each term (see InListTerms) reads the property: it is read once for all of them.
+                    var exact = list.Values.Count(v => v is NumberLiteral { IsBeyondDouble: true });
+                    var groups = list.Values.Where(v => v is not NumberLiteral { IsBeyondDouble: true })
+                        .Select(v => v is NullLiteral ? null : (SqlType?)Value(v).Type).Distinct().Count();
+                    if (exact + groups > 1)
+                    {
+                        return ReadEach([list.Property], exact: exact > 0, () => InListTerms(list));
+                    }
+                }
+
                 return InListTerms(list);
             }
             finally
@@ -762,41 +770,73 @@ public static class SqlTranslator
         }
 
         // Where an attribute's or element's JSON is: the column holding it (the attributes, or the element the innermost
-        // ArrayMatch is testing) and the path in it (bound), with that path's keys.
-        private (string Column, string Path, IReadOnlyList<string> Keys) Json(Property property) => property switch
+        // ArrayMatch is testing) and the path in it (bound), with that path's keys; or where ReadEach read it.
+        private (string Column, string Path, IReadOnlyList<string> Keys) Json(Property property)
         {
-            AttributeProperty a => (AttributesColumn, Key(dialect.JsonPath(a.Path)), a.Path),
-            ElementProperty e => (_elements.Peek(), Key(dialect.JsonPath(e.Path)), e.Path),
-            _ => throw Unsupported(property),
-        };
+            var (column, keys) = property switch
+            {
+                AttributeProperty a => (AttributesColumn, a.Path),
+                ElementProperty e => (_elements.Peek(), e.Path),
+                _ => throw Unsupported(property),
+            };
+            return _read.TryGetValue(property, out var read) ? (read.Column, read.Path, keys) : (column, Key(dialect.JsonPath(keys)), keys);
+        }
+
+        private static bool IsJson(Property property) => property is AttributeProperty or ElementProperty;
 
         // The columns ArrayMatch conditions read their elements from, innermost on top.
         private readonly Stack<string> _elements = new();
 
+        // Properties (these nodes of the filter) that the expression being written reads where ReadEach read them.
+        private readonly Dictionary<Property, JsonRead> _read = new(ReferenceEqualityComparer.Instance);
+
+        // ReadEach calls around the expression being written: each names its values after its depth.
+        private int _reads;
+
+        // body, with each of the JSON properties read once for it (see ISqlDialect.ReadEach); exact: also read with JsonInteger.
+        private string ReadEach(IReadOnlyList<Property> properties, bool exact, Func<string> body)
+        {
+            properties = [.. properties.Where(p => !_read.ContainsKey(p))];
+            if (properties.Count == 0)
+            {
+                return body();
+            }
+
+            var values = properties.Select(p =>
+            {
+                var (column, path, keys) = Json(p);
+                return new JsonRead(column, path, exact ? keys : null);
+            }).ToList();
+
+            return dialect.ReadEach(values, "tql_v" + _reads, read =>
+            {
+                _reads++;
+                for (var i = 0; i < properties.Count; i++)
+                {
+                    _read.Add(properties[i], read[i]);
+                }
+
+                try
+                {
+                    return body();
+                }
+                finally
+                {
+                    foreach (var property in properties)
+                    {
+                        _read.Remove(property);
+                    }
+
+                    _reads--;
+                }
+            });
+        }
+
         private string Resource(ResourceProperty resource) => dialect.MapValue(ResourceColumn, Key(resource.Key));
 
-        // In an in list (and an exact integer comparison), each read of the property goes through the same parameter, so
-        // the SQL repeats one expression (which the backend can compute once) rather than one per read.
+        // In an in list, each read of the property goes through the same parameter (a resource key: its terms read the
+        // map each), so the SQL repeats one expression rather than one per read.
         private Dictionary<string, string>? _listKeys;
-
-        // Runs write with each path bound once (see _listKeys).
-        private string SharingKeys(Func<string> write)
-        {
-            if (_listKeys is not null)
-            {
-                return write();
-            }
-
-            _listKeys = [];
-            try
-            {
-                return write();
-            }
-            finally
-            {
-                _listKeys = null;
-            }
-        }
 
         private string Key(string key)
         {
