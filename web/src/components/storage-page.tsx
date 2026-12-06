@@ -15,7 +15,7 @@ import { defaultUsageRange } from '@/lib/storage-usage'
 export function StoragePage() {
   const { data, isPending, isError, isFetching, refetch } = useQuery(storageQuery)
   const { data: auth } = useQuery(authStateQuery)
-  const canChangeRetention = hasRole(auth, 'Admin')
+  const isAdmin = hasRole(auth, 'Admin')
   const search = useSearch({ from: '/settings/storage' })
   const navigate = useNavigate({ from: '/settings/storage' })
   // When the usage breakdown's range ends: set on a new range and on Refresh, so its views and links share one span.
@@ -53,7 +53,7 @@ export function StoragePage() {
       ) : (
         <>
           <StorageStats usage={data} />
-          {canChangeRetention && (
+          {isAdmin && (
             <StorageUsageSection
               range={search.range ?? defaultUsageRange}
               by={search.by ?? 'service'}
@@ -76,7 +76,7 @@ export function StoragePage() {
           <div className="flex flex-col gap-1">
             <h3 className="text-base font-semibold tracking-tight">Retention</h3>
             <RetentionRunSummary run={data.lastRetentionRun} />
-            {canChangeRetention && (
+            {isAdmin && (
               <p className="text-sm">
                 <Link to="/settings/retention" className="underline underline-offset-4 hover:text-foreground">
                   Retention settings
@@ -84,7 +84,7 @@ export function StoragePage() {
               </p>
             )}
           </div>
-          {canChangeRetention && <StorageMigrationSection />}
+          {isAdmin && <StorageMigrationSection />}
           <h3 className="mt-2 text-base font-semibold tracking-tight">Event segments</h3>
           {data.segments.length === 0 ? (
             <p className="text-sm text-muted-foreground">No sealed event segments yet.</p>

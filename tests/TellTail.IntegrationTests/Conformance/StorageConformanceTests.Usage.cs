@@ -109,6 +109,31 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task Usage_without_bytes_counts_events_only()
+    {
+        var services = await UsageAsync($"by=service&bytes=false&{UsageRange}");
+        var trend = await UsageAsync("by=time&bytes=false&from=2026-12-04T10:00:00Z&to=2026-12-04T13:00:00Z");
+        var signals = await UsageAsync($"by=signal&bytes=false&{UsageRange}");
+
+        // Ranked by events (sort defaults to them), every byte count 0.
+        Assert.Equal(
+            Expected(e => e.Service).OrderByDescending(g => g.Events).ThenBy(g => g.Key ?? "￿", StringComparer.Ordinal).Select(g => $"{g.Key}|{g.Events}|0"),
+            Groups(services));
+        Assert.Equal(
+            ["10:00|1|0", "10:20|1|0", "11:04|1|0", "11:30|1|0", "12:14|1|0"],
+            trend.GetProperty("groups").EnumerateArray().Select(g =>
+                $"{g.GetProperty("key").GetDateTimeOffset().UtcDateTime:HH:mm}|{g.GetProperty("events").GetInt64()}|{g.GetProperty("bytes").GetInt64()}"));
+        foreach (var result in new[] { services, trend, signals })
+        {
+            Assert.Equal(0, result.GetProperty("total").GetProperty("bytes").GetInt64());
+            Assert.All(result.GetProperty("groups").EnumerateArray(), g => Assert.Equal(0, g.GetProperty("bytes").GetInt64()));
+        }
+
+        Assert.Equal(UsageEvents.Length, services.GetProperty("total").GetProperty("events").GetInt64());
+        Assert.Equal(UsageEvents.Length, trend.GetProperty("total").GetProperty("events").GetInt64());
+    }
+
+    [Fact]
     public async Task Usage_by_signal_counts_each_signal_and_they_may_overlap()
     {
         var data = await Backend.DatasetAsync("usage", UsageData);

@@ -78,7 +78,7 @@ const responses: Record<UsageBy, (url: URL) => StorageUsageBreakdown> = {
     }),
 }
 
-function stub(role: Role = 'Admin') {
+function stub(role: Role = 'Admin', overrides: Partial<typeof responses> = {}) {
   const usageRequests: URL[] = []
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = new URL(String(input), 'http://localhost')
@@ -88,7 +88,8 @@ function stub(role: Role = 'Admin') {
     if (url.pathname === '/api/admin/storage/migration') return new Response(null, { status: 404 })
     if (url.pathname === '/api/admin/storage/usage') {
       usageRequests.push(url)
-      return Response.json(responses[url.searchParams.get('by') as UsageBy](url))
+      const by = url.searchParams.get('by') as UsageBy
+      return Response.json((overrides[by] ?? responses[by])(url))
     }
     return new Response(null, { status: 404 })
   })
@@ -106,7 +107,7 @@ describe('Settings > Storage > What fills the store', () => {
     vi.useRealTimers()
   })
 
-  it('shows the trend, the breakdown with the rest as Other, and the noisiest event types linking to their events', async () => {
+  it('shows events over time, the breakdown with the rest as Other, and the noisiest event types linking to their events', async () => {
     const requests = stub()
 
     renderApp('/settings/storage')
@@ -118,14 +119,22 @@ describe('Settings > Storage > What fills the store', () => {
     expect(rows[0]).toHaveTextContent('75.0%')
     expect(rows[2]).toHaveTextContent('20.0%')
 
-    expect(await screen.findByText(/events · about 195 KB · 15 min per point/)).toBeInTheDocument()
-    expect(screen.getByRole('img', { name: 'Events ingested over time' })).toBeInTheDocument()
+    // The trend counts events only; the range's size comes from the breakdown.
+    expect(await screen.findByText('1,000 events · 15 min per point')).toBeInTheDocument()
+    expect(screen.getByText(/each event’s own timestamp, not when it was ingested/)).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'Events over time' })).toBeInTheDocument()
+    expect(screen.getByText('1,000 events in this range · about 195 KB')).toBeInTheDocument()
 
     // The three views cover the same last 24 hours.
     const ranges = new Set(requests.map((u) => `${u.searchParams.get('from')}|${u.searchParams.get('to')}`))
     expect(ranges).toEqual(new Set(['2026-12-03T12:00:00.000Z|2026-12-04T12:00:00.000Z']))
     expect(requests.map((u) => u.searchParams.get('by')).sort()).toEqual(['eventType', 'service', 'time'])
     expect(requests.find((u) => u.searchParams.get('by') === 'eventType')!.searchParams.get('sort')).toBe('events')
+    expect(requests.map((u) => `${u.searchParams.get('by')}:${u.searchParams.get('bytes')}:${u.searchParams.get('top')}`).sort()).toEqual([
+      'eventType:null:10',
+      'service:null:10',
+      'time:false:null',
+    ])
 
     const noisy = await screen.findByRole('table', { name: 'Noisiest event types' })
     const link = within(noisy).getByRole('link', { name: 'View events: Order {Id} placed' })
@@ -155,6 +164,49 @@ describe('Settings > Storage > What fills the store', () => {
     const link = within(table).getByRole('link', { name: 'View events: Errors' })
     expect(new URL(link.getAttribute('href')!, 'http://localhost').searchParams.get('signals')).toBe('4')
     expect(requests.some((u) => u.searchParams.get('by') === 'signal')).toBe(true)
+  })
+
+  it('says why no signal is counted when every one is skipped', async () => {
+    stub('Admin', { signal: (url) => breakdown('signal', url, { total: { events: 0, bytes: 0 }, skipped: 3 }) })
+    const user = userEvent.setup()
+    renderApp('/settings/storage?by=signal')
+
+    expect(await screen.findByText(/3 signals aren’t counted/)).toBeInTheDocument()
+    expect(screen.queryByText('No signals yet.')).not.toBeInTheDocument()
+    expect(screen.queryByRole('table', { name: 'Usage by signal' })).not.toBeInTheDocument()
+
+    // Without signals at all it says so.
+    stub('Admin', { signal: (url) => breakdown('signal', url, { total: { events: 0, bytes: 0 } }) })
+    await user.click(within(screen.getByRole('group', { name: 'Usage time range' })).getByRole('button', { name: 'Last hour' }))
+    expect(await screen.findByText('No signals yet.')).toBeInTheDocument()
+  })
+
+  it('shares one query between the breakdown by event type ranked by events and the noisiest event types', async () => {
+    const requests = stub()
+    renderApp('/settings/storage?by=eventType&sort=events')
+
+    await screen.findByRole('table', { name: 'Usage by event type' })
+    await screen.findByRole('table', { name: 'Noisiest event types' })
+    expect(requests.filter((u) => u.searchParams.get('by') === 'eventType')).toHaveLength(1)
+  })
+
+  it('keeps the views on screen while Refresh loads the range again', async () => {
+    const requests = stub()
+    const user = userEvent.setup()
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Usage by service' })
+    await screen.findByRole('table', { name: 'Noisiest event types' })
+    vi.setSystemTime(now + 60_000)
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    expect(screen.getByRole('table', { name: 'Usage by service' })).toBeInTheDocument()
+    expect(screen.queryByText('Loading the breakdown…')).not.toBeInTheDocument()
+    await waitFor(() =>
+      expect(new Set(requests.filter((u) => u.searchParams.get('to') === '2026-12-04T12:01:00.000Z').map((u) => u.searchParams.get('by')))).toEqual(
+        new Set(['time', 'service', 'eventType']),
+      ),
+    )
   })
 
   it('ranks by events and changes the range', async () => {

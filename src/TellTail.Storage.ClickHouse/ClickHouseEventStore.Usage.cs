@@ -14,8 +14,11 @@ public sealed partial class ClickHouseEventStore
         var parameters = new ClickHouseParameterCollection();
         var conditions = TimeConditions(query.From, query.To, parameters, "timestamp");
         var statement = query.By == UsageGroup.Filter
-            ? SqlTranslator.TranslateUsageFilters(query.Filters, ClickHouseDialect.Instance, "events", conditions, now: query.Now)
-            : SqlTranslator.TranslateUsage(query.By, query.ByEvents, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}", query.Bucket);
+            ? SqlTranslator.TranslateUsageFilters(
+                query.Filters, ClickHouseDialect.Instance, "events", conditions, now: query.Now, includeBytes: query.IncludeBytes)
+            : SqlTranslator.TranslateUsage(
+                query.By, query.ByEvents, ClickHouseDialect.Instance, "events", conditions, "{limit:UInt32}", query.Bucket,
+                includeBytes: query.IncludeBytes);
         AddParameters(parameters, statement.Parameters);
         if (query.By != UsageGroup.Filter)
         {

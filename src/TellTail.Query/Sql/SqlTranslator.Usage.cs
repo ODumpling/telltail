@@ -33,6 +33,9 @@ public static partial class SqlTranslator
     private static readonly string[] SizedColumns = ["level", "message_template", "message"];
     private static readonly string[] NullableSizedColumns = ["exception", "service", "environment", "trace_id", "span_id"];
 
+    // A count-only breakdown's bytes: no column read.
+    private const string NoBytes = "CAST(0 AS BIGINT)";
+
     /// <summary>
     /// SQL expression: an event's estimated stored size in bytes, as a 64-bit integer: its text uncompressed (as UTF-8:
     /// level, message template, message, exception, service, environment, trace and span ids, the attributes' JSON text,
@@ -70,9 +73,12 @@ public static partial class SqlTranslator
     /// <param name="limit">Placeholder (or number) for the row limit.</param>
     /// <param name="bucket">For <see cref="UsageGroup.Time"/>: the bucket width (whole milliseconds).</param>
     /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
+    /// <param name="includeBytes">
+    /// Estimate bytes; when false they are all 0 and the query reads only the key's columns (a count-only scan).
+    /// </param>
     public static SqlStatement TranslateUsage(
         UsageGroup group, bool byEvents, ISqlDialect dialect, string source, IReadOnlyList<string> conditions, string limit,
-        TimeSpan? bucket = null, string parameterPrefix = "tql")
+        TimeSpan? bucket = null, string parameterPrefix = "tql", bool includeBytes = true)
     {
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, TqlTarget.Events, null, DateTimeOffset.UtcNow);
@@ -99,8 +105,8 @@ public static partial class SqlTranslator
             .Append("SELECT u_key, u_events, u_bytes, CAST(sum(u_events) OVER () AS BIGINT) AS u_total_events, ")
             .Append("CAST(sum(u_bytes) OVER () AS BIGINT) AS u_total_bytes, CAST(count(*) OVER () AS BIGINT) AS u_groups")
             .Append(label.Length > 0 ? ", u_label" : "")
-            .Append(" FROM (SELECT ").Append(key).Append(" AS u_key, CAST(count(*) AS BIGINT) AS u_events, CAST(sum(")
-            .Append(EventBytes(dialect)).Append(") AS BIGINT) AS u_bytes").Append(label)
+            .Append(" FROM (SELECT ").Append(key).Append(" AS u_key, CAST(count(*) AS BIGINT) AS u_events, ")
+            .Append(includeBytes ? $"CAST(sum({EventBytes(dialect)}) AS BIGINT)" : NoBytes).Append(" AS u_bytes").Append(label)
             .Append(" FROM ").Append(source);
         if (conditions.Count > 0)
         {
@@ -121,16 +127,19 @@ public static partial class SqlTranslator
     /// <param name="parameterPrefix">Parameter names are this plus a counter; pick one other parameters of the query don't use.</param>
     /// <param name="columns">Typed columns <paramref name="source"/> has for attribute values (see <see cref="Translate"/>).</param>
     /// <param name="now">The time <c>now()</c> stands for; the current time when null.</param>
+    /// <param name="includeBytes">
+    /// Estimate bytes; when false they are all 0 and the query reads only the filters' columns (a count-only scan).
+    /// </param>
     public static SqlStatement TranslateUsageFilters(
         IReadOnlyList<Predicate> filters, ISqlDialect dialect, string source, IReadOnlyList<string> conditions,
-        string parameterPrefix = "tql", AttributeColumns? columns = null, DateTimeOffset? now = null)
+        string parameterPrefix = "tql", AttributeColumns? columns = null, DateTimeOffset? now = null, bool includeBytes = true)
     {
         ArgumentNullException.ThrowIfNull(filters);
         ArgumentNullException.ThrowIfNull(dialect);
         var context = new Context(dialect, parameterPrefix, TqlTarget.Events, columns, now ?? DateTimeOffset.UtcNow);
 
         // Each filter is evaluated once per event, in the subquery; the outer query sums its matches.
-        var inner = new StringBuilder("SELECT ").Append(EventBytes(dialect)).Append(" AS u_size");
+        var inner = new StringBuilder("SELECT ").Append(includeBytes ? EventBytes(dialect) : NoBytes).Append(" AS u_size");
         var outer = new StringBuilder("SELECT CAST(count(*) AS BIGINT) AS u_events, CAST(coalesce(sum(u_size), 0) AS BIGINT) AS u_bytes");
         for (var i = 0; i < filters.Count; i++)
         {

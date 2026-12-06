@@ -70,6 +70,32 @@ public sealed class UsageTranslatorTests
     }
 
     [Fact]
+    public void Count_only_breakdowns_read_no_text_for_bytes()
+    {
+        var duckDb = SqlTranslator.TranslateUsage(
+            UsageGroup.Time, false, DuckDbDialect.Instance, "events", [], "$limit", TimeSpan.FromMinutes(5), includeBytes: false);
+        var clickHouse = SqlTranslator.TranslateUsage(
+            UsageGroup.EventType, true, ClickHouseDialect.Instance, "events", [], "{limit:UInt32}", includeBytes: false);
+        var filters = SqlTranslator.TranslateUsageFilters(
+            [TqlParser.Parse("@Service = 'api'")], ClickHouseDialect.Instance, "events", [], includeBytes: false);
+
+        Assert.Equal(
+            "SELECT u_key, u_events, u_bytes, CAST(sum(u_events) OVER () AS BIGINT) AS u_total_events, CAST(sum(u_bytes) OVER () AS BIGINT) AS u_total_bytes, "
+            + "CAST(count(*) OVER () AS BIGINT) AS u_groups FROM (SELECT time_bucket(to_milliseconds($tql0), timestamp, TIMESTAMPTZ '1970-01-01 00:00:00+00') AS u_key, "
+            + "CAST(count(*) AS BIGINT) AS u_events, CAST(0 AS BIGINT) AS u_bytes FROM events GROUP BY u_key) AS u ORDER BY u_key ASC LIMIT $limit",
+            duckDb.Sql);
+        Assert.Contains("CAST(count(*) AS BIGINT) AS u_events, CAST(0 AS BIGINT) AS u_bytes, min(message_template) AS u_label FROM events", clickHouse.Sql, StringComparison.Ordinal);
+        Assert.StartsWith("SELECT CAST(count(*) AS BIGINT) AS u_events, CAST(coalesce(sum(u_size), 0) AS BIGINT) AS u_bytes", filters.Sql, StringComparison.Ordinal);
+        Assert.Contains("FROM (SELECT CAST(0 AS BIGINT) AS u_size, (", filters.Sql, StringComparison.Ordinal);
+        Assert.All([duckDb.Sql, clickHouse.Sql, filters.Sql], sql =>
+        {
+            Assert.DoesNotContain("length(", sql, StringComparison.Ordinal);
+            Assert.DoesNotContain("message,", sql, StringComparison.Ordinal);
+            Assert.DoesNotContain("attributes", sql, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
     public void Filters_are_each_evaluated_once_in_one_scan_with_their_text_bound()
     {
         var result = SqlTranslator.TranslateUsageFilters(

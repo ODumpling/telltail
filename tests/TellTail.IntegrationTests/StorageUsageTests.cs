@@ -22,6 +22,7 @@ public sealed class StorageUsageTests : IAsyncDisposable
     [InlineData("", "by")]
     [InlineData("by=host", "by")]
     [InlineData("by=service&sort=size", "sort")]
+    [InlineData("by=service&sort=bytes&bytes=false", "sort")]
     [InlineData("by=service&top=0", "top")]
     [InlineData("by=service&top=101", "top")]
     [InlineData("by=service&from=2026-12-04T10:00:00Z&to=2026-12-04T10:00:00Z", "from")]
@@ -34,14 +35,44 @@ public sealed class StorageUsageTests : IAsyncDisposable
     }
 
     [Theory]
-    [InlineData("Service")]
-    [InlineData("EVENTTYPE")]
-    [InlineData("time")]
-    public async Task Takes_group_names_in_any_case(string by)
+    [InlineData("Service", "service")]
+    [InlineData("EVENTTYPE", "eventType")]
+    [InlineData("time", "time")]
+    [InlineData("SIGNAL", "signal")]
+    public async Task Takes_group_names_in_any_case_and_echoes_the_canonical_one(string by, string canonical)
     {
         var response = await _server.CreateAuthenticatedClient().GetAsync($"/api/admin/storage/usage?by={by}", Ct);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(canonical, (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("by").GetString());
+    }
+
+    [Fact]
+    public async Task Without_signals_returns_none()
+    {
+        var result = await _server.CreateAuthenticatedClient().GetFromJsonAsync<JsonElement>("/api/admin/storage/usage?by=signal", Ct);
+
+        Assert.Equal(0, result.GetProperty("groups").GetArrayLength());
+        Assert.Equal(0, result.GetProperty("skipped").GetInt32());
+    }
+
+    [Fact]
+    public async Task Skips_signals_past_the_filter_text_cap()
+    {
+        var client = _server.CreateAuthenticatedClient();
+        // Each filter is 4,000 characters (the most a signal takes): 8 add up to the 32,000 counted, the 9th is skipped.
+        var filter = "@Message = '" + new string('a', 4000 - "@Message = ''".Length) + "'";
+        for (var i = 0; i < 9; i++)
+        {
+            var created = await client.PostAsJsonAsync("/api/signals", new { title = $"long {i}", filter }, Ct);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        }
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/admin/storage/usage?by=signal", Ct);
+
+        Assert.Equal(8, result.GetProperty("groups").GetArrayLength());
+        Assert.Equal(1, result.GetProperty("skipped").GetInt32());
+        Assert.DoesNotContain(result.GetProperty("groups").EnumerateArray(), g => g.GetProperty("label").GetString() == "long 8");
     }
 
     [Fact]

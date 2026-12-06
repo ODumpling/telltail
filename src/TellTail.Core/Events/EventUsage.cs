@@ -17,6 +17,12 @@ public sealed record EventUsageQuery
     /// <summary>Most filters one <see cref="UsageGroup.Filter"/> breakdown reads.</summary>
     public const int MaxFilters = 50;
 
+    /// <summary>
+    /// Most characters of TQL the filters of one <see cref="UsageGroup.Filter"/> breakdown add up to (besides
+    /// <see cref="MaxFilters"/>): their SQL fits the query size a store takes even for filters that translate longest.
+    /// </summary>
+    public const int MaxFilterText = 32_000;
+
     public required UsageGroup By { get; init; }
 
     /// <summary>Only events at or after this time.</summary>
@@ -34,6 +40,12 @@ public sealed record EventUsageQuery
 
     /// <summary>Rank groups by events instead of estimated bytes.</summary>
     public bool ByEvents { get; init; }
+
+    /// <summary>
+    /// Estimate bytes (<see cref="SqlTranslator.EventBytes"/>). When false every byte count is 0 and the scan reads only
+    /// what the groups or filters need, not the events' text.
+    /// </summary>
+    public bool IncludeBytes { get; init; } = true;
 
     /// <summary>For <see cref="UsageGroup.Time"/>: the bucket width (whole milliseconds).</summary>
     public TimeSpan? Bucket { get; init; }

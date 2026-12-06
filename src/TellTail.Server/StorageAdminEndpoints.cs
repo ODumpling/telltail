@@ -39,6 +39,9 @@ public static class StorageAdminEndpoints
         ["time"] = UsageGroup.Time,
     };
 
+    // The name a response echoes for each group, whatever the request's casing.
+    private static readonly Dictionary<UsageGroup, string> UsageGroupNames = UsageGroups.ToDictionary(p => p.Value, p => p.Key);
+
     public static RouteGroupBuilder MapStorageAdminEndpoints(this RouteGroupBuilder api)
     {
         api.MapGet("/admin/storage", GetStorage).WithName("GetStorage").RequireAuthorization(UserAuthentication.ViewerPolicy);
@@ -51,10 +54,11 @@ public static class StorageAdminEndpoints
     /// <see cref="DefaultUsageRange"/>, or <c>Query:MaxRange</c> when shorter, before <c>to</c>) to <c>to</c> (exclusive, default now), <c>by</c> <c>service</c>,
     /// <c>level</c>, <c>eventType</c> (the <c>top</c> largest, by <c>sort</c> <c>bytes</c> or <c>events</c>, plus the
     /// rest as <c>other</c>), <c>signal</c> (each saved signal: they may overlap) or <c>time</c> (buckets of a width
-    /// picked for the range). <c>Query:*</c> limits apply.
+    /// picked for the range). <c>bytes=false</c> counts events only (every byte count 0; groups rank by events), a
+    /// lighter scan. <c>Query:*</c> limits apply.
     /// </summary>
     private static async Task<IResult> GetUsage(
-        string? by, DateTimeOffset? from, DateTimeOffset? to, int? top, string? sort, IEventQuery events, SignalService signals,
+        string? by, DateTimeOffset? from, DateTimeOffset? to, int? top, string? sort, bool? bytes, IEventQuery events, SignalService signals,
         IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
@@ -67,6 +71,10 @@ public static class StorageAdminEndpoints
         if (sort is not null && !sort.Equals("bytes", StringComparison.OrdinalIgnoreCase) && !sort.Equals("events", StringComparison.OrdinalIgnoreCase))
         {
             errors["sort"] = ["Use bytes or events."];
+        }
+        else if (bytes == false && "bytes".Equals(sort, StringComparison.OrdinalIgnoreCase))
+        {
+            errors["sort"] = ["Ranking by bytes needs them: drop bytes=false or sort by events."];
         }
 
         if (top is < 1 or > EventUsageQuery.MaxTop)
@@ -97,25 +105,28 @@ public static class StorageAdminEndpoints
             From = start,
             To = end,
             Top = top ?? EventUsageQuery.DefaultTop,
-            ByEvents = "events".Equals(sort, StringComparison.OrdinalIgnoreCase),
+            ByEvents = bytes == false || "events".Equals(sort, StringComparison.OrdinalIgnoreCase),
+            IncludeBytes = bytes != false,
             Now = time.GetUtcNow(),
         };
 
+        var name = UsageGroupNames[group];
         if (group == UsageGroup.Time)
         {
             var bucket = TrendBucket(start, end);
             var trend = await events.UsageAsync(query with { Bucket = bucket }, cancellationToken);
             return TypedResults.Ok(new StorageUsageDto(
-                by!, start, end, trend.Total, [.. trend.Rows.Select(r => new UsageGroupDto(r.Key, null, r.Events, r.Bytes))], null,
+                name, start, end, trend.Total, [.. trend.Rows.Select(r => new UsageGroupDto(r.Key, null, r.Events, r.Bytes))], null,
                 (long)bucket.TotalMilliseconds));
         }
 
         if (group == UsageGroup.Filter)
         {
-            // Signals in their list order (by title); ones whose filter no longer parses, and any past the cap, are skipped.
+            // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals
+            // and on their filters' text, which keeps the query within the size a store takes), are skipped.
             var counted = new List<Signal>();
             var filters = new List<Predicate>();
-            var skipped = 0;
+            var (skipped, text) = (0, 0);
             foreach (var signal in await signals.ListAsync(cancellationToken))
             {
                 Predicate filter;
@@ -129,7 +140,7 @@ public static class StorageAdminEndpoints
                     continue;
                 }
 
-                if (filters.Count == EventUsageQuery.MaxFilters)
+                if (filters.Count == EventUsageQuery.MaxFilters || text + signal.Filter.Length > EventUsageQuery.MaxFilterText)
                 {
                     skipped++;
                     continue;
@@ -137,6 +148,13 @@ public static class StorageAdminEndpoints
 
                 counted.Add(signal);
                 filters.Add(filter);
+                text += signal.Filter.Length;
+            }
+
+            // Nothing to count: no scan (the total stays 0).
+            if (filters.Count == 0)
+            {
+                return TypedResults.Ok(new StorageUsageDto(name, start, end, new UsageAmount(0, 0), [], null, null) { Skipped = skipped });
             }
 
             var matched = await events.UsageAsync(query with { Filters = filters }, cancellationToken);
@@ -146,7 +164,7 @@ public static class StorageAdminEndpoints
                 .ThenByDescending(m => query.ByEvents ? m.Row.Bytes : m.Row.Events)
                 .Select(m => new UsageGroupDto(m.Signal.Id, m.Signal.Title, m.Row.Events, m.Row.Bytes))
                 .ToList();
-            return TypedResults.Ok(new StorageUsageDto(by!, start, end, matched.Total, rows, null, null) { Skipped = skipped });
+            return TypedResults.Ok(new StorageUsageDto(name, start, end, matched.Total, rows, null, null) { Skipped = skipped });
         }
 
         var usage = await events.UsageAsync(query, cancellationToken);
@@ -157,7 +175,7 @@ public static class StorageAdminEndpoints
                 Math.Max(0, usage.Total.Events - shown.Sum(r => r.Events)),
                 Math.Max(0, usage.Total.Bytes - shown.Sum(r => r.Bytes)))
             : null;
-        return TypedResults.Ok(new StorageUsageDto(by!, start, end, usage.Total, shown, other, null));
+        return TypedResults.Ok(new StorageUsageDto(name, start, end, usage.Total, shown, other, null));
     }
 
     /// <summary>The narrowest trend step that covers [<paramref name="from"/>, <paramref name="to"/>) in at most <see cref="MaxTrendBuckets"/> aligned buckets.</summary>
@@ -243,7 +261,10 @@ public static class StorageAdminEndpoints
         string By, DateTimeOffset From, DateTimeOffset To, UsageAmount Total, IReadOnlyList<UsageGroupDto> Groups,
         UsageOtherDto? Other, long? BucketMs)
     {
-        /// <summary>For <c>by=signal</c>: signals not counted (their filter no longer parses, or past the first 50).</summary>
+        /// <summary>
+        /// For <c>by=signal</c>: signals not counted (their filter no longer parses, or past the first 50 or the first
+        /// 32,000 characters of filters).
+        /// </summary>
         public int Skipped { get; init; }
     }
 

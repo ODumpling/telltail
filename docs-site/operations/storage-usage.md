@@ -2,8 +2,8 @@
 
 **Settings › Storage** shows how much the store holds: events and spans, the hot table, segment files and the last [retention](/operations/retention) run. Admins also get **What fills the store**, a breakdown of the events of a time range (the last hour to the last 30 days; 24 hours by default):
 
-- **Ingest trend:** events per time bucket over the range, and their total estimated size. The bucket width is picked for the range (at most 120 buckets: 1 minute for an hour, 15 minutes for a day, 12 hours for 30 days and so on).
-- **Breakdown** by **service**, **level**, **event type** or **signal**: each group's events, estimated bytes and share of the range. The 10 largest groups are listed, the rest added up as **Other**. Sort by size or by event count.
+- **Events over time:** events per time bucket over the range. Buckets follow each event's own timestamp, not when it was ingested, so events sent late land where their timestamp puts them. The bucket width is picked for the range (at most 120 buckets: 1 minute for an hour, 15 minutes for a day, 12 hours for 30 days and so on).
+- **Breakdown** by **service**, **level**, **event type** or **signal**: the range's events and total estimated size, then each group's events, estimated bytes and share of the range. The 10 largest groups are listed, the rest added up as **Other**. Sort by size or by event count.
 - **Noisiest event types:** the 10 event types with the most events, each with a link to the Events page filtered on that type (`@EventType = …`) over the same range.
 
 The breakdown counts events only, not spans, and works on both embedded storage and ClickHouse.
@@ -21,11 +21,11 @@ On disk, embedded storage (compressed Parquet segments, after a while in the hot
 
 ## Signals overlap
 
-An event can match several [signals](/features/live-tail-signals), and many events match none, so the signal breakdown lists each signal on its own: the events matching its filter and their size. Added up, signals can come to more than the whole range, or less. At most 50 signals are counted (in title order); a signal whose filter no longer parses is skipped, and the page says how many were.
+An event can match several [signals](/features/live-tail-signals), and many events match none, so the signal breakdown lists each signal on its own: the events matching its filter and their size. Added up, signals can come to more than the whole range, or less. At most 50 signals are counted (in title order), and only while their filters add up to 32,000 characters or less; a signal whose filter no longer parses is skipped too, and the page says how many were. Without signals to count, nothing is read.
 
 ## Cost
 
-Each view is one scan of the range: the events in it are read, sizes included, so a breakdown over 30 days of a busy store reads 30 days of data. It runs under the same `Query:*` limits as searches: `Query:Timeout` stops it, and `Query:MaxRange` caps the range (a request without `from` covers 24 hours, or `Query:MaxRange` when shorter). Pick a shorter range if it times out.
+Each view is one scan of the range: the events in it are read, sizes included, so a breakdown over 30 days of a busy store reads 30 days of data. Events over time counts events only (`bytes=false`), which reads only their timestamps, not their text. The page keeps each result for 5 minutes; **Refresh** reads the range again, keeping the last result on screen meanwhile. It runs under the same `Query:*` limits as searches: `Query:Timeout` stops it, and `Query:MaxRange` caps the range (a request without `from` covers 24 hours, or `Query:MaxRange` when shorter). Pick a shorter range if it times out.
 
 ## API
 
@@ -55,5 +55,6 @@ GET /api/admin/storage/usage?by=service&from=2026-12-03T00:00:00Z&to=2026-12-04T
 | `from`, `to` | the last 24 hours | `from` inclusive, `to` exclusive |
 | `top` | 10 | 1 to 100 largest groups (service, level, event type) |
 | `sort` | `bytes` | `bytes` or `events`: what ranks the groups (and signals) |
+| `bytes` | `true` | `false`: count events only, a lighter scan: every `bytes` is 0 and groups rank by events (`sort=bytes` is refused) |
 
-`key` is the service or level (null for events without a service), the event type (a number), the bucket start (`by=time`, oldest first, with `bucketMs` its width; buckets without events are left out) or the signal id. `label` is a message template of the event type, or the signal's title. `other` sums the groups past `top` (null when none are); signals have no `other`, and `skipped` says how many weren't counted. Admin only.
+`key` is the service or level (null for events without a service), the event type (a number), the bucket start (`by=time`, oldest first, with `bucketMs` its width; buckets without events are left out) or the signal id. `label` is a message template of the event type, or the signal's title. `other` sums the groups past `top` (null when none are); signals have no `other`, and `skipped` says how many weren't counted (with none counted, `total` is 0: nothing is read). `by` comes back as written in the table above, whatever the request's case. Admin only.

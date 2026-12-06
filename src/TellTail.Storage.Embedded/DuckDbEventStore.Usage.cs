@@ -20,8 +20,10 @@ public sealed partial class DuckDbEventStore
         var segments = await ListSegmentsToSearchAsync(connection, new EventSearch { From = query.From, To = query.To }, cancellationToken);
         var now = query.Now ?? DateTimeOffset.UtcNow;
         SqlStatement Translate(string source, IReadOnlyList<string> conditions, AttributeColumns? columns) => query.By == UsageGroup.Filter
-            ? SqlTranslator.TranslateUsageFilters(query.Filters, DuckDbDialect.Instance, source, conditions, columns: columns, now: now)
-            : SqlTranslator.TranslateUsage(query.By, query.ByEvents, DuckDbDialect.Instance, source, conditions, "$limit", query.Bucket);
+            ? SqlTranslator.TranslateUsageFilters(
+                query.Filters, DuckDbDialect.Instance, source, conditions, columns: columns, now: now, includeBytes: query.IncludeBytes)
+            : SqlTranslator.TranslateUsage(
+                query.By, query.ByEvents, DuckDbDialect.Instance, source, conditions, "$limit", query.Bucket, includeBytes: query.IncludeBytes);
 
         // Filters on attributes a segment shreds read its typed columns, as searches do.
         var source = new QuerySource(AttributesRead(columns => Translate("events", [], columns)), segments);

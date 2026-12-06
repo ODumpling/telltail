@@ -20,11 +20,14 @@ import {
 
 type Sort = 'bytes' | 'events'
 
-/** Event types listed as the noisiest. */
-const noisyTop = 10
+/**
+ * Groups the breakdown lists, and event types listed as the noisiest: the same, so the noisiest and the breakdown by
+ * event type ranked by events are one query.
+ */
+const usageTop = 10
 
 /**
- * Settings › Storage, for Admins: what fills the store over a time range. An ingest trend, a breakdown by service,
+ * Settings › Storage, for Admins: what fills the store over a time range. Events over time, a breakdown by service,
  * level, event type or signal, and the noisiest event types with links to their events. `now` is when the range ends,
  * so the three views and their links cover the same span.
  */
@@ -69,27 +72,31 @@ export function StorageUsageSection({
   )
 }
 
+// Counts only: the chart shows events, and the breakdown below gives the range's size.
 function UsageTrend({ from, to }: { from: string; to: string }) {
-  const { data, error, isPending } = useQuery(storageUsageQuery({ by: 'time', from, to }))
+  const { data, error, isPending, isPlaceholderData } = useQuery(storageUsageQuery({ by: 'time', from, to, bytes: false }))
   const series = useMemo(() => (data ? trendSeries(data) : null), [data])
 
   return (
     <div className="flex flex-col gap-1">
-      <h4 className="text-sm font-medium">Ingest trend</h4>
+      <h4 className="text-sm font-medium">Events over time</h4>
+      <p className="text-sm text-muted-foreground">
+        Buckets follow each event’s own timestamp, not when it was ingested.
+      </p>
       {isPending ? (
-        <p className="text-sm text-muted-foreground">Loading the trend…</p>
+        <p className="text-sm text-muted-foreground">Loading events over time…</p>
       ) : error ? (
         <p role="alert" className="text-sm text-destructive">
-          {queryErrorMessage(error, 'Couldn’t load the ingest trend.')}
+          {queryErrorMessage(error, 'Couldn’t load events over time.')}
         </p>
       ) : (
-        <>
+        <div className={isPlaceholderData ? 'opacity-60' : undefined} aria-busy={isPlaceholderData}>
           <p className="text-sm text-muted-foreground tabular-nums">
-            {formatCount(data.total.events)} {data.total.events === 1 ? 'event' : 'events'} · about {formatBytes(data.total.bytes)}
+            {formatCount(data.total.events)} {data.total.events === 1 ? 'event' : 'events'}
             {data.bucketMs ? ` · ${formatEvery(data.bucketMs / 1000)} per point` : ''}
           </p>
-          {series && data.total.events > 0 && <TimeSeriesChart data={series} height={160} label="Events ingested over time" />}
-        </>
+          {series && data.total.events > 0 && <TimeSeriesChart data={series} height={160} label="Events over time" />}
+        </div>
       )}
     </div>
   )
@@ -108,8 +115,7 @@ function UsageBreakdownTable({
   sort: Sort
   onChange: (change: { by?: UsageBreakdown; sort?: Sort }) => void
 }) {
-  const { data, error, isPending } = useQuery(storageUsageQuery({ by, from, to, sort }))
-  const title = usageBreakdowns.find((b) => b.key === by)!.label
+  const { data, error, isPending, isPlaceholderData } = useQuery(storageUsageQuery({ by, from, to, sort, top: usageTop }))
 
   return (
     <div className="flex flex-col gap-2">
@@ -137,25 +143,55 @@ function UsageBreakdownTable({
         <p role="alert" className="text-sm text-destructive">
           {queryErrorMessage(error, 'Couldn’t load the breakdown.')}
         </p>
-      ) : data.groups.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{by === 'signal' ? 'No signals yet.' : 'No events in this range.'}</p>
       ) : (
-        <>
-          <UsageTable data={data} sort={sort} label={`Usage by ${title.toLowerCase()}`} nameHeading={title} />
-          {data.skipped > 0 && (
-            <p className="text-sm text-muted-foreground">
-              {formatCount(data.skipped)} {data.skipped === 1 ? 'signal isn’t' : 'signals aren’t'} counted: only the first
-              50 are, and a signal whose filter no longer parses is skipped.
-            </p>
+        // The previous range or grouping stays, dimmed, while the next loads; it names what it shows itself (`data.by`).
+        <div className={`flex flex-col gap-2${isPlaceholderData ? ' opacity-60' : ''}`} aria-busy={isPlaceholderData}>
+          {data.groups.length === 0 ? (
+            data.by === 'signal' && data.skipped > 0 ? (
+              <SkippedSignals skipped={data.skipped} />
+            ) : (
+              <p className="text-sm text-muted-foreground">{data.by === 'signal' ? 'No signals yet.' : 'No events in this range.'}</p>
+            )
+          ) : (
+            <>
+              <p className="text-sm text-muted-foreground tabular-nums">
+                {formatCount(data.total.events)} {data.total.events === 1 ? 'event' : 'events'} in this range · about{' '}
+                {formatBytes(data.total.bytes)}
+              </p>
+              <UsageTable
+                data={data}
+                sort={sort}
+                label={`Usage by ${breakdownTitle(data.by).toLowerCase()}`}
+                nameHeading={breakdownTitle(data.by)}
+              />
+              {data.skipped > 0 && <SkippedSignals skipped={data.skipped} />}
+            </>
           )}
-        </>
+        </div>
       )}
     </div>
   )
 }
 
+function breakdownTitle(by: UsageBy) {
+  return usageBreakdowns.find((b) => b.key === by)?.label ?? by
+}
+
+function SkippedSignals({ skipped }: { skipped: number }) {
+  return (
+    <p className="text-sm text-muted-foreground">
+      {formatCount(skipped)} {skipped === 1 ? 'signal isn’t' : 'signals aren’t'} counted: only the first 50 are, up to
+      32,000 characters of filters in all, and a signal whose filter no longer parses is skipped.
+    </p>
+  )
+}
+
+// Keeps sizes (its table shows them), so it can't be count-only; ranked by events with the breakdown's top, the breakdown
+// by event type ranked by events is this same query.
 function NoisyEventTypes({ from, to }: { from: string; to: string }) {
-  const { data, error, isPending } = useQuery(storageUsageQuery({ by: 'eventType', from, to, sort: 'events', top: noisyTop }))
+  const { data, error, isPending, isPlaceholderData } = useQuery(
+    storageUsageQuery({ by: 'eventType', from, to, sort: 'events', top: usageTop }),
+  )
 
   return (
     <div className="flex flex-col gap-2">
@@ -169,7 +205,9 @@ function NoisyEventTypes({ from, to }: { from: string; to: string }) {
       ) : data.groups.length === 0 ? (
         <p className="text-sm text-muted-foreground">No events in this range.</p>
       ) : (
-        <UsageTable data={data} sort="events" label="Noisiest event types" nameHeading="Template" showOther={false} />
+        <div className={isPlaceholderData ? 'opacity-60' : undefined} aria-busy={isPlaceholderData}>
+          <UsageTable data={data} sort="events" label="Noisiest event types" nameHeading="Template" showOther={false} />
+        </div>
       )}
     </div>
   )
