@@ -24,6 +24,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     {
         var data = Backend.New(new Dictionary<string, string> { ["Query:Timeout"] = "00:00:00.2" }, StalledQueries.Register);
         await Backend.SeedAsync(data, LimitData);
+        await AddUsageSignalAsync(data);
         var stalled = data.Server.Services.GetRequiredService<StalledQueries>();
         var reads = ReadRequests(data.Committed.ToArray()[0].Id.ToString()).ToList();
         foreach (var (name, request) in reads)
@@ -54,11 +55,19 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
     }
 
+    // Usage by signal reads the store only when there is a signal to count.
+    private static async Task AddUsageSignalAsync(Dataset data)
+    {
+        using var created = await data.Client.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+    }
+
     [Fact]
     public async Task Cancels_the_query_when_the_client_disconnects()
     {
         var data = Backend.New(services: StalledQueries.Register);
         await Backend.SeedAsync(data, LimitData);
+        await AddUsageSignalAsync(data);
         var stalled = data.Server.Services.GetRequiredService<StalledQueries>();
 
         foreach (var (name, request) in ReadRequests(Guid.Empty.ToString()))
