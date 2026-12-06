@@ -20,7 +20,8 @@ namespace TellTail.Storage.ClickHouse;
 /// <see cref="ClickHouseSchema"/>). Each batch is one bulk RowBinary insert per table; searches are newest-first keyset
 /// queries; retention sets each table's TTL and drops whole expired days.
 /// A search, aggregate or trace query that is cancelled, or fails on the client (e.g. the connection string's own
-/// <c>Timeout</c> runs out first), is killed on the server (<see cref="ReadAsync{T}"/>).
+/// <c>Timeout</c> runs out first), is killed on the server (<see cref="ReadAsync{T}"/>), and its response body is read
+/// with its cancellation token (<see cref="ClickHouseHttp"/>), so a body that stalls doesn't outlive the read.
 /// </summary>
 public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDisposable
 {
@@ -36,27 +37,27 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // How long a kill may take, whatever the connection string's Timeout (a short one may be what cut the query off).
     private static readonly TimeSpan KillTimeout = TimeSpan.FromSeconds(10);
 
+    private readonly HttpClient _http;
     private readonly ClickHouseClient _client;
     private readonly ClickHouseClient _killer;
 
-    private ClickHouseEventStore(ClickHouseClient client, ClickHouseClient killer)
+    private ClickHouseEventStore(string connectionString)
     {
-        _client = client;
-        _killer = killer;
+        var settings = new ClickHouseClientSettings(connectionString);
+        _http = ClickHouseHttp.CreateClient(settings);
+        _client = new ClickHouseClient(new ClickHouseClientSettings(settings) { HttpClient = _http });
+        _killer = new ClickHouseClient(new ClickHouseClientSettings(settings) { Timeout = KillTimeout });
     }
 
     /// <summary>Migrates the schema (creating the database and tables if needed) and returns a store on it.</summary>
     public static async Task<ClickHouseEventStore> OpenAsync(ClickHouseOptions options, CancellationToken cancellationToken = default)
     {
         await ClickHouseSchema.MigrateAsync(options, cancellationToken);
-        return new ClickHouseEventStore(
-            new ClickHouseClient(options.ConnectionString),
-            new ClickHouseClient(new ClickHouseClientSettings(options.ConnectionString) { Timeout = KillTimeout }));
+        return new ClickHouseEventStore(options.ConnectionString);
     }
 
     /// <summary>A store on <paramref name="connectionString"/> without touching the server (tests).</summary>
-    internal static ClickHouseEventStore Connect(string connectionString) =>
-        new(new ClickHouseClient(connectionString), new ClickHouseClient(new ClickHouseClientSettings(connectionString) { Timeout = KillTimeout }));
+    internal static ClickHouseEventStore Connect(string connectionString) => new(connectionString);
 
     public async Task AppendAsync(IReadOnlyList<LogEvent> events, CancellationToken cancellationToken = default)
     {
@@ -255,6 +256,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // leader) and the restart waits for a later pass. A change that keeps failing holds it off too, erring on keeping data.
     private async Task StartTtlMergesAsync(string table, string column, TimeSpan? age, CancellationToken cancellationToken)
     {
+        // The mutations count below reads a body too (CreateTableQueryAsync's bound ended when it returned).
+        ClickHouseHttp.ReadBodiesWith(cancellationToken);
         if (!HasTtl(await CreateTableQueryAsync(table, cancellationToken), TtlClause(column, age)))
         {
             return;
@@ -302,6 +305,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     private async Task<string> CreateTableQueryAsync(string table, CancellationToken cancellationToken)
     {
+        ClickHouseHttp.ReadBodiesWith(cancellationToken);
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("table", table);
         using var reader = await _client.ExecuteReaderAsync(
@@ -367,6 +371,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("table", table);
         parameters.AddParameter("cutoff", cutoff.Value.UtcDateTime);
+        ClickHouseHttp.ReadBodiesWith(cancellationToken);
         var expired = new List<(string Id, long Rows, long Bytes)>();
         using (var reader = await _client.ExecuteReaderAsync(
             """
@@ -406,6 +411,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     private async Task<(long Rows, long Bytes)> GetUsageAsync(string table, CancellationToken cancellationToken)
     {
+        ClickHouseHttp.ReadBodiesWith(cancellationToken);
         var parameters = new ClickHouseParameterCollection();
         parameters.AddParameter("table", table);
         using var reader = await _client.ExecuteReaderAsync(
@@ -419,6 +425,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     {
         _client.Dispose();
         _killer.Dispose();
+        _http.Dispose();
     }
 
     /// <summary>
@@ -426,7 +433,9 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     /// <paramref name="read"/>. If <paramref name="cancellationToken"/> cancels, or the read fails on the client for any
     /// other reason (the connection string's own <c>Timeout</c> may be shorter than <c>Query:Timeout</c>; the
     /// connection may drop), the server is told to stop the query through <paramref name="killer"/> (a client whose own
-    /// timeout leaves the kill time): dropping the HTTP request alone leaves it running.
+    /// timeout leaves the kill time): dropping the HTTP request alone leaves it running. A <paramref name="client"/> on
+    /// <see cref="ClickHouseHttp.CreateClient"/> also reads the response body with <paramref name="cancellationToken"/>,
+    /// so a body that stalls ends the read, and closes its connection, when the token cancels.
     /// </summary>
     internal static async Task<T> ReadAsync<T>(
         ClickHouseClient client, ClickHouseClient killer, string sql, ClickHouseParameterCollection? parameters,
@@ -445,6 +454,7 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
         // Both paths: a cancellation can end the read (the driver's own callback runs first) before this callback has
         // run, and disposing the registration then drops it.
         using var registration = cancellationToken.Register(Kill);
+        ClickHouseHttp.ReadBodiesWith(cancellationToken);
         try
         {
             using var reader = await client.ExecuteReaderAsync(sql, parameters, new QueryOptions { QueryId = id, CustomSettings = ReadSettings() }, cancellationToken);
