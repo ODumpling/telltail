@@ -1,0 +1,17 @@
+{
+  "Agent": {
+    "Server": {
+      "Url": "",
+      "Kind": "otlp",
+      "ApiKey": ""
+    },
+    "Inputs": [
+      {
+        "Name": "eventlog",
+        "Type": "eventlog",
+        "Channels": [ "Application", "System" ],
+        "MinimumLevel": "Warning"
+      }
+    ]
+  }
+}

@@ -36,6 +36,10 @@ Unblock-File .\install.ps1, .\uninstall.ps1   # if downloaded from the internet
 
 If PowerShell blocks scripts, run them with `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
 
+## Log shipping agent
+
+To send log files, the systemd journal or the Windows event log from other machines, install the agent there: packages `telltail-agent-<version>-<rid>`, built by `packaging/publish-agent.sh` (install scripts and README in `packaging/agent/`), or the `Dockerfile.agent` image. See the docs site's "Log shipping agent" page.
+
 ## Check it
 
 ```sh

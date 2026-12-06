@@ -143,6 +143,29 @@ jobs:
           curl -fsS http://localhost:5341/ | grep -q '<title>TellTail</title>'
           test "$(docker exec telltail id -u)" != 0
 
+      - name: Build agent image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.agent
+          load: true
+          tags: telltail-agent:ci
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+
+      # The agent's --check against the server above: settings, a mounted log folder, journalctl, the server answering.
+      - name: Agent smoke test
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs" && echo "agent smoke test" > "$RUNNER_TEMP/logs/app.log" && chmod -R a+rX "$RUNNER_TEMP/logs"
+          docker run --rm --network host -v "$RUNNER_TEMP/logs:/logs:ro" \
+            -e Agent__Server__Url=http://localhost:5341 \
+            -e Agent__Inputs__0__Type=file -e 'Agent__Inputs__0__Paths__0=/logs/*.log' \
+            -e Agent__Inputs__1__Type=journal \
+            telltail-agent:ci --check | tee "$RUNNER_TEMP/check.txt"
+          grep -qF "/logs/*.log: 1 files" "$RUNNER_TEMP/check.txt"
+          if grep -q "can.t run journalctl" "$RUNNER_TEMP/check.txt"; then exit 1; fi
+          test "$(docker run --rm --entrypoint id telltail-agent:ci -u)" != 0
+
       # A startup failure (here: metadata store unreachable) must exit 1 promptly, not crash or hang.
       - name: Startup failure exits
         run: |

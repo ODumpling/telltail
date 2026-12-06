@@ -40,6 +40,7 @@ export default defineConfig({
           { text: 'OpenTelemetry (OTLP)', link: '/ingest/otlp' },
           { text: 'Syslog', link: '/ingest/syslog' },
           { text: 'GELF', link: '/ingest/gelf' },
+          { text: 'Log shipping agent', link: '/ingest/agent' },
           { text: 'Logging library setups', link: '/ingest/examples' },
           { text: 'Redaction', link: '/ingest/redaction' },
           { text: 'Ingest filters', link: '/ingest/filters' },

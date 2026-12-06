@@ -10,13 +10,15 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 - `src/TellTail.Core` — domain types and store abstractions (no ASP.NET deps)
 - `src/TellTail.Query` — TQL (zero deps): lexer → Pratt parser → AST → `SqlTranslator` + `ISqlDialect`
 - `src/TellTail.Ingest` — format parsers → `LogEvent`; vendored OTLP protos in `Otlp/Protos` (see its README)
+- `src/TellTail.Shipping` — durable on-disk queue, CLEF/OTLP encoding and HTTP sender shared by event forwarding (Server) and the agent
+- `src/TellTail.Agent` — log shipping agent (files, journal, event log → buffer → OTLP/CLEF); packaged from `packaging/agent`, `Dockerfile.agent`
 - `src/TellTail.Storage.Embedded` — DuckDB hot tables + Parquet segments
 - `src/TellTail.Storage.ClickHouse` — ClickHouse store
 - `src/TellTail.Data` — EF Core metadata store (SQLite or Postgres)
 - `src/TellTail.Migration` — `migrate metadata|events` commands
 - `src/TellTail.Alerts` — alert rules, evaluator, notifiers
 - `src/TellTail.ServiceDefaults` · `src/TellTail.AppHost` (Aspire dev)
-- `tests/` — `TellTail.Query.Tests` (golden TQL), `TellTail.Ingest.Tests`, `TellTail.IntegrationTests` (xUnit v3, `WebApplicationFactory`)
+- `tests/` — `TellTail.Query.Tests` (golden TQL), `TellTail.Ingest.Tests`, `TellTail.Agent.Tests`, `TellTail.IntegrationTests` (xUnit v3, `WebApplicationFactory`)
 - `web/` — Vite + React 19 + TS, TanStack Router/Query, Tailwind v4 + shadcn/ui
 - `docs-site/` (VitePress) · `packaging/` (service packages, Docker, Helm, scaled compose) · `bench/`
 
@@ -30,7 +32,7 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 - Release run: `dotnet run -c Release --project src/TellTail.Server --no-launch-profile --urls http://127.0.0.1:5136` · publish: `dotnet publish src/TellTail.Server -c Release -o out`
 - Bench (outside `dotnet test`): `dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job short`; see `bench/BASELINE.md`
 - Docs site: `pnpm -C docs-site dev` · `pnpm -C docs-site build && pnpm -C docs-site check-links`
-- Service packages: `packaging/publish.sh <linux-x64|linux-arm64|win-x64>`
+- Service packages: `packaging/publish.sh <linux-x64|linux-arm64|win-x64>` (agent: `packaging/publish-agent.sh <rid>`)
 - Docker: `docker build -t telltail .` · `docker run -p 5341:80 -v telltail:/data telltail`
 - New metadata migration (both providers; `PostgresMetadataTests` fails if either is missing): `for p in Sqlite Postgres; do dotnet ef migrations add <Name> --project src/TellTail.Data --startup-project src/TellTail.Data --context ${p}MetadataDbContext --output-dir Migrations/$p; done`
 
