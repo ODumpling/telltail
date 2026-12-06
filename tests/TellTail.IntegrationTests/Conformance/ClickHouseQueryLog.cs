@@ -94,6 +94,15 @@ internal static class ClickHouseQueryLog
                 File.AppendAllText(summary, text.ToString());
             }
         }
+
+        // Also a file the CI job uploads as an artifact (job summaries can't be read through the API).
+        if (Environment.GetEnvironmentVariable("RUNNER_TEMP") is { Length: > 0 } temp)
+        {
+            lock (Summary)
+            {
+                File.AppendAllText(Path.Combine(temp, "clickhouse-limits.txt"), $"{shape}\t{filter.Length}\t{line}{Environment.NewLine}");
+            }
+        }
     }
 
     private static ClickHouseClient Client(Dataset data) =>

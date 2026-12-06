@@ -48,6 +48,14 @@ jobs:
       - name: Test
         run: dotnet test --no-build -c Release
 
+      # Server-side time of the ClickHouse filters at the length limit (ClickHouseQueryLog), for comparing runs.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: clickhouse-limits
+          path: ${{ runner.temp }}/clickhouse-limits.txt
+          if-no-files-found: ignore
+
   web:
     name: Web lint, typecheck, test and build
     runs-on: ubuntu-latest
