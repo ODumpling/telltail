@@ -498,6 +498,15 @@ public static partial class SyslogParser
 
         pos = SkipSpaces(text, pos);
 
+        // A network device without a hostname (`%ASA-6-302013: ...`, or `<time>: %LINK-3-UPDOWN: ...`): the mnemonic
+        // starts the message, never the tag (each message id would become a service).
+        var mnemonicAt = IsColon(text, pos) ? SkipSpaces(text, pos + 1) : pos;
+        if (DeviceMnemonic().IsMatch(text, mnemonicAt))
+        {
+            parsed.Message = text[mnemonicAt..];
+            return;
+        }
+
         // Network devices send `HOST: %FACILITY-SEVERITY-MNEMONIC: text`: a `word:` followed by such a mnemonic is the
         // host, not the tag, and the rest (from the `%`) is the message. `sudo: %admin ...` stays tag and message.
         if (hasTimestamp && Tag().Match(text, pos) is { Success: true } device && !device.Groups["pid"].Success
@@ -565,6 +574,9 @@ public static partial class SyslogParser
     /// </remarks>
     private static readonly TimeSpan MaxAhead = TimeSpan.FromDays(2);
 
+    /// <summary>How far ahead of its arrival a yearless timestamp is still a wrong clock, not last year's message.</summary>
+    private static readonly TimeSpan MaxSkew = TimeSpan.FromDays(31);
+
     private static bool TryBsdTime(Match match, DateTimeOffset receivedAt, TimeZoneInfo zone, out DateTimeOffset at)
     {
         at = default;
@@ -590,15 +602,16 @@ public static partial class SyslogParser
         {
             // No year: the latest of next year, this year and last year that is at most MaxAhead after it was
             // received. A December message read on 1 January is last year's; a 1 January one read late on 31 December
-            // (a clock ahead) is next year's; one up to two days ahead stays in this year; an older one (`Jan 3` read
-            // on 5 December) is in the past, not weeks ahead. A 29 February with no such year near is not read as a date.
+            // (a clock ahead) is next year's; one up to two days ahead stays in this year. One up to MaxSkew ahead (a
+            // clock well ahead, or a device without a clock booted on 1 January, read in December) takes the time it
+            // arrived: neither weeks ahead nor a year back. A 29 February with no such year near is not read as a date.
             var year = TimeZoneInfo.ConvertTime(receivedAt, zone).Year;
             date = null;
             foreach (var candidate in (ReadOnlySpan<int>)[year + 1, year, year - 1])
             {
-                if (Date(candidate) is { } d && d - receivedAt <= MaxAhead)
+                if (Date(candidate) is { } d && d - receivedAt <= MaxSkew)
                 {
-                    date = d;
+                    date = d - receivedAt <= MaxAhead ? d : receivedAt;
                     break;
                 }
             }

@@ -301,14 +301,16 @@ public sealed class SyslogParserTests
     [InlineData("2026-06-15T22:00:00Z", "Jun 15 23:00:00", "2026-06-15T23:00:00Z")]
     [InlineData("2026-06-15T00:00:00Z", "Jun 16 10:00:00", "2026-06-16T10:00:00Z")]
     [InlineData("2026-06-15T00:00:00Z", "Jun 17 00:00:00", "2026-06-17T00:00:00Z")] // a clock two days fast
-    [InlineData("2026-06-15T00:00:00Z", "Jun 17 00:00:01", "2025-06-17T00:00:01Z")] // more than two days ahead: last year
+    [InlineData("2026-06-15T00:00:00Z", "Jun 17 00:00:01", "2026-06-15T00:00:00Z")] // more than two days ahead: a wrong clock, read on arrival
+    [InlineData("2026-12-05T00:00:00Z", "Dec  8 10:00:00", "2026-12-05T00:00:00Z")] // a clock three days fast
+    [InlineData("2026-06-15T00:00:00Z", "Jul 17 00:00:00", "2025-07-17T00:00:00Z")] // more than 31 days ahead: last year
     [InlineData("2026-12-30T12:00:00Z", "Jan  1 10:00:00", "2027-01-01T10:00:00Z")] // a clock two days fast over New Year
     [InlineData("2026-12-05T12:00:00Z", "Feb  5 17:32:18", "2026-02-05T17:32:18Z")] // an old message, not one months ahead
-    [InlineData("2026-12-05T12:00:00Z", "Jan  3 10:00:00", "2026-01-03T10:00:00Z")] // a device without a clock: past, not weeks ahead
+    [InlineData("2026-12-05T12:00:00Z", "Jan  3 10:00:00", "2026-12-05T12:00:00Z")] // a device without a clock: on arrival, not weeks ahead
     [InlineData("2028-03-01T00:00:00Z", "Feb 29 10:00:00", "2028-02-29T10:00:00Z")]
     [InlineData("2029-01-15T00:00:00Z", "Feb 29 10:00:00", "2028-02-29T10:00:00Z")]
     [InlineData("2027-03-01T00:00:00Z", "Feb 28 10:00:00", "2027-02-28T10:00:00Z")]
-    public void Rfc3164_time_without_a_year_takes_the_latest_year_at_most_two_days_ahead(string receivedAt, string stamp, string expected)
+    public void Rfc3164_time_without_a_year_takes_the_latest_year_at_most_two_days_ahead_or_the_arrival_time(string receivedAt, string stamp, string expected)
     {
         var e = SyslogParser.Parse($"<13>{stamp} host app: x", DateTimeOffset.Parse(receivedAt, CultureInfo.InvariantCulture));
 
@@ -334,6 +336,18 @@ public sealed class SyslogParserTests
         var e = SyslogParser.Parse("<13>Jan  1 00:20:00 host app: x", At("2026-12-31T23:30:00Z"), timeZone: berlin);
         Assert.Equal(At("2026-12-31T23:20:00Z"), e.Timestamp);
         Assert.Equal(TimeSpan.Zero, e.Timestamp.Offset);
+    }
+
+    [Theory]
+    [InlineData("<166>%ASA-6-302013: Built outbound TCP connection", "%ASA-6-302013: Built outbound TCP connection")]
+    [InlineData("<187>%LINK-3-UPDOWN: Interface Gi0/1, changed state to down", "%LINK-3-UPDOWN: Interface Gi0/1, changed state to down")]
+    [InlineData("<166>Dec 05 2026 10:00:00: %ASA-6-302013: Built outbound TCP connection", "%ASA-6-302013: Built outbound TCP connection")]
+    public void A_device_mnemonic_without_a_host_starts_the_message(string message, string expected)
+    {
+        var e = SyslogParser.Parse(message, Now);
+
+        Assert.Equal(expected, e.Message);
+        Assert.Null(e.Service);
     }
 
     [Theory]

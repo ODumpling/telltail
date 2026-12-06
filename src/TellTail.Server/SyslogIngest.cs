@@ -380,14 +380,19 @@ public sealed partial class SyslogListeners(
 
     /// <summary>
     /// The certificates in the order they are tried as the server certificate: those that are no CA (no basic
-    /// constraints, or CA false) first, then the one that expires last first. A bundle may hold an expired certificate
-    /// for the same key next to its renewal, or a CA certificate with the key.
+    /// constraints, or CA false) first, then those valid now, then the one that expires last first. A bundle may hold
+    /// an expired certificate for the same key next to its renewal, a staged renewal not valid yet, or a CA certificate
+    /// with the key.
     /// </summary>
-    private static IEnumerable<X509Certificate2> LeafFirst(X509Certificate2Collection certificates) =>
-        certificates
+    private static IEnumerable<X509Certificate2> LeafFirst(X509Certificate2Collection certificates)
+    {
+        var now = DateTime.Now; // NotBefore and NotAfter are local times.
+        return certificates
             .OrderBy(c => c.Extensions.OfType<X509BasicConstraintsExtension>().Any(b => b.CertificateAuthority))
+            .ThenByDescending(c => c.NotBefore <= now && now <= c.NotAfter)
             .ThenByDescending(c => c.NotAfter)
             .ToList();
+    }
 
     /// <summary>
     /// The certificate of a PEM bundle that matches the key, with it (removed from <paramref name="certificates"/>);
