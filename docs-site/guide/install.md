@@ -25,7 +25,7 @@ docker run -d --name telltail --restart unless-stopped \
 - The container listens on port 80 (`ASPNETCORE_HTTP_PORTS=80`) and stores everything under `/data` (`Storage__DataPath=/data`). Keep `/data` on a volume.
 - It runs as a non-root user (uid 1654). A bind-mounted host folder must be writable by that user.
 - Configure it with environment variables (`-e Name=value`); see [Configuration](/reference/configuration).
-- A startup failure (for example an unreachable PostgreSQL) exits the container with code 1 instead of hanging.
+- A startup failure (for example an unreachable PostgreSQL), or a failure to shut down cleanly, exits the container with code 1 instead of hanging.
 
 ## Linux service (systemd)
 
