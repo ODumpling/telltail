@@ -137,7 +137,10 @@ internal sealed class TestPlugin : IInputPlugin, IOutputPlugin, INotifierPlugin
     {
         if (Interlocked.Decrement(ref _failuresLeft) >= 0)
         {
-            throw new PluginRpcException(PluginErrorCodes.Failed, "Failing as asked (failTimes).");
+            // "too-large": says the notification is too large, leaving retry as the SDK defaults it (true).
+            throw _mode == "too-large"
+                ? new PluginRpcException(PluginErrorCodes.Failed, "Too large as asked (failTimes).", tooLarge: true)
+                : new PluginRpcException(PluginErrorCodes.Failed, "Failing as asked (failTimes).");
         }
 
         Record(new JsonObject

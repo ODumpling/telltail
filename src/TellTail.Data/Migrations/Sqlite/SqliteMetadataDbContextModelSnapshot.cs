@@ -200,6 +200,61 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.ToTable("AspNetUserTokens", (string)null);
                 });
 
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
+                {
+                    b.Property<int>("RuleId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Id")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Channels")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("FiringNotified")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset?>("FiringSince")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("LastNotifiedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("LastSeenAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<double?>("LastValue")
+                        .HasColumnType("REAL");
+
+                    b.Property<bool>("Muted")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Shortened")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Values")
+                        .IsRequired()
+                        .HasMaxLength(4000)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("RuleId", "Id");
+
+                    b.ToTable("AlertGroups", (string)null);
+                });
+
             modelBuilder.Entity("TellTail.Data.Alerts.AlertHistoryEntry", b =>
                 {
                     b.Property<long>("Id")
@@ -215,6 +270,14 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Detail")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GroupId")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("GroupName")
+                        .HasMaxLength(1000)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Kind")
@@ -249,6 +312,9 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<DateTimeOffset?>("FiringSince")
                         .HasColumnType("TEXT");
+
+                    b.Property<bool>("GroupsCapped")
+                        .HasColumnType("INTEGER");
 
                     b.Property<TimeSpan>("Interval")
                         .HasColumnType("TEXT");
@@ -1163,6 +1229,15 @@ namespace TellTail.Data.Migrations.Sqlite
                         .IsRequired();
                 });
 
+            modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
+                {
+                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
+                        .WithMany("Groups")
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("TellTail.Data.Alerts.AlertHistoryEntry", b =>
                 {
                     b.HasOne("TellTail.Data.Alerts.AlertRule", null)
@@ -1346,6 +1421,8 @@ namespace TellTail.Data.Migrations.Sqlite
             modelBuilder.Entity("TellTail.Data.Alerts.AlertRule", b =>
                 {
                     b.Navigation("ChannelStates");
+
+                    b.Navigation("Groups");
                 });
 #pragma warning restore 612, 618
         }

@@ -154,6 +154,7 @@
       }
     ]
   },
+  "group": null,
   "value": 312.5,
   "operator": ">=",
   "threshold": 250,

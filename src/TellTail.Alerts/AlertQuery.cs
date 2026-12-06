@@ -1,15 +1,18 @@
+using TellTail.Data.Alerts;
 using TellTail.Query;
 
 namespace TellTail.Alerts;
 
 /// <summary>
-/// A rule's query, reduced to one number: a <c>select</c> with exactly one aggregate and no <c>group by</c>
-/// (e.g. <c>select avg(Elapsed) where @Service = 'api'</c>), or a filter, which counts the matching events
-/// (<c>@Level = 'Error'</c> is <c>select count(*) where @Level = 'Error'</c>; empty counts every event).
+/// A rule's query, reduced to one number: a <c>select</c> with exactly one aggregate (e.g.
+/// <c>select avg(Elapsed) where @Service = 'api'</c>), or a filter, which counts the matching events
+/// (<c>@Level = 'Error'</c> is <c>select count(*) where @Level = 'Error'</c>; empty counts every event). A <c>select</c>
+/// may group by one or more properties (<c>select count(*) where @Level = 'Error' group by @Service</c>): then it is one
+/// number per group, and each group is evaluated on its own.
 /// </summary>
 public static class AlertQuery
 {
-    /// <exception cref="TqlException">The query is invalid or returns more than one number.</exception>
+    /// <exception cref="TqlException">The query is invalid or returns more than one number (per group).</exception>
     public static AggregateQuery Parse(string text)
     {
         if (!TqlParser.IsAggregate(text))
@@ -20,15 +23,24 @@ public static class AlertQuery
         }
 
         var query = TqlParser.ParseAggregate(text);
-        if (query.GroupBy.Count > 0)
+        foreach (var key in query.GroupBy)
         {
-            var first = query.GroupBy[0].Span;
-            throw new TqlException("Alert queries return one number; remove group by.", TextSpan.Between(first, query.GroupBy[^1].Span));
+            if (key is TimeBucket)
+            {
+                throw new TqlException("Alert queries can't group by time(); the rule's window is the time range.", key.Span);
+            }
+
+            if (key is not PropertyGroup)
+            {
+                throw new TqlException("Alert queries group by properties only (such as group by @Service).", key.Span);
+            }
         }
 
         if (query.Aggregates.Count > 1)
         {
-            throw new TqlException("Alert queries return one number; select one aggregate.", query.Aggregates[1].Span);
+            throw new TqlException(
+                query.GroupBy.Count > 0 ? "Alert queries return one number per group; select one aggregate." : "Alert queries return one number; select one aggregate.",
+                query.Aggregates[1].Span);
         }
 
         if (query.Aggregates[0] is { Function: AggregateFunction.First or AggregateFunction.Last } value)
@@ -36,17 +48,56 @@ public static class AlertQuery
             throw new TqlException($"Alert queries take count, sum, avg, min, max or percentile; {value.Function.ToString().ToLowerInvariant()}() isn't supported.", value.Span);
         }
 
-        // The one row is the value; having could leave none, and order by and limit change nothing.
+        // Each row is a value; having could leave none, and the evaluation sets the order and limit itself.
         if (query.Having is not null)
         {
-            throw new TqlException("Alert queries return one number; remove having (the rule's threshold tests the value).", query.Having.Span);
+            throw new TqlException(
+                query.GroupBy.Count > 0
+                    ? "Alert queries can't use having; the rule's threshold tests each group's value."
+                    : "Alert queries return one number; remove having (the rule's threshold tests the value).",
+                query.Having.Span);
         }
 
         if (query.OrderBy.Count > 0 || query.Limit is not null)
         {
-            throw new TqlException("Alert queries return one number; remove order by and limit.", query.OrderBy.Count > 0 ? query.OrderBy[0].Span : query.LimitSpan ?? query.Span);
+            throw new TqlException(
+                query.GroupBy.Count > 0
+                    ? "Alert queries can't use order by or limit; groups are evaluated furthest past the threshold first, up to Alerts:MaxGroupsPerRule."
+                    : "Alert queries return one number; remove order by and limit.",
+                query.OrderBy.Count > 0 ? query.OrderBy[0].Span : query.LimitSpan ?? query.Span);
         }
 
         return query;
     }
+
+    /// <summary>Whether a valid query groups (and so the rule is evaluated per group); false if it is invalid.</summary>
+    public static bool IsGrouped(string text)
+    {
+        try
+        {
+            return Parse(text).GroupBy.Count > 0;
+        }
+        catch (TqlException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The query a grouped evaluation runs: the groups furthest past the threshold first (highest values for <c>&gt;</c>
+    /// and <c>&gt;=</c>, lowest for <c>&lt;</c> and <c>&lt;=</c>; no value last; ties by the group keys), so a cap on the
+    /// rows keeps the groups that matter most.
+    /// </summary>
+    public static AggregateQuery ForGroups(AggregateQuery query, AlertOperator op)
+    {
+        var aggregate = query.Aggregates[0];
+        var descending = op is AlertOperator.GreaterThan or AlertOperator.GreaterThanOrEqual;
+        return query with { OrderBy = [new OrderKey(aggregate, descending, aggregate.Span)] };
+    }
+
+    /// <summary>
+    /// The value of a group with no events in the window (missing from the results): 0 for counts, else no value.
+    /// </summary>
+    public static double? NoEventsValue(AggregateQuery query) =>
+        query.Aggregates[0].Function is AggregateFunction.Count or AggregateFunction.CountDistinct ? 0 : null;
 }

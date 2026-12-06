@@ -16,6 +16,24 @@ public sealed class AlertOptions
     /// <summary>Most rules evaluated at once.</summary>
     public int MaxConcurrency { get; set; } = 4;
 
+    /// <summary>Upper bound of <see cref="MaxGroupsPerRule"/>.</summary>
+    public const int GroupsPerRuleLimit = 1000;
+
+    /// <summary>
+    /// Most groups a grouped rule evaluates (1 to <see cref="GroupsPerRuleLimit"/>): with more, only the ones furthest past
+    /// the threshold are, and the rule shows (and records once) that it was capped.
+    /// </summary>
+    public int MaxGroupsPerRule { get; set; } = 100;
+
+    /// <summary><see cref="MaxGroupsPerRule"/> within its bounds.</summary>
+    public int GroupCap => Math.Clamp(MaxGroupsPerRule, 1, GroupsPerRuleLimit);
+
+    /// <summary>
+    /// Most groups a grouped rule keeps (state, mute) between evaluations: twice <see cref="GroupCap"/>, so groups that
+    /// went quiet can still resolve or stay firing while new ones come in.
+    /// </summary>
+    public int GroupStoreLimit => GroupCap * 2;
+
     /// <summary>
     /// The address users reach this server at (e.g. <c>https://logs.example.com</c>); notifications then link to the
     /// Events page filtered by the rule's query. Unset: no link.

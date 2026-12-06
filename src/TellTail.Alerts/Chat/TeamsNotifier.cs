@@ -16,11 +16,18 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
     public ChannelKind Kind => ChannelKind.Teams;
 
     public Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, DeliveryGate? gate, CancellationToken cancellationToken) =>
-        http.PostJsonAsync(channel.Name, channel.Url ?? "", JsonSerializer.SerializeToUtf8Bytes(Payload(message)), null, gate, cancellationToken);
+        http.PostJsonAsync(
+            channel.Name, channel.Url ?? "", JsonSerializer.SerializeToUtf8Bytes(Payload(message)), null, gate, cancellationToken,
+            message.Notification.AttemptsFor(channel, http.MaxAttempts));
 
     public static JsonObject Payload(AlertMessage m)
     {
         var facts = new JsonArray();
+        if (m.Group is { } group)
+        {
+            facts.Add(Fact("Group", Escape(group)));
+        }
+
         if (m.Value is { } value)
         {
             facts.Add(Fact("Value", Escape($"{m.ValueName} = {value}")));

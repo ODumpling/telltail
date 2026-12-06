@@ -110,8 +110,10 @@ public sealed partial class AlertRunner(
             return false;
         }
 
-        // The signals narrowing its query, as they are now (a statement of their own: no rows multiplied by the channels').
+        // The signals narrowing its query, as they are now, and a grouped rule's groups (statements of their own: no rows
+        // multiplied by the channels').
         await db.Entry(rule).Collection(r => r.Signals).LoadAsync(cancellationToken);
+        await db.Entry(rule).Collection(r => r.Groups).LoadAsync(cancellationToken);
 
         IReadOnlyList<AlertHistoryEntry> entries;
         try
@@ -127,10 +129,19 @@ public sealed partial class AlertRunner(
         try
         {
             await SaveAsync(db, rule.Id, entries, CancellationToken.None);
+            if (rule.Groups.Count > 0)
+            {
+                await SummarizeStoredAsync(db, rule, CancellationToken.None);
+            }
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex)
         {
-            // Deleted while it was being evaluated.
+            // Deleted while it was being evaluated: nothing to keep. Otherwise the outcome is lost (and its notifications
+            // may go out again), so say so.
+            if (await ExistsAsync(ruleId))
+            {
+                LogSaveFailed(ex, ruleId);
+            }
         }
 
         return true;
@@ -153,12 +164,47 @@ public sealed partial class AlertRunner(
         {
             await SaveAsync(db, ruleId, [entry], cancellationToken);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex)
         {
-            // Deleted meanwhile; the result is still worth returning.
+            // Deleted meanwhile, or not recorded: the result is still worth returning.
+            if (await ExistsAsync(ruleId))
+            {
+                LogSaveFailed(ex, ruleId);
+            }
         }
 
         return entry;
+    }
+
+    // Whether the rule still exists, asked afresh (the failed save's context still holds its changes); true if unknown.
+    private async Task<bool> ExistsAsync(int ruleId)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AnyAsync(r => r.Id == ruleId);
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// A grouped rule's state again, from the groups stored now: one an Editor removed while it was being evaluated is
+    /// gone from the store but was part of the summary just saved (whether or not the evaluation changed it).
+    /// </summary>
+    private static async Task SummarizeStoredAsync(MetadataDbContext db, AlertRule rule, CancellationToken cancellationToken)
+    {
+        var stored = await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == rule.Id)
+            .Select(g => new { g.Status, g.FiringSince, g.FiringNotified })
+            .ToListAsync(cancellationToken);
+        var saved = (rule.Status, rule.FiringSince, rule.FiringNotified);
+        AlertEvaluator.Summarize(rule, stored.Select(g => (g.Status, g.FiringSince, g.FiringNotified)));
+        if ((rule.Status, rule.FiringSince, rule.FiringNotified) != saved)
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
     }
 
     private static async Task SaveAsync(MetadataDbContext db, int ruleId, IReadOnlyList<AlertHistoryEntry> entries, CancellationToken cancellationToken)
@@ -171,9 +217,10 @@ public sealed partial class AlertRunner(
                 await db.SaveChangesAsync(cancellationToken);
                 break;
             }
-            catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count > 0 && ex.Entries.All(e => e.Entity is AlertRuleChannel))
+            catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count > 0 && ex.Entries.All(e => e.Entity is AlertRuleChannel or AlertGroupState))
             {
-                // A channel was changed or taken off the rule while it was being notified: its new state wins.
+                // A channel was changed or taken off the rule while it was being notified, or a group removed while it
+                // was being evaluated: the new state wins.
                 foreach (var entry in ex.Entries)
                 {
                     entry.State = EntityState.Detached;
@@ -196,4 +243,7 @@ public sealed partial class AlertRunner(
 
     [LoggerMessage(LogLevel.Error, "Evaluating alert rule {RuleId} failed")]
     private partial void LogEvaluationFailed(Exception exception, int ruleId);
+
+    [LoggerMessage(LogLevel.Error, "Saving the evaluation of alert rule {RuleId} failed; its state and history are not updated")]
+    private partial void LogSaveFailed(Exception exception, int ruleId);
 }
