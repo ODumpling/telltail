@@ -21,7 +21,7 @@ jobs:
   dotnet:
     name: .NET build and test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -53,19 +53,25 @@ jobs:
           --results-directory "${{ runner.temp }}/test-results"
           --hangdump --hangdump-timeout 5m --hangdump-type Heap
 
+      # Also when cancelled: a late hang's dump can run into the job's timeout.
       - name: List tests running at a hang
-        if: failure()
+        if: failure() || cancelled()
         run: |
           shopt -s globstar nullglob
           for log in "${{ runner.temp }}"/test-results/**/*_hang.log; do
-            echo "::error title=Test host hung::$(basename "$log"): $(tr '\n' ';' < "$log")"
+            message="$(basename "$log"):"$'\n'"$(cat "$log")"
+            message=${message//'%'/%25}
+            message=${message//$'\r'/%0D}
+            message=${message//$'\n'/%0A}
+            echo "::error title=Test host hung::$message"
             cat "$log"
           done
 
       - uses: actions/upload-artifact@v7
-        if: failure()
+        if: failure() || cancelled()
         with:
           name: hang-dumps
+          compression-level: 1
           path: |
             ${{ runner.temp }}/test-results/**/*_hang.log
             ${{ runner.temp }}/test-results/**/*_hang.dmp

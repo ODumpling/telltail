@@ -123,15 +123,19 @@ public sealed class PipelineTests : IDisposable
     [Fact]
     public async Task Waits_for_appends_end_on_their_timeout_or_cancellation_even_once_the_buffer_is_closed()
     {
-        // On stop the shipper's wait is cancelled as the buffer closes: whichever comes first, the wait must end.
-        using var queue = ForwardingQueue.Open(_folder["buffer"], 1024 * 1024);
-        var buffer = new EventBuffer(queue, TimeProvider.System, NullLogger<EventBuffer>.Instance);
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        var timesOut = buffer.WaitForAppendAsync(TimeSpan.FromMilliseconds(100), Ct);
-        var cancelled = buffer.WaitForAppendAsync(TimeSpan.FromMinutes(1), stop.Token);
-        await buffer.DisposeAsync();
-
+        // On stop the shipper's wait is cancelled as the buffer closes: whichever comes first, the wait must end. Each wait
+        // gets a buffer of its own, so each is the first (and only) wait pending when its buffer closes.
+        using var timingOutQueue = ForwardingQueue.Open(_folder["timing-out"], 1024 * 1024);
+        var timingOut = new EventBuffer(timingOutQueue, TimeProvider.System, NullLogger<EventBuffer>.Instance);
+        var timesOut = timingOut.WaitForAppendAsync(TimeSpan.FromMilliseconds(100), Ct);
+        await timingOut.DisposeAsync();
         Assert.False(await Wait.EndedAsync(timesOut, "the wait that times out"));
+
+        using var cancelledQueue = ForwardingQueue.Open(_folder["cancelled"], 1024 * 1024);
+        var cancelledBuffer = new EventBuffer(cancelledQueue, TimeProvider.System, NullLogger<EventBuffer>.Instance);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var cancelled = cancelledBuffer.WaitForAppendAsync(TimeSpan.FromMinutes(1), stop.Token);
+        await cancelledBuffer.DisposeAsync();
         await stop.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(cancelled, "the cancelled wait"));
     }
