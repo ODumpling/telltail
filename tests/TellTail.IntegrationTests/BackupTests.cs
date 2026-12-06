@@ -77,6 +77,10 @@ public sealed class BackupTests : IDisposable
         var archive = await CreateAsync(admin);
         Assert.True(BackupCipher.LooksLikeArchive(archive));
         Assert.Equal(-1, archive.AsSpan().IndexOf("AspNetUsers"u8));
+        // Channel tokens are in the backup (so the channels keep working after a restore), but only encrypted.
+        Assert.Contains(before["NotificationChannels"], row => row.Contains("\"jira-token\"", StringComparison.Ordinal));
+        Assert.Equal(-1, archive.AsSpan().IndexOf("jira-token"u8));
+        Assert.Equal(-1, archive.AsSpan().IndexOf("routing-key"u8));
 
         // Changes after the backup: a new user signed in, a dashboard deleted, settings and filters changed, a key revoked.
         var late = server.CreateAuthenticatedClient(Role.Editor, "late");

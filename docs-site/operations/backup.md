@@ -10,11 +10,11 @@ Every table of the metadata store, so a restored server is the one you backed up
 - users (with their password hashes and security stamps), roles, single sign-on links, and personal access tokens (hashes)
 - API keys (hashes), with their applied properties, redaction rules and ingest filters
 - signals, dashboards, workspaces, saved queries and default workspaces, pinned events and query history
-- alert rules with their state, groups and history, notification channels (with their secrets)
+- alert rules with their state, groups and history, notification channels (with their secrets and tokens)
 - HTTP checks (with their headers and bodies), plugin instances (with their settings), forwarding outputs (with their API keys)
 - the default redaction rules, global ingest filters and retention policy
 
-Secrets are included as stored (channel secrets, forwarding API keys, plugin settings, check headers); passwords, API
+Secrets are included as stored (channel secrets and tokens, forwarding API keys, plugin settings, check headers); passwords, API
 keys and access tokens only as hashes, so the same ones keep working after a restore. That is why a backup is always
 encrypted: treat the file and its passphrase like the server's credentials.
 
