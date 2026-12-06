@@ -7,7 +7,8 @@ set -eu
 [ "$(id -u)" -eq 0 ] || { echo "uninstall.sh: run as root (sudo)" >&2; exit 1; }
 
 systemctl disable --now telltail-agent 2>/dev/null || true
-rm -f /etc/systemd/system/telltail-agent.service
+rm -f /etc/systemd/system/telltail-agent.service /etc/systemd/system/telltail-agent.service.d/data-path.conf
+rmdir /etc/systemd/system/telltail-agent.service.d 2>/dev/null || true
 systemctl daemon-reload
 rm -rf /opt/telltail-agent
 

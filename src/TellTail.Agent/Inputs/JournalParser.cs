@@ -14,7 +14,8 @@ namespace TellTail.Agent.Inputs;
 /// <c>SYSLOG_IDENTIFIER</c>, else <c>_COMM</c> → <c>@Service</c>; <c>_HOSTNAME</c> → <c>host.name</c> and <c>_PID</c> →
 /// <c>process.pid</c> (resource). Other fields become properties under their journal names (at most
 /// <see cref="MaxFields"/>, each value at most <see cref="MaxValueChars"/> characters), except the journal's own
-/// <c>__</c> fields. Binary values are decoded as UTF-8.
+/// <c>__</c> fields. Binary values are decoded as UTF-8. A <c>MESSAGE</c> journalctl left out (<c>null</c>: over 4 KiB
+/// without <c>--all</c>) gives an empty message and <c>log.truncated</c>.
 /// </remarks>
 internal static class JournalParser
 {
@@ -47,6 +48,7 @@ internal static class JournalParser
 
             string? cursor = null, message = null, unit = null, identifier = null, command = null, host = null, pid = null;
             string? priority = null, sourceTime = null, realtime = null;
+            var omitted = false;
             var attributes = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
             foreach (var field in root.EnumerateObject())
             {
@@ -57,6 +59,7 @@ internal static class JournalParser
                         continue;
                     case "MESSAGE":
                         message = Text(field.Value, MaxMessageChars);
+                        omitted = field.Value.ValueKind == JsonValueKind.Null;
                         continue;
                     case "__REALTIME_TIMESTAMP":
                         realtime = Text(field.Value);
@@ -114,6 +117,11 @@ internal static class JournalParser
             }
 
             message ??= "";
+            if (omitted)
+            {
+                attributes[LineParser.TruncatedAttribute] = JsonSerializer.SerializeToElement(true);
+            }
+
             var at = timestamp.ToUniversalTime();
             return (new LogEvent
             {
@@ -130,6 +138,10 @@ internal static class JournalParser
             }, cursor);
         }
     }
+
+    /// <summary>Whether journalctl left out the event's message (see the remarks).</summary>
+    public static bool MessageOmitted(LogEvent e) =>
+        e.Message.Length == 0 && e.Attributes.TryGetValue(LineParser.TruncatedAttribute, out var truncated) && truncated.ValueKind == JsonValueKind.True;
 
     private static DateTimeOffset? Microseconds(string? value) =>
         long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var micros)

@@ -47,7 +47,8 @@ internal sealed record TailSettings(
 /// <remarks>
 /// <see cref="EmittedOffset"/> is where the next event not yet emitted starts: everything before it is in emitted events,
 /// so it is the file's checkpoint once those are buffered. A multi-line event in progress, and a partial last line, are
-/// after it, and are read again after a restart.
+/// after it, and are read again after a restart. So is a line cut at <see cref="TailSettings.MaxLineBytes"/> until its
+/// newline arrives: a restart before then reads (and cuts) it again rather than taking its rest for a line.
 /// </remarks>
 internal sealed partial class FileTail : IDisposable
 {
@@ -109,6 +110,9 @@ internal sealed partial class FileTail : IDisposable
 
     /// <summary>When the file last grew (or was opened).</summary>
     public DateTimeOffset LastGrowth { get; set; }
+
+    /// <summary>The file was found truncated and written again (it starts differently): read it again from its start.</summary>
+    public bool Rewritten { get; set; }
 
     /// <summary>A multi-line event or a partial last line waits.</summary>
     public bool HasPending => _event is not null || _partial.WrittenCount > 0 || _discarding;
@@ -181,9 +185,9 @@ internal sealed partial class FileTail : IDisposable
                         _partial.Write(rest);
                         if (_partial.WrittenCount > _settings.MaxLineBytes)
                         {
-                            // Too long: keep its start as a line, skip the rest up to the newline.
-                            var end = ReadPosition + data.Length;
-                            OnLine(_partial.WrittenSpan[.._settings.MaxLineBytes], _partialStart, end, truncated: true, output, now);
+                            // Too long: keep its start as a line, skip the rest up to the newline. Until that arrives,
+                            // the line ends at its start for checkpoints (see the remarks).
+                            OnLine(_partial.WrittenSpan[.._settings.MaxLineBytes], _partialStart, _partialStart, truncated: true, output, now);
                             _partial.ResetWrittenCount();
                             _discarding = true;
                         }
@@ -262,6 +266,7 @@ internal sealed partial class FileTail : IDisposable
         _partial.ResetWrittenCount();
         _event = null;
         _discarding = false;
+        Rewritten = false;
         ReadPosition = EmittedOffset = _partialStart = 0;
     }
 
@@ -327,19 +332,21 @@ internal sealed partial class FileTail : IDisposable
             return;
         }
 
-        if (_event is { } pending && Continues(text) && pending.Lines < _settings.MaxEventLines && pending.Bytes + (end - start) <= _settings.MaxEventBytes)
+        // A cut line still being skipped ends at its start (see the remarks), but counts its kept bytes.
+        var size = Math.Max(end - start, bytes.Length);
+        if (_event is { } pending && Continues(text) && pending.Lines < _settings.MaxEventLines && pending.Bytes + size <= _settings.MaxEventBytes)
         {
             pending.Text.Append('\n').Append(text);
             pending.End = end;
             pending.Lines++;
-            pending.Bytes += end - start;
+            pending.Bytes += size;
             pending.Truncated |= truncated;
             pending.LastLineAt = now;
             return;
         }
 
         Flush(output, now);
-        _event = new PendingEvent(text, end, truncated, now) { Bytes = end - start };
+        _event = new PendingEvent(text, end, truncated, now) { Bytes = size };
     }
 
     private bool Continues(string line) => _settings.StartPattern is { } start

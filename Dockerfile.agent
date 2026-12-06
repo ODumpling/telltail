@@ -6,8 +6,10 @@
 #   docker run -v telltail-agent:/data -v /var/log:/host/var/log:ro \
 #     -e Agent__Server__Url=http://telltail:5341 -e Agent__Server__ApiKey=... \
 #     -e Agent__Inputs__0__Type=file -e Agent__Inputs__0__Paths__0='/host/var/log/*.log' telltail-agent
-# The host's journal: mount it (-v /var/log/journal:/host/journal:ro, plus /etc/machine-id:/etc/machine-id:ro) and set
-# Agent__Inputs__N__Type=journal with Agent__Inputs__N__Directory=/host/journal.
+# The host's journal: mount it (-v /var/log/journal:/host/journal:ro, plus /etc/machine-id:/etc/machine-id:ro), give
+# the container the host's systemd-journal group (--group-add "$(getent group systemd-journal | cut -d: -f3)": the
+# journal files are root:systemd-journal 0640) and set Agent__Inputs__N__Type=journal with
+# Agent__Inputs__N__Directory=/host/journal.
 
 # 1. Publish (framework-dependent: the runtime image has .NET).
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS agent

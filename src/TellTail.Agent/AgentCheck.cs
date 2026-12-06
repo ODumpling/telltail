@@ -94,13 +94,7 @@ internal static class AgentCheck
 
                 break;
             case InputType.Journal:
-                var arguments = new List<string> { "--output=json", "--lines=1", "--no-pager", "--quiet" };
-                if (!string.IsNullOrWhiteSpace(input.Options.Directory))
-                {
-                    arguments.Add($"--directory={input.Options.Directory.Trim()}");
-                }
-
-                output.WriteLine(Run(input.Options.Journalctl, arguments) is { } problem ? $"  warning: {problem}" : "  journalctl reads the journal");
+                output.WriteLine(Run(input.Options.Journalctl, JournalInput.NewestArguments(input.Options)) is { } problem ? $"  warning: {problem}" : "  journalctl reads the journal");
                 break;
             case InputType.EventLog:
                 if (OperatingSystem.IsWindows())

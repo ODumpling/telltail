@@ -71,7 +71,7 @@ if (-not (Test-Path -LiteralPath $DataDir)) {
     return
 }
 
-# Only what the agent writes, by name: the settings file, and in data\ (install.ps1's Agent__DataPath) the lock, the
+# Only what the agent writes, by name: the settings file, and in data\ (the DataPath install.ps1 sets) the lock, the
 # buffer and the inputs' checkpoints.
 $settings = Join-Path $DataDir 'agent.json'
 if (Test-Path -LiteralPath $settings -PathType Leaf) { Remove-Item -LiteralPath $settings -Force }

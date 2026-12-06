@@ -16,7 +16,8 @@ cd telltail-agent-<version>-linux-x64
 sudo ./install.sh --url http://telltail.example.com:5341 --api-key tt_...
 ```
 
-- App in `/opt/telltail-agent`, settings in `/etc/telltail-agent/agent.json` (readable by root and the agent only: it holds the key), buffer and checkpoints in `/var/lib/telltail-agent`.
+- App in `/opt/telltail-agent`, settings in `/etc/telltail-agent/agent.json`, buffer and checkpoints in `/var/lib/telltail-agent` (the settings' `DataPath`).
+- Permissions: `agent.json` holds the key, so it is `0640 root:telltail-agent` in a `0750 root:telltail-agent` folder (`install.sh` sets this on every run, also for an `agent.env` there). The data folder is `0750`, owned by the service user.
 - Runs as system user `telltail-agent`, which `install.sh` adds to the `systemd-journal` group (the whole journal) and, where it exists, `adm` (most of `/var/log` on Debian and Ubuntu). For other log files, grant read access: `sudo setfacl -R -m u:telltail-agent:rX -m d:u:telltail-agent:rX /srv/app/logs`. The service sees the file system read-only, apart from its own folder, and its own `/tmp`.
 - The example settings read the journal and `/var/log/*.log`. Edit `agent.json`, then `sudo systemctl restart telltail-agent`. Without `--url`, the service is installed but not started until you set the URL.
 - Status and the agent's own logs: `systemctl status telltail-agent` · `journalctl -u telltail-agent`.
@@ -32,7 +33,8 @@ Unblock-File .\install.ps1, .\uninstall.ps1   # if downloaded from the internet
 .\install.ps1 -ServerUrl http://telltail.example.com:5341 -ApiKey tt_... -GrantRead D:\Apps\Shop\logs
 ```
 
-- App in `C:\Program Files\TellTail Agent`; settings (`agent.json`, readable by administrators and the service only), buffer and checkpoints in `C:\ProgramData\TellTail Agent`. Change them with `-InstallDir` and `-DataDir`.
+- App in `C:\Program Files\TellTail Agent`; settings (`agent.json`), buffer and checkpoints (`data`, the settings' `DataPath`) in `C:\ProgramData\TellTail Agent`. Change them with `-InstallDir` and `-DataDir`.
+- Permissions: the data folder is owned by Administrators, and only SYSTEM, Administrators (full control) and the service (modify) have access; nothing is inherited from `ProgramData`, where any user can create folders. `agent.json` holds the key: SYSTEM and Administrators full control, the service read. Because a folder made before the install could have been made by anyone, `install.ps1` refuses a data folder that holds links (junctions, symbolic links) or files not owned by an administrator, SYSTEM or the service, unless an earlier install already locked it down; check them, then delete them or take ownership, and run it again.
 - Runs as virtual account `NT SERVICE\TellTailAgent`, in the **Event Log Readers** group, and restarts on failure. `-GrantRead` gives it read access to log folders (the Security channel needs more; see [troubleshooting](#troubleshooting)).
 - The example settings read the Application and System logs, warnings and up. Edit `agent.json`, then `Restart-Service TellTailAgent`.
 - The agent's own warnings and errors: Windows Event Log, Application, source `TellTail.Agent`.
@@ -48,7 +50,7 @@ docker run -d --name telltail-agent -v telltail-agent:/data -v /srv/app/logs:/lo
   telltail-agent
 ```
 
-The buffer and checkpoints live in the `/data` volume: keep it, or a new container starts over. The image runs as a non-root user (uid 1654), which needs read access to the mounted logs. To read the host's journal, mount it and point a journal input at it: `-v /var/log/journal:/host/journal:ro -v /etc/machine-id:/etc/machine-id:ro` with `Agent__Inputs__1__Type=journal` and `Agent__Inputs__1__Directory=/host/journal`.
+The buffer and checkpoints live in the `/data` volume: keep it, or a new container starts over. The image runs as a non-root user (uid 1654), which needs read access to the mounted logs. To read the host's journal, mount it, give the container the host's `systemd-journal` group (the journal files are `root:systemd-journal`, mode `0640`) and point a journal input at it: `-v /var/log/journal:/host/journal:ro -v /etc/machine-id:/etc/machine-id:ro --group-add "$(getent group systemd-journal | cut -d: -f3)"` with `Agent__Inputs__1__Type=journal` and `Agent__Inputs__1__Directory=/host/journal`.
 
 ### Check the settings
 
@@ -56,7 +58,7 @@ The buffer and checkpoints live in the `/data` volume: keep it, or a new contain
 TellTail.Agent --config agent.json --check
 ```
 
-Checks the settings, that the data folder is writable, each input (files found and readable, journalctl working, channels readable) and that the server answers, then exits with `0` (fine) or `1`. Run it as the service's user to see what the service can read. It doesn't send anything.
+Checks the settings, that the data folder is writable, each input (files found and readable, journalctl working, channels readable) and that the server answers, then exits with `0` (fine) or `1`. Run it as the service's user to see what the service can read, with the service's settings file (the installers put `DataPath` in it, so the check tests the service's data folder): `sudo -u telltail-agent /opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.json --check`. It doesn't send anything.
 
 ## Settings
 
@@ -84,7 +86,7 @@ The agent reads the `Agent` section of, in order (each overriding the one before
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `DataPath` | `data` | Folder for the buffer (`buffer/`) and the inputs' checkpoints (`inputs/<name>/`). Relative to the program's folder. One agent per folder: it takes `agent.lock`, so a second agent on the same folder exits |
+| `DataPath` | `data` | Folder for the buffer (`buffer/`) and the inputs' checkpoints (`inputs/<name>/`). Relative to the program's folder. One agent per folder: it takes `agent.lock`, so a second agent on the same folder exits. The installers set it in `agent.json`: `/var/lib/telltail-agent`, or `data` in the Windows data folder |
 | `MaxBufferBytes` | `268435456` (256 MiB) | Most disk space the buffer takes (at least 1 MiB). See [buffering](#buffering-and-delivery) |
 | `HostName` | the machine name | `host.name` resource attribute added to every event that has none. Empty for none |
 | `Inputs` | | What to read: a list of [inputs](#inputs). At least one |
@@ -115,7 +117,7 @@ Every input has these settings, then its type's own.
 | `Environment` | | `@Environment` of events that have none |
 | `Properties` | | Properties added to every event that lacks them, such as `{ "team": "payments" }` |
 | `MinimumLevel` | | Events below this level are dropped by the agent |
-| `StartAt` | `end` | `end`: on the input's very first run, skip what is already there (existing files' contents, the journal, each channel) and read what comes after. `beginning`: read it all. Files that appear later are always read from their start |
+| `StartAt` | `end` | `end`: on the input's very first run, skip what is already there (existing files' contents, the journal, each channel) and read what comes after. Where it starts is saved at once, so a restart before anything new arrives neither skips what came meanwhile nor reads the old entries. `beginning`: read it all. Files that appear later are always read from their start |
 | `PollInterval` | `00:00:01` | How often files are checked and channels read |
 
 #### File
@@ -126,7 +128,7 @@ Every input has these settings, then its type's own.
 | `Exclude` | | Globs of files to skip: a pattern with a folder separator matches the whole path (`/var/log/app/archive/*`), others the file name (`*.gz`) |
 | `Encoding` | `utf-8` | `utf-8`, `utf-16` (`utf-16be`), `latin1`, or any code page name (`windows-1252`, `shift_jis`, ...). A byte order mark of that encoding at the start of a file is skipped |
 | `Format` | `auto` | `auto`: a line that is a JSON object is one event, other lines are text, joined into multi-line events. `json`: every line is one event. `plain`: text only |
-| `MaxLineBytes` | `262144` (256 KiB) | Longest line kept; the rest of a longer line is dropped and the event gets `log.truncated: true` |
+| `MaxLineBytes` | `262144` (256 KiB) | Longest line kept; the rest of a longer line is dropped and the event gets `log.truncated: true`. If the agent restarts before such a line's newline is written, the line is read and cut again (sent twice) |
 | `Multiline:Enabled` | `true` | Join text lines into one event (`auto` and `plain`) |
 | `Multiline:StartPattern` | | Regex matching an event's first line; other lines continue the event before. See [multi-line events](#multi-line-events) |
 | `Multiline:MaxLines` | `500` | Most lines in one event; further lines start a new one |
@@ -135,7 +137,7 @@ Every input has these settings, then its type's own.
 
 #### Journal
 
-Runs `journalctl --output=json --follow`, which must be installed (it comes with systemd).
+Runs `journalctl --output=json --all --follow`, which must be installed (it comes with systemd). `--all` makes it print fields over 4 KiB, such as a long stack trace, in full.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -181,9 +183,9 @@ An event is sent when the next one starts, or once its file hasn't grown for `Mu
 The agent identifies each file by its file system identity (inode on Linux, file id on Windows), not its name, and keeps a checkpoint per file: how far it has read, and a fingerprint of the file's first 1 KiB.
 
 - **Rename and create** (`app.log` moved to `app.log.1`, a new `app.log` created): the agent keeps reading the old file to its end (for 5 seconds after it stops growing), then reads the new one from its start. A rotated name that still matches `Paths` isn't read again; exclude compressed rotations (`*.gz`), which are new files.
-- **Copy and truncate**: a file that gets shorter than what was read is read again from its start.
+- **Copy and truncate**: a file that gets shorter than what was read is read again from its start. So is one whose first 1 KiB changed (it was truncated and written past where it had been read before the agent looked).
 - **Deleted and reused identity**: if a file's first 1 KiB no longer matches the checkpoint, it is a new file and is read from its start.
-- Files are checked every `PollInterval`, and right away when the operating system reports a change. A file that hasn't changed for 5 minutes is closed until it grows. The checkpoint of a file not seen for a day is forgotten.
+- `Paths` are matched every `PollInterval`. A file whose size and write time are as when the agent last opened it isn't opened again; a changed one is opened to check its identity. In between, when the operating system reports a change, the agent reads on in the files it has open. A file that hasn't grown for 5 minutes is closed until its size or write time changes. The checkpoint of a file not seen for a day is forgotten. Checkpoints are written only when one moved.
 
 Checkpoints move only after the events read are in the buffer on disk, so a stopped or crashed agent reads on where it left off: nothing is skipped, but lines read just before a crash can be sent twice. A file that disappears and comes back with a new identity is read from its start.
 
@@ -195,14 +197,14 @@ Each journal entry becomes an event:
 
 | Journal field | Event |
 | --- | --- |
-| `MESSAGE` | Message (binary messages decoded as UTF-8) |
+| `MESSAGE` | Message (binary messages decoded as UTF-8). A message journalctl leaves out (`null`) is empty, with `log.truncated: true`, and the agent logs a warning |
 | `PRIORITY` | Level, as for [syslog](/ingest/syslog#mapping): `0`-`2` `Fatal`, `3` `Error`, `4` `Warning`, `5`-`6` `Information`, `7` `Debug`; none is `Information` |
 | `_SOURCE_REALTIME_TIMESTAMP`, else `__REALTIME_TIMESTAMP` | Timestamp |
 | `_SYSTEMD_UNIT` without `.service`, else `SYSLOG_IDENTIFIER`, else `_COMM` | `@Service` |
 | `_HOSTNAME`, `_PID` | `@Resource.host.name`, `@Resource.process.pid` |
 | other fields (`_SYSTEMD_UNIT`, `SYSLOG_IDENTIFIER`, `PRIORITY`, `_EXE`, `_TRANSPORT`, ...) | Properties: text, or an array when a field repeats. At most 64 fields, values up to 8 KiB |
 
-The agent saves the journal cursor once entries are buffered and resumes after it on restart. If journalctl exits, it is restarted after a back-off.
+The agent saves the journal cursor once entries are buffered and resumes after it on restart. With `StartAt=end`, the first start saves the cursor of the journal's newest entry (or, for an empty journal, the start time) before reading, so if journalctl or the agent restarts before the first new entry, reading goes on from there: the journal isn't read from its start and nothing logged meanwhile is skipped. If journalctl exits, it is restarted after a back-off.
 
 ## Event log
 
@@ -219,6 +221,8 @@ Each event log record becomes an event:
 | Event data (named `Data` values, or `UserData`) | Property `EventData`: an object (`EventData.TargetUserName`); unnamed values as `Data0`, `Data1`, ... |
 
 The agent saves a bookmark per channel once records are buffered and resumes after it. Records written while the agent was stopped are read when it starts, as long as the channel still holds them (event logs overwrite their oldest records when full).
+
+`StartAt=end` applies once per channel: its first poll starts after the newest record the `Query` selects and saves the channel as started, even when it selects none yet. After that the channel is read from its bookmark, or from its start while it has none, so records are never skipped, also with a `Query` that matches rarely. When the log is cleared, the bookmark no longer works and the channel is read from its start.
 
 ## Buffering and delivery
 

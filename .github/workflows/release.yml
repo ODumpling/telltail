@@ -140,7 +140,10 @@ jobs:
           sudo ./telltail-agent-*-linux-x64/install.sh
           test "$(systemctl show -p ActiveState --value telltail-agent)" = active
           test "$(ps -o user= -p "$(systemctl show -p MainPID --value telltail-agent)")" = telltail-agent
-          sudo -u telltail-agent /opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.json --Agent:DataPath=/var/lib/telltail-agent --check
+          # The settings hold the key: root and the agent only.
+          test "$(sudo stat -c %a:%U:%G /etc/telltail-agent)" = 750:root:telltail-agent
+          test "$(sudo stat -c %a:%U:%G /etc/telltail-agent/agent.json)" = 640:root:telltail-agent
+          sudo -u telltail-agent /opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.json --check
 
       # Journal entries reach the server. Logged until one arrives: the agent starts at the journal's end.
       - name: Agent smoke test

@@ -13,7 +13,7 @@ ExecStart=/opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.
 # Creates /var/lib/telltail-agent (buffer, checkpoints) owned by the service user.
 StateDirectory=telltail-agent
 StateDirectoryMode=0750
-Environment=Agent__DataPath=/var/lib/telltail-agent
+# Agent.DataPath in agent.json points here (install.sh adds a drop-in setting it for an agent.json without one).
 # Overrides (e.g. Agent__Server__ApiKey=...): systemctl edit telltail-agent, or this file.
 EnvironmentFile=-/etc/telltail-agent/agent.env
 Restart=on-failure

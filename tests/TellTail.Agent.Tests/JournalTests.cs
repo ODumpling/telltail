@@ -74,7 +74,25 @@ public sealed class JournalTests : IDisposable
     }
 
     [Fact]
-    public void Arguments_follow_from_the_cursor_or_the_start_setting_and_add_filters()
+    public void A_message_journalctl_left_out_is_empty_and_marked_and_long_messages_arrive_whole()
+    {
+        var omitted = JournalParser.Parse("""{"__CURSOR":"s=1;i=9","MESSAGE":null,"_COMM":"app"}""", Now).Event!;
+        Assert.Equal("", omitted.Message);
+        Assert.True(omitted.Attributes[LineParser.TruncatedAttribute].GetBoolean());
+        Assert.True(JournalParser.MessageOmitted(omitted));
+
+        // What --all prints for a stack trace over journalctl's 4 KiB threshold.
+        var trace = "System.Exception: boom\n" + string.Concat(Enumerable.Repeat("   at Shop.Pay() in Pay.cs:line 10\n", 150));
+        var json = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string> { ["__CURSOR"] = "s=1;i=a", ["MESSAGE"] = trace });
+        Assert.True(trace.Length > 5 * 1024);
+        var whole = JournalParser.Parse(json, Now).Event!;
+        Assert.Equal(trace, whole.Message);
+        Assert.False(whole.Attributes.ContainsKey(LineParser.TruncatedAttribute));
+        Assert.False(JournalParser.MessageOmitted(whole));
+    }
+
+    [Fact]
+    public void Arguments_follow_from_the_position_and_add_filters()
     {
         var options = new InputOptions
         {
@@ -84,14 +102,18 @@ public sealed class JournalTests : IDisposable
             Directory = "/host/journal",
         };
         Assert.Equal(
-            ["--output=json", "--follow", "--no-pager", "--quiet", "--directory=/host/journal", "--lines=0",
-             "--unit=nginx.service", "--unit=ssh", "--identifier=kernel", "_TRANSPORT=kernel", "+", "PRIORITY=3"],
-            JournalInput.Arguments(options, null, startAtEnd: true));
-        Assert.Contains("--no-tail", JournalInput.Arguments(new InputOptions(), null, startAtEnd: false));
-        var resumed = JournalInput.Arguments(new InputOptions(), "s=1;i=2", startAtEnd: true);
-        Assert.Contains("--after-cursor=s=1;i=2", resumed);
-        Assert.Contains("--no-tail", resumed);
-        Assert.DoesNotContain("--lines=0", resumed);
+            ["--output=json", "--all", "--follow", "--no-pager", "--quiet", "--no-tail", "--directory=/host/journal",
+             "--after-cursor=s=1;i=2", "--unit=nginx.service", "--unit=ssh", "--identifier=kernel", "_TRANSPORT=kernel", "+", "PRIORITY=3"],
+            JournalInput.Arguments(options, "s=1;i=2"));
+        Assert.Contains("--since=@1733475600", JournalInput.Arguments(new InputOptions(), "@1733475600"));
+        var all = JournalInput.Arguments(new InputOptions(), null);
+        Assert.Contains("--no-tail", all);
+        Assert.DoesNotContain(all, a => a.StartsWith("--after-cursor", StringComparison.Ordinal) || a.StartsWith("--since", StringComparison.Ordinal));
+
+        // The newest entry of the whole journal: no filters, no follow.
+        Assert.Equal(
+            ["--output=json", "--all", "--lines=1", "--no-pager", "--quiet", "--directory=/host/journal"],
+            JournalInput.NewestArguments(options));
     }
 
     [Fact]
@@ -102,21 +124,23 @@ public sealed class JournalTests : IDisposable
         using (var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct))
         {
             var run = input.RunAsync(stop.Token);
-            await Wait.UntilAsync(() => journal.Calls.Count >= 2, "journalctl restarted after it exited");
+            await Wait.UntilAsync(() => journal.Calls.Count >= 3, "journalctl restarted after it exited");
             await stop.CancelAsync();
             await Stopped(run);
         }
 
-        Assert.Contains("--lines=0", journal.Calls[0]);
-        Assert.Contains("--after-cursor=s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", journal.Calls[1]);
+        // An end start first takes the newest entry's cursor, then follows after it.
+        Assert.Equal(JournalInput.NewestArguments(new InputOptions()), journal.Calls[0]);
+        Assert.Contains("--after-cursor=s=8f2b;i=1a00", journal.Calls[1]);
+        Assert.Contains("--after-cursor=s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", journal.Calls[2]);
         Assert.Equal(
             ["connect() failed (111: Connection refused) while connecting to upstream", "eth0: link up\0\uFFFD", "Accepted publickey for deploy", "no priority, no unit"],
             _sink.Messages);
-        Assert.Equal("s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", File.ReadAllText(Path.Combine(_folder.Path, "state", JournalInput.CursorFileName)));
+        Assert.Equal("s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", File.ReadAllText(CursorFile));
         Assert.All(_sink.Events, e => Assert.Equal("web-1", e.Resource["host.name"]));
 
         // A new input (an agent restart) starts after the saved cursor.
-        var restarted = new FakeJournal([]);
+        var restarted = new FakeJournal([], newest: null);
         var again = Input(restarted);
         using var stopAgain = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         var second = again.RunAsync(stopAgain.Token);
@@ -127,14 +151,76 @@ public sealed class JournalTests : IDisposable
     }
 
     [Fact]
+    public async Task An_end_start_saves_its_position_first_so_restarts_before_the_first_entry_neither_replay_nor_skip()
+    {
+        // journalctl exits before any entry arrives, again and again: every restart follows after the same cursor.
+        var journal = new FakeJournal([]);
+        var input = Input(journal);
+        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            var run = input.RunAsync(stop.Token);
+            await Wait.UntilAsync(() => journal.Calls.Count >= 3, "journalctl restarted twice");
+            await stop.CancelAsync();
+            await Stopped(run);
+        }
+
+        Assert.Single(journal.Calls, c => c.Contains("--lines=1"));
+        Assert.All(journal.Calls.Skip(1), c => Assert.Contains("--after-cursor=s=8f2b;i=1a00", c));
+        Assert.Equal("s=8f2b;i=1a00", File.ReadAllText(CursorFile));
+
+        // An agent restart too, without asking for the newest entry again.
+        var restarted = new FakeJournal([]);
+        var again = Input(restarted);
+        using var stopAgain = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var second = again.RunAsync(stopAgain.Token);
+        await Wait.UntilAsync(() => restarted.Calls.Count >= 1, "journalctl started");
+        await stopAgain.CancelAsync();
+        await Stopped(second);
+        Assert.DoesNotContain(restarted.Calls, c => c.Contains("--lines=1"));
+        Assert.Contains("--after-cursor=s=8f2b;i=1a00", restarted.Calls[0]);
+    }
+
+    [Fact]
+    public async Task An_end_start_on_an_empty_journal_follows_from_the_start_time()
+    {
+        var time = new ManualTime(Now);
+        var journal = new FakeJournal([], newest: null);
+        var input = Input(journal, time);
+        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            var run = input.RunAsync(stop.Token);
+            await Wait.UntilAsync(() => journal.Calls.Count >= 2, "journalctl followed");
+            await stop.CancelAsync();
+            await Stopped(run);
+        }
+
+        Assert.Contains($"--since=@{Now.ToUnixTimeSeconds()}", journal.Calls[1]);
+        Assert.Equal($"@{Now.ToUnixTimeSeconds()}", File.ReadAllText(CursorFile));
+    }
+
+    [Fact]
+    public async Task A_beginning_start_reads_the_whole_journal()
+    {
+        var journal = new FakeJournal([]);
+        var settings = Inputs.Settings(new InputOptions { Name = "journal", StartAt = "beginning" }, "journal") with { Unsupported = null };
+        var input = new JournalInput(Inputs.Context(settings, Path.Combine(_folder.Path, "state"), _sink, TimeProvider.System), journal);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var run = input.RunAsync(stop.Token);
+        await Wait.UntilAsync(() => journal.Calls.Count >= 1, "journalctl started");
+        await stop.CancelAsync();
+        await Stopped(run);
+        Assert.Equal(JournalInput.Arguments(new InputOptions(), null), journal.Calls[0]);
+    }
+
+    [Fact]
     public async Task Entries_not_buffered_leave_the_cursor_where_it_was()
     {
         _sink.Fail = true;
         var journal = new FakeJournal(Fixture);
         var input = Input(journal);
         using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => input.ReadAsync(JournalInput.Arguments(new InputOptions(), null, false), null, stop.Token));
-        Assert.False(File.Exists(Path.Combine(_folder.Path, "state", JournalInput.CursorFileName)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => input.ReadAsync(JournalInput.Arguments(new InputOptions(), null), null, stop.Token));
+        Assert.False(File.Exists(CursorFile));
     }
 
     [Fact]
@@ -151,15 +237,22 @@ public sealed class JournalTests : IDisposable
 
     private static async Task Stopped(Task run) => await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
 
-    private JournalInput Input(JournalSource source)
+    private string CursorFile => Path.Combine(_folder.Path, "state", JournalInput.CursorFileName);
+
+    private JournalInput Input(JournalSource source, TimeProvider? time = null)
     {
         var settings = Inputs.Settings(new InputOptions { Name = "journal" }, "journal") with { Unsupported = null };
-        return new JournalInput(Inputs.Context(settings, Path.Combine(_folder.Path, "state"), _sink, TimeProvider.System), source);
+        return new JournalInput(Inputs.Context(settings, Path.Combine(_folder.Path, "state"), _sink, time ?? TimeProvider.System), source);
     }
 
-    /// <summary>Plays captured journalctl output once per start, then exits.</summary>
-    private sealed class FakeJournal(string[] lines) : JournalSource
+    /// <summary>
+    /// Plays captured journalctl output once (the first follow), then exits; asked for the newest entry (no
+    /// <c>--follow</c>), prints <paramref name="newest"/>.
+    /// </summary>
+    private sealed class FakeJournal(string[] lines, string? newest = """{"__CURSOR":"s=8f2b;i=1a00","MESSAGE":"before"}""") : JournalSource
     {
+        private int _follows;
+
         public List<IReadOnlyList<string>> Calls { get; } = [];
 
         public string? StartError { get; init; }
@@ -177,7 +270,17 @@ public sealed class JournalTests : IDisposable
                 throw new IOException(StartError);
             }
 
-            foreach (var line in Calls.Count == 1 ? lines : [])
+            if (!arguments.Contains("--follow"))
+            {
+                if (newest is not null)
+                {
+                    yield return newest;
+                }
+
+                yield break;
+            }
+
+            foreach (var line in Interlocked.Increment(ref _follows) == 1 ? lines : [])
             {
                 await Task.Yield();
                 yield return line;

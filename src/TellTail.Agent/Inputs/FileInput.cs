@@ -15,14 +15,18 @@ namespace TellTail.Agent.Inputs;
 /// file renamed away (rotation) is read to its end and closed a few seconds after it stops growing, while a new file at the
 /// old name is read from its start. A file that gets shorter than what was read (copy-truncate rotation) is read again
 /// from its start. A checkpoint also keeps a hash of the file's first bytes (up to 1 KiB): when a file with a remembered
-/// identity starts differently (the id was reused for a new file), it is read from its start.
+/// identity starts differently (the id was reused for a new file, or the file was truncated and has grown past where it
+/// was read before the agent looked), it is read from its start.
 /// </para>
 /// <para>
-/// Each poll (and on file system change notifications) reads what's new, hands the events to the buffer and only then
-/// saves the checkpoints (<c>files.json</c>, replaced atomically): events can be sent twice after a crash, never lost
-/// (at-least-once). An event still waiting for more lines, and a last line without its newline, aren't checkpointed: they
-/// are read again after a restart. Files are opened sharing read, write and delete, so writers and rotation are never
-/// blocked; files not growing for 5 minutes are closed until they change.
+/// Every <c>PollInterval</c> the globs are matched again: a path whose size and write time are as when it was last opened
+/// is the same file, so it isn't opened again (and a file closed for being idle stays closed until it changes); a changed
+/// path is opened to learn its identity. Between those scans, file system change notifications read on in the files
+/// already open. Each read hands the events to the buffer and only then saves the checkpoints (<c>files.json</c>,
+/// replaced atomically, and only when one moved): events can be sent twice after a crash, never lost (at-least-once). An
+/// event still waiting for more lines, and a last line without its newline, aren't checkpointed: they are read again after
+/// a restart. Files are opened sharing read, write and delete, so writers and rotation are never blocked; files not
+/// growing for 5 minutes are closed until they change.
 /// </para>
 /// </remarks>
 internal sealed partial class FileInput : IDisposable
@@ -42,6 +46,9 @@ internal sealed partial class FileInput : IDisposable
     private const int MaxBatchEvents = 1_000;
     private const int MaxChunksPerPoll = 8;
 
+    /// <summary>How long a change notification waits for more before files are read (a burst of writes is read once).</summary>
+    private static readonly TimeSpan WakeDelay = TimeSpan.FromMilliseconds(50);
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
     private readonly InputContext _context;
@@ -49,6 +56,7 @@ internal sealed partial class FileInput : IDisposable
     private readonly List<Glob> _globs;
     private readonly List<Func<string, bool>> _exclude;
     private readonly Dictionary<string, FileTail> _open = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, KnownPath> _known = new(StringComparer.Ordinal);
     private readonly HashSet<string> _warned = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _changed = new(0, 1);
     private readonly List<FileSystemWatcher> _watchers = [];
@@ -88,6 +96,18 @@ internal sealed partial class FileInput : IDisposable
         public DateTimeOffset Seen { get; set; }
     }
 
+    /// <summary>A matched path as last opened: the identity of the file there and its size and write time then.</summary>
+    private readonly record struct KnownPath(string Id, long Length, DateTime Written);
+
+    /// <summary>Scans (glob matches) so far.</summary>
+    internal int Scans { get; private set; }
+
+    /// <summary>Files opened by scans so far.</summary>
+    internal int Opened { get; private set; }
+
+    /// <summary>Checkpoint saves so far.</summary>
+    internal int Saves { get; private set; }
+
     /// <summary>Files open now, by identity.</summary>
     internal IReadOnlyDictionary<string, FileTail> Open => _open;
 
@@ -98,12 +118,20 @@ internal sealed partial class FileInput : IDisposable
         Load();
         StartWatchers();
         var interval = _context.Settings.Options.PollInterval;
+        DateTimeOffset? lastScan = null;
         while (!cancellationToken.IsCancellationRequested)
         {
+            var now = _context.Time.GetUtcNow();
+            var scan = lastScan is not { } last || now - last >= interval;
+            if (scan)
+            {
+                lastScan = now;
+            }
+
             bool more;
             try
             {
-                more = await PollAsync(cancellationToken);
+                more = await PollAsync(scan, cancellationToken);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -111,9 +139,11 @@ internal sealed partial class FileInput : IDisposable
                 more = false;
             }
 
-            if (!more)
+            // Until the next scan is due, or a change notification (which reads on in the open files only).
+            var wait = lastScan!.Value + interval - _context.Time.GetUtcNow();
+            if (!more && wait > TimeSpan.Zero && await _changed.WaitAsync(wait, cancellationToken))
             {
-                await _changed.WaitAsync(interval, cancellationToken);
+                await Task.Delay(WakeDelay, _context.Time, cancellationToken);
             }
         }
     }
@@ -142,14 +172,21 @@ internal sealed partial class FileInput : IDisposable
         }
     }
 
+    /// <summary>A pass with a scan (see <see cref="PollAsync(bool, CancellationToken)"/>).</summary>
+    internal Task<bool> PollAsync(CancellationToken cancellationToken) => PollAsync(scan: true, cancellationToken);
+
     /// <summary>
-    /// One pass: finds files, reads what's new, buffers the events and saves the checkpoints; true when a file had more to
-    /// read than one pass reads (poll again at once).
+    /// One pass: finds files (when <paramref name="scan"/>), reads what's new in the open ones, buffers the events and
+    /// saves the checkpoints; true when a file had more to read than one pass reads (poll again at once).
     /// </summary>
-    internal async Task<bool> PollAsync(CancellationToken cancellationToken)
+    internal async Task<bool> PollAsync(bool scan, CancellationToken cancellationToken)
     {
         var now = _context.Time.GetUtcNow();
-        Scan(now);
+        if (scan)
+        {
+            Scan(now);
+        }
+
         var output = new List<LogEvent>();
         var more = false;
         var done = new List<FileTail>();
@@ -162,7 +199,7 @@ internal sealed partial class FileInput : IDisposable
                 int read;
                 try
                 {
-                    read = tail.Read(output, now);
+                    read = tail.Rewritten ? -1 : tail.Read(output, now);
                 }
                 catch (IOException ex)
                 {
@@ -294,12 +331,18 @@ internal sealed partial class FileInput : IDisposable
 
         StateFile.Write(Path.Combine(_context.StateDirectory, StateFileName), JsonSerializer.SerializeToUtf8Bytes(_state, Json));
         _dirty = false;
+        Saves++;
     }
 
-    /// <summary>Finds the matching files: opens new ones, notes where known ones are, marks open ones no longer found.</summary>
+    /// <summary>
+    /// Finds the matching files: opens new and changed ones (see the remarks), notes where known ones are, marks open ones
+    /// no longer found.
+    /// </summary>
     private void Scan(DateTimeOffset now)
     {
+        Scans++;
         var found = new HashSet<string>(StringComparer.Ordinal);
+        var matched = new HashSet<string>(StringComparer.Ordinal);
         foreach (var path in _globs.SelectMany(g => g.Files()).Distinct(StringComparer.Ordinal))
         {
             if (_exclude.Any(exclude => exclude(path)))
@@ -307,10 +350,29 @@ internal sealed partial class FileInput : IDisposable
                 continue;
             }
 
+            matched.Add(path);
+            var (exists, length, written) = Stat(path);
+            if (!exists)
+            {
+                continue;
+            }
+
+            if (_known.TryGetValue(path, out var known) && known.Length == length && known.Written == written)
+            {
+                // Unchanged since it was last opened: the same file.
+                if (found.Add(known.Id))
+                {
+                    Found(known.Id, path, now);
+                }
+
+                continue;
+            }
+
             SafeFileHandle handle;
             try
             {
                 handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                Opened++;
             }
             catch (FileNotFoundException)
             {
@@ -322,6 +384,7 @@ internal sealed partial class FileInput : IDisposable
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                _known.Remove(path);
                 if (_warned.Add(path))
                 {
                     LogOpenFailed(_context.Logger, _context.Name, path, ex.Message);
@@ -332,6 +395,7 @@ internal sealed partial class FileInput : IDisposable
 
             var id = _byIdentity ? FileIdentity.Get(handle) : null;
             id ??= "path:" + path;
+            _known[path] = new KnownPath(id, length, written);
             if (!found.Add(id))
             {
                 // A second name of a file already found (a hard link).
@@ -340,20 +404,9 @@ internal sealed partial class FileInput : IDisposable
             }
 
             _warned.Remove(path);
-            if (_state.Files.TryGetValue(id, out var seen))
-            {
-                seen.Seen = now;
-                if (seen.Path != path)
-                {
-                    seen.Path = path;
-                    _dirty = true;
-                }
-            }
-
+            Found(id, path, now);
             if (_open.TryGetValue(id, out var tail))
             {
-                tail.Path = path;
-                tail.GoneSince = null;
                 if (id.StartsWith("path:", StringComparison.Ordinal))
                 {
                     // No identities: always read whatever file is at the path now.
@@ -361,6 +414,8 @@ internal sealed partial class FileInput : IDisposable
                 }
                 else
                 {
+                    // Changed: grown, or truncated and written again past where it was read (copy-truncate).
+                    tail.Rewritten |= !StartsAsCheckpointed(id, handle);
                     handle.Dispose();
                 }
 
@@ -375,8 +430,14 @@ internal sealed partial class FileInput : IDisposable
             catch (IOException ex)
             {
                 handle.Dispose();
+                _known.Remove(path);
                 LogReadFailed(_context.Logger, ex, _context.Name, path);
             }
+        }
+
+        foreach (var path in _known.Keys.Where(p => !matched.Contains(p)).ToList())
+        {
+            _known.Remove(path);
         }
 
         foreach (var tail in _open.Values)
@@ -388,14 +449,54 @@ internal sealed partial class FileInput : IDisposable
         }
     }
 
+    /// <summary>The file <paramref name="id"/> was found at <paramref name="path"/>.</summary>
+    private void Found(string id, string path, DateTimeOffset now)
+    {
+        if (_state.Files.TryGetValue(id, out var seen))
+        {
+            seen.Seen = now;
+            if (seen.Path != path)
+            {
+                seen.Path = path;
+                _dirty = true;
+            }
+        }
+
+        if (_open.TryGetValue(id, out var tail))
+        {
+            tail.Path = path;
+            tail.GoneSince = null;
+        }
+    }
+
+    /// <summary>A path's size and write time, without opening the file.</summary>
+    private static (bool Exists, long Length, DateTime Written) Stat(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? (true, info.Length, info.LastWriteTimeUtc) : (false, 0, default);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Opening it tells more.
+            return (true, -1, default);
+        }
+    }
+
+    /// <summary>Whether the file starts as when its checkpoint was taken (true without a checkpoint).</summary>
+    private bool StartsAsCheckpointed(string id, SafeFileHandle handle) =>
+        !_state.Files.TryGetValue(id, out var checkpoint)
+        || checkpoint.FingerprintBytes == 0
+        || Fingerprint(handle, checkpoint.FingerprintBytes) == checkpoint.Fingerprint;
+
     /// <summary>Where to start reading a file just opened.</summary>
     private long StartOffset(string id, SafeFileHandle handle, string path)
     {
         var length = RandomAccess.GetLength(handle);
         if (_state.Files.TryGetValue(id, out var checkpoint))
         {
-            if (checkpoint.Offset <= length
-                && (checkpoint.FingerprintBytes == 0 || Fingerprint(handle, checkpoint.FingerprintBytes) == checkpoint.Fingerprint))
+            if (checkpoint.Offset <= length && StartsAsCheckpointed(id, handle))
             {
                 return checkpoint.Offset;
             }

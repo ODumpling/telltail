@@ -152,6 +152,143 @@ public sealed class FileInputTests : IDisposable
     }
 
     [Fact]
+    public async Task A_file_truncated_and_written_past_where_it_was_read_is_read_again_from_its_start()
+    {
+        var input = Start();
+        await ReadAsync(input);
+        Write("app.log", "first line\n");
+        await ReadAsync(input);
+
+        // Copy-truncate, and more written than was read before the agent looked: it never sees the file shorter.
+        using (var stream = new FileStream(Path.Combine(Logs, "app.log"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            stream.SetLength(0);
+        }
+
+        Append("app.log", "rotated, then a much longer line\n");
+        await ReadAsync(input);
+        Assert.Equal(["first line", "rotated, then a much longer line"], _sink.Messages);
+    }
+
+    [Fact]
+    public async Task A_file_rotated_to_a_name_that_still_matches_is_neither_read_again_nor_cut_short()
+    {
+        var input = Start(o => o.Paths = [Path.Combine(Logs, "app.log*")]);
+        await ReadAsync(input);
+        Write("app.log", "one\ntwo\n");
+        await ReadAsync(input);
+
+        Append("app.log", "three\n");
+        File.Move(Path.Combine(Logs, "app.log"), Path.Combine(Logs, "app.log.1"));
+        Append("app.log.1", "four\n");
+        Write("app.log", "fresh\n");
+        await ReadAsync(input);
+        Assert.Equal(["four", "fresh", "one", "three", "two"], _sink.Messages.Order());
+
+        // Still found under its new name: not gone, and its tail is still read.
+        _time.Advance(FileInput.GoneGrace);
+        await ReadAsync(input);
+        Assert.Equal(2, input.Open.Count);
+        Append("app.log.1", "five\n");
+        await ReadAsync(input);
+        Assert.Equal("five", _sink.Messages[^1]);
+        Assert.Equal(6, _sink.Messages.Count);
+
+        // After a restart, the rotated file resumes from its checkpoint.
+        input.Dispose();
+        Append("app.log.1", "six\n");
+        var restarted = Start(o => o.Paths = [Path.Combine(Logs, "app.log*")]);
+        await ReadAsync(restarted);
+        Assert.Equal("six", _sink.Messages[^1]);
+        Assert.Equal(7, _sink.Messages.Count);
+    }
+
+    [Fact]
+    public async Task An_idle_file_stays_closed_until_it_changes()
+    {
+        var input = Start();
+        await ReadAsync(input);
+        Write("app.log", "line\n");
+        await ReadAsync(input);
+        Assert.Single(input.Open);
+
+        _time.Advance(FileInput.IdleClose);
+        await ReadAsync(input);
+        Assert.Empty(input.Open);
+
+        // Scans see it unchanged: it isn't opened again.
+        var opened = input.Opened;
+        for (var i = 0; i < 3; i++)
+        {
+            _time.Advance(TimeSpan.FromMinutes(1));
+            await ReadAsync(input);
+        }
+
+        Assert.Empty(input.Open);
+        Assert.Equal(opened, input.Opened);
+
+        Append("app.log", "grown\n");
+        await ReadAsync(input);
+        Assert.Single(input.Open);
+        Assert.Equal(["line", "grown"], _sink.Messages);
+    }
+
+    [Fact]
+    public async Task Scans_open_only_changed_files_and_nothing_is_saved_when_nothing_moved()
+    {
+        for (var i = 0; i < 50; i++)
+        {
+            Write($"idle-{i:00}.log", "x\n");
+        }
+
+        Write("busy.log", "");
+        var input = Start(o => o.Multiline.Enabled = false);
+        await ReadAsync(input);
+        Assert.Equal(51, input.Open.Count);
+
+        var (opened, saves) = (input.Opened, input.Saves);
+        Append("busy.log", "a\n");
+        await PollAsync(input);
+        Assert.Equal(["a"], _sink.Messages);
+        Assert.Equal(opened + 1, input.Opened);
+        Assert.Equal(saves + 1, input.Saves);
+
+        // Nothing new: no file opened, no checkpoint written.
+        await PollAsync(input);
+        Assert.Equal((opened + 1, saves + 1), (input.Opened, input.Saves));
+    }
+
+    [Fact]
+    public async Task Between_scans_change_notifications_read_only_the_open_files()
+    {
+        for (var i = 0; i < 20; i++)
+        {
+            Write($"idle-{i:00}.log", "x\n");
+        }
+
+        Write("busy.log", "");
+        var input = Start(o => o.Multiline.Enabled = false);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var run = Task.Run(() => input.RunAsync(stop.Token), Ct);
+        await Wait.UntilAsync(() => input.Scans == 1 && input.Open.Count == 21, "the first scan");
+
+        // The clock stands still, so no scan is due: every line is read from the open file without matching the globs again.
+        for (var i = 0; i < 10; i++)
+        {
+            Append("busy.log", $"line {i}\n");
+            await Task.Delay(30, Ct);
+        }
+
+        await Wait.UntilAsync(() => _sink.Events.Count == 10, "the lines were read");
+        Assert.Equal(1, input.Scans);
+
+        _time.Advance(TimeSpan.FromSeconds(1));
+        await Wait.UntilAsync(() => input.Scans == 2, "a scan once the interval passed");
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
     public async Task A_deleted_file_is_closed()
     {
         var input = Start();
@@ -279,6 +416,31 @@ public sealed class FileInputTests : IDisposable
         _time.Advance(TimeSpan.FromSeconds(2));
         await ReadAsync(input);
         Assert.Equal([new string('x', 100), "short", new string('y', 100), "after"], _sink.Messages);
+    }
+
+    [Fact]
+    public async Task A_restart_inside_a_cut_line_reads_it_again_rather_than_its_rest_as_a_line()
+    {
+        var input = Start(o => o.MaxLineBytes = 100);
+        await ReadAsync(input);
+        Write("app.log", "before\n" + new string('y', 150));
+        await ReadAsync(input);
+        Assert.Equal(["before", new string('y', 100)], _sink.Messages);
+        input.Dispose();
+
+        // The checkpoint stayed at the cut line's start: it is cut again (sent twice), and its rest is no event.
+        Append("app.log", new string('z', 50) + "\nafter\n");
+        var restarted = Start(o => o.MaxLineBytes = 100);
+        await ReadAsync(restarted);
+        Assert.Equal(["before", new string('y', 100), new string('y', 100), "after"], _sink.Messages);
+
+        // Once its newline was read, the checkpoint is past it.
+        restarted.Dispose();
+        Append("app.log", "last\n");
+        var again = Start(o => o.MaxLineBytes = 100);
+        await ReadAsync(again);
+        Assert.Equal("last", _sink.Messages[^1]);
+        Assert.Equal(5, _sink.Messages.Count);
     }
 
     [Fact]

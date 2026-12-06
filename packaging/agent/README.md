@@ -17,11 +17,12 @@ sudo ./install.sh --url http://telltail.example.com:5341 --api-key tt_...
 ```
 
 - App in `/opt/telltail-agent`, settings in `/etc/telltail-agent/agent.json` (from `agent.json` here: the journal and
-  `/var/log/*.log`), buffer and checkpoints in `/var/lib/telltail-agent`.
+  `/var/log/*.log`; `0640 root:telltail-agent`, as it holds the key), buffer and checkpoints in `/var/lib/telltail-agent`
+  (its `DataPath`).
 - Runs as system user `telltail-agent`, in the `systemd-journal` and `adm` groups. Other logs need read access, e.g.
   `sudo setfacl -R -m u:telltail-agent:rX -m d:u:telltail-agent:rX /srv/app/logs`.
 - After editing the settings: `sudo systemctl restart telltail-agent`. Logs: `journalctl -u telltail-agent`.
-- Check: `sudo -u telltail-agent /opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.json --Agent:DataPath=/var/lib/telltail-agent --check`
+- Check: `sudo -u telltail-agent /opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.json --check`
 - Upgrade: run `install.sh` from the newer package. Uninstall: `sudo ./uninstall.sh [--purge]`.
 
 ## Windows (service)
@@ -34,7 +35,9 @@ Unblock-File .\install.ps1, .\uninstall.ps1   # if downloaded from the internet
 ```
 
 - App in `C:\Program Files\TellTail Agent`; settings (`agent.json`, from the one here: Application and System logs,
-  warnings and up), buffer and checkpoints in `C:\ProgramData\TellTail Agent`.
+  warnings and up), buffer and checkpoints in `C:\ProgramData\TellTail Agent`. That folder is owned by Administrators and
+  only SYSTEM, Administrators and the service can use it; `install.ps1` refuses an existing one holding links or files
+  not owned by an administrator (see the docs site).
 - Runs as virtual account `NT SERVICE\TellTailAgent`, in Event Log Readers. `-GrantRead` gives it read access to log
   folders.
 - After editing the settings: `Restart-Service TellTailAgent`. Logs: Windows Event Log, Application, source `TellTail.Agent`.

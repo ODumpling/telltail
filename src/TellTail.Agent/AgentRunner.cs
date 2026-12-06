@@ -155,7 +155,7 @@ internal sealed partial class AgentRunner(
                 await new JournalInput(context, journal ?? new JournalctlSource(context.Settings.Options.Journalctl)).RunAsync(stoppingToken);
                 break;
             case InputType.EventLog when OperatingSystem.IsWindows():
-                await new EventLogInput(context).RunAsync(stoppingToken);
+                await new EventLogInput(context, new WindowsEventLogSource()).RunAsync(stoppingToken);
                 break;
         }
     }

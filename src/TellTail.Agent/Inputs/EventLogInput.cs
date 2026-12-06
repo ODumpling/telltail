@@ -178,156 +178,53 @@ internal static class EventLogMapper
     private static string Bound(string text) => text.Length > MaxValueChars ? text[..MaxValueChars] : text;
 }
 
-/// <summary>
-/// Reads Windows event log channels: every <see cref="InputOptions.PollInterval"/> each channel is read from its bookmark
-/// (<c>bookmarks.json</c>, saved once the records before it are buffered: at-least-once) through the input's XPath query.
-/// </summary>
-[SupportedOSPlatform("windows")]
-internal sealed partial class EventLogInput(InputContext context)
+/// <summary>A reader of one channel's records, in order, each with the bookmark that resumes after it.</summary>
+internal interface IEventLogReader : IDisposable
 {
-    public const string StateFileName = "bookmarks.json";
-    private const int MaxBatch = 500;
+    /// <summary>The next record, or null at the end for now.</summary>
+    (EventLogRecordData Record, string Bookmark)? Next();
+}
 
-    private readonly Dictionary<string, string> _bookmarks = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, int> _failures = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTimeOffset> _retryAt = new(StringComparer.OrdinalIgnoreCase);
-    private bool _startAtEnd = context.Settings.StartAtEnd;
+/// <summary>Event log channels (tests replace them). Failures throw <see cref="EventLogException"/>, <see cref="UnauthorizedAccessException"/> or <see cref="IOException"/>.</summary>
+internal abstract class EventLogSource
+{
+    /// <summary>The bookmark of the newest record <paramref name="query"/> selects in <paramref name="channel"/>; null when it selects none.</summary>
+    public abstract string? Newest(string channel, string query);
 
-    private string StatePath => Path.Combine(context.StateDirectory, StateFileName);
+    /// <summary>
+    /// The records <paramref name="query"/> selects in <paramref name="channel"/>, after <paramref name="bookmark"/> (from
+    /// the start when null); null when the bookmark can't be used (the log was cleared).
+    /// </summary>
+    public abstract IEventLogReader? Open(string channel, string query, string? bookmark);
+}
 
-    public async Task RunAsync(CancellationToken cancellationToken)
+/// <summary>The Windows event log.</summary>
+[SupportedOSPlatform("windows")]
+internal sealed class WindowsEventLogSource : EventLogSource
+{
+    public override string? Newest(string channel, string query)
     {
-        Load();
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            await PollAsync(cancellationToken);
-            await Task.Delay(context.Settings.Options.PollInterval, context.Time, cancellationToken);
-        }
+        using var reader = new EventLogReader(new EventLogQuery(channel, PathType.LogName, query) { ReverseDirection = true });
+        using var record = reader.ReadEvent();
+        return record?.Bookmark.BookmarkXml;
     }
 
-    internal void Load()
+    public override IEventLogReader? Open(string channel, string query, string? bookmark)
     {
-        if (StateFile.Read(StatePath) is { } data)
+        var eventQuery = new EventLogQuery(channel, PathType.LogName, query);
+        if (bookmark is null)
         {
-            try
-            {
-                foreach (var (channel, bookmark) in JsonSerializer.Deserialize<Dictionary<string, string>>(data) ?? [])
-                {
-                    _bookmarks[channel] = bookmark;
-                }
-            }
-            catch (JsonException ex)
-            {
-                LogStateDamaged(context.Logger, ex, context.Name, StatePath);
-                _startAtEnd = false;
-            }
-        }
-    }
-
-    /// <summary>Reads what's new in every channel (until none has more).</summary>
-    internal async Task PollAsync(CancellationToken cancellationToken)
-    {
-        foreach (var channel in context.Settings.Options.Channels.Select(c => c.Trim()))
-        {
-            var now = context.Time.GetUtcNow();
-            if (_retryAt.TryGetValue(channel, out var retryAt) && now < retryAt)
-            {
-                continue;
-            }
-
-            try
-            {
-                while (await ReadChannelAsync(channel, cancellationToken))
-                {
-                }
-
-                if (_failures.Remove(channel))
-                {
-                    _retryAt.Remove(channel);
-                    LogRecovered(context.Logger, context.Name, channel);
-                }
-            }
-            catch (Exception ex) when (ex is EventLogException or UnauthorizedAccessException or IOException)
-            {
-                var failures = _failures[channel] = _failures.GetValueOrDefault(channel) + 1;
-                var delay = RetryBackoff.Delay(failures, TimeSpan.FromSeconds(5), TimeSpan.FromMinutes(5), null);
-                _retryAt[channel] = now + delay;
-                LogChannelFailed(context.Logger, context.Name, channel, ex.Message, delay);
-            }
-        }
-    }
-
-    /// <summary>Reads and buffers up to one batch of <paramref name="channel"/>; true when there may be more.</summary>
-    private async Task<bool> ReadChannelAsync(string channel, CancellationToken cancellationToken)
-    {
-        var query = new EventLogQuery(channel, PathType.LogName, string.IsNullOrWhiteSpace(context.Settings.Options.Query) ? "*" : context.Settings.Options.Query);
-        if (!_bookmarks.TryGetValue(channel, out var saved))
-        {
-            if (_startAtEnd)
-            {
-                // First run: start after the newest record (or at the start of an empty channel).
-                query.ReverseDirection = true;
-                using var newest = new EventLogReader(query);
-                using var record = newest.ReadEvent();
-                if (record is not null)
-                {
-                    Save(channel, record.Bookmark);
-                    return false;
-                }
-
-                query.ReverseDirection = false;
-            }
+            return new Reader(channel, new EventLogReader(eventQuery));
         }
 
-        using var reader = Open(channel, query, saved);
-        var events = new List<LogEvent>();
-        EventBookmark? last = null;
-        var now = context.Time.GetUtcNow();
-        while (events.Count < MaxBatch)
+        try
         {
-            using var record = reader.ReadEvent();
-            if (record is null)
-            {
-                break;
-            }
-
-            events.Add(EventLogMapper.ToEvent(Read(channel, record), now));
-            last = record.Bookmark;
+            return new Reader(channel, new EventLogReader(eventQuery, new EventBookmark(bookmark)));
         }
-
-        if (last is null)
+        catch (EventLogException ex) when (ex is not EventLogNotFoundException)
         {
-            return false;
+            return null;
         }
-
-        await context.ShipAsync(events, cancellationToken);
-        Save(channel, last);
-        return events.Count == MaxBatch;
-    }
-
-    /// <summary>A reader after <paramref name="saved"/>; from the start when the bookmark can't be used (the log was cleared).</summary>
-    private EventLogReader Open(string channel, EventLogQuery query, string? saved)
-    {
-        if (saved is not null)
-        {
-            try
-            {
-                return new EventLogReader(query, new EventBookmark(saved));
-            }
-            catch (EventLogException ex) when (ex is not EventLogNotFoundException)
-            {
-                LogBookmarkLost(context.Logger, context.Name, channel, ex.Message);
-                _bookmarks.Remove(channel);
-            }
-        }
-
-        return new EventLogReader(query);
-    }
-
-    private void Save(string channel, EventBookmark bookmark)
-    {
-        _bookmarks[channel] = bookmark.BookmarkXml;
-        StateFile.Write(StatePath, JsonSerializer.SerializeToUtf8Bytes(_bookmarks));
     }
 
     internal static EventLogRecordData Read(string channel, EventRecord record)
@@ -370,11 +267,162 @@ internal sealed partial class EventLogInput(InputContext context)
             data);
     }
 
+    private sealed class Reader(string channel, EventLogReader reader) : IEventLogReader
+    {
+        public (EventLogRecordData Record, string Bookmark)? Next()
+        {
+            using var record = reader.ReadEvent();
+            return record is null ? null : (Read(channel, record), record.Bookmark.BookmarkXml);
+        }
+
+        public void Dispose() => reader.Dispose();
+    }
+}
+
+/// <summary>
+/// Reads event log channels: every <see cref="InputOptions.PollInterval"/> each channel is read from its bookmark
+/// (<c>bookmarks.json</c>, saved once the records before it are buffered: at-least-once) through the input's XPath query.
+/// </summary>
+/// <remarks>
+/// A channel is started once: on its first poll (with <c>StartAt=end</c>) its bookmark is set to the newest record the
+/// query selects, or none when there is none yet, and the channel is saved as started. From then on it is read on from its
+/// bookmark, or from its start without one (nothing selected yet, or the log was cleared): records are never skipped.
+/// </remarks>
+internal sealed partial class EventLogInput(InputContext context, EventLogSource source)
+{
+    public const string StateFileName = "bookmarks.json";
+    private const int MaxBatch = 500;
+
+    private readonly Dictionary<string, ChannelState> _channels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _failures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTimeOffset> _retryAt = new(StringComparer.OrdinalIgnoreCase);
+    private bool _startAtEnd = context.Settings.StartAtEnd;
+
+    /// <summary>A started channel, as saved: where it reads on (null: from its start).</summary>
+    internal sealed class ChannelState
+    {
+        public string? Bookmark { get; set; }
+    }
+
+    private string StatePath => Path.Combine(context.StateDirectory, StateFileName);
+
+    private string Query => string.IsNullOrWhiteSpace(context.Settings.Options.Query) ? "*" : context.Settings.Options.Query;
+
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        Load();
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            await PollAsync(cancellationToken);
+            await Task.Delay(context.Settings.Options.PollInterval, context.Time, cancellationToken);
+        }
+    }
+
+    internal void Load()
+    {
+        if (StateFile.Read(StatePath) is { } data)
+        {
+            try
+            {
+                foreach (var (channel, state) in JsonSerializer.Deserialize<Dictionary<string, ChannelState>>(data) ?? [])
+                {
+                    _channels[channel] = state ?? new ChannelState();
+                }
+            }
+            catch (JsonException ex)
+            {
+                // Rather sent twice than skipped.
+                LogStateDamaged(context.Logger, ex, context.Name, StatePath);
+                _channels.Clear();
+                _startAtEnd = false;
+            }
+        }
+    }
+
+    /// <summary>Reads what's new in every channel (until none has more).</summary>
+    internal async Task PollAsync(CancellationToken cancellationToken)
+    {
+        foreach (var channel in context.Settings.Options.Channels.Select(c => c.Trim()))
+        {
+            var now = context.Time.GetUtcNow();
+            if (_retryAt.TryGetValue(channel, out var retryAt) && now < retryAt)
+            {
+                continue;
+            }
+
+            try
+            {
+                while (await ReadChannelAsync(channel, cancellationToken))
+                {
+                }
+
+                if (_failures.Remove(channel))
+                {
+                    _retryAt.Remove(channel);
+                    LogRecovered(context.Logger, context.Name, channel);
+                }
+            }
+            catch (Exception ex) when (ex is EventLogException or UnauthorizedAccessException or IOException)
+            {
+                var failures = _failures[channel] = _failures.GetValueOrDefault(channel) + 1;
+                var delay = RetryBackoff.Delay(failures, TimeSpan.FromSeconds(5), TimeSpan.FromMinutes(5), null);
+                _retryAt[channel] = now + delay;
+                LogChannelFailed(context.Logger, context.Name, channel, ex.Message, delay);
+            }
+        }
+    }
+
+    /// <summary>Reads and buffers up to one batch of <paramref name="channel"/>; true when there may be more.</summary>
+    private async Task<bool> ReadChannelAsync(string channel, CancellationToken cancellationToken)
+    {
+        if (!_channels.TryGetValue(channel, out var state))
+        {
+            // First poll: start after the newest record (none: at the start), and remember that it started.
+            state = new ChannelState { Bookmark = _startAtEnd ? source.Newest(channel, Query) : null };
+            _channels[channel] = state;
+            Save();
+        }
+
+        var reader = source.Open(channel, Query, state.Bookmark);
+        if (reader is null)
+        {
+            // Cleared: everything in it now is new.
+            LogBookmarkLost(context.Logger, context.Name, channel);
+            state.Bookmark = null;
+            Save();
+            reader = source.Open(channel, Query, null) ?? throw new IOException($"Channel {channel} can't be read from its start.");
+        }
+
+        var events = new List<LogEvent>();
+        string? last = null;
+        var now = context.Time.GetUtcNow();
+        using (reader)
+        {
+            while (events.Count < MaxBatch && reader.Next() is { } next)
+            {
+                events.Add(EventLogMapper.ToEvent(next.Record, now));
+                last = next.Bookmark;
+            }
+        }
+
+        if (last is null)
+        {
+            return false;
+        }
+
+        await context.ShipAsync(events, cancellationToken);
+        state.Bookmark = last;
+        Save();
+        return events.Count == MaxBatch;
+    }
+
+    private void Save() => StateFile.Write(StatePath, JsonSerializer.SerializeToUtf8Bytes(_channels));
+
     [LoggerMessage(LogLevel.Warning, "Input {Input}: reading channel {Channel} failed ({Error}); retrying in {Delay}")]
     private static partial void LogChannelFailed(ILogger logger, string input, string channel, string error, TimeSpan delay);
 
-    [LoggerMessage(LogLevel.Warning, "Input {Input}: the bookmark of channel {Channel} can't be used ({Error}); reading it from its start")]
-    private static partial void LogBookmarkLost(ILogger logger, string input, string channel, string error);
+    [LoggerMessage(LogLevel.Warning, "Input {Input}: the bookmark of channel {Channel} can't be used (the log was cleared?); reading it from its start")]
+    private static partial void LogBookmarkLost(ILogger logger, string input, string channel);
 
     [LoggerMessage(LogLevel.Information, "Input {Input}: reading channel {Channel} again")]
     private static partial void LogRecovered(ILogger logger, string input, string channel);

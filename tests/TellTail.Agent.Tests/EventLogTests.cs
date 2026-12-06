@@ -81,7 +81,7 @@ public sealed class EventLogTests : IDisposable
         var sink = new CapturingSink();
         var settings = Inputs.Settings(new InputOptions { Name = "events", Channels = ["Application"] }, "eventlog");
         var context = Inputs.Context(settings, _folder["state"], sink, TimeProvider.System);
-        var input = new EventLogInput(context);
+        var input = new EventLogInput(context, new WindowsEventLogSource());
         input.Load();
 
         // First run: starts after the newest record.
@@ -115,10 +115,188 @@ public sealed class EventLogTests : IDisposable
 
         // A restart reads on from the saved bookmark: nothing again.
         sink.Clear();
-        var restarted = new EventLogInput(Inputs.Context(settings, _folder["state"], sink, TimeProvider.System));
+        var restarted = new EventLogInput(Inputs.Context(settings, _folder["state"], sink, TimeProvider.System), new WindowsEventLogSource());
         restarted.Load();
         await restarted.PollAsync(Ct);
         Assert.DoesNotContain(sink.Events, e => e.Message.Contains(marker, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    [SupportedOSPlatform("windows")] // Skipped elsewhere.
+    public async Task A_real_channel_with_nothing_selected_yet_reads_the_first_record_selected_later()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "The event log is Windows only.");
+        var sink = new CapturingSink();
+        var eventId = Random.Shared.Next(40_000, 60_000);
+        var settings = Inputs.Settings(
+            new InputOptions { Name = "events", Channels = ["Application"], Query = $"*[System[Provider[@Name='.NET Runtime'] and EventID={eventId}]]" },
+            "eventlog");
+        var input = new EventLogInput(Inputs.Context(settings, _folder["state"], sink, TimeProvider.System), new WindowsEventLogSource());
+        input.Load();
+        await input.PollAsync(Ct);
+        var marker = $"telltail-agent-test-{Guid.NewGuid():N}";
+        try
+        {
+            using var log = new EventLog("Application") { Source = ".NET Runtime" };
+            log.WriteEntry(marker, EventLogEntryType.Information, eventId);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Security.SecurityException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            Assert.Skip($"Can't write to the Application log here: {ex.Message}");
+        }
+
+        // Later polls don't jump to the newest record: the one written after the first poll is read.
+        await Wait.UntilAsync(
+            () =>
+            {
+                input.PollAsync(Ct).GetAwaiter().GetResult();
+                return sink.Events.Any(e => e.Attributes["EventData"].GetRawText().Contains(marker, StringComparison.Ordinal) || e.Message.Contains(marker, StringComparison.Ordinal));
+            },
+            "the record written after the first poll was read");
+    }
+
+    [Fact]
+    public async Task A_channel_empty_on_its_first_poll_is_read_from_its_start_afterwards()
+    {
+        var log = new FakeEventLog();
+        var input = Input(log);
+        await input.PollAsync(Ct);
+        Assert.Empty(_sink.Events);
+
+        log.Write("Application", "arrived later");
+        await input.PollAsync(Ct);
+        Assert.Equal(["arrived later"], _sink.Messages);
+
+        // Also after a restart: the channel was saved as started.
+        log.Write("Application", "while stopped");
+        _sink.Clear();
+        var restarted = Input(log, load: true);
+        await restarted.PollAsync(Ct);
+        Assert.Equal(["while stopped"], _sink.Messages);
+    }
+
+    [Fact]
+    public async Task A_channel_whose_query_selects_nothing_yet_is_started_once()
+    {
+        var log = new FakeEventLog();
+        log.Write("Application", "unselected 1", eventId: 1);
+        var input = Input(log, query: "id=2");
+        await input.PollAsync(Ct);
+
+        // Saved as started (no bookmark yet) before anything was selected; a restart doesn't start it again.
+        var restarted = Input(log, query: "id=2", load: true);
+        log.Write("Application", "unselected 2", eventId: 1);
+        log.Write("Application", "selected", eventId: 2);
+        await restarted.PollAsync(Ct);
+        Assert.Equal(["selected"], _sink.Messages);
+        Assert.Equal(1, log.NewestCalls);
+    }
+
+    [Fact]
+    public async Task Existing_records_are_skipped_on_the_first_poll_and_a_cleared_log_is_read_from_its_start()
+    {
+        var log = new FakeEventLog();
+        log.Write("Application", "old");
+        var input = Input(log);
+        await input.PollAsync(Ct);
+        Assert.Empty(_sink.Events);
+        log.Write("Application", "new");
+        await input.PollAsync(Ct);
+        Assert.Equal(["new"], _sink.Messages);
+
+        // Cleared: the bookmark is no longer usable, and what the log holds now is read from its start (not its end).
+        log.Clear("Application");
+        log.Write("Application", "after clear 1");
+        log.Write("Application", "after clear 2");
+        await input.PollAsync(Ct);
+        Assert.Equal(["new", "after clear 1", "after clear 2"], _sink.Messages);
+
+        // Cleared and empty: still read from the start once records arrive.
+        log.Clear("Application");
+        await input.PollAsync(Ct);
+        log.Write("Application", "after second clear");
+        await input.PollAsync(Ct);
+        Assert.Equal("after second clear", _sink.Messages[^1]);
+    }
+
+    private readonly CapturingSink _sink = new();
+
+    private EventLogInput Input(FakeEventLog log, string? query = null, bool load = true)
+    {
+        var settings = Inputs.Settings(new InputOptions { Name = "events", Channels = ["Application"], Query = query }, "eventlog");
+        var input = new EventLogInput(Inputs.Context(settings with { Unsupported = null }, _folder["fake"], _sink, TimeProvider.System), log);
+        if (load)
+        {
+            input.Load();
+        }
+
+        return input;
+    }
+
+    /// <summary>
+    /// Channels in memory: records numbered per channel; a bookmark is "&lt;clears&gt;:&lt;number&gt;" and is unusable after
+    /// a clear. A query "id=N" selects event id N.
+    /// </summary>
+    private sealed class FakeEventLog : EventLogSource
+    {
+        private readonly Dictionary<string, (int Clears, int Next, List<(int Number, int EventId, string Message)> Records)> _channels = [];
+
+        public int NewestCalls { get; private set; }
+
+        public void Write(string channel, string message, int eventId = 1)
+        {
+            var c = Channel(channel);
+            c.Records.Add((c.Next, eventId, message));
+            _channels[channel] = c with { Next = c.Next + 1 };
+        }
+
+        public void Clear(string channel)
+        {
+            var c = Channel(channel);
+            _channels[channel] = (c.Clears + 1, 1, []);
+        }
+
+        public override string? Newest(string channel, string query)
+        {
+            NewestCalls++;
+            var c = Channel(channel);
+            return c.Records.LastOrDefault(r => Selects(query, r.EventId)) is { Message: not null } r ? $"{c.Clears}:{r.Number}" : null;
+        }
+
+        public override IEventLogReader? Open(string channel, string query, string? bookmark)
+        {
+            var c = Channel(channel);
+            var after = 0;
+            if (bookmark is not null)
+            {
+                var parts = bookmark.Split(':');
+                if (int.Parse(parts[0], System.Globalization.CultureInfo.InvariantCulture) != c.Clears)
+                {
+                    return null;
+                }
+
+                after = int.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            return new Reader(new Queue<(int, int, string)>(c.Records.Where(r => r.Number > after && Selects(query, r.EventId))), channel, c.Clears);
+        }
+
+        private static bool Selects(string query, int eventId) => query == "*" || query == $"id={eventId}";
+
+        private (int Clears, int Next, List<(int Number, int EventId, string Message)> Records) Channel(string name) =>
+            _channels.TryGetValue(name, out var c) ? c : _channels[name] = (0, 1, []);
+
+        private sealed class Reader(Queue<(int Number, int EventId, string Message)> records, string channel, int clears) : IEventLogReader
+        {
+            public (EventLogRecordData Record, string Bookmark)? Next() =>
+                records.TryDequeue(out var r)
+                    ? (new EventLogRecordData(channel, r.Number, r.EventId, 4, "Test", "web-1", null, null, null, null, null, r.Message, null, []), $"{clears}:{r.Number}")
+                    : null;
+
+            public void Dispose()
+            {
+            }
+        }
     }
 
     private static EventLogRecordData Record(byte? level = 4, DateTime? time = null, string? message = "The service stopped unexpectedly.", List<KeyValuePair<string?, string?>>? data = null) => new(
