@@ -96,6 +96,31 @@ public sealed class SyslogParserTests
     }
 
     [Fact]
+    public void Rfc5424_structured_data_past_the_cap_is_skipped_and_marked()
+    {
+        var parameters = string.Concat(Enumerable.Range(0, SyslogParser.MaxStructuredData + 50).Select(i => $" p{i}=\"\""));
+        var e = SyslogParser.Parse($"<14>1 - - - - - [a@1{parameters}][b@1][c@1 q=\"x\"] text", Now);
+
+        Assert.Equal(SyslogParser.MaxStructuredData, e.Attributes.Keys.Count(k => k.StartsWith("a@1.", StringComparison.Ordinal)));
+        Assert.True(e.Attributes.ContainsKey($"a@1.p{SyslogParser.MaxStructuredData - 1}"));
+        Assert.False(e.Attributes.ContainsKey($"a@1.p{SyslogParser.MaxStructuredData}"));
+        Assert.False(e.Attributes.ContainsKey("b@1"));
+        Assert.False(e.Attributes.ContainsKey("c@1.q"));
+        Assert.Equal(JsonValueKind.True, e.Attributes["sd.truncated"].ValueKind);
+        Assert.Equal("text", e.Message);
+
+        // Repeated values count too.
+        var repeated = string.Concat(Enumerable.Repeat(" ip=\"1\"", SyslogParser.MaxStructuredData + 1));
+        var r = SyslogParser.Parse($"<14>1 - - - - - [o{repeated}] text", Now);
+        Assert.Equal(SyslogParser.MaxStructuredData, r.Attributes["o.ip"].GetArrayLength());
+        Assert.True(r.Attributes.ContainsKey("sd.truncated"));
+
+        // At the cap, nothing is skipped.
+        var full = string.Concat(Enumerable.Range(0, SyslogParser.MaxStructuredData).Select(i => $" p{i}=\"\""));
+        Assert.False(SyslogParser.Parse($"<14>1 - - - - - [a@1{full}] text", Now).Attributes.ContainsKey("sd.truncated"));
+    }
+
+    [Fact]
     public void Rfc5424_nil_values_leave_fields_unset_and_time_defaults_to_receipt()
     {
         var e = SyslogParser.Parse("<13>1 - - - - - -", Now);
@@ -125,6 +150,12 @@ public sealed class SyslogParserTests
         Assert.Equal("app", e.Service);
         Assert.Equal("[broken p=\"x] rest", e.Message);
         Assert.False(e.Attributes.ContainsKey("broken.p"));
+
+        // Names longer than MaxStructuredDataName are malformed too.
+        var id = new string('i', SyslogParser.MaxStructuredDataName);
+        Assert.Equal("1", Text(SyslogParser.Parse($"<13>1 - - - - - [{id} p=\"1\"] rest", Now), $"{id}.p"));
+        var longer = SyslogParser.Parse($"<13>1 - - - - - [{id}i p=\"1\"] rest", Now);
+        Assert.Equal($"[{id}i p=\"1\"] rest", longer.Message);
     }
 
     [Theory]
@@ -270,11 +301,14 @@ public sealed class SyslogParserTests
     [InlineData("2026-06-15T22:00:00Z", "Jun 15 23:00:00", "2026-06-15T23:00:00Z")]
     [InlineData("2026-06-15T00:00:00Z", "Jun 16 10:00:00", "2026-06-16T10:00:00Z")]
     [InlineData("2026-06-15T00:00:00Z", "Jun 17 00:00:00", "2026-06-17T00:00:00Z")] // a clock two days fast
+    [InlineData("2026-06-15T00:00:00Z", "Jun 17 00:00:01", "2025-06-17T00:00:01Z")] // more than two days ahead: last year
+    [InlineData("2026-12-30T12:00:00Z", "Jan  1 10:00:00", "2027-01-01T10:00:00Z")] // a clock two days fast over New Year
     [InlineData("2026-12-05T12:00:00Z", "Feb  5 17:32:18", "2026-02-05T17:32:18Z")] // an old message, not one months ahead
+    [InlineData("2026-12-05T12:00:00Z", "Jan  3 10:00:00", "2026-01-03T10:00:00Z")] // a device without a clock: past, not weeks ahead
     [InlineData("2028-03-01T00:00:00Z", "Feb 29 10:00:00", "2028-02-29T10:00:00Z")]
     [InlineData("2029-01-15T00:00:00Z", "Feb 29 10:00:00", "2028-02-29T10:00:00Z")]
     [InlineData("2027-03-01T00:00:00Z", "Feb 28 10:00:00", "2027-02-28T10:00:00Z")]
-    public void Rfc3164_time_without_a_year_takes_the_latest_year_at_most_a_month_ahead(string receivedAt, string stamp, string expected)
+    public void Rfc3164_time_without_a_year_takes_the_latest_year_at_most_two_days_ahead(string receivedAt, string stamp, string expected)
     {
         var e = SyslogParser.Parse($"<13>{stamp} host app: x", DateTimeOffset.Parse(receivedAt, CultureInfo.InvariantCulture));
 
@@ -326,6 +360,24 @@ public sealed class SyslogParserTests
         Assert.Null(e.Service);
         Assert.Equal("%LINK-3-UPDOWN: down", e.Message);
         Assert.Equal(LogLevels.Error, e.Level);
+
+        var asa = SyslogParser.Parse("<166>Dec  5 10:00:00 fw1: %ASA-6-302013: Built outbound TCP connection", Now);
+        Assert.Equal("fw1", asa.Resource["host.name"]);
+        Assert.Null(asa.Service);
+        Assert.Equal("%ASA-6-302013: Built outbound TCP connection", asa.Message);
+    }
+
+    [Theory]
+    [InlineData("<85>Dec  5 10:00:00 sudo: %admin ALL=(ALL) ALL", "sudo", "%admin ALL=(ALL) ALL")]
+    [InlineData("<14>Dec  5 10:00:00 app: %CPU 99", "app", "%CPU 99")]
+    [InlineData("<14>Dec  5 10:00:00 app: %LINK-9-UPDOWN: no such severity", "app", "%LINK-9-UPDOWN: no such severity")]
+    public void Rfc3164_percent_text_that_is_no_device_mnemonic_stays_tag_and_message(string line, string service, string message)
+    {
+        var e = SyslogParser.Parse(line, Now);
+
+        Assert.Equal(service, e.Service);
+        Assert.Equal(message, e.Message);
+        Assert.False(e.Resource.ContainsKey("host.name"));
     }
 
     [Fact]

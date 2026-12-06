@@ -29,13 +29,15 @@ public enum SyslogFormat
 /// service; HOSTNAME → resource <c>host.name</c>; PROCID (or the TAG's <c>[pid]</c>) → resource <c>process.pid</c>;
 /// MSGID → property <c>msgid</c>; each SD-PARAM → property <c>SD-ID.PARAM-NAME</c> (a parameter repeated within a message
 /// becomes an array of its values, in order; an SD-ELEMENT without parameters → <c>SD-ID</c> = <c>true</c>); MSG → message
-/// (and template), without a leading UTF-8 BOM.
+/// (and template), without a leading UTF-8 BOM. At most <see cref="MaxStructuredData"/> SD-PARAM values (and SD-ELEMENTs
+/// without parameters) are kept per message; when more are skipped, <c>sd.truncated</c> = <c>true</c>. An SD-ID or
+/// PARAM-NAME longer than <see cref="MaxStructuredDataName"/> characters makes the structured data malformed.
 /// </para>
 /// <para>
 /// Parsing is lenient, as real devices deviate: the PRI may be missing (no level, facility or severity then), RFC 3164
 /// may lack the hostname or the tag, or carry an ISO 8601 timestamp or a year. Its timestamp has no zone: it is read in
 /// the given time zone (UTC by default), as is an ISO 8601 timestamp without an offset. Without a year, it takes the
-/// latest of next year, this year and last year that is at most 31 days after <c>receivedAt</c>. A missing or unreadable
+/// latest of next year, this year and last year that is at most 2 days after <c>receivedAt</c>. A missing or unreadable
 /// timestamp, or one outside 1970 to 2149-06-06, is <c>receivedAt</c>. Whatever can't be parsed is the message. NUL
 /// characters (which stored text can't hold) become U+FFFD; trailing line ends and NULs are dropped.
 /// </para>
@@ -47,6 +49,21 @@ public static partial class SyslogParser
     public const string MessageIdProperty = "msgid";
     public const string HostResource = "host.name";
     public const string ProcessIdResource = "process.pid";
+
+    /// <summary>Set (<c>true</c>) when structured data past <see cref="MaxStructuredData"/> was skipped.</summary>
+    public const string StructuredDataTruncatedProperty = "sd.truncated";
+
+    /// <summary>
+    /// The most SD-PARAM values (and SD-ELEMENTs without parameters) kept per message: each becomes a property, which
+    /// takes far more memory than its bytes on the wire.
+    /// </summary>
+    public const int MaxStructuredData = 256;
+
+    /// <summary>
+    /// The longest SD-ID or PARAM-NAME (RFC 5424 allows 32); a longer one makes the structured data malformed. It
+    /// bounds the property names, which repeat the SD-ID.
+    /// </summary>
+    public const int MaxStructuredDataName = 64;
 
     /// <summary>Facility names by code (0–23), as common syslog daemons name them.</summary>
     public static readonly IReadOnlyList<string> Facilities =
@@ -115,6 +132,7 @@ public static partial class SyslogParser
         public string? ProcessId;
         public string? MessageId;
         public Dictionary<string, List<string>?>? Structured;
+        public bool StructuredTruncated;
         public string Message = "";
     }
 
@@ -131,6 +149,11 @@ public static partial class SyslogParser
                     [var single] => JsonSerializer.SerializeToElement(single),
                     _ => JsonSerializer.SerializeToElement(values),
                 };
+            }
+
+            if (parsed.StructuredTruncated)
+            {
+                attributes[StructuredDataTruncatedProperty] = JsonSerializer.SerializeToElement(true);
             }
         }
 
@@ -293,9 +316,10 @@ public static partial class SyslogParser
         else if (text[pos] == '[')
         {
             var end = pos;
-            if (ReadStructuredData(text, ref end) is { } structured)
+            if (ReadStructuredData(text, ref end, out var truncated) is { } structured)
             {
                 parsed.Structured = structured;
+                parsed.StructuredTruncated = truncated;
                 pos = end;
             }
             else
@@ -333,9 +357,14 @@ public static partial class SyslogParser
         return token is "-" or "" ? null : token;
     }
 
-    /// <summary>One or more <c>[SD-ID PARAM="value" ...]</c>; null when malformed.</summary>
-    private static Dictionary<string, List<string>?>? ReadStructuredData(string text, ref int pos)
+    /// <summary>
+    /// One or more <c>[SD-ID PARAM="value" ...]</c>; null when malformed. Past <see cref="MaxStructuredData"/> values
+    /// (<paramref name="truncated"/>), the rest is read but not kept.
+    /// </summary>
+    private static Dictionary<string, List<string>?>? ReadStructuredData(string text, ref int pos, out bool truncated)
     {
+        truncated = false;
+        var kept = 0;
         var result = new Dictionary<string, List<string>?>(StringComparer.Ordinal);
         var value = new StringBuilder();
         while (pos < text.Length && text[pos] == '[')
@@ -398,6 +427,13 @@ public static partial class SyslogParser
                 }
 
                 any = true;
+                if (kept == MaxStructuredData)
+                {
+                    truncated = true;
+                    continue;
+                }
+
+                kept++;
                 var key = $"{id}.{name}";
                 if (!result.TryGetValue(key, out var values) || values is null)
                 {
@@ -407,16 +443,27 @@ public static partial class SyslogParser
                 values.Add(value.ToString());
             }
 
-            if (!any)
+            if (!any && !result.ContainsKey(id))
             {
-                result.TryAdd(id, null);
+                if (kept == MaxStructuredData)
+                {
+                    truncated = true;
+                }
+                else
+                {
+                    kept++;
+                    result[id] = null;
+                }
             }
         }
 
         return result;
     }
 
-    /// <summary>An SD-ID or PARAM-NAME: printable, without space, <c>=</c>, <c>]</c> or <c>"</c>.</summary>
+    /// <summary>
+    /// An SD-ID or PARAM-NAME: printable, without space, <c>=</c>, <c>]</c> or <c>"</c>, at most
+    /// <see cref="MaxStructuredDataName"/> characters.
+    /// </summary>
     private static string? Name(string text, ref int pos)
     {
         var start = pos;
@@ -425,7 +472,7 @@ public static partial class SyslogParser
             pos++;
         }
 
-        return pos > start ? text[start..pos] : null;
+        return pos > start && pos - start <= MaxStructuredDataName ? text[start..pos] : null;
     }
 
     private static void Parse3164(string text, int pos, DateTimeOffset receivedAt, TimeZoneInfo zone, Parsed parsed)
@@ -451,11 +498,11 @@ public static partial class SyslogParser
 
         pos = SkipSpaces(text, pos);
 
-        // Network devices send `HOST: %FACILITY-SEVERITY-MNEMONIC: text`: a `word:` followed by `%` is the host, not
-        // the tag, and the rest (from the `%`) is the message.
+        // Network devices send `HOST: %FACILITY-SEVERITY-MNEMONIC: text`: a `word:` followed by such a mnemonic is the
+        // host, not the tag, and the rest (from the `%`) is the message. `sudo: %admin ...` stays tag and message.
         if (hasTimestamp && Tag().Match(text, pos) is { Success: true } device && !device.Groups["pid"].Success
             && device.Groups["name"].ValueSpan.ContainsAnyExcept(Digits)
-            && SkipSpaces(text, pos + device.Length) is var next && next < text.Length && text[next] == '%')
+            && SkipSpaces(text, pos + device.Length) is var next && DeviceMnemonic().IsMatch(text, next))
         {
             parsed.Host = device.Groups["name"].Value;
             parsed.Message = text[next..];
@@ -512,7 +559,11 @@ public static partial class SyslogParser
     private static readonly string[] Months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
     /// <summary>How far after its receipt a timestamp without a year may be (a sender's clock or zone ahead).</summary>
-    private static readonly TimeSpan MaxAhead = TimeSpan.FromDays(31);
+    /// <remarks>
+    /// Small: with the listener's time zone set, only clock skew puts a timestamp ahead. A larger window would put the
+    /// messages of a device without a clock (stuck in early January) weeks in the future when read in December.
+    /// </remarks>
+    private static readonly TimeSpan MaxAhead = TimeSpan.FromDays(2);
 
     private static bool TryBsdTime(Match match, DateTimeOffset receivedAt, TimeZoneInfo zone, out DateTimeOffset at)
     {
@@ -539,8 +590,8 @@ public static partial class SyslogParser
         {
             // No year: the latest of next year, this year and last year that is at most MaxAhead after it was
             // received. A December message read on 1 January is last year's; a 1 January one read late on 31 December
-            // (a clock or zone ahead) is next year's; one a few days ahead stays in this year; an old one is in the
-            // past, not months ahead. A 29 February with no such year near is not read as a date.
+            // (a clock ahead) is next year's; one up to two days ahead stays in this year; an older one (`Jan 3` read
+            // on 5 December) is in the past, not weeks ahead. A 29 February with no such year near is not read as a date.
             var year = TimeZoneInfo.ConvertTime(receivedAt, zone).Year;
             date = null;
             foreach (var candidate in (ReadOnlySpan<int>)[year + 1, year, year - 1])
@@ -566,6 +617,10 @@ public static partial class SyslogParser
         @"\G(?<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) {1,2}(?<day>[0-9]{1,2}) (?:(?<year>[0-9]{4}) )?(?<hour>[0-9]{2}):(?<minute>[0-9]{2}):(?<second>[0-9]{2})(?:\.(?<fraction>[0-9]{1,7}))?(?= |:|\z):?",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.ExplicitCapture)]
     private static partial Regex BsdTimestamp();
+
+    /// <summary>A network device mnemonic: <c>%FACILITY[-SUBFACILITY]-SEVERITY-MNEMONIC:</c> (<c>%LINK-3-UPDOWN:</c>).</summary>
+    [GeneratedRegex(@"\G%[A-Z0-9_]+(?:-[A-Z0-9_]+)*-[0-7]-[A-Z0-9_]+:", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture)]
+    private static partial Regex DeviceMnemonic();
 
     /// <summary>A TAG: <c>name:</c>, <c>name[pid]:</c> or <c>name[pid]</c>, followed by a space or the end.</summary>
     [GeneratedRegex(

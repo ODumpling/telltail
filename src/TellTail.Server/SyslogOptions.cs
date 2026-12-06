@@ -17,8 +17,9 @@ public sealed class SyslogOptions
     public List<SyslogListenerOptions> Listeners { get; set; } = [];
 
     /// <summary>
-    /// Roughly how much memory messages received but not yet queued for storage may take, across listeners; past it,
-    /// TCP and TLS stop being read and UDP datagrams are dropped.
+    /// Roughly how much memory messages received but not yet queued for storage may take (estimated from the parsed
+    /// events), across listeners; past it, TCP and TLS stop being read and UDP datagrams are dropped. At least the most
+    /// one message of each listener's <see cref="SyslogListenerOptions.MaxMessageSize"/> can take.
     /// </summary>
     public long MaxBufferedBytes { get; set; } = DefaultMaxBufferedBytes;
 }
@@ -72,8 +73,10 @@ public sealed class SyslogListenerOptions
     public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromHours(1);
 
     /// <summary>
-    /// TCP and TLS: a connection that completes no message this long after it opens (TLS: after its handshake) is
-    /// closed, so idle connections can't hold the <see cref="MaxConnections"/> slots.
+    /// TCP and TLS: while more than half of the <see cref="MaxConnections"/> slots are taken, a connection that has
+    /// completed no message this long after it opened (TLS: after its handshake) is closed, so silent connections can't
+    /// hold every slot. Checked every this long until its first message; with slots to spare, a quiet connection stays
+    /// until <see cref="IdleTimeout"/>.
     /// </summary>
     public TimeSpan FirstMessageTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -187,6 +190,13 @@ internal sealed class SyslogOptionsValidator(IHostEnvironment environment) : IVa
             if (listener.MaxMessageSize is < MinMessageSize or > MaxMessageSizeLimit)
             {
                 errors.Add($"{at}:MaxMessageSize must be {MinMessageSize} to {MaxMessageSizeLimit}.");
+            }
+            else if (options.MaxBufferedBytes >= 1
+                && SyslogByteBudget.MaxEstimate(listener.MaxMessageSize, listener.Properties) is var largest && options.MaxBufferedBytes < largest)
+            {
+                errors.Add(
+                    $"{SyslogOptions.SectionName}:MaxBufferedBytes ({options.MaxBufferedBytes}) must be at least {largest}, the most one message of "
+                    + $"{at}:MaxMessageSize ({listener.MaxMessageSize} bytes) can take in memory once parsed.");
             }
 
             if (listener.MaxConnections < 1)

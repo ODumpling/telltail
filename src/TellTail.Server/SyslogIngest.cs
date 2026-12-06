@@ -203,9 +203,15 @@ public sealed partial class SyslogListeners(
         /// <summary>The zone of timestamps without an offset (checked at startup).</summary>
         public TimeZoneInfo TimeZone { get; } = options.FindTimeZone() ?? TimeZoneInfo.Utc;
 
-        /// <summary>No complete message this long after a connection opens (TLS: its handshake) closes it.</summary>
+        /// <summary>
+        /// No complete message this long after a connection opens (TLS: its handshake) closes it while
+        /// <see cref="SlotsScarce"/>; checked again each period while not.
+        /// </summary>
         public TimeSpan FirstMessageTimeout { get; } =
             options.FirstMessageTimeout < options.IdleTimeout ? options.FirstMessageTimeout : options.IdleTimeout;
+
+        /// <summary>More than half of <see cref="SyslogListenerOptions.MaxConnections"/> are open.</summary>
+        public bool SlotsScarce => 2L * Volatile.Read(ref Connections) > Options.MaxConnections;
 
         public int? MinimumRank { get; } = minimumRank;
 
@@ -319,7 +325,7 @@ public sealed partial class SyslogListeners(
     /// <summary>
     /// The certificate and the intermediates found with it (a PFX's other certificates, or a PEM bundle's), so clients
     /// that know only the root can build the chain. The leaf is the certificate with the private key (PFX) or the one
-    /// matching <see cref="SyslogCertificateOptions.KeyPath"/> (PEM).
+    /// matching <see cref="SyslogCertificateOptions.KeyPath"/> (PEM); of several, see <see cref="LeafFirst"/>.
     /// </summary>
     private ServerCertificate LoadCertificate(SyslogCertificateOptions options, string setting)
     {
@@ -342,7 +348,7 @@ public sealed partial class SyslogListeners(
             else
             {
                 certificates = X509CertificateLoader.LoadPkcs12CollectionFromFile(path, options.Password);
-                leaf = certificates.FirstOrDefault(c => c.HasPrivateKey);
+                leaf = LeafFirst(certificates).FirstOrDefault(c => c.HasPrivateKey);
                 if (leaf is null)
                 {
                     throw new InvalidOperationException($"{setting}:Certificate has no private key (set KeyPath for a PEM certificate).");
@@ -372,11 +378,25 @@ public sealed partial class SyslogListeners(
         }
     }
 
-    /// <summary>The certificate of a PEM bundle that matches the key, with it (removed from <paramref name="certificates"/>).</summary>
+    /// <summary>
+    /// The certificates in the order they are tried as the server certificate: those that are no CA (no basic
+    /// constraints, or CA false) first, then the one that expires last first. A bundle may hold an expired certificate
+    /// for the same key next to its renewal, or a CA certificate with the key.
+    /// </summary>
+    private static IEnumerable<X509Certificate2> LeafFirst(X509Certificate2Collection certificates) =>
+        certificates
+            .OrderBy(c => c.Extensions.OfType<X509BasicConstraintsExtension>().Any(b => b.CertificateAuthority))
+            .ThenByDescending(c => c.NotAfter)
+            .ToList();
+
+    /// <summary>
+    /// The certificate of a PEM bundle that matches the key, with it (removed from <paramref name="certificates"/>);
+    /// see <see cref="LeafFirst"/> when several match.
+    /// </summary>
     private static X509Certificate2 PemLeaf(X509Certificate2Collection certificates, string keyPem, string? password, string setting)
     {
         Exception? mismatch = null;
-        foreach (var certificate in certificates)
+        foreach (var certificate in LeafFirst(certificates))
         {
             try
             {
@@ -439,7 +459,8 @@ public sealed partial class SyslogListeners(
                 var message = buffer.AsSpan(0, Math.Min(received.ReceivedBytes, max));
                 if (ToEvent(listener, message, received.RemoteEndPoint) is { } e)
                 {
-                    var size = SyslogByteBudget.Estimate(message.Length);
+                    // Parsed first, so the estimate is of the event (one datagram at a time is held outside the budget).
+                    var size = SyslogByteBudget.Estimate(e);
                     if (!_budget.TryTake(size))
                     {
                         metrics.SyslogDropped("queue_full", 1);
@@ -561,23 +582,22 @@ public sealed partial class SyslogListeners(
 
             using var reader = new SyslogFrameReader((Stream?)tls ?? network, listener.Options.MaxMessageSize);
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-
-            // The first message must come soon, so connections that send nothing can't hold the MaxConnections slots.
-            var timeout = listener.FirstMessageTimeout;
+            using var deadline = new FirstMessageDeadline(listener, idle, time);
             while (true)
             {
-                idle.CancelAfter(timeout);
+                idle.CancelAfter(listener.Options.IdleTimeout);
                 if (await reader.ReadAsync(idle.Token) is not { } frame)
                 {
                     break;
                 }
 
                 idle.CancelAfter(Timeout.InfiniteTimeSpan);
-                timeout = listener.Options.IdleTimeout;
+                deadline.Met();
                 metrics.SyslogReceived(listener.Name, frame.Truncated);
                 if (ToEvent(listener, frame.Data.Span, remote) is { } e)
                 {
-                    await WriteAsync(e, SyslogByteBudget.Estimate(frame.Data.Length), stopping);
+                    // Parsed first, so the estimate is of the event (one message per connection is held outside the budget).
+                    await WriteAsync(e, SyslogByteBudget.Estimate(e), stopping);
                 }
             }
         }
@@ -598,6 +618,70 @@ public sealed partial class SyslogListeners(
             client.Dispose();
             Interlocked.Decrement(ref listener.Connections);
             metrics.SyslogConnection(listener.Name, -1);
+        }
+    }
+
+    /// <summary>
+    /// The <see cref="SyslogListenerOptions.FirstMessageTimeout"/> of a TCP or TLS connection (from its handshake for
+    /// TLS). Every timeout until the connection completes a message, a timer checks whether the listener's slots are
+    /// scarce (more than half of <see cref="SyslogListenerOptions.MaxConnections"/> open); if so, the connection is
+    /// closed (its read cancelled), so silent connections can't hold every slot. With slots to spare, it is checked
+    /// again a timeout later: quiet senders that connect early and send later are kept until IdleTimeout.
+    /// </summary>
+    /// <remarks>
+    /// Race-free by one state change: the first message (<see cref="Met"/>) and the timer each try to move it from
+    /// waiting, and only the timer that wins cancels the read. A message that completes as the timer wins is still
+    /// handled; the connection closes on its next read.
+    /// </remarks>
+    private sealed class FirstMessageDeadline : IDisposable
+    {
+        private const int Waiting = 0;
+        private const int Done = 1;
+
+        private readonly Listener _listener;
+        private readonly CancellationTokenSource _read;
+        private readonly ITimer _timer;
+        private int _state;
+
+        public FirstMessageDeadline(Listener listener, CancellationTokenSource read, TimeProvider time)
+        {
+            _listener = listener;
+            _read = read;
+            var timeout = listener.FirstMessageTimeout;
+            _timer = time.CreateTimer(static state => ((FirstMessageDeadline)state!).Check(), this, timeout, timeout);
+        }
+
+        /// <summary>A message was completed: the deadline no longer applies.</summary>
+        public void Met()
+        {
+            if (Volatile.Read(ref _state) == Waiting && Interlocked.Exchange(ref _state, Done) == Waiting)
+            {
+                _timer.Dispose();
+            }
+        }
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _state, Done);
+            _timer.Dispose();
+        }
+
+        private void Check()
+        {
+            if (!_listener.SlotsScarce || Interlocked.CompareExchange(ref _state, Done, Waiting) != Waiting)
+            {
+                return;
+            }
+
+            // The timer is disposed with the connection, which this ends.
+            try
+            {
+                _read.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The connection ended meanwhile.
+            }
         }
     }
 
@@ -675,10 +759,17 @@ public sealed partial class SyslogListeners(
                     size += item.Size;
                 }
 
-                // Taken from the sink: the room is free again (a batch that waits for the ingest queue stops the pump,
-                // so at most one is held outside the budget).
-                _budget.Release(size);
-                await StoreAsync(batch);
+                // The batch's room is freed once it is queued for storage (or dropped): while it waits for the ingest
+                // queue, it still counts, so the budget bounds everything held.
+                try
+                {
+                    await StoreAsync(batch);
+                }
+                finally
+                {
+                    _budget.Release(size);
+                }
+
                 batch = [];
             }
         }

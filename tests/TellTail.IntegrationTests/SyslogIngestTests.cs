@@ -5,18 +5,21 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using TellTail.Ingest.Syslog;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// A server with syslog listeners on free loopback ports: UDP (Europe/Berlin time), TCP (minimum level Warning, 1 KiB
-/// messages), TLS from a PFX and TLS from PEM files. Both TLS certificates are issued by an intermediate CA, whose
-/// certificate is in the PFX and the PEM bundle; clients trust only the root.
+/// messages), TLS from a PFX and TLS from PEM files (twice: once with an expired certificate for the same key in the
+/// bundle). The TLS certificates are issued by an intermediate CA, whose certificate is in the PFX and the PEM bundles;
+/// clients trust only the root.
 /// </summary>
 public sealed class SyslogFixture : IAsyncDisposable
 {
@@ -61,6 +64,11 @@ public sealed class SyslogFixture : IAsyncDisposable
         File.WriteAllText(pem, intermediatePublic.ExportCertificatePem() + "\n" + leafPublic.ExportCertificatePem() + "\n");
         File.WriteAllText(pemKey, key.ExportPkcs8PrivateKeyPem());
 
+        // A bundle that also holds the expired certificate the leaf renewed (same key), first: the valid one is used.
+        using var expired = request.Create(intermediate, now.AddHours(-20), now.AddHours(-2), Serial());
+        var renewed = Path.Combine(_certificates, "renewed.crt");
+        File.WriteAllText(renewed, expired.ExportCertificatePem() + "\n" + intermediatePublic.ExportCertificatePem() + "\n" + leafPublic.ExportCertificatePem() + "\n");
+
         Server = TellTailFactory.With(new Dictionary<string, string>
         {
             ["Ingest:Syslog:Listeners:0:Protocol"] = "Udp",
@@ -85,6 +93,11 @@ public sealed class SyslogFixture : IAsyncDisposable
             ["Ingest:Syslog:Listeners:3:Address"] = "127.0.0.1",
             ["Ingest:Syslog:Listeners:3:Certificate:Path"] = pem,
             ["Ingest:Syslog:Listeners:3:Certificate:KeyPath"] = pemKey,
+            ["Ingest:Syslog:Listeners:4:Protocol"] = "Tls",
+            ["Ingest:Syslog:Listeners:4:Port"] = "0",
+            ["Ingest:Syslog:Listeners:4:Address"] = "127.0.0.1",
+            ["Ingest:Syslog:Listeners:4:Certificate:Path"] = renewed,
+            ["Ingest:Syslog:Listeners:4:Certificate:KeyPath"] = pemKey,
         });
         Client = Server.CreateAuthenticatedClient();
         EndPoints = Server.Services.GetRequiredService<SyslogListeners>().EndPoints;
@@ -94,7 +107,7 @@ public sealed class SyslogFixture : IAsyncDisposable
 
     public HttpClient Client { get; }
 
-    /// <summary>UDP, TCP, TLS (PFX), TLS (PEM).</summary>
+    /// <summary>UDP, TCP, TLS (PFX), TLS (PEM), TLS (PEM with an expired certificate for the same key first).</summary>
     public IReadOnlyList<IPEndPoint> EndPoints { get; }
 
     /// <summary>The CA the TLS certificates chain to (public part).</summary>
@@ -209,6 +222,7 @@ public sealed class SyslogIngestTests(SyslogFixture fixture) : IClassFixture<Sys
     [Theory]
     [InlineData(2)]
     [InlineData(3)]
+    [InlineData(4)]
     public async Task Tls_listener_sends_its_chain_and_takes_messages_over_tls(int listener)
     {
         var run = Run();
@@ -277,7 +291,7 @@ public sealed class SyslogIngestTests(SyslogFixture fixture) : IClassFixture<Sys
     [Fact]
     public void Listeners_bind_the_configured_address()
     {
-        Assert.Equal(4, fixture.EndPoints.Count);
+        Assert.Equal(5, fixture.EndPoints.Count);
         Assert.All(fixture.EndPoints, e => Assert.Equal(IPAddress.Loopback, e.Address));
         Assert.All(fixture.EndPoints, e => Assert.NotEqual(0, e.Port));
     }
@@ -365,6 +379,26 @@ public sealed class SyslogStartupTests
     }
 
     [Fact]
+    public async Task Byte_budget_smaller_than_one_message_fails_startup()
+    {
+        var error = await StartupErrorAsync(new()
+        {
+            ["Ingest:Syslog:Listeners:0:Protocol"] = "Udp",
+            ["Ingest:Syslog:Listeners:0:Port"] = "0",
+            ["Ingest:Syslog:Listeners:1:Protocol"] = "Udp",
+            ["Ingest:Syslog:Listeners:1:Port"] = "0",
+            ["Ingest:Syslog:Listeners:1:MaxMessageSize"] = "480",
+            ["Ingest:Syslog:MaxBufferedBytes"] = "200000",
+        });
+
+        var largest = SyslogByteBudget.MaxEstimate(SyslogListenerOptions.DefaultMaxMessageSize, new Dictionary<string, string>());
+        Assert.Contains(
+            $"Ingest:Syslog:MaxBufferedBytes (200000) must be at least {largest}, the most one message of Ingest:Syslog:Listeners:0:MaxMessageSize (65536 bytes) can take",
+            error);
+        Assert.DoesNotContain("Listeners:1:MaxMessageSize", error);
+    }
+
+    [Fact]
     public async Task Unknown_protocol_fails_startup()
     {
         var error = await StartupErrorAsync(new()
@@ -431,30 +465,34 @@ public sealed class SyslogStartupTests
     }
 
     [Fact]
-    public async Task Connection_that_sends_no_message_is_closed_after_the_first_message_timeout()
+    public async Task Silent_connections_are_closed_after_the_first_message_timeout_only_while_slots_are_scarce()
     {
         await using var server = TellTailFactory.With(new Dictionary<string, string>
         {
             ["Ingest:Syslog:Listeners:0:Protocol"] = "Tcp",
             ["Ingest:Syslog:Listeners:0:Port"] = "0",
             ["Ingest:Syslog:Listeners:0:Address"] = "127.0.0.1",
-            ["Ingest:Syslog:Listeners:0:FirstMessageTimeout"] = "00:00:01",
+            ["Ingest:Syslog:Listeners:0:MaxConnections"] = "3",
+            ["Ingest:Syslog:Listeners:0:FirstMessageTimeout"] = "00:00:03",
         });
         var endPoint = Assert.Single(server.Services.GetRequiredService<SyslogListeners>().EndPoints);
-        using var silent = new TcpClient();
-        await silent.ConnectAsync(endPoint, Ct);
+
+        // One of three slots taken: a connection that sends nothing (an unfinished message doesn't count) stays past
+        // the timeout.
+        using var early = new TcpClient();
+        await early.ConnectAsync(endPoint, Ct);
+        await early.GetStream().WriteAsync("<13>1 - - - - - - no line feed"u8.ToArray(), Ct);
+        Assert.True(await StaysOpenAsync(early, TimeSpan.FromSeconds(4)));
+
+        // All three taken (more than half): silent ones are closed at their next check; one that sent a message stays.
         using var talking = new TcpClient();
         await talking.ConnectAsync(endPoint, Ct);
         await talking.GetStream().WriteAsync("<13>1 - - - - - - hello\n"u8.ToArray(), Ct);
-
-        // An unfinished message doesn't count.
-        await silent.GetStream().WriteAsync("<13>1 - - - - - - no line feed"u8.ToArray(), Ct);
-        Assert.Equal(0, await ReadAsync(silent, TimeSpan.FromSeconds(10)));
-
-        // One that sent a message is kept until IdleTimeout (an hour).
-        using var wait = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        wait.CancelAfter(TimeSpan.FromSeconds(2));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => Assert.Equal(0, await talking.GetStream().ReadAsync(new byte[16], wait.Token)));
+        using var late = new TcpClient();
+        await late.ConnectAsync(endPoint, Ct);
+        Assert.Equal(0, await ReadAsync(early, TimeSpan.FromSeconds(15)));
+        Assert.Equal(0, await ReadAsync(late, TimeSpan.FromSeconds(15)));
+        Assert.True(await StaysOpenAsync(talking, TimeSpan.FromSeconds(2)));
     }
 
     [Fact]
@@ -492,6 +530,26 @@ public sealed class SyslogStartupTests
         catch (IOException)
         {
             return 0;
+        }
+    }
+
+    /// <summary>Whether the server keeps the connection open (sends and closes nothing) for <paramref name="time"/>.</summary>
+    private static async Task<bool> StaysOpenAsync(TcpClient client, TimeSpan time)
+    {
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        cancel.CancelAfter(time);
+        try
+        {
+            _ = await client.GetStream().ReadAsync(new byte[16], cancel.Token);
+            return false;
+        }
+        catch (OperationCanceledException) when (!Ct.IsCancellationRequested)
+        {
+            return true;
+        }
+        catch (IOException)
+        {
+            return false;
         }
     }
 
@@ -567,6 +625,50 @@ public sealed class SyslogByteBudgetTests
         budget.Release(900);
         await waiting.WaitAsync(TimeSpan.FromSeconds(5), Ct);
         Assert.Equal(500, budget.Used);
+    }
+
+    [Theory]
+    [InlineData("plain")]
+    [InlineData("escaped")]
+    [InlineData("structured")]
+    [InlineData("escaped-structured")]
+    [InlineData("long-names")]
+    [InlineData("repeated")]
+    [InlineData("rfc3164")]
+    public void Estimate_of_a_parsed_message_is_within_the_most_for_its_size(string shape)
+    {
+        const int Size = 65536;
+        var header = "<13>1 2026-12-05T10:00:00Z host app 42 ID1 ";
+        var name = new string('n', SyslogParser.MaxStructuredDataName - 4);
+        var text = shape switch
+        {
+            "plain" => header + "- " + new string('x', Size),
+            "escaped" => header + "- " + new string('<', Size),
+            "structured" => header + "[e@1" + string.Concat(Enumerable.Range(0, 10_000).Select(i => $" p{i}=\"\"")) + "] m",
+            "escaped-structured" => header + "[e@1" + string.Concat(Enumerable.Range(0, 300).Select(i => $" p{i}=\"{new string('<', 250)}\"")) + "] m",
+            "long-names" => header + $"[{name}" + string.Concat(Enumerable.Range(0, 300).Select(i => $" {name}{i:D4}=\"\"")) + "] m",
+            "repeated" => header + "[e@1" + string.Concat(Enumerable.Repeat(" ip=\"<<\"", 10_000)) + "] m",
+            _ => "<13>Dec  5 10:00:00 host app[42]: " + new string('é', Size / 2),
+        };
+        var message = Encoding.UTF8.GetBytes(text).AsSpan(0, Math.Min(Size, Encoding.UTF8.GetByteCount(text))).ToArray();
+        var properties = new Dictionary<string, string> { ["site"] = "dc1<" };
+
+        var e = SyslogParser.Parse(message, DateTimeOffset.UtcNow, defaultHost: "2001:db8::1");
+        e = e with { Attributes = new Dictionary<string, JsonElement>(e.Attributes) { ["site"] = JsonSerializer.SerializeToElement("dc1<") } };
+
+        var estimate = SyslogByteBudget.Estimate(e);
+        Assert.True(estimate >= 2L * e.Message.Length);
+        Assert.True(estimate <= SyslogByteBudget.MaxEstimate(Size, properties), $"{estimate} > {SyslogByteBudget.MaxEstimate(Size, properties)}");
+    }
+
+    [Fact]
+    public void Estimate_counts_each_property()
+    {
+        var plain = SyslogParser.Parse("<13>1 - - - - - - " + new string('x', 2000), DateTimeOffset.UtcNow);
+        var structured = SyslogParser.Parse("<13>1 - - - - - [e@1" + string.Concat(Enumerable.Range(0, 200).Select(i => $" p{i}=\"\"")) + "] x", DateTimeOffset.UtcNow);
+
+        // Fewer bytes on the wire, far more in memory.
+        Assert.True(SyslogByteBudget.Estimate(structured) > 5 * SyslogByteBudget.Estimate(plain));
     }
 
     [Fact]

@@ -90,7 +90,7 @@ syslog:
   #    maxMessageSize: 65536  # optional: longer messages are cut
   #    maxConnections: 100    # optional, tcp and tls
   #    idleTimeout: "01:00:00" # optional, tcp and tls
-  #    firstMessageTimeout: "00:00:30" # optional, tcp and tls: closes connections that send no message this long
+  #    firstMessageTimeout: "00:00:30" # optional, tcp and tls: while over half of maxConnections are open, closes connections that sent no message this long
   service:
     type: ClusterIP
     annotations: {}
