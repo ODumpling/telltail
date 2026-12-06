@@ -13,12 +13,14 @@ import {
   errorsFrom,
   forwardingKinds,
   forwardingQuery,
+  pluginInstancesQuery,
   testForwardingOutput,
   updateForwardingOutput,
   type ForwardingKind,
   type ForwardingOutput,
   type ForwardingOutputInput,
   type ForwardingStatus,
+  type PluginInstance,
 } from '@/lib/api'
 import { formatBytes, formatCount, formatDateTime, formatDuration } from '@/lib/format'
 
@@ -45,6 +47,9 @@ export function ForwardingPage() {
   const { data, isPending, isError } = useQuery(forwardingQuery)
   const [editing, setEditing] = useState<ForwardingOutput | 'new' | null>(null)
   const atLimit = (data?.outputs.length ?? 0) >= maxOutputs
+  // Plugin outputs show their instance's name; the form lists the instances.
+  const usesPlugins = editing !== null || (data?.outputs.some((o) => o.kind === 'plugin') ?? false)
+  const instances = useQuery({ ...pluginInstancesQuery, enabled: usesPlugins, refetchInterval: false }).data?.instances
 
   return (
     <section aria-labelledby="forwarding-heading" className="flex flex-col gap-4">
@@ -54,7 +59,7 @@ export function ForwardingPage() {
             Forwarding
           </h2>
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-            Send a copy of the events stored here to other servers, as CLEF or OTLP: a disaster-recovery copy, a central
+            Send a copy of the events stored here to other servers, as CLEF or OTLP (or to a plugin): a disaster-recovery copy, a central
             server or an archive. Events are forwarded as stored (after ingest filters and redaction) through a queue on
             disk that retries until the server accepts them. Spans are not forwarded.
           </p>
@@ -78,6 +83,7 @@ export function ForwardingPage() {
         <OutputForm
           key={editing === 'new' ? 'new' : editing.id}
           output={editing === 'new' ? null : editing}
+          instances={instances}
           onDone={() => setEditing(null)}
         />
       )}
@@ -107,7 +113,13 @@ export function ForwardingPage() {
             </TableHeader>
             <TableBody>
               {data.outputs.map((output) => (
-                <OutputRow key={output.id} output={output} onEdit={() => setEditing(output)} editing={editing !== null} />
+                <OutputRow
+                  key={output.id}
+                  output={output}
+                  instance={instances?.find((i) => i.id === output.pluginInstanceId)}
+                  onEdit={() => setEditing(output)}
+                  editing={editing !== null}
+                />
               ))}
             </TableBody>
           </Table>
@@ -154,7 +166,17 @@ function Delivery({ output }: { output: ForwardingOutput }) {
   )
 }
 
-function OutputRow({ output, onEdit, editing }: { output: ForwardingOutput; onEdit: () => void; editing: boolean }) {
+function OutputRow({
+  output,
+  instance,
+  onEdit,
+  editing,
+}: {
+  output: ForwardingOutput
+  instance: PluginInstance | undefined
+  onEdit: () => void
+  editing: boolean
+}) {
   const queryClient = useQueryClient()
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null)
   const remove = useMutation({
@@ -182,7 +204,7 @@ function OutputRow({ output, onEdit, editing }: { output: ForwardingOutput; onEd
       </TableCell>
       <TableCell>{kindLabel(output.kind)}</TableCell>
       <TableCell className="max-w-xs truncate text-muted-foreground">
-        {destination(output.url)}
+        {output.kind === 'plugin' ? (instance?.name ?? `Plugin instance ${output.pluginInstanceId ?? '—'}`) : destination(output.url)}
         {output.filter && <span className="block truncate font-mono text-xs">{output.filter}</span>}
       </TableCell>
       <TableCell className="text-muted-foreground">{queueText(output.status)}</TableCell>
@@ -227,10 +249,12 @@ type FormState = {
   removeApiKey: boolean
   apiKeyHeader: string
   filter: string
+  /** The plugin instance's id; '' for none. */
+  pluginInstanceId: string
   enabled: boolean
 }
 
-const urlHints: Record<ForwardingKind, ReactNode> = {
+const urlHints: Record<Exclude<ForwardingKind, 'plugin'>, ReactNode> = {
   clef: (
     <>
       Newline-delimited CLEF is POSTed here. Without a path, <code className="font-mono">/ingest/clef</code> is added (another
@@ -247,11 +271,21 @@ const urlHints: Record<ForwardingKind, ReactNode> = {
 function validate(form: FormState): Record<string, string> {
   const errors: Record<string, string> = {}
   if (!form.name.trim()) errors.name = 'Enter a name.'
-  if (!/^https?:\/\/\S+$/i.test(form.url.trim())) errors.url = 'Enter an http:// or https:// URL.'
+  if (form.kind === 'plugin') {
+    if (!form.pluginInstanceId) errors.pluginInstanceId = 'Choose a plugin instance.'
+  } else if (!/^https?:\/\/\S+$/i.test(form.url.trim())) errors.url = 'Enter an http:// or https:// URL.'
   return errors
 }
 
-function OutputForm({ output, onDone }: { output: ForwardingOutput | null; onDone: () => void }) {
+function OutputForm({
+  output,
+  instances,
+  onDone,
+}: {
+  output: ForwardingOutput | null
+  instances: PluginInstance[] | undefined
+  onDone: () => void
+}) {
   const queryClient = useQueryClient()
   const id = useId()
   const [form, setForm] = useState<FormState>(() => ({
@@ -262,6 +296,7 @@ function OutputForm({ output, onDone }: { output: ForwardingOutput | null; onDon
     removeApiKey: false,
     apiKeyHeader: output?.apiKeyHeader ?? '',
     filter: output?.filter ?? '',
+    pluginInstanceId: output?.pluginInstanceId?.toString() ?? '',
     enabled: output?.enabled ?? true,
   }))
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -281,16 +316,31 @@ function OutputForm({ output, onDone }: { output: ForwardingOutput | null; onDon
     const next = validate(form)
     setErrors(next)
     if (Object.keys(next).length > 0) return
-    save.mutate({
-      name: form.name.trim(),
-      kind: form.kind,
-      url: form.url.trim(),
-      // Empty keeps the saved key (null); removing sends ''.
-      apiKey: form.removeApiKey ? '' : form.apiKey.trim() || null,
-      apiKeyHeader: form.apiKeyHeader.trim() || null,
-      filter: form.filter.trim() || null,
-      enabled: form.enabled,
-    })
+    const name = form.name.trim()
+    const filter = form.filter.trim() || null
+    save.mutate(
+      form.kind === 'plugin'
+        ? {
+            name,
+            kind: 'plugin',
+            url: '',
+            apiKey: null,
+            apiKeyHeader: null,
+            filter,
+            pluginInstanceId: Number(form.pluginInstanceId),
+            enabled: form.enabled,
+          }
+        : {
+            name,
+            kind: form.kind,
+            url: form.url.trim(),
+            // Empty keeps the saved key (null); removing sends ''.
+            apiKey: form.removeApiKey ? '' : form.apiKey.trim() || null,
+            apiKeyHeader: form.apiKeyHeader.trim() || null,
+            filter,
+            enabled: form.enabled,
+          },
+    )
   }
 
   const errorId = (field: string) => `${id}-${field}-error`
@@ -313,6 +363,8 @@ function OutputForm({ output, onDone }: { output: ForwardingOutput | null; onDon
     </div>
   )
   const savedKey = output?.hasApiKey ?? false
+  // Instances whose plugin can be an output (or isn't installed on this node: the server can't tell).
+  const outputInstances = (instances ?? []).filter((i) => i.pluginName === null || i.capabilities.includes('output'))
 
   return (
     <form
@@ -355,7 +407,34 @@ function OutputForm({ output, onDone }: { output: ForwardingOutput | null; onDon
         </select>,
       )}
 
-      {field(
+      {form.kind === 'plugin' &&
+        field(
+          'pluginInstanceId',
+          'Plugin instance',
+          <select
+            id={`${id}-pluginInstanceId`}
+            value={form.pluginInstanceId}
+            onChange={(e) => set('pluginInstanceId', e.target.value)}
+            className={`${selectClass} w-72`}
+            aria-invalid={!!errors.pluginInstanceId}
+            aria-describedby={describedBy('pluginInstanceId', true)}
+          >
+            <option value="">Choose…</option>
+            {outputInstances.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.name}
+                {i.pluginName ? ` (${i.pluginName})` : ''}
+                {i.enabled ? '' : ' (disabled)'}
+              </option>
+            ))}
+          </select>,
+          <>
+            Batches of CLEF events are sent to this instance of a plugin with the output capability. Admins set instances
+            up under Settings › Plugins.
+          </>,
+        )}
+
+      {form.kind !== 'plugin' && field(
         'url',
         'URL',
         <Input
@@ -372,7 +451,7 @@ function OutputForm({ output, onDone }: { output: ForwardingOutput | null; onDon
         urlHints[form.kind],
       )}
 
-      {field(
+      {form.kind !== 'plugin' && field(
         'apiKey',
         'API key',
         <Input
@@ -404,7 +483,7 @@ function OutputForm({ output, onDone }: { output: ForwardingOutput | null; onDon
         </>,
       )}
 
-      {field(
+      {form.kind !== 'plugin' && field(
         'apiKeyHeader',
         'API key header',
         <Input

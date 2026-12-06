@@ -382,4 +382,38 @@ describe('Alerts', () => {
     expect(sent).toMatchObject({ name: 'Hook', kind: 'webhook', url: 'https://hooks.example.com/x', recipients: null })
     expect(sent.secret).toMatch(/^[0-9a-f]{64}$/)
   })
+  it('lets Editors deliver through a plugin instance', async () => {
+    const actor = userEvent.setup()
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'GET /api/plugins/notifiers': () =>
+        Response.json([
+          { id: 4, name: 'Pager', pluginName: 'Webhook', enabled: true },
+          { id: 5, name: 'Spare', pluginName: null, enabled: false },
+        ]),
+      'POST /api/alerts/channels': (init) => Response.json({ ...channels[1], ...(JSON.parse(String(init?.body)) as Partial<Channel>), id: 12 }, { status: 201 }),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'New channel' }))
+    const form = screen.getByRole('form', { name: 'New channel' })
+    await actor.type(within(form).getByLabelText('Name'), 'Paging')
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'plugin')
+    expect(within(form).queryByLabelText('Webhook URL')).not.toBeInTheDocument()
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+    expect(within(form).getByText('Choose a plugin instance.')).toBeInTheDocument()
+    expect(within(form).getByRole('option', { name: 'Spare (disabled)' })).toBeInTheDocument()
+    await actor.selectOptions(within(form).getByLabelText('Plugin instance'), 'Pager (Webhook)')
+    await actor.click(within(form).getByRole('button', { name: 'Create channel' }))
+
+    await screen.findByRole('button', { name: 'New channel' })
+    expect(body(fetchMock, 'POST', '/api/alerts/channels')).toEqual({
+      name: 'Paging',
+      kind: 'plugin',
+      url: null,
+      secret: null,
+      recipients: null,
+      pluginInstanceId: 4,
+    })
+  })
 })

@@ -681,12 +681,13 @@ export async function saveApiKeyIngestFilters(id: number, filters: IngestFilter[
   return (await (await send('PUT', `/api/apikeys/${id}/ingest-filters`, { filters })).json()) as IngestFilter[]
 }
 
-/** `otlp`: OTLP/HTTP logs (protobuf); `clef`: newline-delimited CLEF. */
-export type ForwardingKind = 'otlp' | 'clef'
+/** `otlp`: OTLP/HTTP logs (protobuf); `clef`: newline-delimited CLEF; `plugin`: a plugin instance with the output capability. */
+export type ForwardingKind = 'otlp' | 'clef' | 'plugin'
 
 export const forwardingKinds: readonly { kind: ForwardingKind; label: string }[] = [
   { kind: 'clef', label: 'CLEF' },
   { kind: 'otlp', label: 'OTLP/HTTP' },
+  { kind: 'plugin', label: 'Plugin' },
 ]
 
 /** One output's queue and deliveries, as the node that answered sees them. */
@@ -713,6 +714,8 @@ export type ForwardingOutput = {
   hasApiKey: boolean
   apiKeyHeader: string | null
   filter: string | null
+  /** The plugin instance a `plugin` output sends to (`url` is empty). */
+  pluginInstanceId: number | null
   enabled: boolean
   createdAt: string
   updatedAt: string
@@ -728,6 +731,8 @@ export type ForwardingOutputInput = {
   apiKey: string | null
   apiKeyHeader: string | null
   filter: string | null
+  /** `plugin` outputs only. */
+  pluginInstanceId?: number | null
   enabled: boolean
 }
 
@@ -1413,20 +1418,22 @@ export async function deleteDashboard(id: number): Promise<void> {
   await send('DELETE', `/api/dashboards/${id}`)
 }
 
-export type ChannelKind = 'webhook' | 'email' | 'slack' | 'teams'
+export type ChannelKind = 'webhook' | 'email' | 'slack' | 'teams' | 'plugin'
 
 export const channelKinds: readonly { kind: ChannelKind; label: string }[] = [
   { kind: 'email', label: 'Email' },
   { kind: 'slack', label: 'Slack' },
   { kind: 'teams', label: 'Microsoft Teams' },
   { kind: 'webhook', label: 'Webhook' },
+  { kind: 'plugin', label: 'Plugin' },
 ]
 
 export const channelKindLabel = (kind: ChannelKind) => channelKinds.find((k) => k.kind === kind)?.label ?? kind
 
 /**
  * A notification channel, shared by rules. `url`: webhook, Slack and Teams; `secret`: webhook signing secret;
- * `recipients`: email addresses, comma or line separated.
+ * `recipients`: email addresses, comma or line separated; `pluginInstanceId`: the plugin instance a `plugin` channel
+ * delivers through (see `pluginNotifiersQuery`).
  */
 export type ChannelInput = {
   name: string
@@ -1434,6 +1441,7 @@ export type ChannelInput = {
   url: string | null
   secret: string | null
   recipients: string | null
+  pluginInstanceId?: number | null
 }
 
 /** `url`, `secret` and `recipients` are null for Viewers. */
@@ -1544,4 +1552,122 @@ export function canonicalEventId(id: string): string {
   if (!/^[0-9a-f]{32}$/i.test(hex)) return id
   const h = hex.toLowerCase()
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+
+/** `string`, `secret` (write-only once saved), `number`, `boolean` or `select` (one of `options`). */
+export type PluginSettingType = 'string' | 'secret' | 'number' | 'boolean' | 'select'
+
+/** A setting each instance of a plugin has, from the plugin's manifest. */
+export type PluginSetting = {
+  name: string
+  label: string
+  type: PluginSettingType
+  required: boolean
+  /** The value of an instance that sets none; null: none. */
+  default: string | number | boolean | null
+  options: { value: string; label: string }[]
+  help: string | null
+}
+
+export type PluginCapability = 'input' | 'output' | 'notifier'
+
+/** A plugin installed on the node that answered (a folder under `Plugins:Path`). */
+export type InstalledPlugin = {
+  id: string
+  name: string
+  version: string
+  description: string | null
+  capabilities: PluginCapability[]
+  settings: PluginSetting[]
+  folder: string
+}
+
+export type PluginsInfo = {
+  /** `Plugins:Enabled` on this node. */
+  enabled: boolean
+  /** The plugins folder on this node. */
+  path: string
+  plugins: InstalledPlugin[]
+  /** Folders that couldn't be loaded, and why. */
+  errors: { folder: string; error: string }[]
+}
+
+export type PluginState = 'starting' | 'running' | 'backoff' | 'failed' | 'stopped' | 'standby' | 'stopping'
+
+/** An instance's process on the node that answered. */
+export type PluginInstanceStatus = {
+  state: PluginState
+  restarts: number
+  lastError: string | null
+  lastErrorAt: string | null
+  startedAt: string | null
+  /** The capabilities this process runs with (no `input` off the leader). */
+  capabilities: PluginCapability[]
+  /** The version the plugin reported. */
+  pluginVersion: string | null
+}
+
+/** Secret settings are never returned: `secretsSet` names those that have a value. */
+export type PluginInstance = {
+  id: number
+  name: string
+  pluginId: string
+  /** Null when the plugin isn't installed (on this node). */
+  pluginName: string | null
+  capabilities: PluginCapability[]
+  enabled: boolean
+  settings: Record<string, string | number | boolean>
+  secretsSet: string[]
+  version: number
+  createdAt: string
+  updatedAt: string
+  usedBy: { outputs: string[]; channels: string[] }
+  /** Null when this node doesn't run plugins. */
+  status: PluginInstanceStatus | null
+}
+
+/**
+ * `settings`: name → value. A secret left out (or null) keeps its saved value and `''` removes it; any other setting left
+ * out is unset (its default applies). `pluginId` can't change on update.
+ */
+export type PluginInstanceInput = {
+  name: string
+  pluginId: string
+  settings: Record<string, string | number | boolean | null>
+  enabled: boolean
+}
+
+export const pluginsQuery = queryOptions({
+  queryKey: ['plugins', 'installed'],
+  queryFn: () => getJson<PluginsInfo>('/api/plugins'),
+})
+
+export const pluginInstancesQuery = queryOptions({
+  queryKey: ['plugins', 'instances'],
+  queryFn: () => getJson<{ enabled: boolean; leader: boolean; instances: PluginInstance[] }>('/api/plugins/instances'),
+  refetchInterval: 5_000,
+})
+
+/** The instances an alert channel can deliver through (Editors). */
+export const pluginNotifiersQuery = queryOptions({
+  queryKey: ['plugins', 'notifiers'],
+  queryFn: () => getJson<{ id: number; name: string; pluginName: string | null; enabled: boolean }[]>('/api/plugins/notifiers'),
+})
+
+export async function createPluginInstance(instance: PluginInstanceInput): Promise<PluginInstance> {
+  return (await (await send('POST', '/api/plugins/instances', instance)).json()) as PluginInstance
+}
+
+export async function updatePluginInstance(id: number, instance: PluginInstanceInput): Promise<PluginInstance> {
+  return (await (await send('PUT', `/api/plugins/instances/${id}`, instance)).json()) as PluginInstance
+}
+
+/** Fails with 409 (`ApiError.title` names them) while forwarding outputs or alert channels use it. */
+export async function deletePluginInstance(id: number): Promise<void> {
+  await send('DELETE', `/api/plugins/instances/${id}`)
+}
+
+/** Restarts the instance on every node (also out of `failed`). */
+export async function restartPluginInstance(id: number): Promise<void> {
+  await send('POST', `/api/plugins/instances/${id}/restart`)
 }
