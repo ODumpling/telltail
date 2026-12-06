@@ -14,7 +14,8 @@ namespace TellTail.Plugins.Webhook;
 /// <c>X-TellTail-Delivery</c>, and with a secret <c>X-TellTail-Timestamp</c> and <c>X-TellTail-Signature</c>
 /// (<c>sha256=</c> + hex HMAC-SHA256 of <c>{timestamp}.{body}</c>). Events (output): newline-delimited CLEF, signed the
 /// same way, with <c>X-TellTail-Event: events</c>. No redirects are followed. Network errors, timeouts, 408, 429 and 5xx
-/// are retried by the server; other statuses fail notifications for good, while forwarded events are always retried (as
+/// are retried by the server; other statuses fail notifications for good (400, 413 and 422 answer <c>tooLarge</c>, a
+/// refusal of that notification only, as the built-in channel takes them), while forwarded events are always retried (as
 /// forwarding retries HTTP outputs: an output answering <c>retry: false</c> would have its batch dropped), except that a
 /// 413 answers <c>tooLarge</c>, so forwarding splits the batch as it does for an HTTP output.
 /// </summary>
@@ -141,6 +142,13 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
             {
                 // Forwarded events: the server sends fewer per request (an event too large alone is dropped).
                 throw new PluginRpcException(PluginErrorCodes.Failed, $"HTTP {status}", retry: true, tooLarge: true);
+            }
+
+            if (!alwaysRetry && status is 400 or 413 or 422)
+            {
+                // A notification the receiver refused itself, as the built-in channel classifies it: not retried, and a
+                // refusal of this payload only (a grouped rule's other groups are still sent to the channel).
+                throw new PluginRpcException(PluginErrorCodes.Failed, $"HTTP {status}", retry: false, tooLarge: true);
             }
 
             var retry = alwaysRetry || status >= 500 || response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout;

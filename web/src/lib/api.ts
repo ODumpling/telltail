@@ -1189,8 +1189,8 @@ export type AlertOperator = '>' | '>=' | '<' | '<='
 export const alertOperators: readonly AlertOperator[] = ['>', '>=', '<', '<=']
 
 /**
- * A rule as saved. `query` is a TQL filter (matching events are counted) or a `select` with one aggregate and no
- * `group by`. Durations are a number and a unit: `30s`, `5m`, `2h`, `1d`.
+ * A rule as saved. `query` is a TQL filter (matching events are counted) or a `select` with one aggregate, which may
+ * `group by` properties (then each group is evaluated on its own: `alertGroupsQuery`). Durations are a number and a unit: `30s`, `5m`, `2h`, `1d`.
  */
 export type AlertRuleInput = {
   title: string
@@ -1217,6 +1217,24 @@ export type AlertState = {
   lastNotifiedAt: string | null
   /** Why the last notification failed. */
   notificationError: string | null
+  /** A grouped rule's groups in brief (`capped`: more than `Alerts:MaxGroupsPerRule`); null for an ungrouped rule. */
+  groups?: { count: number; firing: number; capped: boolean } | null
+}
+
+/** One group of a grouped rule, with its own state. */
+export type AlertGroup = {
+  /** Stable for the group's values. */
+  id: string
+  /** `@Service = checkout`; a missing value reads `(none)`. */
+  name: string
+  /** Each group key and its value (null when missing). */
+  values: Record<string, unknown>
+  status: 'ok' | 'firing'
+  lastValue: number | null
+  lastSeenAt: string
+  firingSince: string | null
+  lastNotifiedAt: string | null
+  muted: boolean
 }
 
 export type AlertRule = AlertRuleInput & {
@@ -1229,10 +1247,13 @@ export type AlertRule = AlertRuleInput & {
 export type AlertHistoryEntry = {
   id: number
   at: string
-  kind: 'fired' | 'reminder' | 'resolved' | 'error' | 'test'
+  kind: 'fired' | 'reminder' | 'resolved' | 'error' | 'test' | 'capped' | 'removed'
   value: number | null
   delivery: 'none' | 'sent' | 'failed' | 'muted' | 'suppressed'
   detail: string | null
+  /** The group of a grouped rule the entry is about; null for the rule as a whole. */
+  groupId?: string | null
+  groupName?: string | null
 }
 
 /** Rules with their state; refreshed often so status changes show up. */
@@ -1242,13 +1263,31 @@ export const alertsQuery = queryOptions({
   refetchInterval: 10_000,
 })
 
-/** Newest first. */
-export const alertHistoryQuery = (id: number) =>
+/** Newest first; only one group's entries when `group` is given. */
+export const alertHistoryQuery = (id: number, group?: string) =>
   queryOptions({
-    queryKey: ['alerts', id, 'history'],
-    queryFn: () => getJson<AlertHistoryEntry[]>(`/api/alerts/${id}/history`),
+    queryKey: group ? ['alerts', id, 'history', group] : ['alerts', id, 'history'],
+    queryFn: () => getJson<AlertHistoryEntry[]>(`/api/alerts/${id}/history${group ? `?group=${encodeURIComponent(group)}` : ''}`),
     refetchInterval: 10_000,
   })
+
+/** A grouped rule's groups, firing first. */
+export const alertGroupsQuery = (id: number) =>
+  queryOptions({
+    queryKey: ['alerts', id, 'groups'],
+    queryFn: () => getJson<AlertGroup[]>(`/api/alerts/${id}/groups`),
+    refetchInterval: 10_000,
+  })
+
+/** Mutes or unmutes one group of a grouped rule (the rule's own mute silences every group). */
+export async function setAlertGroupMuted(id: number, groupId: string, muted: boolean): Promise<AlertGroup> {
+  return (await (await send('PUT', `/api/alerts/${id}/groups/${encodeURIComponent(groupId)}/muted`, { muted })).json()) as AlertGroup
+}
+
+/** Removes one group of a grouped rule (no resolve is sent); it starts afresh if an evaluation returns it again. */
+export async function deleteAlertGroup(id: number, groupId: string): Promise<void> {
+  await send('DELETE', `/api/alerts/${id}/groups/${encodeURIComponent(groupId)}`)
+}
 
 export async function createAlert(rule: AlertRuleInput): Promise<AlertRule> {
   return (await (await send('POST', '/api/alerts', rule)).json()) as AlertRule

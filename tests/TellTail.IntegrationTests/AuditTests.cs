@@ -117,6 +117,26 @@ public sealed class AuditTests : IAsyncDisposable
             }),
             ("UpdateAlert", AuditActions.AlertUpdate, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}", Alert(channelId), Ct)),
             ("MuteAlert", AuditActions.AlertMute, () => admin.PutAsJsonAsync($"/api/alerts/{alertId}/muted", new { muted = true }, Ct)),
+            ("MuteAlertGroup", AuditActions.AlertGroupMute, async () =>
+            {
+                // A grouped rule with one group: an event in its window, evaluated.
+                var created = await admin.PostAsJsonAsync(
+                    "/api/alerts",
+                    new { title = "Per service", query = "select count(*) group by @Service", @operator = ">", threshold = 100, window = "1h", interval = "1m", suppressFor = "0s" },
+                    Ct);
+                var id = (await created.Content.ReadFromJsonAsync<AlertEndpoints.AlertRuleDto>(Ct))!.Id;
+                (await _server.CreateClient().PostAsJsonAsync("/api/ingest/json", new[] { new { level = "Error", service = "api", message = "boom" } }, Ct)).EnsureSuccessStatusCode();
+                await _server.Services.GetRequiredService<TellTail.Alerts.AlertRunner>().EvaluateAsync(id, DateTimeOffset.UtcNow.AddSeconds(1), Ct);
+                var group = Assert.Single((await admin.GetFromJsonAsync<List<AlertEndpoints.AlertGroupDto>>($"/api/alerts/{id}/groups", Ct))!);
+                return await admin.PutAsJsonAsync($"/api/alerts/{id}/groups/{group.Id}/muted", new { muted = true }, Ct);
+            }),
+            ("DeleteAlertGroup", AuditActions.AlertGroupDelete, async () =>
+            {
+                // The group the previous recipe muted.
+                var id = (await admin.GetFromJsonAsync<List<AlertEndpoints.AlertRuleDto>>("/api/alerts", Ct))!.Single(r => r.Title == "Per service").Id;
+                var group = Assert.Single((await admin.GetFromJsonAsync<List<AlertEndpoints.AlertGroupDto>>($"/api/alerts/{id}/groups", Ct))!);
+                return await admin.DeleteAsync($"/api/alerts/{id}/groups/{group.Id}", Ct);
+            }),
             ("TestAlert", AuditActions.AlertTest, () => admin.PostAsync($"/api/alerts/{alertId}/test", null, Ct)),
             ("DeleteAlert", AuditActions.AlertDelete, () => admin.DeleteAsync($"/api/alerts/{alertId}", Ct)),
             ("CreateDashboard", AuditActions.DashboardCreate, async () =>
@@ -270,6 +290,8 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.PluginInstanceCreate, TargetType: AuditTargets.PluginInstance, TargetName: "Hook plugin", Details: "Plugin: webhook, 1 secret set, disabled" });
         Assert.Contains(entries, e => e is { Action: AuditActions.PluginInstanceUpdate, Details: "Changed settings (secret, timeoutSeconds)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AlertGroupMute, TargetName: "Per service", Details: "Group: @Service = api" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AlertGroupDelete, TargetName: "Per service", Details: "Group: @Service = api" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });

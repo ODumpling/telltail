@@ -51,10 +51,74 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
 
-    /// <summary>Newest first.</summary>
-    public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(int id, int limit, CancellationToken cancellationToken = default) =>
-        await db.AlertHistory.AsNoTracking().Where(h => h.RuleId == id).OrderByDescending(h => h.Id)
+    /// <summary>Newest first; only the entries about group <paramref name="groupId"/>, if given.</summary>
+    public async Task<IReadOnlyList<AlertHistoryEntry>> HistoryAsync(int id, int limit, string? groupId = null, CancellationToken cancellationToken = default) =>
+        await db.AlertHistory.AsNoTracking().Where(h => h.RuleId == id && (groupId == null || h.GroupId == groupId)).OrderByDescending(h => h.Id)
             .Take(Math.Clamp(limit, 1, AlertRunner.MaxHistory)).ToListAsync(cancellationToken);
+
+    /// <summary>A grouped rule's groups: firing first, then by name.</summary>
+    public async Task<IReadOnlyList<AlertGroupState>> GroupsAsync(int id, CancellationToken cancellationToken = default) =>
+        [.. (await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == id).ToListAsync(cancellationToken))
+            .OrderBy(g => g.Status == AlertStatus.Firing ? 0 : 1).ThenBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal)];
+
+    /// <summary>How many groups each rule has, and how many of them are firing (rules without groups are left out).</summary>
+    public async Task<IReadOnlyDictionary<int, (int Count, int Firing)>> GroupCountsAsync(int? id = null, CancellationToken cancellationToken = default) =>
+        (await db.AlertGroups.AsNoTracking().Where(g => id == null || g.RuleId == id)
+            .GroupBy(g => g.RuleId)
+            .Select(g => new { RuleId = g.Key, Count = g.Count(), Firing = g.Count(x => x.Status == AlertStatus.Firing) })
+            .ToListAsync(cancellationToken))
+        .ToDictionary(g => g.RuleId, g => (g.Count, g.Firing));
+
+    /// <summary>Mutes or unmutes one group of a rule; null if the rule or group doesn't exist.</summary>
+    public async Task<AlertGroupState?> SetGroupMutedAsync(int id, string groupId, bool muted, CancellationToken cancellationToken = default)
+    {
+        var updated = await db.AlertGroups.Where(g => g.RuleId == id && g.Id == groupId)
+            .ExecuteUpdateAsync(set => set.SetProperty(g => g.Muted, muted), cancellationToken);
+        return updated == 0 ? null : await db.AlertGroups.AsNoTracking().SingleOrDefaultAsync(g => g.RuleId == id && g.Id == groupId, cancellationToken);
+    }
+
+    /// <summary>What the history records for a group an Editor removed.</summary>
+    public const string GroupRemovedDetail = "Removed by an Editor; no resolve is sent.";
+
+    /// <summary>
+    /// Removes one group of a rule (its state, mute and deliveries; no resolve is sent, and the group starts afresh if
+    /// the results have it again), records that in the history and summarizes the rule's state from the groups left;
+    /// null if the rule or group doesn't exist (or went meanwhile).
+    /// </summary>
+    public async Task<AlertGroupState?> DeleteGroupAsync(int id, string groupId, CancellationToken cancellationToken = default)
+    {
+        var rule = await db.AlertRules.Include(r => r.Groups).AsSingleQuery().SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
+        if (rule?.Groups.FirstOrDefault(g => g.Id == groupId) is not { } group)
+        {
+            return null;
+        }
+
+        db.AlertGroups.Remove(group);
+        rule.Groups.Remove(group);
+        AlertEvaluator.Summarize(rule);
+        db.AlertHistory.Add(new AlertHistoryEntry
+        {
+            RuleId = id,
+            At = time.GetUtcNow(),
+            Kind = AlertHistoryKind.Removed,
+            Value = group.LastValue,
+            Delivery = AlertDelivery.None,
+            Detail = GroupRemovedDetail,
+            GroupId = group.Id,
+            GroupName = group.Name,
+        });
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Dropped by the scheduler meanwhile.
+            return null;
+        }
+
+        return group;
+    }
 
     /// <summary>The new rule, or why the input is invalid.</summary>
     public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, CancellationToken cancellationToken = default)

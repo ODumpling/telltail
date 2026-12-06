@@ -223,16 +223,18 @@ public sealed partial class PluginSupervisor : BackgroundService
             : new SendResult(tooLarge ? SendOutcome.TooLarge : retry ? SendOutcome.Failed : SendOutcome.Rejected, failure);
     }
 
-    /// <summary>Sends a <c>notify</c> request to a notifier instance: the error (null when delivered) and whether to retry.</summary>
-    public async Task<(string? Error, bool Retry)> NotifyAsync(int instanceId, Action<Utf8JsonWriter> writeParameters, CancellationToken cancellationToken)
+    /// <summary>
+    /// Sends a <c>notify</c> request to a notifier instance: the error (null when delivered), whether to retry, and whether
+    /// the plugin said the notification is too large (<c>tooLarge</c>).
+    /// </summary>
+    public async Task<(string? Error, bool Retry, bool TooLarge)> NotifyAsync(int instanceId, Action<Utf8JsonWriter> writeParameters, CancellationToken cancellationToken)
     {
         if (Running(instanceId, PluginProtocol.NotifierCapability, out var error) is not { } process)
         {
-            return (error, true);
+            return (error, true, false);
         }
 
-        var (failure, retry, _) = await RequestAsync(process, PluginProtocol.Notify, writeParameters, cancellationToken);
-        return (failure, retry);
+        return await RequestAsync(process, PluginProtocol.Notify, writeParameters, cancellationToken);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

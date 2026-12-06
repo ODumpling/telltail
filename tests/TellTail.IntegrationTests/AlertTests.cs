@@ -113,7 +113,7 @@ public sealed class AlertTests : IAsyncLifetime
         Assert.Equal(
             ["channelIds", "interval", "operator", "query", "suppressFor", "threshold", "title", "window"],
             problem.GetProperty("errors").EnumerateObject().Select(e => e.Name).Order());
-        Assert.Equal("Alert queries return one number; remove group by.", problem.GetProperty("errors").GetProperty("query")[0].GetString());
+        Assert.Equal("Alert queries can't group by time(); the rule's window is the time range.", problem.GetProperty("errors").GetProperty("query")[0].GetString());
         Assert.Equal(25, problem.GetProperty("position").GetInt32());
 
         await AssertQueryError("select count(*), avg(Elapsed)", "select one aggregate");
@@ -694,12 +694,15 @@ public sealed class AlertTests : IAsyncLifetime
     }
 
     [Fact]
-    public void Filters_count_matching_events_and_selects_need_one_number()
+    public void Filters_count_matching_events_and_selects_need_one_number_per_group()
     {
         Assert.Equal("select count(*) where (@Level = 'Error')", AlertQuery.Parse("@Level = 'Error'").ToString());
         Assert.Equal("select count(*)", AlertQuery.Parse("").ToString());
         Assert.Equal("select max(Elapsed)", AlertQuery.Parse("select max(Elapsed)").ToString());
-        Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select count(*) group by @Service"));
+        Assert.Equal("select count(*) group by @Service", AlertQuery.Parse("select count(*) group by @Service").ToString());
+        Assert.True(AlertQuery.IsGrouped("select count(*) group by @Service"));
+        Assert.False(AlertQuery.IsGrouped("@Level = 'Error'"));
+        Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select count(*) group by time(1m)"));
         Assert.Contains("first() isn't supported", Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select first(Elapsed)")).Message, StringComparison.Ordinal);
         Assert.Contains("last() isn't supported", Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select last(Elapsed * 1)")).Message, StringComparison.Ordinal);
         Assert.Contains("remove having", Assert.Throws<Query.TqlException>(() => AlertQuery.Parse("select count(*) having count(*) > 1")).Message, StringComparison.Ordinal);

@@ -78,7 +78,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
 
         var mime = Compose(message, from, recipients);
         return await DeliveryRetry.RunAsync(
-            _options.MaxAttempts,
+            message.Notification.AttemptsFor(channel, _options.MaxAttempts),
             _options.RetryDelay,
             time,
             ct => AttemptAsync(mime, ct),
@@ -101,6 +101,11 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
     private static List<(string Name, string Value)> Facts(AlertMessage m)
     {
         var facts = new List<(string, string)>();
+        if (m.Group is { } group)
+        {
+            facts.Add(("Group", group));
+        }
+
         if (m.Value is { } value)
         {
             facts.Add(("Value", $"{m.ValueName} = {value}"));

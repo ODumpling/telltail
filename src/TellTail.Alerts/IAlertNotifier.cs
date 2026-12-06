@@ -17,11 +17,27 @@ public delegate Task<string?> DeliveryGate(CancellationToken cancellationToken);
 /// <summary>One notification for a rule; it goes to the rule's channels (or the ones the sender picks).</summary>
 /// <param name="Value">The evaluated value (null for a test, or an aggregate without a value).</param>
 /// <param name="Reminder">A repeat notification for a rule that is still firing.</param>
+/// <param name="Group">The group of a grouped rule this is about; null for an ungrouped rule (and tests).</param>
 public sealed record AlertNotification(
-    AlertNotificationKind Kind, AlertRule Rule, double? Value, DateTimeOffset At, DateTimeOffset? FiringSince, bool Reminder = false)
+    AlertNotificationKind Kind, AlertRule Rule, double? Value, DateTimeOffset At, DateTimeOffset? FiringSince, bool Reminder = false, AlertGroupKey? Group = null)
 {
     /// <summary>Checked before each attempt to each channel (none for tests): stops deliveries that are no longer wanted.</summary>
     public Func<NotificationChannel, DeliveryGate>? Gate { get; init; }
+
+    /// <summary>
+    /// Channels (by id) this notification is tried once for, without retries: ones that already failed for another group
+    /// in the same evaluation, so a resolve to them costs at most one attempt.
+    /// </summary>
+    public IReadOnlySet<int>? SingleAttempt { get; init; }
+
+    /// <summary>
+    /// Channels (by id) told another firing start than <see cref="FiringSince"/>: ones that still show an earlier firing
+    /// of the group (kept across a re-fire within their suppression), or whose resolve of one is still due.
+    /// </summary>
+    public IReadOnlyDictionary<int, DateTimeOffset>? ChannelFiringSince { get; init; }
+
+    /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
+    public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;
 }
 
 /// <summary>The outcome of one delivery.</summary>
@@ -30,7 +46,12 @@ public sealed record AlertNotification(
 /// Not (or no longer) attempted because it isn't wanted any more (see <see cref="AlertNotification.Gate"/>) or the
 /// server is stopping: says nothing about the channel.
 /// </param>
-public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false)
+/// <param name="Rejected">
+/// The receiver refused this notification itself (HTTP 400, 413 or 422; a plugin error saying it is too large): a
+/// failure of this payload, not of the channel, so a grouped rule's other groups still try the channel. Every other
+/// failure (any other status, a network error or timeout, every SMTP failure, any other plugin error) is the channel's.
+/// </param>
+public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Rejected = false)
 {
     public bool Delivered => Error is null;
 }
@@ -74,8 +95,14 @@ public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IO
             return [];
         }
 
-        var message = AlertMessage.From(notification, options.Value.PublicUrl);
-        return await Task.WhenAll(ordered.Select(async c => (c, await SendAsync(message, c, notification.Gate?.Invoke(c), cancellationToken))));
+        var url = options.Value.PublicUrl;
+        var message = AlertMessage.From(notification, url);
+        var shown = notification.ChannelFiringSince?.Values.Distinct()
+            .ToDictionary(s => s, s => AlertMessage.From(notification with { FiringSince = s }, url));
+        return await Task.WhenAll(ordered.Select(async c => (c, await SendAsync(MessageFor(c), c, notification.Gate?.Invoke(c), cancellationToken))));
+
+        AlertMessage MessageFor(NotificationChannel channel) =>
+            shown is not null && notification.ChannelFiringSince!.TryGetValue(channel.Id, out var since) ? shown[since] : message;
     }
 
     /// <summary>

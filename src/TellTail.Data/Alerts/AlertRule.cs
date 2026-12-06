@@ -26,7 +26,7 @@ public enum AlertStatus
 /// <see cref="Threshold"/> every <see cref="Interval"/>, plus the channels to notify. Also holds the rule's evaluation state
 /// (written only by the scheduler), so state survives restarts.
 /// </summary>
-public sealed class AlertRule
+public sealed class AlertRule : IAlertSeriesState
 {
     public const int MaxTitleLength = 200;
     public const int MaxErrorLength = 1000;
@@ -35,7 +35,10 @@ public sealed class AlertRule
 
     public required string Title { get; set; }
 
-    /// <summary>A TQL filter (events matching it are counted) or a <c>select</c> with one aggregate and no group by.</summary>
+    /// <summary>
+    /// A TQL filter (events matching it are counted) or a <c>select</c> with one aggregate, optionally grouped by
+    /// properties (then each group is evaluated on its own: <see cref="Groups"/>).
+    /// </summary>
     public required string Query { get; set; }
 
     /// <summary>
@@ -70,11 +73,15 @@ public sealed class AlertRule
     /// <summary>The links to <see cref="Channels"/>, with each channel's delivery state.</summary>
     public List<AlertRuleChannel> ChannelStates { get; set; } = [];
 
+    /// <summary>A grouped rule's groups, each with its own state; none for an ungrouped rule.</summary>
+    public List<AlertGroupState> Groups { get; set; } = [];
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
 
-    // Evaluation state, written by the scheduler.
+    // Evaluation state, written by the scheduler. For a grouped rule, a summary of its groups: firing while any group is
+    // (since the earliest), and the value of the group furthest past the threshold.
 
     public AlertStatus Status { get; set; }
 
@@ -94,6 +101,12 @@ public sealed class AlertRule
 
     /// <summary>When a firing notification was last delivered to any channel.</summary>
     public DateTimeOffset? LastNotifiedAt { get; set; }
+
+    /// <summary>
+    /// A grouped rule's last evaluation returned more groups than <c>Alerts:MaxGroupsPerRule</c> (only the ones furthest
+    /// past the threshold were evaluated), or more new groups than it can keep (twice that; the rest weren't tracked).
+    /// </summary>
+    public bool GroupsCapped { get; set; }
 
     /// <summary>The channels whose last notification failed and why (<c>name: error; …</c>); null if none did.</summary>
     public string? NotificationError { get; set; }

@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
-import type { AlertHistoryEntry, AlertRule, Channel, Role, Signal } from '@/lib/api'
+import type { AlertGroup, AlertHistoryEntry, AlertRule, Channel, Role, Signal } from '@/lib/api'
 
 type Handler = (init: RequestInit | undefined) => Response
 
@@ -415,5 +415,99 @@ describe('Alerts', () => {
       recipients: null,
       pluginInstanceId: 4,
     })
+  })
+  it('shows a grouped rule per group, with history by group, and lets Editors mute one group', async () => {
+    const actor = userEvent.setup()
+    const group = (id: string, name: string, status: 'ok' | 'firing', muted = false): AlertGroup => ({
+      id,
+      name,
+      values: { '@Service': name.slice('@Service = '.length) },
+      status,
+      lastValue: status === 'firing' ? 12 : 1,
+      lastSeenAt: '2026-12-03T12:00:00Z',
+      firingSince: status === 'firing' ? '2026-12-03T11:59:00Z' : null,
+      lastNotifiedAt: null,
+      muted,
+    })
+    let groups = [group('a'.repeat(32), '@Service = api', 'firing'), group('b'.repeat(32), '@Service = web', 'ok')]
+    const grouped = rule({
+      query: "select count(*) where @Level = 'Error' group by @Service",
+      state: { ...rule().state, groups: { count: 2, firing: 1, capped: true } },
+    })
+    const fetchMock = stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([grouped]),
+      'GET /api/alerts/1/history': () =>
+        Response.json([
+          { id: 3, at: '2026-12-03T11:59:00Z', kind: 'fired', value: 12, delivery: 'sent', detail: null, groupId: 'a'.repeat(32), groupName: '@Service = api' },
+          { id: 2, at: '2026-12-03T11:58:00Z', kind: 'capped', value: null, delivery: 'none', detail: 'More than 100 groups', groupId: null, groupName: null },
+        ]),
+      [`GET /api/alerts/1/history?group=${'b'.repeat(32)}`]: () => Response.json([]),
+      'GET /api/alerts/1/groups': () => Response.json(groups),
+      [`PUT /api/alerts/1/groups/${'a'.repeat(32)}/muted`]: () => {
+        groups = [{ ...groups[0], muted: true }, groups[1]]
+        return Response.json(groups[0])
+      },
+      [`DELETE /api/alerts/1/groups/${'b'.repeat(32)}`]: () => {
+        groups = groups.filter((g) => g.id !== 'b'.repeat(32))
+        return new Response(null, { status: 204 })
+      },
+    })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+
+    renderApp('/alerts')
+
+    const row = (await screen.findByRole('button', { name: 'Error spike' })).closest('tr')!
+    expect(within(row).getByText('1 of 2 groups firing')).toBeInTheDocument()
+    expect(within(row).getByText('Too many groups')).toBeInTheDocument()
+
+    await actor.click(within(row).getByRole('button', { name: 'Error spike' }))
+    const table = await screen.findByRole('table', { name: 'Groups of Error spike' })
+    const [, api, web] = within(table).getAllByRole('row')
+    expect(within(api).getByText('@Service = api')).toBeInTheDocument()
+    expect(within(api).getByText('Firing')).toBeInTheDocument()
+    expect(within(api).getByText('12')).toBeInTheDocument()
+    expect(within(web).getByText('OK')).toBeInTheDocument()
+    expect(screen.getByText(/more groups than are evaluated per rule/)).toBeInTheDocument()
+
+    const history = await screen.findByRole('table', { name: 'History of Error spike' })
+    expect(within(history).getAllByText('@Service = api').length).toBe(1)
+    expect(within(history).getByText('Too many groups')).toBeInTheDocument()
+
+    await actor.click(within(api).getByRole('button', { name: 'Mute @Service = api' }))
+    expect(body(fetchMock, 'PUT', `/api/alerts/1/groups/${'a'.repeat(32)}/muted`)).toEqual({ muted: true })
+    expect(await within(table).findByRole('button', { name: 'Unmute @Service = api' })).toBeInTheDocument()
+
+    await actor.selectOptions(screen.getByRole('combobox', { name: 'Show history of' }), '@Service = web')
+    expect(await screen.findByText(/Nothing yet/)).toBeInTheDocument()
+
+    // Removing a group asks first; declined, nothing is sent.
+    await actor.click(within(web).getByRole('button', { name: 'Remove @Service = web' }))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('no resolve is sent'))
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false)
+    confirm.mockReturnValue(true)
+    await actor.click(within(web).getByRole('button', { name: 'Remove @Service = web' }))
+    await waitFor(() => expect(within(table).queryByText('@Service = web')).not.toBeInTheDocument())
+    expect(fetchMock.mock.calls.some(([u, init]) => String(u) === `/api/alerts/1/groups/${'b'.repeat(32)}` && init?.method === 'DELETE')).toBe(true)
+  })
+
+  it('labels and narrows the history by the groups in it, also ones no longer tracked', async () => {
+    const actor = userEvent.setup()
+    const old = 'c'.repeat(32)
+    const entry = { id: 5, at: '2026-12-03T11:59:00Z', kind: 'resolved', value: 0, delivery: 'sent', detail: null, groupId: old, groupName: '@Service = old' }
+    // Ungrouped now: no groups to list, but its history still has the old group's entries.
+    stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([rule()]),
+      'GET /api/alerts/1/history': () => Response.json([entry]),
+      [`GET /api/alerts/1/history?group=${old}`]: () => Response.json([entry]),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Error spike' }))
+    const history = await screen.findByRole('table', { name: 'History of Error spike' })
+    expect(within(history).getByRole('columnheader', { name: 'Group' })).toBeInTheDocument()
+
+    await actor.selectOptions(screen.getByRole('combobox', { name: 'Show history of' }), '@Service = old')
+    expect(screen.getByRole('combobox', { name: 'Show history of' })).toHaveValue(old)
+    expect(await within(await screen.findByRole('table', { name: 'History of Error spike' })).findByText('@Service = old')).toBeInTheDocument()
   })
 })
