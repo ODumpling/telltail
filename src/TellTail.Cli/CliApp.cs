@@ -14,7 +14,7 @@ public static class CliApp
     {
         var global = new GlobalOptions();
         var root = new RootCommand(
-            "Command-line client for TellTail: search, tail, query and ingest log events, and manage signals, dashboards, alerts and API keys.");
+            "Command-line client for TellTail: search, tail, query and ingest log events, manage signals, dashboards, alerts and API keys, and back up the server's metadata.");
         root.Options.Add(global.Server);
         root.Options.Add(global.Token);
         root.Options.Add(global.Profile);
@@ -31,6 +31,7 @@ public static class CliApp
         root.Subcommands.Add(ResourceCommands.Dashboards(host, global));
         root.Subcommands.Add(ResourceCommands.Alerts(host, global));
         root.Subcommands.Add(ResourceCommands.ApiKeys(host, global));
+        root.Subcommands.Add(AdminCommands.Admin(host, global));
         return root;
     }
 

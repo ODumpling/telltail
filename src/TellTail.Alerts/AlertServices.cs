@@ -6,6 +6,7 @@ using TellTail.Alerts.Issues;
 using TellTail.Alerts.Paging;
 using TellTail.Alerts.Webhooks;
 using TellTail.Core.Cluster;
+using TellTail.Data;
 
 namespace TellTail.Alerts;
 
@@ -20,6 +21,7 @@ public static class AlertServices
         services.AddOptions<AlertOptions>().BindConfiguration(AlertOptions.SectionName);
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton<ILeaderElection, SingleNodeLeaderElection>();
+        services.TryAddSingleton<MetadataRestoreGate>();
         services.AddSingleton<AlertHttpSender>();
         services.AddSingleton<IAlertNotifier, WebhookNotifier>();
         services.AddSingleton<IAlertNotifier, SlackNotifier>();

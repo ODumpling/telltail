@@ -10,10 +10,15 @@ namespace TellTail.Alerts;
 
 /// <summary>
 /// Evaluates the rules that are due and stores their state and history in the metadata store. Each rule runs in its
-/// own scope; the scheduler never starts a rule that is still being evaluated.
+/// own scope; the scheduler never starts a rule that is still being evaluated. An outcome is saved only if the metadata
+/// wasn't restored on this node since the rule was read (<see cref="MetadataRestoreGate"/>).
 /// </summary>
 public sealed partial class AlertRunner(
-    IServiceScopeFactory scopes, IOptions<AlertOptions> options, TimeProvider time, ILogger<AlertRunner> logger)
+    IServiceScopeFactory scopes,
+    IOptions<AlertOptions> options,
+    MetadataRestoreGate restores,
+    TimeProvider time,
+    ILogger<AlertRunner> logger)
 {
     /// <summary>History entries kept per rule (oldest deleted first).</summary>
     public const int MaxHistory = 200;
@@ -97,9 +102,11 @@ public sealed partial class AlertRunner(
     /// Evaluates one rule now, whether due or not; false if it doesn't exist. The outcome is saved even if
     /// <paramref name="cancellationToken"/> fires meanwhile (the server stopping, or this node losing leadership):
     /// a notification that got out must be recorded, or the next leader (or this node after a restart) sends it again.
+    /// It isn't saved when the metadata was restored meanwhile: it belongs to rows that were replaced.
     /// </summary>
     public async Task<bool> EvaluateAsync(int ruleId, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
+        var generation = restores.Generation;
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         // One statement: each channel's settings and its delivery revision are read together.
@@ -128,6 +135,13 @@ public sealed partial class AlertRunner(
 
         try
         {
+            using var hold = await restores.TryEnterAsync(generation, CancellationToken.None);
+            if (hold is null)
+            {
+                LogRestoredMeanwhile(ruleId);
+                return true;
+            }
+
             await SaveAsync(db, rule.Id, entries, CancellationToken.None);
             if (rule.Groups.Count > 0)
             {
@@ -150,6 +164,7 @@ public sealed partial class AlertRunner(
     /// <summary>Sends a test notification for a saved rule and records it; null if the rule doesn't exist.</summary>
     public async Task<AlertHistoryEntry?> TestAsync(int ruleId, CancellationToken cancellationToken = default)
     {
+        var generation = restores.Generation;
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         var rule = await db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.Signals).AsSplitQuery()
@@ -162,7 +177,11 @@ public sealed partial class AlertRunner(
         var entry = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().TestAsync(rule, time.GetUtcNow(), cancellationToken);
         try
         {
-            await SaveAsync(db, ruleId, [entry], cancellationToken);
+            using var hold = await restores.TryEnterAsync(generation, cancellationToken);
+            if (hold is not null)
+            {
+                await SaveAsync(db, ruleId, [entry], cancellationToken);
+            }
         }
         catch (DbUpdateException ex)
         {
@@ -243,6 +262,9 @@ public sealed partial class AlertRunner(
 
     [LoggerMessage(LogLevel.Error, "Evaluating alert rule {RuleId} failed")]
     private partial void LogEvaluationFailed(Exception exception, int ruleId);
+
+    [LoggerMessage(LogLevel.Warning, "The metadata was restored while alert rule {RuleId} was being evaluated; the outcome is not saved")]
+    private partial void LogRestoredMeanwhile(int ruleId);
 
     [LoggerMessage(LogLevel.Error, "Saving the evaluation of alert rule {RuleId} failed; its state and history are not updated")]
     private partial void LogSaveFailed(Exception exception, int ruleId);

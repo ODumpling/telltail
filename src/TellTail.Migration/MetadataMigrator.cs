@@ -237,7 +237,7 @@ public static class MetadataMigrator
     }
 
     /// <summary>The full model: seed data and provider annotations aren't kept in the read-optimized runtime model.</summary>
-    private static IModel DesignModel(DbContext context) => context.GetService<IDesignTimeModel>().Model;
+    internal static IModel DesignModel(DbContext context) => context.GetService<IDesignTimeModel>().Model;
 
     private static string Delimit(DbContext context, string name, string? schema = null) =>
         context.GetService<ISqlGenerationHelper>().DelimitIdentifier(name, schema);

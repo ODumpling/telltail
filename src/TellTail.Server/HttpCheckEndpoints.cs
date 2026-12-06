@@ -181,14 +181,16 @@ public static partial class HttpCheckEndpoints
     }
 
     /// <summary>Runs the saved check now (enabled or not) on this node, stores its event and returns the result.</summary>
-    private static async Task<IResult> Run(int id, MetadataDbContext db, HttpCheckRunner runner, IAuditLog audit, CancellationToken cancellationToken)
+    private static async Task<IResult> Run(
+        int id, MetadataDbContext db, HttpCheckRunner runner, MetadataRestoreGate restores, IAuditLog audit, CancellationToken cancellationToken)
     {
+        var readIn = restores.Generation;
         if (await db.HttpChecks.AsNoTracking().SingleOrDefaultAsync(c => c.Id == id, cancellationToken) is not { } check)
         {
             return TypedResults.NotFound();
         }
 
-        var result = await runner.RunAsync(check, manual: true, cancellationToken);
+        var result = await runner.RunAsync(check, readIn, manual: true, cancellationToken);
 
         // The outcome only: the error can name addresses, and the URL can carry a token.
         await audit.RecordAsync(

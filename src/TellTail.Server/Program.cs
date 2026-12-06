@@ -43,6 +43,7 @@ try
     builder.AddMetadataStorage();
     builder.Services.AddAlerts();
     builder.AddHttpChecks();
+    builder.AddMetadataBackups();
     builder.AddApiKeyAuthentication();
     builder.AddUserAuthentication();
     builder.AddHttpsRequirement();
