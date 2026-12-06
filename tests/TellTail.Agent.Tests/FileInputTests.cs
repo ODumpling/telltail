@@ -99,7 +99,7 @@ public sealed class FileInputTests : IDisposable
         _sink.Fail = true;
         using (var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
         {
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => input.PollAsync(stop.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(input.PollAsync(stop.Token), "the pass"));
         }
 
         input.Dispose();
@@ -359,7 +359,7 @@ public sealed class FileInputTests : IDisposable
         _time.Advance(TimeSpan.FromSeconds(1));
         await Wait.UntilAsync(() => input.Scans == 2, "a scan once the interval passed");
         await stop.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(run, "the input"));
     }
 
     [Fact]

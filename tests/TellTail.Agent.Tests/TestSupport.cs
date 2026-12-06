@@ -158,4 +158,36 @@ internal static class Wait
             await Task.Delay(25, TestContext.Current.CancellationToken);
         }
     }
+
+    /// <summary>
+    /// Awaits <paramref name="task"/> (its result or exception), failing rather than hanging when it doesn't end. The test
+    /// run being cancelled meanwhile fails too, rather than surfacing as an <see cref="OperationCanceledException"/> that a
+    /// test expecting the task to be cancelled would take for the task's own.
+    /// </summary>
+    public static async Task<T> EndedAsync<T>(Task<T> task, string what, int seconds = 30)
+    {
+        await EndedAsync((Task)task, what, seconds);
+        return await task;
+    }
+
+    /// <inheritdoc cref="EndedAsync{T}"/>
+    public static async Task EndedAsync(Task task, string what, int seconds = 30)
+    {
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(seconds), TestContext.Current.CancellationToken);
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            if (!task.IsCompleted)
+            {
+                Assert.Fail(ex is TimeoutException
+                    ? $"Timed out after {seconds} s waiting for {what} to end"
+                    : $"The test run was cancelled while waiting for {what} to end");
+            }
+
+            // Ended meanwhile: its own outcome.
+            await task;
+        }
+    }
 }
