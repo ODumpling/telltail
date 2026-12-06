@@ -231,6 +231,17 @@ jobs:
           $service = Get-CimInstance Win32_Service -Filter "Name='TellTailAgent'"
           if ($service.State -ne 'Running') { throw "agent service state: $($service.State)" }
           if ($service.StartName -ne 'NT SERVICE\TellTailAgent') { throw "agent service account: $($service.StartName)" }
+          # The data folder and agent.json (it holds the key): owned by Administrators, nothing inherited, only SYSTEM,
+          # Administrators and the service (no Users, Everyone or Authenticated Users).
+          $sid = [System.Security.Principal.SecurityIdentifier]
+          $agentSid = (New-Object System.Security.Principal.NTAccount 'NT SERVICE\TellTailAgent').Translate($sid).Value
+          foreach ($path in "$env:ProgramData\TellTail Agent", "$env:ProgramData\TellTail Agent\agent.json") {
+            $acl = Get-Acl -LiteralPath $path
+            if ($acl.GetOwner($sid).Value -ne 'S-1-5-32-544') { throw "$path owner: $($acl.Owner)" }
+            if (-not $acl.AreAccessRulesProtected) { throw "$path inherits access" }
+            $others = @($acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.IdentityReference.Value -notin 'S-1-5-18', 'S-1-5-32-544', $agentSid })
+            if ($others) { throw "$path access: $(($others | ForEach-Object { $_.IdentityReference.Value }) -join ', ')" }
+          }
           New-EventLog -LogName Application -Source TellTailSmoke
           $marker = "agent-smoke-$(Get-Random)"
           for ($i = 0; $i -lt 30; $i++) {

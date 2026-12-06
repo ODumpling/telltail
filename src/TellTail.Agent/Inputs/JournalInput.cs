@@ -93,13 +93,26 @@ internal sealed class JournalctlSource(string program) : JournalSource
 /// exits.
 /// </summary>
 /// <remarks>
-/// With <c>StartAt=end</c>, the very first start saves the journal's newest entry's cursor (or, for an empty journal, the
-/// start time as <c>@&lt;unix seconds&gt;</c>) before reading anything, so a restart before the first entry arrives (of
-/// journalctl or of the agent) reads on from there: it neither reads the whole journal nor skips entries written meanwhile.
+/// <para>
+/// With <c>StartAt=end</c>, the very first start saves the journal's newest entry's cursor as a start marker (or, for an
+/// empty journal, the start time as <c>@&lt;unix seconds&gt;</c>) before reading anything, so a restart before the first
+/// entry arrives (of journalctl or of the agent) reads on from there: it neither reads the whole journal nor skips entries
+/// written meanwhile.
+/// </para>
+/// <para>
+/// The marker is the newest entry of the whole journal, which the input's filters may not select; journalctl before systemd
+/// 255 then skips the first selected entry after it with <c>--after-cursor</c>. So a marker is followed with
+/// <c>--cursor</c> (from the marker itself), dropping the marker entry if it is read. Cursors saved from journalctl's
+/// output are of selected entries: those are followed with <c>--after-cursor</c>.
+/// </para>
 /// </remarks>
 internal sealed partial class JournalInput(InputContext context, JournalSource source)
 {
     public const string CursorFileName = "cursor";
+
+    /// <summary>Prefix of a saved start marker (see the remarks), as opposed to a cursor from journalctl's output.</summary>
+    public const string MarkerPrefix = "marker:";
+
     private const int MaxBatch = 1_000;
 
     private string CursorPath => Path.Combine(context.StateDirectory, CursorFileName);
@@ -108,8 +121,8 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
     public long MessagesOmitted { get; private set; }
 
     /// <summary>
-    /// The journalctl arguments that follow the journal from <paramref name="position"/>: after a cursor, or since
-    /// <c>@&lt;unix seconds&gt;</c>; from the journal's start when null.
+    /// The journalctl arguments that follow the journal from <paramref name="position"/>: after a cursor, from a start
+    /// marker (<see cref="MarkerPrefix"/>), or since <c>@&lt;unix seconds&gt;</c>; from the journal's start when null.
     /// </summary>
     public static List<string> Arguments(InputOptions options, string? position)
     {
@@ -118,7 +131,10 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
         AddDirectory(arguments, options);
         if (position is not null)
         {
-            arguments.Add(position.StartsWith('@') ? $"--since={position}" : $"--after-cursor={position}");
+            arguments.Add(
+                position.StartsWith('@') ? $"--since={position}"
+                : position.StartsWith(MarkerPrefix, StringComparison.Ordinal) ? $"--cursor={position[MarkerPrefix.Length..]}"
+                : $"--after-cursor={position}");
         }
 
         arguments.AddRange(options.Units.Select(u => $"--unit={u.Trim()}"));
@@ -176,7 +192,10 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
         }
     }
 
-    /// <summary>Where an end start begins: the journal's newest entry's cursor, or now (<c>@&lt;unix seconds&gt;</c>) when it has none.</summary>
+    /// <summary>
+    /// Where an end start begins: the journal's newest entry's cursor as a start marker, or now (<c>@&lt;unix
+    /// seconds&gt;</c>) when it has none.
+    /// </summary>
     /// <exception cref="IOException">journalctl couldn't be run.</exception>
     internal async Task<string> StartPositionAsync(CancellationToken cancellationToken)
     {
@@ -187,7 +206,7 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
             cursor = JournalParser.Parse(line, now).Cursor ?? cursor;
         }
 
-        return cursor ?? "@" + now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        return cursor is null ? "@" + now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture) : MarkerPrefix + cursor;
     }
 
     private static void AddDirectory(List<string> arguments, InputOptions options)
@@ -198,9 +217,13 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
         }
     }
 
-    /// <summary>Runs journalctl once, buffering its entries and saving the cursor after each batch; returns the last cursor.</summary>
+    /// <summary>
+    /// Runs journalctl once from <paramref name="cursor"/> (the saved position), buffering its entries and saving the cursor
+    /// after each batch; returns the last position. From a start marker, the marker entry is dropped.
+    /// </summary>
     internal async Task<(string? Cursor, bool Received)> ReadAsync(List<string> arguments, string? cursor, CancellationToken cancellationToken)
     {
+        var marker = cursor is not null && cursor.StartsWith(MarkerPrefix, StringComparison.Ordinal) ? cursor[MarkerPrefix.Length..] : null;
         var lines = Channel.CreateBounded<string>(new BoundedChannelOptions(10 * MaxBatch) { SingleReader = true, SingleWriter = true });
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var pump = Task.Run(
@@ -233,6 +256,18 @@ internal sealed partial class JournalInput(InputContext context, JournalSource s
                 while (batch.Count < MaxBatch && lines.Reader.TryRead(out var line))
                 {
                     var (e, entryCursor) = JournalParser.Parse(line, now);
+                    if (marker is not null && entryCursor is not null)
+                    {
+                        // --cursor starts at the marker, which was read before: only the first entry can be it (when
+                        // the filters select it).
+                        var isMarker = entryCursor == marker;
+                        marker = null;
+                        if (isMarker)
+                        {
+                            continue;
+                        }
+                    }
+
                     if (e is not null)
                     {
                         batch.Add(e);

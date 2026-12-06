@@ -171,6 +171,79 @@ public sealed class FileInputTests : IDisposable
     }
 
     [Fact]
+    public async Task A_file_truncated_and_written_past_where_it_was_read_is_read_again_from_its_start_between_scans()
+    {
+        var input = Start(o => o.Multiline.Enabled = false);
+        await PollAsync(input);
+        Write("app.log", "first line\n");
+        await PollAsync(input);
+        Assert.Equal(["first line"], _sink.Messages);
+
+        // Copy-truncate and a longer line, seen by a pass a change notification wakes (no scan): it is read whole, from
+        // the start, not from where the old content ended.
+        using (var stream = new FileStream(Path.Combine(Logs, "app.log"), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            stream.SetLength(0);
+        }
+
+        Append("app.log", "rotated, then a much longer line\n");
+        var scans = input.Scans;
+        while (await input.PollAsync(scan: false, Ct))
+        {
+        }
+
+        Assert.Equal(scans, input.Scans);
+        Assert.Equal(["first line", "rotated, then a much longer line"], _sink.Messages);
+
+        // The checkpoint is of the new content: a restart reads nothing again.
+        input.Dispose();
+        var restarted = Start(o => o.Multiline.Enabled = false);
+        await PollAsync(restarted);
+        Assert.Equal(2, _sink.Messages.Count);
+    }
+
+    [Fact]
+    public async Task Change_notifications_open_new_and_idle_closed_files_that_match()
+    {
+        var input = Start(o =>
+        {
+            o.Multiline.Enabled = false;
+            o.Exclude = ["skip-*.log"];
+        });
+        await PollAsync(input);
+        var scans = input.Scans;
+
+        // A new file: opened by the pass the notification wakes, without a scan.
+        Write("new.log", "hello\n");
+        Write("skip-me.log", "excluded\n");
+        Write("other.txt", "not matched\n");
+        foreach (var name in new[] { "new.log", "skip-me.log", "other.txt" })
+        {
+            input.Changed(Path.Combine(Logs, name));
+        }
+
+        while (await input.PollAsync(scan: false, Ct))
+        {
+        }
+
+        Assert.Equal(["hello"], _sink.Messages);
+        Assert.Single(input.Open);
+
+        // Closed for being idle, then written again: reopened at its checkpoint.
+        _time.Advance(FileInput.IdleClose);
+        await input.PollAsync(scan: false, Ct);
+        Assert.Empty(input.Open);
+        Append("new.log", "again\n");
+        input.Changed(Path.Combine(Logs, "new.log"));
+        while (await input.PollAsync(scan: false, Ct))
+        {
+        }
+
+        Assert.Equal(["hello", "again"], _sink.Messages);
+        Assert.Equal(scans, input.Scans);
+    }
+
+    [Fact]
     public async Task A_file_rotated_to_a_name_that_still_matches_is_neither_read_again_nor_cut_short()
     {
         var input = Start(o => o.Paths = [Path.Combine(Logs, "app.log*")]);

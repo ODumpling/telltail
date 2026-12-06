@@ -156,6 +156,36 @@ public sealed class EventLogTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")] // Skipped elsewhere.
+    public async Task A_real_channel_read_from_a_bookmark_past_its_newest_record_is_read_from_its_start()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "The event log is Windows only.");
+        var source = new WindowsEventLogSource();
+        if (source.NewestRecordId("Application") is not { } newest || source.Newest("Application", "*") is not { } bookmark)
+        {
+            Assert.Skip("The Application log is empty.");
+            return;
+        }
+
+        // As after a clear: a bookmark (and record id) far past the newest record. The query selects one record, so
+        // reading from the start is quick.
+        const long past = 999_999_999;
+        var stale = bookmark.Bookmark.Replace($"RecordId='{bookmark.RecordId}'", $"RecordId='{past}'", StringComparison.Ordinal);
+        Assert.Contains($"RecordId='{past}'", stale, StringComparison.Ordinal);
+        Directory.CreateDirectory(_folder["state"]);
+        File.WriteAllText(
+            Path.Combine(_folder["state"], EventLogInput.StateFileName),
+            System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, EventLogInput.ChannelState> { ["Application"] = new() { Bookmark = stale, RecordId = past } }));
+        var sink = new CapturingSink();
+        var settings = Inputs.Settings(new InputOptions { Name = "events", Channels = ["Application"], Query = $"*[System[EventRecordID={newest}]]" }, "eventlog");
+        var input = new EventLogInput(Inputs.Context(settings, _folder["state"], sink, TimeProvider.System), source);
+        input.Load();
+        await input.PollAsync(Ct);
+        var e = Assert.Single(sink.Events);
+        Assert.Equal(newest, e.Attributes["RecordId"].GetInt64());
+    }
+
+    [Fact]
     public async Task A_channel_empty_on_its_first_poll_is_read_from_its_start_afterwards()
     {
         var log = new FakeEventLog();
@@ -195,7 +225,8 @@ public sealed class EventLogTests : IDisposable
     [Fact]
     public async Task Existing_records_are_skipped_on_the_first_poll_and_a_cleared_log_is_read_from_its_start()
     {
-        var log = new FakeEventLog();
+        // A bookmark the reader refuses after a clear.
+        var log = new FakeEventLog { ClearsBreakBookmarks = true };
         log.Write("Application", "old");
         var input = Input(log);
         await input.PollAsync(Ct);
@@ -219,6 +250,43 @@ public sealed class EventLogTests : IDisposable
         Assert.Equal("after second clear", _sink.Messages[^1]);
     }
 
+    [Fact]
+    public async Task A_bookmark_past_the_newest_record_means_the_log_was_cleared()
+    {
+        // As on Windows: after a clear, reading after the old bookmark (record 4) reads nothing; record numbers start again.
+        var log = new FakeEventLog();
+        log.Write("Application", "old 1");
+        log.Write("Application", "old 2");
+        log.Write("Application", "old 3");
+        var input = Input(log);
+        await input.PollAsync(Ct);
+        log.Write("Application", "new");
+        await input.PollAsync(Ct);
+        Assert.Equal(["new"], _sink.Messages);
+
+        log.Clear("Application");
+        log.Write("Application", "after clear 1");
+        log.Write("Application", "after clear 2");
+        await input.PollAsync(Ct);
+        Assert.Equal(["new", "after clear 1", "after clear 2"], _sink.Messages);
+
+        // The record id is saved with the bookmark: a restart sees a clear too, also of a log still empty.
+        log.Write("Application", "3");
+        log.Write("Application", "4");
+        await input.PollAsync(Ct);
+        log.Clear("Application");
+        _sink.Clear();
+        var restarted = Input(log, load: true);
+        await restarted.PollAsync(Ct);
+        log.Write("Application", "after second clear");
+        await restarted.PollAsync(Ct);
+        Assert.Equal(["after second clear"], _sink.Messages);
+
+        // A bookmark at the newest record is just nothing new.
+        await restarted.PollAsync(Ct);
+        Assert.Equal(["after second clear"], _sink.Messages);
+    }
+
     private readonly CapturingSink _sink = new();
 
     private EventLogInput Input(FakeEventLog log, string? query = null, bool load = true)
@@ -234,11 +302,14 @@ public sealed class EventLogTests : IDisposable
     }
 
     /// <summary>
-    /// Channels in memory: records numbered per channel; a bookmark is "&lt;clears&gt;:&lt;number&gt;" and is unusable after
-    /// a clear. A query "id=N" selects event id N.
+    /// Channels in memory: records numbered per channel, from 1 again after a clear; a bookmark is
+    /// "&lt;clears&gt;:&lt;number&gt;". As on Windows, reading after a bookmark from before a clear reads after its number;
+    /// <see cref="ClearsBreakBookmarks"/> makes it unusable instead. A query "id=N" selects event id N.
     /// </summary>
     private sealed class FakeEventLog : EventLogSource
     {
+        public bool ClearsBreakBookmarks { get; init; }
+
         private readonly Dictionary<string, (int Clears, int Next, List<(int Number, int EventId, string Message)> Records)> _channels = [];
 
         public int NewestCalls { get; private set; }
@@ -256,12 +327,14 @@ public sealed class EventLogTests : IDisposable
             _channels[channel] = (c.Clears + 1, 1, []);
         }
 
-        public override string? Newest(string channel, string query)
+        public override (string Bookmark, long? RecordId)? Newest(string channel, string query)
         {
             NewestCalls++;
             var c = Channel(channel);
-            return c.Records.LastOrDefault(r => Selects(query, r.EventId)) is { Message: not null } r ? $"{c.Clears}:{r.Number}" : null;
+            return c.Records.LastOrDefault(r => Selects(query, r.EventId)) is { Message: not null } r ? ($"{c.Clears}:{r.Number}", r.Number) : null;
         }
+
+        public override long? NewestRecordId(string channel) => Channel(channel).Records.Count > 0 ? Channel(channel).Records[^1].Number : null;
 
         public override IEventLogReader? Open(string channel, string query, string? bookmark)
         {
@@ -270,7 +343,7 @@ public sealed class EventLogTests : IDisposable
             if (bookmark is not null)
             {
                 var parts = bookmark.Split(':');
-                if (int.Parse(parts[0], System.Globalization.CultureInfo.InvariantCulture) != c.Clears)
+                if (ClearsBreakBookmarks && int.Parse(parts[0], System.Globalization.CultureInfo.InvariantCulture) != c.Clears)
                 {
                     return null;
                 }

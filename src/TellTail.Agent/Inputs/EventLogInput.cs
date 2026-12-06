@@ -188,12 +188,19 @@ internal interface IEventLogReader : IDisposable
 /// <summary>Event log channels (tests replace them). Failures throw <see cref="EventLogException"/>, <see cref="UnauthorizedAccessException"/> or <see cref="IOException"/>.</summary>
 internal abstract class EventLogSource
 {
-    /// <summary>The bookmark of the newest record <paramref name="query"/> selects in <paramref name="channel"/>; null when it selects none.</summary>
-    public abstract string? Newest(string channel, string query);
+    /// <summary>
+    /// The bookmark and record id of the newest record <paramref name="query"/> selects in <paramref name="channel"/>;
+    /// null when it selects none.
+    /// </summary>
+    public abstract (string Bookmark, long? RecordId)? Newest(string channel, string query);
+
+    /// <summary>The record id of <paramref name="channel"/>'s newest record, whatever it is; null when it is empty.</summary>
+    public abstract long? NewestRecordId(string channel);
 
     /// <summary>
     /// The records <paramref name="query"/> selects in <paramref name="channel"/>, after <paramref name="bookmark"/> (from
-    /// the start when null); null when the bookmark can't be used (the log was cleared).
+    /// the start when null); null when the bookmark can't be used. A bookmark past the newest record (the log was cleared)
+    /// may also just read nothing.
     /// </summary>
     public abstract IEventLogReader? Open(string channel, string query, string? bookmark);
 }
@@ -202,11 +209,18 @@ internal abstract class EventLogSource
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsEventLogSource : EventLogSource
 {
-    public override string? Newest(string channel, string query)
+    public override (string Bookmark, long? RecordId)? Newest(string channel, string query)
     {
-        using var reader = new EventLogReader(new EventLogQuery(channel, PathType.LogName, query) { ReverseDirection = true });
+        using var reader = new EventLogReader(new EventLogQuery(channel, PathType.LogName, query) { ReverseDirection = true }) { BatchSize = 1 };
         using var record = reader.ReadEvent();
-        return record?.Bookmark.BookmarkXml;
+        return record is null ? null : (record.Bookmark.BookmarkXml, record.RecordId);
+    }
+
+    public override long? NewestRecordId(string channel)
+    {
+        using var reader = new EventLogReader(new EventLogQuery(channel, PathType.LogName, "*") { ReverseDirection = true }) { BatchSize = 1 };
+        using var record = reader.ReadEvent();
+        return record?.RecordId;
     }
 
     public override IEventLogReader? Open(string channel, string query, string? bookmark)
@@ -284,9 +298,16 @@ internal sealed class WindowsEventLogSource : EventLogSource
 /// (<c>bookmarks.json</c>, saved once the records before it are buffered: at-least-once) through the input's XPath query.
 /// </summary>
 /// <remarks>
+/// <para>
 /// A channel is started once: on its first poll (with <c>StartAt=end</c>) its bookmark is set to the newest record the
 /// query selects, or none when there is none yet, and the channel is saved as started. From then on it is read on from its
 /// bookmark, or from its start without one (nothing selected yet, or the log was cleared): records are never skipped.
+/// </para>
+/// <para>
+/// A cleared log numbers its records from 1 again, and reading after a bookmark past its newest record reads nothing. So
+/// the bookmark's record id is saved with it, and when a read finds nothing new, a bookmark past the channel's newest
+/// record (any record, not just those the query selects) means the log was cleared: it is read from its start.
+/// </para>
 /// </remarks>
 internal sealed partial class EventLogInput(InputContext context, EventLogSource source)
 {
@@ -302,6 +323,9 @@ internal sealed partial class EventLogInput(InputContext context, EventLogSource
     internal sealed class ChannelState
     {
         public string? Bookmark { get; set; }
+
+        /// <summary>The record id of <see cref="Bookmark"/>'s record (to tell when the log was cleared).</summary>
+        public long? RecordId { get; set; }
     }
 
     private string StatePath => Path.Combine(context.StateDirectory, StateFileName);
@@ -378,7 +402,8 @@ internal sealed partial class EventLogInput(InputContext context, EventLogSource
         if (!_channels.TryGetValue(channel, out var state))
         {
             // First poll: start after the newest record (none: at the start), and remember that it started.
-            state = new ChannelState { Bookmark = _startAtEnd ? source.Newest(channel, Query) : null };
+            var newest = _startAtEnd ? source.Newest(channel, Query) : null;
+            state = new ChannelState { Bookmark = newest?.Bookmark, RecordId = newest?.RecordId };
             _channels[channel] = state;
             Save();
         }
@@ -386,34 +411,47 @@ internal sealed partial class EventLogInput(InputContext context, EventLogSource
         var reader = source.Open(channel, Query, state.Bookmark);
         if (reader is null)
         {
-            // Cleared: everything in it now is new.
-            LogBookmarkLost(context.Logger, context.Name, channel);
-            state.Bookmark = null;
-            Save();
+            // The bookmark can't be used: cleared.
+            Cleared(channel, state);
             reader = source.Open(channel, Query, null) ?? throw new IOException($"Channel {channel} can't be read from its start.");
         }
 
         var events = new List<LogEvent>();
-        string? last = null;
+        (string Bookmark, long? RecordId)? last = null;
         var now = context.Time.GetUtcNow();
         using (reader)
         {
             while (events.Count < MaxBatch && reader.Next() is { } next)
             {
                 events.Add(EventLogMapper.ToEvent(next.Record, now));
-                last = next.Bookmark;
+                last = (next.Bookmark, next.Record.RecordId);
             }
         }
 
         if (last is null)
         {
+            if (state.Bookmark is not null && state.RecordId is { } recordId && (source.NewestRecordId(channel) is not { } newestId || newestId < recordId))
+            {
+                // Its bookmark is past the newest record: cleared (and read again from its start).
+                Cleared(channel, state);
+                return true;
+            }
+
             return false;
         }
 
         await context.ShipAsync(events, cancellationToken);
-        state.Bookmark = last;
+        (state.Bookmark, state.RecordId) = last.Value;
         Save();
         return events.Count == MaxBatch;
+    }
+
+    /// <summary>The channel was cleared: everything in it now is new.</summary>
+    private void Cleared(string channel, ChannelState state)
+    {
+        LogBookmarkLost(context.Logger, context.Name, channel);
+        (state.Bookmark, state.RecordId) = (null, null);
+        Save();
     }
 
     private void Save() => StateFile.Write(StatePath, JsonSerializer.SerializeToUtf8Bytes(_channels));

@@ -4,9 +4,10 @@ Installs or upgrades the TellTail agent as a Windows service. Run from the extra
     .\install.ps1 [-ServerUrl <url>] [-ApiKey <key>] [-GrantRead <folder>, ...] [-InstallDir <path>] [-DataDir <path>]
 The service runs as the virtual account "NT SERVICE\TellTailAgent", in the Event Log Readers group. Settings are in
 agent.json in the data folder (kept on upgrade; -ServerUrl and -ApiKey fill in a new one), next to the buffer and
-checkpoints. The data folder is owned by Administrators and only SYSTEM, Administrators and the service can use it; an
-existing one holding files a non-administrator could have put there (or links) is refused. -GrantRead gives the service
-read access to log folders it can't read yet.
+checkpoints. The data folder is owned by Administrators and only SYSTEM, Administrators and the service can use it. It is
+locked down before anything else is changed (a new one is created that way); an existing one a non-administrator made or
+could replace, or holding files a non-administrator could have put there (or links), is refused. -GrantRead gives the
+service read access to log folders it can't read yet.
 #>
 #Requires -RunAsAdministrator
 [CmdletBinding()]
@@ -45,6 +46,25 @@ function Get-ServiceSid([string]$ServiceName) {
 
 function Test-Link($Item) { [bool]($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
 
+function Assert-NotLink([string]$Path, [string]$Message) {
+    if (Test-Link (Get-Item -LiteralPath $Path -Force)) { throw $Message }
+}
+
+# Access rights (any of them) that let an account replace a folder or change who may use it: delete, change permissions,
+# take ownership, generic all; in a parent folder, delete what it holds.
+$replaceRights = 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000
+$deleteChildRights = 0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000
+# Any change at all (write data, append, attributes, delete child, delete, permissions, owner, generic write or all).
+$writeRights = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor $replaceRights -bor 0x40000000
+
+# Allow entries of a file or folder that give an account outside $trusted any of $Rights to the item itself.
+function Get-UntrustedAccess([string]$Path, [int]$Rights) {
+    @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted -and ([int]$_.FileSystemRights -band $Rights) -and
+            -not ($_.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly)
+    })
+}
+
 # Owner SID of a file or folder; null when it can't be read.
 function Get-OwnerSid([string]$Path) {
     try { (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { $null }
@@ -67,13 +87,39 @@ function Test-Locked([string]$Path) {
 }
 
 # Owned by Administrators; SYSTEM and Administrators full control, the service modify; nothing inherited, nobody else.
+# Changes the folder itself, never a link's target (/L): if it was swapped for a link meanwhile, the link is refused after.
 function Lock-DataFolder([string]$Path) {
-    Invoke-Native icacls.exe @($Path, '/setowner', "*$administrators", '/Q')
-    Invoke-Native icacls.exe @($Path, '/inheritance:r', '/grant:r', "*${system}:(OI)(CI)F", "*${administrators}:(OI)(CI)F", "*${serviceSid}:(OI)(CI)M", '/Q')
+    $linked = "The data folder ($Path) is a link (junction or symbolic link); choose a real folder with -DataDir"
+    Assert-NotLink $Path $linked
+    Invoke-Native icacls.exe @($Path, '/setowner', "*$administrators", '/L', '/Q')
+    Invoke-Native icacls.exe @($Path, '/inheritance:r', '/grant:r', "*${system}:(OI)(CI)F", "*${administrators}:(OI)(CI)F", "*${serviceSid}:(OI)(CI)M", '/L', '/Q')
     $acl = Get-Acl -LiteralPath $Path
     $others = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
         ForEach-Object { $_.IdentityReference.Value } | Where-Object { $_ -notin $system, $administrators, $serviceSid } | Sort-Object -Unique)
-    foreach ($sid in $others) { Invoke-Native icacls.exe @($Path, '/remove', "*$sid", '/Q') }
+    foreach ($sid in $others) { Invoke-Native icacls.exe @($Path, '/remove', "*$sid", '/L', '/Q') }
+    # Locked: from here on only trusted accounts can replace it, so this check holds.
+    Assert-NotLink $Path "$linked. It was replaced by one while installing: check who can change $(Split-Path $Path)"
+}
+
+# Creates the data folder with that access from the start (and its owner), so nobody else can change it in between.
+function New-LockedFolder([string]$Path) {
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier $administrators))
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($grant in @(@($system, 'FullControl'), @($administrators, 'FullControl'), @($serviceSid, 'Modify'))) {
+        $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+            (New-Object System.Security.Principal.SecurityIdentifier $grant[0]), [System.Security.AccessControl.FileSystemRights]$grant[1],
+            'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    if ([System.IO.Directory].GetMethod('CreateDirectory', [type[]]@([string], [System.Security.AccessControl.DirectorySecurity]))) {
+        [System.IO.Directory]::CreateDirectory($Path, $security) | Out-Null # Windows PowerShell
+    } else {
+        [System.IO.FileSystemAclExtensions]::Create((New-Object System.IO.DirectoryInfo $Path), $security) # PowerShell 7
+    }
+    # Creating one that exists (made by someone else just now) keeps it as it is.
+    if ((Test-Link (Get-Item -LiteralPath $Path -Force)) -or -not (Test-Locked $Path)) {
+        throw "The data folder ($Path) was created by another account while installing; check it, delete it, and run this again"
+    }
 }
 
 if (-not (Test-Path (Join-Path $source $exeName))) { throw "$exeName not found in $source" }
@@ -97,9 +143,43 @@ if ((Test-Path $InstallDir) -and -not (Test-Path $exe) -and (Get-ChildItem -Path
 if (($DataDir.TrimEnd('\') + '\').StartsWith($InstallDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw "The data folder ($DataDir) must be outside the install folder ($InstallDir), which upgrades replace"
 }
-if ((Test-Path -LiteralPath $DataDir) -and (Test-Link (Get-Item -LiteralPath $DataDir -Force))) {
-    throw "The data folder ($DataDir) is a link (junction or symbolic link); choose a real folder with -DataDir"
+
+# Accounts a non-administrator can't act as, nor make the owner of what they create: what they own, a non-administrator
+# didn't make (and can't replace, unless its access lets them: checked too).
+$trusted = @($system, $administrators, $trustedInstaller, $serviceSid, [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+try { $trusted += @(Get-LocalGroupMember -SID $administrators | ForEach-Object { $_.SID.Value }) } catch { }
+
+# The data folder, locked down before anything else changes. ProgramData lets any user create folders, and change empty
+# folders an administrator made there into links (they can add to them), so one that was there before may have been made
+# (and filled) by someone else, or be replaced by a link while this runs; the steps below would then change the link's
+# target. So: a new one is created locked; an existing one is used only if an earlier install locked it, or a trusted
+# account owns it and no one else may replace it, and it is locked at once (refusing it if it became a link meanwhile).
+# Its contents are checked once the service has stopped.
+$parent = Split-Path $DataDir
+if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent | Out-Null }
+$parentOwner = Get-OwnerSid $parent
+$parentAccess = @(Get-UntrustedAccess $parent $deleteChildRights)
+if ($parentOwner -notin $trusted -or $parentAccess) {
+    throw ("$parent (the data folder's parent) is owned by $parentOwner, or lets other accounts delete what it holds " +
+        "($(($parentAccess | ForEach-Object { $_.IdentityReference.Value }) -join ', ')), so they could replace the data folder; choose another -DataDir")
 }
+$wasLocked = $false
+if (Test-Path -LiteralPath $DataDir) {
+    Assert-NotLink $DataDir "The data folder ($DataDir) is a link (junction or symbolic link); choose a real folder with -DataDir"
+    $wasLocked = Test-Locked $DataDir
+    if (-not $wasLocked) {
+        $owner = Get-OwnerSid $DataDir
+        $access = @(Get-UntrustedAccess $DataDir $replaceRights)
+        if ($owner -notin $trusted -or $access) {
+            throw ("The data folder ($DataDir) exists and was made by $owner, or lets other accounts replace it " +
+                "($(($access | ForEach-Object { $_.IdentityReference.Value }) -join ', ')): a non-administrator may have made it or " +
+                "may replace it with a link. Check what it holds, delete it (or choose another -DataDir), and run this again")
+        }
+    }
+} else {
+    New-LockedFolder $DataDir
+}
+Lock-DataFolder $DataDir
 
 # Stop first so files are not replaced under a running process.
 if ($service) {
@@ -128,27 +208,22 @@ if ($service) {
 # Least privilege: a per-service virtual account that can change only the data folder.
 Invoke-Native sc.exe @('config', $name, 'obj=', $account)
 
-# The data folder: locked down before anything in it is used. ProgramData lets any user create folders, so one that
-# was there before may have been made (and filled) by someone else: once locked, it is refused if it holds anything an
-# untrusted account owns, unless an earlier install had already locked it. Links are refused either way: the steps
-# below would change their targets.
-$wasLocked = $false
-if (Test-Path -LiteralPath $DataDir) {
-    $wasLocked = Test-Locked $DataDir
-} else {
-    New-Item -ItemType Directory -Path $DataDir | Out-Null
-}
-Lock-DataFolder $DataDir
-$trusted = @($system, $administrators, $trustedInstaller, $serviceSid, [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
-try { $trusted += @(Get-LocalGroupMember -SID $administrators | ForEach-Object { $_.SID.Value }) } catch { }
-$suspect = @(Get-Tree $DataDir | Where-Object { (Test-Link $_) -or (-not $wasLocked -and (Get-OwnerSid $_.FullName) -notin $trusted) })
+# The data folder's contents (it is locked: nobody else can add to it now). Refused if it holds links, or anything other
+# accounts may change, or (unless an earlier install locked it) anything an untrusted account owns.
+$suspect = @(Get-Tree $DataDir | Where-Object {
+    (Test-Link $_) -or (-not $wasLocked -and (Get-OwnerSid $_.FullName) -notin $trusted) -or (Get-UntrustedAccess $_.FullName $writeRights)
+})
 if ($suspect) {
-    throw ("$DataDir holds links, or files not owned by an administrator, so it may not be safe to use: " +
+    throw ("$DataDir holds links, or files not owned by an administrator or that others may change, so it may not be safe to use: " +
         (($suspect | Select-Object -First 5 | ForEach-Object FullName) -join ', ') +
-        ". Check them; then delete them, or take ownership (icacls <path> /setowner *S-1-5-32-544) to trust them, and run this again")
+        ". Check them; then delete them, or take ownership (icacls <path> /setowner *S-1-5-32-544 /L) and reset their access to trust them, and run this again")
 }
-Invoke-Native icacls.exe @($DataDir, '/setowner', "*$administrators", '/T', '/Q')
-foreach ($item in Get-ChildItem -LiteralPath $DataDir -Force) { Invoke-Native icacls.exe @($item.FullName, '/reset', '/T', '/Q') }
+# Then all of it owned by Administrators, with only the access it inherits: one folder at a time, on the items themselves
+# (/L), never recursively (icacls /T follows links into their targets, even with /L).
+foreach ($folder in @($DataDir) + @(Get-Tree $DataDir | Where-Object { $_.PSIsContainer } | ForEach-Object FullName)) {
+    Invoke-Native icacls.exe @((Join-Path $folder '*'), '/setowner', "*$administrators", '/L', '/Q')
+    Invoke-Native icacls.exe @((Join-Path $folder '*'), '/reset', '/L', '/Q')
+}
 
 if (-not (Test-Path -LiteralPath $config)) {
     # The template as is, with the values filled in as JSON strings, and the data folder set.
@@ -161,7 +236,8 @@ if (-not (Test-Path -LiteralPath $config)) {
     Write-Warning "$config exists and was kept; -ServerUrl and -ApiKey only fill in a new one"
 }
 # It holds the API key: the service reads it, administrators manage it, nobody else sees it.
-Invoke-Native icacls.exe @($config, '/inheritance:r', '/grant:r', "*${system}:F", "*${administrators}:F", "${account}:R", '/Q')
+Invoke-Native icacls.exe @($config, '/setowner', "*$administrators", '/L', '/Q')
+Invoke-Native icacls.exe @($config, '/inheritance:r', '/grant:r', "*${system}:F", "*${administrators}:F", "${account}:R", '/L', '/Q')
 Invoke-Native icacls.exe @($InstallDir, '/grant', "${account}:(OI)(CI)RX", '/Q')
 foreach ($folder in $GrantRead) {
     Invoke-Native icacls.exe @((Resolve-FullPath $folder), '/grant', "${account}:(OI)(CI)RX", '/Q')

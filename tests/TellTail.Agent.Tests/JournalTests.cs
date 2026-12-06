@@ -106,6 +106,11 @@ public sealed class JournalTests : IDisposable
              "--after-cursor=s=1;i=2", "--unit=nginx.service", "--unit=ssh", "--identifier=kernel", "_TRANSPORT=kernel", "+", "PRIORITY=3"],
             JournalInput.Arguments(options, "s=1;i=2"));
         Assert.Contains("--since=@1733475600", JournalInput.Arguments(new InputOptions(), "@1733475600"));
+
+        // A start marker (the whole journal's newest entry, maybe not selected): from it, not after it.
+        var fromMarker = JournalInput.Arguments(options, "marker:s=1;i=2");
+        Assert.Contains("--cursor=s=1;i=2", fromMarker);
+        Assert.DoesNotContain(fromMarker, a => a.StartsWith("--after-cursor", StringComparison.Ordinal));
         var all = JournalInput.Arguments(new InputOptions(), null);
         Assert.Contains("--no-tail", all);
         Assert.DoesNotContain(all, a => a.StartsWith("--after-cursor", StringComparison.Ordinal) || a.StartsWith("--since", StringComparison.Ordinal));
@@ -131,7 +136,7 @@ public sealed class JournalTests : IDisposable
 
         // An end start first takes the newest entry's cursor, then follows after it.
         Assert.Equal(JournalInput.NewestArguments(new InputOptions()), journal.Calls[0]);
-        Assert.Contains("--after-cursor=s=8f2b;i=1a00", journal.Calls[1]);
+        Assert.Contains("--cursor=s=8f2b;i=1a00", journal.Calls[1]);
         Assert.Contains("--after-cursor=s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", journal.Calls[2]);
         Assert.Equal(
             ["connect() failed (111: Connection refused) while connecting to upstream", "eth0: link up\0\uFFFD", "Accepted publickey for deploy", "no priority, no unit"],
@@ -165,8 +170,8 @@ public sealed class JournalTests : IDisposable
         }
 
         Assert.Single(journal.Calls, c => c.Contains("--lines=1"));
-        Assert.All(journal.Calls.Skip(1), c => Assert.Contains("--after-cursor=s=8f2b;i=1a00", c));
-        Assert.Equal("s=8f2b;i=1a00", File.ReadAllText(CursorFile));
+        Assert.All(journal.Calls.Skip(1), c => Assert.Contains("--cursor=s=8f2b;i=1a00", c));
+        Assert.Equal("marker:s=8f2b;i=1a00", File.ReadAllText(CursorFile));
 
         // An agent restart too, without asking for the newest entry again.
         var restarted = new FakeJournal([]);
@@ -177,7 +182,46 @@ public sealed class JournalTests : IDisposable
         await stopAgain.CancelAsync();
         await Stopped(second);
         Assert.DoesNotContain(restarted.Calls, c => c.Contains("--lines=1"));
-        Assert.Contains("--after-cursor=s=8f2b;i=1a00", restarted.Calls[0]);
+        Assert.Contains("--cursor=s=8f2b;i=1a00", restarted.Calls[0]);
+    }
+
+    [Fact]
+    public async Task Following_from_the_start_marker_drops_the_marker_entry_only()
+    {
+        // The filters select the marker entry: journalctl --cursor prints it first; it was before the start.
+        const string marker = """{"__CURSOR":"s=8f2b;i=1a00","MESSAGE":"before"}""";
+        var journal = new FakeJournal([marker, .. Fixture]);
+        var (cursor, received) = await Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions(), "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct);
+        Assert.True(received);
+        Assert.Contains("--cursor=s=8f2b;i=1a00", journal.Calls[0]);
+        Assert.DoesNotContain("before", _sink.Messages);
+        Assert.Equal(4, _sink.Messages.Count);
+        Assert.Equal("s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", cursor);
+
+        // A cursor saved from the output is followed after, and the next restart no longer drops anything.
+        Assert.Contains("--after-cursor=s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", JournalInput.Arguments(new InputOptions(), File.ReadAllText(CursorFile)));
+    }
+
+    [Fact]
+    public async Task Following_from_a_start_marker_the_filters_dont_select_drops_nothing()
+    {
+        // The first entry printed is after the marker (the filters skip it): it, and all after it, are read.
+        var journal = new FakeJournal(Fixture);
+        var (cursor, _) = await Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions { Units = ["nginx.service"] }, "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct);
+        Assert.Equal(
+            ["connect() failed (111: Connection refused) while connecting to upstream", "eth0: link up\0�", "Accepted publickey for deploy", "no priority, no unit"],
+            _sink.Messages);
+        Assert.Equal("s=8f2b;i=1a04;b=5c1d;m=2f1d;t=62a7f;x=14", cursor);
+    }
+
+    [Fact]
+    public async Task A_start_marker_read_alone_stays_the_position()
+    {
+        var journal = new FakeJournal(["""{"__CURSOR":"s=8f2b;i=1a00","MESSAGE":"before"}"""]);
+        var (cursor, _) = await Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions(), "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct);
+        Assert.Empty(_sink.Events);
+        Assert.Equal("marker:s=8f2b;i=1a00", cursor);
+        Assert.False(File.Exists(CursorFile));
     }
 
     [Fact]

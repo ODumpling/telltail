@@ -22,7 +22,10 @@ namespace TellTail.Agent.Inputs;
 /// Every <c>PollInterval</c> the globs are matched again: a path whose size and write time are as when it was last opened
 /// is the same file, so it isn't opened again (and a file closed for being idle stays closed until it changes); a changed
 /// path is opened to learn its identity. Between those scans, file system change notifications read on in the files
-/// already open. Each read hands the events to the buffer and only then saves the checkpoints (<c>files.json</c>,
+/// already open, and open the matching paths they name that aren't (a new file, or one closed for being idle). Before
+/// reading new bytes, a file's start is checked against its checkpoint's hash (and again before the hash is extended to
+/// cover more), so a file truncated and written again past where it was read is read again from its start. Each read
+/// hands the events to the buffer and only then saves the checkpoints (<c>files.json</c>,
 /// replaced atomically, and only when one moved): events can be sent twice after a crash, never lost (at-least-once). An
 /// event still waiting for more lines, and a last line without its newline, aren't checkpointed: they are read again after
 /// a restart. Files are opened sharing read, write and delete, so writers and rotation are never blocked; files not
@@ -46,6 +49,9 @@ internal sealed partial class FileInput : IDisposable
     private const int MaxBatchEvents = 1_000;
     private const int MaxChunksPerPoll = 8;
 
+    /// <summary>Paths noted from change notifications until the next pass, at most (beyond: found by the next scan).</summary>
+    private const int MaxChangedPaths = 10_000;
+
     /// <summary>How long a change notification waits for more before files are read (a burst of writes is read once).</summary>
     private static readonly TimeSpan WakeDelay = TimeSpan.FromMilliseconds(50);
 
@@ -59,6 +65,7 @@ internal sealed partial class FileInput : IDisposable
     private readonly Dictionary<string, KnownPath> _known = new(StringComparer.Ordinal);
     private readonly HashSet<string> _warned = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _changed = new(0, 1);
+    private readonly HashSet<string> _changedPaths = new(StringComparer.Ordinal);
     private readonly List<FileSystemWatcher> _watchers = [];
     private readonly bool _byIdentity = FileIdentity.Supported;
     private Checkpoints _state = new();
@@ -182,9 +189,22 @@ internal sealed partial class FileInput : IDisposable
     internal async Task<bool> PollAsync(bool scan, CancellationToken cancellationToken)
     {
         var now = _context.Time.GetUtcNow();
+        var changed = TakeChangedPaths();
         if (scan)
         {
             Scan(now);
+        }
+        else
+        {
+            // Matching paths changes were noted for that aren't open: a new file, or one closed for being idle.
+            var found = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var path in changed)
+            {
+                if (!(_known.TryGetValue(path, out var known) && _open.ContainsKey(known.Id)))
+                {
+                    Visit(path, now, found);
+                }
+            }
         }
 
         var output = new List<LogEvent>();
@@ -199,6 +219,12 @@ internal sealed partial class FileInput : IDisposable
                 int read;
                 try
                 {
+                    if (chunk == 0 && !tail.Rewritten && tail.Length > tail.ReadPosition)
+                    {
+                        // New bytes: unless the file was truncated and written again past where it was read (copy-truncate).
+                        tail.Rewritten = !StartsAsCheckpointed(tail.Id, tail.Handle);
+                    }
+
                     read = tail.Rewritten ? -1 : tail.Read(output, now);
                 }
                 catch (IOException ex)
@@ -248,6 +274,9 @@ internal sealed partial class FileInput : IDisposable
             _open.Remove(tail.Id);
             tail.Dispose();
         }
+
+        // Found rewritten while checkpointing (see Commit): read it again at once.
+        more |= _open.Values.Any(t => t.Rewritten);
 
         foreach (var (id, checkpoint) in _state.Files.ToList())
         {
@@ -307,13 +336,25 @@ internal sealed partial class FileInput : IDisposable
                 _dirty = true;
             }
 
+            var wanted = (int)Math.Min(tail.EmittedOffset, FingerprintBytes);
+            if (wanted > checkpoint.FingerprintBytes && !tail.Rewritten && !StartsAsCheckpointed(tail.Id, tail.Handle))
+            {
+                // Truncated and written again since it was checked: what was read may be the new content's middle. The
+                // checkpoint stays as it was (with the old fingerprint), and the file is read again from its start.
+                tail.Rewritten = true;
+            }
+
+            if (tail.Rewritten)
+            {
+                continue;
+            }
+
             if (checkpoint.Offset != tail.EmittedOffset)
             {
                 checkpoint.Offset = tail.EmittedOffset;
                 _dirty = true;
             }
 
-            var wanted = (int)Math.Min(tail.EmittedOffset, FingerprintBytes);
             if (checkpoint.FingerprintBytes != wanted && Fingerprint(tail.Handle, wanted) is var fingerprint && (fingerprint is not null || wanted == 0))
             {
                 (checkpoint.FingerprintBytes, checkpoint.Fingerprint) = (wanted, fingerprint);
@@ -351,88 +392,7 @@ internal sealed partial class FileInput : IDisposable
             }
 
             matched.Add(path);
-            var (exists, length, written) = Stat(path);
-            if (!exists)
-            {
-                continue;
-            }
-
-            if (_known.TryGetValue(path, out var known) && known.Length == length && known.Written == written)
-            {
-                // Unchanged since it was last opened: the same file.
-                if (found.Add(known.Id))
-                {
-                    Found(known.Id, path, now);
-                }
-
-                continue;
-            }
-
-            SafeFileHandle handle;
-            try
-            {
-                handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                Opened++;
-            }
-            catch (FileNotFoundException)
-            {
-                continue;
-            }
-            catch (DirectoryNotFoundException)
-            {
-                continue;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                _known.Remove(path);
-                if (_warned.Add(path))
-                {
-                    LogOpenFailed(_context.Logger, _context.Name, path, ex.Message);
-                }
-
-                continue;
-            }
-
-            var id = _byIdentity ? FileIdentity.Get(handle) : null;
-            id ??= "path:" + path;
-            _known[path] = new KnownPath(id, length, written);
-            if (!found.Add(id))
-            {
-                // A second name of a file already found (a hard link).
-                handle.Dispose();
-                continue;
-            }
-
-            _warned.Remove(path);
-            Found(id, path, now);
-            if (_open.TryGetValue(id, out var tail))
-            {
-                if (id.StartsWith("path:", StringComparison.Ordinal))
-                {
-                    // No identities: always read whatever file is at the path now.
-                    tail.Reopen(handle);
-                }
-                else
-                {
-                    // Changed: grown, or truncated and written again past where it was read (copy-truncate).
-                    tail.Rewritten |= !StartsAsCheckpointed(id, handle);
-                    handle.Dispose();
-                }
-
-                continue;
-            }
-
-            try
-            {
-                var offset = StartOffset(id, handle, path);
-                _open[id] = new FileTail(id, path, handle, offset, _settings) { LastGrowth = now };
-            }
-            catch (IOException ex)
-            {
-                handle.Dispose();
-                _known.Remove(path);
-                LogReadFailed(_context.Logger, ex, _context.Name, path);
-            }
+            Visit(path, now, found);
         }
 
         foreach (var path in _known.Keys.Where(p => !matched.Contains(p)).ToList())
@@ -446,6 +406,96 @@ internal sealed partial class FileInput : IDisposable
             {
                 tail.GoneSince ??= now;
             }
+        }
+    }
+
+    /// <summary>
+    /// A matching path: notes the file there as found in <paramref name="found"/> and opens it when it is new or changed (see
+    /// the remarks).
+    /// </summary>
+    private void Visit(string path, DateTimeOffset now, HashSet<string> found)
+    {
+        var (exists, length, written) = Stat(path);
+        if (!exists)
+        {
+            return;
+        }
+
+        if (_known.TryGetValue(path, out var known) && known.Length == length && known.Written == written)
+        {
+            // Unchanged since it was last opened: the same file.
+            if (found.Add(known.Id))
+            {
+                Found(known.Id, path, now);
+            }
+
+            return;
+        }
+
+        SafeFileHandle handle;
+        try
+        {
+            handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Opened++;
+        }
+        catch (FileNotFoundException)
+        {
+            return;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _known.Remove(path);
+            if (_warned.Add(path))
+            {
+                LogOpenFailed(_context.Logger, _context.Name, path, ex.Message);
+            }
+
+            return;
+        }
+
+        var id = _byIdentity ? FileIdentity.Get(handle) : null;
+        id ??= "path:" + path;
+        _known[path] = new KnownPath(id, length, written);
+        if (!found.Add(id))
+        {
+            // A second name of a file already found (a hard link).
+            handle.Dispose();
+            return;
+        }
+
+        _warned.Remove(path);
+        Found(id, path, now);
+        if (_open.TryGetValue(id, out var tail))
+        {
+            if (id.StartsWith("path:", StringComparison.Ordinal))
+            {
+                // No identities: always read whatever file is at the path now.
+                tail.Reopen(handle);
+            }
+            else
+            {
+                // Changed: grown, or truncated and written again past where it was read (copy-truncate).
+                tail.Rewritten |= !StartsAsCheckpointed(id, handle);
+                handle.Dispose();
+            }
+
+            return;
+        }
+
+        try
+        {
+            var offset = StartOffset(id, handle, path);
+            _open[id] = new FileTail(id, path, handle, offset, _settings) { LastGrowth = now };
+        }
+        catch (IOException ex)
+        {
+            handle.Dispose();
+            _known.Remove(path);
+            LogReadFailed(_context.Logger, ex, _context.Name, path);
         }
     }
 
@@ -548,9 +598,9 @@ internal sealed partial class FileInput : IDisposable
                     IncludeSubdirectories = glob.Depth > 0,
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 };
-                watcher.Changed += (_, _) => Wake();
-                watcher.Created += (_, _) => Wake();
-                watcher.Renamed += (_, _) => Wake();
+                watcher.Changed += (_, e) => Changed(e.FullPath);
+                watcher.Created += (_, e) => Changed(e.FullPath);
+                watcher.Renamed += (_, e) => Changed(e.FullPath);
                 watcher.EnableRaisingEvents = true;
                 _watchers.Add(watcher);
             }
@@ -558,6 +608,33 @@ internal sealed partial class FileInput : IDisposable
             {
                 // Polling alone still finds every change (e.g. past the inotify watch limit).
             }
+        }
+    }
+
+    /// <summary>A change notification for <paramref name="path"/>: noted when it matches (for the next pass), and a pass woken.</summary>
+    internal void Changed(string path)
+    {
+        if (_globs.Any(g => g.IsMatch(path)) && !_exclude.Any(exclude => exclude(path)))
+        {
+            lock (_changedPaths)
+            {
+                if (_changedPaths.Count < MaxChangedPaths)
+                {
+                    _changedPaths.Add(path);
+                }
+            }
+        }
+
+        Wake();
+    }
+
+    private List<string> TakeChangedPaths()
+    {
+        lock (_changedPaths)
+        {
+            var paths = _changedPaths.Order(StringComparer.Ordinal).ToList();
+            _changedPaths.Clear();
+            return paths;
         }
     }
 
