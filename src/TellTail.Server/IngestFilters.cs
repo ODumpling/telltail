@@ -34,8 +34,8 @@ public sealed partial class IngestFilters(
     private static readonly TimeSpan InexactRefreshInterval = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// The longest ingest waits for the store's case mapping, and only once per read: until it arrives, filters that change
-    /// case use the embedded store's mapping (as close as it gets) and are compiled again.
+    /// The longest ingest waits for the store's case mapping, and only the first time it's needed: until it arrives, filters
+    /// that change case use the embedded store's mapping (as close as it gets) and are compiled again.
     /// </summary>
     private static readonly TimeSpan CaseMappingWait = TimeSpan.FromSeconds(2);
 
@@ -47,7 +47,7 @@ public sealed partial class IngestFilters(
     private readonly ConcurrentDictionary<string, byte> _warned = new(StringComparer.Ordinal);
     private volatile Compiled? _global;
     private int _generation;
-    private Task<CaseMapping>? _waitedFor;
+    private int _waited;
 
     /// <summary>
     /// A list's filters, compiled at <paramref name="At"/>; <paramref name="Exact"/> is false when one changes case and the
@@ -293,8 +293,9 @@ public sealed partial class IngestFilters(
             var read = store.CaseMappingAsync(CancellationToken.None);
             if (!read.IsCompleted)
             {
-                // Ingest waits for a read once, briefly; later compiles while it's still running don't wait.
-                if (ReferenceEquals(Interlocked.Exchange(ref _waitedFor, read), read))
+                // Ingest waits once per process, briefly: later compiles don't wait, even when the store reads again (a
+                // hanging server), and use the embedded store's mapping until the read completes.
+                if (Interlocked.Exchange(ref _waited, 1) != 0)
                 {
                     return (null, false);
                 }
@@ -320,7 +321,8 @@ public sealed partial class IngestFilters(
 
     private void Warn(string what, Action log)
     {
-        if (_warned.Count < MaxWarned && _warned.TryAdd(what, 0))
+        // ContainsKey first (lock-free; Count takes every lock): a filter failing on every event takes no locks once logged.
+        if (!_warned.ContainsKey(what) && _warned.Count < MaxWarned && _warned.TryAdd(what, 0))
         {
             log();
         }

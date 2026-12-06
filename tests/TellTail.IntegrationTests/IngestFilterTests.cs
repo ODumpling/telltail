@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Headers;
@@ -7,10 +8,12 @@ using System.Net.Sockets;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Events;
 using TellTail.Core.Filters;
 using TellTail.Data;
 using TellTail.Data.Users;
 using TellTail.Server;
+using TellTail.Storage.Embedded;
 
 namespace TellTail.IntegrationTests;
 
@@ -235,6 +238,61 @@ public sealed class IngestFilterTests
     }
 
     [Fact]
+    public async Task Filters_that_change_case_wait_for_the_stores_mapping_once_then_use_it_when_it_arrives()
+    {
+        // A store whose case mapping isn't read yet (a slow ClickHouse): it then arrives without any non-ASCII mappings,
+        // so "CAFÉ" stays "cafÉ" where the embedded store's mapping makes it "café".
+        var clock = new OffsetTime();
+        var read = new TaskCompletionSource<CaseMapping>(TaskCreationOptions.RunContinuationsAsynchronously);
+        PendingCaseMapping? store = null;
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services => services
+            .AddSingleton<TimeProvider>(clock)
+            .AddSingleton<IEventQuery>(sp => store = new PendingCaseMapping(sp.GetRequiredService<DuckDbEventStore>(), read.Task)));
+        var admin = factory.CreateAuthenticatedClient();
+        var filters = new[] { new { filter = "@Message ci_contains 'é'", mode = "drop" } };
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters }, Ct)).StatusCode);
+
+        var ingest = factory.CreateClient();
+        async Task<(List<string?> Kept, TimeSpan Took)> SendAsync()
+        {
+            var run = Run();
+            var json = $$"""[{"message":"CAFÉ","Run":"{{run}}"},{"message":"Café","Run":"{{run}}"},{"message":"tea","Run":"{{run}}"}]""";
+            var started = Stopwatch.GetTimestamp();
+            var response = await ingest.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
+            var took = Stopwatch.GetElapsedTime(started);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return ([.. (await EventsOfRun(factory, run)).Select(e => e.Message).Order(StringComparer.Ordinal)], took);
+        }
+
+        // The first compile waits (2 s at most), then uses the embedded store's mapping.
+        var (kept, took) = await SendAsync();
+        Assert.Equal(["tea"], kept);
+        Assert.InRange(took, TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(15));
+        var reads = store!.Reads;
+        Assert.True(reads > 0);
+
+        // Compiled again after a second, while the read is still pending: without waiting.
+        clock.Offset = TimeSpan.FromSeconds(1);
+        (kept, took) = await SendAsync();
+        Assert.Equal(["tea"], kept);
+        Assert.True(took < TimeSpan.FromSeconds(1.5), $"took {took}");
+        Assert.True(store.Reads > reads);
+
+        // The read completes: the next compile (a second later) uses the store's mapping.
+        read.SetResult(CaseMapping.FromCodePoints([], []));
+        clock.Offset = TimeSpan.FromSeconds(2);
+        (kept, _) = await SendAsync();
+        Assert.Equal(["CAFÉ", "tea"], kept);
+
+        // Exact now: cached for the refresh interval, not compiled again a second later.
+        reads = store.Reads;
+        clock.Offset = TimeSpan.FromSeconds(3);
+        (kept, _) = await SendAsync();
+        Assert.Equal(["CAFÉ", "tea"], kept);
+        Assert.Equal(reads, store.Reads);
+    }
+
+    [Fact]
     public async Task Another_nodes_change_to_the_global_filters_applies_after_the_refresh_interval()
     {
         var clock = new OffsetTime();
@@ -413,5 +471,31 @@ public sealed class IngestFilterTests
         public TimeSpan Offset { get; set; }
 
         public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
+    }
+
+    /// <summary>The embedded store, with its case mapping read by <paramref name="caseMapping"/> (counted in <see cref="Reads"/>).</summary>
+    private sealed class PendingCaseMapping(IEventQuery store, Task<CaseMapping> caseMapping) : IEventQuery
+    {
+        private int _reads;
+
+        public int Reads => Volatile.Read(ref _reads);
+
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            store.SearchAsync(search, cancellationToken);
+
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+            store.AggregateAsync(aggregation, cancellationToken);
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            store.ListPropertiesAsync(sampleSize, cancellationToken);
+
+        public Task<CaseMapping> CaseMappingAsync(CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _reads);
+            return Read();
+
+            // A new task for each read, as a store that reads again after a failure returns.
+            async Task<CaseMapping> Read() => await caseMapping;
+        }
     }
 }
