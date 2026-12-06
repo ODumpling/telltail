@@ -109,7 +109,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `Query:Timeout` | `00:00:30` | Longest a search, aggregate, trace or autocomplete query (or a whole event export) may run before it is stopped (`503`, `code: query_timeout`; an export already downloading is cut off instead). Zero or less: no limit. On ClickHouse a stopped query is also killed on the server, as is one the connection string's own `Timeout` cuts off first |
+| `Query:Timeout` | `00:00:30` | Longest a search, aggregate, trace or autocomplete query (or a whole event export) may run before it is stopped (`503`, `code: query_timeout`; an export already downloading is cut off instead). Zero or less: no limit. On ClickHouse a stopped query is also killed on the server, as is one the connection string's own `Timeout` cuts off first, and its response stops being read (and its connection closed) even if the response has stalled |
 | `Query:AlertTimeout` | `00:00:10` | Longest an alert rule's query may run; a timeout is recorded as a rule error. Zero or less: no limit |
 | `Query:MaxRange` | — | Widest `from`/`to` range a search, aggregate or trace list may cover (`400`, `range_too_large`). When set, requests must give `from` (no `from` is all time, so it is refused). Unset: any range |
 | `Query:MaxRows` | `10000` | Most rows one query returns; lowers the built-in caps (1000 events per page, 10000 aggregate rows, 1000 traces, 10000 spans per trace). Also the most events one export (`GET /api/events/export`) holds |

@@ -70,8 +70,8 @@ public sealed partial class ClickHouseEventStore
         using var timeout = new CancellationTokenSource(CaseMappingTimeout);
         // Kept apart from the source, which is disposed once this method returns while a read left behind may still run.
         var token = timeout.Token;
-        // Its own task: the driver may block (reading a body that has stalled) before handing back a task, and the
-        // deadline below must already be waiting by then.
+        // Its own task: the driver blocks while it reads the body (until the deadline, if the body stalls) before
+        // handing back a task, and the deadline below must already be waiting by then.
         var read = Task.Run(() => ReadAsync(CaseMappingSql, null, async reader =>
         {
             if (!await reader.ReadAsync(token))
@@ -110,8 +110,8 @@ public sealed partial class ClickHouseEventStore
 
         try
         {
-            // The deadline bounds the wait, even where the driver doesn't watch the token while it reads the body; the
-            // query is killed on the server, and a read left behind ends when its connection does.
+            // The deadline bounds the wait and ends the read: the query is killed on the server, and a body that has
+            // stalled is read with the token (ClickHouseHttp), so the read fails and its connection closes.
             var (lower, upper) = await read.WaitAsync(token);
             return CaseMapping.FromCodePoints(lower, upper);
         }
