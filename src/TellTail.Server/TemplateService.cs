@@ -204,7 +204,9 @@ public sealed partial class TemplateService(
     {
         var urlIsSecret = UrlIsSecret(channel.Kind, channel.Url);
         var secrets = new List<string>();
-        if (urlIsSecret)
+
+        // A channel still waiting for its URL (imported without it) lists it too, so its template imports as it does.
+        if (urlIsSecret || NotificationChannelService.MissingSecret(channel) == TemplateFormat.SecretUrl)
         {
             secrets.Add(TemplateFormat.SecretUrl);
         }
@@ -256,7 +258,8 @@ public sealed partial class TemplateService(
     /// <c>..</c> and what it undoes) and percent-decoded, holds a piece that looks like a key (<see cref="LooksLikeKey"/>):
     /// the path is cut at every character other than letters, digits, <c>-</c> and <c>_</c>, so a key between dots (a
     /// JWT), after a <c>:</c>, <c>~</c>, <c>+</c> or <c>;key=</c> counts as one. Each <c>/</c>-separated segment is
-    /// also checked whole, as written and percent-decoded (<see cref="SegmentLooksLikeKey"/>), so cutting doesn't hide a
+    /// also checked whole, as written (without its <c>%XX</c> escapes, so the hex digits of escaped spaces or accents
+    /// don't count) and percent-decoded (<see cref="SegmentLooksLikeKey"/>), so cutting doesn't hide a
     /// standard base64 key (with <c>+</c> and <c>=</c>) or one with percent escapes in it.
     /// </summary>
     public static bool PathHoldsKey(string url)
@@ -271,7 +274,7 @@ public sealed partial class TemplateService(
 
         // UnescapeDataString leaves a malformed escape as written, never throws.
         return NotKeyChars().Split(Uri.UnescapeDataString(path)).Any(LooksLikeKey)
-            || path.Split('/', '\\').Any(s => SegmentLooksLikeKey(s) || SegmentLooksLikeKey(Uri.UnescapeDataString(s)));
+            || path.Split('/', '\\').Any(s => SegmentLooksLikeKey(PercentEscape().Replace(s, "")) || SegmentLooksLikeKey(Uri.UnescapeDataString(s)));
     }
 
     /// <summary>
@@ -295,6 +298,9 @@ public sealed partial class TemplateService(
 
     [GeneratedRegex("[^A-Za-z0-9_-]+")]
     private static partial Regex NotKeyChars();
+
+    [GeneratedRegex("%[0-9A-Fa-f]{2}")]
+    private static partial Regex PercentEscape();
 
     public static AlertRuleTemplate ToTemplate(AlertRule rule) => new(
         rule.Title,
@@ -635,6 +641,13 @@ public sealed partial class TemplateService(
             {
                 errors["secrets"] = ["The template sets url and lists it as a secret: leave one out (a secret URL is never in a template)."];
             }
+            else if (kind == ChannelKind.Jira && string.IsNullOrWhiteSpace(template.Url)
+                && template.Secrets?.Contains(TemplateFormat.SecretUrl) != true && !errors.ContainsKey("secrets"))
+            {
+                // Jira needs its site: only a template listing it as a secret may leave it out (kept on update, needed
+                // on create), so one that just forgets it never clears a working channel's site and token.
+                errors["url"] = ["Enter your Jira site's address, such as https://example.atlassian.net, or list \"url\" in secrets."];
+            }
 
             if (errors.Count > 0)
             {
@@ -694,7 +707,9 @@ public sealed partial class TemplateService(
                         if (NotificationChannelService.MissingSecret(saved) is { } missing)
                         {
                             warnings.Add(missing == TemplateFormat.SecretUrl
-                                ? "Needs its URL (a secret, never in templates): enter it under Alerts → Channels; until then it doesn't deliver."
+                                ? NotificationChannelService.UsesToken(saved.Kind) && string.IsNullOrEmpty(saved.Token)
+                                    ? "Needs its URL and token (secrets, never in templates): enter them under Alerts → Channels; until then it doesn't deliver."
+                                    : "Needs its URL (a secret, never in templates): enter it under Alerts → Channels; until then it doesn't deliver."
                                 : before?.Token is not null
                                     ? "Needs its token again (it now sends somewhere else): enter it under Alerts → Channels; until then it doesn't deliver."
                                     : "Needs its token (never in templates): enter it under Alerts → Channels; until then it doesn't deliver.");
@@ -702,8 +717,9 @@ public sealed partial class TemplateService(
 
                         // No URL means the service's public address: the template's own address was left out as a
                         // secret, so once a token is entered alerts would go there instead (not persisted as a flag: the
-                        // Editor entering the token sees the URL field next to it).
-                        if (saved.Url is null && template.Secrets?.Contains(TemplateFormat.SecretUrl) == true
+                        // Editor entering the token sees the URL field next to it). Said when the channel is created or
+                        // loses its URL, not on every apply that leaves it without one.
+                        if (saved.Url is null && (before is null || before.Url is not null) && template.Secrets?.Contains(TemplateFormat.SecretUrl) == true
                             && saved.Kind is ChannelKind.PagerDuty or ChannelKind.Opsgenie or ChannelKind.GitHub)
                         {
                             var serviceName = saved.Kind switch

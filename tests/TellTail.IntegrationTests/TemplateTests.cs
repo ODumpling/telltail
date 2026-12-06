@@ -454,6 +454,8 @@ public sealed class TemplateTests : IAsyncDisposable
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%", false)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%zz%E9%C3%28%%%25", false)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%E9%C3%28Ab12Cd34Ef56Gh78Ij90%", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/secure%20area%20for%20ops", false)]
+    [InlineData(ChannelKind.Jira, "https://jira.example.test/caf%C3%A9-notifications", false)]
     public void Which_channel_urls_are_secrets(ChannelKind kind, string url, bool secret) =>
         Assert.Equal(secret, TemplateService.UrlIsSecret(kind, url));
 
@@ -492,6 +494,69 @@ public sealed class TemplateTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_jira_template_without_its_site_nor_listing_it_is_refused_and_leaves_the_channel_as_it_is()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        const string site = "https://jira.example.test";
+        await ChannelAsync(client, new { name = "Tickets", kind = "jira", url = site, project = "OPS", token = PagerToken });
+
+        var response = await client.PostAsync(
+            "/api/templates/import",
+            Content("""
+                {"kind":"Bundle","version":1,"channels":[
+                  {"name":"Tickets","kind":"jira","project":"OPS"},
+                  {"name":"New tickets","kind":"jira","project":"OPS"}
+                ]}
+                """),
+            Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+        Assert.Equal(2, result.Summary.Invalid);
+        foreach (var (name, action) in new[] { ("Tickets", "update"), ("New tickets", "create") })
+        {
+            var item = Item(result, "channel", name);
+            Assert.Equal(action, item.Action);
+            var error = Assert.Single(item.Errors);
+            Assert.Equal("url", error.Key);
+            Assert.Contains("Enter your Jira site's address", Assert.Single(error.Value), StringComparison.Ordinal);
+            Assert.Contains("list \"url\" in secrets", error.Value[0], StringComparison.Ordinal);
+        }
+
+        // The working channel keeps its site and token, and nothing was created.
+        var channel = (await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!.Single();
+        Assert.Equal(site, channel.Url);
+        Assert.True(channel.HasToken);
+        Assert.Null(channel.NeedsSecret);
+    }
+
+    [Fact]
+    public async Task A_jira_channel_still_needing_its_site_exports_and_imports_still_needing_it()
+    {
+        var source = Server().CreateAuthenticatedClient();
+        await ChannelAsync(source, new { name = "Tickets", kind = "jira", url = "https://jira.example.test/team-2026-alerts-project-x", project = "OPS", token = PagerToken });
+        var middle = Server().CreateAuthenticatedClient();
+        Assert.True((await ImportAsync(middle, await source.GetStringAsync("/api/templates/export?kinds=channels", Ct))).Applied);
+
+        // Imported without its site and token, it lists the site as a secret it still needs.
+        var exported = await middle.GetStringAsync("/api/templates/export?kinds=channels", Ct);
+        var template = JsonNode.Parse(exported)!["channels"]!.AsArray().Single()!;
+        Assert.Null(template["url"]);
+        Assert.Equal(["url"], Names(template["secrets"]));
+
+        var target = Server().CreateAuthenticatedClient();
+        var result = await ImportAsync(target, exported);
+        Assert.True(result.Applied);
+        Assert.Equal("create", Item(result, "channel", "Tickets").Action);
+        Assert.Contains("Needs its URL and token", Assert.Single(Item(result, "channel", "Tickets").Warnings), StringComparison.Ordinal);
+        var channel = (await target.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!.Single();
+        Assert.Null(channel.Url);
+        Assert.Equal("url", channel.NeedsSecret);
+        Assert.False(channel.HasToken);
+        Assert.Equal(new TemplateSummary(0, 0, 1, 0, 0), (await ImportAsync(target, exported)).Summary);
+    }
+
+    [Fact]
     public async Task A_token_kind_created_without_its_secret_url_warns_it_would_send_to_the_default_address()
     {
         var client = Server().CreateAuthenticatedClient();
@@ -513,6 +578,16 @@ public sealed class TemplateTests : IAsyncDisposable
 
         var channels = (await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!;
         Assert.All(channels, c => Assert.Equal("token", c.NeedsSecret));
+
+        // Applied again, nothing changes and the default address isn't warned about again (the token still is).
+        var again = await ImportAsync(client, """
+            {"kind":"Bundle","version":1,"channels":[
+              {"name":"Issues","kind":"github","project":"acme/app","secrets":["url","token"]},
+              {"name":"Pager","kind":"pagerduty","secrets":["url","token"]}
+            ]}
+            """);
+        Assert.Equal(new TemplateSummary(0, 0, 2, 0, 0), again.Summary);
+        Assert.All(again.Items, i => Assert.Contains("Needs its token", Assert.Single(i.Warnings), StringComparison.Ordinal));
     }
 
     [Fact]
