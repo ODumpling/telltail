@@ -1005,6 +1005,74 @@ public sealed class AlertGroupTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_resolve_still_due_for_a_muted_group_left_out_by_the_cap_is_recorded_as_muted_when_the_group_is_dropped()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(d.Path == "/down" && d.Json.GetProperty("status").GetString() == "resolved" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [down]));
+
+        // a fires at 12:00 and resolves at 12:01 (missing) while Down fails its resolve.
+        await Errors("a", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+        Assert.Equal("ok", (await Groups(id))["@Service = a"].GetProperty("status").GetString());
+
+        // Muted, then a day after the resolve became due the results are capped with every group returned past the
+        // threshold: a isn't evaluated, and its resolve is given up as muted as it is dropped.
+        var a = (await Groups(id))["@Service = a"].GetProperty("id").GetString();
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}/groups/{a}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+        var expired = T0.AddMinutes(1).AddDays(1);
+        foreach (var service in new[] { "b", "c", "d", "e" })
+        {
+            await Errors(service, 3, expired.AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, expired, Ct);
+        Assert.DoesNotContain("@Service = a", (await Groups(id)).Keys);
+        var details = await Details(id, "@Service = a");
+        Assert.Equal(
+            ("resolved", "muted", $"{AlertEvaluator.MutedResolveDetail} Down."),
+            Assert.Single(details, d => d.Detail?.StartsWith(AlertEvaluator.MutedResolveDetail, StringComparison.Ordinal) == true));
+        Assert.DoesNotContain(details, d => d.Detail?.StartsWith(AlertEvaluator.GivenUpResolveDetail, StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task A_resolve_still_due_for_a_group_dropped_to_make_room_is_given_up_and_recorded()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(d.Path == "/down" && d.Json.GetProperty("status").GetString() == "resolved" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [down]));
+
+        // a fires at 12:00 and resolves at 12:01 (missing) while Down fails its resolve: kept, its resolve still due.
+        await Errors("a", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+
+        // Capped twice by services further past the threshold (MaxGroupsPerRule is 3, so a rule keeps 6): b, c and d
+        // fire and then stay firing, left out by the cap; with a that makes 4, so f, g and h need one more place, and a,
+        // the only OK group missing, is dropped to make room, its resolve given up and recorded so.
+        foreach (var service in new[] { "b", "c", "d", "e" })
+        {
+            await Errors(service, service == "e" ? 1 : 4, T0.AddMinutes(2).AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        Assert.Equal("ok", (await Groups(id))["@Service = a"].GetProperty("status").GetString());
+        foreach (var service in new[] { "f", "g", "h", "i" })
+        {
+            await Errors(service, service == "i" ? 1 : 5, T0.AddMinutes(3).AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, T0.AddMinutes(3), Ct);
+        Assert.Equal(
+            ["b", "c", "d", "f", "g", "h"],
+            (await Groups(id)).Keys.Select(k => k["@Service = ".Length..]).Order(StringComparer.Ordinal));
+        Assert.Equal(
+            ("resolved", "failed", $"{AlertEvaluator.DroppedResolveDetail} Down."),
+            Assert.Single(await Details(id, "@Service = a"), d => d.Detail?.StartsWith(AlertEvaluator.DroppedResolveDetail, StringComparison.Ordinal) == true));
+    }
+
+    [Fact]
     public async Task A_resolve_that_fails_once_after_a_firing_of_over_a_day_without_reminders_is_sent_again()
     {
         var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");

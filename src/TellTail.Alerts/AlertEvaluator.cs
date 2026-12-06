@@ -44,7 +44,8 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// are resolved and dropped.</item>
 /// </list>
 /// A rule keeps at most <see cref="AlertOptions.GroupStoreLimit"/> groups: to make room for new ones, missing OK groups
-/// are dropped (first those with nothing to keep, then the longest missing); a new group that still finds no room isn't
+/// are dropped (first those with nothing to keep, then the longest missing; a resolve still due is given up, recorded
+/// with <see cref="DroppedResolveDetail"/>); a new group that still finds no room isn't
 /// tracked or notified, and the rule is marked capped. Once a channel fails for one series (anything but
 /// <see cref="DeliveryResult.Rejected"/>, a refusal of that one notification), the rest of the evaluation sends it no
 /// firings or reminders (they are tried again on the next evaluation, as after a failure) and resolves with a single
@@ -81,9 +82,15 @@ public sealed partial class AlertEvaluator(
     /// The start of the detail of the history entry of a group whose resolve, still due to some channels, is given up
     /// because at least <see cref="GroupExpiry"/> has passed since it became due to them (when the group resolved),
     /// however long the group fired before; that span and the channels' names follow
-    /// (<c>Given up after 1d: the resolve still due is not sent to Pager.</c>).
+    /// (<c>Given up after at least 1d: the resolve still due is not sent to Pager.</c>).
     /// </summary>
-    public const string GivenUpResolveDetail = "Given up after";
+    public const string GivenUpResolveDetail = "Given up after at least";
+
+    /// <summary>
+    /// The start of the detail of the history entry of a missing OK group dropped to make room for new ones
+    /// (<see cref="AlertOptions.GroupStoreLimit"/>) while its resolve is still due to some channels; their names follow.
+    /// </summary>
+    public const string DroppedResolveDetail = "Dropped to make room: the resolve still due is not sent to";
 
     /// <summary>The detail of the history entry of a muted firing group dropped for being missing for <see cref="GroupExpiry"/>.</summary>
     public const string ExpiredDetail = "Removed: muted and missing from the results for too long; no resolve is sent.";
@@ -372,7 +379,7 @@ public sealed partial class AlertEvaluator(
                 if (sameKeys && expired && Owed(rule, group).ToList<IChannelDelivery>() is { Count: > 0 } owed)
                 {
                     // Not stepped above (left out by the cap), so its resolve still due wasn't given up there: it is now.
-                    entries.Add(GiveUp(rule, group, owed, now, group.LastValue, rule.Muted || group.Muted, expiry));
+                    entries.Add(GiveUp(rule, group, owed, now, group.LastValue, rule.Muted || group.Muted, GivenUp(expiry)));
                 }
 
                 rule.Groups.Remove(group);
@@ -399,6 +406,12 @@ public sealed partial class AlertEvaluator(
                     .OrderBy(g => g.Muted || WithinSuppression(rule, g, now) || Unresolved(rule, g)).ThenBy(g => g.LastSeenAt).ThenBy(g => g.Id, StringComparer.Ordinal)
                     .Take(needed).ToList())
                 {
+                    if (Owed(rule, group).ToList<IChannelDelivery>() is { Count: > 0 } owed)
+                    {
+                        // Its resolve still due goes with it: given up, and recorded so.
+                        entries.Add(GiveUp(rule, group, owed, now, group.LastValue, rule.Muted || group.Muted, DroppedResolveDetail));
+                    }
+
                     rule.Groups.Remove(group);
                 }
             }
@@ -510,10 +523,15 @@ public sealed partial class AlertEvaluator(
     private static DateTimeOffset MissingSince(AlertRule rule, AlertGroupState group) =>
         Owed(rule, group).Min(c => c.ResolveDueSince) is { } due && due > group.LastSeenAt ? due : group.LastSeenAt;
 
-    // Gives up a group's resolve still due to the channels of deliveries (muted, or due for the group expiry): no longer
-    // due, and the history entry that says so.
+    // The start of the detail of a resolve given up for the group expiry (GivenUpResolveDetail and the expiry).
+    private static string GivenUp(TimeSpan expiry) =>
+        $"{GivenUpResolveDetail} {AlertDuration.Format(expiry)}: the resolve still due is not sent to";
+
+    // Gives up a group's resolve still due to the channels of deliveries (muted, due for the group expiry, or the group
+    // dropped to make room): no longer due, and the history entry that says so (muted, else failed with failedDetail
+    // and the channels' names).
     private static AlertHistoryEntry GiveUp(
-        AlertRule rule, AlertGroupState group, List<IChannelDelivery> deliveries, DateTimeOffset now, double? value, bool muted, TimeSpan expiry)
+        AlertRule rule, AlertGroupState group, List<IChannelDelivery> deliveries, DateTimeOffset now, double? value, bool muted, string failedDetail)
     {
         foreach (var delivery in deliveries)
         {
@@ -529,7 +547,7 @@ public sealed partial class AlertEvaluator(
             ? Entry(rule, group, now, AlertHistoryKind.Resolved, value, AlertDelivery.Muted, $"{MutedResolveDetail} {Names(rule, deliveries)}.")
             : Entry(
                 rule, group, now, AlertHistoryKind.Resolved, value, AlertDelivery.Failed,
-                $"{GivenUpResolveDetail} {AlertDuration.Format(expiry)}: the resolve still due is not sent to {Names(rule, deliveries)}.");
+                $"{failedDetail} {Names(rule, deliveries)}.");
     }
 
     /// <summary>
@@ -675,17 +693,21 @@ public sealed partial class AlertEvaluator(
             }
 
             var givenUp = muted ? unresolved : [.. unresolved.Where(l => l is AlertGroupChannel { ResolveDueSince: { } since } && now - since >= expiry)];
-            if (givenUp.Count > 0)
-            {
-                entries.Add(GiveUp(rule, series.Group, givenUp, now, value, muted, expiry));
-            }
-
             var due = unresolved.Except(givenUp).ToList();
+            var at = entries.Count;
+            var givenUpEntry = givenUp.Count > 0 ? GiveUp(rule, series.Group, givenUp, now, value, muted, GivenUp(expiry)) : null;
             if (due.Count > 0)
             {
                 delivered |= await NotifyAsync(
                     rule, series, due, AlertNotificationKind.Resolved, now, value, reminder: false, entries, cancellationToken,
                     due.OfType<AlertGroupChannel>().Min(c => c.FiringSince), resent: true, shown: Shown(due));
+            }
+
+            // Recorded (ahead of the resend's entry) only once the resend is done: one a stop cuts short throws, and
+            // StepGroupAsync puts the group back as it was, so the give-up is made, and recorded, on the next evaluation.
+            if (givenUpEntry is not null)
+            {
+                entries.Insert(at, givenUpEntry);
             }
         }
 
