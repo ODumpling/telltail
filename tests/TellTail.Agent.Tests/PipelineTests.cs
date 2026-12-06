@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using TellTail.Agent.Inputs;
+using TellTail.Shipping;
 
 namespace TellTail.Agent.Tests;
 

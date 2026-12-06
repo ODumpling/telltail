@@ -37,6 +37,8 @@
     <ProjectReference Include="..\..\src\TellTail.Server\TellTail.Server.csproj" />
     <!-- Aliased: its Program would clash with the server's (AgentIngestTests). -->
     <ProjectReference Include="..\..\src\TellTail.Agent\TellTail.Agent.csproj" Aliases="agent" />
+    <!-- Aliased for the same reason (CliTests). -->
+    <ProjectReference Include="..\..\src\TellTail.Cli\TellTail.Cli.csproj" Aliases="cli" />
   </ItemGroup>
 
 </Project>

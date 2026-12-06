@@ -1,0 +1,18 @@
+# telltail
+
+Command-line client for [TellTail](https://github.com/ODumpling/telltail), the self-hosted structured logging and tracing
+server: search, tail, query and ingest log events, and manage signals, dashboards, alerts and API keys.
+
+```sh
+dotnet tool install --global TellTail.Cli
+
+telltail login --server https://logs.example.com     # user name + password: saves an access token for this machine
+telltail search "@Level = 'Error'" --range 1h
+telltail tail "Service = 'api'"
+telltail query "select count(*) group by @Level" --range 1d
+some-app 2>&1 | telltail ingest --api-key "$TELLTAIL_API_KEY"
+telltail signals list
+```
+
+Credentials come from `--token` / `TELLTAIL_TOKEN` or a profile saved by `telltail login`; the server from `--server` /
+`TELLTAIL_SERVER` or the profile. Run `telltail --help` for every command, and see the CLI guide in the TellTail docs.

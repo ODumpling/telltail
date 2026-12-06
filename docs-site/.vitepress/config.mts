@@ -30,6 +30,7 @@ export default defineConfig({
         items: [
           { text: 'Quick start', link: '/guide/getting-started' },
           { text: 'Install', link: '/guide/install' },
+          { text: 'Command-line client', link: '/guide/cli' },
         ],
       },
       {

@@ -1,0 +1,230 @@
+using System.CommandLine;
+using System.Globalization;
+using System.Text.Json;
+
+namespace TellTail.Cli;
+
+/// <summary>
+/// <c>signals</c>, <c>dashboards</c>, <c>alerts</c> and <c>apikeys</c>: list, get, create, update and delete through the
+/// API. Bodies are the API's own JSON, passed through: <c>get</c> prints what <c>update -f</c> takes back.
+/// </summary>
+public static class ResourceCommands
+{
+    public static Command Signals(CliHost host, GlobalOptions global) => Crud(
+        host, global, "signals", "signal", "api/signals", "Saved filters (signals): list, get, create, update, delete.",
+        ["ID", "TITLE", "GROUP", "FILTER"],
+        s => [Id(s), Str(s, "title"), Str(s, "group"), Str(s, "filter")]);
+
+    public static Command Dashboards(CliHost host, GlobalOptions global) => Crud(
+        host, global, "dashboards", "dashboard", "api/dashboards", "Dashboards: list, get, create, update, delete.",
+        ["ID", "TITLE", "PANELS", "UPDATED"],
+        d => [Id(d), Str(d, "title"), d.TryGetProperty("panels", out var panels) && panels.ValueKind == JsonValueKind.Array
+            ? panels.GetArrayLength().ToString(CultureInfo.InvariantCulture) : "", Str(d, "updatedAt")]);
+
+    public static Command Alerts(CliHost host, GlobalOptions global)
+    {
+        var command = Crud(
+            host, global, "alerts", "alert", "api/alerts", "Alert rules: list, get, create, update, delete, mute, unmute.",
+            ["ID", "TITLE", "STATUS", "MUTED", "QUERY"],
+            a => [Id(a), Str(a, "title"), a.TryGetProperty("state", out var state) ? Str(state, "status") : "",
+                a.TryGetProperty("muted", out var muted) && muted.ValueKind == JsonValueKind.True ? "yes" : "no", Str(a, "query")]);
+        command.Subcommands.Add(Mute(host, global, muted: true));
+        command.Subcommands.Add(Mute(host, global, muted: false));
+        return command;
+    }
+
+    public static Command ApiKeys(CliHost host, GlobalOptions global)
+    {
+        string[] headers = ["ID", "TITLE", "PREFIX", "PERMISSIONS", "MINIMUM LEVEL", "REVOKED"];
+        static IReadOnlyList<string> Row(JsonElement k) =>
+        [
+            Id(k), Str(k, "title"), Str(k, "tokenPrefix"),
+            k.TryGetProperty("permissions", out var p) && p.ValueKind == JsonValueKind.Array ? string.Join(",", p.EnumerateArray().Select(x => x.GetString())) : "",
+            Str(k, "minimumLevel"), Str(k, "revokedAt"),
+        ];
+
+        var list = List(host, global, "api/apikeys", "List API keys (never their tokens).", headers, Row);
+
+        var getId = IdArgument("The key's id");
+        var get = new Command("get", "Show an API key as JSON.") { getId }.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            var id = parse.GetValue(getId);
+            var keys = await api.GetJsonAsync("api/apikeys", cancellationToken);
+            var key = keys.EnumerateArray().FirstOrDefault(k => k.GetProperty("id").GetInt32() == id);
+            if (key.ValueKind != JsonValueKind.Object)
+            {
+                throw new CliException(ExitCodes.NotFound, $"No API key {id}.");
+            }
+
+            await CliApp.WriteJsonAsync(host, key);
+            return ExitCodes.Ok;
+        });
+
+        var file = FileOption("The key as JSON: {\"title\", \"permissions\": [\"ingest\", \"read\"], \"minimumLevel\", \"appliedProperties\"}");
+        var title = new Option<string?>("--title") { Description = "The key's title" };
+        var permissions = new Option<string[]>("--permission") { Description = "ingest or read (repeatable; default ingest)" };
+        permissions.AcceptOnlyFromAmong("ingest", "read");
+        var minimumLevel = new Option<string?>("--minimum-level") { Description = "Drop events below this level" };
+        var applied = new Option<string[]>("--property") { Description = "A property added to every event sent with the key: name=value (repeatable)" };
+        var create = new Command(
+            "create",
+            "Create an API key, from -f or from options. Prints the key with its token: the only time the token is shown.")
+        {
+            file, title, permissions, minimumLevel, applied,
+        };
+        create.WithAction(async (parse, cancellationToken) =>
+        {
+            string body;
+            if (parse.GetValue(file) is { } path)
+            {
+                if (parse.GetValue(title) is not null || parse.GetValue(permissions) is { Length: > 0 } || parse.GetValue(minimumLevel) is not null
+                    || parse.GetValue(applied) is { Length: > 0 })
+                {
+                    throw CliException.Usage("Use -f or the key's options, not both.");
+                }
+
+                body = CliApp.RequireJson(await CliApp.ReadInputAsync(host, path, cancellationToken), path == "-" ? "Standard input" : path);
+            }
+            else
+            {
+                if (parse.GetValue(title) is not { Length: > 0 } keyTitle)
+                {
+                    throw CliException.Usage("Give the key a --title (or its JSON with -f).");
+                }
+
+                body = JsonSerializer.Serialize(
+                    new
+                    {
+                        title = keyTitle,
+                        permissions = parse.GetValue(permissions) is { Length: > 0 } given ? given : null,
+                        minimumLevel = parse.GetValue(minimumLevel),
+                        appliedProperties = IngestCommand.ParseProperties(parse.GetValue(applied) ?? []).ToDictionary(p => p.Key, p => p.Value.GetString()),
+                    },
+                    CliApp.Web);
+            }
+
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            var created = (await api.SendJsonAsync(HttpMethod.Post, "api/apikeys", body, cancellationToken))!.Value;
+            await CliApp.WriteJsonAsync(host, created);
+            await host.Error.WriteLineAsync("Copy the token now: it isn't shown again.");
+            return ExitCodes.Ok;
+        });
+
+        var revokeId = IdArgument("The key's id");
+        var delete = new Command("delete", "Revoke an API key: events sent with it are refused from now on.") { revokeId };
+        delete.Aliases.Add("revoke");
+        delete.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            var id = parse.GetValue(revokeId);
+            await api.SendJsonAsync(HttpMethod.Delete, $"api/apikeys/{id.ToString(CultureInfo.InvariantCulture)}", null, cancellationToken);
+            await host.Error.WriteLineAsync($"Revoked API key {id.ToString(CultureInfo.InvariantCulture)}.");
+            return ExitCodes.Ok;
+        });
+
+        return new Command("apikeys", "API keys (Admin): list, get, create, delete (revoke).") { list, get, create, delete };
+    }
+
+    private static Command Crud(
+        CliHost host, GlobalOptions global, string name, string noun, string path, string description,
+        IReadOnlyList<string> headers, Func<JsonElement, IReadOnlyList<string>> row)
+    {
+        var list = List(host, global, path, $"List {name}.", headers, row);
+
+        var getId = IdArgument($"The {noun}'s id");
+        var get = new Command("get", $"Show a {noun} as JSON (what update -f takes).") { getId }.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            await CliApp.WriteJsonAsync(host, await api.GetJsonAsync($"{path}/{Format(parse.GetValue(getId))}", cancellationToken));
+            return ExitCodes.Ok;
+        });
+
+        var createFile = FileOption($"The {noun} as JSON (a file, or - for standard input)");
+        createFile.Required = true;
+        var create = new Command("create", $"Create a {noun} from JSON; prints it as saved.") { createFile }.WithAction(async (parse, cancellationToken) =>
+        {
+            var body = await ReadBodyAsync(host, parse.GetValue(createFile)!, cancellationToken);
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            await CliApp.WriteJsonAsync(host, (await api.SendJsonAsync(HttpMethod.Post, path, body, cancellationToken))!.Value);
+            return ExitCodes.Ok;
+        });
+
+        var updateId = IdArgument($"The {noun}'s id");
+        var updateFile = FileOption($"The {noun} as JSON, whole (a file, or - for standard input)");
+        updateFile.Required = true;
+        var update = new Command("update", $"Replace a {noun} with JSON (start from get); prints it as saved.") { updateId, updateFile }.WithAction(async (parse, cancellationToken) =>
+        {
+            var body = await ReadBodyAsync(host, parse.GetValue(updateFile)!, cancellationToken);
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            await CliApp.WriteJsonAsync(host, (await api.SendJsonAsync(HttpMethod.Put, $"{path}/{Format(parse.GetValue(updateId))}", body, cancellationToken))!.Value);
+            return ExitCodes.Ok;
+        });
+
+        var deleteId = IdArgument($"The {noun}'s id");
+        var delete = new Command("delete", $"Delete a {noun}.") { deleteId }.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            var id = Format(parse.GetValue(deleteId));
+            await api.SendJsonAsync(HttpMethod.Delete, $"{path}/{id}", null, cancellationToken);
+            await host.Error.WriteLineAsync($"Deleted {noun} {id}.");
+            return ExitCodes.Ok;
+        });
+
+        return new Command(name, description) { list, get, create, update, delete };
+    }
+
+    private static Command List(
+        CliHost host, GlobalOptions global, string path, string description, IReadOnlyList<string> headers, Func<JsonElement, IReadOnlyList<string>> row)
+    {
+        var output = CliApp.OutputOption("table", "json");
+        return new Command("list", description) { output }.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            var items = await api.GetJsonAsync(path, cancellationToken);
+            if (parse.GetValue(output) == "json")
+            {
+                await CliApp.WriteJsonAsync(host, items);
+            }
+            else
+            {
+                Table.Write(host.Out, headers, items.EnumerateArray().Select(row));
+            }
+
+            return ExitCodes.Ok;
+        });
+    }
+
+    private static Command Mute(CliHost host, GlobalOptions global, bool muted)
+    {
+        var id = IdArgument("The alert's id");
+        var command = new Command(muted ? "mute" : "unmute", muted ? "Mute an alert: it is still evaluated, but notifies no one." : "Unmute an alert.") { id };
+        return command.WithAction(async (parse, cancellationToken) =>
+        {
+            using var api = CliContext.Resolve(host, global, parse).Api();
+            var body = JsonSerializer.Serialize(new { muted }, CliApp.Web);
+            await api.SendJsonAsync(HttpMethod.Put, $"api/alerts/{Format(parse.GetValue(id))}/muted", body, cancellationToken);
+            await host.Error.WriteLineAsync($"{(muted ? "Muted" : "Unmuted")} alert {Format(parse.GetValue(id))}.");
+            return ExitCodes.Ok;
+        });
+    }
+
+    private static async Task<string> ReadBodyAsync(CliHost host, string path, CancellationToken cancellationToken) =>
+        CliApp.RequireJson(await CliApp.ReadInputAsync(host, path, cancellationToken), path == "-" ? "Standard input" : path);
+
+    private static Argument<int> IdArgument(string description) => new("id") { Description = description };
+
+    private static Option<string?> FileOption(string description) => new("--file", "-f") { Description = description };
+
+    private static string Format(int id) => id.ToString(CultureInfo.InvariantCulture);
+
+    private static string Id(JsonElement item) => item.TryGetProperty("id", out var id) ? id.GetRawText() : "";
+
+    private static string Str(JsonElement item, string name) =>
+        item.TryGetProperty(name, out var value) ? value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString()!,
+            JsonValueKind.Null => "",
+            _ => value.GetRawText(),
+        } : "";
+}

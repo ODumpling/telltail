@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using TellTail.Agent.Inputs;
 using TellTail.Core.Events;
+using TellTail.Shipping;
 
 namespace TellTail.Agent.Tests;
 

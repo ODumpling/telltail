@@ -1,0 +1,462 @@
+extern alias cli;
+
+using System.CommandLine;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using cli::TellTail.Cli;
+using Microsoft.AspNetCore.Http.Connections;
+using TellTail.Data.Users;
+using TellTail.Server;
+using static TellTail.Server.AccessTokenEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// The <c>telltail</c> command-line client against an in-memory server (API key required for ingest): sign-in and
+/// profiles, search and query output, ingest from standard input and files, management round trips, live tail and exit codes.
+/// </summary>
+public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequiredFactory>, IDisposable
+{
+    private const string Server = "http://localhost/";
+
+    private readonly HttpClient _admin = factory.CreateAuthenticatedClient();
+    private readonly string _folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "telltail-cli-it-" + Guid.NewGuid().ToString("N"))).FullName;
+    private readonly Dictionary<string, string> _environment = new(StringComparer.Ordinal) { ["TELLTAIL_SERVER"] = Server };
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private string ConfigPath => Path.Combine(_folder, "config", "cli.json");
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_folder, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
+
+    [Fact]
+    public async Task Login_with_a_password_saves_an_access_token_and_logout_revokes_it()
+    {
+        await _admin.PostAsJsonAsync("/api/users", new { userName = "cli-editor", password = TellTailFactory.AdminPassword, role = Role.Editor }, Ct);
+
+        var login = await RunAsync(["login", "--server", "http://localhost", "--user", "cli-editor"], secrets: [TellTailFactory.AdminPassword]);
+        Assert.Equal(0, login.Code);
+        Assert.Contains("Signed in to http://localhost/ as cli-editor (Editor)", login.Error, StringComparison.Ordinal);
+
+        var profile = JsonDocument.Parse(await File.ReadAllTextAsync(ConfigPath, Ct)).RootElement;
+        Assert.Equal("default", profile.GetProperty("currentProfile").GetString());
+        var token = profile.GetProperty("profiles").GetProperty("default").GetProperty("token").GetString()!;
+        Assert.StartsWith("ttu_", token, StringComparison.Ordinal);
+        Assert.DoesNotContain(token, login.Out + login.Error, StringComparison.Ordinal);
+        Assert.Equal("http://localhost/", profile.GetProperty("profiles").GetProperty("default").GetProperty("server").GetString());
+
+        // The profile is used when no server or token is given; the token is named after the machine.
+        _environment.Remove("TELLTAIL_SERVER");
+        var whoami = await RunAsync(["whoami"]);
+        Assert.Equal(0, whoami.Code);
+        Assert.Contains("cli-editor (Editor)", whoami.Out, StringComparison.Ordinal);
+        var tokens = await Bearer(token).GetFromJsonAsync<List<TokenDto>>("/api/auth/tokens", Ct);
+        Assert.Equal("cli on test-box", Assert.Single(tokens!).Name);
+
+        var profiles = await RunAsync(["profiles", "list"]);
+        Assert.Contains("* default", profiles.Out, StringComparison.Ordinal);
+        Assert.Contains("access token", profiles.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain(token, profiles.Out, StringComparison.Ordinal);
+
+        var logout = await RunAsync(["logout"]);
+        Assert.Equal(0, logout.Code);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await Bearer(token).GetAsync("/api/auth/tokens", Ct)).StatusCode);
+        Assert.False(JsonDocument.Parse(await File.ReadAllTextAsync(ConfigPath, Ct)).RootElement.GetProperty("profiles").TryGetProperty("default", out _));
+    }
+
+    [Fact]
+    public async Task Login_with_a_wrong_password_or_token_exits_with_the_auth_code()
+    {
+        var wrong = await RunAsync(["login", "--user", TellTailFactory.AdminUserName], secrets: ["not the password"]);
+        Assert.Equal(ExitCodes.Auth, wrong.Code);
+        Assert.Contains("--token", wrong.Error, StringComparison.Ordinal);
+
+        var token = await RunAsync(["login", "--token", "ttu_not-a-real-token"]);
+        Assert.Equal(ExitCodes.Auth, token.Code);
+        Assert.False(File.Exists(ConfigPath));
+    }
+
+    [Fact]
+    public async Task Login_with_a_token_from_standard_input_saves_it_under_a_named_profile()
+    {
+        var token = await AccessTokenAsync();
+        var login = await RunAsync(["login", "--token", "-", "--profile", "work"], stdin: token + "\n");
+        Assert.Equal(0, login.Code);
+        Assert.Contains("as admin (Admin)", login.Error, StringComparison.Ordinal);
+
+        var config = JsonDocument.Parse(await File.ReadAllTextAsync(ConfigPath, Ct)).RootElement;
+        Assert.Equal("work", config.GetProperty("currentProfile").GetString());
+        Assert.Equal(token, config.GetProperty("profiles").GetProperty("work").GetProperty("token").GetString());
+
+        // A profile's token isn't sent to another server.
+        _environment["TELLTAIL_SERVER"] = "http://elsewhere.invalid/";
+        var global = new GlobalOptions();
+        var root = new RootCommand { global.Server, global.Token, global.Profile };
+        var elsewhere = CliContext.Resolve(Host([], [], TextWriter.Null, TextWriter.Null), global, root.Parse([]));
+        Assert.Equal("work", elsewhere.ProfileName);
+        Assert.Null(elsewhere.Token);
+        _environment["TELLTAIL_SERVER"] = Server;
+        Assert.Equal(token, CliContext.Resolve(Host([], [], TextWriter.Null, TextWriter.Null), global, root.Parse([])).Token);
+    }
+
+    [Fact]
+    public async Task Ingested_lines_are_found_by_search_in_every_output_format()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        var lines = new StringBuilder()
+            .AppendLine("""{"@t":"2026-12-01T10:00:00Z","@l":"Warning","@mt":"Disk {Disk} is low","Disk":"C"}""")
+            .AppendLine("""{"timestamp":"2026-12-01T10:00:01Z","message":"json line","level":"error","user":"ana"}""")
+            .AppendLine("2026-12-01T10:00:02Z ERROR plain, \"quoted\" line")
+            .AppendLine()
+            .ToString();
+
+        var ingest = await RunAsync(["ingest", "--api-key", key, "-p", $"run={run}", "--batch-size", "2"], stdin: lines);
+        Assert.Equal(0, ingest.Code);
+        Assert.Contains("Sent 3 events", ingest.Error, StringComparison.Ordinal);
+
+        var json = await SearchAsync(key, run, 3);
+        var events = json.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonDocument.Parse(l).RootElement).ToList();
+        Assert.Equal(["2026-12-01T10:00:02Z ERROR plain, \"quoted\" line", "json line", "Disk C is low"], events.Select(e => e.GetProperty("message").GetString()));
+        Assert.Equal(["Error", "Error", "Warning"], events.Select(e => e.GetProperty("level").GetString()));
+        Assert.All(events, e => Assert.Equal(run, e.GetProperty("attributes").GetProperty("run").GetString()));
+
+        var csv = await RunAsync(["search", $"run = '{run}'", "--token", key, "--output", "csv", "--columns", "user,@Id"]);
+        var rows = csv.Out.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("timestamp,level,message,user,'@Id", rows[0]); // A spreadsheet would run @Id as a formula.
+        Assert.Equal(4, rows.Length);
+        Assert.StartsWith("2026-12-01T10:00:02", rows[1], StringComparison.Ordinal);
+        Assert.Contains(",Error,\"2026-12-01T10:00:02Z ERROR plain, \"\"quoted\"\" line\",,", rows[1], StringComparison.Ordinal);
+        Assert.Contains(",json line,ana,", rows[2], StringComparison.Ordinal);
+
+        var text = await RunAsync(["search", $"run = '{run}'", "--token", key, "--limit", "1"]);
+        Assert.Equal("2026-12-01T10:00:02.000Z [ERR] 2026-12-01T10:00:02Z ERROR plain, \"quoted\" line", text.Out.TrimEnd());
+
+        // CLEF output goes back in as is.
+        var clef = await RunAsync(["search", $"run = '{run}'", "--token", key, "--output", "clef"]);
+        var copy = Guid.NewGuid().ToString("N");
+        Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "--format", "clef", "-p", $"run={copy}"], stdin: clef.Out)).Code);
+        var copied = await SearchAsync(key, copy, 3);
+        Assert.Contains("Disk C is low", copied.Out, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Search_pages_through_more_events_than_a_page()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        var lines = string.Concat(Enumerable.Range(0, 25).Select(i => $"line {i:00}\n"));
+        Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "-p", $"run={run}", "--batch-size", "7"], stdin: lines)).Code);
+
+        await SearchAsync(key, run, 25);
+        var all = await RunAsync(["search", $"run = '{run}'", "--token", key, "--limit", "0", "--output", "json"], pageSize: 10);
+        Assert.Equal(25, all.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Distinct().Count());
+
+        var some = await RunAsync(["search", $"run = '{run}'", "--token", key, "--limit", "12"], pageSize: 5);
+        Assert.Equal(12, some.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
+    }
+
+    [Fact]
+    public async Task Ingest_reads_files_detects_formats_and_joins_stack_traces()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        var file = Path.Combine(_folder, "app.log");
+        await File.WriteAllTextAsync(
+            file,
+            "INFO starting\nERROR failed\nSystem.InvalidOperationException: boom\n   at App.Main()\n{\"message\":\"done\",\"n\":1}\n",
+            Ct);
+        var other = Path.Combine(_folder, "other.log");
+        await File.WriteAllTextAsync(other, "[warn] second file\n", Ct);
+
+        var ingest = await RunAsync(["ingest", file, other, "--api-key", key, "--multiline", "-p", $"run={run}"]);
+        Assert.Equal(0, ingest.Code);
+        var found = await SearchAsync(key, run, 4);
+        var events = found.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonDocument.Parse(l).RootElement).ToList();
+        var messages = events.Select(e => e.GetProperty("message").GetString()).ToList();
+        Assert.Contains("ERROR failed\nSystem.InvalidOperationException: boom\n   at App.Main()", messages);
+        Assert.Contains("done", messages);
+        Assert.Contains("[warn] second file", messages);
+        Assert.Equal("Warning", events.Single(e => e.GetProperty("message").GetString() == "[warn] second file").GetProperty("level").GetString());
+
+        // --level sets text events' level.
+        var level = Guid.NewGuid().ToString("N");
+        Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "--level", "debug", "--format", "plain", "-p", $"run={level}"], stdin: "ERROR but debug\n")).Code);
+        Assert.Contains("\"level\":\"Debug\"", (await SearchAsync(key, level, 1)).Out, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Ingest_fails_on_a_bad_line_a_user_token_or_a_missing_file()
+    {
+        var key = await ApiKeyAsync("ingest");
+        var bad = await RunAsync(["ingest", "--api-key", key, "--format", "json"], stdin: "{\"message\":\"ok\"}\nnot json\n");
+        Assert.Equal(ExitCodes.Invalid, bad.Code);
+        Assert.Contains("standard input, line 2", bad.Error, StringComparison.Ordinal);
+
+        // Ingest takes API keys only; an access token alone is refused, with a hint.
+        var token = await AccessTokenAsync();
+        var refused = await RunAsync(["ingest", "--token", token], stdin: "hello\n");
+        Assert.Equal(ExitCodes.Auth, refused.Code);
+        Assert.Contains("--api-key", refused.Error, StringComparison.Ordinal);
+
+        var missing = await RunAsync(["ingest", Path.Combine(_folder, "missing.log"), "--api-key", key]);
+        Assert.Equal(ExitCodes.Error, missing.Code);
+        Assert.Contains("Can't read", missing.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Query_prints_a_table_json_or_csv_and_reports_errors_with_the_position()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "-p", $"run={run}"], stdin: "ERROR a\nERROR b\nINFO c\n")).Code);
+        await SearchAsync(key, run, 3);
+
+        var query = $"select count(*) where run = '{run}' group by @Level order by count(*) desc";
+        var table = await RunAsync(["query", query, "--token", key]);
+        Assert.True(table.Code == 0, table.Error);
+        var lines = table.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.Equal(["@Level       count(*)", "Error        2", "Information  1"], lines);
+
+        var csv = await RunAsync(["query", query, "--token", key, "--output", "csv"]);
+        Assert.Equal("'@Level,count(*)\r\nError,2\r\nInformation,1\r\n", csv.Out);
+
+        var json = JsonDocument.Parse((await RunAsync(["query", query, "--token", key, "-o", "json"])).Out).RootElement;
+        Assert.Equal(2, json.GetProperty("rows").GetArrayLength());
+
+        var invalid = await RunAsync(["query", "select nope(", "--token", key]);
+        Assert.Equal(ExitCodes.Invalid, invalid.Code);
+        Assert.Contains("Invalid query", invalid.Error, StringComparison.Ordinal);
+        Assert.Contains("at character", invalid.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Signals_and_dashboards_round_trip_through_create_get_update_and_delete()
+    {
+        var token = await AccessTokenAsync();
+        var file = Path.Combine(_folder, "signal.json");
+        await File.WriteAllTextAsync(file, """{"title":"CLI errors","filter":"@Level = 'Error'"}""", Ct);
+
+        var created = await RunAsync(["signals", "create", "-f", file, "--token", token]);
+        Assert.Equal(0, created.Code);
+        var id = JsonDocument.Parse(created.Out).RootElement.GetProperty("id").GetInt32();
+
+        var list = await RunAsync(["signals", "list", "--token", token]);
+        Assert.Contains("CLI errors", list.Out, StringComparison.Ordinal);
+        Assert.StartsWith("ID", list.Out, StringComparison.Ordinal);
+
+        var got = await RunAsync(["signals", "get", id.ToString(System.Globalization.CultureInfo.InvariantCulture), "--token", token]);
+        var edited = got.Out.Replace("CLI errors", "CLI errors v2", StringComparison.Ordinal);
+        var updated = await RunAsync(["signals", "update", $"{id}", "-f", "-", "--token", token], stdin: edited);
+        Assert.Equal(0, updated.Code);
+        Assert.Equal("CLI errors v2", JsonDocument.Parse(updated.Out).RootElement.GetProperty("title").GetString());
+
+        Assert.Equal(0, (await RunAsync(["signals", "delete", $"{id}", "--token", token])).Code);
+        var gone = await RunAsync(["signals", "get", $"{id}", "--token", token]);
+        Assert.Equal(ExitCodes.NotFound, gone.Code);
+
+        var dashboard = await RunAsync(
+            ["dashboards", "create", "-f", "-", "--token", token],
+            stdin: """{"title":"CLI board","timeRange":"1h","panels":[{"title":"Errors","query":"select count(*) group by time(5m)","visualization":"chart","width":12,"height":2}]}""");
+        Assert.Equal(0, dashboard.Code);
+        var dashboardId = JsonDocument.Parse(dashboard.Out).RootElement.GetProperty("id").GetInt32();
+        Assert.Contains("CLI board", (await RunAsync(["dashboards", "list", "--token", token, "-o", "json"])).Out, StringComparison.Ordinal);
+        Assert.Equal(0, (await RunAsync(["dashboards", "delete", $"{dashboardId}", "--token", token])).Code);
+
+        var invalid = await RunAsync(["signals", "create", "-f", "-", "--token", token], stdin: """{"title":"","filter":"@Level ="}""");
+        Assert.Equal(ExitCodes.Invalid, invalid.Code);
+        var notJson = await RunAsync(["signals", "create", "-f", "-", "--token", token], stdin: "{title:");
+        Assert.Equal(ExitCodes.Usage, notJson.Code);
+    }
+
+    [Fact]
+    public async Task Api_keys_are_created_from_options_listed_and_revoked()
+    {
+        var token = await AccessTokenAsync();
+        var created = await RunAsync(["apikeys", "create", "--title", "cli key", "--permission", "ingest", "--permission", "read", "--property", "team=ops", "--token", token]);
+        Assert.Equal(0, created.Code);
+        var body = JsonDocument.Parse(created.Out).RootElement;
+        var secret = body.GetProperty("token").GetString()!;
+        var id = body.GetProperty("apiKey").GetProperty("id").GetInt32();
+        Assert.Equal(["ingest", "read"], body.GetProperty("apiKey").GetProperty("permissions").EnumerateArray().Select(p => p.GetString()));
+        Assert.Equal("ops", body.GetProperty("apiKey").GetProperty("appliedProperties").GetProperty("team").GetString());
+
+        var list = await RunAsync(["apikeys", "list", "--token", token]);
+        Assert.Contains("cli key", list.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain(secret, list.Out, StringComparison.Ordinal);
+        Assert.Equal(0, (await RunAsync(["apikeys", "get", $"{id}", "--token", token])).Code);
+        Assert.Equal(ExitCodes.NotFound, (await RunAsync(["apikeys", "get", "999999", "--token", token])).Code);
+
+        Assert.Equal(0, (await RunAsync(["apikeys", "revoke", $"{id}", "--token", token])).Code);
+        Assert.Equal(ExitCodes.Auth, (await RunAsync(["search", "--token", secret])).Code);
+    }
+
+    [Fact]
+    public async Task Exit_codes_tell_usage_auth_and_role_failures_apart()
+    {
+        Assert.Equal(ExitCodes.Usage, (await RunAsync(["search", "--no-such-option"])).Code);
+        Assert.Equal(ExitCodes.Usage, (await RunAsync(["search", "--range", "soon"])).Code);
+        _environment.Remove("TELLTAIL_SERVER");
+        var noServer = await RunAsync(["search"]);
+        Assert.Equal(ExitCodes.Usage, noServer.Code);
+        Assert.Contains("--server", noServer.Error, StringComparison.Ordinal);
+        _environment["TELLTAIL_SERVER"] = Server;
+
+        Assert.Equal(ExitCodes.Auth, (await RunAsync(["signals", "list"])).Code);
+        Assert.Equal(ExitCodes.Auth, (await RunAsync(["search", "--token", "ttu_revoked"])).Code);
+
+        var viewer = factory.CreateAuthenticatedClient(Role.Viewer, "cli-viewer");
+        var created = await viewer.PostAsJsonAsync("/api/auth/tokens", new { name = "viewer" }, Ct);
+        var viewerToken = (await created.Content.ReadFromJsonAsync<CreatedToken>(Ct))!.Token;
+        var forbidden = await RunAsync(["signals", "create", "-f", "-", "--token", viewerToken], stdin: """{"title":"x","filter":"@Level = 'Error'"}""");
+        Assert.Equal(ExitCodes.Auth, forbidden.Code);
+        Assert.Contains("isn't allowed", forbidden.Error, StringComparison.Ordinal);
+        Assert.Equal(0, (await RunAsync(["signals", "list", "--token", viewerToken])).Code);
+    }
+
+    [Fact]
+    public async Task Tail_prints_events_as_they_arrive_until_cancelled()
+    {
+        var run = Guid.NewGuid().ToString("N");
+        var key = await ApiKeyAsync("ingest", "read");
+        var output = new LockedWriter();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var host = Host([], [], output, new StringWriter());
+        var tail = CliApp.RunAsync(["tail", $"run = '{run}'", "--token", key, "--output", "json"], host, stop.Token);
+
+        // The subscription starts asynchronously: send until one arrives.
+        for (var i = 0; !output.ToString().Contains("tailed", StringComparison.Ordinal); i++)
+        {
+            Assert.True(i < 100, "No event arrived through tail.");
+            Assert.False(tail.IsCompleted, "tail ended early.");
+            Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "-p", $"run={run}"], stdin: $"tailed {i}\n")).Code);
+            Assert.Equal(0, (await RunAsync(["ingest", "--api-key", key, "-p", "run=other"], stdin: "not tailed\n")).Code);
+            await Task.Delay(100, Ct);
+        }
+
+        await stop.CancelAsync();
+        Assert.Equal(0, await tail);
+        Assert.DoesNotContain("not tailed", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains(run, output.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Tail_with_an_invalid_filter_or_token_fails()
+    {
+        var key = await ApiKeyAsync("read");
+        Assert.Equal(ExitCodes.Invalid, (await RunAsync(["tail", "@Level =", "--token", key])).Code);
+        Assert.Equal(ExitCodes.Auth, (await RunAsync(["tail", "--token", "ttu_not-a-token"])).Code);
+    }
+
+    /// <summary>Searches (JSON lines, newest first) until <paramref name="expected"/> events of the run are found.</summary>
+    private async Task<(int Code, string Out, string Error)> SearchAsync(string key, string run, int expected)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var result = await RunAsync(["search", $"run = '{run}'", "--token", key, "--output", "json", "--limit", "0"]);
+            Assert.Equal(0, result.Code);
+            if (result.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length >= expected || attempt >= 50)
+            {
+                return result;
+            }
+
+            await Task.Delay(100, Ct);
+        }
+    }
+
+    private async Task<(int Code, string Out, string Error)> RunAsync(string[] args, string? stdin = null, string[]? secrets = null, int pageSize = 1000)
+    {
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var host = Host(stdin is null ? [] : Encoding.UTF8.GetBytes(stdin), secrets ?? [], output, error, pageSize);
+        var code = await CliApp.RunAsync(args, host, Ct);
+        return (code, output.ToString(), error.ToString());
+    }
+
+    private CliHost Host(byte[] stdin, string[] secrets, TextWriter output, TextWriter error, int pageSize = 1000)
+    {
+        var answers = new Queue<string>(secrets);
+        return new CliHost
+        {
+            Out = output,
+            Error = error,
+            OpenStandardInput = () => new MemoryStream(stdin),
+            GetEnvironmentVariable = name => _environment.GetValueOrDefault(name),
+            DefaultConfigPath = ConfigPath,
+            CreateHandler = () => factory.Server.CreateHandler(),
+            ConfigureHub = options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => factory.Server.CreateHandler();
+            },
+            Prompt = _ => null,
+            PromptSecret = _ => answers.TryDequeue(out var answer) ? answer : null,
+            MachineName = "test-box",
+            SearchPageSize = pageSize,
+        };
+    }
+
+    private async Task<string> ApiKeyAsync(params string[] permissions)
+    {
+        var response = await _admin.PostAsJsonAsync("/api/apikeys", new { title = "cli", permissions }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!.Token;
+    }
+
+    private async Task<string> AccessTokenAsync()
+    {
+        var response = await _admin.PostAsJsonAsync("/api/auth/tokens", new { name = "cli test" }, Ct);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<CreatedToken>(Ct))!.Token;
+    }
+
+    private HttpClient Bearer(string token)
+    {
+        var client = factory.CreateClient(new() { HandleCookies = false });
+        client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        return client;
+    }
+
+    /// <summary>Output written by a running command (tail) and read by the test meanwhile.</summary>
+    private sealed class LockedWriter : TextWriter
+    {
+        private readonly StringBuilder _text = new();
+
+        public override Encoding Encoding => Encoding.UTF8;
+
+        public override void Write(char value)
+        {
+            lock (_text)
+            {
+                _text.Append(value);
+            }
+        }
+
+        public override void Write(string? value)
+        {
+            lock (_text)
+            {
+                _text.Append(value);
+            }
+        }
+
+        public override string ToString()
+        {
+            lock (_text)
+            {
+                return _text.ToString();
+            }
+        }
+    }
+}

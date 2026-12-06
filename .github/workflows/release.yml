@@ -1,8 +1,8 @@
 name: Release
 
-# Self-contained service packages per OS/arch (server and agent), and the Helm chart. Tags (v1.2.3) publish a GitHub
-# release and push the chart to oci://ghcr.io/<owner>/charts; PRs that touch packaging build and install-test them
-# without publishing.
+# Self-contained service packages per OS/arch (server and agent), the command-line client (single-file binaries and a
+# .NET tool package), and the Helm chart. Tags (v1.2.3) publish a GitHub release and push the chart to
+# oci://ghcr.io/<owner>/charts; PRs that touch packaging build and install-test them without publishing.
 on:
   push:
     tags: ['v*']
@@ -14,6 +14,7 @@ on:
       - src/TellTail.Server/TellTail.Server.csproj
       - src/TellTail.Agent/Program.cs
       - src/TellTail.Agent/TellTail.Agent.csproj
+      - src/TellTail.Cli/**
   workflow_dispatch:
 
 permissions:
@@ -62,7 +63,11 @@ jobs:
           for rid in win-x64 linux-x64 linux-arm64; do
             packaging/publish.sh "$rid" -p:SkipWebBuild=true
             packaging/publish-agent.sh "$rid"
+            packaging/publish-cli.sh "$rid"
           done
+          packaging/publish-cli.sh osx-arm64
+          # The .NET tool package (dotnet tool install TellTail.Cli --add-source <folder>); not pushed to a feed.
+          dotnet pack src/TellTail.Cli -c Release -o artifacts ${VERSION:+-p:Version=$VERSION}
 
       - uses: actions/upload-artifact@v7
         with:
@@ -70,6 +75,7 @@ jobs:
           path: |
             artifacts/*.zip
             artifacts/*.tar.gz
+            artifacts/*.nupkg
           if-no-files-found: error
 
   chart:
@@ -155,6 +161,43 @@ jobs:
             sleep 2
           done
           exit 1
+
+      # The command-line client: password sign-in saves an access token (owner-only profile file); ingest with an API
+      # key, then search, query and live tail (WebSockets) with the saved token; logout revokes it.
+      - name: CLI smoke test
+        env:
+          TELLTAIL_CONFIG: ${{ runner.temp }}/telltail-cli/cli.json
+        run: |
+          tar -xzf telltail-cli-*-linux-x64.tar.gz
+          cli=$(echo "$PWD"/telltail-cli-*-linux-x64/telltail)
+          "$cli" --version
+          echo 'smoke test password' | "$cli" login --server http://localhost:5341 --user admin
+          test "$(stat -c %a "$TELLTAIL_CONFIG")" = 600
+          "$cli" whoami | grep -q 'admin (Admin)'
+          key=$("$cli" apikeys create --title cli --permission ingest | jq -r .token)
+          marker="cli-smoke-$RANDOM$RANDOM"
+          echo "ERROR $marker" | "$cli" ingest --api-key "$key" --property smoke=cli
+          found=
+          for _ in $(seq 1 15); do
+            if "$cli" search "smoke = 'cli'" --output json | grep -q "$marker"; then found=1; break; fi
+            sleep 2
+          done
+          test -n "$found"
+          "$cli" query "select count(*) where smoke = 'cli' group by @Level" | grep -q Error
+          # Live tail: sent until one arrives (the subscription starts in the background).
+          "$cli" tail "smoke = 'tail'" --output json > tail.jsonl &
+          tail_pid=$!
+          for _ in $(seq 1 15); do
+            echo "tailed $marker" | "$cli" ingest --api-key "$key" --property smoke=tail
+            if grep -q "tailed $marker" tail.jsonl; then break; fi
+            sleep 2
+          done
+          kill "$tail_pid"
+          wait "$tail_pid" || true
+          grep -q "tailed $marker" tail.jsonl
+          token=$(jq -r .profiles.default.token "$TELLTAIL_CONFIG")
+          "$cli" logout
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://localhost:5341/api/events)" = 401
 
       - name: Agent uninstall
         run: |
@@ -352,4 +395,4 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.zip ./*.tar.gz ./telltail-*.tgz
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.zip ./*.tar.gz ./*.nupkg ./telltail-*.tgz

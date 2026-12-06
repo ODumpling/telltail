@@ -18,8 +18,11 @@ public enum SendOutcome
     Failed,
 }
 
-/// <summary>The outcome, a short error (a status line or network error, never a response body) and the receiver's <c>Retry-After</c>.</summary>
-public sealed record SendResult(SendOutcome Outcome, string? Error = null, TimeSpan? RetryAfter = null);
+/// <summary>
+/// The outcome, a short error (a status line or network error, never a response body), the receiver's <c>Retry-After</c>
+/// and the HTTP status of a refused request (null when there was no response).
+/// </summary>
+public sealed record SendResult(SendOutcome Outcome, string? Error = null, TimeSpan? RetryAfter = null, int? Status = null);
 
 /// <summary>
 /// POSTs batches of events to a receiver (<see cref="ShippingTarget"/>): no redirects (they would carry the API key
@@ -84,15 +87,15 @@ public sealed class ShippingSender : IDisposable
             var line = $"HTTP {status}{(string.IsNullOrWhiteSpace(response.ReasonPhrase) ? "" : $" {Short(response.ReasonPhrase)}")}";
             if (status is >= 300 and < 400)
             {
-                return new SendResult(SendOutcome.Failed, $"{line}: redirects are not followed; use the final URL.");
+                return new SendResult(SendOutcome.Failed, $"{line}: redirects are not followed; use the final URL.", Status: status);
             }
 
             if (status == (int)HttpStatusCode.RequestEntityTooLarge)
             {
-                return new SendResult(SendOutcome.TooLarge, line);
+                return new SendResult(SendOutcome.TooLarge, line, Status: status);
             }
 
-            return new SendResult(SendOutcome.Failed, line, status is 429 or 503 ? RetryAfter(response.Headers.RetryAfter) : null);
+            return new SendResult(SendOutcome.Failed, line, status is 429 or 503 ? RetryAfter(response.Headers.RetryAfter) : null, status);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
