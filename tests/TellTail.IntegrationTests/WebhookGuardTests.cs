@@ -88,24 +88,24 @@ public sealed class WebhookGuardTests : IAsyncLifetime
     [InlineData("64:ff9b::a9fe:a9fe", false)]
     [InlineData("2002:a9fe:a9fe::1", false)]
     public void Default_policy(string address, bool allowed) =>
-        Assert.Equal(allowed, new WebhookAddressPolicy(new WebhookOptions()).Check(IPAddress.Parse(address)) is null);
+        Assert.Equal(allowed, AlertHttpSender.Policy(new WebhookOptions()).Check(IPAddress.Parse(address)) is null);
 
     [Fact]
     public void Policy_switches_and_network_lists()
     {
-        var strict = new WebhookAddressPolicy(new WebhookOptions { AllowPrivateNetworks = false, DeniedNetworks = ["8.8.8.0/24"] });
+        var strict = AlertHttpSender.Policy(new WebhookOptions { AllowPrivateNetworks = false, DeniedNetworks = ["8.8.8.0/24"] });
         Assert.Contains("private", strict.Check(IPAddress.Parse("10.0.0.1")));
         Assert.Contains("DeniedNetworks", strict.Check(IPAddress.Parse("8.8.8.8")));
         Assert.Null(strict.Check(IPAddress.Parse("8.8.4.4")));
 
-        var loose = new WebhookAddressPolicy(new WebhookOptions { AllowLoopback = true, AllowedNetworks = ["169.254.10.0/24"] });
+        var loose = AlertHttpSender.Policy(new WebhookOptions { AllowLoopback = true, AllowedNetworks = ["169.254.10.0/24"] });
         Assert.Null(loose.Check(IPAddress.Parse("127.0.0.1")));
         Assert.Null(loose.Check(IPAddress.Parse("169.254.10.5")));
         Assert.NotNull(loose.Check(IPAddress.Parse("169.254.169.254")));
 
-        var nat64 = new WebhookAddressPolicy(new WebhookOptions { DeniedNetworks = ["64:ff9b::/96"] });
+        var nat64 = AlertHttpSender.Policy(new WebhookOptions { DeniedNetworks = ["64:ff9b::/96"] });
         Assert.NotNull(nat64.Check(IPAddress.Parse("64:ff9b::808:808")));
 
-        Assert.Throws<InvalidOperationException>(() => new WebhookAddressPolicy(new WebhookOptions { AllowedNetworks = ["nope"] }));
+        Assert.Throws<InvalidOperationException>(() => AlertHttpSender.Policy(new WebhookOptions { AllowedNetworks = ["nope"] }));
     }
 }

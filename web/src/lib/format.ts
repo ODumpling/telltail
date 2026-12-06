@@ -22,6 +22,14 @@ export function formatDuration(seconds: number): string {
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
 }
 
+/** A whole number of seconds as an interval: `30 s`, `5 min`, `2 h`, `1 day` (larger units only when exact). */
+export function formatEvery(seconds: number): string {
+  if (seconds % 86_400 === 0) return seconds === 86_400 ? '1 day' : `${seconds / 86_400} days`
+  if (seconds % 3600 === 0) return `${seconds / 3600} h`
+  if (seconds % 60 === 0) return `${seconds / 60} min`
+  return `${seconds} s`
+}
+
 /** An instant in the viewer's locale and time zone. */
 export const formatDateTime = (iso: string) => new Date(iso).toLocaleString()
 

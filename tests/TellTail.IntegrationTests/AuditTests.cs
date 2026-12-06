@@ -29,8 +29,9 @@ public sealed class AuditTests : IAsyncDisposable
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // The HTTP check recipes save a POST check.
     private readonly TellTailFactory _server = TellTailFactory.With(
-        AlertTests.Settings(),
+        new Dictionary<string, string>(AlertTests.Settings()) { ["HttpChecks:AllowedMethods"] = "GET, POST" },
         services => services.AddSingleton<IStartupFilter>(new FixedClientIp()));
 
     public async ValueTask DisposeAsync()
@@ -53,10 +54,12 @@ public sealed class AuditTests : IAsyncDisposable
         var workspaceId = 0;
         var channelId = 0;
         var outputId = 0;
+        var checkId = 0;
         var accessTokenId = 0;
         var accessToken = "";
         var eventId = Guid.Empty;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
+        const string CheckUrl = "http://localhost:9/health?token=check-url-secret";
         const string ForwardUrl = "http://127.0.0.1:9/ingest/clef?token=forward-url-secret";
         const string NewPassword = "the reset password value";
 
@@ -175,6 +178,22 @@ public sealed class AuditTests : IAsyncDisposable
                 $"/api/forwarding/outputs/{outputId}", new { name = "DR copy", kind = "otlp", url = ForwardUrl, apiKey = "forward-api-key-secret-2", enabled = true }, Ct)),
             ("TestForwardingOutput", AuditActions.ForwardingTest, () => admin.PostAsync($"/api/forwarding/outputs/{outputId}/test", null, Ct)),
             ("DeleteForwardingOutput", AuditActions.ForwardingDelete, () => admin.DeleteAsync($"/api/forwarding/outputs/{outputId}", Ct)),
+            ("CreateHttpCheck", AuditActions.HttpCheckCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync(
+                    "/api/http-checks",
+                    new { name = "Login", url = CheckUrl, method = "POST", body = "check-body-secret", headers = new[] { new { name = "Authorization", value = "check-header-secret" } }, intervalSeconds = 120 },
+                    Ct);
+                checkId = (await response.Content.ReadFromJsonAsync<HttpCheckEndpoints.HttpCheckDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateHttpCheck", AuditActions.HttpCheckUpdate, () => admin.PutAsJsonAsync(
+                $"/api/http-checks/{checkId}",
+                new { name = "Login", url = CheckUrl, method = "POST", body = "check-body-secret-2", headers = new[] { new { name = "Authorization", value = "check-header-secret-2" } }, intervalSeconds = 120, enabled = false },
+                Ct)),
+            // localhost is loopback, which checks can't reach here: the run fails, and is audited as a failure.
+            ("RunHttpCheck", AuditActions.HttpCheckRun, () => admin.PostAsync($"/api/http-checks/{checkId}/run", null, Ct)),
+            ("DeleteHttpCheck", AuditActions.HttpCheckDelete, () => admin.DeleteAsync($"/api/http-checks/{checkId}", Ct)),
             ("CreateAccessToken", AuditActions.AccessTokenCreate, async () =>
             {
                 var response = await admin.PostAsJsonAsync("/api/auth/tokens", new { name = "laptop" }, Ct);
@@ -225,13 +244,16 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingCreate, TargetType: AuditTargets.ForwardingOutput, TargetName: "DR copy", Details: "Kind: clef, filtered, API key set, disabled" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingUpdate, Details: "Changed kind, API key, filter; Enabled" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ForwardingTest, Outcome: AuditOutcome.Failure, Details: "Test event: failed" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.HttpCheckCreate, TargetType: AuditTargets.HttpCheck, TargetName: "Login", Details: "POST every 2m, 1 header, body" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.HttpCheckUpdate, Details: "Changed headers, body; Disabled" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.HttpCheckRun, Outcome: AuditOutcome.Failure, Details: "Run: blocked" });
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

@@ -60,6 +60,7 @@ export default defineConfig({
           { text: 'Traces', link: '/features/traces' },
           { text: 'Live tail and signals', link: '/features/live-tail-signals' },
           { text: 'Dashboards and alerts', link: '/features/dashboards-alerts' },
+          { text: 'HTTP checks', link: '/features/http-checks' },
           { text: 'Pinned events', link: '/features/pinned-events' },
           { text: 'Workspaces', link: '/features/workspaces' },
         ],

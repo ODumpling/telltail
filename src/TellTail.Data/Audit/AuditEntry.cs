@@ -118,6 +118,10 @@ public static class AuditActions
     public const string ForwardingUpdate = "forwarding.update";
     public const string ForwardingDelete = "forwarding.delete";
     public const string ForwardingTest = "forwarding.test";
+    public const string HttpCheckCreate = "http_check.create";
+    public const string HttpCheckUpdate = "http_check.update";
+    public const string HttpCheckDelete = "http_check.delete";
+    public const string HttpCheckRun = "http_check.run";
 }
 
 public static class AuditTargets
@@ -134,4 +138,5 @@ public static class AuditTargets
     public const string Channel = "channel";
     public const string Storage = "storage";
     public const string ForwardingOutput = "forwarding_output";
+    public const string HttpCheck = "http_check";
 }

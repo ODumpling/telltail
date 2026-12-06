@@ -3,12 +3,13 @@ using System.Net.Sockets;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Net;
 
 namespace TellTail.Alerts.Webhooks;
 
 /// <summary>
 /// POSTs notification bodies for the HTTP channels (webhook, Slack, Teams). Guarded because the server makes the
-/// request: http(s) only, no proxy, no redirects, connects only to addresses <see cref="WebhookAddressPolicy"/> allows
+/// request: http(s) only, no proxy, no redirects, connects only to addresses <see cref="OutboundAddressPolicy"/> allows
 /// (checked on the resolved address), a timeout per attempt and a cap on how much of a response is read.
 /// Retries network errors, timeouts, 5xx, 408 and 429 with exponential backoff (<c>Alerts:Webhook:*</c>).
 /// </summary>
@@ -19,14 +20,14 @@ public sealed partial class AlertHttpSender : IDisposable
 
     private readonly HttpClient _http;
     private readonly WebhookOptions _options;
-    private readonly WebhookAddressPolicy _policy;
+    private readonly OutboundAddressPolicy _policy;
     private readonly TimeProvider _time;
     private readonly ILogger<AlertHttpSender> _logger;
 
     public AlertHttpSender(IOptions<AlertOptions> options, TimeProvider time, ILogger<AlertHttpSender> logger)
     {
         _options = options.Value.Webhook;
-        _policy = new WebhookAddressPolicy(_options);
+        _policy = Policy(_options);
         _time = time;
         _logger = logger;
         _http = new HttpClient(CreateHandler(_policy, _options.Timeout), disposeHandler: true)
@@ -52,7 +53,7 @@ public sealed partial class AlertHttpSender : IDisposable
             return $"Use at most {maxLength} characters.";
         }
 
-        return IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) ? _policy.Check(ip) : null;
+        return _policy.CheckHost(uri);
     }
 
     /// <summary>
@@ -108,7 +109,7 @@ public sealed partial class AlertHttpSender : IDisposable
         {
             return ($"No response within {AlertDuration.Format(_options.Timeout)}.", true);
         }
-        catch (HttpRequestException ex) when (Blocked(ex) is { } blocked)
+        catch (HttpRequestException ex) when (OutboundConnection.Blocked(ex) is { } blocked)
         {
             return (blocked.Message, false);
         }
@@ -140,20 +141,10 @@ public sealed partial class AlertHttpSender : IDisposable
         }
     }
 
-    private static WebhookBlockedException? Blocked(Exception? ex)
-    {
-        for (; ex is not null; ex = ex.InnerException)
-        {
-            if (ex is WebhookBlockedException blocked)
-            {
-                return blocked;
-            }
-        }
+    /// <summary>The address policy for <c>Alerts:Webhook:*</c>.</summary>
+    public static OutboundAddressPolicy Policy(WebhookOptions options) => new(options, "Alerts:Webhook", "webhooks");
 
-        return null;
-    }
-
-    private static SocketsHttpHandler CreateHandler(WebhookAddressPolicy policy, TimeSpan timeout) => new()
+    private static SocketsHttpHandler CreateHandler(OutboundAddressPolicy policy, TimeSpan timeout) => new()
     {
         AllowAutoRedirect = false,
         UseProxy = false,
@@ -163,31 +154,7 @@ public sealed partial class AlertHttpSender : IDisposable
         MaxResponseHeadersLength = 64,
         MaxResponseDrainSize = 0,
         PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        ConnectCallback = async (context, cancellationToken) =>
-        {
-            var host = context.DnsEndPoint.Host.Trim('[', ']');
-            var addresses = IPAddress.TryParse(host, out var literal)
-                ? [literal]
-                : await Dns.GetHostAddressesAsync(host, cancellationToken);
-            var allowed = addresses.Where(a => policy.Check(a) is null).ToArray();
-            if (allowed.Length == 0)
-            {
-                var reason = addresses.Length == 0 ? $"{host} did not resolve." : policy.Check(addresses[0]);
-                throw new WebhookBlockedException($"Blocked: {reason}");
-            }
-
-            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-            try
-            {
-                await socket.ConnectAsync(allowed, context.DnsEndPoint.Port, cancellationToken);
-                return new NetworkStream(socket, ownsSocket: true);
-            }
-            catch
-            {
-                socket.Dispose();
-                throw;
-            }
-        },
+        ConnectCallback = (context, cancellationToken) => OutboundConnection.ConnectAsync(policy, context, cancellationToken),
     };
 
     public void Dispose() => _http.Dispose();
@@ -195,6 +162,3 @@ public sealed partial class AlertHttpSender : IDisposable
     [LoggerMessage(LogLevel.Warning, "Alert notification to channel {Channel}, attempt {Attempt} failed: {Error}")]
     private partial void LogAttemptFailed(string channel, int attempt, string error);
 }
-
-/// <summary>The host resolved only to addresses <see cref="WebhookAddressPolicy"/> blocks.</summary>
-public sealed class WebhookBlockedException(string message) : IOException(message);

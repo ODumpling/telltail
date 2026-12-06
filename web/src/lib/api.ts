@@ -754,6 +754,109 @@ export async function testForwardingOutput(id: number): Promise<{ delivered: boo
   return (await (await send('POST', `/api/forwarding/outputs/${id}/test`)).json()) as { delivered: boolean; error: string | null }
 }
 
+export type HttpCheckMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'OPTIONS'
+
+export const httpCheckMethods: readonly HttpCheckMethod[] = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'OPTIONS']
+
+/** Why a run failed, or `ok` (the events' `Outcome`). */
+export type HttpCheckOutcome = 'ok' | 'status' | 'body' | 'timeout' | 'dns' | 'connect' | 'tls' | 'blocked' | 'redirect' | 'error'
+
+/** The latest run as last saved (runs save it when the outcome changes, else at most once a minute). */
+export type HttpCheckLastRun = {
+  at: string
+  success: boolean
+  outcome: HttpCheckOutcome
+  statusCode: number | null
+  durationMs: number | null
+  error: string | null
+}
+
+export type HttpCheck = {
+  id: number
+  name: string
+  url: string
+  method: HttpCheckMethod
+  /** Header values are never returned. */
+  headerNames: string[]
+  /** Null for Viewers (see `hasBody`). */
+  body: string | null
+  hasBody: boolean
+  contentType: string | null
+  intervalSeconds: number
+  timeoutSeconds: number
+  expectedStatus: string
+  expectedBody: string | null
+  expectedBodyIsRegex: boolean
+  followRedirects: boolean
+  properties: Record<string, string>
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+  version: number
+  lastRun: HttpCheckLastRun | null
+}
+
+export type HttpCheckInput = {
+  name: string
+  url: string
+  method: HttpCheckMethod
+  /** Null keeps the saved headers; a header with a null value keeps its saved value. */
+  headers: { name: string; value: string | null }[] | null
+  body: string | null
+  contentType: string | null
+  intervalSeconds: number
+  timeoutSeconds: number
+  expectedStatus: string
+  expectedBody: string | null
+  expectedBodyIsRegex: boolean
+  followRedirects: boolean
+  properties: Record<string, string>
+  enabled: boolean
+  /** On update, the version the edit started from (a newer save refuses it with 409). */
+  version?: number
+}
+
+export type HttpCheckRun = {
+  at: string
+  success: boolean
+  outcome: HttpCheckOutcome
+  statusCode: number | null
+  durationMs: number
+  error: string | null
+  certificateExpiresInDays: number | null
+}
+
+export const httpChecksQuery = queryOptions({
+  queryKey: ['http-checks'],
+  queryFn: () => getJson<HttpCheck[]>('/api/http-checks'),
+})
+
+/** What this server lets checks do: the methods an Admin allows (`HttpChecks:AllowedMethods`). */
+export type HttpCheckConfig = { allowedMethods: HttpCheckMethod[] }
+
+export const httpCheckConfigQuery = queryOptions({
+  queryKey: ['http-checks', 'config'],
+  queryFn: () => getJson<HttpCheckConfig>('/api/http-checks/config'),
+  staleTime: Infinity,
+})
+
+export async function createHttpCheck(check: HttpCheckInput): Promise<HttpCheck> {
+  return (await (await send('POST', '/api/http-checks', check)).json()) as HttpCheck
+}
+
+export async function updateHttpCheck(id: number, check: HttpCheckInput): Promise<HttpCheck> {
+  return (await (await send('PUT', `/api/http-checks/${id}`, check)).json()) as HttpCheck
+}
+
+export async function deleteHttpCheck(id: number): Promise<void> {
+  await send('DELETE', `/api/http-checks/${id}`)
+}
+
+/** Runs the saved check now and stores its event. */
+export async function runHttpCheck(id: number): Promise<HttpCheckRun> {
+  return (await (await send('POST', `/api/http-checks/${id}/run`)).json()) as HttpCheckRun
+}
+
 /** A sealed Parquet segment from the catalog. `path` is relative to the data folder. */
 export type Segment = {
   id: string

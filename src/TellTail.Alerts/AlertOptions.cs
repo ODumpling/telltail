@@ -1,3 +1,5 @@
+using TellTail.Core.Net;
+
 namespace TellTail.Alerts;
 
 /// <summary>Alert scheduler and notifier settings (<c>Alerts:*</c>).</summary>
@@ -28,11 +30,12 @@ public sealed class AlertOptions
 }
 
 /// <summary>
-/// HTTP delivery (webhook, Slack, Teams) and which addresses it may reach (<c>Alerts:Webhook:*</c>). The server makes these requests,
-/// so by default they can't reach link-local addresses (cloud metadata services), loopback or other special ranges;
-/// private networks are allowed, since a self-hosted server usually notifies something on its own network.
+/// HTTP delivery (webhook, Slack, Teams) and which addresses it may reach (<c>Alerts:Webhook:*</c>, see
+/// <see cref="OutboundAddressPolicy"/>). The server makes these requests, so by default they can't reach link-local
+/// addresses (cloud metadata services), loopback or other special ranges; private networks are allowed, since a
+/// self-hosted server usually notifies something on its own network.
 /// </summary>
-public sealed class WebhookOptions
+public sealed class WebhookOptions : OutboundNetworkOptions
 {
     /// <summary>Per attempt, connect to last byte.</summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
@@ -42,18 +45,6 @@ public sealed class WebhookOptions
 
     /// <summary>Wait before the 2nd attempt; doubles for each later one.</summary>
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(2);
-
-    /// <summary>Allow 127.0.0.0/8 and ::1 (e.g. a receiver on the same host).</summary>
-    public bool AllowLoopback { get; set; }
-
-    /// <summary>Allow private ranges: 10/8, 172.16/12, 192.168/16, 100.64/10 (CGNAT), fc00::/7.</summary>
-    public bool AllowPrivateNetworks { get; set; } = true;
-
-    /// <summary>CIDRs always allowed, even in otherwise blocked ranges (e.g. <c>169.254.10.0/24</c>).</summary>
-    public string[]? AllowedNetworks { get; set; }
-
-    /// <summary>CIDRs always blocked, unless also in <see cref="AllowedNetworks"/>.</summary>
-    public string[]? DeniedNetworks { get; set; }
 }
 
 /// <summary>SMTP server for email channels (<c>Alerts:Email:*</c>); email channels need <see cref="Host"/> and <see cref="From"/>.</summary>

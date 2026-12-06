@@ -212,6 +212,20 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
 | `POST` | `/api/alerts/channels/{id}/test` | Editor | Send a test notification → `{ delivered, error }` |
 
+## HTTP checks
+
+See [HTTP checks](/features/http-checks). Header values are never returned: checks list `headerNames`.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/http-checks` | Viewer | `[{ id, name, url, method, headerNames, body, hasBody, contentType, intervalSeconds, timeoutSeconds, expectedStatus, expectedBody, expectedBodyIsRegex, followRedirects, properties, enabled, createdAt, updatedAt, version, lastRun }]`; `lastRun`: `{ at, success, outcome, statusCode, durationMs, error }` (null before the first run). `body` is null for Viewers |
+| `GET` | `/api/http-checks/config` | Viewer | What this server lets checks do: `{ allowedMethods }` (`HttpChecks:AllowedMethods`, in the order `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `OPTIONS`) |
+| `GET` | `/api/http-checks/{id}` | Viewer | One check |
+| `POST` | `/api/http-checks` | Editor | `{ name, url, method?, headers?: [{ name, value }], body?, contentType?, intervalSeconds?, timeoutSeconds?, expectedStatus?, expectedBody?, expectedBodyIsRegex?, followRedirects?, properties?: { name: value }, enabled? }` → `201`; defaults `GET`, 60 s, 10 s, `200-299`; a method `HttpChecks:AllowedMethods` doesn't list is refused (`400`, on `method`; an update keeping a saved check's method isn't); at most 200 checks (`409`) |
+| `PUT` | `/api/http-checks/{id}` | Editor | Same body, plus `version` (the one the edit started from: `409` if it was saved since). Changing the URL or method clears `lastRun`. `headers` left out or null keeps the saved headers; a header without a `value` keeps its saved value; `enabled` left out keeps it |
+| `DELETE` | `/api/http-checks/{id}` | Editor | Delete (its events stay) |
+| `POST` | `/api/http-checks/{id}/run` | Editor | Run the saved check now on this node and store its event → `{ at, success, outcome, statusCode, durationMs, error, certificateExpiresInDays }` |
+
 ## Example: script a search
 
 ```sh

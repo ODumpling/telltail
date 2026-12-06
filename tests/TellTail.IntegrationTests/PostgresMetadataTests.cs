@@ -268,6 +268,8 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
     {
         string token;
         int dashboardId;
+        int checkId;
+        DateTimeOffset checkRunAt;
         await using (var server = TellTailFactory.WithDataPath(_dataPath, requireApiKey: true))
         {
             var admin = server.CreateAuthenticatedClient();
@@ -277,6 +279,11 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters = new[] { new { filter = "Noise = true", mode = "drop" } } }, Ct)).EnsureSuccessStatusCode();
             var forwardTo = new { name = "Central", kind = "clef", url = "https://central.example.com/ingest/clef", apiKey = "forward-key", filter = "@Level = 'Error'", enabled = false };
             Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/forwarding/outputs", forwardTo, Ct)).StatusCode);
+            // localhost is loopback, which checks can't reach here: a run (below) is blocked at once, offline, and saves its result.
+            var check = new { name = "Health", url = "http://localhost:9/health", headers = new[] { new { name = "Authorization", value = "Bearer probe" } }, properties = new { team = "ops" }, enabled = false };
+            var createdCheck = await admin.PostAsJsonAsync("/api/http-checks", check, Ct);
+            Assert.Equal(HttpStatusCode.Created, createdCheck.StatusCode);
+            checkId = (await createdCheck.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
             var channel = await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Hook", kind = "webhook", url = "https://example.com/hook", secret = "s3cret" }, Ct);
             Assert.Equal(HttpStatusCode.Created, channel.StatusCode);
             var channelId = (await channel.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
@@ -311,6 +318,9 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "kept" }, Ct)).StatusCode);
             (await admin.PostAsJsonAsync("/api/query-history", new { kind = "events", query = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
             Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/auth/tokens", new { name = "cli", expiresInDays = 30 }, Ct)).StatusCode);
+
+            // After the event searches above: the run stores an event too.
+            checkRunAt = await RunCheck(admin, checkId);
 
             // Rows nothing above creates (external logins, claims, tokens, alert history), so every table has some.
             using var scope = server.Services.CreateScope();
@@ -375,7 +385,32 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(30, retention.GetProperty("eventsDays").GetInt32());
             var audit = await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=apikey&limit=500", Ct);
             Assert.NotEmpty(audit.GetProperty("entries").EnumerateArray());
+
+            // The check's latest result was copied, and a run on Postgres saves a new one (ExecuteUpdate).
+            var lastRun = (await admin.GetFromJsonAsync<JsonElement>($"/api/http-checks/{checkId}", Ct)).GetProperty("lastRun");
+            Assert.Equal("blocked", lastRun.GetProperty("outcome").GetString());
+            AssertSameTime(checkRunAt, lastRun.GetProperty("at").GetDateTimeOffset());
+            var ranAt = await RunCheck(admin, checkId);
+            lastRun = (await admin.GetFromJsonAsync<JsonElement>($"/api/http-checks/{checkId}", Ct)).GetProperty("lastRun");
+            Assert.True(ranAt > checkRunAt);
+            Assert.Equal("blocked", lastRun.GetProperty("outcome").GetString());
+            AssertSameTime(ranAt, lastRun.GetProperty("at").GetDateTimeOffset());
+            Assert.Contains("HttpChecks:AllowLoopback", lastRun.GetProperty("error").GetString(), StringComparison.Ordinal);
         }
+    }
+
+    /// <summary>Postgres keeps microseconds.</summary>
+    private static void AssertSameTime(DateTimeOffset expected, DateTimeOffset actual) =>
+        Assert.True((expected - actual).Duration() < TimeSpan.FromMilliseconds(1), $"{expected:O} != {actual:O}");
+
+    /// <summary>Runs the check now; returns when the run started (its result's <c>at</c>).</summary>
+    private static async Task<DateTimeOffset> RunCheck(HttpClient admin, int id)
+    {
+        var response = await admin.PostAsync($"/api/http-checks/{id}/run", null, Ct);
+        response.EnsureSuccessStatusCode();
+        var run = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("blocked", run.GetProperty("outcome").GetString());
+        return run.GetProperty("at").GetDateTimeOffset();
     }
 
     private string NewDatabase()
