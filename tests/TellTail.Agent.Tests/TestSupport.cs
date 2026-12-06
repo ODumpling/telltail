@@ -158,4 +158,24 @@ internal static class Wait
             await Task.Delay(25, TestContext.Current.CancellationToken);
         }
     }
+
+    /// <summary>Awaits <paramref name="task"/> (its result or exception), failing rather than hanging when it doesn't end.</summary>
+    public static async Task<T> EndedAsync<T>(Task<T> task, string what, int seconds = 30)
+    {
+        await EndedAsync((Task)task, what, seconds);
+        return await task;
+    }
+
+    /// <inheritdoc cref="EndedAsync{T}"/>
+    public static async Task EndedAsync(Task task, string what, int seconds = 30)
+    {
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(seconds), TestContext.Current.CancellationToken);
+        }
+        catch (TimeoutException) when (!task.IsCompleted)
+        {
+            Assert.Fail($"Timed out after {seconds} s waiting for {what} to end");
+        }
+    }
 }

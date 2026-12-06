@@ -72,11 +72,14 @@ internal sealed partial class EventBuffer : IEventSink, IAsyncDisposable
     public Task<bool> WaitForAppendAsync(TimeSpan timeout, CancellationToken cancellationToken) => _appended.WaitAsync(timeout, cancellationToken);
 
     /// <summary>Appends what is still handed over, then stops (the queue stays open: its owner closes it).</summary>
+    /// <remarks>
+    /// <see cref="_appended"/> isn't disposed: disposing a <see cref="SemaphoreSlim"/> drops its pending waits without ending
+    /// them, so a <see cref="WaitForAppendAsync"/> still waiting would never return, not even at its timeout or when cancelled.
+    /// </remarks>
     public async ValueTask DisposeAsync()
     {
         _writes.Writer.TryComplete();
         await _writer;
-        _appended.Dispose();
     }
 
     private async Task WriteLoopAsync()

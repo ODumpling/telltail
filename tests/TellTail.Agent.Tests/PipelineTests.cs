@@ -120,6 +120,22 @@ public sealed class PipelineTests : IDisposable
         Assert.Equal(Enumerable.Range(1, 20).Select(i => $"line {i}"), receiver.Accepted.Select(e => e.Message));
     }
 
+    [Fact]
+    public async Task Waits_for_appends_end_on_their_timeout_or_cancellation_even_once_the_buffer_is_closed()
+    {
+        // On stop the shipper's wait is cancelled as the buffer closes: whichever comes first, the wait must end.
+        using var queue = ForwardingQueue.Open(_folder["buffer"], 1024 * 1024);
+        var buffer = new EventBuffer(queue, TimeProvider.System, NullLogger<EventBuffer>.Instance);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        var timesOut = buffer.WaitForAppendAsync(TimeSpan.FromMilliseconds(100), Ct);
+        var cancelled = buffer.WaitForAppendAsync(TimeSpan.FromMinutes(1), stop.Token);
+        await buffer.DisposeAsync();
+
+        Assert.False(await Wait.EndedAsync(timesOut, "the wait that times out"));
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(cancelled, "the cancelled wait"));
+    }
+
     private RunningAgent Start(FakeReceiver receiver, Action<AgentOptions>? configure = null)
     {
         var options = new AgentOptions
@@ -176,7 +192,7 @@ public sealed class PipelineTests : IDisposable
         public async ValueTask DisposeAsync()
         {
             await _stop.CancelAsync();
-            Assert.True(await _run);
+            Assert.True(await Wait.EndedAsync(_run, "the agent"));
             _stop.Dispose();
         }
     }
