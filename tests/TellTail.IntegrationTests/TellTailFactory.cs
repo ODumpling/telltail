@@ -5,6 +5,8 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -25,6 +27,7 @@ public class TellTailFactory : WebApplicationFactory<Program>
     private readonly bool _ownsDataPath;
     private readonly IReadOnlyDictionary<string, string> _settings;
     private readonly TaskCompletionSource _servicesDisposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly AppError _appError = new();
     private bool _servicesCreated;
 
     public TellTailFactory()
@@ -56,6 +59,9 @@ public class TellTailFactory : WebApplicationFactory<Program>
 
     public bool RequireApiKey { get; init; }
 
+    /// <summary>Completes once the server's services are disposed: the app stopped (see <see cref="DisposalMarker"/>).</summary>
+    internal Task ServicesDisposed => _servicesDisposed.Task;
+
     private Action<IServiceCollection>? TestServices { get; init; }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -78,21 +84,106 @@ public class TellTailFactory : WebApplicationFactory<Program>
             builder.ConfigureTestServices(TestServices);
         }
 
+        builder.ConfigureLogging(logging => logging.AddProvider(_appError));
+
         // First, so it is created before (and disposed after) the stores.
         builder.ConfigureServices(s => s.Insert(0, ServiceDescriptor.Singleton<IHostedService>(_ =>
         {
             Volatile.Write(ref _servicesCreated, true);
-            return new ServicesDisposed(_servicesDisposed);
+            return new DisposalMarker(_servicesDisposed);
         })));
     }
 
     /// <summary>
-    /// Signals when the server's services are disposed. Disposing the factory stops the host, and the app's own Program,
-    /// waiting for shutdown, then stops and disposes the host too, at the same time; whichever disposes the services first
-    /// does it, and the other returns at once. So the factory's dispose can return while the app is still disposing them
-    /// (the data folder still open, say): it waits for this, disposed after the stores.
+    /// The started host, which the app stops (see <see cref="AppOwnedHost"/>). Throws if the app ended while starting
+    /// (its log says why) instead of handing tests a host that never started.
     /// </summary>
-    private sealed class ServicesDisposed(TaskCompletionSource disposed) : IHostedService, IDisposable
+    protected override IHost CreateHost(IHostBuilder builder)
+    {
+        var host = base.CreateHost(builder);
+        IHostApplicationLifetime? lifetime;
+        try
+        {
+            lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+        }
+        catch (ObjectDisposedException)
+        {
+            lifetime = null; // the app already disposed it
+        }
+
+        if (lifetime is not { ApplicationStarted.IsCancellationRequested: true })
+        {
+            throw new InvalidOperationException("The server stopped while starting.", _appError.Take());
+        }
+
+        return new AppOwnedHost(host, lifetime, this);
+    }
+
+    /// <summary>
+    /// Leaves stopping the host to the app. Its Program, waiting for shutdown, stops and then disposes the host as soon as
+    /// stopping is requested; WebApplicationFactory stopped it too, at the same moment, so every hosted service was
+    /// stopped twice, and one could be stopped after the app had disposed it, or while the host was still resolving its
+    /// services. So stopping asks the app to stop and waits until it has disposed the services.
+    /// </summary>
+    private sealed class AppOwnedHost(IHost host, IHostApplicationLifetime lifetime, TellTailFactory factory) : IHost
+    {
+        public IServiceProvider Services => host.Services;
+
+        public Task StartAsync(CancellationToken cancellationToken = default) => host.StartAsync(cancellationToken);
+
+        public async Task StopAsync(CancellationToken cancellationToken = default)
+        {
+            lifetime.StopApplication();
+            try
+            {
+                await factory._servicesDisposed.Task.WaitAsync(TimeSpan.FromSeconds(60), cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                throw new InvalidOperationException("The server's services weren't disposed within a minute of stopping it.");
+            }
+        }
+
+        // The app disposes the host.
+        public void Dispose() => StopAsync().GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// The error the app stopped on: Program logs it (critical, under the app's name) and returns instead of throwing, so
+    /// the factory would never see it.
+    /// </summary>
+    private sealed class AppError : ILoggerProvider, ILogger
+    {
+        private static readonly string AppCategory = typeof(Program).Assembly.GetName().Name!;
+        private Exception? _error;
+
+        /// <summary>The error, once: null after the first call.</summary>
+        public Exception? Take() => Interlocked.Exchange(ref _error, null);
+
+        public ILogger CreateLogger(string categoryName) => categoryName == AppCategory ? this : NullLogger.Instance;
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => logLevel == LogLevel.Critical;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Critical && exception is not null)
+            {
+                Interlocked.CompareExchange(ref _error, exception, null);
+            }
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+
+    /// <summary>
+    /// Signals when the app has disposed the server's services (disposed after the stores, so the data folder is free).
+    /// </summary>
+    private sealed class DisposalMarker(TaskCompletionSource disposed) : IHostedService, IDisposable
     {
         public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
@@ -169,7 +260,7 @@ public class TellTailFactory : WebApplicationFactory<Program>
             return;
         }
 
-        // See ServicesDisposed.
+        // See DisposalMarker.
         if (Volatile.Read(ref _servicesCreated) && !_servicesDisposed.Task.Wait(TimeSpan.FromSeconds(60)))
         {
             throw new InvalidOperationException("The server's services weren't disposed within a minute of stopping it.");
@@ -179,6 +270,11 @@ public class TellTailFactory : WebApplicationFactory<Program>
         if (_ownsDataPath)
         {
             Directory.Delete(DataPath, recursive: true);
+        }
+
+        if (_appError.Take() is { } error)
+        {
+            throw new InvalidOperationException("The server stopped on an unhandled error.", error);
         }
     }
 }

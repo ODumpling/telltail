@@ -125,6 +125,9 @@ public sealed class CompactionTests : IDisposable
 
         var seeded = await Ids(store);
         var done = false;
+        const int Readers = 3;
+        var started = 0;
+        var readersStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Late events keep arriving for old hours while compaction runs.
         var writer = Task.Run(async () =>
@@ -135,8 +138,11 @@ public sealed class CompactionTests : IDisposable
             }
         }, Ct);
 
+        // Compaction waits until every reader is in its first check, and each reader finishes at least one: on a loaded
+        // machine a reader's first check could otherwise start only after the last swap.
         var compactor = Task.Run(async () =>
         {
+            await readersStarted.Task.WaitAsync(Ct);
             for (var hours = -36; hours <= 48; hours += 6)
             {
                 await store.CompactAsync(RetentionPolicy.KeepForever, Now.AddHours(hours), MaxRows, Ct);
@@ -146,11 +152,16 @@ public sealed class CompactionTests : IDisposable
             await store.CompactAsync(RetentionPolicy.KeepForever, Now.AddDays(3), MaxRows, Ct);
         }, Ct);
 
-        var readers = Enumerable.Range(0, 3).Select(r => Task.Run(async () =>
+        var readers = Enumerable.Range(0, Readers).Select(r => Task.Run(async () =>
         {
             var checks = 0;
-            while (!Volatile.Read(ref done))
+            while (checks == 0 || !Volatile.Read(ref done))
             {
+                if (checks == 0 && Interlocked.Increment(ref started) == Readers)
+                {
+                    readersStarted.SetResult();
+                }
+
                 if (r == 0)
                 {
                     // A full scan: every group is whole (no segment read twice or missed).
