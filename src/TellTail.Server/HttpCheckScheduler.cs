@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Cluster;
@@ -45,9 +46,12 @@ public static class HttpCheckServices
 /// them cluster-wide, else every node would write the same runs). Checks are read every
 /// <see cref="HttpCheckOptions.RefreshInterval"/> and at once after a change on this node (<see cref="Invalidate"/>).
 /// A new or changed check first runs within its interval or 5 seconds, whichever is shorter (spread, so a new leader
-/// doesn't start every check at once), then every interval. A run still going when the check is next due skips that
-/// turn; at most <see cref="HttpCheckOptions.MaxConcurrency"/> run at once. Losing leadership cancels the runs and waits
-/// for them; the next leader starts its own schedule (a missed run is not made up). Off when
+/// doesn't start every check at once), then every interval. At most one run per check goes at once: a run still going
+/// when the check is next due skips that turn, but a check changed (or disabled and enabled again) while it runs isn't
+/// skipped: it runs once that run ends. A run still waiting for one of the <see cref="HttpCheckOptions.MaxConcurrency"/>
+/// slots is dropped once the leader has read that its check was changed, disabled or deleted (at once for a change on
+/// the leader, within <see cref="HttpCheckOptions.RefreshInterval"/> for one on another node). Losing leadership
+/// cancels the runs and waits for them; the next leader starts its own schedule (a missed run is not made up). Off when
 /// <see cref="HttpCheckOptions.Enabled"/> is false.
 /// </summary>
 public sealed partial class HttpCheckScheduler(
@@ -76,7 +80,13 @@ public sealed partial class HttpCheckScheduler(
             : TimeSpan.FromSeconds(10);
         using var slots = new SemaphoreSlim(Math.Max(1, options.Value.MaxConcurrency));
         var schedule = new Dictionary<int, Scheduled>();
-        var running = new List<Task>();
+
+        // The version of each scheduled check, read by runs waiting for a slot (on other threads).
+        var latest = new ConcurrentDictionary<int, int>();
+
+        // Each check's run still going, perhaps of an earlier version of it or of a check no longer scheduled (disabled
+        // or deleted): kept apart from the schedule so a check scheduled again waits for it.
+        var running = new Dictionary<int, (Task Task, int Version)>();
         var nextRefresh = DateTimeOffset.MinValue;
         try
         {
@@ -91,13 +101,32 @@ public sealed partial class HttpCheckScheduler(
                         Interlocked.CompareExchange(ref _changed, NewSignal(), changed);
                     }
 
-                    await LoadAsync(schedule, now, cancellationToken);
+                    await LoadAsync(schedule, latest, now, cancellationToken);
                     nextRefresh = now + refresh;
                 }
 
-                running.RemoveAll(t => t.IsCompleted);
+                foreach (var id in running.Where(r => r.Value.Task.IsCompleted).Select(r => r.Key).ToList())
+                {
+                    running.Remove(id);
+                }
+
+                var previousRuns = new List<Task>();
                 foreach (var entry in schedule.Values.Where(e => e.Next <= now))
                 {
+                    var busy = running.TryGetValue(entry.Check.Id, out var run) && !run.Task.IsCompleted;
+                    if (busy && run.Version != entry.Check.Version)
+                    {
+                        // Changed while its previous version was running: run once that run ends, not an interval later.
+                        if (!entry.Waiting)
+                        {
+                            entry.Waiting = true;
+                            LogWaiting(entry.Check.Name);
+                        }
+
+                        previousRuns.Add(run.Task);
+                        continue;
+                    }
+
                     var interval = TimeSpan.FromSeconds(entry.Check.IntervalSeconds);
                     entry.Next += interval;
                     if (entry.Next <= now)
@@ -105,22 +134,22 @@ public sealed partial class HttpCheckScheduler(
                         entry.Next = now + interval;
                     }
 
-                    if (entry.Running is { IsCompleted: false })
+                    if (busy)
                     {
                         LogStillRunning(entry.Check.Name);
                         continue;
                     }
 
-                    entry.Running = RunAsync(entry.Check, slots, cancellationToken);
-                    running.Add(entry.Running);
+                    running[entry.Check.Id] = (RunAsync(entry.Check, slots, latest, cancellationToken), entry.Check.Version);
                 }
 
-                var wake = schedule.Count == 0 ? nextRefresh : Min(nextRefresh, schedule.Values.Min(e => e.Next));
+                // Entries still due wait for their previous version's run, which wakes the loop when it ends.
+                var wake = schedule.Values.Where(e => e.Next > now).Select(e => e.Next).Append(nextRefresh).Min();
                 var delay = wake - time.GetUtcNow();
                 if (delay > TimeSpan.Zero)
                 {
                     using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    await Task.WhenAny(Task.Delay(delay, time, wait.Token), Volatile.Read(ref _changed).Task);
+                    await Task.WhenAny([Task.Delay(delay, time, wait.Token), Volatile.Read(ref _changed).Task, .. previousRuns]);
                     await wait.CancelAsync();
                 }
 
@@ -129,13 +158,14 @@ public sealed partial class HttpCheckScheduler(
         }
         finally
         {
-            await Task.WhenAll(running);
+            await Task.WhenAll(running.Values.Select(r => r.Task));
             LogStopped();
         }
     }
 
     /// <summary>Reads the enabled checks: new and changed ones are scheduled soon, removed ones dropped.</summary>
-    private async Task LoadAsync(Dictionary<int, Scheduled> schedule, DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task LoadAsync(
+        Dictionary<int, Scheduled> schedule, ConcurrentDictionary<int, int> latest, DateTimeOffset now, CancellationToken cancellationToken)
     {
         List<HttpCheck> checks;
         try
@@ -154,29 +184,37 @@ public sealed partial class HttpCheckScheduler(
         var ids = checks.Select(c => c.Id).ToHashSet();
         foreach (var id in schedule.Keys.Where(id => !ids.Contains(id)).ToList())
         {
+            LogRemoved(schedule[id].Check.Name);
             schedule.Remove(id);
+            latest.TryRemove(id, out _);
         }
 
         runner.Retain(ids);
 
         foreach (var check in checks)
         {
+            latest[check.Id] = check.Version;
             if (schedule.TryGetValue(check.Id, out var entry) && entry.Check.Version == check.Version)
             {
                 entry.Check = check;
                 continue;
             }
 
+            // A run of an earlier version still going (at most one run per check) holds this one back until it ends.
             var spread = TimeSpan.FromSeconds(Math.Min(check.IntervalSeconds, MaxFirstDelay.TotalSeconds) * Random.Shared.NextDouble());
-            schedule[check.Id] = new Scheduled(check, now + spread) { Running = entry?.Running };
+            schedule[check.Id] = new Scheduled(check, now + spread);
         }
     }
 
-    private async Task RunAsync(HttpCheck check, SemaphoreSlim slots, CancellationToken cancellationToken)
+    private async Task RunAsync(HttpCheck check, SemaphoreSlim slots, ConcurrentDictionary<int, int> latest, CancellationToken cancellationToken)
     {
         try
         {
-            await slots.WaitAsync(cancellationToken);
+            if (!slots.Wait(0, CancellationToken.None))
+            {
+                LogQueued(check.Name);
+                await slots.WaitAsync(cancellationToken);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -185,6 +223,13 @@ public sealed partial class HttpCheckScheduler(
 
         try
         {
+            // Changed, disabled or deleted while waiting for a slot: this version's result would be stale.
+            if (!latest.TryGetValue(check.Id, out var version) || version != check.Version)
+            {
+                LogDropped(check.Name);
+                return;
+            }
+
             await runner.RunAsync(check, manual: false, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -200,8 +245,6 @@ public sealed partial class HttpCheckScheduler(
         }
     }
 
-    private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
-
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class Scheduled(HttpCheck check, DateTimeOffset next)
@@ -210,7 +253,11 @@ public sealed partial class HttpCheckScheduler(
 
         public DateTimeOffset Next { get; set; } = next;
 
-        public Task? Running { get; set; }
+        /// <summary>
+        /// Due and waiting for its previous version's run (logged once). Never reset: it belongs to this version's entry,
+        /// and a newer version gets a new entry.
+        /// </summary>
+        public bool Waiting { get; set; }
     }
 
     [LoggerMessage(LogLevel.Information, "HTTP check scheduler started on this node (leader)")]
@@ -224,6 +271,18 @@ public sealed partial class HttpCheckScheduler(
 
     [LoggerMessage(LogLevel.Debug, "HTTP check {Check} is due while its last run is still going; skipping this run")]
     private partial void LogStillRunning(string check);
+
+    [LoggerMessage(LogLevel.Debug, "HTTP check {Check} changed while its previous version runs; running it once that run ends")]
+    private partial void LogWaiting(string check);
+
+    [LoggerMessage(LogLevel.Debug, "HTTP check {Check} changed or was removed while waiting to run; dropping that run")]
+    private partial void LogDropped(string check);
+
+    [LoggerMessage(LogLevel.Debug, "HTTP check {Check} is waiting for a free slot (HttpChecks:MaxConcurrency)")]
+    private partial void LogQueued(string check);
+
+    [LoggerMessage(LogLevel.Debug, "HTTP check {Check} left the schedule (disabled or deleted)")]
+    private partial void LogRemoved(string check);
 
     [LoggerMessage(LogLevel.Error, "HTTP check {Check} could not be run")]
     private partial void LogRunFailed(Exception exception, string check);
