@@ -2,9 +2,9 @@
 
 **Settings › Storage** shows how much the store holds: events and spans, the hot table, segment files and the last [retention](/operations/retention) run. Admins also get **What fills the store**, a breakdown of the events of a time range (the last hour to the last 30 days; 24 hours by default):
 
-- **Ingest trend:** events per time bucket over the range, with their estimated size. The bucket width is picked for the range (at most 120 buckets: 1 minute for an hour, 15 minutes for a day, 12 hours for 30 days and so on).
+- **Ingest trend:** events per time bucket over the range, and their total estimated size. The bucket width is picked for the range (at most 120 buckets: 1 minute for an hour, 15 minutes for a day, 12 hours for 30 days and so on).
 - **Breakdown** by **service**, **level**, **event type** or **signal**: each group's events, estimated bytes and share of the range. The 10 largest groups are listed, the rest added up as **Other**. Sort by size or by event count.
-- **Noisy event types:** the event types with the most events, each with a link to the Events page filtered on that type (`@EventType = …`) over the same range.
+- **Noisiest event types:** the 10 event types with the most events, each with a link to the Events page filtered on that type (`@EventType = …`) over the same range.
 
 The breakdown counts events only, not spans, and works on both embedded storage and ClickHouse.
 
