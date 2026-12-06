@@ -51,6 +51,16 @@ public sealed class OutboundAddressPolicy
         IPNetwork.Parse("fd20:ce::254/128"),
     ];
 
+    private static readonly IPNetwork[] LocalNetworks =
+    [
+        IPNetwork.Parse("127.0.0.0/8"),
+        IPNetwork.Parse("::1/128"),
+        IPNetwork.Parse("10.0.0.0/8"),
+        IPNetwork.Parse("172.16.0.0/12"),
+        IPNetwork.Parse("192.168.0.0/16"),
+        IPNetwork.Parse("fc00::/7"),
+    ];
+
     private static readonly IPNetwork[] Loopback = [IPNetwork.Parse("127.0.0.0/8"), IPNetwork.Parse("::1/128")];
 
     private static readonly IPNetwork[] Private =
@@ -120,6 +130,19 @@ public sealed class OutboundAddressPolicy
     /// else why not.
     /// </summary>
     public string? CheckHost(Uri uri) => IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) ? Check(ip) : null;
+
+    /// <summary>
+    /// Whether <paramref name="address"/> is on the server's own network, for sending to over plain http: loopback
+    /// (127.0.0.0/8, ::1), RFC 1918 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) or unique local (fc00::/7), as written
+    /// (an IPv4 address in its IPv4-mapped IPv6 form too). Stricter than the policy's private ranges: no shared address
+    /// space (100.64.0.0/10) and no IPv4 address embedded in 6to4, NAT64 or IPv4-compatible IPv6 addresses, which route
+    /// elsewhere.
+    /// </summary>
+    public static bool IsLocalNetwork(IPAddress address)
+    {
+        var ip = address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+        return LocalNetworks.Any(n => n.Contains(ip));
+    }
 
     /// <summary>The IPv4 address an IPv6 address stands for, if any; else the address itself.</summary>
     public static IPAddress Normalize(IPAddress address)

@@ -177,6 +177,14 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         channel.Property(c => c.Url).HasMaxLength(NotificationChannel.MaxUrlLength);
         channel.Property(c => c.Secret).HasMaxLength(NotificationChannel.MaxSecretLength);
         channel.Property(c => c.Recipients).HasMaxLength(NotificationChannel.MaxRecipientsLength);
+        channel.Property(c => c.Token).HasMaxLength(NotificationChannel.MaxTokenLength);
+        channel.Property(c => c.Severity).HasMaxLength(NotificationChannel.MaxSeverityLength);
+        channel.Property(c => c.Project).HasMaxLength(NotificationChannel.MaxProjectLength);
+        channel.Property(c => c.IssueType).HasMaxLength(NotificationChannel.MaxIssueTypeLength);
+        channel.Property(c => c.Labels).HasMaxLength(NotificationChannel.MaxLabelsLength);
+        channel.Property(c => c.Username).HasMaxLength(NotificationChannel.MaxUsernameLength);
+        channel.Property(c => c.TitleTemplate).HasMaxLength(NotificationChannel.MaxTitleTemplateLength);
+        channel.Property(c => c.BodyTemplate).HasMaxLength(NotificationChannel.MaxBodyTemplateLength);
         channel.HasOne<PluginInstance>().WithMany().HasForeignKey(c => c.PluginInstanceId).OnDelete(DeleteBehavior.Restrict);
 
         // A grouped rule's groups: deleting the rule drops them.

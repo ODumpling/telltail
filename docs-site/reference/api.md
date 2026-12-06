@@ -219,9 +219,9 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `DELETE` | `/api/alerts/{id}/groups/{groupId}` | Editor | Remove one group of a grouped rule (its state, mute and deliveries; no resolve is sent, a history entry `removed` is recorded): for a group gone for good that would never resolve, such as one firing on no events. It is tracked afresh if the results have it again |
 | `DELETE` | `/api/alerts/{id}` | Editor | Delete |
 | `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |
-| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients and plugin instance only for Editors) |
-| `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients?, pluginInstanceId? }`; kinds `email`, `slack`, `teams`, `webhook`, `plugin` (a [plugin](/features/plugins) instance with the `notifier` capability) |
-| `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel |
+| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients, plugin instance and the settings below only for Editors). The token is never returned: `hasToken` says whether one is saved |
+| `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients?, pluginInstanceId?, token?, severity?, project?, issueType?, labels?, username?, titleTemplate?, bodyTemplate? }`; kinds `email`, `slack`, `teams`, `webhook`, `plugin` (a [plugin](/features/plugins) instance with the `notifier` capability), `pagerduty`, `opsgenie`, `github` and `jira` ([paging and issue channels](/features/dashboards-alerts#paging-and-issue-channels): `token` is the routing key, API key or token; `url` the API address, empty for the default, required for Jira; `severity` the PagerDuty severity or Opsgenie priority; `project` the GitHub `owner/repo` or Jira project key; `issueType` and `username` for Jira; `labels` comma-separated; `titleTemplate` and `bodyTemplate` with placeholders) |
+| `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel (`token` left out or null keeps the saved one only if the kind and the address it is sent to stay the same: an empty `url` and the service's own address count as the same; otherwise it must be given again) |
 | `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
 | `POST` | `/api/alerts/channels/{id}/test` | Editor | Send a test notification → `{ delivered, error }` |
 
