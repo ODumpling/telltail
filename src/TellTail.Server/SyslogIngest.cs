@@ -40,7 +40,7 @@ public sealed class SyslogListeners(
     TimeProvider time,
     ILogger<SyslogListeners> logger)
     : NetworkListeners<SyslogListenerOptions>(
-        "Syslog", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Syslog, ingestOptions, queue, redaction, environment, time, logger)
+        "Syslog", "syslog", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Syslog, ingestOptions, queue, redaction, environment, time, logger)
 {
     /// <summary>
     /// The most <see cref="ListenerByteBudget.Estimate"/> gives for a message of <paramref name="messageBytes"/> bytes
@@ -49,19 +49,22 @@ public sealed class SyslogListeners(
     public static long MaxEstimate(int messageBytes, IReadOnlyDictionary<string, string> properties)
     {
         // The parser's properties: structured data (names of SD-ID.PARAM-NAME), facility, severity, msgid and
-        // sd.truncated; each value's JSON beyond its text (quotes, commas, a short constant) within 32 bytes.
+        // sd.truncated; each value's JSON beyond its text (quotes, commas, a short constant) within 32 bytes, and its
+        // rows (its own, and an array's end when a param repeats).
         const int ParserProperties = SyslogParser.MaxStructuredData + 4;
-        const long PerProperty = ListenerByteBudget.PropertyBytes + (2 * ((2 * SyslogParser.MaxStructuredDataName) + 1)) + 32 + ListenerByteBudget.ArrayItemBytes;
+        const long PerProperty = ListenerByteBudget.PropertyBytes + (2 * ((2 * SyslogParser.MaxStructuredDataName) + 1)) + 32
+            + (2 * ListenerByteBudget.RowBytes);
 
         // The message, service and resource values are disjoint parts of the text, at most a character per byte (2
-        // bytes each); the JSON values (msgid, SD values) too, at most 6 bytes per character (\uXXXX escapes). The
-        // host may instead be the sender's address.
-        var size = ListenerByteBudget.EventBytes + (8L * messageBytes) + (ParserProperties * PerProperty)
+        // bytes each); the JSON values (msgid, SD values) too, at most 6 bytes per character (\uXXXX escapes), and the
+        // row of each value of a repeated param (one per ` a=""`, 5 bytes or more). The host may instead be the
+        // sender's address.
+        var size = ListenerByteBudget.EventBytes + (2 * ListenerByteBudget.MaxLevelLength) + (8L * messageBytes) + (ParserProperties * PerProperty)
             + (2 * ListenerByteBudget.PropertyBytes) + ListenerByteBudget.Text(SyslogParser.HostResource)
             + ListenerByteBudget.Text(SyslogParser.ProcessIdResource) + (2 * ListenerByteBudget.MaxAddressLength);
         foreach (var (name, value) in properties)
         {
-            size += ListenerByteBudget.PropertyBytes + ListenerByteBudget.Text(name) + (6L * value.Length) + 2;
+            size += ListenerByteBudget.PropertyBytes + ListenerByteBudget.Text(name) + (6L * value.Length) + 2 + ListenerByteBudget.RowBytes;
         }
 
         return size;
@@ -86,6 +89,8 @@ public sealed class SyslogListeners(
         Metrics.Received(listener.Name, frame.Truncated);
         return Parse(listener, frame.Data.Span, remote);
     }
+
+    protected override long MaxEstimate(Listener listener, int messageBytes) => MaxEstimate(messageBytes, listener.Options.Properties);
 
     private LogEvent Parse(Listener listener, ReadOnlySpan<byte> message, EndPoint? remote) =>
         SyslogParser.Parse(message, Time.GetUtcNow(), listener.Options.Format, Address(remote)?.ToString(), (TimeZoneInfo)listener.State!);

@@ -158,6 +158,10 @@ spec:
               value: /etc/telltail/syslog/{{ $i }}/tls.key
             {{- end }}
             {{- end }}
+            {{- with .Values.syslog.maxBufferedBytes }}
+            - name: Ingest__Syslog__MaxBufferedBytes
+              value: {{ . | int64 | quote }}
+            {{- end }}
             {{- range $i, $listener := .Values.gelf.listeners }}
             {{- $key := printf "Ingest__Gelf__Listeners__%d__" $i }}
             - name: {{ $key }}Protocol
@@ -194,6 +198,10 @@ spec:
             - name: {{ $key }}Certificate__KeyPath
               value: /etc/telltail/gelf/{{ $i }}/tls.key
             {{- end }}
+            {{- end }}
+            {{- with .Values.gelf.maxBufferedBytes }}
+            - name: Ingest__Gelf__MaxBufferedBytes
+              value: {{ . | int64 | quote }}
             {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}

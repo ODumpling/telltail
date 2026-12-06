@@ -33,10 +33,23 @@ public sealed class GelfListenerOptions : ListenerOptions
     public const int DefaultMaxMessageSize = 1024 * 1024;
 
     /// <summary>
-    /// The largest message taken, in bytes: decompressed, and for a chunked UDP message also its chunks together.
-    /// Larger messages are dropped (counted).
+    /// The default <see cref="MaxMessageSize"/> of UDP listeners: lower, as a small compressed datagram from anyone who
+    /// can reach the port may expand to it.
     /// </summary>
-    public override int MaxMessageSize { get; set; } = DefaultMaxMessageSize;
+    public const int DefaultUdpMaxMessageSize = 128 * 1024;
+
+    private int? _maxMessageSize;
+
+    /// <summary>
+    /// The largest message taken, in bytes: decompressed, and for a chunked UDP message also its chunks together.
+    /// Larger messages are dropped (counted). Unset: <see cref="DefaultUdpMaxMessageSize"/> for UDP,
+    /// <see cref="DefaultMaxMessageSize"/> for TCP and TLS.
+    /// </summary>
+    public override int MaxMessageSize
+    {
+        get => _maxMessageSize ?? (Protocol == ListenerProtocol.Udp ? DefaultUdpMaxMessageSize : DefaultMaxMessageSize);
+        set => _maxMessageSize = value;
+    }
 
     internal override string SectionName => GelfOptions.SectionName;
 }

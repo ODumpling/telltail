@@ -613,6 +613,23 @@ public sealed class ListenerByteBudgetTests
     }
 
     [Fact]
+    public async Task Reserved_room_is_adjusted_to_the_estimate_and_wakes_a_waiter()
+    {
+        var budget = new ListenerByteBudget(1000);
+        Assert.True(budget.TryTake(900)); // reserved for a frame not parsed yet
+        var waiting = budget.TakeAsync(500, Ct).AsTask();
+        await Task.Delay(50, Ct);
+        Assert.False(waiting.IsCompleted);
+
+        budget.Adjust(900, 300); // parsed: its estimate is less
+        await waiting.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        Assert.Equal(800, budget.Used);
+
+        budget.Adjust(300, 400); // more than reserved (never for a correct maximum): taken without waiting
+        Assert.Equal(900, budget.Used);
+    }
+
+    [Fact]
     public async Task Waiting_take_goes_on_once_room_is_released()
     {
         var budget = new ListenerByteBudget(1000);

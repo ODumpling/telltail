@@ -35,7 +35,7 @@ public sealed class IngestMetrics
     /// <summary><c>telltail.ingest.gelf.*</c>.</summary>
     internal ListenerMetrics Gelf { get; }
 
-    /// <param name="reason"><c>duplicate</c>, <c>invalid</c> or <c>full</c>, recorded as the <c>reason</c> tag.</param>
+    /// <param name="reason"><c>duplicate</c>, <c>invalid</c> or <c>full</c> (no room even with every other message dropped), recorded as the <c>reason</c> tag.</param>
     internal void GelfChunkDropped(string reason) => _gelfChunksDropped.Add(1, new KeyValuePair<string, object?>("reason", reason));
 
     internal void ObserveQueueDepth(Func<long> depth) =>
@@ -93,6 +93,9 @@ internal sealed class ListenerMetrics
             _truncated?.Add(1, tag);
         }
     }
+
+    /// <summary>Several messages received at once (e.g. chunked messages dropped incomplete).</summary>
+    public void Received(string protocol, int messages) => _received.Add(messages, new KeyValuePair<string, object?>("protocol", protocol));
 
     /// <param name="reason">Why (<c>queue_full</c>, <c>error</c>, <c>shutdown</c>, or the format's own), recorded as the <c>reason</c> tag.</param>
     public void Dropped(string reason, int messages) => _dropped.Add(messages, new KeyValuePair<string, object?>("reason", reason));

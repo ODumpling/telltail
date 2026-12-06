@@ -154,9 +154,10 @@ public sealed class GelfChunkAssemblerTests
         Assert.Equal(0, assembler.PendingBytes);
         Assert.Equal(0, assembler.PendingMessages);
 
-        // The last chunk, too late: starts a new message that never completes.
-        Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(chunks[2], Sender, T(5.5), out _, out _));
-        Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(Chunks(2, "z"u8.ToArray(), 2)[0], Sender, T(11), out _, out var expired));
+        // The last chunk, too late: ignored while the dropped message is remembered, then the start of a new one.
+        Assert.Equal(GelfChunkOutcome.Duplicate, assembler.Add(chunks[2], Sender, T(9.9), out _, out _));
+        Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(chunks[2], Sender, T(10), out _, out _));
+        Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(Chunks(2, "z"u8.ToArray(), 2)[0], Sender, T(15), out _, out var expired));
         Assert.Equal(1, expired);
     }
 
@@ -225,23 +226,86 @@ public sealed class GelfChunkAssemblerTests
     }
 
     [Fact]
-    public void Messages_and_bytes_in_flight_are_capped()
+    public void Completed_messages_do_not_count_against_the_cap()
     {
-        var byCount = new GelfChunkAssembler(1024, 2, 1 << 20, Timeout);
-        byCount.Add(Chunk(1, 0, 2, "a"u8), Sender, T(0), out _, out _);
-        byCount.Add(Chunk(2, 0, 2, "a"u8), Sender, T(0), out _, out _);
-        Assert.Equal(GelfChunkOutcome.Full, byCount.Add(Chunk(3, 0, 2, "a"u8), Sender, T(0), out _, out _));
-        Assert.Equal(GelfChunkOutcome.Complete, byCount.Add(Chunk(1, 1, 2, "b"u8), Sender, T(0), out _, out _));
+        var assembler = new GelfChunkAssembler(1024, 1000, 1 << 20, Timeout);
+        for (ulong id = 0; id < 1000; id++)
+        {
+            Assert.Equal(GelfChunkOutcome.Complete, assembler.Add(Chunk(id, 0, 1, "a"u8), Sender, T(0), out _, out _));
+        }
 
-        // Room again once the first ones time out.
-        Assert.Equal(GelfChunkOutcome.Pending, byCount.Add(Chunk(3, 0, 2, "a"u8), Sender, T(5), out _, out var expired));
-        Assert.Equal(1, expired);
+        Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(Chunk(1000, 0, 2, "a"u8), Sender, T(0), out _, out var dropped));
+        Assert.Equal(0, dropped);
+        Assert.Equal(1000, assembler.DoneMessages);
 
-        var byBytes = new GelfChunkAssembler(1024, 10, 6, Timeout);
-        Assert.Equal(GelfChunkOutcome.Pending, byBytes.Add(Chunk(1, 0, 2, "aaaa"u8), Sender, T(0), out _, out _));
-        Assert.Equal(GelfChunkOutcome.Full, byBytes.Add(Chunk(2, 0, 2, "bbb"u8), Sender, T(0), out _, out _));
-        Assert.Equal(GelfChunkOutcome.Complete, byBytes.Add(Chunk(1, 1, 2, "aa"u8), Sender, T(0), out _, out _));
-        Assert.Equal(0, byBytes.PendingBytes);
+        // Remembered done messages are bounded too, the oldest forgotten first.
+        for (ulong id = 2000; id < 7000; id++)
+        {
+            assembler.Add(Chunk(id, 0, 1, "a"u8), Sender, T(1), out _, out _);
+        }
+
+        Assert.Equal(GelfChunkAssembler.MaxDone, assembler.DoneMessages);
+        Assert.Equal(GelfChunkOutcome.Complete, assembler.Add(Chunk(0, 0, 1, "a"u8), Sender, T(1), out _, out _));
+        Assert.Equal(GelfChunkOutcome.Duplicate, assembler.Add(Chunk(6999, 0, 1, "a"u8), Sender, T(1), out _, out _));
+    }
+
+    [Fact]
+    public void Sender_past_its_share_drops_its_own_oldest_and_keeps_no_one_else_out()
+    {
+        var assembler = new GelfChunkAssembler(1024, 8, 1 << 20, Timeout);
+        var other = IPAddress.Parse("10.0.0.2");
+        Assert.Equal(2, assembler.SenderMessages);
+        assembler.Add(Chunk(1, 0, 2, "a"u8), other, T(0), out _, out _);
+        for (ulong id = 1; id <= 50; id++)
+        {
+            Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(Chunk(id, 0, 2, "a"u8), Sender, T(1), out _, out var dropped));
+            Assert.Equal(id > 2 ? 1 : 0, dropped);
+        }
+
+        Assert.Equal(3, assembler.PendingMessages);
+        Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(Chunk(2, 0, 2, "a"u8), other, T(2), out _, out var none));
+        Assert.Equal(0, none);
+        Assert.Equal(GelfChunkOutcome.Complete, assembler.Add(Chunk(1, 1, 2, "b"u8), other, T(2), out _, out _));
+        Assert.Equal(GelfChunkOutcome.Complete, assembler.Add(Chunk(50, 1, 2, "b"u8), Sender, T(2), out _, out _));
+        Assert.Equal(GelfChunkOutcome.Duplicate, assembler.Add(Chunk(1, 1, 2, "b"u8), Sender, T(2), out _, out _));
+
+        // Bytes too: a quarter of them each.
+        var bytes = new GelfChunkAssembler(1024, 100, 16, Timeout);
+        Assert.Equal(GelfChunkOutcome.Pending, bytes.Add(Chunk(1, 0, 2, "aaa"u8), Sender, T(0), out _, out _));
+        Assert.Equal(GelfChunkOutcome.Pending, bytes.Add(Chunk(2, 0, 2, "bb"u8), Sender, T(0), out _, out var evicted));
+        Assert.Equal(1, evicted);
+        Assert.Equal(GelfChunkOutcome.Pending, bytes.Add(Chunk(1, 0, 2, "cccc"u8), other, T(0), out _, out _));
+        Assert.Equal(6, bytes.PendingBytes);
+        Assert.Equal(GelfChunkOutcome.Full, bytes.Add(Chunk(3, 0, 2, "ddddd"u8), Sender, T(0), out _, out _));
+    }
+
+    [Fact]
+    public void When_full_the_oldest_incomplete_message_is_dropped()
+    {
+        var assembler = new GelfChunkAssembler(1024, 4, 1 << 20, Timeout);
+        var senders = Enumerable.Range(1, 5).Select(i => IPAddress.Parse($"10.0.1.{i}")).ToArray();
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(Chunk(1, 0, 2, "a"u8), senders[i], T(i), out _, out _));
+        }
+
+        Assert.Equal(GelfChunkOutcome.Pending, assembler.Add(Chunk(1, 0, 2, "a"u8), senders[4], T(4), out _, out var dropped));
+        Assert.Equal(1, dropped);
+        Assert.Equal(4, assembler.PendingMessages);
+        Assert.Equal(GelfChunkOutcome.Duplicate, assembler.Add(Chunk(1, 1, 2, "b"u8), senders[0], T(4), out _, out _));
+        Assert.Equal(GelfChunkOutcome.Complete, assembler.Add(Chunk(1, 1, 2, "b"u8), senders[1], T(4), out _, out _));
+
+        // By bytes too.
+        var bytes = new GelfChunkAssembler(1024, 100, 12, Timeout);
+        for (var i = 0; i < 4; i++)
+        {
+            bytes.Add(Chunk(1, 0, 2, "aaa"u8), senders[i], T(i), out _, out _);
+        }
+
+        Assert.Equal(GelfChunkOutcome.Pending, bytes.Add(Chunk(1, 0, 2, "bb"u8), senders[4], T(4), out _, out var evicted));
+        Assert.Equal(1, evicted);
+        Assert.Equal(11, bytes.PendingBytes);
+        Assert.Equal(GelfChunkOutcome.Duplicate, bytes.Add(Chunk(1, 1, 2, "c"u8), senders[0], T(4), out _, out _));
     }
 
     private static TimeSpan T(double seconds) => TimeSpan.FromSeconds(seconds);
@@ -307,10 +371,23 @@ public sealed class GelfFrameReaderTests
         Assert.Equal([false, true], frames.Select(f => f.Truncated));
     }
 
-    private static async Task<List<(string Text, bool Truncated)>> Read(string payload, int max, bool trickle = false)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Small_frames_after_large_ones_are_read_whole(bool trickle)
+    {
+        // Large frames grow the buffer, which is swapped for a small one after them.
+        var big = "{\"m\":\"" + new string('x', 200_000) + "\"}";
+        var frames = await Read($"{{\"a\":1}}\0{big}\0{{\"b\":2}}\0{big}\0{big}\0{{\"c\":3}}\0", 1024 * 1024, trickle, chunk: 1000);
+
+        Assert.Equal(["{\"a\":1}", big, "{\"b\":2}", big, big, "{\"c\":3}"], frames.Select(f => f.Text));
+        Assert.All(frames, f => Assert.False(f.Truncated));
+    }
+
+    private static async Task<List<(string Text, bool Truncated)>> Read(string payload, int max, bool trickle = false, int chunk = 3)
     {
         var bytes = Encoding.UTF8.GetBytes(payload);
-        using var reader = new GelfFrameReader(trickle ? new TrickleStream(bytes) : new MemoryStream(bytes), max);
+        using var reader = new GelfFrameReader(trickle ? new TrickleStream(bytes, chunk) : new MemoryStream(bytes), max);
         var frames = new List<(string, bool)>();
         while (await reader.ReadAsync(TestContext.Current.CancellationToken) is { } frame)
         {
@@ -320,10 +397,10 @@ public sealed class GelfFrameReaderTests
         return frames;
     }
 
-    /// <summary>Returns at most 3 bytes per read, so frames span reads.</summary>
-    private sealed class TrickleStream(byte[] data) : MemoryStream(data)
+    /// <summary>Returns at most <paramref name="chunk"/> bytes per read, so frames span reads.</summary>
+    private sealed class TrickleStream(byte[] data, int chunk) : MemoryStream(data)
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            base.ReadAsync(buffer[..Math.Min(3, buffer.Length)], cancellationToken);
+            base.ReadAsync(buffer[..Math.Min(chunk, buffer.Length)], cancellationToken);
     }
 }

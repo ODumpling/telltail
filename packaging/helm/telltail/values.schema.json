@@ -205,6 +205,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "maxBufferedBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
         "listeners": {
           "type": "array",
           "items": {
@@ -338,6 +342,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "maxBufferedBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
         "listeners": {
           "type": "array",
           "items": {

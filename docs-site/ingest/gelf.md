@@ -51,7 +51,7 @@ The same in `appsettings.json`:
 | `Address` | — | IP address to listen on; unset is every address, IPv6 and IPv4 |
 | `MinimumLevel` | — | Messages below this level are dropped on arrival |
 | `Properties:<name>` | — | Added to every event as text, overriding a property of the same name |
-| `MaxMessageSize` | `1048576` | Larger messages are dropped (counted): decompressed, and for a chunked UDP message also its chunks together (1024 to 8388608) |
+| `MaxMessageSize` | `131072` for UDP, 1048576 for TCP and TLS | Larger messages are dropped (counted): decompressed, and for a chunked UDP message also its chunks together (1024 to 8388608). Lower for UDP, as anyone who reaches the port can send a small compressed datagram that expands to it |
 | `MaxConnections` | `100` | TCP and TLS: more connections at once are closed on arrival |
 | `IdleTimeout` | `01:00:00` | TCP and TLS: a connection that completes no message for this long is closed (at most `49.17:02:47`) |
 | `FirstMessageTimeout` | `00:00:30` | TCP and TLS: while more than half of `MaxConnections` are open, a connection that has completed no message this long after it opened (TLS: after its handshake) is closed, so silent connections can't hold every slot. With slots to spare, a quiet connection stays until `IdleTimeout` |
@@ -61,7 +61,7 @@ The same in `appsettings.json`:
 
 Two settings apply to all GELF listeners:
 
-- `Ingest:Gelf:MaxBufferedBytes` (64 MiB by default) caps the memory taken by messages received but not yet queued for storage, across the GELF listeners; syslog has a budget of its own. It must hold at least one message of each listener's `MaxMessageSize` at its largest once parsed (about 12.7 MB for 1 MiB; raise it to about 101 MB for 8 MiB), or startup fails. See [Limits and delivery](#limits-and-delivery).
+- `Ingest:Gelf:MaxBufferedBytes` (64 MiB by default) caps the memory taken by messages received but not yet queued for storage, across the GELF listeners; syslog has a budget of its own. It must hold at least one message of each listener's `MaxMessageSize` at its largest once parsed (about 1.8 MB for 128 KiB and 13.7 MB for 1 MiB; raise it to about 109 MB for 8 MiB), or startup fails. See [Limits and delivery](#limits-and-delivery).
 - `Ingest:Gelf:HttpMaxMessageSize` (1 MiB) is the largest message `POST /ingest/gelf` takes.
 
 Startup fails, naming the setting, when a listener is invalid: an unknown protocol, no port, a port that is already taken, a TLS listener without a readable certificate, and so on. TCP and TLS listeners behave like [syslog's](/ingest/syslog#limits-and-delivery) (connection limit, idle and first-message timeouts, back-pressure), and TLS certificates are loaded the same way ([TLS](/ingest/syslog#tls)).
@@ -79,12 +79,12 @@ Startup fails, naming the setting, when a listener is invalid: an unknown protoc
 | `short_message` | `@Message`, `@MessageTemplate` | Required: a message without one is dropped (counted) |
 | `full_message` | `full_message` property | Often a stack trace or the full text of a long message |
 | `timestamp` | `@Timestamp` | Seconds since the epoch, with a fraction (`1765022400.123`). Also a numeric or ISO 8601 string. Missing, unreadable or outside 1970 to 2149-06-06: the time it was received |
-| `level` | `@Level` | A syslog severity, mapped as for [syslog](/ingest/syslog#mapping) (0–2 `Fatal`, 3 `Error`, 4 `Warning`, 5–6 `Information`, 7 `Debug`), with its name kept as the `severity` property (`err`, `info`, ...). A level name (`"error"`) is normalized like any other level. Missing: `Information` |
+| `level` | `@Level` | A syslog severity, mapped as for [syslog](/ingest/syslog#mapping) (0–2 `Fatal`, 3 `Error`, 4 `Warning`, 5–6 `Information`, 7 `Debug`), with its name kept as the `severity` property (`err`, `info`, ...). Also a numeric string (`"3"`) or a whole number written with a fraction (`3.0`); above 7 is `Debug`, below 0 `Fatal`. A level name (`"error"`) is normalized like any other level. Missing: `Information`. Anything else (`3.5`, a name TellTail doesn't know, a number of more than 20 characters) is `Information`, with the value as sent, cut to 64 characters, in the `gelf.level` property |
 | `host` | `@Resource.host.name` | Missing (UDP, TCP, TLS): the sender's IP address |
 | `_<name>` (additional fields) | `<name>` property | Typed as sent: strings, numbers, booleans (and arrays or objects, which the spec doesn't define). `_id` is skipped, as the spec asks |
 | `_service`, `_application_name`, `_app`, `_container_name` | `@Service` | The first of these, in this order, that is non-empty text. The field stays a property too |
 | `facility`, `line`, `file` | properties of those names | Deprecated in GELF 1.1, kept as sent |
-| `version` | — | `1.0`, `1.1` or missing; another version is dropped as invalid |
+| `version` | — | Not checked: senders write it in different ways (`"1.1"`, `1.1`, `"1"`), and a message isn't dropped for it |
 | Other fields (not `_`-prefixed, not in the spec) | properties of those names | An additional field of the same name wins; the spec's fields win over both |
 
 A message that isn't a JSON object, or nests deeper than 16 levels, is dropped as invalid. Invalid UTF-8 and lone surrogates make it invalid too; a NUL character in the message, host or service becomes `U+FFFD`. At most 256 additional (and other) fields are kept per message, and a field whose name is longer than 128 characters is skipped; when any are skipped, `gelf.truncated` = `true`.
@@ -165,10 +165,10 @@ curl -X POST https://telltail.example.com/ingest/gelf \
 
 ## Limits and delivery
 
-- Messages larger than `MaxMessageSize` (1 MiB by default), decompressed or reassembled, are dropped, not cut: a cut message is no valid JSON. Decompression stops at the limit, so a small compressed datagram can't expand without bound.
-- Chunked UDP messages: up to 128 chunks, complete within 5 seconds. Each UDP listener reassembles at most 1000 messages and 32 MiB of chunks at once; chunks beyond that are ignored (counted). This memory is outside `MaxBufferedBytes`.
+- Messages larger than `MaxMessageSize` (128 KiB for UDP, 1 MiB for TCP and TLS by default), decompressed or reassembled, are dropped, not cut: a cut message is no valid JSON. Decompression stops at the limit, so a small compressed datagram can't expand without bound. The guard is per message only: a stream of small datagrams that each expand to `MaxMessageSize` is held back by `Ingest:Gelf:MaxBufferedBytes` while it waits (UDP datagrams past it are dropped), and once queued for storage by the ingest queue, which is bounded by its count of events (`Ingest:QueueCapacity`, 50000), not their size. So the UDP limit is low by default; raise it only on a port that only trusted senders reach.
+- Chunked UDP messages: up to 128 chunks, complete within 5 seconds. Each UDP listener reassembles at most 1000 incomplete messages and 32 MiB of chunks at once, and one sender (address) at most a quarter of each. A chunk that doesn't fit drops the oldest incomplete message, the sender's own first while it is past its share, so one sender can't keep others out (counted as `incomplete`); a chunk that can't fit even then is ignored (counted). Up to 4096 completed or dropped messages are remembered for 5 seconds apart from these, so their late chunks are ignored. This memory is outside `MaxBufferedBytes`.
 - Every message goes through the same ingest queue as HTTP ingest, with the default [redaction](/ingest/redaction) rules (key rules don't apply: there is no key) and the listener's minimum level and properties.
-- UDP, TCP and TLS have no acknowledgements. While the ingest queue is full, received messages wait (up to 10000, and up to roughly `Ingest:Gelf:MaxBufferedBytes` of memory, estimated from each parsed message) and are retried; when that fills too, TCP and TLS connections stop being read (senders buffer or block) and UDP datagrams are dropped. As for syslog, the one message each open connection may hold while it waits, and its frame buffer, are outside the budget.
+- UDP, TCP and TLS have no acknowledgements. While the ingest queue is full, received messages wait (up to 10000, and up to roughly `Ingest:Gelf:MaxBufferedBytes` of memory, estimated from each parsed message) and are retried; when that fills too, TCP and TLS connections stop being read (senders buffer or block) and UDP datagrams are dropped. A TCP or TLS message takes its room before it's parsed (the most it can take, until it's parsed), so what is outside the budget is each open connection's frame buffer (up to `MaxMessageSize`; a buffer grown for a message over 64 KiB is given back once it's read), the datagram each UDP listener is parsing, and chunk reassembly.
 - Messages received but not yet queued when the server stops are lost. The server stops listening first.
 - Message contents are never written to the server's log.
 
@@ -176,9 +176,9 @@ Metrics (meter `TellTail.Ingest`):
 
 | Metric | Meaning |
 | --- | --- |
-| `telltail.ingest.gelf.messages.received` | Messages received whole over UDP, TCP or TLS (a chunked one once all its chunks are in), by `protocol` (`udp`, `tcp`, `tls`) |
-| `telltail.ingest.gelf.messages.dropped` | Messages not stored, by `reason`: `invalid` (not GELF, or broken compressed data), `too_large`, `incomplete` (chunks missing after 5 seconds), `queue_full` (UDP while back-pressured), `error`, `shutdown` |
-| `telltail.ingest.gelf.chunks.dropped` | UDP chunks ignored, by `reason`: `duplicate` (also late chunks of a message already complete or dropped), `invalid` (a malformed chunk header), `full` (reassembly limits reached) |
+| `telltail.ingest.gelf.messages.received` | Messages received over UDP, TCP or TLS (a chunked one once all its chunks are in, or when it is dropped incomplete or too large), by `protocol` (`udp`, `tcp`, `tls`) |
+| `telltail.ingest.gelf.messages.dropped` | Messages not stored, by `reason`: `invalid` (not GELF, or broken compressed data), `too_large`, `incomplete` (chunks missing after 5 seconds, or the oldest dropped to make room), `queue_full` (UDP while back-pressured), `error`, `shutdown` |
+| `telltail.ingest.gelf.chunks.dropped` | UDP chunks ignored, by `reason`: `duplicate` (also late chunks of a message already complete or dropped), `invalid` (a malformed chunk header), `full` (no room even with every other message dropped) |
 | `telltail.ingest.gelf.connections` | Open TCP and TLS connections, by `protocol` |
 | `telltail.ingest.gelf.connections.refused` | Connections closed on arrival (`MaxConnections`), by `protocol` |
 
@@ -204,6 +204,7 @@ gelf:
   service:
     type: LoadBalancer
     loadBalancerSourceRanges: [10.0.0.0/8]
+  maxBufferedBytes: 134217728   # optional: Ingest:Gelf:MaxBufferedBytes (8 MiB messages need about 109 MB)
 ```
 
 A `LoadBalancer` Service with both UDP and TCP ports needs Kubernetes 1.26 or later and a provider that supports mixed protocols. `POST /ingest/gelf` goes through the chart's main Service and Ingress like other HTTP ingest.

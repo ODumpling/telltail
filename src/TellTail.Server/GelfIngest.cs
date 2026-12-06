@@ -57,7 +57,7 @@ public sealed class GelfListeners : NetworkListeners<GelfListenerOptions>
         IHostEnvironment environment,
         TimeProvider time,
         ILogger<GelfListeners> logger)
-        : base("GELF", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Gelf, ingestOptions, queue, redaction, environment, time, logger)
+        : base("GELF", "GELF", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Gelf, ingestOptions, queue, redaction, environment, time, logger)
     {
         _metrics = metrics;
         _started = time.GetTimestamp();
@@ -69,18 +69,21 @@ public sealed class GelfListeners : NetworkListeners<GelfListenerOptions>
     /// </summary>
     public static long MaxEstimate(int messageBytes, IReadOnlyDictionary<string, string> properties)
     {
-        // Each byte of the JSON is in at most one field: as text (message, host, a name) 2 bytes per byte, or kept as
-        // JSON, its byte with the metadata of the items inside it (16 bytes per array item of at least 2 bytes, 32 per
-        // object property of at least 5) and numbers rewritten longer (1e400: 23 bytes) within 9; the service is a
-        // field's text kept as JSON too (3). Then each property's entry, the parser's own few, and the host, which may
-        // instead be the sender's address.
+        // Each byte of the JSON is in at most one field. As text (message, host, a name) it takes at most 2 bytes. Kept
+        // as JSON, it takes itself and at most 12 bytes of rows, as each row has a byte of its own (a primitive, the
+        // [ or { and the ] or } of an array or object, the "": of a name): 13 bytes (arrays nested 14 deep come
+        // closest: 12.6). Numbers rewritten longer (1e400, 5 bytes: 23 bytes and a row) and characters escaped when a
+        // value is rewritten (an emoji, 4 bytes: 12) stay within that; so do the service, a field's text kept as JSON
+        // too (3 bytes and a row), and a level that maps to no level, kept as JSON text (at most 6 bytes per character,
+        // with its quotes and a row) from at least a byte per character. Then each property's entry, the parser's own
+        // few, the level's name, and the host, which may instead be the sender's address.
         const int PerProperty = ListenerByteBudget.PropertyBytes + 64;
-        var size = ListenerByteBudget.EventBytes + (12L * messageBytes)
+        var size = ListenerByteBudget.EventBytes + (2 * ListenerByteBudget.MaxLevelLength) + (13L * messageBytes)
             + ((GelfParser.MaxProperties + GelfParser.FixedProperties) * (long)PerProperty)
             + ListenerByteBudget.PropertyBytes + ListenerByteBudget.Text(GelfParser.HostResource) + (2 * ListenerByteBudget.MaxAddressLength);
         foreach (var (name, value) in properties)
         {
-            size += ListenerByteBudget.PropertyBytes + ListenerByteBudget.Text(name) + (6L * value.Length) + 2;
+            size += ListenerByteBudget.PropertyBytes + ListenerByteBudget.Text(name) + (6L * value.Length) + 2 + ListenerByteBudget.RowBytes;
         }
 
         return size;
@@ -98,13 +101,15 @@ public sealed class GelfListeners : NetworkListeners<GelfListenerOptions>
         }
 
         var reassembly = (Reassembly)listener.State!;
-        var outcome = reassembly.Assembler.Add(datagram.Span, Address(remote), Now, out var message, out var expired);
-        Incomplete(expired);
+        var outcome = reassembly.Assembler.Add(datagram.Span, Address(remote), Now, out var message, out var dropped);
+        Incomplete(dropped);
         switch (outcome)
         {
             case GelfChunkOutcome.Complete:
                 return Parse(listener, message!, remote, compressed: true);
             case GelfChunkOutcome.TooLarge:
+                // A message, dropped: received, so the counts add up.
+                Metrics.Received(listener.Name);
                 Metrics.Dropped("too_large", 1);
                 break;
             case GelfChunkOutcome.Duplicate:
@@ -137,6 +142,8 @@ public sealed class GelfListeners : NetworkListeners<GelfListenerOptions>
         return Parse(listener, frame.Data, remote, compressed: false);
     }
 
+    protected override long MaxEstimate(Listener listener, int messageBytes) => MaxEstimate(messageBytes, listener.Options.Properties);
+
     private TimeSpan Now => Time.GetElapsedTime(_started);
 
     private LogEvent? Parse(Listener listener, ReadOnlyMemory<byte> payload, EndPoint? remote, bool compressed)
@@ -165,11 +172,15 @@ public sealed class GelfListeners : NetworkListeners<GelfListenerOptions>
         return e;
     }
 
-    /// <summary>Chunked messages dropped incomplete (not all chunks within <see cref="ChunkTimeout"/>).</summary>
+    /// <summary>
+    /// Chunked messages dropped incomplete (not all chunks within <see cref="ChunkTimeout"/>, or the oldest dropped to
+    /// make room): received, and dropped.
+    /// </summary>
     private void Incomplete(int messages)
     {
         if (messages > 0)
         {
+            Metrics.Received("udp", messages);
             Metrics.Dropped("incomplete", messages);
         }
     }

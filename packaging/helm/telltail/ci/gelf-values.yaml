@@ -19,7 +19,5 @@ gelf:
     type: LoadBalancer
     externalTrafficPolicy: Local
     loadBalancerSourceRanges: [10.0.0.0/8]
-env:
-  # One 8 MiB message needs about 101 MB of buffer once parsed.
-  - name: Ingest__Gelf__MaxBufferedBytes
-    value: "134217728"
+  # One 8 MiB message needs about 109 MB of buffer once parsed.
+  maxBufferedBytes: 134217728

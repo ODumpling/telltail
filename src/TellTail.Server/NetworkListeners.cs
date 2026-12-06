@@ -23,8 +23,9 @@ namespace TellTail.Server;
 /// <remarks>
 /// Back-pressure: while the ingest queue is full, batches wait and are retried; once <see cref="SinkCapacity"/> messages
 /// or the format's <c>MaxBufferedBytes</c> (estimated) wait, TCP and TLS connections stop being read and UDP datagrams
-/// are dropped (counted). Messages still waiting when the server stops are dropped (counted). Message contents are never
-/// logged.
+/// are dropped (counted). A TCP or TLS frame takes its room before it is parsed (the most it can take, until it is), so
+/// what is held outside the budget is each connection's frame buffer and the one datagram each UDP listener parses at a
+/// time. Messages still waiting when the server stops are dropped (counted). Message contents are never logged.
 /// </remarks>
 public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisposable
     where TOptions : ListenerOptions
@@ -39,6 +40,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
     private static readonly TimeSpan ErrorBackOff = TimeSpan.FromSeconds(1);
 
     private readonly string _format;
+    private readonly string _formatInText;
     private readonly IReadOnlyList<TOptions> _configured;
     private readonly IOptions<IngestOptions> _ingestOptions;
     private readonly IngestQueue _queue;
@@ -58,9 +60,11 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
     private Task _pump = Task.CompletedTask;
     private int _disposed;
 
-    /// <param name="format">The format's name in log messages (<c>Syslog</c>, <c>GELF</c>).</param>
+    /// <param name="format">The format's name at the start of log messages (<c>Syslog</c>, <c>GELF</c>).</param>
+    /// <param name="formatInText">The format's name inside log messages (<c>syslog</c>, <c>GELF</c>).</param>
     private protected NetworkListeners(
         string format,
+        string formatInText,
         IReadOnlyList<TOptions> listeners,
         long maxBufferedBytes,
         ListenerMetrics metrics,
@@ -72,6 +76,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
         ILogger logger)
     {
         _format = format;
+        _formatInText = formatInText;
         _configured = listeners;
         _budget = new ListenerByteBudget(maxBufferedBytes);
         Metrics = metrics;
@@ -101,6 +106,12 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
 
     /// <summary>The event of one frame of a TCP or TLS connection, or null for none.</summary>
     protected abstract LogEvent? OnFrame(Listener listener, NetworkFrame frame, EndPoint? remote);
+
+    /// <summary>
+    /// The most <see cref="ListenerByteBudget.Estimate"/> gives for the event of a frame of <paramref name="messageBytes"/>
+    /// bytes, with the listener's properties.
+    /// </summary>
+    protected abstract long MaxEstimate(Listener listener, int messageBytes);
 
     /// <summary>The sender's address (IPv4 when mapped to IPv6), for messages that name no host.</summary>
     protected static IPAddress? Address(EndPoint? remote) => remote is IPEndPoint ip
@@ -639,11 +650,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
 
                 idle.CancelAfter(Timeout.InfiniteTimeSpan);
                 deadline.Met();
-                if (OnFrame(listener, frame, remote) is { } parsed && Admit(listener, parsed) is { } e)
-                {
-                    // Parsed first, so the estimate is of the event (one message per connection is held outside the budget).
-                    await WriteAsync(e, ListenerByteBudget.Estimate(e), stopping);
-                }
+                await HandleFrameAsync(listener, frame, remote, stopping);
             }
         }
         catch (Exception) when (stopping.IsCancellationRequested)
@@ -731,19 +738,43 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
     }
 
     /// <summary>
-    /// Hands a TCP or TLS message to the sink, waiting while it is full (by count or bytes): the connection isn't read
-    /// meanwhile. A message still waiting when the server stops is dropped (counted).
+    /// Parses a TCP or TLS frame and hands its event to the sink, waiting while the sink is full (by bytes or count):
+    /// the connection isn't read meanwhile. Room for the most the frame can take once parsed
+    /// (<see cref="MaxEstimate"/>) is taken first, so the parsed event never waits outside the budget; once parsed, the
+    /// event keeps its <see cref="ListenerByteBudget.Estimate"/> and the rest is given back. A message still waiting
+    /// when the server stops is dropped (counted).
     /// </summary>
-    private async ValueTask WriteAsync(LogEvent e, long size, CancellationToken stopping)
+    private async ValueTask HandleFrameAsync(Listener listener, NetworkFrame frame, EndPoint? remote, CancellationToken stopping)
     {
+        var reserved = MaxEstimate(listener, frame.Data.Length);
         try
         {
-            await _budget.TakeAsync(size, stopping);
+            await _budget.TakeAsync(reserved, stopping);
         }
         catch (OperationCanceledException)
         {
+            Metrics.Received(listener.Name, frame.Truncated);
             Metrics.Dropped("shutdown", 1);
             throw;
+        }
+
+        LogEvent? e;
+        long size;
+        try
+        {
+            e = OnFrame(listener, frame, remote) is { } parsed ? Admit(listener, parsed) : null;
+            size = e is null ? 0 : ListenerByteBudget.Estimate(e);
+        }
+        catch
+        {
+            _budget.Release(reserved);
+            throw;
+        }
+
+        _budget.Adjust(reserved, size);
+        if (e is null)
+        {
+            return;
         }
 
         try
@@ -838,7 +869,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Stored unredacted would be worse than not stored.
-            LogStoreFailed(ex, batch.Count, _format);
+            LogStoreFailed(ex, batch.Count, _formatInText);
             Metrics.Dropped("error", batch.Count);
             return;
         }

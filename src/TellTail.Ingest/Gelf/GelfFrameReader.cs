@@ -1,5 +1,3 @@
-using System.Buffers;
-
 namespace TellTail.Ingest.Gelf;
 
 /// <summary>
@@ -10,7 +8,6 @@ namespace TellTail.Ingest.Gelf;
 /// </summary>
 public sealed class GelfFrameReader : INetworkFrameReader
 {
-    private const int InitialBuffer = 16 * 1024;
 
     private readonly Stream _stream;
     private readonly int _maxMessageSize;
@@ -25,7 +22,7 @@ public sealed class GelfFrameReader : INetworkFrameReader
         ArgumentOutOfRangeException.ThrowIfLessThan(maxMessageSize, 1);
         _stream = stream;
         _maxMessageSize = maxMessageSize;
-        _buffer = ArrayPool<byte>.Shared.Rent(Math.Min(InitialBuffer, Capacity));
+        _buffer = FrameBuffer.Rent(Capacity);
     }
 
     // Room for the largest message the reader keeps, with line ends around it and its NUL.
@@ -97,14 +94,7 @@ public sealed class GelfFrameReader : INetworkFrameReader
         }
     }
 
-    public void Dispose()
-    {
-        if (_buffer.Length > 0)
-        {
-            ArrayPool<byte>.Shared.Return(_buffer);
-            _buffer = [];
-        }
-    }
+    public void Dispose() => FrameBuffer.Return(ref _buffer);
 
     private static bool IsSeparator(byte b) => b is (byte)'\n' or (byte)'\r' or 0;
 
@@ -126,7 +116,7 @@ public sealed class GelfFrameReader : INetworkFrameReader
             : new NetworkFrame(_buffer.AsMemory(start, length), false);
     }
 
-    /// <summary>Reads more bytes after those buffered (compacting or growing the buffer); false at the end of the stream.</summary>
+    /// <summary>Reads more bytes after those buffered (see <see cref="FrameBuffer.MakeRoom"/>); false at the end of the stream.</summary>
     private async ValueTask<bool> FillAsync(CancellationToken cancellationToken)
     {
         if (_eof)
@@ -134,20 +124,7 @@ public sealed class GelfFrameReader : INetworkFrameReader
             return false;
         }
 
-        if (_start > 0)
-        {
-            _buffer.AsSpan(_start, Available).CopyTo(_buffer);
-            _end -= _start;
-            _start = 0;
-        }
-
-        if (_end == _buffer.Length)
-        {
-            var grown = ArrayPool<byte>.Shared.Rent(Math.Min(_buffer.Length * 2, Math.Max(Capacity, _buffer.Length + 1)));
-            _buffer.AsSpan(0, _end).CopyTo(grown);
-            ArrayPool<byte>.Shared.Return(_buffer);
-            _buffer = grown;
-        }
+        FrameBuffer.MakeRoom(ref _buffer, ref _start, ref _end, Capacity);
 
         var read = await _stream.ReadAsync(_buffer.AsMemory(_end), cancellationToken);
         if (read == 0)

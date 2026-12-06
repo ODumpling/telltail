@@ -99,6 +99,17 @@ public sealed class SyslogFrameReaderTests
         Assert.Equal([digits + " x"], (await Read(digits + " x\n")).Select(f => f.Text));
     }
 
+    [Fact]
+    public async Task Small_frames_after_large_ones_are_read_whole()
+    {
+        // Large frames grow the buffer, which is swapped for a small one after them.
+        var big = new string('x', 200_000);
+        var frames = await Read($"a\n{Octets(big)}b\n{big}\n{Octets("c")}", maxMessageSize: 1024 * 1024);
+
+        Assert.Equal(["a", big, "b", big, "c"], frames.Select(f => f.Text));
+        Assert.All(frames, f => Assert.False(f.Truncated));
+    }
+
     private static string Octets(string message) => $"{Encoding.UTF8.GetByteCount(message)} {message}";
 
     private static async Task<List<(string Text, bool Truncated)>> Read(string stream, bool trickle = false, int maxMessageSize = 64 * 1024)

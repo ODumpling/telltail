@@ -19,7 +19,7 @@ public enum GelfChunkOutcome
     /// message's other chunks): ignored.</summary>
     Invalid,
 
-    /// <summary>Too many messages or bytes are being reassembled: ignored.</summary>
+    /// <summary>The chunk can't fit even with every other message dropped: ignored.</summary>
     Full,
 
     /// <summary>This chunk took the message past the size limit: the message is dropped (its later chunks are <see cref="Duplicate"/>).</summary>
@@ -33,11 +33,20 @@ public enum GelfChunkOutcome
 /// told apart by sender and id.
 /// </summary>
 /// <remarks>
-/// Bounded: at most <c>maxPendingMessages</c> messages and <c>maxPendingBytes</c> of chunk data wait at once (past them
-/// new chunks are ignored), and a message's chunks may add up to at most <c>maxMessageBytes</c>. A completed or dropped
-/// message is remembered (without its data) until its timeout, so late duplicates don't start it again. Thread-safe.
+/// <para>
+/// Bounded: at most <c>maxPendingMessages</c> incomplete messages and <c>maxPendingBytes</c> of chunk data wait at once,
+/// a sender at most a quarter of each (<see cref="SenderMessages"/>, <see cref="SenderBytes"/>), and a message's chunks
+/// may add up to at most <c>maxMessageBytes</c>. A chunk that doesn't fit drops the oldest incomplete message (the
+/// sender's own while the sender is past its share): a sender can't keep others out, and a message that stalls is the
+/// first to go. Dropped messages are counted with those that time out.
+/// </para>
+/// <para>
+/// A completed or dropped message is remembered (without its data) for the timeout after it was done, so late
+/// duplicates don't start it again; at most <see cref="MaxDone"/> are, the oldest forgotten first, apart from the
+/// incomplete ones. Thread-safe.
+/// </para>
 /// </remarks>
-public sealed class GelfChunkAssembler(int maxMessageBytes, int maxPendingMessages, long maxPendingBytes, TimeSpan timeout)
+public sealed class GelfChunkAssembler
 {
     /// <summary>The most chunks a message may have (GELF 1.1).</summary>
     public const int MaxChunks = 128;
@@ -45,10 +54,37 @@ public sealed class GelfChunkAssembler(int maxMessageBytes, int maxPendingMessag
     /// <summary>Magic (2 bytes), message id (8), sequence number (1) and count (1).</summary>
     public const int HeaderLength = 12;
 
+    /// <summary>The most completed or dropped messages remembered.</summary>
+    public const int MaxDone = 4096;
+
+    private readonly int _maxMessageBytes;
+    private readonly int _maxPendingMessages;
+    private readonly long _maxPendingBytes;
+    private readonly TimeSpan _timeout;
     private readonly Lock _lock = new();
-    private readonly Dictionary<(IPAddress? Sender, ulong Id), Message> _messages = [];
-    private readonly Queue<((IPAddress? Sender, ulong Id) Key, Message Message)> _byAge = new();
+    private readonly Dictionary<(IPAddress? Sender, ulong Id), Message> _pending = [];
+    private readonly LinkedList<Message> _byAge = new();
+    private readonly Dictionary<Sender, Share> _senders = [];
+    private readonly Dictionary<(IPAddress? Sender, ulong Id), TimeSpan> _done = [];
+    private readonly Queue<((IPAddress? Sender, ulong Id) Key, TimeSpan Until)> _doneByAge = new();
     private long _bytes;
+
+    public GelfChunkAssembler(int maxMessageBytes, int maxPendingMessages, long maxPendingBytes, TimeSpan timeout)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxPendingMessages, 1);
+        _maxMessageBytes = maxMessageBytes;
+        _maxPendingMessages = maxPendingMessages;
+        _maxPendingBytes = maxPendingBytes;
+        _timeout = timeout;
+        SenderMessages = Math.Max(1, maxPendingMessages / 4);
+        SenderBytes = maxPendingBytes / 4;
+    }
+
+    /// <summary>The most incomplete messages one sender may have waiting.</summary>
+    public int SenderMessages { get; }
+
+    /// <summary>The most chunk data one sender may have waiting.</summary>
+    public long SenderBytes { get; }
 
     /// <summary>Chunk data held now.</summary>
     public long PendingBytes
@@ -62,14 +98,26 @@ public sealed class GelfChunkAssembler(int maxMessageBytes, int maxPendingMessag
         }
     }
 
-    /// <summary>Messages remembered now (waiting, or complete or dropped within their timeout).</summary>
+    /// <summary>Incomplete messages waiting now.</summary>
     public int PendingMessages
     {
         get
         {
             lock (_lock)
             {
-                return _messages.Count;
+                return _pending.Count;
+            }
+        }
+    }
+
+    /// <summary>Completed or dropped messages remembered now.</summary>
+    public int DoneMessages
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _done.Count;
             }
         }
     }
@@ -79,15 +127,15 @@ public sealed class GelfChunkAssembler(int maxMessageBytes, int maxPendingMessag
 
     /// <summary>
     /// Adds a chunk (<see cref="IsChunk"/>) received at <paramref name="now"/> (a monotonic time); on
-    /// <see cref="GelfChunkOutcome.Complete"/>, <paramref name="message"/> is the payload. Messages that timed out are
-    /// dropped first (<paramref name="expired"/> of them).
+    /// <see cref="GelfChunkOutcome.Complete"/>, <paramref name="message"/> is the payload. <paramref name="dropped"/> is
+    /// how many incomplete messages were dropped meanwhile: timed out, or the oldest to make room for this chunk.
     /// </summary>
-    public GelfChunkOutcome Add(ReadOnlySpan<byte> chunk, IPAddress? sender, TimeSpan now, out byte[]? message, out int expired)
+    public GelfChunkOutcome Add(ReadOnlySpan<byte> chunk, IPAddress? sender, TimeSpan now, out byte[]? message, out int dropped)
     {
         message = null;
         if (chunk.Length < HeaderLength)
         {
-            expired = Expire(now);
+            dropped = Expire(now);
             return GelfChunkOutcome.Invalid;
         }
 
@@ -97,53 +145,91 @@ public sealed class GelfChunkAssembler(int maxMessageBytes, int maxPendingMessag
         var data = chunk[HeaderLength..];
         lock (_lock)
         {
-            expired = ExpireLocked(now);
+            dropped = ExpireLocked(now);
             if (count is 0 or > MaxChunks || sequence >= count)
             {
                 return GelfChunkOutcome.Invalid;
             }
 
             var key = (sender, id);
-            if (!_messages.TryGetValue(key, out var pending))
+            if (_pending.TryGetValue(key, out var pending))
             {
-                if (_messages.Count >= maxPendingMessages || _bytes + data.Length > maxPendingBytes)
+                if (pending.Chunks.Length != count)
                 {
-                    return GelfChunkOutcome.Full;
+                    return GelfChunkOutcome.Invalid;
                 }
 
-                pending = new Message(count, now + timeout);
-                _messages[key] = pending;
-                _byAge.Enqueue((key, pending));
-            }
+                if (pending.Chunks[sequence] is not null)
+                {
+                    return GelfChunkOutcome.Duplicate;
+                }
 
-            if (pending.Chunks is null)
+                if (pending.Bytes + data.Length > _maxMessageBytes)
+                {
+                    Forget(pending, now);
+                    return GelfChunkOutcome.TooLarge;
+                }
+            }
+            else if (_done.TryGetValue(key, out var until) && until > now)
             {
                 return GelfChunkOutcome.Duplicate;
             }
-
-            if (pending.Chunks.Length != count)
+            else if (data.Length > _maxMessageBytes)
             {
-                return GelfChunkOutcome.Invalid;
-            }
-
-            if (pending.Chunks[sequence] is not null)
-            {
-                return GelfChunkOutcome.Duplicate;
-            }
-
-            if (pending.Bytes + data.Length > maxMessageBytes)
-            {
-                Release(pending);
+                Remember(key, now);
                 return GelfChunkOutcome.TooLarge;
             }
 
-            if (_bytes + data.Length > maxPendingBytes)
+            // A message that can't fit even alone isn't let in at another's cost.
+            var isNew = pending is null;
+            var need = (pending?.Bytes ?? 0) + data.Length;
+            if (need > SenderBytes || need > _maxPendingBytes)
             {
                 return GelfChunkOutcome.Full;
             }
 
+            // Room for the chunk (and a new message): the sender's own oldest first while it is past its share.
+            var senderKey = new Sender(sender);
+            while (_senders.TryGetValue(senderKey, out var share)
+                && (share.Messages.Count + (isNew ? 1 : 0) > SenderMessages || share.Bytes + data.Length > SenderBytes))
+            {
+                if (Oldest(share.Messages, pending) is not { } oldest)
+                {
+                    return GelfChunkOutcome.Full;
+                }
+
+                Forget(oldest, now);
+                dropped++;
+            }
+
+            while (_pending.Count + (isNew ? 1 : 0) > _maxPendingMessages || _bytes + data.Length > _maxPendingBytes)
+            {
+                if (Oldest(_byAge, pending) is not { } oldest)
+                {
+                    return GelfChunkOutcome.Full;
+                }
+
+                Forget(oldest, now);
+                dropped++;
+            }
+
+            if (pending is null)
+            {
+                if (!_senders.TryGetValue(senderKey, out var share))
+                {
+                    share = new Share();
+                    _senders[senderKey] = share;
+                }
+
+                pending = new Message(key, senderKey, share, count, now + _timeout);
+                _pending[key] = pending;
+                pending.ByAge = _byAge.AddLast(pending);
+                pending.BySender = share.Messages.AddLast(pending);
+            }
+
             pending.Chunks[sequence] = data.ToArray();
             pending.Bytes += data.Length;
+            pending.Share.Bytes += data.Length;
             pending.Received++;
             _bytes += data.Length;
             if (pending.Received < count)
@@ -159,7 +245,7 @@ public sealed class GelfChunkAssembler(int maxMessageBytes, int maxPendingMessag
                 at += part!.Length;
             }
 
-            Release(pending);
+            Forget(pending, now);
             return GelfChunkOutcome.Complete;
         }
     }
@@ -176,38 +262,95 @@ public sealed class GelfChunkAssembler(int maxMessageBytes, int maxPendingMessag
     private int ExpireLocked(TimeSpan now)
     {
         var expired = 0;
-        while (_byAge.TryPeek(out var oldest) && oldest.Message.Deadline <= now)
+        while (_byAge.First is { } oldest && oldest.Value.Deadline <= now)
         {
-            _byAge.Dequeue();
-            if (oldest.Message.Chunks is not null)
-            {
-                expired++;
-                Release(oldest.Message);
-            }
+            Forget(oldest.Value, now);
+            expired++;
+        }
 
-            // Not when the key was taken by a newer message meanwhile (only once this one was forgotten).
-            if (_messages.TryGetValue(oldest.Key, out var current) && ReferenceEquals(current, oldest.Message))
-            {
-                _messages.Remove(oldest.Key);
-            }
+        // Oldest first, as they were done at a monotonic time.
+        while (_doneByAge.TryPeek(out var done) && done.Until <= now)
+        {
+            ForgetDone();
         }
 
         return expired;
     }
 
-    /// <summary>Frees a message's chunk data; it is remembered (as done) until its deadline.</summary>
-    private void Release(Message message)
+    /// <summary>The oldest message of <paramref name="messages"/> other than <paramref name="keep"/>, if any.</summary>
+    private static Message? Oldest(LinkedList<Message> messages, Message? keep)
     {
-        _bytes -= message.Bytes;
-        message.Bytes = 0;
-        message.Chunks = null;
+        var node = messages.First;
+        if (node is not null && ReferenceEquals(node.Value, keep))
+        {
+            node = node.Next;
+        }
+
+        return node?.Value;
     }
 
-    private sealed class Message(int count, TimeSpan deadline)
+    /// <summary>Frees an incomplete message's chunk data and remembers it as done.</summary>
+    private void Forget(Message message, TimeSpan now)
     {
-        public byte[]?[]? Chunks = new byte[count][];
+        _pending.Remove(message.Key);
+        _byAge.Remove(message.ByAge!);
+        message.Share.Messages.Remove(message.BySender!);
+        message.Share.Bytes -= message.Bytes;
+        if (message.Share.Messages.Count == 0)
+        {
+            _senders.Remove(message.Sender);
+        }
+
+        _bytes -= message.Bytes;
+        message.Bytes = 0;
+        Remember(message.Key, now);
+    }
+
+    private void Remember((IPAddress? Sender, ulong Id) key, TimeSpan now)
+    {
+        while (_doneByAge.Count >= MaxDone)
+        {
+            ForgetDone();
+        }
+
+        var until = now + _timeout;
+        _done[key] = until;
+        _doneByAge.Enqueue((key, until));
+    }
+
+    private void ForgetDone()
+    {
+        var (key, until) = _doneByAge.Dequeue();
+        // Not when the key was done again later (its newer entry is further on).
+        if (_done.TryGetValue(key, out var current) && current == until)
+        {
+            _done.Remove(key);
+        }
+    }
+
+    /// <summary>A sender's address (null when unknown), as a dictionary key.</summary>
+    private readonly record struct Sender(IPAddress? Address);
+
+    /// <summary>What a sender has waiting.</summary>
+    private sealed class Share
+    {
+        public readonly LinkedList<Message> Messages = new();
+        public long Bytes;
+    }
+
+    private sealed class Message((IPAddress? Sender, ulong Id) key, Sender sender, Share share, int count, TimeSpan deadline)
+    {
+        public readonly byte[]?[] Chunks = new byte[count][];
         public int Received;
         public long Bytes;
+        public LinkedListNode<Message>? ByAge;
+        public LinkedListNode<Message>? BySender;
+
+        public (IPAddress? Sender, ulong Id) Key { get; } = key;
+
+        public Sender Sender { get; } = sender;
+
+        public Share Share { get; } = share;
 
         public TimeSpan Deadline { get; } = deadline;
     }

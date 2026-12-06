@@ -1,5 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Ingest.Syslog;
@@ -12,16 +14,19 @@ namespace TellTail.Ingest.Gelf;
 /// Mapping: <c>short_message</c> → message (and template; required); <c>host</c> → resource <c>host.name</c>;
 /// <c>timestamp</c> (seconds since the epoch, with a fraction) → timestamp; <c>level</c> (syslog severity 0–7) → level
 /// as for syslog (0–2 <c>Fatal</c>, 3 <c>Error</c>, 4 <c>Warning</c>, 5–6 <c>Information</c>, 7 <c>Debug</c>), with
-/// its name kept as the <c>severity</c> property; <c>full_message</c>, <c>facility</c>, <c>line</c> and <c>file</c> →
+/// its name kept as the <c>severity</c> property (a whole number above 7 is <c>Debug</c>, a negative one <c>Fatal</c>);
+/// <c>full_message</c>, <c>facility</c>, <c>line</c> and <c>file</c> →
 /// properties of those names; each additional field <c>_name</c> → property <c>name</c>, typed as sent (<c>_id</c> is
 /// skipped, as the spec asks). The service is the first non-empty text of the additional fields
 /// <see cref="ServiceFields"/>. Other fields (not in the spec, without the <c>_</c>) are kept as properties too; an
 /// additional field of the same name wins, and the spec's fields win over both.
 /// </para>
 /// <para>
-/// Lenient where senders deviate: <c>version</c> may be missing (else <c>1.x</c>); <c>level</c> may be a numeric string or
-/// a level name (<c>"error"</c>); <c>timestamp</c> may be a numeric or ISO 8601 string. A missing level is
-/// <c>Information</c>; a missing, unreadable or out-of-range timestamp (1970 to 2149-06-06) is <c>receivedAt</c>; a
+/// Lenient where senders deviate: <c>version</c> isn't checked; <c>level</c> may be a numeric string or a level name
+/// (<c>"error"</c>); <c>timestamp</c> may be a numeric or ISO 8601 string. The level is always a known one: a missing
+/// level is <c>Information</c>, and so is one that maps to none (a fraction, a number of more than
+/// <see cref="MaxLevelDigits"/> characters, an unknown name), kept as sent (cut to <see cref="MaxRawLevel"/> characters)
+/// in <see cref="LevelProperty"/>; a missing, unreadable or out-of-range timestamp (1970 to 2149-06-06) is <c>receivedAt</c>; a
 /// missing host is <c>defaultHost</c>. NUL characters in the message, host or service become U+FFFD.
 /// </para>
 /// <para>
@@ -39,6 +44,15 @@ public static class GelfParser
     public const string FileProperty = "file";
     public const string SeverityProperty = SyslogParser.SeverityProperty;
 
+    /// <summary>A <c>level</c> that maps to no level, as sent (text, at most <see cref="MaxRawLevel"/> characters).</summary>
+    public const string LevelProperty = "gelf.level";
+
+    /// <summary>The most characters a numeric <c>level</c> (or numeric text) may have to be read as a number.</summary>
+    public const int MaxLevelDigits = 20;
+
+    /// <summary>The most characters of a <c>level</c> kept in <see cref="LevelProperty"/>.</summary>
+    public const int MaxRawLevel = 64;
+
     /// <summary>Set (<c>true</c>) when fields past <see cref="MaxProperties"/>, or with names too long, were skipped.</summary>
     public const string TruncatedProperty = "gelf.truncated";
 
@@ -51,8 +65,14 @@ public static class GelfParser
     /// <summary>The deepest nesting of a message (the message object is 1).</summary>
     public const int MaxDepth = 16;
 
-    /// <summary>Properties the parser may add beyond the fields: full_message, facility, line, file, severity, gelf.truncated.</summary>
-    public const int FixedProperties = 6;
+    /// <summary>
+    /// Properties the parser may add beyond the fields: full_message, facility, line, file, severity, gelf.level,
+    /// gelf.truncated.
+    /// </summary>
+    public const int FixedProperties = 7;
+
+    /// <summary>The longest level name read (<see cref="LogLevels.Normalize"/>); longer text is kept as sent.</summary>
+    private const int MaxLevelName = 32;
 
     /// <summary>Additional fields that name the service, first match wins (without their <c>_</c>).</summary>
     public static readonly IReadOnlyList<string> ServiceFields = ["service", "application_name", "app", "container_name"];
@@ -112,7 +132,7 @@ public static class GelfParser
         string? message = null, host = null;
         DateTimeOffset? timestamp = null;
         var level = LogLevels.Information;
-        string? severity = null;
+        string? severity = null, rawLevel = null;
         var fixedProperties = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var additional = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var other = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -124,12 +144,7 @@ public static class GelfParser
             switch (field.Name)
             {
                 case "version":
-                    if (value.ValueKind != JsonValueKind.String || !value.GetString()!.StartsWith("1.", StringComparison.Ordinal))
-                    {
-                        error = "'version' must be 1.0 or 1.1.";
-                        return false;
-                    }
-
+                    // Not checked: senders write it as they like (1.1, "1", "1.1"), and nothing reads it.
                     break;
                 case "short_message":
                     message = value.ValueKind switch
@@ -151,7 +166,7 @@ public static class GelfParser
                     timestamp = Timestamp(value);
                     break;
                 case "level":
-                    (level, severity) = Level(value);
+                    (level, severity, rawLevel) = Level(value);
                     break;
                 case FullMessageProperty or FacilityProperty or LineProperty or FileProperty:
                     if (value.ValueKind != JsonValueKind.Null)
@@ -204,7 +219,12 @@ public static class GelfParser
 
         if (severity is not null)
         {
-            attributes[SeverityProperty] = JsonSerializer.SerializeToElement(severity);
+            attributes[SeverityProperty] = Text(severity);
+        }
+
+        if (rawLevel is not null)
+        {
+            attributes[LevelProperty] = Text(rawLevel);
         }
 
         if (truncated)
@@ -251,26 +271,69 @@ public static class GelfParser
     private static JsonElement Keep(JsonElement value) =>
         EventNormalizer.HasNumberToRewrite(value) ? EventNormalizer.RewriteNumbers(value) : value.Clone();
 
-    /// <summary>The level and the severity name, from a syslog severity (number or numeric string) or a level name.</summary>
-    private static (string Level, string? Severity) Level(JsonElement value)
+    /// <summary>
+    /// The level (always one of <see cref="LogLevels.All"/>), the severity name (for 0–7), and the value as sent when it
+    /// maps to no level (cut to <see cref="MaxRawLevel"/> characters), from a syslog severity (a number or numeric
+    /// string) or a level name.
+    /// </summary>
+    private static (string Level, string? Severity, string? Raw) Level(JsonElement value)
     {
-        int? severity = value.ValueKind switch
+        switch (value.ValueKind)
         {
-            JsonValueKind.Number when value.TryGetInt32(out var number) => number,
-            JsonValueKind.String when int.TryParse(value.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out var number) => number,
-            _ => null,
-        };
-        if (severity is >= 0 and <= 7)
-        {
-            return (SyslogParser.Level(severity.Value), SyslogParser.Severities[severity.Value]);
+            case JsonValueKind.Number:
+                var raw = JsonMarshal.GetRawUtf8Value(value);
+                return raw.Length <= MaxLevelDigits && value.TryGetDouble(out var number)
+                    ? Level(number, Encoding.UTF8.GetString(raw))
+                    : (LogLevels.Information, null, Cut(Encoding.UTF8.GetString(raw[..Math.Min(raw.Length, MaxRawLevel)])));
+            case JsonValueKind.String:
+                var text = value.GetString()!;
+                var trimmed = text.AsSpan().Trim();
+                if (trimmed.Length is > 0 and <= MaxLevelDigits
+                    && double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+                {
+                    return Level(parsed, text);
+                }
+
+                // Level names are short: a long text is no name (and isn't copied to tell).
+                return trimmed.Length <= MaxLevelName && LogLevels.Normalize(text) is var name && LogLevels.Rank(name) is not null
+                    ? (name, null, null)
+                    : (LogLevels.Information, null, Cut(text));
+            default:
+                return (LogLevels.Information, null, null);
         }
 
-        return value.ValueKind switch
+        static (string, string?, string?) Level(double number, string raw)
         {
-            JsonValueKind.String => (LogLevels.Normalize(Clean(value.GetString()!)), null),
-            JsonValueKind.Number => (value.GetRawText(), null),
-            _ => (LogLevels.Information, null),
-        };
+            if (!double.IsFinite(number) || number != Math.Floor(number))
+            {
+                return (LogLevels.Information, null, Cut(raw));
+            }
+
+            return number switch
+            {
+                < 0 => (LogLevels.Fatal, null, null),
+                > 7 => (LogLevels.Debug, null, null),
+                _ => (SyslogParser.Level((int)number), SyslogParser.Severities[(int)number], null),
+            };
+        }
+    }
+
+    /// <summary>The first <see cref="MaxRawLevel"/> characters (not splitting a surrogate pair), NULs replaced.</summary>
+    private static string Cut(string text)
+    {
+        if (text.Length > MaxRawLevel)
+        {
+            text = text[..(char.IsHighSurrogate(text[MaxRawLevel - 1]) ? MaxRawLevel - 1 : MaxRawLevel)];
+        }
+
+        return Clean(text);
+    }
+
+    /// <summary>A text as a JSON value that holds no more memory than its JSON and metadata (see <c>ListenerByteBudget</c>).</summary>
+    private static JsonElement Text(string text)
+    {
+        using var document = JsonDocument.Parse(JsonSerializer.SerializeToUtf8Bytes(text));
+        return document.RootElement.Clone();
     }
 
     /// <summary>Seconds since the epoch (a number, or a numeric or ISO 8601 string); null when unreadable or out of range.</summary>

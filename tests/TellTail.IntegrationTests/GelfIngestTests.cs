@@ -13,6 +13,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
 using TellTail.Ingest.Gelf;
 using TellTail.Server;
 
@@ -457,9 +458,10 @@ public sealed class GelfStartupTests
             ["Ingest:Gelf:MaxBufferedBytes"] = "1000000",
         });
 
-        var largest = GelfListeners.MaxEstimate(GelfListenerOptions.DefaultMaxMessageSize, new Dictionary<string, string>());
+        // UDP: 128 KiB unless set.
+        var largest = GelfListeners.MaxEstimate(GelfListenerOptions.DefaultUdpMaxMessageSize, new Dictionary<string, string>());
         Assert.Contains(
-            $"Ingest:Gelf:MaxBufferedBytes (1000000) must be at least {largest}, the most one message of Ingest:Gelf:Listeners:0:MaxMessageSize (1048576 bytes)",
+            $"Ingest:Gelf:MaxBufferedBytes (1000000) must be at least {largest}, the most one message of Ingest:Gelf:Listeners:0:MaxMessageSize (131072 bytes)",
             error);
     }
 
@@ -496,6 +498,25 @@ public sealed class GelfStartupTests
             ["Ingest:Gelf:Listeners:0:Address"] = "127.0.0.1",
             ["Ingest:Gelf:Listeners:0:Port"] = "0",
         }));
+    }
+
+    [Fact]
+    public void Udp_messages_are_smaller_by_default()
+    {
+        Assert.Equal(128 * 1024, new GelfListenerOptions().MaxMessageSize);
+        Assert.Equal(1024 * 1024, new GelfListenerOptions { Protocol = ListenerProtocol.Tcp }.MaxMessageSize);
+        Assert.Equal(1024 * 1024, new GelfListenerOptions { Protocol = ListenerProtocol.Tls }.MaxMessageSize);
+        Assert.Equal(4096, new GelfListenerOptions { MaxMessageSize = 4096 }.MaxMessageSize);
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Ingest:Gelf:Listeners:0:Protocol"] = "Udp",
+            ["Ingest:Gelf:Listeners:1:Protocol"] = "Tcp",
+            ["Ingest:Gelf:Listeners:2:Protocol"] = "Udp",
+            ["Ingest:Gelf:Listeners:2:MaxMessageSize"] = "2097152",
+        }).Build();
+        var listeners = configuration.GetSection("Ingest:Gelf:Listeners").GetChildren().Select(c => c.Get<GelfListenerOptions>()!);
+        Assert.Equal([131072, 1048576, 2097152], listeners.Select(l => l.MaxMessageSize));
     }
 
     /// <summary>The error the GELF settings fail startup with (see <c>SyslogStartupTests</c>), or null when they start.</summary>
@@ -543,6 +564,11 @@ public sealed class GelfByteBudgetTests
     [InlineData("many-fields")]
     [InlineData("service")]
     [InlineData("emoji")]
+    [InlineData("empty-arrays")]
+    [InlineData("empty-objects")]
+    [InlineData("deep-arrays")]
+    [InlineData("huge-level")]
+    [InlineData("huge-level-text")]
     public void Estimate_of_a_parsed_message_is_within_the_most_for_its_size(string shape)
     {
         const int Size = 65536;
@@ -557,6 +583,11 @@ public sealed class GelfByteBudgetTests
             "objects" => "{\"short_message\":\"m\",\"_a\":{" + string.Join(',', Enumerable.Range(0, fill / 12).Select(i => $"\"{i:x}\":0")) + "}}",
             "many-fields" => $$"""{"short_message":"m"{{string.Concat(Enumerable.Range(0, 1500).Select(i => $",\"_{new string('n', 20)}{i}\":\"{new string('v', 8)}\""))}}}""",
             "service" => $$"""{"short_message":"m","_service":"{{new string('s', fill / 2)}}","_app":"{{new string('a', fill / 2 - 20)}}"}""",
+            "empty-arrays" => $$"""{"short_message":"m","_a":[{{string.Join(',', Enumerable.Repeat("[]", fill / 3))}}]}""",
+            "empty-objects" => $$"""{"short_message":"m","_a":[{{string.Join(',', Enumerable.Repeat("{}", fill / 3))}}]}""",
+            "deep-arrays" => $$"""{"short_message":"m","_a":[{{string.Join(',', Enumerable.Repeat(new string('[', 14) + new string(']', 14), fill / 29))}}]}""",
+            "huge-level" => $$"""{"short_message":"m","level":{{new string('9', fill)}}}""",
+            "huge-level-text" => $$"""{"short_message":"m","level":"{{string.Concat(Enumerable.Repeat("\\u003c", fill / 6))}}"}""",
             _ => $$"""{"short_message":"{{string.Concat(Enumerable.Repeat("😀", fill / 8))}}","_a":"{{string.Concat(Enumerable.Repeat("😀", fill / 8))}}","_b":1e400}""",
         };
         var bytes = Encoding.UTF8.GetBytes(json);
@@ -569,5 +600,67 @@ public sealed class GelfByteBudgetTests
         var estimate = ListenerByteBudget.Estimate(e);
         var most = GelfListeners.MaxEstimate(Size, properties);
         Assert.True(estimate <= most, $"{shape}: {estimate} > {most}");
+    }
+
+    [Fact]
+    public void Huge_level_is_bounded_and_counted()
+    {
+        var json = Encoding.UTF8.GetBytes($$"""{"short_message":"m","level":{{new string('9', 1_000_000)}}}""");
+
+        Assert.True(GelfParser.TryParse(json, DateTimeOffset.UtcNow, out var e, out var error), error);
+
+        // The level is a known one, and what is kept of the sent value is short (it was a 2 MB level).
+        Assert.Equal("Information", e.Level);
+        Assert.Equal(GelfParser.MaxRawLevel, e.Attributes[GelfParser.LevelProperty].GetString()!.Length);
+        Assert.InRange(ListenerByteBudget.Estimate(e), 1, 2048);
+        Assert.True(ListenerByteBudget.Estimate(e with { Level = new string('x', 100_000) }) > 200_000);
+    }
+
+    /// <summary>
+    /// A property's share of the estimate covers what its value's <see cref="JsonDocument"/> takes (as allocated by
+    /// <see cref="JsonElement.Clone"/>, which is what the parser keeps), and is near it: per value, per property name and
+    /// per end of an array or object, a 12-byte row. Containers that are empty or nested hold more rows than bytes.
+    /// </summary>
+    [Theory]
+    [InlineData("empty-arrays")]
+    [InlineData("empty-objects")]
+    [InlineData("nested")]
+    [InlineData("deep")]
+    [InlineData("numbers")]
+    [InlineData("objects")]
+    [InlineData("text")]
+    public void Estimate_covers_what_a_kept_value_takes(string shape)
+    {
+        const int Items = 20_000;
+        var json = shape switch
+        {
+            "empty-arrays" => "[" + string.Join(',', Enumerable.Repeat("[]", Items)) + "]",
+            "empty-objects" => "[" + string.Join(',', Enumerable.Repeat("{}", Items)) + "]",
+            "nested" => "[" + string.Join(',', Enumerable.Repeat("[[]]", Items)) + "]",
+            "deep" => "[" + string.Join(',', Enumerable.Repeat(new string('[', 14) + new string(']', 14), Items / 10)) + "]",
+            "numbers" => "[" + string.Join(',', Enumerable.Repeat("0", Items)) + "]",
+            "objects" => "{" + string.Join(',', Enumerable.Range(0, Items).Select(i => $"\"{i}\":{{}}")) + "}",
+            _ => "\"" + new string('x', Items) + "\"",
+        };
+        using var document = JsonDocument.Parse(json);
+        _ = document.RootElement.Clone();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var value = document.RootElement.Clone();
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        var plain = new LogEvent
+        {
+            Id = Guid.Empty,
+            Timestamp = DateTimeOffset.UnixEpoch,
+            IngestedAt = DateTimeOffset.UnixEpoch,
+            Level = "Information",
+            MessageTemplate = "m",
+            Message = "m",
+            TemplateHash = 0,
+        };
+        var share = ListenerByteBudget.Estimate(plain with { Attributes = new Dictionary<string, JsonElement> { ["a"] = value } })
+            - ListenerByteBudget.Estimate(plain);
+        Assert.InRange(share, allocated, allocated + 512);
     }
 }

@@ -52,6 +52,10 @@ public sealed class GelfParserTests
     [InlineData("6", "Information", "info")]
     [InlineData("7", "Debug", "debug")]
     [InlineData("\"3\"", "Error", "err")]
+    [InlineData("3.0", "Error", "err")]
+    [InlineData("3e0", "Error", "err")]
+    [InlineData("\" 6 \"", "Information", "info")]
+    [InlineData("\"4.0\"", "Warning", "warning")]
     public void Level_is_a_syslog_severity(string level, string expected, string severity)
     {
         var e = Parse($$"""{"short_message":"m","level":{{level}}}""");
@@ -63,14 +67,59 @@ public sealed class GelfParserTests
     [Theory]
     [InlineData("", "Information")]
     [InlineData(",\"level\":\"WARN\"", "Warning")]
-    [InlineData(",\"level\":9", "9")]
+    [InlineData(",\"level\":\"critical\"", "Fatal")]
+    [InlineData(",\"level\":9", "Debug")]
+    [InlineData(",\"level\":1e5", "Debug")]
+    [InlineData(",\"level\":\"100\"", "Debug")]
+    [InlineData(",\"level\":-1", "Fatal")]
+    [InlineData(",\"level\":\"-3\"", "Fatal")]
     [InlineData(",\"level\":null", "Information")]
+    [InlineData(",\"level\":true", "Information")]
+    [InlineData(",\"level\":[3]", "Information")]
+    [InlineData(",\"level\":\" \"", "Information")]
     public void Other_levels_are_normalized_without_a_severity(string level, string expected)
     {
         var e = Parse($$"""{"short_message":"m"{{level}}}""");
 
         Assert.Equal(expected, e.Level);
         Assert.False(e.Attributes.ContainsKey("severity"));
+        Assert.False(e.Attributes.ContainsKey(GelfParser.LevelProperty));
+    }
+
+    [Theory]
+    [InlineData("3.5", "3.5")]
+    [InlineData("\"3.5\"", "3.5")]
+    [InlineData("1e400", "1e400")]
+    [InlineData("\"NaN\"", "NaN")]
+    [InlineData("123456789012345678901", "123456789012345678901")]
+    [InlineData("\"loud\"", "loud")]
+    public void Level_that_maps_to_no_level_is_information_and_kept_as_sent(string level, string kept)
+    {
+        var e = Parse($$"""{"short_message":"m","level":{{level}}}""");
+
+        Assert.Equal(LogLevels.Information, e.Level);
+        Assert.Equal(kept, e.Attributes[GelfParser.LevelProperty].GetString());
+        Assert.False(e.Attributes.ContainsKey("severity"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Huge_level_is_kept_cut_to_64_characters(bool quoted)
+    {
+        var digits = new string('9', 1_000_000);
+        var e = Parse($$"""{"short_message":"m","level":{{(quoted ? $"\"{digits}\"" : digits)}}}""");
+
+        Assert.Equal(LogLevels.Information, e.Level);
+        Assert.Equal(new string('9', GelfParser.MaxRawLevel), e.Attributes[GelfParser.LevelProperty].GetString());
+    }
+
+    [Fact]
+    public void Kept_level_is_not_cut_inside_a_surrogate_pair()
+    {
+        var e = Parse($$"""{"short_message":"m","level":"{{new string('x', GelfParser.MaxRawLevel - 1)}}😀"}""");
+
+        Assert.Equal(new string('x', GelfParser.MaxRawLevel - 1), e.Attributes[GelfParser.LevelProperty].GetString());
     }
 
     [Theory]
@@ -102,14 +151,16 @@ public sealed class GelfParserTests
     [InlineData("")]
     [InlineData(",\"version\":\"1.0\"")]
     [InlineData(",\"version\":\"1.1\"")]
-    public void Version_may_be_missing_or_1_x(string version)
+    [InlineData(",\"version\":1.1")]
+    [InlineData(",\"version\":\"1\"")]
+    [InlineData(",\"version\":\"2.0\"")]
+    [InlineData(",\"version\":null")]
+    public void Version_is_not_checked(string version)
     {
         Assert.True(GelfParser.TryParse(Json($$"""{"short_message":"m"{{version}}}"""), Now, out _, out _));
     }
 
     [Theory]
-    [InlineData("""{"version":"2.0","short_message":"m"}""", "version")]
-    [InlineData("""{"version":1.1,"short_message":"m"}""", "version")]
     [InlineData("""{"host":"h"}""", "short_message")]
     [InlineData("""{"short_message":null}""", "short_message")]
     [InlineData("""{"short_message":{"a":1}}""", "short_message")]
