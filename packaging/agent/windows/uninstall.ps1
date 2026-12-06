@@ -41,7 +41,9 @@ if ($service) {
     $ids = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" |
         Where-Object { $_.ProcessId -eq $service.ProcessId -or $_.ExecutablePath -eq $exe } | ForEach-Object ProcessId)
     if ($ids) {
-        Wait-Process -Id $ids -Timeout 60 -ErrorAction SilentlyContinue
+        # Polled rather than Wait-Process, which can return at once with an error (swallowed here) while the process still runs.
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while ((Get-Process -Id $ids -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250 }
         if (Get-Process -Id $ids -ErrorAction SilentlyContinue) { throw "$exeName ($ids) did not exit within 60 s of stopping the service" }
     }
     $output = & sc.exe delete $name
