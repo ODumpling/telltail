@@ -6,6 +6,7 @@ using TellTail.Server;
 // Startup failures (e.g. a store not reachable) exit with code 1 instead of escaping Main: the runtime's crash
 // abort cannot end PID 1 in a container, which then hangs at 100% CPU instead of being restarted.
 WebApplication? app = null;
+var exitCode = 0;
 try
 {
     var builder = WebApplication.CreateBuilder(new WebApplicationOptions
@@ -74,7 +75,6 @@ try
     }
 
     await app.WaitForShutdownAsync();
-    return 0;
 }
 catch (Exception ex) when (ex is not HostAbortedException)
 {
@@ -87,15 +87,35 @@ catch (Exception ex) when (ex is not HostAbortedException)
         app.Logger.LogCritical(ex, "TellTail stopped on an unhandled error");
     }
 
-    return 1;
+    exitCode = 1;
 }
 finally
 {
     if (app is not null)
     {
-        await app.DisposeAsync();
+        try
+        {
+            await app.DisposeAsync();
+        }
+        catch (Exception ex)
+        {
+            // Not out of Main either (see above). The loggers may be disposed by now, but still write (the console one
+            // directly) or drop it.
+            try
+            {
+                app.Logger.LogCritical(ex, "TellTail failed to shut down cleanly");
+            }
+            catch (Exception)
+            {
+                Console.Error.WriteLine($"TellTail failed to shut down cleanly: {ex}");
+            }
+
+            exitCode = 1;
+        }
     }
 }
+
+return exitCode;
 
 /// <summary>Entry point; public so integration tests can host it via WebApplicationFactory.</summary>
 public partial class Program;
