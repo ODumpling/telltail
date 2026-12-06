@@ -455,6 +455,101 @@ public sealed class HttpCheckTests : IAsyncLifetime
         await WaitUntilAsync(() => Task.FromResult(_target.Requests.Any(r => r.Path == "/echo")), TimeSpan.FromSeconds(10));
         Assert.Single(_target.Requests, r => r.Path == "/ok");
     }
+    [Fact]
+    public async Task A_check_changed_while_it_runs_runs_again_once_that_run_ends()
+    {
+        var logs = new ListLoggerProvider();
+        await using var server = WithSchedulerLogs(logs, new() { ["HttpChecks:AllowLoopback"] = "true", ["HttpChecks:RefreshInterval"] = "1.00:00:00" });
+        var admin = server.CreateAuthenticatedClient();
+        var check = await CreateAsync(admin, new { name = "daily", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 });
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 1), TimeSpan.FromSeconds(10));
+
+        // The change comes due (within 5 s on the 10x clock) while the previous version's run holds: it waits for that run.
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", new { name = "daily", url = _target.Url + "/echo", intervalSeconds = 86_400, version = 1 }, Ct))
+            .EnsureSuccessStatusCode();
+        await WaitForLogAsync(logs, Waiting("daily"));
+        await Task.Delay(TimeSpan.FromMilliseconds(500), Ct);
+        Assert.DoesNotContain(_target.Requests, r => r.Path == "/echo");
+
+        // Not a whole interval later: as soon as it ends.
+        _target.Gate.TrySetResult();
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Any(r => r.Path == "/echo")), TimeSpan.FromSeconds(10));
+        Assert.Single(_target.Requests, r => r.Path == "/hold");
+    }
+
+    [Fact]
+    public async Task A_run_waiting_for_a_slot_when_its_check_changes_is_dropped()
+    {
+        var logs = new ListLoggerProvider();
+        await using var server = WithSchedulerLogs(logs, new()
+        {
+            ["HttpChecks:AllowLoopback"] = "true",
+            ["HttpChecks:RefreshInterval"] = "1.00:00:00",
+            ["HttpChecks:MaxConcurrency"] = "1",
+        });
+        var admin = server.CreateAuthenticatedClient();
+        await CreateAsync(admin, new { name = "holder", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 });
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 1), TimeSpan.FromSeconds(10));
+
+        // Its run waits for the only slot when the change is read, and the change, due soon after, waits for that run.
+        var check = await CreateAsync(admin, new { name = "queued", url = _target.Url + "/ok", intervalSeconds = 86_400 });
+        await WaitForLogAsync(logs, "HTTP check queued is waiting for a free slot (HttpChecks:MaxConcurrency)");
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", new { name = "queued", url = _target.Url + "/echo", intervalSeconds = 86_400, version = 1 }, Ct))
+            .EnsureSuccessStatusCode();
+        await WaitForLogAsync(logs, Waiting("queued"));
+
+        // The old version's run gets the slot first, and is dropped: the old URL is never requested.
+        _target.Gate.TrySetResult();
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Any(r => r.Path == "/echo")), TimeSpan.FromSeconds(10));
+        Assert.Contains(logs.Messages, m => m.Text == "HTTP check queued changed or was removed while waiting to run; dropping that run");
+        Assert.DoesNotContain(_target.Requests, r => r.Path == "/ok");
+    }
+
+    [Fact]
+    public async Task A_check_disabled_and_enabled_again_while_it_runs_waits_for_that_run()
+    {
+        var logs = new ListLoggerProvider();
+        await using var server = WithSchedulerLogs(logs, new() { ["HttpChecks:AllowLoopback"] = "true", ["HttpChecks:RefreshInterval"] = "1.00:00:00" });
+        var admin = server.CreateAuthenticatedClient();
+        var check = await CreateAsync(admin, new { name = "daily", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 });
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 1), TimeSpan.FromSeconds(10));
+
+        // The scheduler reads the disable before the enable, so the check leaves the schedule and comes back as new.
+        var update = new { name = "daily", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 };
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", Merge(update, new { enabled = false, version = 1 }), Ct)).EnsureSuccessStatusCode();
+        await WaitForLogAsync(logs, "HTTP check daily left the schedule (disabled or deleted)");
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", Merge(update, new { enabled = true, version = 2 }), Ct)).EnsureSuccessStatusCode();
+
+        // Due again within 5 s on the 10x clock, but the run from before it was disabled still holds.
+        await WaitForLogAsync(logs, Waiting("daily"));
+        await Task.Delay(TimeSpan.FromMilliseconds(500), Ct);
+        Assert.Single(_target.Requests, r => r.Path == "/hold");
+
+        _target.Gate.TrySetResult();
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Count(r => r.Path == "/hold") == 2), TimeSpan.FromSeconds(10));
+        Assert.Equal(1, _target.MaxHolding);
+    }
+
+    [Fact]
+    public async Task A_run_of_a_check_edited_meanwhile_does_not_save_its_result()
+    {
+        await using var server = TellTailFactory.With(Manual);
+        var admin = server.CreateAuthenticatedClient();
+        var check = await CreateAsync(admin, new { name = "slow", url = _target.Url + "/hold", timeoutSeconds = 60 });
+        var run = RunAsync(admin, check.Id);
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 1), TimeSpan.FromSeconds(10));
+
+        // A rename keeps the latest result (none yet); the run of the version before it doesn't save one.
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", new { name = "renamed", url = _target.Url + "/hold", timeoutSeconds = 60, version = 1 }, Ct))
+            .EnsureSuccessStatusCode();
+        _target.Gate.TrySetResult();
+        Assert.True((await run).Success);
+        Assert.Null((await admin.GetFromJsonAsync<List<HttpCheckDto>>("/api/http-checks", Ct))!.Single().LastRun);
+
+        // A run of the current version saves it.
+        Assert.True((await RunAsync(admin, check.Id)).Success);
+        Assert.NotNull((await admin.GetFromJsonAsync<List<HttpCheckDto>>("/api/http-checks", Ct))!.Single().LastRun);
+    }
 
     [Fact]
     public async Task Addresses_the_guard_blocks_fail_the_run_with_the_reason()
@@ -558,6 +653,23 @@ public sealed class HttpCheckTests : IAsyncLifetime
     }
 
     /// <summary>The leader from the start, with a scheduler whose clock runs 10 times faster (<see cref="FastClock"/>).</summary>
+    /// <summary>As <see cref="UseFastClock"/>, keeping the scheduler's messages, debug ones too, in <paramref name="logs"/>.</summary>
+    private static TellTailFactory WithSchedulerLogs(ListLoggerProvider logs, Dictionary<string, string> settings)
+    {
+        settings[$"Logging:LogLevel:{typeof(HttpCheckScheduler).FullName}"] = "Debug";
+        return TellTailFactory.With(settings, services =>
+        {
+            UseFastClock(services);
+            services.AddSingleton<ILoggerProvider>(logs);
+        });
+    }
+
+    /// <summary>Logged when a changed check is due while its previous version's run is still going.</summary>
+    private static string Waiting(string check) => $"HTTP check {check} changed while its previous version runs; running it once that run ends";
+
+    private static Task WaitForLogAsync(ListLoggerProvider logs, string message) =>
+        WaitUntilAsync(() => Task.FromResult(logs.Messages.Any(m => m.Text == message)), TimeSpan.FromSeconds(10));
+
     private static void UseFastClock(IServiceCollection services)
     {
         var election = new GatedLeaderElection();

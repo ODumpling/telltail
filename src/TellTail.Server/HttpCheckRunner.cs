@@ -364,8 +364,8 @@ public sealed partial class HttpCheckRunner(
     }
 
     /// <summary>
-    /// Saves the latest result, unless the check's URL or method changed since it was read (an edit that changes them
-    /// clears the latest result, and a run of the old request mustn't bring it back).
+    /// Saves the latest result, unless the check was edited since it was read (a new version): a run of the old version
+    /// mustn't overwrite the new version's result, or bring back the one an edit of the URL or method cleared.
     /// </summary>
     private async Task SaveAsync(HttpCheck check, HttpCheckResult result, bool manual, CancellationToken cancellationToken)
     {
@@ -380,7 +380,7 @@ public sealed partial class HttpCheckRunner(
 
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-        var updated = await db.HttpChecks.Where(c => c.Id == id && c.Url == check.Url && c.Method == check.Method).ExecuteUpdateAsync(
+        var updated = await db.HttpChecks.Where(c => c.Id == id && c.Version == check.Version).ExecuteUpdateAsync(
             u => u.SetProperty(c => c.LastRunAt, result.At)
                 .SetProperty(c => c.LastOutcome, result.Outcome)
                 .SetProperty(c => c.LastStatusCode, result.StatusCode)
