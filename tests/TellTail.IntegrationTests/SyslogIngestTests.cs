@@ -563,6 +563,36 @@ public sealed class SyslogStartupTests
         Assert.Empty(server.Services.GetRequiredService<SyslogListeners>().EndPoints);
     }
 
+    // A host can be stopped twice at once (its owner's shutdown and the app's own), and stopped after it disposed its services.
+    [Fact]
+    public async Task Listeners_can_be_stopped_twice_at_once_and_after_they_are_disposed()
+    {
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { EnvironmentName = "Testing" });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Ingest:Syslog:Listeners:0:Protocol"] = "Tcp",
+            ["Ingest:Syslog:Listeners:0:Port"] = "0",
+            ["Ingest:Syslog:Listeners:0:Address"] = "127.0.0.1",
+            ["Ingest:Syslog:Listeners:1:Protocol"] = "Udp",
+            ["Ingest:Syslog:Listeners:1:Port"] = "0",
+            ["Ingest:Syslog:Listeners:1:Address"] = "127.0.0.1",
+        });
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.AddIngestPipeline();
+        builder.AddSyslogIngest();
+        using var host = builder.Build();
+        var listeners = host.Services.GetRequiredService<SyslogListeners>();
+        await listeners.StartAsync(Ct);
+        using var client = new TcpClient();
+        await client.ConnectAsync(listeners.EndPoints[0], Ct);
+
+        await Task.WhenAll(listeners.StopAsync(Ct), listeners.StopAsync(Ct));
+        listeners.Dispose();
+        await listeners.StopAsync(Ct);
+        await listeners.StopAsync(new CancellationToken(canceled: true));
+        listeners.Dispose();
+    }
+
     /// <summary>
     /// The error the syslog settings fail startup with: from the options (checked on start), else from starting the
     /// listeners. A host with just the ingest pipeline: when the server fails to start it exits, leaving the test

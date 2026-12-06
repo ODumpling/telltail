@@ -157,7 +157,10 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
         return Task.CompletedTask;
     }
 
-    /// <summary>Stops accepting (closes the ports and connections), then queues what was received.</summary>
+    /// <summary>
+    /// Stops accepting (closes the ports and connections), then queues what was received. Safe to call again, at the same
+    /// time, or after <see cref="Dispose"/>: a host can be stopped twice at once (its owner's shutdown and the app's own).
+    /// </summary>
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         if (_listeners.Count == 0)
@@ -202,8 +205,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
             listener.DisposeResources();
         }
 
-        _stopping.Dispose();
-        _abort.Dispose();
+        // The token sources aren't disposed (they hold no timer): a stop may still be cancelling them.
         GC.SuppressFinalize(this);
     }
 
