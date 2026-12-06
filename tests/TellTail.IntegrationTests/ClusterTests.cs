@@ -64,18 +64,26 @@ public sealed class ClusterFixture : IAsyncLifetime
     }
 
     /// <summary>Settings for one node of a cluster; nodes given the same settings share every store.</summary>
-    public Dictionary<string, string> ClusterSettings() => new()
+    public Dictionary<string, string> ClusterSettings()
     {
-        ["Cluster:Enabled"] = "true",
-        ["Cluster:Redis"] = _redis!.GetConnectionString(),
-        ["Cluster:LeaderCheckInterval"] = "00:00:00.200",
-        ["Storage:Provider"] = "ClickHouse",
-        ["Storage:ClickHouse:ConnectionString"] =
-            $"Host={_clickHouse!.Hostname};Port={_clickHouse.GetMappedPublicPort(8123)};Protocol=http;Database=t{Guid.NewGuid():N};Username={ClickHouseUser};Password={ClickHousePassword}",
-        ["Metadata:Provider"] = "Postgres",
-        ["Metadata:ConnectionString"] = NewPostgresDatabase(),
-        ["Alerts:Enabled"] = "false",
-    };
+        if (_postgres is null || _redis is null)
+        {
+            Assert.Skip("Docker is not available.");
+        }
+
+        return new()
+        {
+            ["Cluster:Enabled"] = "true",
+            ["Cluster:Redis"] = _redis.GetConnectionString(),
+            ["Cluster:LeaderCheckInterval"] = "00:00:00.200",
+            ["Storage:Provider"] = "ClickHouse",
+            ["Storage:ClickHouse:ConnectionString"] =
+                $"Host={_clickHouse!.Hostname};Port={_clickHouse.GetMappedPublicPort(8123)};Protocol=http;Database=t{Guid.NewGuid():N};Username={ClickHouseUser};Password={ClickHousePassword}",
+            ["Metadata:Provider"] = "Postgres",
+            ["Metadata:ConnectionString"] = NewPostgresDatabase(),
+            ["Alerts:Enabled"] = "false",
+        };
+    }
 
     public async ValueTask DisposeAsync()
     {
