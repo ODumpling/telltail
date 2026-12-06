@@ -192,7 +192,7 @@ public sealed class JournalTests : IDisposable
         // The filters select the marker entry: journalctl --cursor prints it first; it was before the start.
         const string marker = """{"__CURSOR":"s=8f2b;i=1a00","MESSAGE":"before"}""";
         var journal = new FakeJournal([marker, .. Fixture]);
-        var (cursor, received) = await Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions(), "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct);
+        var (cursor, received) = await Wait.EndedAsync(Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions(), "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct), "reading journalctl's output");
         Assert.True(received);
         Assert.Contains("--cursor=s=8f2b;i=1a00", journal.Calls[0]);
         Assert.DoesNotContain("before", _sink.Messages);
@@ -208,7 +208,7 @@ public sealed class JournalTests : IDisposable
     {
         // The first entry printed is after the marker (the filters skip it): it, and all after it, are read.
         var journal = new FakeJournal(Fixture);
-        var (cursor, _) = await Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions { Units = ["nginx.service"] }, "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct);
+        var (cursor, _) = await Wait.EndedAsync(Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions { Units = ["nginx.service"] }, "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct), "reading journalctl's output");
         Assert.Equal(
             ["connect() failed (111: Connection refused) while connecting to upstream", "eth0: link up\0�", "Accepted publickey for deploy", "no priority, no unit"],
             _sink.Messages);
@@ -219,7 +219,7 @@ public sealed class JournalTests : IDisposable
     public async Task A_start_marker_read_alone_stays_the_position()
     {
         var journal = new FakeJournal(["""{"__CURSOR":"s=8f2b;i=1a00","MESSAGE":"before"}"""]);
-        var (cursor, _) = await Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions(), "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct);
+        var (cursor, _) = await Wait.EndedAsync(Input(journal).ReadAsync(JournalInput.Arguments(new InputOptions(), "marker:s=8f2b;i=1a00"), "marker:s=8f2b;i=1a00", Ct), "reading journalctl's output");
         Assert.Empty(_sink.Events);
         Assert.Equal("marker:s=8f2b;i=1a00", cursor);
         Assert.False(File.Exists(CursorFile));
@@ -264,7 +264,7 @@ public sealed class JournalTests : IDisposable
         var journal = new FakeJournal(Fixture);
         var input = Input(journal);
         using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => input.ReadAsync(JournalInput.Arguments(new InputOptions(), null), null, stop.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(input.ReadAsync(JournalInput.Arguments(new InputOptions(), null), null, stop.Token), "reading journalctl's output"));
         Assert.False(File.Exists(CursorFile));
     }
 
@@ -280,7 +280,7 @@ public sealed class JournalTests : IDisposable
         await Stopped(run);
     }
 
-    private static async Task Stopped(Task run) => await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    private static async Task Stopped(Task run) => await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Wait.EndedAsync(run, "the input"));
 
     private string CursorFile => Path.Combine(_folder.Path, "state", JournalInput.CursorFileName);
 

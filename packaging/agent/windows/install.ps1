@@ -248,7 +248,9 @@ if ($service) {
     $ids = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" |
         Where-Object { $_.ProcessId -eq $service.ProcessId -or $_.ExecutablePath -eq $exe } | ForEach-Object ProcessId)
     if ($ids) {
-        Wait-Process -Id $ids -Timeout 60 -ErrorAction SilentlyContinue
+        # Polled by listing processes: Wait-Process needs a handle to the process and, without one (Access is denied), returns at once with an error SilentlyContinue would hide.
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while ((Get-Process -Id $ids -ErrorAction SilentlyContinue) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250 }
         if (Get-Process -Id $ids -ErrorAction SilentlyContinue) { throw "$exeName ($ids) did not exit within 60 s of stopping the service" }
     }
 }

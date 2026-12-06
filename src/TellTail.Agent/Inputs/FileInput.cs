@@ -309,8 +309,8 @@ internal sealed partial class FileInput : IDisposable
             tail.Dispose();
         }
 
+        // _changed isn't disposed: that drops a pending wait without ever ending it (see EventBuffer.DisposeAsync).
         _open.Clear();
-        _changed.Dispose();
     }
 
     /// <summary>Buffers <paramref name="output"/> (then empties it) and moves every open file's checkpoint to what it emitted.</summary>
@@ -651,7 +651,7 @@ internal sealed partial class FileInput : IDisposable
                 _changed.Release();
             }
         }
-        catch (Exception ex) when (ex is SemaphoreFullException or ObjectDisposedException)
+        catch (SemaphoreFullException)
         {
         }
     }
