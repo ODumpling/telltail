@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Templates;
 using TellTail.Data;
+using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
 using TellTail.Server;
@@ -25,6 +26,7 @@ public sealed class TemplateTests : IAsyncDisposable
     private const string PagerToken = "pager-routing-key-value";
     private const string SlackUrl = "https://hooks.slack.example/services/T000/B000/slack-url-secret";
     private const string KeyedWebhookUrl = "http://127.0.0.1:9/keyed?token=webhook-url-secret";
+    private const string Jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2";
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -61,7 +63,7 @@ public sealed class TemplateTests : IAsyncDisposable
 
         var text = await client.GetStringAsync("/api/templates/export", Ct);
         Assert.StartsWith("{\n  \"kind\": \"Bundle\",\n  \"version\": 1,\n  \"signals\": [", text, StringComparison.Ordinal);
-        foreach (var secret in new[] { WebhookSecret, PagerToken, "slack-url-secret", "webhook-url-secret" })
+        foreach (var secret in new[] { WebhookSecret, PagerToken, "slack-url-secret", "webhook-url-secret", "127.0.0.1:9/hook" })
         {
             Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
         }
@@ -74,8 +76,9 @@ public sealed class TemplateTests : IAsyncDisposable
         Assert.Equal(["Keyed hook", "Mail", "Ops hook", "Pager", "Slack"], Names(bundle["channels"], "name"));
 
         var channels = bundle["channels"]!.AsArray().ToDictionary(c => c!["name"]!.GetValue<string>(), c => c!.AsObject());
-        Assert.Equal("http://127.0.0.1:9/hook", channels["Ops hook"]["url"]!.GetValue<string>());
-        Assert.Equal(["secret"], Names(channels["Ops hook"]["secrets"]));
+        // A webhook's URL is a secret, plain or not.
+        Assert.False(channels["Ops hook"].ContainsKey("url"));
+        Assert.Equal(["url", "secret"], Names(channels["Ops hook"]["secrets"]));
         Assert.False(channels["Keyed hook"].ContainsKey("url"));
         Assert.Equal(["url"], Names(channels["Keyed hook"]["secrets"]));
         Assert.False(channels["Slack"].ContainsKey("url"));
@@ -118,14 +121,18 @@ public sealed class TemplateTests : IAsyncDisposable
         Assert.Contains("Needs its token", Assert.Single(Item(result, "channel", "Pager").Warnings), StringComparison.Ordinal);
         Assert.Contains("Needs its URL", Assert.Single(Item(result, "channel", "Slack").Warnings), StringComparison.Ordinal);
         Assert.Contains("Needs its URL", Assert.Single(Item(result, "channel", "Keyed hook").Warnings), StringComparison.Ordinal);
-        Assert.Contains("signing secret", Assert.Single(Item(result, "channel", "Ops hook").Warnings), StringComparison.Ordinal);
+        Assert.Collection(
+            Item(result, "channel", "Ops hook").Warnings,
+            w => Assert.Contains("Needs its URL", w, StringComparison.Ordinal),
+            w => Assert.Contains("signing secret", w, StringComparison.Ordinal));
         Assert.Empty(Item(result, "channel", "Mail").Warnings);
         Assert.Equal(WithoutSecrets(exported), WithoutSecrets(await target.GetStringAsync("/api/templates/export", Ct)));
 
         var channels = await target.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct);
         Assert.Equal("token", channels!.Single(c => c.Name == "Pager").NeedsSecret);
         Assert.Equal("url", channels!.Single(c => c.Name == "Slack").NeedsSecret);
-        Assert.Null(channels!.Single(c => c.Name == "Ops hook").NeedsSecret);
+        Assert.Equal("url", channels!.Single(c => c.Name == "Ops hook").NeedsSecret);
+        Assert.Null(channels!.Single(c => c.Name == "Mail").NeedsSecret);
 
         // Idempotent: nothing to do the second time (and nothing recorded but the import).
         var again = await ImportAsync(target, exported);
@@ -330,7 +337,7 @@ public sealed class TemplateTests : IAsyncDisposable
         await ImportAsync(client, """
             {"kind":"Bundle","version":1,
              "signals":[{"title":"Audited","filter":"a = 1"}],
-             "channels":[{"name":"Hook","kind":"webhook","url":"http://127.0.0.1:9/hook","secrets":["secret"]}]}
+             "channels":[{"name":"Hook","kind":"webhook","secrets":["url","secret"]}]}
             """);
         await ImportAsync(client, """{"kind":"Signal","version":1,"spec":{"title":"Audited","filter":"a = 2"}}""");
 
@@ -365,17 +372,20 @@ public sealed class TemplateTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Urls_holding_a_key_are_secrets_for_every_kind_and_token_kinds_refuse_a_sign_in_in_theirs()
+    public async Task Webhook_urls_are_secrets_other_urls_when_they_hold_a_key_and_token_kinds_refuse_a_sign_in_in_theirs()
     {
         var client = Server().CreateAuthenticatedClient();
         await ChannelAsync(client, new { name = "Pager", kind = "pagerduty", url = "https://pager.example/v2/enqueue?key=pager-query-secret", token = PagerToken });
         await ChannelAsync(client, new { name = "Genie", kind = "opsgenie", url = "https://genie.example/#genie-fragment-secret", token = PagerToken });
-        await ChannelAsync(client, new { name = "Pathed hook", kind = "webhook", url = "https://hooks.example.test/api/webhooks/123456789012345678/Ab9_cDeF-0123456789xyzQ" });
-        await ChannelAsync(client, new { name = "Signed in hook", kind = "webhook", url = "https://hook-user:hook-password@hooks.example.test/in" });
-        await ChannelAsync(client, new { name = "Plain hook", kind = "webhook", url = "https://hooks.example.test/alertmanager-webhook-receiver/v2/1234567890123456789012" });
+        await ChannelAsync(client, new { name = "Pathed pager", kind = "pagerduty", url = $"https://pager.example/v2/{Jwt}", token = PagerToken });
+        await ChannelAsync(client, new { name = "Plain pager", kind = "pagerduty", url = "https://pager.example/v2/enqueue", token = PagerToken });
+
+        // A webhook's URL may hold a key no rule recognises (a short topic, a key in the host name): it is always a secret.
+        await ChannelAsync(client, new { name = "Topic hook", kind = "webhook", url = "https://notify.example.test/a1b2c3" });
+        await ChannelAsync(client, new { name = "Hosted hook", kind = "webhook", url = "https://eo1a2b3c4d5e6f.hooks.example.test/" });
 
         var text = await client.GetStringAsync("/api/templates/export?kinds=channels", Ct);
-        foreach (var secret in new[] { "pager-query-secret", "genie-fragment-secret", "Ab9_cDeF-0123456789xyzQ", "hook-password" })
+        foreach (var secret in new[] { "pager-query-secret", "genie-fragment-secret", Jwt, "a1b2c3", "eo1a2b3c4d5e6f" })
         {
             Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
         }
@@ -383,10 +393,11 @@ public sealed class TemplateTests : IAsyncDisposable
         var channels = JsonNode.Parse(text)!["channels"]!.AsArray().ToDictionary(c => c!["name"]!.GetValue<string>(), c => c!.AsObject());
         Assert.Equal(["url", "token"], Names(channels["Pager"]["secrets"]));
         Assert.Equal(["url", "token"], Names(channels["Genie"]["secrets"]));
-        Assert.Equal(["url"], Names(channels["Pathed hook"]["secrets"]));
-        Assert.Equal(["url"], Names(channels["Signed in hook"]["secrets"]));
-        Assert.Equal(
-            "https://hooks.example.test/alertmanager-webhook-receiver/v2/1234567890123456789012", channels["Plain hook"]["url"]!.GetValue<string>());
+        Assert.Equal(["url", "token"], Names(channels["Pathed pager"]["secrets"]));
+        Assert.Equal(["url"], Names(channels["Topic hook"]["secrets"]));
+        Assert.Equal(["url"], Names(channels["Hosted hook"]["secrets"]));
+        Assert.Equal("https://pager.example/v2/enqueue", channels["Plain pager"]["url"]!.GetValue<string>());
+        Assert.Equal(["token"], Names(channels["Plain pager"]["secrets"]));
 
         // The paging and issue kinds sign in with their token, never with credentials in the URL.
         foreach (var channel in new object[]
@@ -415,6 +426,29 @@ public sealed class TemplateTests : IAsyncDisposable
     public void Url_path_segments_that_look_like_keys_are_secrets(string segment, bool key) =>
         Assert.Equal(key, TemplateService.LooksLikeKey(segment));
 
+    [Theory]
+    [InlineData(ChannelKind.Webhook, "http://127.0.0.1:9/hook", true)]
+    [InlineData(ChannelKind.Webhook, "https://notify.example.test/alerts", true)]
+    [InlineData(ChannelKind.Slack, "https://hooks.slack.example/services/T1/B1/x", true)]
+    [InlineData(ChannelKind.Teams, "https://teams.example/webhook", true)]
+    [InlineData(ChannelKind.PagerDuty, "", false)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/enqueue", false)]
+    [InlineData(ChannelKind.Jira, "https://jira.example.test/rest-api/v2/1234567890123456789012", false)]
+    [InlineData(ChannelKind.Jira, "https://jira.example.test/alertmanager-webhook-receiver", false)]
+    [InlineData(ChannelKind.Jira, "https://jira.example.test/team-2026-alerts-project-x", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/enqueue?key=x", true)]
+    [InlineData(ChannelKind.Opsgenie, "https://genie.example/#x", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/" + Jwt, true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/send", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/~Ab9cDeF0123456789xyzQ", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/a+Ab9cDeF0123456789xyzQ", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2;key=Ab9cDeF0123456789xyzQ", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%41b9cDeF0123456789xyzQ", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/Ab9cDeF0123456789xyzQ/../enqueue", true)]
+    [InlineData(ChannelKind.GitHub, "https://github.example.test/api/v3/3f2504e0-4f89-11d3-9a0c-0305e82c3301", true)]
+    public void Which_channel_urls_are_secrets(ChannelKind kind, string url, bool secret) =>
+        Assert.Equal(secret, TemplateService.UrlIsSecret(kind, url));
+
     [Fact]
     public async Task A_template_cant_set_a_secret_url_on_create_or_update()
     {
@@ -428,19 +462,25 @@ public sealed class TemplateTests : IAsyncDisposable
                 {"kind":"Bundle","version":1,"channels":[
                   {"name":"Slack","kind":"slack","url":"https://hooks.slack.example/services/T1/B1/new-slack-secret"},
                   {"name":"New chat","kind":"teams","url":"https://teams.example/webhook/teams-secret"},
-                  {"name":"Keyed","kind":"webhook","url":"http://127.0.0.1:9/keyed?token=webhook-url-secret"},
-                  {"name":"Pager","kind":"pagerduty","url":"https://pager.example/v2/enqueue?key=pager-secret","secrets":["token"]}
+                  {"name":"Plain hook","kind":"webhook","url":"http://127.0.0.1:9/plain"},
+                  {"name":"Pager","kind":"pagerduty","url":"https://pager.example/v2/enqueue?key=pager-secret","secrets":["token"]},
+                  {"name":"Both","kind":"pagerduty","url":"https://pager.example/v2/enqueue","secrets":["url","token"]}
                 ]}
                 """),
             Ct);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
         var result = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
-        Assert.Equal(4, result.Summary.Invalid);
+        Assert.Equal(5, result.Summary.Invalid);
         Assert.Equal("update", Item(result, "channel", "Slack").Action);
-        foreach (var name in new[] { "Slack", "New chat", "Keyed", "Pager" })
+        foreach (var name in new[] { "Slack", "New chat", "Plain hook", "Pager" })
         {
             Assert.Contains("list \"url\" in secrets", Assert.Single(Item(result, "channel", name).Errors["url"]), StringComparison.Ordinal);
         }
+
+        // A URL that isn't a secret, listed as one: which was meant?
+        var both = Assert.Single(Item(result, "channel", "Both").Errors);
+        Assert.Equal("secrets", both.Key);
+        Assert.Contains("sets url and lists it as a secret", Assert.Single(both.Value), StringComparison.Ordinal);
 
         // The update wasn't taken as unchanged and ignored: the URL is the one entered on the server.
         await using var scope = server.Services.CreateAsyncScope();
@@ -484,7 +524,7 @@ public sealed class TemplateTests : IAsyncDisposable
             Content("""
                 {"kind":"Bundle","version":1,
                  "signals":[{"title":"Errors","filter":"a = 1"},{"title":" errors ","filter":"a = 2"}],
-                 "channels":[{"name":"Hook","kind":"webhook","url":"http://127.0.0.1:9/hook"},{"name":"Hook ","kind":"webhook","url":"http://127.0.0.1:9/hook"}],
+                 "channels":[{"name":"Hook","kind":"webhook","secrets":["url"]},{"name":"Hook ","kind":"webhook","secrets":["url"]}],
                  "dashboards":[{"title":"Ops"},{"title":"\tOps"}],
                  "alerts":[
                    {"title":"Spike","query":"select count(*)","operator":">","threshold":1,"window":"5m","interval":"1m"},
@@ -551,6 +591,48 @@ public sealed class TemplateTests : IAsyncDisposable
         var entry = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking()
             .SingleAsync(e => e.Action == AuditActions.SignalUpdate, Ct);
         Assert.Equal("Imported from a template; changed group. Renamed group Level → level (2 signals)", entry.Details);
+    }
+
+    [Fact]
+    public async Task A_signal_created_in_a_group_spelled_another_way_renames_the_group_and_applying_again_changes_nothing()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        foreach (var title in new[] { "A", "B" })
+        {
+            (await client.PostAsJsonAsync("/api/signals", new { title, filter = "a = 1", group = "Level" }, Ct)).EnsureSuccessStatusCode();
+        }
+
+        const string Created = """{"kind":"Signal","version":1,"spec":{"title":"C","filter":"c = 1","group":"level"}}""";
+        var plan = Assert.Single((await ImportAsync(client, Created, "?dryRun=true")).Items);
+        Assert.Equal("create", plan.Action);
+        Assert.Contains(new TemplateChange("group", null, "level"), plan.Changes);
+        Assert.Contains("Renamed group Level → level (3 signals)", Assert.Single(plan.Warnings), StringComparison.Ordinal);
+        Assert.All(await SignalsAsync(), s => Assert.Equal("Level", s.Group));
+
+        // The template's spelling wins, as on update: the group is renamed once, and the next apply finds nothing to do.
+        Assert.Equal(new TemplateSummary(1, 0, 0, 0, 0), (await ImportAsync(client, Created)).Summary);
+        Assert.All(await SignalsAsync(), s => Assert.Equal("level", s.Group));
+        var again = await ImportAsync(client, Created);
+        Assert.Equal(new TemplateSummary(0, 0, 1, 0, 0), again.Summary);
+        Assert.Empty(Assert.Single(again.Items).Warnings);
+        Assert.All(await SignalsAsync(), s => Assert.Equal("level", s.Group));
+
+        await using var scope = server.Services.CreateAsyncScope();
+        var entry = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking()
+            .SingleAsync(e => e.Action == AuditActions.SignalCreate && e.TargetName == "C", Ct);
+        Assert.Equal("Imported from a template. Renamed group Level → level (3 signals)", entry.Details);
+        Assert.Equal(0, await CountAuditAsync(server, AuditActions.SignalUpdate));
+
+        // Create only leaves the signals that exist as they are: a new one takes the group's spelling on the server.
+        var createOnly = await ImportAsync(client, """{"kind":"Signal","version":1,"spec":{"title":"D","filter":"d = 1","group":"LEVEL"}}""", "?createOnly=true");
+        var seeded = Assert.Single(createOnly.Items);
+        Assert.Contains(new TemplateChange("group", null, "level"), seeded.Changes);
+        Assert.Empty(seeded.Warnings);
+        Assert.All(await SignalsAsync(), s => Assert.Equal("level", s.Group));
+
+        async Task<List<SignalEndpoints.SignalDto>> SignalsAsync() =>
+            (await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!;
     }
 
     [Fact]

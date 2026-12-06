@@ -15,7 +15,11 @@ public static class TemplateEndpoints
         builder.Services.AddOptions<TemplateOptions>().BindConfiguration(TemplateOptions.SectionName);
         builder.Services.AddSingleton<TemplateGate>();
         builder.Services.AddScoped<TemplateService>();
-        builder.Services.AddHostedService<TemplateStartup>();
+        // The first hosted service to start: the background jobs (alert evaluation, HTTP checks, forwarding) start with
+        // the templates applied, and a strict apply that fails stops the server before any of them has started (a host
+        // that fails to start doesn't stop the ones it already started: they could still be using the data folder while
+        // the server is torn down).
+        builder.Services.Insert(0, ServiceDescriptor.Singleton<IHostedService, TemplateStartup>());
         return builder;
     }
 

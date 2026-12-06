@@ -130,7 +130,7 @@ public sealed partial class TemplateService(
 
         void Duplicates(string kind, IEnumerable<string>? names)
         {
-            foreach (var group in (names ?? []).GroupBy(n => n, TemplateDocuments.NameComparer).Where(g => g.Count() > 1))
+            foreach (var group in (names ?? []).GroupBy(n => n.Trim(), TemplateDocuments.NameComparer).Where(g => g.Count() > 1))
             {
                 duplicates.Add($"{kind} “{group.Key}” ({group.Count().ToString(CultureInfo.InvariantCulture)})");
             }
@@ -236,28 +236,52 @@ public sealed partial class TemplateService(
     }
 
     /// <summary>
-    /// Whether a channel's URL is a secret, never exported nor imported: Slack's and Teams' are their credential; any
-    /// other kind's when it carries a user name or password, a query string or a fragment (where services put keys), or a
-    /// path segment that looks like a key (<see cref="LooksLikeKey"/>, as in <c>/api/webhooks/{id}/{token}</c>).
+    /// Whether a channel's URL is a secret, never exported nor imported: a webhook's, Slack's and Teams' always (the URL
+    /// is, or often holds, the credential, and no rule tells which ones do; they are specific to each environment
+    /// anyway). The paging and issue kinds sign in with their token, so theirs is a base URL, a secret only when it
+    /// carries a user name or password, a query string or a fragment (where services put keys), or a key in its path
+    /// (<see cref="PathHoldsKey"/>).
     /// </summary>
     public static bool UrlIsSecret(ChannelKind kind, string? url) =>
         !string.IsNullOrEmpty(url)
-        && (kind is ChannelKind.Slack or ChannelKind.Teams
+        && (kind is ChannelKind.Webhook or ChannelKind.Slack or ChannelKind.Teams
             || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
             || uri.UserInfo.Length > 0
             || uri.Query.Length > 1
             || uri.Fragment.Length > 1
-            || uri.AbsolutePath.Split('/').Any(segment => LooksLikeKey(Uri.UnescapeDataString(segment))));
+            || PathHoldsKey(url));
 
     /// <summary>
-    /// Whether a URL path segment looks like a key, a hash or a UUID: 20 or more letters, digits, <c>-</c> and <c>_</c>
-    /// (base64url or hex, with up to two <c>=</c> of padding) mixing letters and digits. Words joined by hyphens, or a
-    /// long number (an id), aren't keys.
+    /// Whether the path of <paramref name="url"/>, as written (not as <see cref="Uri"/> normalises it, which drops
+    /// <c>..</c> and what it undoes) and percent-decoded, holds a piece that looks like a key (<see cref="LooksLikeKey"/>):
+    /// the path is cut at every character other than letters, digits, <c>-</c> and <c>_</c>, so a key between dots (a
+    /// JWT), after a <c>:</c>, <c>~</c>, <c>+</c> or <c>;key=</c> counts as one.
+    /// </summary>
+    public static bool PathHoldsKey(string url)
+    {
+        var start = url.IndexOf("://", StringComparison.Ordinal);
+        start = start < 0 ? 0 : start + 3;
+        var path = url.IndexOfAny(['/', '\\', '?', '#'], start) is var slash and >= 0 ? url[slash..] : "";
+        if (path.IndexOfAny(['?', '#']) is var end and >= 0)
+        {
+            path = path[..end];
+        }
+
+        return NotKeyChars().Split(Uri.UnescapeDataString(path)).Any(LooksLikeKey);
+    }
+
+    /// <summary>
+    /// Whether a piece of a URL path looks like a key, a hash or a UUID: 20 or more letters, digits, <c>-</c> and
+    /// <c>_</c> (base64url or hex, with up to two <c>=</c> of padding) mixing letters and digits. Words joined by
+    /// hyphens, without digits, or a long number (an id), aren't keys.
     /// </summary>
     public static bool LooksLikeKey(string segment) => KeyLike().IsMatch(segment);
 
     [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9_-]{20,}={0,2}$")]
     private static partial Regex KeyLike();
+
+    [GeneratedRegex("[^A-Za-z0-9_-]+")]
+    private static partial Regex NotKeyChars();
 
     public static AlertRuleTemplate ToTemplate(AlertRule rule) => new(
         rule.Title,
@@ -453,31 +477,55 @@ public sealed partial class TemplateService(
                     if (match is null)
                     {
                         var (created, errors) = await service._signals.CreateAsync(input, cancellationToken);
-                        if (created is not null)
+                        if (created is null)
                         {
-                            existing.Add(created);
+                            return new Applied<SignalTemplate>(null, null, null, null, errors);
                         }
 
-                        return new Applied<SignalTemplate>(null, created is null ? null : ToTemplate(created), created?.Id, created?.Title, errors);
+                        // A new signal takes the spelling of a group that exists but for case; the template's wins, as
+                        // on update (or the next apply would re-spell the group): saved again with it, the group is
+                        // re-spelled as an edit in the UI does. Not in a create-only import, which leaves the signals
+                        // that exist as they are (and skips this one the next time).
+                        GroupRename? respelled = null;
+                        if (!options.CreateOnly && created.Group is { } group && SignalFilter.NormalizeGroup(template.Group) is { } spelling && group != spelling)
+                        {
+                            (_, var resaved, var respellErrors, respelled) = await service._signals.UpdateAsync(created.Id, input, cancellationToken);
+                            if (resaved is null)
+                            {
+                                return new Applied<SignalTemplate>(null, null, null, null, respellErrors ?? Gone(resaved));
+                            }
+
+                            created = resaved;
+                        }
+
+                        existing.Add(created);
+                        return Renamed(new Applied<SignalTemplate>(null, ToTemplate(created), created.Id, created.Title, null), respelled);
                     }
 
                     var (before, saved, updateErrors, renamed) = await service._signals.UpdateAsync(match.Id, input, cancellationToken);
-
-                    // Changing only the case of the signal's group re-spells the whole group, as an edit in the UI does:
-                    // the plan says so, and the audit entry as the UI's does.
-                    var rename = renamed is not null && renamed.From != renamed.To
-                        ? $"Renamed group {renamed.From} → {renamed.To} ({renamed.Count.ToString(CultureInfo.InvariantCulture)} signals)"
-                        : null;
-                    return new Applied<SignalTemplate>(
-                        before is null ? null : ToTemplate(before),
-                        saved is null ? null : ToTemplate(saved),
-                        saved?.Id,
-                        saved?.Title,
-                        updateErrors ?? Gone(saved),
-                        rename is null ? [] : [$"{rename}: the other signals in it take the new spelling."],
-                        rename);
+                    return Renamed(
+                        new Applied<SignalTemplate>(
+                            before is null ? null : ToTemplate(before),
+                            saved is null ? null : ToTemplate(saved),
+                            saved?.Id,
+                            saved?.Title,
+                            updateErrors ?? Gone(saved)),
+                        renamed);
                 },
                 cancellationToken);
+
+            // Changing only the case of the signal's group re-spells the whole group, as an edit in the UI does: the plan
+            // says so, and the audit entry as the UI's does.
+            static Applied<SignalTemplate> Renamed(Applied<SignalTemplate> applied, GroupRename? renamed)
+            {
+                if (renamed is null || renamed.From == renamed.To)
+                {
+                    return applied;
+                }
+
+                var rename = $"Renamed group {renamed.From} → {renamed.To} ({renamed.Count.ToString(CultureInfo.InvariantCulture)} signals)";
+                return applied with { Warnings = [$"{rename}: the other signals in it take the new spelling."], AuditNote = rename };
+            }
         }
 
         private async Task<bool> ImportDashboardAsync(DashboardTemplate template, List<Dashboard> existing, string? error, CancellationToken cancellationToken)
@@ -561,9 +609,18 @@ public sealed partial class TemplateService(
             // A template never sets a secret, and a URL can be one.
             if (kind is { } urlKind && UrlIsSecret(urlKind, template.Url))
             {
-                errors["url"] = [urlKind is ChannelKind.Slack or ChannelKind.Teams
-                    ? "The URL is this channel's key, and templates never hold secrets: leave it out, list \"url\" in secrets, and enter it under Alerts → Channels."
-                    : "This URL holds a secret (a user name or password, a query string, a fragment or a key in its path), and templates never do: leave it out, list \"url\" in secrets, and enter it under Alerts → Channels."];
+                errors["url"] = [urlKind switch
+                {
+                    ChannelKind.Slack or ChannelKind.Teams =>
+                        "The URL is this channel's key, and templates never hold secrets: leave it out, list \"url\" in secrets, and enter it under Alerts → Channels.",
+                    ChannelKind.Webhook =>
+                        "A webhook's URL is a secret (it often holds a key), and templates never hold secrets: leave it out, list \"url\" in secrets, and enter it under Alerts → Channels.",
+                    _ => "This URL holds a secret (a user name or password, a query string, a fragment or a key in its path), and templates never do: leave it out, list \"url\" in secrets, and enter it under Alerts → Channels.",
+                }];
+            }
+            else if (!string.IsNullOrEmpty(template.Url) && template.Secrets?.Contains(TemplateFormat.SecretUrl) == true && !errors.ContainsKey("secrets"))
+            {
+                errors["secrets"] = ["The template sets url and lists it as a secret: leave one out (a secret URL is never in a template)."];
             }
 
             if (errors.Count > 0)
@@ -573,7 +630,7 @@ public sealed partial class TemplateService(
             }
 
             // Secrets stay as they are on this server: the URL when the template leaves it out and it is a secret there
-            // (Slack, Teams, a URL holding a key) or the template lists it as one, the signing secret, and the token (kept
+            // (webhook, Slack, Teams, a URL holding a key) or the template lists it as one, the signing secret, and the token (kept
             // by the channel service only while the kind and the address it is sent to stay the same).
             var sameKind = match is not null && match.Kind == kind;
             var url = template.Url
@@ -731,7 +788,7 @@ public sealed partial class TemplateService(
             var problems = new List<string>();
             foreach (var name in (names ?? []).Select(n => n?.Trim() ?? "").Distinct(TemplateDocuments.NameComparer))
             {
-                var found = existing.Where(e => TemplateDocuments.NameComparer.Equals(e.Name, name)).Select(e => e.Id).ToList();
+                var found = existing.Where(e => TemplateDocuments.NameComparer.Equals(e.Name.Trim(), name)).Select(e => e.Id).ToList();
                 if (name.Length == 0)
                 {
                     problems.Add($"Name each {noun} (an empty name).");

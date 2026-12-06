@@ -30,7 +30,7 @@ export function TemplatesPage() {
         <p className="mt-1 max-w-prose text-sm text-muted-foreground">
           Move signals, dashboards, notification channels and alert rules between servers as JSON templates. Objects are
           matched by name: an import creates what is missing and updates what differs. Secrets (tokens, signing secrets,
-          webhook URLs that hold a key) are never exported; imported channels keep the ones they have here.
+          webhook, Slack and Teams URLs) are never exported; imported channels keep the ones they have here.
         </p>
       </div>
       <ExportSection />

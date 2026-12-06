@@ -38,7 +38,7 @@ public sealed class TemplatePostgresTests(PostgresFixture postgres) : IClassFixt
         var (status, result) = await ImportAsync(client, """
             {"kind":"Bundle","version":1,
              "signals":[{"title":"First","filter":"a = 1"},{"title":"Broken","filter":"a ="},{"title":"Last","filter":"b = 1"}],
-             "channels":[{"name":"Hook","kind":"webhook","url":"https://example.com/hook"}],
+             "channels":[{"name":"Hook","kind":"webhook","secrets":["url"]}],
              "dashboards":[{"title":"Ops","panels":[{"title":"Count","query":"select count(*)","visualization":"value","width":3,"height":1}]}],
              "alerts":[{"title":"Spike","query":"select count(*)","operator":">","threshold":1,"window":"5m","interval":"1m","signals":["First","Last"],"channels":["Hook"]}]}
             """);

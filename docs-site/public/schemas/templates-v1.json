@@ -110,13 +110,13 @@
     },
     "channel": {
       "type": "object",
-      "description": "A notification channel, without its secrets (the token, a webhook's signing secret, the URL of Slack and Teams channels and of webhooks whose URL carries credentials).",
+      "description": "A notification channel, without its secrets (the token, a webhook's signing secret, the URL of webhook, Slack and Teams channels, and of other channels whose URL holds a key).",
       "required": ["name", "kind"],
       "additionalProperties": false,
       "properties": {
         "name": { "$ref": "#/$defs/name" },
         "kind": { "enum": ["webhook", "email", "slack", "teams", "plugin", "pagerduty", "opsgenie", "github", "jira"] },
-        "url": { "type": ["string", "null"], "maxLength": 2000, "description": "Webhook URL; API address of the paging and issue kinds (Jira: the site). Never a secret one (Slack, Teams, or one holding a key): leave it out and list url in secrets." },
+        "url": { "type": ["string", "null"], "maxLength": 2000, "description": "API address of the paging and issue kinds (Jira: the site). Never a secret one (a webhook's, Slack's or Teams', or one holding a key): leave it out and list url in secrets." },
         "recipients": { "type": ["string", "null"], "maxLength": 2000, "description": "Email: addresses, comma-separated." },
         "plugin": { "type": ["string", "null"], "description": "Plugin: the plugin instance's name." },
         "severity": { "type": ["string", "null"], "maxLength": 16, "description": "PagerDuty severity or Opsgenie priority." },

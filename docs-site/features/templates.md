@@ -123,7 +123,8 @@ import again).
 
 A signal's group is matched ignoring case too. A template that changes only the case of a signal's group renames the
 group, as **Signals** does: every signal in it takes the new spelling, which the plan and the audit entry say
-(`Renamed group Level → level (3 signals)`). Signals in the templates that spell one group in different ways are an
+(`Renamed group Level → level (3 signals)`). The template's spelling wins for a signal it creates too, so a group that
+exists spelled another way is renamed the same way, and applying the templates again changes nothing. Signals in the templates that spell one group in different ways are an
 error, since the group can have only one spelling. An alert rule's `signals` and
 `channels` are looked up the same way, among the server's objects and those created by the same import. An import
 never deletes anything: an object removed from the templates stays on the server until you delete it.
@@ -146,7 +147,8 @@ and after (`panels[1].query`, `channels`). **Settings › Templates** always sho
 ### Create only
 
 With **Only create what is missing** (`--create-only`, `createOnly=true`, `Templates:CreateOnly`), objects that exist
-are skipped, so changes made on the server stay: the templates seed a server once.
+are skipped, so changes made on the server stay: the templates seed a server once. A signal it creates in a group that
+exists spelled another way takes the server's spelling, since renaming the group would change the signals in it.
 
 ### Who sees what
 
@@ -162,9 +164,9 @@ Templates never carry secrets, and an import never asks for them:
 
 | Kind | Secret |
 | --- | --- |
-| Webhook | The signing secret; the URL when it holds a key ([below](#urls-that-are-secrets)) |
+| Webhook | The URL; the signing secret |
 | Slack, Teams | The URL (it is the key) |
-| PagerDuty, Opsgenie, GitHub, Jira | The token (routing key, API key, token); the URL when it holds a key |
+| PagerDuty, Opsgenie, GitHub, Jira | The token (routing key, API key, token); the URL when it holds a key ([below](#urls-that-are-secrets)) |
 
 A channel's `secrets` field lists the ones it had where it was exported (`["token"]`), never their values. A template
 that tries to set one is refused: a `"token"` property, or a `url` that is a secret, which is an error on `url` (leave
@@ -172,31 +174,39 @@ it out, list `"url"` in `secrets`, and enter it under **Alerts › Channels**).
 
 ### URLs that are secrets
 
-Slack and Teams URLs are always secrets. Any other channel's URL is one when it holds:
+Webhook, Slack and Teams URLs are always secrets. The URL is the key or often holds one, in its path, its query string
+or even its host name, in more ways than any rule could tell apart. Where alerts are sent is also specific to each
+environment. So a template never sets one: an exported webhook lists `"url"` in its `secrets`, and an import keeps the
+URL of an existing channel of the same kind, or creates the channel needing its URL
+([below](#a-channel-created-without-its-secrets)).
 
-- a user name or password (`https://user:password@host/...`),
+The paging and issue kinds (PagerDuty, Opsgenie, GitHub, Jira) sign in with their token, so their URL is a base URL
+(empty for the service's default) and can't hold a user name or password. It is a secret only when it holds:
+
 - a query string or a fragment (`?token=...`, `#...`), where many services put a key,
-- a path segment that looks like a key: 20 or more letters, digits, `-` or `_` (base64url or hex, up to two `=` of
-  padding) mixing letters and digits, such as a token, a hash or a UUID (`/api/webhooks/123456789012345678/Ab9_cDeF…`,
-  `/hooks/3f2504e0-4f89-11d3-9a0c-0305e82c3301`). Words joined by hyphens (`/alertmanager-webhook-receiver`) and long
-  numbers (ids) aren't keys.
+- a key in its path. The path is read as written (before `..` is resolved), percent-decoded, and cut at every character
+  other than letters, digits, `-` and `_` (so at `/`, `.`, `:`, `~`, `+`, `;` and `=`). A piece of 20 or more letters,
+  digits, `-` or `_` that mixes letters and digits is a key, such as a token, a hash, part of a JWT or a UUID
+  (`/v2/3f2504e0-4f89-11d3-9a0c-0305e82c3301`). Words joined by hyphens, without digits (`/rest-api`), and long numbers
+  (ids) aren't keys.
 
-A URL that holds a key some other way (a short key in its path, a key in the host name) isn't recognised: keep such a
-channel's URL out of the templates you write, and list `"url"` in its `secrets` instead. An import keeps the URL of an
-existing channel of the same kind when the template leaves `url` out and either lists `"url"` in `secrets` or the
-server's URL is a secret. The paging and issue kinds sign in with their token, so their URL can't hold a user name or
-password.
+Keep a URL that holds a key some other way (a short key, a key in the host name) out of the templates you write, and
+list `"url"` in its `secrets` instead. An import keeps the URL of an existing channel of the same kind when the
+template leaves `url` out and either lists `"url"` in `secrets` or the server's URL is a secret. A template that both
+sets `url` and lists it in `secrets` is an error on `secrets`.
 
 When an import **updates** a channel, it keeps the channel's secrets. The token is kept only while the channel keeps
 its kind and sends it to the same address: a template that changes the URL, the Opsgenie region or the Jira site drops
 it, as an edit in the UI would.
 
+### A channel created without its secrets
+
 A channel **created** by an import (or one whose token was dropped) has no secret yet. It is saved anyway, so the
 alert rules that use it can be imported too, but it doesn't deliver: its notifications are recorded as failed with
 `Not sent: the channel has no token yet.` until an Editor enters the secret under **Alerts › Channels**, where it is
 marked **Needs token** (or **Needs URL**), and `needsSecret` says so in the API. The import's result lists these as
-warnings. A webhook exported with a signing secret is created without one: it delivers, unsigned, and the import warns
-about it.
+warnings. A webhook exported with a signing secret is created without one too: once its URL is entered it delivers,
+unsigned, and the import warns about it.
 
 ## Startup apply
 
