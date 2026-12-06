@@ -49,8 +49,9 @@ public static class HttpCheckServices
 /// doesn't start every check at once), then every interval. At most one run per check goes at once: a run still going
 /// when the check is next due skips that turn, but a check changed (or disabled and enabled again) while it runs isn't
 /// skipped: it runs once that run ends. A run still waiting for one of the <see cref="HttpCheckOptions.MaxConcurrency"/>
-/// slots when its check is changed, disabled or deleted is dropped. Losing leadership cancels the runs and waits for
-/// them; the next leader starts its own schedule (a missed run is not made up). Off when
+/// slots is dropped once the leader has read that its check was changed, disabled or deleted (at once for a change on
+/// the leader, within <see cref="HttpCheckOptions.RefreshInterval"/> for one on another node). Losing leadership
+/// cancels the runs and waits for them; the next leader starts its own schedule (a missed run is not made up). Off when
 /// <see cref="HttpCheckOptions.Enabled"/> is false.
 /// </summary>
 public sealed partial class HttpCheckScheduler(
@@ -183,6 +184,7 @@ public sealed partial class HttpCheckScheduler(
         var ids = checks.Select(c => c.Id).ToHashSet();
         foreach (var id in schedule.Keys.Where(id => !ids.Contains(id)).ToList())
         {
+            LogRemoved(schedule[id].Check.Name);
             schedule.Remove(id);
             latest.TryRemove(id, out _);
         }
@@ -208,7 +210,11 @@ public sealed partial class HttpCheckScheduler(
     {
         try
         {
-            await slots.WaitAsync(cancellationToken);
+            if (!slots.Wait(0, CancellationToken.None))
+            {
+                LogQueued(check.Name);
+                await slots.WaitAsync(cancellationToken);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -247,7 +253,10 @@ public sealed partial class HttpCheckScheduler(
 
         public DateTimeOffset Next { get; set; } = next;
 
-        /// <summary>Due and waiting for its previous version's run (logged once).</summary>
+        /// <summary>
+        /// Due and waiting for its previous version's run (logged once). Never reset: it belongs to this version's entry,
+        /// and a newer version gets a new entry.
+        /// </summary>
         public bool Waiting { get; set; }
     }
 
@@ -268,6 +277,12 @@ public sealed partial class HttpCheckScheduler(
 
     [LoggerMessage(LogLevel.Debug, "HTTP check {Check} changed or was removed while waiting to run; dropping that run")]
     private partial void LogDropped(string check);
+
+    [LoggerMessage(LogLevel.Debug, "HTTP check {Check} is waiting for a free slot (HttpChecks:MaxConcurrency)")]
+    private partial void LogQueued(string check);
+
+    [LoggerMessage(LogLevel.Debug, "HTTP check {Check} left the schedule (disabled or deleted)")]
+    private partial void LogRemoved(string check);
 
     [LoggerMessage(LogLevel.Error, "HTTP check {Check} could not be run")]
     private partial void LogRunFailed(Exception exception, string check);

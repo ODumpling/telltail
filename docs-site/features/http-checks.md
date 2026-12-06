@@ -47,7 +47,7 @@ Every run is one event:
 
 The events go through the same pipeline as ingested events without an API key: the global [ingest filters](/ingest/filters) and the default [redaction rules](/ingest/redaction) apply, then they are stored, shown in live tail and [forwarded](/operations/forwarding). A filter that drops them hides the runs (the check still runs and its latest result is still saved). [Retention](/operations/retention) removes old runs like other events.
 
-The **Checks** page shows each check's latest result as saved by the runs: a run saves it when the outcome changes, and otherwise at most once a minute, so the time shown can be up to a minute old. The events have every run.
+The **Checks** page shows each check's latest result as saved by the runs: a run saves it when the outcome changes, and otherwise at most once a minute, so the time shown can be up to a minute old. A run that started before the check was last edited doesn't save it. The events have every run.
 
 ## Queries and alerts
 
@@ -113,7 +113,7 @@ They learn the status, the timing and whether the body contains the text they ex
 
 ## Clusters
 
-In [scaled mode](/operations/scaling) only the leader runs checks on their schedule, so each run happens once. Checks are read again every `HttpChecks:RefreshInterval` (10 seconds; at most 1 day) and at once after a change on the leader. A new or changed check first runs within 5 seconds (or its interval, if shorter), then every interval; when the leader changes, the new one starts its own schedule the same way, and a run the old leader didn't finish isn't made up. **Run now** runs on the node that answers the request. At most `HttpChecks:MaxConcurrency` (16) checks run at once; a check whose last run is still going when it is due again skips that turn, but a check changed (or disabled and enabled again) while it runs isn't skipped: it runs once that run ends. A scheduled run still waiting for a free slot when its check is changed, disabled or deleted is dropped. `HttpChecks:Enabled=false` stops the schedule (checks can still be run by hand).
+In [scaled mode](/operations/scaling) only the leader runs checks on their schedule, so each run happens once. Checks are read again every `HttpChecks:RefreshInterval` (10 seconds; at most 1 day) and at once after a change on the leader. A new or changed check first runs within 5 seconds (or its interval, if shorter), then every interval; when the leader changes, the new one starts its own schedule the same way, and a run the old leader didn't finish isn't made up. **Run now** runs on the node that answers the request. At most `HttpChecks:MaxConcurrency` (16) checks run at once; a check whose last run is still going when it is due again skips that turn, but a check changed (or disabled and enabled again) while it runs isn't skipped: it runs once that run ends. A scheduled run still waiting for a free slot is dropped once the leader has read that its check was changed, disabled or deleted (at once for a change made on the leader, within `HttpChecks:RefreshInterval` for one made on another node). `HttpChecks:Enabled=false` stops the schedule (checks can still be run by hand).
 
 ## API
 
