@@ -25,7 +25,7 @@ The UI hides what a role can't do, and the server enforces it. Admins can't chan
 
 ## API access
 
-- **Ingest** uses [API keys](/ingest/#api-keys), never the sign-in cookie. [Syslog](/ingest/syslog) listeners are the exception: syslog can't carry a key, so anyone who reaches their ports can send events. They are off by default; when on, bind them to an internal address and firewall them. TCP and TLS listeners cap open connections (`MaxConnections`) and close any that go quiet for `IdleTimeout`; while more than half the slots are taken, they also close any that have sent no complete message within `FirstMessageTimeout` (30 seconds; TLS: after the handshake), so silent connections can't hold every slot.
+- **Ingest** uses [API keys](/ingest/#api-keys), never the sign-in cookie. [Syslog](/ingest/syslog) and [GELF](/ingest/gelf) listeners (UDP, TCP and TLS) are the exception: they can't carry a key, so anyone who reaches their ports can send events (GELF over HTTP, `POST /ingest/gelf`, takes a key like other ingest). They are off by default; when on, bind them to an internal address and firewall them. TCP and TLS listeners cap open connections (`MaxConnections`) and close any that go quiet for `IdleTimeout`; while more than half the slots are taken, they also close any that have sent no complete message within `FirstMessageTimeout` (30 seconds; TLS: after the handshake), so silent connections can't hold every slot.
 - **Reading** (`GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces`, `/api/traces/{id}`, `/api/properties`) accepts a signed-in user or an API key with the **Read events** permission. Use a read key for scripts.
 - Everything else needs a signed-in user with the right role.
 

@@ -98,6 +98,29 @@ syslog:
     externalTrafficPolicy: ""
     loadBalancerSourceRanges: []
 
+# GELF ingest over UDP, TCP and TLS (off while `listeners` is empty; POST /ingest/gelf is always on, through the main
+# Service). Every pod listens on each listener's port; the ports are exposed on their own Service (<fullname>-gelf).
+# These listeners carry no API key: keep the Service off the public internet. Chunked UDP messages need every chunk on
+# one pod: Services keep a sender's flow on one pod.
+gelf:
+  listeners: []
+  #  - protocol: udp          # udp, tcp or tls
+  #    port: 12201            # container port; above 1023, as the pod runs unprivileged
+  #    servicePort: 12201     # the Service's port (default: port)
+  #    minimumLevel: ""       # events below it are dropped, e.g. Warning
+  #    properties: {}         # added to every event, e.g. { cluster: prod } (names as for syslog)
+  #    tlsSecret: ""          # tls only: a kubernetes.io/tls Secret (tls.crt, tls.key) mounted as the certificate
+  #    maxMessageSize: 1048576 # optional: larger messages (decompressed, reassembled) are dropped; 1024 to 8388608
+  #    maxConnections: 100    # optional, tcp and tls
+  #    idleTimeout: "01:00:00" # optional, tcp and tls
+  #    firstMessageTimeout: "00:00:30" # optional, tcp and tls
+  service:
+    type: ClusterIP
+    annotations: {}
+    # LoadBalancer: `Local` keeps the senders' addresses (the host of messages that name none).
+    externalTrafficPolicy: ""
+    loadBalancerSourceRanges: []
+
 # Single mode: the volume for events and metadata.
 persistence:
   size: 10Gi

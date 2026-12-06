@@ -1,0 +1,32 @@
+{{- if .Values.gelf.listeners }}
+{{- $svc := .Values.gelf.service }}
+# GELF listeners (UDP, TCP, TLS), apart from the UI and API so they can be exposed on their own (no API key on the wire).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "telltail.fullname" . | trunc 56 | trimSuffix "-" }}-gelf
+  labels:
+    {{- include "telltail.labels" . | nindent 4 }}
+  {{- with $svc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $svc.type }}
+  {{- if and $svc.externalTrafficPolicy (ne $svc.type "ClusterIP") }}
+  externalTrafficPolicy: {{ $svc.externalTrafficPolicy }}
+  {{- end }}
+  {{- if and $svc.loadBalancerSourceRanges (eq $svc.type "LoadBalancer") }}
+  loadBalancerSourceRanges:
+    {{- toYaml $svc.loadBalancerSourceRanges | nindent 4 }}
+  {{- end }}
+  ports:
+    {{- range $i, $listener := .Values.gelf.listeners }}
+    - name: gelf-{{ $i }}
+      port: {{ $listener.servicePort | default $listener.port | int }}
+      targetPort: gelf-{{ $i }}
+      protocol: {{ if eq $listener.protocol "udp" }}UDP{{ else }}TCP{{ end }}
+    {{- end }}
+  selector:
+    {{- include "telltail.selectorLabels" (dict "ctx" . "component" "server") | nindent 4 }}
+{{- end }}

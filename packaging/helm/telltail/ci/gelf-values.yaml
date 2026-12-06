@@ -1,0 +1,25 @@
+# CI: GELF listeners over UDP, TCP and TLS on a LoadBalancer Service.
+gelf:
+  listeners:
+    - protocol: udp
+      port: 12201
+      properties: { cluster: prod, team.name-x: a_b }
+    - protocol: tcp
+      port: 12201
+      minimumLevel: Warning
+      maxMessageSize: 8388608
+      maxConnections: 50
+      idleTimeout: "00:30:00"
+      firstMessageTimeout: "00:00:10"
+    - protocol: tls
+      port: 12202
+      servicePort: 12202
+      tlsSecret: gelf-tls
+  service:
+    type: LoadBalancer
+    externalTrafficPolicy: Local
+    loadBalancerSourceRanges: [10.0.0.0/8]
+env:
+  # One 8 MiB message needs about 101 MB of buffer once parsed.
+  - name: Ingest__Gelf__MaxBufferedBytes
+    value: "134217728"

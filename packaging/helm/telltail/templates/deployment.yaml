@@ -60,6 +60,11 @@ spec:
               containerPort: {{ $listener.port | int }}
               protocol: {{ if eq $listener.protocol "udp" }}UDP{{ else }}TCP{{ end }}
             {{- end }}
+            {{- range $i, $listener := .Values.gelf.listeners }}
+            - name: gelf-{{ $i }}
+              containerPort: {{ $listener.port | int }}
+              protocol: {{ if eq $listener.protocol "udp" }}UDP{{ else }}TCP{{ end }}
+            {{- end }}
           env:
             # Unprivileged port: no NET_BIND_SERVICE needed.
             - name: ASPNETCORE_HTTP_PORTS
@@ -153,6 +158,43 @@ spec:
               value: /etc/telltail/syslog/{{ $i }}/tls.key
             {{- end }}
             {{- end }}
+            {{- range $i, $listener := .Values.gelf.listeners }}
+            {{- $key := printf "Ingest__Gelf__Listeners__%d__" $i }}
+            - name: {{ $key }}Protocol
+              value: {{ $listener.protocol | quote }}
+            - name: {{ $key }}Port
+              value: {{ $listener.port | int | quote }}
+            {{- with $listener.minimumLevel }}
+            - name: {{ $key }}MinimumLevel
+              value: {{ . | quote }}
+            {{- end }}
+            {{- range $name, $value := $listener.properties }}
+            - name: {{ $key }}Properties__{{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- with $listener.maxMessageSize }}
+            - name: {{ $key }}MaxMessageSize
+              value: {{ . | int | quote }}
+            {{- end }}
+            {{- with $listener.maxConnections }}
+            - name: {{ $key }}MaxConnections
+              value: {{ . | int | quote }}
+            {{- end }}
+            {{- with $listener.idleTimeout }}
+            - name: {{ $key }}IdleTimeout
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $listener.firstMessageTimeout }}
+            - name: {{ $key }}FirstMessageTimeout
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if eq $listener.protocol "tls" }}
+            - name: {{ $key }}Certificate__Path
+              value: /etc/telltail/gelf/{{ $i }}/tls.crt
+            - name: {{ $key }}Certificate__KeyPath
+              value: /etc/telltail/gelf/{{ $i }}/tls.key
+            {{- end }}
+            {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -187,6 +229,13 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- range $i, $listener := .Values.gelf.listeners }}
+            {{- if eq $listener.protocol "tls" }}
+            - name: gelf-tls-{{ $i }}
+              mountPath: /etc/telltail/gelf/{{ $i }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         - name: data
           {{- if $scaled }}
@@ -200,6 +249,13 @@ spec:
         {{- range $i, $listener := .Values.syslog.listeners }}
         {{- if eq $listener.protocol "tls" }}
         - name: syslog-tls-{{ $i }}
+          secret:
+            secretName: {{ $listener.tlsSecret }}
+        {{- end }}
+        {{- end }}
+        {{- range $i, $listener := .Values.gelf.listeners }}
+        {{- if eq $listener.protocol "tls" }}
+        - name: gelf-tls-{{ $i }}
           secret:
             secretName: {{ $listener.tlsSecret }}
         {{- end }}

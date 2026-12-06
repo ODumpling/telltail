@@ -35,6 +35,7 @@ try
     builder.AddEventStorage();
     builder.AddIngestPipeline();
     builder.AddSyslogIngest();
+    builder.AddGelfIngest();
     builder.AddOtlpGrpc();
     builder.AddLiveTail();
     builder.AddMetadataStorage();
