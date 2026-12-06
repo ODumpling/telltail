@@ -46,9 +46,9 @@ SQLite's online backup (a page copy that reads the database like any other reade
 the file's size, audit log included) into a new folder under `.backup-tmp` beside the database, in the data folder (the same
 volume and protection as the database; on Unix only the server's user can read it), the backup is read from the copy,
 and the copy is deleted. The copy is of the whole file, so the data folder's volume needs room for it; a copy a crash
-left behind is deleted by the next backup once it is an hour old. While the store is locked for longer than a command
-waits (30 seconds by default), the backup is refused (`409`, `busy`; try again): the copy can't be taken, or the backup
-can't be recorded in the audit log (a backup is never handed out unrecorded). A backup larger than a restore takes
+left behind is deleted by the next backup once it is an hour old. While the store stays locked, the backup is refused
+after about 30 seconds by default, how long a command waits for a lock (`409`, `busy`; try again): the copy can't be
+taken, or the backup can't be recorded in the audit log (a backup is never handed out unrecorded). A backup larger than a restore takes
 (see below) is refused when it is made (`409`, `too_large`), so you don't find out when restoring it.
 
 ## Restore

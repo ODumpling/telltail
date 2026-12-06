@@ -270,21 +270,32 @@ public static class MetadataBackup
     }
 
     /// <summary>
-    /// Where a SQLite backup's copies are made: <c>.backup-tmp</c> in the database's folder (for a database in memory, in
-    /// the system's temporary folder).
+    /// Where a SQLite backup's copies are made: <c>.backup-tmp</c> in the database file's folder (a relative path is
+    /// resolved first); null for a database without a file path (in memory, or opened by URI).
     /// </summary>
-    internal static string WorkFolder(SqliteConnection source) =>
-        source.DataSource is { Length: > 0 } file && Path.IsPathRooted(file) && Path.GetDirectoryName(file) is { Length: > 0 } folder
-            ? Path.Combine(folder, ".backup-tmp")
-            : Path.Combine(Path.GetTempPath(), "telltail-backup-tmp");
+    internal static string? WorkFolder(SqliteConnection source)
+    {
+        var file = source.DataSource;
+        if (string.IsNullOrEmpty(file) || file == ":memory:" || file.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return Path.GetDirectoryName(Path.GetFullPath(file)) is { Length: > 0 } folder ? Path.Combine(folder, ".backup-tmp") : null;
+    }
 
     /// <summary>
     /// A new folder for a copy in <see cref="WorkFolder"/> (both only the server's user can read, on Unix), after deleting
-    /// copies a crash left there (an hour old; best effort).
+    /// copies a crash left there (an hour old; best effort). Without a work folder, a new private folder with a random
+    /// name in the system's temporary folder (no fixed parent another user could create first, and nothing is swept).
     /// </summary>
     private static DirectoryInfo CreateCopyFolder(SqliteConnection source)
     {
-        var parent = WorkFolder(source);
+        if (WorkFolder(source) is not { } parent)
+        {
+            return Directory.CreateTempSubdirectory(CopyFolderPrefix);
+        }
+
         CreatePrivateDirectory(parent);
         try
         {

@@ -400,6 +400,15 @@ public sealed class BackupTests : IDisposable
             await AssertRefusedAsync(client, archive, Passphrase, HttpStatusCode.Conflict, "busy");
         }
 
+        // What follows relies on WAL, where a writer doesn't hold back readers.
+        await using (var mode = new SqliteConnection(database))
+        {
+            await mode.OpenAsync(Ct);
+            await using var query = mode.CreateCommand();
+            query.CommandText = "PRAGMA journal_mode";
+            Assert.True("wal".Equals(await query.ExecuteScalarAsync(Ct) as string, StringComparison.OrdinalIgnoreCase), "The metadata store isn't in WAL mode: a writer would hold back the backup's copy.");
+        }
+
         // A writer holds the store (WAL: readers go on): the copy is taken, but the backup can't be recorded, so it isn't
         // handed out; the restore can't take the write lock.
         await using (var writer = await LockAsync(database, "BEGIN EXCLUSIVE"))
@@ -464,6 +473,24 @@ public sealed class BackupTests : IDisposable
         var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.Equal("too_large", problem.GetProperty("code").GetString());
         Assert.Contains("256 MiB", problem.GetProperty("title").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_restore_form_that_cant_be_read_is_invalid_not_too_large()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var archive = await CreateAsync(admin);
+
+        // A multipart type without a boundary: the form can't be read, whatever its size.
+        using var content = new ByteArrayContent(archive);
+        content.Headers.ContentType = new("multipart/form-data");
+        var response = await admin.PostAsync("/api/admin/backup/restore", content, Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.True(problem.GetProperty("errors").TryGetProperty("archive", out _));
+        Assert.False(problem.TryGetProperty("code", out _));
     }
 
     [Fact]

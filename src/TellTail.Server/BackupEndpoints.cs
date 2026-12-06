@@ -114,9 +114,14 @@ public static partial class BackupEndpoints
         {
             form = await request.ReadFormAsync(new FormOptions { MultipartBodyLengthLimit = MetadataBackups.MaxArchiveBytes }, cancellationToken);
         }
-        catch (InvalidDataException)
+        catch (InvalidDataException ex) when (ex.Message.Contains("body length limit", StringComparison.Ordinal))
         {
             return await RefuseAsync(AuditActions.BackupRestore, tooLarge, audit, db, backups, loggers, cancellationToken);
+        }
+        catch (InvalidDataException)
+        {
+            // Not a size refusal: a multipart type without a boundary, too many values, or a key or header over its limit.
+            return Invalid("archive", "The form couldn't be read. Send multipart/form-data with the backup file as 'archive' and its 'passphrase'.");
         }
 
         var passphrase = form["passphrase"].ToString();
@@ -130,6 +135,7 @@ public static partial class BackupEndpoints
             return Invalid("passphrase", "Enter the backup's passphrase.");
         }
 
+        // Defence in depth: MultipartBodyLengthLimit above already refuses a larger file.
         if (file.Length > MetadataBackups.MaxArchiveBytes)
         {
             return await RefuseAsync(AuditActions.BackupRestore, tooLarge, audit, db, backups, loggers, cancellationToken);
@@ -189,7 +195,7 @@ public static partial class BackupEndpoints
         {
             await audit.RecordAsync(action, Target, details, AuditOutcome.Failure, cancellationToken: cancellationToken);
         }
-        catch (Exception auditError) when (MetadataBackup.IsBusy(auditError))
+        catch (Exception auditError) when (MetadataBackup.IsBusy(auditError) || IsTimeout(auditError))
         {
             db.ChangeTracker.Clear();
             LogRefusalNotAudited(loggers.CreateLogger(typeof(BackupEndpoints)), action, auditError);
@@ -200,6 +206,23 @@ public static partial class BackupEndpoints
         }
 
         return Problem(ex);
+    }
+
+    /// <summary>
+    /// The capped wait ran out without a busy error (PostgreSQL's command timeout: a provider exception around a
+    /// <see cref="TimeoutException"/>).
+    /// </summary>
+    private static bool IsTimeout(Exception? ex)
+    {
+        for (; ex is not null; ex = ex.InnerException)
+        {
+            if (ex is TimeoutException)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     [LoggerMessage(LogLevel.Warning, "Couldn't audit a {Action} refused as busy: the metadata store is still busy")]
