@@ -6,6 +6,7 @@ using TellTail.Data.Audit;
 using TellTail.Data.IngestFilters;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
+using TellTail.Data.Users;
 
 namespace TellTail.Server;
 
@@ -47,6 +48,7 @@ public static class MetadataStorage
         builder.Services.AddScoped<WorkspaceService>();
         builder.Services.AddScoped<PinService>();
         builder.Services.AddScoped<QueryHistoryService>();
+        builder.Services.AddScoped<UserAccessTokenService>();
         builder.Services.AddHttpContextAccessor();
         builder.Services.AddScoped<IAuditLog, AuditLog>();
         return builder;

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 using TellTail.Core.Events;
+using TellTail.Shipping;
 
 namespace TellTail.Agent.Inputs;
 
@@ -349,19 +350,7 @@ internal sealed partial class FileTail : IDisposable
         _event = new PendingEvent(text, end, truncated, now) { Bytes = size };
     }
 
-    private bool Continues(string line) => _settings.StartPattern is { } start
-        ? !start.IsMatch(line)
-        : char.IsWhiteSpace(line[0])
-            || line.StartsWith("at ", StringComparison.Ordinal)
-            || line.StartsWith("Caused by:", StringComparison.Ordinal)
-            || line.StartsWith("--- End of", StringComparison.Ordinal)
-            || line.StartsWith("...", StringComparison.Ordinal)
-            || line.StartsWith("Traceback (most recent call last):", StringComparison.Ordinal)
-            || ExceptionLine().IsMatch(line);
-
-    // An exception's type, as stack traces print it: "System.InvalidOperationException: boom", "ValueError: bad", "java.lang.Error".
-    [GeneratedRegex(@"^(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*(?:Exception|Error|Throwable)(?::|$)", RegexOptions.CultureInvariant)]
-    private static partial Regex ExceptionLine();
+    private bool Continues(string line) => LineParser.Continues(line, _settings.StartPattern);
 
     /// <summary>Bytes up to <paramref name="end"/> belong to the last line: to the event waiting, or else emitted.</summary>
     private void Extend(long end)

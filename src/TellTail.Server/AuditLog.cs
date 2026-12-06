@@ -21,7 +21,8 @@ public interface IAuditLog
 {
     /// <summary>
     /// Saves an entry in the request's metadata transaction (if any). The actor is <paramref name="actor"/>, else the
-    /// signed-in user, else the request's API key, else anonymous; IP and user agent come from the current request.
+    /// signed-in user, else the request's API key, else anonymous; IP and user agent come from the current request. When
+    /// the signed-in user acted through an access token, <paramref name="details"/> gets its name and id appended.
     /// </summary>
     Task RecordAsync(
         string action,
@@ -43,6 +44,13 @@ internal sealed class AuditLog(AuditLogStore store, IHttpContextAccessor http, T
         CancellationToken cancellationToken = default)
     {
         var context = http.HttpContext;
+        if (actor is null && context?.User.GetAccessTokenId() is { } tokenId)
+        {
+            // The signed-in user acted through an access token: say which (never the secret).
+            var token = $"access token '{context.User.GetAccessTokenName()}' (#{tokenId.ToString(System.Globalization.CultureInfo.InvariantCulture)})";
+            details = details is null ? $"Via {token}" : $"{details}; via {token}";
+        }
+
         actor ??= context is null ? AuditActor.System("server") : ActorOf(context);
         return store.AppendAsync(
             new AuditEntry

@@ -6,14 +6,17 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { AccessTokensTable } from '@/components/access-tokens-page'
 import {
   ApiError,
   authStateQuery,
   createUser,
   deleteUser,
   resetPassword,
+  revokeUserAccessToken,
   roles,
   updateUser,
+  userAccessTokensQuery,
   usersQuery,
   type Role,
   type User,
@@ -41,6 +44,7 @@ export function UsersPage() {
   const { data: auth } = useQuery(authStateQuery)
   const [creating, setCreating] = useState(false)
   const [resetting, setResetting] = useState<User | null>(null)
+  const [tokensOf, setTokensOf] = useState<User | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
   return (
@@ -98,6 +102,8 @@ export function UsersPage() {
         />
       )}
 
+      {tokensOf && <UserTokens key={tokensOf.id} user={tokensOf} onClose={() => setTokensOf(null)} />}
+
       {isPending ? (
         <p className="text-sm text-muted-foreground">Loading users…</p>
       ) : isError ? (
@@ -127,10 +133,43 @@ export function UsersPage() {
                   setCreating(false)
                   setResetting(user)
                 }}
+                onShowTokens={() => setTokensOf(user)}
               />
             ))}
           </TableBody>
         </Table>
+      )}
+    </section>
+  )
+}
+
+/** A user's access tokens, each revocable. */
+function UserTokens({ user, onClose }: { user: User; onClose: () => void }) {
+  const queryClient = useQueryClient()
+  const query = userAccessTokensQuery(user.id)
+  const { data, isPending, isError } = useQuery(query)
+  return (
+    <section aria-label={`Access tokens of ${user.userName}`} className="flex flex-col gap-3 rounded-md border p-4">
+      <div className="flex items-center justify-between gap-4">
+        <h3 className="text-sm font-medium">Access tokens of {user.userName}</h3>
+        <Button variant="ghost" size="sm" onClick={onClose}>
+          Close
+        </Button>
+      </div>
+      {isPending ? (
+        <p className="text-sm text-muted-foreground">Loading access tokens…</p>
+      ) : isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn’t load access tokens. Try again.
+        </p>
+      ) : data.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No access tokens.</p>
+      ) : (
+        <AccessTokensTable
+          tokens={data}
+          revoke={(id) => revokeUserAccessToken(user.id, id)}
+          onRevoked={() => queryClient.invalidateQueries({ queryKey: query.queryKey })}
+        />
       )}
     </section>
   )
@@ -303,7 +342,17 @@ function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: (
   )
 }
 
-function UserRow({ user, self, onResetPassword }: { user: User; self: boolean; onResetPassword: () => void }) {
+function UserRow({
+  user,
+  self,
+  onResetPassword,
+  onShowTokens,
+}: {
+  user: User
+  self: boolean
+  onResetPassword: () => void
+  onShowTokens: () => void
+}) {
   const queryClient = useQueryClient()
   const [error, setError] = useState<string | null>(null)
   const onError = (e: Error) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.')
@@ -353,6 +402,9 @@ function UserRow({ user, self, onResetPassword }: { user: User; self: boolean; o
         <div className="flex justify-end gap-2">
           <Button variant="outline" size="xs" disabled={busy} aria-label={`Reset password for ${user.userName}`} onClick={onResetPassword}>
             Reset password
+          </Button>
+          <Button variant="outline" size="xs" aria-label={`Access tokens of ${user.userName}`} onClick={onShowTokens}>
+            Tokens
           </Button>
           {!self && (
             <>

@@ -32,10 +32,10 @@ public sealed class AuthOptions
 }
 
 /// <summary>
-/// Cookie sign-in for local users (ASP.NET Core Identity in the metadata store) and role policies. Every endpoint
-/// without its own authorization metadata requires <see cref="ViewerPolicy"/>; ingest keeps its API key policy and
-/// stays cookie-free. Each request reloads the user, so role changes apply at once and disabled or deleted users'
-/// sessions stop working.
+/// Cookie sign-in for local users (ASP.NET Core Identity in the metadata store), personal access tokens
+/// (<see cref="AccessTokenAuthentication"/>) and role policies. Every endpoint without its own authorization metadata
+/// requires <see cref="ViewerPolicy"/>; ingest keeps its API key policy and stays cookie-free. Each request reloads the
+/// user, so role changes apply at once and disabled or deleted users' sessions and tokens stop working.
 /// </summary>
 public static class UserAuthentication
 {
@@ -84,8 +84,9 @@ public static class UserAuthentication
         // Re-check the security stamp (and reload roles) on every request.
         builder.Services.Configure<SecurityStampValidatorOptions>(stamp => stamp.ValidationInterval = TimeSpan.Zero);
 
-        var authentication = builder.Services.AddAuthentication(IdentityConstants.ApplicationScheme);
+        var authentication = builder.Services.AddAuthentication(AccessTokenAuthentication.UserScheme);
         authentication.AddIdentityCookies();
+        authentication.AddAccessTokens();
         if (options.Enabled)
         {
             authentication.AddOidc(builder.Configuration, builder.Services);
@@ -129,7 +130,7 @@ public static class UserAuthentication
         var viewer = RolePolicy(Role.Viewer);
         var authorization = builder.Services.AddAuthorizationBuilder()
             .AddPolicy(ReadPolicy, policy => policy
-                .AddAuthenticationSchemes(IdentityConstants.ApplicationScheme, ApiKeyAuthentication.Scheme)
+                .AddAuthenticationSchemes(AccessTokenAuthentication.UserScheme, ApiKeyAuthentication.Scheme)
                 .AddRequirements(new ReadRequirement()))
             .AddPolicy(ViewerPolicy, viewer)
             .AddPolicy(EditorPolicy, RolePolicy(Role.Editor))
@@ -156,8 +157,9 @@ public static class UserAuthentication
     }
 
     /// <summary>
-    /// Rejects state-changing requests that carry the sign-in cookie, or target <c>/api/auth</c>, without
-    /// <see cref="CsrfHeader"/>. Ingest endpoints are exempt: they never authenticate by cookie.
+    /// Rejects state-changing requests that carry the sign-in cookie, or target <c>/api/auth</c> without an access token,
+    /// without <see cref="CsrfHeader"/>. Ingest endpoints are exempt: they never authenticate by cookie. So are requests
+    /// with an access token and no cookie: a browser can't add the <c>Authorization</c> header cross-origin either.
     /// </summary>
     public static WebApplication UseCsrfProtection(this WebApplication app)
     {
@@ -167,7 +169,8 @@ public static class UserAuthentication
             var safe = HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method) || HttpMethods.IsOptions(request.Method);
             if (!safe
                 && !ApiKeyAuthentication.IsIngestEndpoint(http)
-                && (request.Cookies.ContainsKey(CookieName) || request.Path.StartsWithSegments(AuthEndpoints.Path))
+                && (request.Cookies.ContainsKey(CookieName)
+                    || (request.Path.StartsWithSegments(AuthEndpoints.Path) && !AccessTokenAuthentication.TryGetToken(request, out _)))
                 && string.IsNullOrEmpty(request.Headers[CsrfHeader]))
             {
                 await TypedResults.Problem(
@@ -189,16 +192,17 @@ public static class UserAuthentication
         return Task.CompletedTask;
     }
 
-    /// <summary>The signed-in user's role (from the cookie identity), or null.</summary>
+    /// <summary>The signed-in user's role (from the cookie or access token identity), or null.</summary>
     public static string? GetRole(this ClaimsPrincipal user) =>
-        user.Identities.FirstOrDefault(i => i.IsAuthenticated && i.AuthenticationType == IdentityConstants.ApplicationScheme) is { } identity
+        user.Identities.FirstOrDefault(i => i.IsAuthenticated
+            && (i.AuthenticationType == IdentityConstants.ApplicationScheme || i.AuthenticationType == AccessTokenAuthentication.Scheme)) is { } identity
             ? Role.All.FirstOrDefault(role => identity.HasClaim(identity.RoleClaimType, role))
             : null;
 
     private static bool HasRole(ClaimsPrincipal user, string minimum) => user.GetRole() is { } role && Role.AtLeast(minimum).Contains(role);
 
     private static AuthorizationPolicy RolePolicy(string minimum) =>
-        new AuthorizationPolicyBuilder(IdentityConstants.ApplicationScheme)
+        new AuthorizationPolicyBuilder(AccessTokenAuthentication.UserScheme)
             .AddRequirements(new RoleRequirement(minimum))
             .Build();
 

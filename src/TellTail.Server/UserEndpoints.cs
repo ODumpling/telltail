@@ -87,6 +87,12 @@ public static class UserEndpoints
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
+        // The new user's password signs in (a cookie, which can create tokens): not with a token.
+        if (AccessTokenAuthentication.RefuseAccessToken(http.User, "Access tokens can't create users") is { } refused)
+        {
+            return refused;
+        }
+
         if (Role.Normalize(request.Role) is not { } role)
         {
             return InvalidRole();
@@ -124,6 +130,7 @@ public static class UserEndpoints
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         IAuditLog audit,
+        UserAccessTokenService tokens,
         CancellationToken cancellationToken)
     {
         string? newRole = null;
@@ -159,6 +166,14 @@ public static class UserEndpoints
             return Conflict("You can't change your own role or disable yourself.");
         }
 
+        // Enabling a user or raising their role gives an account's password (or single sign-on) more access, which a
+        // leaked token mustn't do; demoting and disabling stay allowed, to contain an incident.
+        if (((user.Disabled && !disabled) || RoleRank(newRole) < RoleRank(currentRole))
+            && AccessTokenAuthentication.RefuseAccessToken(http.User, "Access tokens can't enable users or raise roles") is { } refused)
+        {
+            return refused;
+        }
+
         if (await RemovesLastAdminAsync(db, user, currentRole, cancellationToken) && (newRole != Role.Admin || disabled))
         {
             return Conflict("At least one enabled Admin must remain.");
@@ -192,11 +207,28 @@ public static class UserEndpoints
                 return ValidationProblem(changed);
             }
 
-            await audit.RecordAsync(disabled ? AuditActions.UserDisable : AuditActions.UserEnable, Target(user), cancellationToken: cancellationToken);
+            // Disabling also deletes the user's access tokens (re-enabling doesn't bring them back).
+            var revoked = disabled ? await tokens.DeleteAllAsync(user.Id, cancellationToken) : 0;
+            await audit.RecordAsync(
+                disabled ? AuditActions.UserDisable : AuditActions.UserEnable, Target(user), RevokedTokens(revoked), cancellationToken: cancellationToken);
         }
 
         await held.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(user, newRole, sso));
+    }
+
+    /// <summary>Position in <see cref="Role.All"/> (0 = Admin, the highest); no role ranks below every role.</summary>
+    private static int RoleRank(string? role)
+    {
+        for (var rank = 0; rank < Role.All.Count; rank++)
+        {
+            if (Role.All[rank] == role)
+            {
+                return rank;
+            }
+        }
+
+        return Role.All.Count;
     }
 
     private static async Task<IResult> ResetPassword(
@@ -209,8 +241,15 @@ public static class UserEndpoints
         IOptions<AuthOptions> options,
         UserAuthentication.UserGate gate,
         IAuditLog audit,
+        UserAccessTokenService tokens,
         CancellationToken cancellationToken)
     {
+        // A password (anyone's) signs in: a cookie, which can create tokens. Not with a token.
+        if (AccessTokenAuthentication.RefuseAccessToken(http.User, "Access tokens can't set passwords") is { } refused)
+        {
+            return refused;
+        }
+
         await using var held = await gate.EnterAsync(db, cancellationToken);
 
         if (!await CallerIsStillAdminAsync(http, signIn, db, options, cancellationToken))
@@ -245,12 +284,18 @@ public static class UserEndpoints
             return ValidationProblem(updated);
         }
 
-        await audit.RecordAsync(AuditActions.UserPasswordReset, Target(user), "Sessions ended, lockout cleared", cancellationToken: cancellationToken);
+        // Like the sessions, the user's access tokens end.
+        var revoked = await tokens.DeleteAllAsync(user.Id, cancellationToken);
+        await audit.RecordAsync(
+            AuditActions.UserPasswordReset,
+            Target(user),
+            revoked > 0 ? $"Sessions ended, lockout cleared, {RevokedTokens(revoked)}" : "Sessions ended, lockout cleared",
+            cancellationToken: cancellationToken);
         await held.CommitAsync(cancellationToken);
 
-        if (id == users.GetUserId(http.User))
+        if (id == users.GetUserId(http.User) && http.User.GetAccessTokenId() is null)
         {
-            // Keep the Admin who reset their own password signed in.
+            // Keep the Admin who reset their own password signed in (by cookie; never for a token, refused above anyway).
             await signIn.SignInAsync(user, isPersistent: false);
         }
 
@@ -346,6 +391,13 @@ public static class UserEndpoints
             .GroupBy(a => a.UserId)
             .ToDictionary(g => g.Key, g => Role.All.First(r => g.Any(a => a.Role == r)));
     }
+
+    private static string? RevokedTokens(int count) => count switch
+    {
+        0 => null,
+        1 => "1 access token revoked",
+        _ => $"{count} access tokens revoked",
+    };
 
     /// <summary>Audit target for <paramref name="user"/> (id and a snapshot of the user name).</summary>
     internal static AuditTarget Target(TellTailUser user) => new(AuditTargets.User, user.Id, user.UserName);

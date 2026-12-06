@@ -61,6 +61,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<WorkspaceDefault> WorkspaceDefaults => Set<WorkspaceDefault>();
 
+    public DbSet<UserAccessToken> UserAccessTokens => Set<UserAccessToken>();
+
     /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
@@ -203,6 +205,15 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         workspaceDefault.HasKey(d => d.UserId);
         workspaceDefault.HasOne<TellTailUser>().WithMany().HasForeignKey(d => d.UserId).OnDelete(DeleteBehavior.Cascade);
         workspaceDefault.HasOne<Workspace>().WithMany().HasForeignKey(d => d.WorkspaceId).OnDelete(DeleteBehavior.Cascade);
+
+        // Deleting a user deletes their access tokens.
+        var accessToken = modelBuilder.Entity<UserAccessToken>();
+        accessToken.Property(t => t.Name).HasMaxLength(UserAccessToken.MaxNameLength);
+        accessToken.Property(t => t.TokenHash).HasMaxLength(64);
+        accessToken.HasIndex(t => t.TokenHash).IsUnique();
+        accessToken.Property(t => t.TokenPrefix).HasMaxLength(16);
+        accessToken.HasIndex(t => t.UserId);
+        accessToken.HasOne<TellTailUser>().WithMany().HasForeignKey(t => t.UserId).OnDelete(DeleteBehavior.Cascade);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

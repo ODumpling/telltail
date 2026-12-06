@@ -53,6 +53,8 @@ public sealed class AuditTests : IAsyncDisposable
         var workspaceId = 0;
         var channelId = 0;
         var outputId = 0;
+        var accessTokenId = 0;
+        var accessToken = "";
         var eventId = Guid.Empty;
         const string WebhookUrl = "http://127.0.0.1:9/hook?token=webhook-url-secret";
         const string ForwardUrl = "http://127.0.0.1:9/ingest/clef?token=forward-url-secret";
@@ -173,6 +175,21 @@ public sealed class AuditTests : IAsyncDisposable
                 $"/api/forwarding/outputs/{outputId}", new { name = "DR copy", kind = "otlp", url = ForwardUrl, apiKey = "forward-api-key-secret-2", enabled = true }, Ct)),
             ("TestForwardingOutput", AuditActions.ForwardingTest, () => admin.PostAsync($"/api/forwarding/outputs/{outputId}/test", null, Ct)),
             ("DeleteForwardingOutput", AuditActions.ForwardingDelete, () => admin.DeleteAsync($"/api/forwarding/outputs/{outputId}", Ct)),
+            ("CreateAccessToken", AuditActions.AccessTokenCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/auth/tokens", new { name = "laptop" }, Ct);
+                var created = (await response.Content.ReadFromJsonAsync<AccessTokenEndpoints.CreatedToken>(Ct))!;
+                (accessTokenId, accessToken) = (created.AccessToken.Id, created.Token);
+                return response;
+            }),
+            ("RevokeAccessToken", AuditActions.AccessTokenRevoke, () => admin.DeleteAsync($"/api/auth/tokens/{accessTokenId}", Ct)),
+            ("RevokeUserAccessToken", AuditActions.AccessTokenRevoke, async () =>
+            {
+                var created = await admin.PostAsJsonAsync("/api/auth/tokens", new { name = "build box", expiresInDays = 7 }, Ct);
+                var id = (await created.Content.ReadFromJsonAsync<AccessTokenEndpoints.CreatedToken>(Ct))!.AccessToken.Id;
+                var adminId = (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!.Single(u => u.UserName == "admin").Id;
+                return await admin.DeleteAsync($"/api/users/{adminId}/tokens/{id}", Ct);
+            }),
             ("Logout", AuditActions.Logout, () => anonymous.PostAsync("/api/auth/logout", null, Ct)),
         };
 
@@ -214,7 +231,7 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using TellTail.Agent.Inputs;
 using TellTail.Core.Events;
+using TellTail.Shipping;
 
 namespace TellTail.Agent.Tests;
 

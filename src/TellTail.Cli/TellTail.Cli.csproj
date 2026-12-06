@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The telltail command-line client: search, tail, query, ingest and manage a TellTail server. A .NET tool (dotnet pack)
+       and, through packaging/publish-cli.sh, one self-contained file per platform. -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>telltail</AssemblyName>
+    <RootNamespace>TellTail.Cli</RootNamespace>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>telltail</ToolCommandName>
+    <PackageId>TellTail.Cli</PackageId>
+    <Description>Command-line client for TellTail: search, tail, query and ingest log events, and manage signals, dashboards, alerts and API keys.</Description>
+    <PackageTags>logging;tracing;cli;telltail</PackageTags>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <EnableCompressionInSingleFile Condition="'$(PublishSingleFile)' == 'true'">true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TellTail.Shipping\TellTail.Shipping.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.15" />
+    <PackageReference Include="System.CommandLine" Version="3.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+  </ItemGroup>
+
+</Project>

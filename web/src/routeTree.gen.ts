@@ -21,6 +21,7 @@ import { Route as DashboardsDashboardIdRouteImport } from './routes/dashboards.$
 import { Route as EventsIndexRouteImport } from './routes/events.index'
 import { Route as EventsEventIdRouteImport } from './routes/events.$eventId'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
+import { Route as SettingsAccessTokensRouteImport } from './routes/settings.access-tokens'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
 import { Route as SettingsForwardingRouteImport } from './routes/settings.forwarding'
@@ -94,6 +95,11 @@ const SettingsIndexRoute = SettingsIndexRouteImport.update({
   path: '/',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsAccessTokensRoute = SettingsAccessTokensRouteImport.update({
+  id: '/access-tokens',
+  path: '/access-tokens',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsApiKeysRoute = SettingsApiKeysRouteImport.update({
   id: '/api-keys',
   path: '/api-keys',
@@ -165,6 +171,7 @@ export interface FileRoutesByFullPath {
   '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
+  '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
@@ -190,6 +197,7 @@ export interface FileRoutesByTo {
   '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
+  '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
@@ -217,6 +225,7 @@ export interface FileRoutesById {
   '/workspaces': typeof WorkspacesRoute
   '/dashboards/$dashboardId': typeof DashboardsDashboardIdRoute
   '/events/$eventId': typeof EventsEventIdRoute
+  '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
@@ -245,6 +254,7 @@ export interface FileRouteTypes {
     | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
+    | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/audit-log'
     | '/settings/forwarding'
@@ -270,6 +280,7 @@ export interface FileRouteTypes {
     | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
+    | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/audit-log'
     | '/settings/forwarding'
@@ -296,6 +307,7 @@ export interface FileRouteTypes {
     | '/workspaces'
     | '/dashboards/$dashboardId'
     | '/events/$eventId'
+    | '/settings/access-tokens'
     | '/settings/api-keys'
     | '/settings/audit-log'
     | '/settings/forwarding'
@@ -416,6 +428,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsIndexRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/access-tokens': {
+      id: '/settings/access-tokens'
+      path: '/access-tokens'
+      fullPath: '/settings/access-tokens'
+      preLoaderRoute: typeof SettingsAccessTokensRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/api-keys': {
       id: '/settings/api-keys'
       path: '/api-keys'
@@ -504,6 +523,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface SettingsRouteChildren {
+  SettingsAccessTokensRoute: typeof SettingsAccessTokensRoute
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsAuditLogRoute: typeof SettingsAuditLogRoute
   SettingsForwardingRoute: typeof SettingsForwardingRoute
@@ -517,6 +537,7 @@ interface SettingsRouteChildren {
 }
 
 const SettingsRouteChildren: SettingsRouteChildren = {
+  SettingsAccessTokensRoute: SettingsAccessTokensRoute,
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsAuditLogRoute: SettingsAuditLogRoute,
   SettingsForwardingRoute: SettingsForwardingRoute,

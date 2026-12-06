@@ -51,6 +51,13 @@ public sealed class ApiKeyService(MetadataDbContext db, TimeProvider time)
         return (key, changed);
     }
 
+    /// <summary>Whether the key with this id exists, isn't revoked and has <paramref name="permission"/>.</summary>
+    public async Task<bool> IsActiveAsync(int id, ApiKeyPermissions permission, CancellationToken cancellationToken = default)
+    {
+        var key = await db.ApiKeys.AsNoTracking().SingleOrDefaultAsync(k => k.Id == id && k.RevokedAt == null, cancellationToken);
+        return key is not null && key.Permissions.HasFlag(permission);
+    }
+
     /// <summary>The active (non-revoked) key with this token, if any.</summary>
     public Task<ApiKey?> FindActiveAsync(string token, CancellationToken cancellationToken = default)
     {

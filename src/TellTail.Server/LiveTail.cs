@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Data.ApiKeys;
 using TellTail.Data.Users;
 using TellTail.Query;
 
@@ -27,6 +28,12 @@ public sealed class LiveTailOptions
 
     /// <summary>Most live tails across all connections; bounds the work each commit does for subscribers.</summary>
     public int MaxSubscriptions { get; set; } = 100;
+
+    /// <summary>
+    /// Most live tails one user (all their sessions and access tokens) or one API key holds across its connections, so a
+    /// single client can't take every <see cref="MaxSubscriptions"/> slot.
+    /// </summary>
+    public int MaxSubscriptionsPerClient { get; set; } = 25;
 }
 
 /// <summary>
@@ -57,20 +64,28 @@ public sealed class LiveTailBroadcaster(IOptions<LiveTailOptions> options) : ICo
     public int Count => Volatile.Read(ref _subscriptions).Length;
 
     /// <summary>
-    /// Starts buffering committed events for <paramref name="owner"/> (a connection); dispose to stop. Reads return
-    /// only the events <paramref name="filter"/> accepts (all if null).
+    /// Starts buffering committed events for <paramref name="owner"/> (a connection) of <paramref name="client"/> (a user
+    /// or API key; null when sign-in is off); dispose to stop. Reads return only the events <paramref name="filter"/>
+    /// accepts (all if null).
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// The owner already has <see cref="MaxPerConnection"/> subscriptions, or the server has <see cref="LiveTailOptions.MaxSubscriptions"/>.
+    /// The owner already has <see cref="MaxPerConnection"/> subscriptions, the client <see cref="LiveTailOptions.MaxSubscriptionsPerClient"/>,
+    /// or the server <see cref="LiveTailOptions.MaxSubscriptions"/>.
     /// </exception>
-    public LiveTailSubscription Subscribe(string owner, Func<LogEvent, bool>? filter = null)
+    public LiveTailSubscription Subscribe(string owner, Func<LogEvent, bool>? filter = null, string? client = null)
     {
-        var subscription = new LiveTailSubscription(this, owner, options.Value.BufferSize, filter);
+        var subscription = new LiveTailSubscription(this, owner, client, options.Value.BufferSize, filter);
         lock (_gate)
         {
             if (_subscriptions.Count(s => s.Owner == owner) >= MaxPerConnection)
             {
                 throw new InvalidOperationException($"At most {MaxPerConnection} live tails per connection.");
+            }
+
+            if (client is not null && _subscriptions.Count(s => s.Client == client) >= options.Value.MaxSubscriptionsPerClient)
+            {
+                throw new InvalidOperationException(
+                    $"At most {options.Value.MaxSubscriptionsPerClient} live tails per user or API key; close one and try again.");
             }
 
             if (_subscriptions.Length >= options.Value.MaxSubscriptions)
@@ -122,15 +137,19 @@ public sealed class LiveTailSubscription : IDisposable
     private int _count;
     private long _dropped;
 
-    internal LiveTailSubscription(LiveTailBroadcaster broadcaster, string owner, int capacity, Func<LogEvent, bool>? filter)
+    internal LiveTailSubscription(LiveTailBroadcaster broadcaster, string owner, string? client, int capacity, Func<LogEvent, bool>? filter)
     {
         _broadcaster = broadcaster;
         _capacity = capacity;
         _filter = filter;
         Owner = owner;
+        Client = client;
     }
 
     public string Owner { get; }
+
+    /// <summary>The user or API key the subscription counts against, or null.</summary>
+    public string? Client { get; }
 
     internal void Offer(IReadOnlyList<LogEvent> events)
     {
@@ -253,9 +272,10 @@ public sealed class LiveTailSubscription : IDisposable
 /// SignalR hub at <see cref="Path"/>: <c>Tail(filter, signals)</c> streams <see cref="LiveTailBatch"/>es of newly
 /// committed events matching the TQL filter AND the selected signals' filters (ids; unknown ones ignored; all events if
 /// neither; first an empty batch once subscribed) until the client cancels the stream or disconnects. An invalid filter
-/// or a <c>select</c> query fails the stream before it starts. Viewer cookie only.
+/// or a <c>select</c> query fails the stream before it starts. A signed-in user (cookie or access token) or an API key
+/// with read permission (<see cref="UserAuthentication.ReadPolicy"/>).
 /// </summary>
-[Authorize(Policy = UserAuthentication.ViewerPolicy)]
+[Authorize(Policy = UserAuthentication.ReadPolicy)]
 public sealed class TailHub(
     LiveTailBroadcaster broadcaster,
     IEventQuery events,
@@ -291,7 +311,7 @@ public sealed class TailHub(
         LiveTailSubscription subscription;
         try
         {
-            subscription = broadcaster.Subscribe(Context.ConnectionId, predicate);
+            subscription = broadcaster.Subscribe(Context.ConnectionId, predicate, ClientOf(Context.User));
         }
         catch (InvalidOperationException ex)
         {
@@ -322,14 +342,21 @@ public sealed class TailHub(
         }
     }
 
+    // Who a subscription counts against for MaxSubscriptionsPerClient: the user (cookie or token) or the API key; none with sign-in off.
+    private static string? ClientOf(ClaimsPrincipal? user) =>
+        user is null ? null
+        : user.GetRole() is not null && user.FindFirstValue(ClaimTypes.NameIdentifier) is { } id ? $"user:{id}"
+        : ApiKeyAuthentication.GetApiKeyId(user) is { } key ? $"key:{key.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
+        : null;
+
     // When this connection's sign-in was last checked; shared by its streams.
     private sealed class SignInCheck
     {
         public long At;
     }
 
-    // The cookie was checked when the connection opened; re-check once RecheckInterval has passed so a disabled or
-    // deleted user, one whose sessions were ended, or one who lost the Viewer role, stops receiving events. (Expiry:
+    // The cookie, token or key was checked when the connection opened; re-check once RecheckInterval has passed so a disabled or
+    // deleted user, one whose sessions or token were ended, one who lost the Viewer role, or a revoked key stops receiving events. (Expiry:
     // CloseOnAuthenticationExpiration.)
     private async Task<bool> SignInHoldsAsync(SignInCheck check)
     {
@@ -338,7 +365,7 @@ public sealed class TailHub(
             return true;
         }
 
-        if (!await IsStillViewerAsync(Context.User))
+        if (!await IsStillAllowedAsync(Context.User))
         {
             return false;
         }
@@ -432,7 +459,9 @@ public sealed class TailHub(
         return EventPredicate.Compile(predicate, caseMapping, time);
     }
 
-    private async Task<bool> IsStillViewerAsync(ClaimsPrincipal? user)
+    // A read API key must still be active with read permission; a user (cookie or access token) still enabled with the
+    // same security stamp and the Viewer role, and an access token still unrevoked.
+    private async Task<bool> IsStillAllowedAsync(ClaimsPrincipal? user)
     {
         if (!auth.Value.Enabled)
         {
@@ -446,6 +475,16 @@ public sealed class TailHub(
 
         // A fresh scope: the hub's lives as long as the stream, and its context would serve a cached user.
         await using var scope = scopes.CreateAsyncScope();
+        if (user.GetRole() is null && ApiKeyAuthentication.GetApiKeyId(user) is { } keyId)
+        {
+            return await scope.ServiceProvider.GetRequiredService<ApiKeyService>().IsActiveAsync(keyId, ApiKeyPermissions.Read);
+        }
+
+        if (user.GetAccessTokenId() is { } tokenId && !await scope.ServiceProvider.GetRequiredService<UserAccessTokenService>().IsActiveAsync(tokenId))
+        {
+            return false;
+        }
+
         var signIn = scope.ServiceProvider.GetRequiredService<SignInManager<TellTailUser>>();
         if (await signIn.ValidateSecurityStampAsync(user) is not { } current)
         {
@@ -463,8 +502,8 @@ public static class LiveTail
     {
         builder.Services.AddOptions<LiveTailOptions>()
             .BindConfiguration(LiveTailOptions.SectionName)
-            .Validate(o => o.BufferSize > 0 && o.MaxBatch > 0 && o.MaxSubscriptions > 0 && o.RecheckInterval >= TimeSpan.Zero,
-                "LiveTail: BufferSize, MaxBatch and MaxSubscriptions must be positive, RecheckInterval not negative.")
+            .Validate(o => o.BufferSize > 0 && o.MaxBatch > 0 && o.MaxSubscriptions > 0 && o.MaxSubscriptionsPerClient > 0 && o.RecheckInterval >= TimeSpan.Zero,
+                "LiveTail: BufferSize, MaxBatch, MaxSubscriptions and MaxSubscriptionsPerClient must be positive, RecheckInterval not negative.")
             .ValidateOnStart();
         builder.Services.AddSingleton<LiveTailBroadcaster>();
         builder.Services.AddSingleton<ICommittedEventsListener>(sp => sp.GetRequiredService<LiveTailBroadcaster>());

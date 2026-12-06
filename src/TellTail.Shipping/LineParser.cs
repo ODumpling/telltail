@@ -5,13 +5,13 @@ using System.Text.RegularExpressions;
 using TellTail.Core.Events;
 using TellTail.Ingest;
 
-namespace TellTail.Agent.Inputs;
+namespace TellTail.Shipping;
 
 /// <summary>
-/// Turns a line of a log file into an event: a JSON object through the same normalizer as HTTP ingest (CLEF when it has
-/// <c>@t</c>, else generic JSON), anything else as text.
+/// Turns a line of a log file into an event (the agent and the command-line client): a JSON object through the same
+/// normalizer as HTTP ingest (CLEF when it has <c>@t</c>, else generic JSON), anything else as text.
 /// </summary>
-internal static partial class LineParser
+public static partial class LineParser
 {
     /// <summary>Attribute naming the file an event was read from.</summary>
     public const string FilePathAttribute = "log.file.path";
@@ -108,6 +108,26 @@ internal static partial class LineParser
             TemplateHash = MessageTemplates.Hash(text),
         };
     }
+
+    /// <summary>
+    /// Whether a (non-blank) text line continues the multi-line event before it rather than starting one: with
+    /// <paramref name="startPattern"/>, when the line doesn't match it; otherwise when it starts with whitespace, <c>at </c>,
+    /// <c>Caused by:</c>, <c>--- End of</c>, <c>...</c> or <c>Traceback (most recent call last):</c>, or is an exception
+    /// name (<c>System.IO.IOException: ...</c>), as stack traces print them.
+    /// </summary>
+    public static bool Continues(string line, Regex? startPattern = null) => startPattern is not null
+        ? !startPattern.IsMatch(line)
+        : line.Length > 0 && (char.IsWhiteSpace(line[0])
+            || line.StartsWith("at ", StringComparison.Ordinal)
+            || line.StartsWith("Caused by:", StringComparison.Ordinal)
+            || line.StartsWith("--- End of", StringComparison.Ordinal)
+            || line.StartsWith("...", StringComparison.Ordinal)
+            || line.StartsWith("Traceback (most recent call last):", StringComparison.Ordinal)
+            || ExceptionLine().IsMatch(line));
+
+    // An exception's type, as stack traces print it: "System.InvalidOperationException: boom", "ValueError: bad", "java.lang.Error".
+    [GeneratedRegex(@"^(?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*(?:Exception|Error|Throwable)(?::|$)", RegexOptions.CultureInvariant)]
+    private static partial Regex ExceptionLine();
 
     private static DateTimeOffset? ParseTime(Match time)
     {

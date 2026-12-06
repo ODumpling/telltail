@@ -4,6 +4,7 @@ using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Ingest;
 using TellTail.Ingest.Syslog;
+using TellTail.Shipping;
 
 namespace TellTail.Agent.Inputs;
 

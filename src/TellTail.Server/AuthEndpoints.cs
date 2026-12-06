@@ -121,6 +121,12 @@ public static class AuthEndpoints
 
     private static async Task<IResult> Logout(HttpContext http, SignInManager<TellTailUser> signIn, IAuditLog audit, CancellationToken cancellationToken)
     {
+        // With an access token nothing is signed in to sign out (revoke the token instead), so nothing is recorded either.
+        if (http.User.GetAccessTokenId() is not null)
+        {
+            return TypedResults.NoContent();
+        }
+
         if (http.User.GetRole() is not null)
         {
             await audit.RecordAsync(AuditActions.Logout, cancellationToken: cancellationToken);

@@ -600,6 +600,46 @@ export async function revokeApiKey(id: number): Promise<void> {
   await send('DELETE', `/api/apikeys/${id}`)
 }
 
+/** A personal access token (`Authorization: Bearer ttu_…`); the token itself is returned only on creation. */
+export type AccessToken = {
+  id: number
+  name: string
+  prefix: string
+  createdAt: string
+  expiresAt: string
+  /** To within 5 minutes; null if never used. */
+  lastUsedAt: string | null
+}
+
+export type CreatedAccessToken = { accessToken: AccessToken; token: string }
+
+/** Lifetimes the server takes, in days. */
+export const accessTokenLifetimes = { default: 90, max: 365 } as const
+
+export const accessTokensQuery = queryOptions({
+  queryKey: ['access-tokens'],
+  queryFn: () => getJson<AccessToken[]>('/api/auth/tokens'),
+})
+
+export async function createAccessToken(request: { name: string; expiresInDays: number }): Promise<CreatedAccessToken> {
+  return (await (await send('POST', '/api/auth/tokens', request)).json()) as CreatedAccessToken
+}
+
+export async function revokeAccessToken(id: number): Promise<void> {
+  await send('DELETE', `/api/auth/tokens/${id}`)
+}
+
+/** A user's tokens (Admins). */
+export const userAccessTokensQuery = (userId: string) =>
+  queryOptions({
+    queryKey: ['users', userId, 'tokens'],
+    queryFn: () => getJson<AccessToken[]>(`/api/users/${encodeURIComponent(userId)}/tokens`),
+  })
+
+export async function revokeUserAccessToken(userId: string, id: number): Promise<void> {
+  await send('DELETE', `/api/users/${encodeURIComponent(userId)}/tokens/${id}`)
+}
+
 /** `keep` exempts a property from the default rules; API key rules only. */
 export type RedactionAction = 'mask' | 'drop' | 'keep'
 

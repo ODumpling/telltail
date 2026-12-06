@@ -381,6 +381,53 @@ public sealed class LiveTailTests
     }
 
     [Fact]
+    public void Subscriptions_per_user_or_key_are_limited_across_connections()
+    {
+        var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { MaxSubscriptionsPerClient = 2 }));
+        using var first = broadcaster.Subscribe("connection 1", client: "key:7");
+        var second = broadcaster.Subscribe("connection 2", client: "key:7");
+
+        // A read key opening connection after connection can't take every slot: other clients (and sign-in off) still can.
+        var error = Assert.Throws<InvalidOperationException>(() => broadcaster.Subscribe("connection 3", client: "key:7"));
+        Assert.Contains("per user or API key", error.Message, StringComparison.Ordinal);
+        broadcaster.Subscribe("connection 3", client: "user:ana").Dispose();
+        using var open1 = broadcaster.Subscribe("connection 4");
+        using var open2 = broadcaster.Subscribe("connection 5");
+        using var open3 = broadcaster.Subscribe("connection 6");
+
+        second.Dispose();
+        broadcaster.Subscribe("connection 3", client: "key:7").Dispose();
+    }
+
+    [Fact]
+    public async Task Hub_counts_a_clients_tails_across_its_connections()
+    {
+        await using var factory = TellTailFactory.With(new Dictionary<string, string> { ["LiveTail:MaxSubscriptionsPerClient"] = "1" });
+        var admin = factory.CreateAuthenticatedClient();
+        var response = await admin.PostAsJsonAsync("/api/apikeys", new { title = "tail", permissions = new[] { "read" } }, Ct);
+        var key = (await response.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!.Token;
+
+        HubConnection Hub() => new HubConnectionBuilder()
+            .WithUrl(new Uri(factory.Server.BaseAddress, TailHub.Path.TrimStart('/')), options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => factory.Server.CreateHandler();
+                options.AccessTokenProvider = () => Task.FromResult<string?>(key);
+            })
+            .Build();
+
+        await using var first = Hub();
+        await first.StartAsync(Ct);
+        await TailAsync(first, Ct);
+
+        await using var second = Hub();
+        await second.StartAsync(Ct);
+        var batches = await second.StreamAsChannelAsync<LiveTailBatch>("Tail", null, null, Ct);
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(() => batches.ReadAsync(Ct).AsTask().WaitAsync(Timeout, Ct));
+        Assert.Contains("per user or API key", Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Filter_runs_on_read_and_drops_count_committed_events()
     {
         var broadcaster = new LiveTailBroadcaster(Options.Create(new LiveTailOptions { BufferSize = 4 }));
