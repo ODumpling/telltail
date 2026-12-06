@@ -203,6 +203,16 @@ spec:
             - name: Ingest__Gelf__MaxBufferedBytes
               value: {{ . | int64 | quote }}
             {{- end }}
+            {{- if .Values.templates.configMap }}
+            - name: Templates__Directory
+              value: /etc/telltail/templates
+            - name: Templates__ApplyOnStartup
+              value: "true"
+            - name: Templates__CreateOnly
+              value: {{ .Values.templates.createOnly | quote }}
+            - name: Templates__Strict
+              value: {{ .Values.templates.strict | quote }}
+            {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -244,6 +254,11 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- if .Values.templates.configMap }}
+            - name: templates
+              mountPath: /etc/telltail/templates
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           {{- if $scaled }}
@@ -267,6 +282,11 @@ spec:
           secret:
             secretName: {{ $listener.tlsSecret }}
         {{- end }}
+        {{- end }}
+        {{- with .Values.templates.configMap }}
+        - name: templates
+          configMap:
+            name: {{ . }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

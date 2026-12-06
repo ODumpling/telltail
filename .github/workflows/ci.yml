@@ -206,7 +206,7 @@ jobs:
           helm lint --strict "$CHART" -f "$CHART/ci/scaled-values.yaml"
           helm lint --strict "$CHART" -f "$CHART/ci/syslog-values.yaml"
           helm lint --strict "$CHART" -f "$CHART/ci/gelf-values.yaml"
-          helm template t "$CHART" --set ingress.enabled=true --set otlpGrpcIngress.enabled=true | "$RUNNER_TEMP/kubeconform" -strict -summary
+          helm template t "$CHART" --set ingress.enabled=true --set otlpGrpcIngress.enabled=true --set templates.configMap=telltail-templates --set templates.createOnly=true | "$RUNNER_TEMP/kubeconform" -strict -summary
           helm template t "$CHART" -f "$CHART/ci/gelf-values.yaml" | "$RUNNER_TEMP/kubeconform" -strict -summary
           helm template t "$CHART" -f "$CHART/ci/syslog-values.yaml" | "$RUNNER_TEMP/kubeconform" -strict -summary
           helm template t "$CHART" -f "$CHART/ci/scaled-values.yaml" --set ingress.enabled=true --set otlpGrpcIngress.enabled=true --set autoscaling.enabled=true | "$RUNNER_TEMP/kubeconform" -strict -summary
