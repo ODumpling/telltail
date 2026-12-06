@@ -30,9 +30,9 @@ public class TellTailFactory : WebApplicationFactory<Program>
     private readonly TaskCompletionSource _servicesDisposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly AppError _appError = new();
     private IHostApplicationLifetime? _lifetime;
-    private Task? _servicesDisposedOrTimedOut;
+    private Task? _shutDownOrTimedOut;
     private bool _servicesCreated;
-    private bool _cleanedUp;
+    private int _cleanedUp;
 
     public TellTailFactory()
         : this(Directory.CreateTempSubdirectory("telltail-data-").FullName, ownsDataPath: true, settings: null)
@@ -67,6 +67,15 @@ public class TellTailFactory : WebApplicationFactory<Program>
     internal Task ServicesDisposed => _servicesDisposed.Task;
 
     private Action<IServiceCollection>? TestServices { get; init; }
+
+    /// <summary>Not supported: use <see cref="With"/> or <see cref="WithDataPath"/>.</summary>
+    /// <remarks>
+    /// A derived factory would share this one's <see cref="DisposalMarker"/> and lifetime and start the host without
+    /// <see cref="CreateHost"/>. The base method isn't virtual, so this only hides it: calls through a
+    /// <c>WebApplicationFactory&lt;Program&gt;</c> reference still reach it.
+    /// </remarks>
+    public new WebApplicationFactory<Program> WithWebHostBuilder(Action<IWebHostBuilder> configuration) =>
+        throw new NotSupportedException($"Use {nameof(TellTailFactory)}.{nameof(With)} or {nameof(WithDataPath)} instead.");
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -134,11 +143,14 @@ public class TellTailFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>
-    /// Completes once the app has disposed the server's services, or faults with <see cref="TimeoutException"/> a minute
-    /// after the first wait: one deadline for both the host's stop and the factory's dispose.
+    /// Completes once the app has disposed the server's services or logged that it failed to (nothing is disposed after
+    /// that), or faults with <see cref="TimeoutException"/> a minute after the first wait: one deadline for both the
+    /// host's stop and the factory's dispose.
     /// </summary>
-    private Task WaitForServicesDisposedAsync() =>
-        LazyInitializer.EnsureInitialized(ref _servicesDisposedOrTimedOut, () => _servicesDisposed.Task.WaitAsync(TimeSpan.FromSeconds(60)));
+    private Task WaitForShutdownAsync() =>
+        LazyInitializer.EnsureInitialized(
+            ref _shutDownOrTimedOut,
+            () => Task.WhenAny(_servicesDisposed.Task, _appError.ShutdownFailed).WaitAsync(TimeSpan.FromSeconds(60)));
 
     /// <summary>
     /// Leaves stopping the host to the app. Its Program, waiting for shutdown, stops and then disposes the host as soon as
@@ -158,7 +170,7 @@ public class TellTailFactory : WebApplicationFactory<Program>
             lifetime.StopApplication();
             try
             {
-                await factory.WaitForServicesDisposedAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+                await factory.WaitForShutdownAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -173,17 +185,26 @@ public class TellTailFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>
-    /// The error the app stopped on: Program logs it (critical, under the app's name) and returns instead of throwing, so
-    /// the factory would never see it. That includes failing to dispose its services; the DisposalMarker then isn't
-    /// disposed either (the container stops at the first error), so the factory reports it with the timeout.
+    /// The errors the app stopped on: Program logs them (critical, under the app's name) and returns instead of throwing,
+    /// so the factory would never see them. Failing to dispose its services is logged as
+    /// <see cref="Program.ShutdownFailed"/>: the DisposalMarker then isn't disposed (the container stops at the first
+    /// error), so that log ends the wait for it.
     /// </summary>
     private sealed class AppError : ILoggerProvider, ILogger
     {
         private static readonly string AppCategory = typeof(Program).Assembly.GetName().Name!;
+        private readonly TaskCompletionSource _shutdownFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Exception? _error;
+        private Exception? _shutdownError;
 
-        /// <summary>The error, once: null after the first call.</summary>
+        /// <summary>Completes once the app has logged that disposing its services failed.</summary>
+        public Task ShutdownFailed => _shutdownFailed.Task;
+
+        /// <summary>The error the app stopped on, once: null after the first call.</summary>
         public Exception? Take() => Interlocked.Exchange(ref _error, null);
+
+        /// <summary>The error disposing the app's services failed with, once: null after the first call.</summary>
+        public Exception? TakeShutdownError() => Interlocked.Exchange(ref _shutdownError, null);
 
         public ILogger CreateLogger(string categoryName) => categoryName == AppCategory ? this : NullLogger.Instance;
 
@@ -194,7 +215,17 @@ public class TellTailFactory : WebApplicationFactory<Program>
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (logLevel == LogLevel.Critical && exception is not null)
+            if (logLevel != LogLevel.Critical || exception is null)
+            {
+                return;
+            }
+
+            if (eventId.Id == Program.ShutdownFailed.Id)
+            {
+                Interlocked.CompareExchange(ref _shutdownError, exception, null);
+                _shutdownFailed.TrySetResult();
+            }
+            else
             {
                 Interlocked.CompareExchange(ref _error, exception, null);
             }
@@ -286,24 +317,23 @@ public class TellTailFactory : WebApplicationFactory<Program>
 
     /// <summary>
     /// Waits for the app to dispose the server's services, deletes the folders, then throws everything that went wrong:
-    /// the app's error, the wait timing out, failed deletes. Runs once: a sync Dispose comes here twice (directly, and
-    /// through DisposeAsync).
+    /// the app's error, failing to dispose the services, the wait timing out, failed deletes. Runs once: a sync Dispose
+    /// comes here twice (directly, and through DisposeAsync).
     /// </summary>
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
-        if (!disposing || _cleanedUp)
+        if (!disposing || Interlocked.Exchange(ref _cleanedUp, 1) == 1)
         {
             return;
         }
 
-        _cleanedUp = true;
         var errors = new List<Exception>();
         if (Volatile.Read(ref _servicesCreated))
         {
             try
             {
-                WaitForServicesDisposedAsync().GetAwaiter().GetResult();
+                WaitForShutdownAsync().GetAwaiter().GetResult();
             }
             catch (TimeoutException)
             {
@@ -317,7 +347,13 @@ public class TellTailFactory : WebApplicationFactory<Program>
             errors.Add(new InvalidOperationException("The server stopped on an unhandled error.", error));
         }
 
+        if (_appError.TakeShutdownError() is { } shutdownError)
+        {
+            errors.Add(new InvalidOperationException("The server failed to dispose its services.", shutdownError));
+        }
+
         // Pooled connections keep telltail.db open, so the folder can't be deleted on Windows, after the server is gone.
+        // Safe while other tests run: clearing a pool doesn't close connections in use, they just aren't returned to it.
         SqliteConnection.ClearAllPools();
         foreach (var folder in _ownsDataPath ? [_webRoot, DataPath] : new[] { _webRoot })
         {

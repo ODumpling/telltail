@@ -66,7 +66,8 @@ public sealed class ClickHouseStalledReadTests
     [Fact]
     public async Task A_complete_body_and_a_server_error_read_as_before()
     {
-        await using var server = new StallingServer(request => request.Contains("bad", StringComparison.Ordinal)
+        // Not a hex word ("bad" was): the request also carries a random hex query id.
+        await using var server = new StallingServer(request => request.Contains("broken", StringComparison.Ordinal)
             ? Response.Error("Code: 62. DB::Exception: Syntax error. (SYNTAX_ERROR)")
             : Response.Complete([.. CountHeader, 42, 0, 0, 0, 0, 0, 0, 0]));
         using var store = Connect(server);
@@ -77,7 +78,7 @@ public sealed class ClickHouseStalledReadTests
         Assert.Equal(42d, Assert.Single(result.Rows)[0]);
 
         var error = await Assert.ThrowsAsync<ClickHouseServerException>(() =>
-            store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*) where bad = 1") }, cancel.Token));
+            store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*) where broken = 1") }, cancel.Token));
         Assert.Contains("SYNTAX_ERROR", error.Message, StringComparison.Ordinal);
     }
 

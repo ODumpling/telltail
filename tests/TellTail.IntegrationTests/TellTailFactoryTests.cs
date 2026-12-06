@@ -86,6 +86,37 @@ public sealed class TellTailFactoryTests
         Assert.Equal("Not now.", error.InnerException?.Message);
     }
 
+    // The app logs a failed dispose and returns; the services disposed after the failing one never are, so disposing the
+    // factory waited the full minute for them and then reported a timeout.
+    [Fact]
+    public async Task An_error_disposing_the_server_fails_disposing_it_at_once()
+    {
+        var server = TellTailFactory.With(
+            new Dictionary<string, string>(),
+            services => services.AddSingleton<IHostedService, NotDisposable>());
+        _ = server.Services;
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => server.DisposeAsync().AsTask());
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(30), $"Took {watch.Elapsed}.");
+
+        // On Windows the stores left undisposed also keep the data folder from being deleted.
+        var errors = error is AggregateException all ? all.InnerExceptions : [error];
+        var disposeError = Assert.Single(errors, e => e.Message.Contains("failed to dispose", StringComparison.Ordinal));
+        Assert.Equal("Not disposable.", disposeError.InnerException?.Message);
+        Assert.DoesNotContain(errors, e => e.Message.Contains("within a minute", StringComparison.Ordinal));
+    }
+
+    private sealed class NotDisposable : IHostedService, IDisposable
+    {
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public void Dispose() => throw new InvalidOperationException("Not disposable.");
+    }
+
     private sealed class Stopping(Action stop) : IHostedService
     {
         public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;

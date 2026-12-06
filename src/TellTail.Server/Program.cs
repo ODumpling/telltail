@@ -103,7 +103,7 @@ finally
             // directly) or drop it.
             try
             {
-                app.Logger.LogCritical(ex, "TellTail failed to shut down cleanly");
+                app.Logger.LogCritical(Program.ShutdownFailed, ex, "TellTail failed to shut down cleanly");
             }
             catch (Exception)
             {
@@ -118,4 +118,8 @@ finally
 return exitCode;
 
 /// <summary>Entry point; public so integration tests can host it via WebApplicationFactory.</summary>
-public partial class Program;
+public partial class Program
+{
+    /// <summary>Logged (critical) when disposing the app failed: the last thing it logs, nothing is disposed after it.</summary>
+    internal static readonly EventId ShutdownFailed = new(2, nameof(ShutdownFailed));
+}
