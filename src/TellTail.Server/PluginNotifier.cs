@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts;
 using TellTail.Alerts.Webhooks;
@@ -9,7 +10,9 @@ namespace TellTail.Server;
 /// Plugin channels: a <c>notify</c> request to the channel's plugin instance (on this node) with the built-in webhook's
 /// JSON body as <c>message</c>, byte for byte. Attempts are retried like webhooks (<c>Alerts:Webhook:MaxAttempts</c>,
 /// <c>RetryDelay</c>; each bounded by <c>Plugins:RequestTimeout</c>): a plugin that isn't running, doesn't answer or
-/// errs with <c>retry</c> true (the default) is tried again.
+/// errs with <c>retry</c> true (the default) is tried again. An error with <c>tooLarge</c> true refuses this notification
+/// (<see cref="DeliveryResult.Rejected"/>, not retried); any other failure, <c>retry</c> false included, is taken as the
+/// channel's (it may be the plugin's configuration, such as an expired token, which every notification would hit).
 /// </summary>
 public sealed partial class PluginNotifier(
     PluginSupervisor plugins, IOptions<AlertOptions> options, TimeProvider time, ILogger<PluginNotifier> logger) : IAlertNotifier
@@ -27,30 +30,37 @@ public sealed partial class PluginNotifier(
         var delivery = Guid.CreateVersion7().ToString();
         var kind = message.Kind.ToString().ToLowerInvariant();
         var webhook = options.Value.Webhook;
-        return await DeliveryRetry.RunAsync(
+
+        // Whether the last attempt's error said the notification is too large.
+        var tooLarge = false;
+        var result = await DeliveryRetry.RunAsync(
             message.Notification.AttemptsFor(channel, webhook.MaxAttempts),
             webhook.RetryDelay,
             time,
-            ct => plugins.NotifyAsync(
-                instanceId,
-                writer =>
-                {
-                    writer.WriteStartObject();
-                    writer.WriteString("kind", kind);
-                    writer.WriteString("delivery", delivery);
-                    writer.WriteNumber("timestamp", time.GetUtcNow().ToUnixTimeSeconds());
-                    writer.WriteStartObject("channel");
-                    writer.WriteNumber("id", channel.Id);
-                    writer.WriteString("name", channel.Name);
-                    writer.WriteEndObject();
-                    writer.WritePropertyName("message");
-                    writer.WriteRawValue(body, skipInputValidation: true);
-                    writer.WriteEndObject();
-                },
-                ct),
+            async ct =>
+            {
+                (var error, var retry, tooLarge) = await plugins.NotifyAsync(instanceId, writer => Write(writer, kind, delivery, channel, body), ct);
+                return (error, retry && !tooLarge);
+            },
             (attempt, error) => LogAttemptFailed(channel.Name, attempt, error),
             gate,
             cancellationToken);
+        return tooLarge && result is { Delivered: false, Stopped: false } ? result with { Rejected = true } : result;
+    }
+
+    private void Write(Utf8JsonWriter writer, string kind, string delivery, NotificationChannel channel, byte[] body)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("kind", kind);
+        writer.WriteString("delivery", delivery);
+        writer.WriteNumber("timestamp", time.GetUtcNow().ToUnixTimeSeconds());
+        writer.WriteStartObject("channel");
+        writer.WriteNumber("id", channel.Id);
+        writer.WriteString("name", channel.Name);
+        writer.WriteEndObject();
+        writer.WritePropertyName("message");
+        writer.WriteRawValue(body, skipInputValidation: true);
+        writer.WriteEndObject();
     }
 
     [LoggerMessage(LogLevel.Warning, "Alert notification to plugin channel {Channel}, attempt {Attempt} failed: {Error}")]

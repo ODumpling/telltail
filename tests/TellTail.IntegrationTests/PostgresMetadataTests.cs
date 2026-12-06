@@ -359,6 +359,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 Id = group.Id,
                 Name = group.Name,
                 Values = group.Values,
+                Shortened = ["@Service"],
                 Status = AlertStatus.Firing,
                 LastValue = 5,
                 LastSeenAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(2)),
@@ -410,6 +411,12 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(
                 (@"@Service = check\u0000out", "check\0out"),
                 (migratedGroup.GetProperty("name").GetString(), migratedGroup.GetProperty("values").GetProperty("@Service").GetString()));
+            using (var scope = server.Services.CreateScope())
+            {
+                var stored = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertGroups.AsNoTracking().SingleAsync(Ct);
+                Assert.Equal(["@Service"], stored.Shortened);
+            }
+
             Assert.Equal("Errors", (await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct))[0].GetProperty("title").GetString());
             var team = (await admin.GetFromJsonAsync<JsonElement>("/api/workspaces", Ct))[0];
             Assert.Equal(("Team", true, 1, 1), (team.GetProperty("title").GetString(), team.GetProperty("isDefault").GetBoolean(), team.GetProperty("signalIds").GetArrayLength(), team.GetProperty("dashboardIds").GetArrayLength()));

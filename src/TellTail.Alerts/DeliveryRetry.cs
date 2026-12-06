@@ -68,6 +68,6 @@ public static class DeliveryRetry
             }
         }
 
-        return new DeliveryResult(attempts, attempts > 1 ? $"{error} (after {attempts} attempts)" : error, Retryable: true);
+        return new DeliveryResult(attempts, attempts > 1 ? $"{error} (after {attempts} attempts)" : error);
     }
 }

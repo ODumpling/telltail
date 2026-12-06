@@ -26,7 +26,11 @@ public interface IChannelDelivery
 {
     int ChannelId { get; }
 
-    /// <summary>Whether this channel got a firing notification for the current firing (so it gets the resolve).</summary>
+    /// <summary>
+    /// Whether this channel got a firing notification for the current firing (so it gets the resolve). For a group that
+    /// is OK: the channel still has the resolve of its last firing due (it failed, or was skipped), sent again on the
+    /// next evaluation.
+    /// </summary>
     bool FiringNotified { get; set; }
 
     /// <summary>When this channel last got a firing notification (its suppression starts here).</summary>

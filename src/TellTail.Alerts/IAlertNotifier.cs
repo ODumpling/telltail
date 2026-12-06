@@ -25,8 +25,8 @@ public sealed record AlertNotification(
     public Func<NotificationChannel, DeliveryGate>? Gate { get; init; }
 
     /// <summary>
-    /// Channels (by id) this notification is tried once for, without retries: ones that already failed slowly for another
-    /// group in the same evaluation, so a resolve to them costs at most one attempt.
+    /// Channels (by id) this notification is tried once for, without retries: ones that already failed for another group
+    /// in the same evaluation, so a resolve to them costs at most one attempt.
     /// </summary>
     public IReadOnlySet<int>? SingleAttempt { get; init; }
 
@@ -40,16 +40,14 @@ public sealed record AlertNotification(
 /// Not (or no longer) attempted because it isn't wanted any more (see <see cref="AlertNotification.Gate"/>) or the
 /// server is stopping: says nothing about the channel.
 /// </param>
-/// <param name="Retryable">
-/// The last attempt failed in a way that is retried (a network error, a timeout, HTTP 5xx, 408 or 429, an SMTP 4xx, a
-/// plugin asking for it): a failure that may have taken up to a timeout, unlike a rejection answered at once.
+/// <param name="Rejected">
+/// The receiver refused this notification itself (HTTP 400, 413 or 422; a plugin error saying it is too large): a
+/// failure of this payload, not of the channel, so a grouped rule's other groups still try the channel. Every other
+/// failure (any other status, a network error or timeout, every SMTP failure, any other plugin error) is the channel's.
 /// </param>
-public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Retryable = false)
+public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Rejected = false)
 {
     public bool Delivered => Error is null;
-
-    /// <summary>A failure that took time (retried, or of a kind that is): the channel may be down or hanging.</summary>
-    public bool Slow => !Delivered && !Stopped && (Attempts > 1 || Retryable);
 }
 
 /// <summary>Delivers to one kind of channel (webhook, email, ...). Registered as a singleton; one call per channel and notification.</summary>

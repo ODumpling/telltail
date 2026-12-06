@@ -60,7 +60,8 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
     /// <summary>
     /// The JSON body: generic fields plus a one-line <c>text</c> summary for chat-style receivers. <c>group</c> is the
     /// group of a grouped rule (<c>id</c>: stable for its key, so <c>rule.id</c> + <c>group.id</c> identifies what fired;
-    /// <c>name</c>; <c>values</c>: key column → value), null otherwise.
+    /// <c>name</c>; <c>values</c>: key column → value; <c>shortened</c>: the key columns whose value in <c>values</c> was
+    /// shortened, as very long values are), null otherwise.
     /// </summary>
     public static object Payload(AlertMessage m)
     {
@@ -79,7 +80,7 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
                 condition = m.Condition,
                 signals = rule.Signals.OrderBy(s => s.Id).Select(s => new { id = s.Id, title = s.Title, group = s.Group, filter = s.Filter }),
             },
-            group = n.Group is { } group ? new { id = group.Id, name = group.Name, values = GroupValues(group) } : null,
+            group = n.Group is { } group ? new { id = group.Id, name = group.Name, values = GroupValues(group), shortened = group.Shortened } : null,
             value = n.Value,
             @operator = AlertCondition.Symbol(rule.Operator),
             threshold = rule.Threshold,

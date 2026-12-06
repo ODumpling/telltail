@@ -15,6 +15,7 @@ public sealed class SmtpReceiver : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentQueue<string> _dataReplies = new();
     private readonly Task _accepting;
+    private int _connections;
 
     public SmtpReceiver()
     {
@@ -25,6 +26,12 @@ public sealed class SmtpReceiver : IAsyncDisposable
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     public ConcurrentQueue<Message> Messages { get; } = new();
+
+    /// <summary>Advertise AUTH and refuse every sign-in (535), as with a wrong or expired password.</summary>
+    public bool RejectSignIn { get; set; }
+
+    /// <summary>Connections accepted so far.</summary>
+    public int Connections => Volatile.Read(ref _connections);
 
     /// <summary>Settings for <c>Alerts:Email:*</c> pointing at this server.</summary>
     public Dictionary<string, string> Settings() => new()
@@ -52,6 +59,7 @@ public sealed class SmtpReceiver : IAsyncDisposable
             while (!_stop.IsCancellationRequested)
             {
                 var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                Interlocked.Increment(ref _connections);
                 _ = Task.Run(() => ServeAsync(client));
             }
         }
@@ -77,7 +85,19 @@ public sealed class SmtpReceiver : IAsyncDisposable
                 switch (command)
                 {
                     case "EHLO" or "HELO":
-                        await writer.WriteLineAsync("250 localhost");
+                        if (RejectSignIn)
+                        {
+                            await writer.WriteLineAsync("250-localhost");
+                            await writer.WriteLineAsync("250 AUTH PLAIN LOGIN");
+                        }
+                        else
+                        {
+                            await writer.WriteLineAsync("250 localhost");
+                        }
+
+                        break;
+                    case "AUTH":
+                        await writer.WriteLineAsync("535 5.7.8 Authentication credentials invalid");
                         break;
                     case "MAIL":
                         from = line[(line.IndexOf(':') + 1)..].Trim().Trim('<', '>');

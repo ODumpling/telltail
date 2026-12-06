@@ -142,7 +142,8 @@
     "values": {
       "@Service": "checkout",
       "Region": null
-    }
+    },
+    "shortened": []
   },
   "value": 312.5,
   "operator": ">=",

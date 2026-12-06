@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Core.Events;
@@ -641,6 +642,9 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.StartsWith("Picky: HTTP 400", history.Single(h => h.GetProperty("groupName").GetString() == "@Service = a").GetProperty("detail").GetString());
         Assert.DoesNotContain(history, h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true);
 
+        // b and c got through after a was rejected: the rule still shows Picky's error (a fails every evaluation).
+        Assert.StartsWith("Picky: HTTP 400", (await State(id)).GetProperty("notificationError").GetString());
+
         // Next evaluation: only a's firing is still due for Picky; b and c aren't sent again.
         await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
         Assert.Equal(["@Service = a", "@Service = b", "@Service = c", "@Service = a"], PickyGot());
@@ -703,5 +707,191 @@ public sealed class AlertGroupTests : IAsyncLifetime
         await Runner.EvaluateAsync(id, T0.AddMinutes(1).AddSeconds(10), Ct);
         Assert.Equal("firing", (await Groups(id))["long…"].GetProperty("status").GetString());
         Assert.DoesNotContain(await History(id), h => h.Group == "long…");
+    }
+
+    [Fact]
+    public async Task Resolves_to_a_hanging_channel_cost_one_groups_retries_and_one_more_attempt_and_stay_due()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(AlertTests.Settings())
+        {
+            ["Alerts:MaxGroupsPerRule"] = "10",
+            ["Alerts:Webhook:Timeout"] = "00:00:00.200",
+        });
+        var client = server.CreateAuthenticatedClient();
+        var hang = await AlertTests.CreateChannel(client, "Hangs", "webhook", _receiver.Url + "/hang");
+        var hanging = true;
+        _receiver.OnDelivery = async d =>
+        {
+            if (hanging)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+            }
+
+            return null;
+        };
+        var created = await client.PostAsJsonAsync("/api/alerts", Rule(threshold: 0, suppressFor: "0s", channels: [hang]), Ct);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+
+        // 20 firing groups (as many as the rule keeps) that got their firing on the channel.
+        using (var scope = server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+            var revision = (await db.AlertRules.Include(r => r.ChannelStates).SingleAsync(r => r.Id == id, Ct)).ChannelStates.Single().Revision;
+            foreach (var n in Enumerable.Range(0, 20))
+            {
+                var key = AlertGroupKey.From([("@Service", JsonSerializer.SerializeToElement($"s{n:00}"))]);
+                db.AlertGroups.Add(new AlertGroupState
+                {
+                    RuleId = id,
+                    Id = key.Id,
+                    Name = key.Name,
+                    Values = key.Values,
+                    Status = AlertStatus.Firing,
+                    FiringSince = T0.AddMinutes(-5),
+                    FiringNotified = true,
+                    LastSeenAt = T0.AddMinutes(-1),
+                    Channels = [new AlertGroupChannel { ChannelId = hang, Revision = revision, FiringNotified = true, LastNotifiedAt = T0.AddMinutes(-5) }],
+                });
+            }
+
+            await db.SaveChangesAsync(Ct);
+        }
+
+        // No events: all 20 resolve. The first resolve times out 3 times, the second once; the rest aren't tried.
+        var runner = server.Services.GetRequiredService<AlertRunner>();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await runner.EvaluateAsync(id, T0, Ct);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), clock.Elapsed.ToString());
+        Assert.Equal(3 + 1, _receiver.Deliveries.Count);
+        var history = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray().ToList();
+        Assert.Equal(20, history.Count(h => h.GetProperty("kind").GetString() == "resolved" && h.GetProperty("delivery").GetString() == "failed"));
+        Assert.Equal(18, history.Count(h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true));
+
+        // Each resolve stays due (the groups are kept, OK), and goes out once the channel answers; then they go.
+        var groups = await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/groups", Ct);
+        Assert.Equal(20, groups.EnumerateArray().Count(g => g.GetProperty("status").GetString() == "ok"));
+        hanging = false;
+        await runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(4 + 20, _receiver.Deliveries.Count);
+        Assert.All(_receiver.Deliveries.Skip(4), d => Assert.Equal("resolved", d.Json.GetProperty("status").GetString()));
+        Assert.Equal(20, _receiver.Deliveries.Skip(4).Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()).Distinct().Count());
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/groups", Ct)).EnumerateArray());
+        await runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
+        Assert.Equal(24, _receiver.Deliveries.Count);
+    }
+
+    [Fact]
+    public async Task A_failed_sign_in_to_smtp_is_tried_once_per_evaluation_not_once_per_group()
+    {
+        await using var smtp = new SmtpReceiver { RejectSignIn = true };
+        var settings = new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:MaxGroupsPerRule"] = "3" };
+        foreach (var (key, value) in smtp.Settings())
+        {
+            settings[key] = value;
+        }
+
+        settings["Alerts:Email:UserName"] = "alerts";
+        settings["Alerts:Email:Password"] = "expired";
+        await using var server = TellTailFactory.With(settings);
+        var client = server.CreateAuthenticatedClient();
+        var mail = await AlertTests.CreateChannel(client, "Mail", "email", recipients: "ops@telltail.test");
+        var created = await client.PostAsJsonAsync("/api/alerts", Rule(threshold: 0, channels: [mail]), Ct);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        foreach (var service in new[] { "a", "b", "c" })
+        {
+            var events = new[] { new { timestamp = T0.AddSeconds(-10), level = "Error", message = "boom", service } };
+            (await server.CreateClient().PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        }
+
+        var runner = server.Services.GetRequiredService<AlertRunner>();
+        await runner.EvaluateAsync(id, T0, Ct);
+        Assert.Equal(1, smtp.Connections);
+        var history = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray().ToList();
+        Assert.Equal(3, history.Count(h => h.GetProperty("kind").GetString() == "fired" && h.GetProperty("delivery").GetString() == "failed"));
+        Assert.Equal(2, history.Count(h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true));
+        var state = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("state");
+        Assert.StartsWith("Mail: SMTP sign-in failed", state.GetProperty("notificationError").GetString());
+
+        await runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(2, smtp.Connections);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Gone)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    public async Task A_channel_that_refuses_at_once_for_reasons_not_of_the_payload_is_skipped_for_the_other_groups(HttpStatusCode status)
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(d.Path == "/down" ? status : null);
+        var id = await Create(Rule(threshold: 0, channels: [_hook, down]));
+        foreach (var service in new[] { "a", "b", "c" })
+        {
+            await Errors(service, 2, T0.AddSeconds(-10));
+        }
+
+        // Not retried, and not tried for b and c either; Hook gets every group.
+        await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Equal((1, 3), (_receiver.Deliveries.Count(d => d.Path == "/down"), _receiver.Deliveries.Count(d => d.Path == "/hook")));
+        var history = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray().ToList();
+        Assert.Equal(2, history.Count(h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true));
+        Assert.StartsWith($"Down: HTTP {(int)status}", (await State(id)).GetProperty("notificationError").GetString());
+    }
+
+    [Fact]
+    public async Task A_muted_firing_group_left_out_by_the_cap_keeps_its_mute_past_its_expiry()
+    {
+        var id = await Create(Rule(threshold: 0));
+        await Errors("a", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        var a = (await Groups(id))["@Service = a"].GetProperty("id").GetString();
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}/groups/{a}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+
+        // Two days on, four services are further past the threshold than a: capped at 3, the last of them past the
+        // threshold too, so a's value is unknown (it may still be firing). It stays, firing and muted.
+        var later = T0.AddDays(2);
+        await Errors("a", 1, later.AddSeconds(-10));
+        foreach (var service in new[] { "b", "c", "d", "e" })
+        {
+            await Errors(service, 3, later.AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, later, Ct);
+        var group = (await Groups(id))["@Service = a"];
+        Assert.Equal(("firing", true), (group.GetProperty("status").GetString(), group.GetProperty("muted").GetBoolean()));
+        Assert.DoesNotContain(await History(id, a), h => h.Kind == "removed");
+        Assert.Single(_receiver.Deliveries, d => d.Json.GetProperty("group").GetProperty("name").GetString() == "@Service = a");
+    }
+
+    [Fact]
+    public async Task A_group_removed_while_it_is_being_notified_stays_removed_and_the_rule_says_so()
+    {
+        var id = await Create(Rule(suppressFor: "0s"));
+        await Errors("api", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        var api = (await Groups(id))["@Service = api"].GetProperty("id").GetString();
+
+        // It fires; while its notification is out (and failing), an Editor removes it: the retry stops, and the
+        // evaluation's state for it doesn't bring it back.
+        var removed = false;
+        _receiver.OnDelivery = async d =>
+        {
+            if (!removed)
+            {
+                removed = true;
+                Assert.Equal(HttpStatusCode.NoContent, (await _client.DeleteAsync($"/api/alerts/{id}/groups/{api}", Ct)).StatusCode);
+            }
+
+            return HttpStatusCode.InternalServerError;
+        };
+        await Errors("api", 5, T0.AddSeconds(50));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+        Assert.Single(_receiver.Deliveries);
+        Assert.Empty(await Groups(id));
+        var state = await State(id);
+        Assert.Equal(("ok", (0, 0, false)), (state.GetProperty("status").GetString(), Brief(state)));
+        var history = await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct);
+        Assert.Contains("not retried: the group was removed", history.EnumerateArray().First(h => h.GetProperty("kind").GetString() == "fired").GetProperty("detail").GetString());
     }
 }

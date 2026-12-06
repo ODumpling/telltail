@@ -129,6 +129,10 @@ public sealed partial class AlertRunner(
         try
         {
             await SaveAsync(db, rule.Id, entries, CancellationToken.None);
+            if (rule.Groups.Count > 0)
+            {
+                await SummarizeStoredAsync(db, rule, CancellationToken.None);
+            }
         }
         catch (DbUpdateException ex)
         {
@@ -183,6 +187,21 @@ public sealed partial class AlertRunner(
         catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException)
         {
             return true;
+        }
+    }
+
+    /// <summary>
+    /// A grouped rule's state again, from the groups stored now: one an Editor removed while it was being evaluated is
+    /// gone from the store but was part of the summary just saved (whether or not the evaluation changed it).
+    /// </summary>
+    private static async Task SummarizeStoredAsync(MetadataDbContext db, AlertRule rule, CancellationToken cancellationToken)
+    {
+        var stored = await db.AlertGroups.AsNoTracking().Where(g => g.RuleId == rule.Id).ToListAsync(cancellationToken);
+        var saved = (rule.Status, rule.FiringSince, rule.FiringNotified);
+        AlertEvaluator.Summarize(rule, stored);
+        if ((rule.Status, rule.FiringSince, rule.FiringNotified) != saved)
+        {
+            await db.SaveChangesAsync(cancellationToken);
         }
     }
 

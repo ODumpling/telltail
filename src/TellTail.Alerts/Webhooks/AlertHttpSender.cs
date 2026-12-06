@@ -11,7 +11,8 @@ namespace TellTail.Alerts.Webhooks;
 /// POSTs notification bodies for the HTTP channels (webhook, Slack, Teams). Guarded because the server makes the
 /// request: http(s) only, no proxy, no redirects, connects only to addresses <see cref="OutboundAddressPolicy"/> allows
 /// (checked on the resolved address), a timeout per attempt and a cap on how much of a response is read.
-/// Retries network errors, timeouts, 5xx, 408 and 429 with exponential backoff (<c>Alerts:Webhook:*</c>).
+/// Retries network errors, timeouts, 5xx, 408 and 429 with exponential backoff (<c>Alerts:Webhook:*</c>); a 400, 413 or 422
+/// is <see cref="DeliveryResult.Rejected"/> (the body refused, not the channel failing).
 /// </summary>
 public sealed partial class AlertHttpSender : IDisposable
 {
@@ -73,17 +74,24 @@ public sealed partial class AlertHttpSender : IDisposable
             return new DeliveryResult(0, invalid);
         }
 
-        return await DeliveryRetry.RunAsync(
+        // Whether the last attempt's answer refused this body (400, 413, 422), rather than the channel failing.
+        var rejected = false;
+        var result = await DeliveryRetry.RunAsync(
             maxAttempts ?? _options.MaxAttempts,
             _options.RetryDelay,
             _time,
-            ct => AttemptAsync(url, body, configure, ct),
+            async ct =>
+            {
+                (var error, var retry, rejected) = await AttemptAsync(url, body, configure, ct);
+                return (error, retry);
+            },
             (attempt, error) => LogAttemptFailed(channel, attempt, error),
             gate,
             cancellationToken);
+        return rejected && result is { Delivered: false, Stopped: false } ? result with { Rejected = true } : result;
     }
 
-    private async Task<(string? Error, bool Retry)> AttemptAsync(
+    private async Task<(string? Error, bool Retry, bool Rejected)> AttemptAsync(
         string url, byte[] body, Action<HttpRequestMessage>? configure, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -98,29 +106,29 @@ public sealed partial class AlertHttpSender : IDisposable
             var status = (int)response.StatusCode;
             if (response.IsSuccessStatusCode)
             {
-                return (null, false);
+                return (null, false, false);
             }
 
             if (status is >= 300 and < 400)
             {
-                return ($"HTTP {status}: redirects are not followed; use the final URL.", false);
+                return ($"HTTP {status}: redirects are not followed; use the final URL.", false, false);
             }
 
             var text = await ReadSnippetAsync(response, timeout.Token);
             var message = $"HTTP {status}{(text.Length > 0 ? ": " + text : "")}";
-            return (message, status >= 500 || status == 429 || status == 408);
+            return (message, status >= 500 || status == 429 || status == 408, status is 400 or 413 or 422);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", true);
+            return ($"No response within {AlertDuration.Format(_options.Timeout)}.", true, false);
         }
         catch (HttpRequestException ex) when (OutboundConnection.Blocked(ex) is { } blocked)
         {
-            return (blocked.Message, false);
+            return (blocked.Message, false, false);
         }
         catch (HttpRequestException ex)
         {
-            return (ex.InnerException is SocketException socket ? $"{ex.Message} ({socket.SocketErrorCode})" : ex.Message, true);
+            return (ex.InnerException is SocketException socket ? $"{ex.Message} ({socket.SocketErrorCode})" : ex.Message, true, false);
         }
     }
 

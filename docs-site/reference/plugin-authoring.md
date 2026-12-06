@@ -104,7 +104,7 @@ One alert notification:
 - `timestamp`: Unix seconds of this attempt.
 - `message`: the [webhook payload](/features/dashboards-alerts#webhook-payload), exactly as the built-in webhook channel sends it as its body. To post the same bytes, write the value's raw JSON text, not a re-serialized copy.
 
-Answer once delivered. An error with `data.retry` `false` fails the notification at once; any other failure (an error, no answer within `Plugins:RequestTimeout`, exiting) is retried like a webhook's.
+Answer once delivered. An error with `data.retry` `false` fails the notification at once; any other failure (an error, no answer within `Plugins:RequestTimeout`, exiting) is retried like a webhook's. For a [grouped rule](/features/dashboards-alerts#grouped-rules), a failed notification counts against the channel, so the rest of that evaluation doesn't send it the other groups' notifications (they go on the next one), unless the error says this notification is too large (`data.tooLarge` `true`, not retried): that refuses only this payload, as an HTTP 413 does, and the other groups' are still sent.
 
 ### `events` (input → server)
 

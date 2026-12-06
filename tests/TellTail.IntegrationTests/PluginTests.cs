@@ -257,6 +257,30 @@ public sealed class PluginTests
         Assert.Equal(("test", "Pager channel"), (notify["kind"]!.GetValue<string>(), notify["channel"]!.GetValue<string>()));
         Assert.Equal("test", notify["message"]!["status"]!.GetValue<string>());
         Assert.Equal("Test from TellTail", notify["message"]!["rule"]!["title"]!.GetValue<string>());
+
+        // A grouped rule's notification names its group, as the webhook payload does.
+        var at = DateTimeOffset.UtcNow;
+        await IngestAsync(factory, new { timestamp = at.AddSeconds(-5), level = "Error", message = "boom", service = "api" });
+        var rule = await editor.PostAsJsonAsync("/api/alerts", new
+        {
+            title = "Errors",
+            query = "select count(*) where @Level = 'Error' group by @Service",
+            @operator = ">",
+            threshold = 0,
+            window = "1m",
+            interval = "10s",
+            suppressFor = "5m",
+            channelIds = new[] { channel.GetProperty("id").GetInt32() },
+        }, Ct);
+        Assert.Equal(HttpStatusCode.Created, rule.StatusCode);
+        var ruleId = (await rule.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        await EventsAsync(admin, "@Service = 'api'");
+        await factory.Services.GetRequiredService<AlertRunner>().EvaluateAsync(ruleId, at, Ct);
+        var firing = Records(record).Select(r => r["notify"]).Single(n => n?["kind"]?.GetValue<string>() == "firing")!;
+        var group = firing["message"]!["group"]!;
+        Assert.Equal(("@Service = api", "api"), (group["name"]!.GetValue<string>(), group["values"]!["@Service"]!.GetValue<string>()));
+        Assert.Equal(32, group["id"]!.GetValue<string>().Length);
+        Assert.Empty(group["shortened"]!.AsArray());
     }
 
     [Fact]
