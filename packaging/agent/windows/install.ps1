@@ -6,8 +6,9 @@ The service runs as the virtual account "NT SERVICE\TellTailAgent", in the Event
 agent.json in the data folder (kept on upgrade; -ServerUrl and -ApiKey fill in a new one), next to the buffer and
 checkpoints. The data folder is owned by Administrators and only SYSTEM, Administrators and the service can use it. It is
 locked down before anything else is changed (a new one is created that way); an existing one a non-administrator made or
-could replace, or holding files a non-administrator could have put there (or links), is refused. -GrantRead gives the
-service read access to log folders it can't read yet.
+could replace, or holding files a non-administrator could have put there (or links), is refused; so are data and install
+folders below a folder a non-administrator could rename, delete or change the access of (missing ones are created so only
+administrators can change them). -GrantRead gives the service read access to log folders it can't read yet.
 #>
 #Requires -RunAsAdministrator
 [CmdletBinding()]
@@ -70,6 +71,31 @@ function Get-OwnerSid([string]$Path) {
     try { (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { $null }
 }
 
+# An account's name for messages (its SID when it has none, e.g. a deleted account).
+function Format-Sid([string]$Sid) {
+    if (-not $Sid) { return 'an unknown account' }
+    try { (New-Object System.Security.Principal.SecurityIdentifier $Sid).Translate([System.Security.Principal.NTAccount]).Value } catch { $Sid }
+}
+
+# The folders above a path: its parent up to the volume root, nearest first.
+function Get-Ancestors([string]$Path) {
+    $folder = [System.IO.Path]::GetDirectoryName($Path)
+    while ($folder) {
+        $folder
+        $folder = [System.IO.Path]::GetDirectoryName($folder)
+    }
+}
+
+# Writes a folder's access rules (only those: not its owner), on the folder the path names.
+function Set-FolderAccess([string]$Path, [System.Security.AccessControl.DirectorySecurity]$Security) {
+    $folder = New-Object System.IO.DirectoryInfo $Path
+    if ($folder.GetType().GetMethod('SetAccessControl')) {
+        $folder.SetAccessControl($Security) # Windows PowerShell
+    } else {
+        [System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $Security) # PowerShell 7
+    }
+}
+
 # Everything in a folder, not following links (junctions, symbolic links) into their targets.
 function Get-Tree([string]$Path) {
     foreach ($item in Get-ChildItem -LiteralPath $Path -Force) {
@@ -94,12 +120,17 @@ function Lock-DataFolder([string]$Path) {
     Assert-NotLink $Path $linked
     Invoke-Native icacls.exe @($Path, '/setowner', "*$administrators", '/L', '/Q')
     Invoke-Native icacls.exe @($Path, '/inheritance:r', '/grant:r', "*${system}:(OI)(CI)F", "*${administrators}:(OI)(CI)F", '/L', '/Q')
+    # Locked: from here on only trusted accounts can replace it, so this check holds, and the path can be followed.
+    Assert-NotLink $Path "$linked. It was replaced by one while installing: check who can change $(Split-Path $Path)"
+    # Then the other accounts' entries go: by SID, which (unlike icacls /remove) works for deleted accounts too.
     $acl = Get-Acl -LiteralPath $Path
     $others = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
         ForEach-Object { $_.IdentityReference.Value } | Where-Object { $_ -notin $system, $administrators, $serviceSid } | Sort-Object -Unique)
-    foreach ($sid in $others) { Invoke-Native icacls.exe @($Path, '/remove', "*$sid", '/L', '/Q') }
-    # Locked: from here on only trusted accounts can replace it, so this check holds.
-    Assert-NotLink $Path "$linked. It was replaced by one while installing: check who can change $(Split-Path $Path)"
+    if ($others) {
+        foreach ($sid in $others) { $acl.PurgeAccessRules((New-Object System.Security.Principal.SecurityIdentifier $sid)) }
+        Set-FolderAccess $Path $acl
+    }
+    if (-not (Test-Locked $Path)) { throw "Locking the data folder ($Path) failed: check its access (icacls `"$Path`")" }
 }
 
 # The service's modify access to the (locked) data folder, once the service and its account exist.
@@ -108,12 +139,13 @@ function Grant-ServiceAccess([string]$Path) {
     Invoke-Native icacls.exe @($Path, '/grant:r', "${account}:(OI)(CI)M", '/L', '/Q')
 }
 
-# Creates the data folder with that access from the start (and its owner), so nobody else can change it in between.
-function New-LockedFolder([string]$Path) {
+# Creates the data folder with that access from the start (and its owner), so nobody else can change it in between; or,
+# with -ServiceRights ReadAndExecute, a folder above it (or above the install folder) that only administrators can change.
+function New-LockedFolder([string]$Path, [string]$ServiceRights = 'Modify') {
     $security = New-Object System.Security.AccessControl.DirectorySecurity
     $security.SetOwner((New-Object System.Security.Principal.SecurityIdentifier $administrators))
     $security.SetAccessRuleProtection($true, $false)
-    foreach ($grant in @(@($system, 'FullControl'), @($administrators, 'FullControl'), @($serviceSid, 'Modify'))) {
+    foreach ($grant in @(@($system, 'FullControl'), @($administrators, 'FullControl'), @($serviceSid, $ServiceRights))) {
         $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
             (New-Object System.Security.Principal.SecurityIdentifier $grant[0]), [System.Security.AccessControl.FileSystemRights]$grant[1],
             'ContainerInherit, ObjectInherit', 'None', 'Allow')))
@@ -125,7 +157,32 @@ function New-LockedFolder([string]$Path) {
     }
     # Creating one that exists (made by someone else just now) keeps it as it is.
     if ((Test-Link (Get-Item -LiteralPath $Path -Force)) -or -not (Test-Locked $Path)) {
-        throw "The data folder ($Path) was created by another account while installing; check it, delete it, and run this again"
+        throw "$Path was created by another account while installing; check it, delete it, and run this again"
+    }
+}
+
+# A folder can be swapped (with what it holds) by whoever can rename or delete any folder above it, or change who may:
+# so each one must be owned by a trusted account, and give no other account the right to delete it, change its access or
+# owner, or delete what it holds. Checked from the volume root down; missing ones are created locked as they are reached
+# (their parent, checked just before, keeps them so). Links are refused: their own access says nothing about the target's.
+function Assert-SafeAncestors([string]$Path, [string]$Option) {
+    $ancestors = @(Get-Ancestors $Path)
+    [array]::Reverse($ancestors)
+    foreach ($folder in $ancestors) {
+        if (-not (Test-Path -LiteralPath $folder)) {
+            New-LockedFolder $folder 'ReadAndExecute'
+            continue
+        }
+        if (Test-Link (Get-Item -LiteralPath $folder -Force)) {
+            throw "$folder (above $Path) is a link (junction or symbolic link); choose a path without links with $Option"
+        }
+        $owner = Get-OwnerSid $folder
+        $access = @(Get-UntrustedAccess $folder ($replaceRights -bor $deleteChildRights))
+        if ($owner -notin $trusted -or $access) {
+            throw ("$folder (above $Path) is owned by $(Format-Sid $owner), or lets other accounts delete, rename or change " +
+                "the access of it or what it holds ($(($access | ForEach-Object { Format-Sid $_.IdentityReference.Value } | Sort-Object -Unique) -join ', ')), " +
+                "so they could replace $Path with their own; choose another $Option, or make it changeable only by administrators")
+        }
     }
 }
 
@@ -161,15 +218,9 @@ try { $trusted += @(Get-LocalGroupMember -SID $administrators | ForEach-Object {
 # (and filled) by someone else, or be replaced by a link while this runs; the steps below would then change the link's
 # target. So: a new one is created locked; an existing one is used only if an earlier install locked it, or a trusted
 # account owns it and no one else may replace it, and it is locked at once (refusing it if it became a link meanwhile).
-# Its contents are checked once the service has stopped.
-$parent = Split-Path $DataDir
-if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent | Out-Null }
-$parentOwner = Get-OwnerSid $parent
-$parentAccess = @(Get-UntrustedAccess $parent $deleteChildRights)
-if ($parentOwner -notin $trusted -or $parentAccess) {
-    throw ("$parent (the data folder's parent) is owned by $parentOwner, or lets other accounts delete what it holds " +
-        "($(($parentAccess | ForEach-Object { $_.IdentityReference.Value }) -join ', ')), so they could replace the data folder; choose another -DataDir")
-}
+# The folders above it must not let anyone else replace it either (agent.json is read through them). Its contents are
+# checked once the service has stopped.
+Assert-SafeAncestors $DataDir '-DataDir'
 $wasLocked = $false
 if (Test-Path -LiteralPath $DataDir) {
     Assert-NotLink $DataDir "The data folder ($DataDir) is a link (junction or symbolic link); choose a real folder with -DataDir"
@@ -178,8 +229,8 @@ if (Test-Path -LiteralPath $DataDir) {
         $owner = Get-OwnerSid $DataDir
         $access = @(Get-UntrustedAccess $DataDir $replaceRights)
         if ($owner -notin $trusted -or $access) {
-            throw ("The data folder ($DataDir) exists and was made by $owner, or lets other accounts replace it " +
-                "($(($access | ForEach-Object { $_.IdentityReference.Value }) -join ', ')): a non-administrator may have made it or " +
+            throw ("The data folder ($DataDir) exists and was made by $(Format-Sid $owner), or lets other accounts replace it " +
+                "($(($access | ForEach-Object { Format-Sid $_.IdentityReference.Value } | Sort-Object -Unique) -join ', ')): a non-administrator may have made it or " +
                 "may replace it with a link. Check what it holds, delete it (or choose another -DataDir), and run this again")
         }
     }
@@ -187,6 +238,8 @@ if (Test-Path -LiteralPath $DataDir) {
     New-LockedFolder $DataDir
 }
 Lock-DataFolder $DataDir
+# The service's program, likewise: nobody else may swap the install folder.
+Assert-SafeAncestors $InstallDir '-InstallDir'
 
 # Stop first so files are not replaced under a running process.
 if ($service) {

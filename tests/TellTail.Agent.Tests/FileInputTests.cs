@@ -397,6 +397,18 @@ public sealed class FileInputTests : IDisposable
     }
 
     [Fact]
+    public void Globs_sharing_a_folder_watch_its_subfolders_when_any_of_them_lists_them()
+    {
+        var shallow = Glob.Parse(Path.Combine(Logs, "*.log"))!;
+        var deep = Glob.Parse(Path.Combine(Logs, "**", "*.log"))!;
+        var other = Glob.Parse(Path.Combine(_folder["other"], "*.txt"))!;
+
+        var roots = FileInput.WatchRoots([shallow, deep, other]).ToList();
+
+        Assert.Equal([(shallow.Root, true), (other.Root, false)], roots);
+    }
+
+    [Fact]
     public async Task Stack_traces_join_the_line_before_and_wait_for_more_until_the_timeout()
     {
         var input = Start();

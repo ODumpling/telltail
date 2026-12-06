@@ -582,20 +582,24 @@ internal sealed partial class FileInput : IDisposable
         return Convert.ToHexStringLower(SHA256.HashData(buffer).AsSpan(0, 16));
     }
 
+    /// <summary>One watcher per folder the globs list from, watching its subfolders when any glob listing from it goes below it.</summary>
+    internal static IEnumerable<(string Root, bool Subfolders)> WatchRoots(IEnumerable<Glob> globs) =>
+        globs.GroupBy(g => g.Root, StringComparer.Ordinal).Select(g => (g.Key, g.Any(glob => glob.Depth > 0)));
+
     private void StartWatchers()
     {
-        foreach (var glob in _globs.DistinctBy(g => g.Root))
+        foreach (var (root, subfolders) in WatchRoots(_globs))
         {
-            if (!Directory.Exists(glob.Root))
+            if (!Directory.Exists(root))
             {
                 continue;
             }
 
             try
             {
-                var watcher = new FileSystemWatcher(glob.Root)
+                var watcher = new FileSystemWatcher(root)
                 {
-                    IncludeSubdirectories = glob.Depth > 0,
+                    IncludeSubdirectories = subfolders,
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
                 };
                 watcher.Changed += (_, e) => Changed(e.FullPath);
