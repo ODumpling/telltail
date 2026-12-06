@@ -255,7 +255,9 @@ public sealed partial class TemplateService(
     /// Whether the path of <paramref name="url"/>, as written (not as <see cref="Uri"/> normalises it, which drops
     /// <c>..</c> and what it undoes) and percent-decoded, holds a piece that looks like a key (<see cref="LooksLikeKey"/>):
     /// the path is cut at every character other than letters, digits, <c>-</c> and <c>_</c>, so a key between dots (a
-    /// JWT), after a <c>:</c>, <c>~</c>, <c>+</c> or <c>;key=</c> counts as one.
+    /// JWT), after a <c>:</c>, <c>~</c>, <c>+</c> or <c>;key=</c> counts as one. Each <c>/</c>-separated segment is
+    /// also checked whole, as written and percent-decoded (<see cref="SegmentLooksLikeKey"/>), so cutting doesn't hide a
+    /// standard base64 key (with <c>+</c> and <c>=</c>) or one with percent escapes in it.
     /// </summary>
     public static bool PathHoldsKey(string url)
     {
@@ -267,18 +269,29 @@ public sealed partial class TemplateService(
             path = path[..end];
         }
 
-        return NotKeyChars().Split(Uri.UnescapeDataString(path)).Any(LooksLikeKey);
+        // UnescapeDataString leaves a malformed escape as written, never throws.
+        return NotKeyChars().Split(Uri.UnescapeDataString(path)).Any(LooksLikeKey)
+            || path.Split('/', '\\').Any(s => SegmentLooksLikeKey(s) || SegmentLooksLikeKey(Uri.UnescapeDataString(s)));
     }
 
     /// <summary>
     /// Whether a piece of a URL path looks like a key, a hash or a UUID: 20 or more letters, digits, <c>-</c> and
-    /// <c>_</c> (base64url or hex, with up to two <c>=</c> of padding) mixing letters and digits. Words joined by
-    /// hyphens, without digits, or a long number (an id), aren't keys.
+    /// <c>_</c> (base64url or hex) mixing letters and digits. Words joined by hyphens, without digits, or a long number
+    /// (an id), aren't keys.
     /// </summary>
     public static bool LooksLikeKey(string segment) => KeyLike().IsMatch(segment);
 
-    [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9_-]{20,}={0,2}$")]
+    /// <summary>
+    /// As <see cref="LooksLikeKey"/> for a whole path segment, which may also hold <c>+</c>, <c>=</c> (standard base64)
+    /// and <c>%</c> (percent escapes).
+    /// </summary>
+    public static bool SegmentLooksLikeKey(string segment) => SegmentKeyLike().IsMatch(segment);
+
+    [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9_-]{20,}$")]
     private static partial Regex KeyLike();
+
+    [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9+_=%-]{20,}$")]
+    private static partial Regex SegmentKeyLike();
 
     [GeneratedRegex("[^A-Za-z0-9_-]+")]
     private static partial Regex NotKeyChars();
@@ -685,6 +698,21 @@ public sealed partial class TemplateService(
                                 : before?.Token is not null
                                     ? "Needs its token again (it now sends somewhere else): enter it under Alerts → Channels; until then it doesn't deliver."
                                     : "Needs its token (never in templates): enter it under Alerts → Channels; until then it doesn't deliver.");
+                        }
+
+                        // No URL means the service's public address: the template's own address was left out as a
+                        // secret, so once a token is entered alerts would go there instead (not persisted as a flag: the
+                        // Editor entering the token sees the URL field next to it).
+                        if (saved.Url is null && template.Secrets?.Contains(TemplateFormat.SecretUrl) == true
+                            && saved.Kind is ChannelKind.PagerDuty or ChannelKind.Opsgenie or ChannelKind.GitHub)
+                        {
+                            var serviceName = saved.Kind switch
+                            {
+                                ChannelKind.PagerDuty => "PagerDuty",
+                                ChannelKind.Opsgenie => "Opsgenie",
+                                _ => "GitHub",
+                            };
+                            warnings.Add($"Needs its URL: the template's address was a secret; enter it with the token under Alerts → Channels, or the channel sends to {serviceName}'s default address ({NotificationChannelService.ApiUrl(saved.Kind, null)}).");
                         }
 
                         if (saved.Kind == ChannelKind.Webhook && string.IsNullOrEmpty(saved.Secret)

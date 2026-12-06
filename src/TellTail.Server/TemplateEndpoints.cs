@@ -18,7 +18,9 @@ public static class TemplateEndpoints
         // The first hosted service to start: the background jobs (alert evaluation, HTTP checks, forwarding) start with
         // the templates applied, and a strict apply that fails stops the server before any of them has started (a host
         // that fails to start doesn't stop the ones it already started: they could still be using the data folder while
-        // the server is torn down).
+        // the server is torn down). It also starts before the telemetry services (OpenTelemetry's tracer and meter
+        // providers are hosted services too), so the startup apply's own traces and metrics aren't recorded; its log
+        // lines are.
         builder.Services.Insert(0, ServiceDescriptor.Singleton<IHostedService, TemplateStartup>());
         return builder;
     }

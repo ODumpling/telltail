@@ -69,14 +69,14 @@ public sealed partial class NotificationChannelService(
         db.NotificationChannels.AsNoTracking().Include(c => c.Rules).SingleOrDefaultAsync(c => c.Id == id, cancellationToken);
 
     /// <summary>
-    /// The secret a channel still needs before it can deliver (<c>url</c>: webhook, Slack, Teams; <c>token</c>: the
-    /// paging and issue kinds), or null. Only a template import saves a channel without it (see
-    /// <see cref="CreateAsync(NotificationChannelInput, bool, CancellationToken)"/>); deliveries to it fail until an Editor
-    /// enters it.
+    /// The secret a channel still needs before it can deliver (<c>url</c>: webhook, Slack, Teams, and Jira, whose site
+    /// address can hold a key; <c>token</c>: the paging and issue kinds), or null. Only a template import saves a
+    /// channel without it (see <see cref="CreateAsync(NotificationChannelInput, bool, CancellationToken)"/>); deliveries
+    /// to it fail until an Editor enters it.
     /// </summary>
     public static string? MissingSecret(NotificationChannel channel) => channel.Kind switch
     {
-        ChannelKind.Webhook or ChannelKind.Slack or ChannelKind.Teams when string.IsNullOrEmpty(channel.Url) => "url",
+        ChannelKind.Webhook or ChannelKind.Slack or ChannelKind.Teams or ChannelKind.Jira when string.IsNullOrEmpty(channel.Url) => "url",
         var kind when UsesToken(kind) && string.IsNullOrEmpty(channel.Token) => "token",
         _ => null,
     };
@@ -86,7 +86,7 @@ public sealed partial class NotificationChannelService(
 
     /// <summary>
     /// <paramref name="secretsOptional"/> (template imports, which never carry secrets): a missing URL (webhook, Slack,
-    /// Teams) or token (paging and issue kinds) is saved as missing instead of refused (<see cref="MissingSecret"/>).
+    /// Teams, Jira) or token (paging and issue kinds) is saved as missing instead of refused (<see cref="MissingSecret"/>).
     /// </summary>
     public async Task<(NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> CreateAsync(
         NotificationChannelInput input, bool secretsOptional, CancellationToken cancellationToken = default)
@@ -310,9 +310,10 @@ public sealed partial class NotificationChannelService(
 
         if (kind is { } api && UsesToken(api))
         {
-            // Optional except for Jira (the site): empty means the service's own address.
+            // Optional except for Jira (the site): empty means the service's own address. A template import may leave
+            // Jira's out (its address can hold a key): the channel is saved needing it (MissingSecret).
             url = input.Url?.Trim() is { Length: > 0 } entered ? entered.TrimEnd('/') : null;
-            if (url is null && api == ChannelKind.Jira)
+            if (url is null && api == ChannelKind.Jira && !secretsOptional)
             {
                 errors["url"] = ["Enter your Jira site's address, such as https://example.atlassian.net."];
             }

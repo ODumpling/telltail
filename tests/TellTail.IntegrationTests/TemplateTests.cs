@@ -417,8 +417,9 @@ public sealed class TemplateTests : IAsyncDisposable
     [InlineData("Ab9_cDeF-0123456789xyzQ", true)]
     [InlineData("3f2504e0-4f89-11d3-9a0c-0305e82c3301", true)]
     [InlineData("0123456789abcdef0123456789abcdef", true)]
-    [InlineData("dGhpcyBpcyBhIGtleSAxMjM0NQ==", true)]
-    [InlineData("alertmanager-webhook-receiver", false)]
+    [InlineData("dGhpcyBpcyBhIGtleSAxMjM0NQ", true)]
+    [InlineData("dGhpcyBpcyBhIGtleSAxMjM0NQ==", false)]
+    [InlineData("team-webhook-receiver", false)]
     [InlineData("12345678901234567890123", false)]
     [InlineData("v2", false)]
     [InlineData("Ab9cDeF0123", false)]
@@ -434,7 +435,7 @@ public sealed class TemplateTests : IAsyncDisposable
     [InlineData(ChannelKind.PagerDuty, "", false)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/enqueue", false)]
     [InlineData(ChannelKind.Jira, "https://jira.example.test/rest-api/v2/1234567890123456789012", false)]
-    [InlineData(ChannelKind.Jira, "https://jira.example.test/alertmanager-webhook-receiver", false)]
+    [InlineData(ChannelKind.Jira, "https://jira.example.test/team-webhook-receiver", false)]
     [InlineData(ChannelKind.Jira, "https://jira.example.test/team-2026-alerts-project-x", true)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/enqueue?key=x", true)]
     [InlineData(ChannelKind.Opsgenie, "https://genie.example/#x", true)]
@@ -446,8 +447,73 @@ public sealed class TemplateTests : IAsyncDisposable
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%41b9cDeF0123456789xyzQ", true)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/Ab9cDeF0123456789xyzQ/../enqueue", true)]
     [InlineData(ChannelKind.GitHub, "https://github.example.test/api/v3/3f2504e0-4f89-11d3-9a0c-0305e82c3301", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/Ab12Cd34Ef%2556Gh78Ij90", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/Ab12Cd34+Ef56Gh78Ij90Kl==", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/Ab12Cd34%2BEf56Gh78%2FIj90Kl%3D%3D", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/a+b=c%2Fd", false)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%", false)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%zz%E9%C3%28%%%25", false)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/%E9%C3%28Ab12Cd34Ef56Gh78Ij90%", true)]
     public void Which_channel_urls_are_secrets(ChannelKind kind, string url, bool secret) =>
         Assert.Equal(secret, TemplateService.UrlIsSecret(kind, url));
+
+    [Fact]
+    public async Task A_jira_channel_whose_site_is_a_secret_imports_into_a_fresh_server_needing_its_url_and_token()
+    {
+        var source = Server().CreateAuthenticatedClient();
+        const string site = "https://jira.example.test/team-2026-alerts-project-x";
+        await ChannelAsync(source, new { name = "Tickets", kind = "jira", url = site, project = "OPS", token = PagerToken });
+        var exported = await source.GetStringAsync("/api/templates/export?kinds=channels", Ct);
+        Assert.DoesNotContain("team-2026-alerts-project-x", exported, StringComparison.Ordinal);
+        var template = JsonNode.Parse(exported)!["channels"]!.AsArray().Single()!;
+        Assert.Equal(["url", "token"], Names(template["secrets"]));
+
+        var target = Server().CreateAuthenticatedClient();
+        var result = await ImportAsync(target, exported);
+        Assert.True(result.Applied);
+        Assert.Equal("create", Item(result, "channel", "Tickets").Action);
+        Assert.Contains("Needs its URL", Assert.Single(Item(result, "channel", "Tickets").Warnings), StringComparison.Ordinal);
+
+        var channel = (await target.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!.Single();
+        Assert.Null(channel.Url);
+        Assert.Equal("url", channel.NeedsSecret);
+        Assert.False(channel.HasToken);
+        Assert.Equal("OPS", channel.Project);
+
+        var test = await (await target.PostAsync($"/api/alerts/channels/{channel.Id}/test", null, Ct))
+            .Content.ReadFromJsonAsync<AlertChannelEndpoints.ChannelTestDto>(Ct);
+        Assert.False(test!.Delivered);
+        Assert.Contains("has no URL yet", test.Error, StringComparison.Ordinal);
+
+        // Applied again, still nothing to change; saving it in the UI asks for the site, as for any Jira channel.
+        Assert.Equal(new TemplateSummary(0, 0, 1, 0, 0), (await ImportAsync(target, exported)).Summary);
+        var edit = await target.PutAsJsonAsync($"/api/alerts/channels/{channel.Id}", new { name = "Tickets", kind = "jira", project = "OPS", token = PagerToken }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, edit.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_token_kind_created_without_its_secret_url_warns_it_would_send_to_the_default_address()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        var result = await ImportAsync(client, """
+            {"kind":"Bundle","version":1,"channels":[
+              {"name":"Issues","kind":"github","project":"acme/app","secrets":["url","token"]},
+              {"name":"Pager","kind":"pagerduty","secrets":["url","token"]},
+              {"name":"Plain pager","kind":"pagerduty","secrets":["token"]}
+            ]}
+            """);
+        Assert.True(result.Applied);
+        Assert.Collection(
+            Item(result, "channel", "Issues").Warnings,
+            w => Assert.Contains("Needs its token", w, StringComparison.Ordinal),
+            w => Assert.Contains("the template's address was a secret", w, StringComparison.Ordinal));
+        Assert.Contains("GitHub's default address", Item(result, "channel", "Issues").Warnings[1], StringComparison.Ordinal);
+        Assert.Contains("PagerDuty's default address", Item(result, "channel", "Pager").Warnings[1], StringComparison.Ordinal);
+        Assert.Contains("Needs its token", Assert.Single(Item(result, "channel", "Plain pager").Warnings), StringComparison.Ordinal);
+
+        var channels = (await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!;
+        Assert.All(channels, c => Assert.Equal("token", c.NeedsSecret));
+    }
 
     [Fact]
     public async Task A_template_cant_set_a_secret_url_on_create_or_update()
