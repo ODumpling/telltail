@@ -46,7 +46,7 @@ public static class HttpCheckServices
 /// <see cref="HttpCheckOptions.RefreshInterval"/> and at once after a change on this node (<see cref="Invalidate"/>).
 /// A new or changed check first runs within its interval or 5 seconds, whichever is shorter (spread, so a new leader
 /// doesn't start every check at once), then every interval. A run still going when the check is next due skips that
-/// turn; at most <see cref="HttpCheckOptions.MaxConcurrency"/> run at once. Losing leadership cancels the runs and waits
+/// turn, but a changed check whose previous version is still running runs as soon as that run ends; at most <see cref="HttpCheckOptions.MaxConcurrency"/> run at once. Losing leadership cancels the runs and waits
 /// for them; the next leader starts its own schedule (a missed run is not made up). Off when
 /// <see cref="HttpCheckOptions.Enabled"/> is false.
 /// </summary>
@@ -96,8 +96,16 @@ public sealed partial class HttpCheckScheduler(
                 }
 
                 running.RemoveAll(t => t.IsCompleted);
+                var previousRuns = new List<Task>();
                 foreach (var entry in schedule.Values.Where(e => e.Next <= now))
                 {
+                    if (entry.Running is { IsCompleted: false } previous && entry.RunningVersion != entry.Check.Version)
+                    {
+                        // Changed while its previous version was running: run once that run ends, not an interval later.
+                        previousRuns.Add(previous);
+                        continue;
+                    }
+
                     var interval = TimeSpan.FromSeconds(entry.Check.IntervalSeconds);
                     entry.Next += interval;
                     if (entry.Next <= now)
@@ -112,15 +120,17 @@ public sealed partial class HttpCheckScheduler(
                     }
 
                     entry.Running = RunAsync(entry.Check, slots, cancellationToken);
+                    entry.RunningVersion = entry.Check.Version;
                     running.Add(entry.Running);
                 }
 
-                var wake = schedule.Count == 0 ? nextRefresh : Min(nextRefresh, schedule.Values.Min(e => e.Next));
+                // Entries still due wait for their previous version's run, which wakes the loop when it ends.
+                var wake = schedule.Values.Where(e => e.Next > now).Select(e => e.Next).Append(nextRefresh).Min();
                 var delay = wake - time.GetUtcNow();
                 if (delay > TimeSpan.Zero)
                 {
                     using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    await Task.WhenAny(Task.Delay(delay, time, wait.Token), Volatile.Read(ref _changed).Task);
+                    await Task.WhenAny([Task.Delay(delay, time, wait.Token), Volatile.Read(ref _changed).Task, .. previousRuns]);
                     await wait.CancelAsync();
                 }
 
@@ -168,7 +178,8 @@ public sealed partial class HttpCheckScheduler(
             }
 
             var spread = TimeSpan.FromSeconds(Math.Min(check.IntervalSeconds, MaxFirstDelay.TotalSeconds) * Random.Shared.NextDouble());
-            schedule[check.Id] = new Scheduled(check, now + spread) { Running = entry?.Running };
+            // A run of an earlier version carries over (at most one run per check): this version waits for it to end.
+            schedule[check.Id] = new Scheduled(check, now + spread) { Running = entry?.Running, RunningVersion = entry?.RunningVersion };
         }
     }
 
@@ -200,8 +211,6 @@ public sealed partial class HttpCheckScheduler(
         }
     }
 
-    private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
-
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class Scheduled(HttpCheck check, DateTimeOffset next)
@@ -210,7 +219,11 @@ public sealed partial class HttpCheckScheduler(
 
         public DateTimeOffset Next { get; set; } = next;
 
+        /// <summary>The check's latest run, perhaps of an earlier version of it.</summary>
         public Task? Running { get; set; }
+
+        /// <summary>The <see cref="HttpCheck.Version"/> <see cref="Running"/> runs.</summary>
+        public int? RunningVersion { get; set; }
     }
 
     [LoggerMessage(LogLevel.Information, "HTTP check scheduler started on this node (leader)")]

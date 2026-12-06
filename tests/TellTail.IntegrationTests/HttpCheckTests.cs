@@ -457,6 +457,28 @@ public sealed class HttpCheckTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_check_changed_while_it_runs_runs_again_once_that_run_ends()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["HttpChecks:AllowLoopback"] = "true", ["HttpChecks:RefreshInterval"] = "1.00:00:00" },
+            UseFastClock);
+        var admin = server.CreateAuthenticatedClient();
+        var check = await CreateAsync(admin, new { name = "daily", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 });
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 1), TimeSpan.FromSeconds(10));
+
+        // The change comes due (within 5 s on the 10x clock) while the previous version's run holds: it waits for that run.
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", new { name = "daily", url = _target.Url + "/echo", intervalSeconds = 86_400, version = 1 }, Ct))
+            .EnsureSuccessStatusCode();
+        await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+        Assert.DoesNotContain(_target.Requests, r => r.Path == "/echo");
+
+        // Not a whole interval later: as soon as it ends.
+        _target.Gate.TrySetResult();
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Any(r => r.Path == "/echo")), TimeSpan.FromSeconds(10));
+        Assert.Single(_target.Requests, r => r.Path == "/hold");
+    }
+
+    [Fact]
     public async Task Addresses_the_guard_blocks_fail_the_run_with_the_reason()
     {
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["HttpChecks:Enabled"] = "false" });

@@ -113,7 +113,7 @@ They learn the status, the timing and whether the body contains the text they ex
 
 ## Clusters
 
-In [scaled mode](/operations/scaling) only the leader runs checks on their schedule, so each run happens once. Checks are read again every `HttpChecks:RefreshInterval` (10 seconds; at most 1 day) and at once after a change on the leader. A new or changed check first runs within 5 seconds (or its interval, if shorter), then every interval; when the leader changes, the new one starts its own schedule the same way, and a run the old leader didn't finish isn't made up. **Run now** runs on the node that answers the request. At most `HttpChecks:MaxConcurrency` (16) checks run at once; a check whose last run is still going when it is due again skips that turn. `HttpChecks:Enabled=false` stops the schedule (checks can still be run by hand).
+In [scaled mode](/operations/scaling) only the leader runs checks on their schedule, so each run happens once. Checks are read again every `HttpChecks:RefreshInterval` (10 seconds; at most 1 day) and at once after a change on the leader. A new or changed check first runs within 5 seconds (or its interval, if shorter), then every interval; when the leader changes, the new one starts its own schedule the same way, and a run the old leader didn't finish isn't made up. **Run now** runs on the node that answers the request. At most `HttpChecks:MaxConcurrency` (16) checks run at once; a check whose last run is still going when it is due again skips that turn, but a check changed while it runs runs again as soon as that run ends. `HttpChecks:Enabled=false` stops the schedule (checks can still be run by hand).
 
 ## API
 
