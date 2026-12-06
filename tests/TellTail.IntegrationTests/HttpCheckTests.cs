@@ -469,7 +469,7 @@ public sealed class HttpCheckTests : IAsyncLifetime
         // The change comes due (within 5 s on the 10x clock) while the previous version's run holds: it waits for that run.
         (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", new { name = "daily", url = _target.Url + "/echo", intervalSeconds = 86_400, version = 1 }, Ct))
             .EnsureSuccessStatusCode();
-        await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+        await Task.Delay(TimeSpan.FromSeconds(2), Ct);
         Assert.DoesNotContain(_target.Requests, r => r.Path == "/echo");
 
         // Not a whole interval later: as soon as it ends.
@@ -478,6 +478,58 @@ public sealed class HttpCheckTests : IAsyncLifetime
         Assert.Single(_target.Requests, r => r.Path == "/hold");
     }
 
+
+    [Fact]
+    public async Task A_run_waiting_for_a_slot_when_its_check_changes_is_dropped()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["HttpChecks:AllowLoopback"] = "true",
+                ["HttpChecks:RefreshInterval"] = "1.00:00:00",
+                ["HttpChecks:MaxConcurrency"] = "1",
+            },
+            UseFastClock);
+        var admin = server.CreateAuthenticatedClient();
+        await CreateAsync(admin, new { name = "holder", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 });
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 1), TimeSpan.FromSeconds(10));
+
+        // Due within 5 s on the 10x clock: by 2 s real its run waits for the only slot.
+        var check = await CreateAsync(admin, new { name = "queued", url = _target.Url + "/ok", intervalSeconds = 86_400 });
+        await Task.Delay(TimeSpan.FromSeconds(2), Ct);
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", new { name = "queued", url = _target.Url + "/echo", intervalSeconds = 86_400, version = 1 }, Ct))
+            .EnsureSuccessStatusCode();
+        await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+
+        // The old version's run gets the slot first, and is dropped: the old URL is never requested.
+        _target.Gate.TrySetResult();
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Any(r => r.Path == "/echo")), TimeSpan.FromSeconds(10));
+        Assert.DoesNotContain(_target.Requests, r => r.Path == "/ok");
+    }
+
+    [Fact]
+    public async Task A_check_disabled_and_enabled_again_while_it_runs_waits_for_that_run()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["HttpChecks:AllowLoopback"] = "true", ["HttpChecks:RefreshInterval"] = "1.00:00:00" },
+            UseFastClock);
+        var admin = server.CreateAuthenticatedClient();
+        var check = await CreateAsync(admin, new { name = "daily", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 });
+        await WaitUntilAsync(() => Task.FromResult(_target.Holding == 1), TimeSpan.FromSeconds(10));
+
+        var update = new { name = "daily", url = _target.Url + "/hold", intervalSeconds = 86_400, timeoutSeconds = 60 };
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", Merge(update, new { enabled = false, version = 1 }), Ct)).EnsureSuccessStatusCode();
+        await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+        (await admin.PutAsJsonAsync($"/api/http-checks/{check.Id}", Merge(update, new { enabled = true, version = 2 }), Ct)).EnsureSuccessStatusCode();
+
+        // Due again within 5 s on the 10x clock, but the run from before it was disabled still holds.
+        await Task.Delay(TimeSpan.FromSeconds(2), Ct);
+        Assert.Single(_target.Requests, r => r.Path == "/hold");
+
+        _target.Gate.TrySetResult();
+        await WaitUntilAsync(() => Task.FromResult(_target.Requests.Count(r => r.Path == "/hold") == 2), TimeSpan.FromSeconds(10));
+        Assert.Equal(1, _target.MaxHolding);
+    }
     [Fact]
     public async Task Addresses_the_guard_blocks_fail_the_run_with_the_reason()
     {
