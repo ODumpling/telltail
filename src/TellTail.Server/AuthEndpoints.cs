@@ -36,17 +36,19 @@ public static class AuthEndpoints
         UserManager<TellTailUser> users,
         IOptions<AuthOptions> options,
         IOptions<OidcOptions> oidc,
+        IOptions<LdapOptions> ldap,
         CancellationToken cancellationToken)
     {
         if (!options.Value.Enabled)
         {
-            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null));
+            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null, Ldap: null));
         }
 
         var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name, http.User.GetRole()) : null;
         var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
         var provider = oidc.Value.Enabled ? new OidcProvider(oidc.Value.DisplayName) : null;
-        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider));
+        var directory = ldap.Value.Enabled ? new LdapProvider(ldap.Value.DisplayName) : null;
+        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider, directory));
     }
 
     /// <summary>Starts OIDC sign-in; the provider redirects back to the callback, which signs in and goes to <paramref name="redirect"/>.</summary>
@@ -87,10 +89,20 @@ public static class AuthEndpoints
         return TypedResults.Ok(new UserDto(user.UserName!, Role.Admin));
     }
 
+    /// <summary>
+    /// Password sign-in: with the directory (<see cref="LdapAuthentication"/>) when LDAP is on and the user name is a
+    /// directory user's, else with the TellTail password.
+    /// </summary>
     private static async Task<IResult> Login(
-        Credentials request, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit, CancellationToken cancellationToken)
+        Credentials request, HttpContext http, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit, CancellationToken cancellationToken)
     {
         var userName = request.UserName?.Trim() ?? "";
+        if (http.RequestServices.GetService<LdapAuthentication.LdapSignIn>() is { } ldap
+            && await ldap.TrySignInAsync(userName, request.Password ?? "", cancellationToken) is { } directoryResult)
+        {
+            return directoryResult;
+        }
+
         var user = userName.Length == 0 ? null : await signIn.UserManager.FindByNameAsync(userName);
         var result = user is null || string.IsNullOrEmpty(request.Password)
             ? Microsoft.AspNetCore.Identity.SignInResult.Failed
@@ -142,8 +154,11 @@ public static class AuthEndpoints
     /// <summary>The signed-in user; <see cref="Role"/> is one of <see cref="Data.Users.Role.All"/>.</summary>
     public sealed record UserDto(string UserName, string? Role);
 
-    /// <summary><see cref="Oidc"/> is set when OIDC sign-in is configured.</summary>
-    public sealed record AuthState(bool Enabled, bool SetupRequired, UserDto? User, OidcProvider? Oidc);
+    /// <summary><see cref="Oidc"/> is set when OIDC sign-in is configured, <see cref="Ldap"/> when LDAP sign-in is.</summary>
+    public sealed record AuthState(bool Enabled, bool SetupRequired, UserDto? User, OidcProvider? Oidc, LdapProvider? Ldap);
 
     public sealed record OidcProvider(string DisplayName);
+
+    /// <summary>Directory accounts sign in with the same user name and password form.</summary>
+    public sealed record LdapProvider(string DisplayName);
 }

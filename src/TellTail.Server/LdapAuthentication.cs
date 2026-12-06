@@ -1,0 +1,469 @@
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using TellTail.Data;
+using TellTail.Data.Audit;
+using TellTail.Data.Users;
+
+namespace TellTail.Server;
+
+/// <summary>LDAP sign-in settings, the <c>Auth:Ldap</c> configuration section. Turned on by setting <see cref="Url"/>.</summary>
+public sealed class LdapOptions
+{
+    public const string SectionName = "Auth:Ldap";
+
+    /// <summary>
+    /// The directory server: <c>ldaps://host[:636]</c>, or <c>ldap://host[:389]</c> with <see cref="StartTls"/> (or, only
+    /// with <see cref="AllowUnencrypted"/>, without).
+    /// </summary>
+    public string? Url { get; set; }
+
+    /// <summary>Upgrade an <c>ldap://</c> connection with StartTLS before binding.</summary>
+    public bool StartTls { get; set; }
+
+    /// <summary>Allow <c>ldap://</c> without StartTLS, which sends every password in clear text. For testing only.</summary>
+    public bool AllowUnencrypted { get; set; }
+
+    /// <summary>DN of the service account that searches for users. Unset: search anonymously.</summary>
+    public string? BindDn { get; set; }
+
+    /// <summary>The service account's password; prefer <see cref="BindPasswordFile"/> or an environment variable.</summary>
+    public string? BindPassword { get; set; }
+
+    /// <summary>File holding the service account's password (relative to the content root), read at each sign-in.</summary>
+    public string? BindPasswordFile { get; set; }
+
+    /// <summary>Where users are searched for (the whole subtree).</summary>
+    public string? SearchBase { get; set; }
+
+    /// <summary>Finds the user's entry; <c>{0}</c> is the user name as typed, escaped.</summary>
+    public string UserFilter { get; set; } = "(uid={0})";
+
+    /// <summary>Attribute holding the user name a new TellTail user gets.</summary>
+    public string UserNameAttribute { get; set; } = "uid";
+
+    public string EmailAttribute { get; set; } = "mail";
+
+    /// <summary>Attribute on the user's entry listing their groups' DNs, used unless <see cref="GroupSearchBase"/> is set.</summary>
+    public string MemberOfAttribute { get; set; } = "memberOf";
+
+    /// <summary>Set: find the user's groups by searching here with <see cref="GroupFilter"/> instead of reading <see cref="MemberOfAttribute"/>.</summary>
+    public string? GroupSearchBase { get; set; }
+
+    /// <summary>Finds the user's groups; <c>{0}</c> is the user's DN and <c>{1}</c> their user name, both escaped.</summary>
+    public string GroupFilter { get; set; } = "(member={0})";
+
+    /// <summary>Longest each directory operation (connect, bind, search) may take.</summary>
+    public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>Shown on the login page: "Use your TellTail or ... account".</summary>
+    public string DisplayName { get; set; } = "directory";
+
+    /// <summary>Create unknown users on their first sign-in. Off: only users already linked (or linkable) sign in.</summary>
+    public bool AutoProvision { get; set; }
+
+    /// <summary>
+    /// Link a local user (one without single sign-on or LDAP) whose user name equals the directory user name the first
+    /// time that account signs in; the TellTail password is removed. Off: such a user keeps signing in with their password.
+    /// </summary>
+    public bool LinkLocalUsers { get; set; }
+
+    /// <summary>
+    /// Role for new users, and for users whose groups match none of <see cref="Roles"/>; <c>none</c> refuses them
+    /// (needs <see cref="Roles"/>).
+    /// </summary>
+    public string? DefaultRole { get; set; } = Role.Viewer;
+
+    /// <summary>
+    /// Role → groups granting it (DNs, or group names: the value of a group's first RDN). When set, the directory owns the
+    /// role of users who sign in with it: every sign-in applies the highest matching role, or <see cref="DefaultRole"/>
+    /// (except demoting the last enabled Admin).
+    /// </summary>
+    public Dictionary<string, string[]> Roles { get; set; } = [];
+
+    public bool Enabled => !string.IsNullOrWhiteSpace(Url);
+
+    /// <summary><see cref="Url"/>, parsed and checked at startup.</summary>
+    internal Uri Server { get; set; } = null!;
+
+    /// <summary><see cref="BindPasswordFile"/> resolved against the content root.</summary>
+    internal string? BindPasswordPath { get; set; }
+
+    internal static bool IsLdaps(Uri server) => server.Scheme == "ldaps";
+
+    internal static int PortOf(Uri server) => server.IsDefaultPort || server.Port <= 0 ? (IsLdaps(server) ? 636 : 389) : server.Port;
+
+    /// <summary>The service account's password, from the file (re-read each time, so it can be rotated) or the setting.</summary>
+    internal string ReadBindPassword() =>
+        BindPasswordPath is { } path ? File.ReadAllText(path).TrimEnd('\r', '\n') : BindPassword ?? "";
+}
+
+/// <summary>
+/// Sign-in with a directory account (bind and search): <c>POST /api/auth/login</c> asks the directory when the user name
+/// isn't a local user's, or belongs to a user linked to the directory, or (with <see cref="LdapOptions.LinkLocalUsers"/>)
+/// to a local user who can still be linked; otherwise the TellTail password is checked as usual. Each directory account
+/// maps onto an Identity user through an external login (provider <see cref="LoginProvider"/>), like OIDC, so roles,
+/// disabling, lockout and sessions work as for local users.
+/// </summary>
+public static class LdapAuthentication
+{
+    /// <summary>External login provider of users linked to the directory.</summary>
+    public const string LoginProvider = "ldap";
+
+    /// <summary>The sign-in's authentication method (the <c>amr</c> claim).</summary>
+    public const string Scheme = "ldap";
+
+    public static void AddLdap(this IHostApplicationBuilder builder)
+    {
+        var options = builder.Configuration.GetSection(LdapOptions.SectionName).Get<LdapOptions>() ?? new LdapOptions();
+        builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
+        if (!options.Enabled)
+        {
+            return;
+        }
+
+        Validate(options, builder.Environment.ContentRootPath);
+        ProbeClientLibrary(options);
+        builder.Services.TryAddSingleton<ILdapDirectory, LdapDirectory>();
+        builder.Services.AddScoped<LdapSignIn>();
+    }
+
+    /// <summary>Checks the settings, failing startup with what to fix; fills in <see cref="LdapOptions.Server"/> and the bind password path.</summary>
+    internal static void Validate(LdapOptions options, string contentRoot)
+    {
+        const string section = LdapOptions.SectionName;
+        if (!Uri.TryCreate(options.Url!.Trim(), UriKind.Absolute, out var server) || server.Scheme is not ("ldap" or "ldaps") || server.Host.Length == 0)
+        {
+            throw new InvalidOperationException($"{section}:Url must be ldaps://host[:port] or ldap://host[:port], not '{options.Url}'.");
+        }
+
+        options.Server = server;
+        if (LdapOptions.IsLdaps(server) && options.StartTls)
+        {
+            throw new InvalidOperationException($"{section}:StartTls is for ldap:// URLs; ldaps:// is already encrypted.");
+        }
+
+        if (!LdapOptions.IsLdaps(server) && !options.StartTls && !options.AllowUnencrypted)
+        {
+            throw new InvalidOperationException(
+                $"{section}:Url is ldap:// without StartTLS, which would send passwords in clear text. Use ldaps://, set {section}:StartTls=true, "
+                + $"or (for testing only) {section}:AllowUnencrypted=true.");
+        }
+
+        if (string.IsNullOrWhiteSpace(options.SearchBase))
+        {
+            throw new InvalidOperationException($"{section}:SearchBase is required when {section}:Url is set.");
+        }
+
+        if (!options.UserFilter.Contains("{0}", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"{section}:UserFilter must contain {{0}}, the user name.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.GroupSearchBase)
+            && !options.GroupFilter.Contains("{0}", StringComparison.Ordinal) && !options.GroupFilter.Contains("{1}", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException($"{section}:GroupFilter must contain {{0}} (the user's DN) or {{1}} (the user name).");
+        }
+
+        if (string.IsNullOrWhiteSpace(options.UserNameAttribute))
+        {
+            throw new InvalidOperationException($"{section}:UserNameAttribute is required.");
+        }
+
+        if (!string.IsNullOrEmpty(options.BindPassword) && !string.IsNullOrEmpty(options.BindPasswordFile))
+        {
+            throw new InvalidOperationException($"Set {section}:BindPassword or {section}:BindPasswordFile, not both.");
+        }
+
+        if (!string.IsNullOrEmpty(options.BindPasswordFile))
+        {
+            options.BindPasswordPath = Path.GetFullPath(options.BindPasswordFile, contentRoot);
+            if (!File.Exists(options.BindPasswordPath))
+            {
+                throw new InvalidOperationException($"{section}:BindPasswordFile {options.BindPasswordPath} doesn't exist.");
+            }
+        }
+
+        // A DN with an empty password is an unauthenticated bind, which directories accept as anonymous.
+        if (!string.IsNullOrWhiteSpace(options.BindDn) && string.IsNullOrEmpty(options.BindPassword) && options.BindPasswordPath is null)
+        {
+            throw new InvalidOperationException($"{section}:BindDn needs {section}:BindPassword or {section}:BindPasswordFile.");
+        }
+
+        if (options.Timeout <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException($"{section}:Timeout must be positive.");
+        }
+
+        ExternalSignIn.ValidateRoles(section, options.Roles);
+        if (string.IsNullOrWhiteSpace(options.DefaultRole) || string.Equals(options.DefaultRole.Trim(), "none", StringComparison.OrdinalIgnoreCase))
+        {
+            if (options.Roles.Count == 0)
+            {
+                throw new InvalidOperationException($"{section}:DefaultRole none refuses users no group maps to a role: set {section}:Roles too.");
+            }
+
+            options.DefaultRole = null;
+        }
+        else
+        {
+            options.DefaultRole = Role.Normalize(options.DefaultRole)
+                ?? throw new InvalidOperationException($"{section}:DefaultRole must be one of {string.Join(", ", Role.All)} or none.");
+        }
+    }
+
+    /// <summary>Fails startup, not the first sign-in, where the OpenLDAP client library (<c>libldap</c>) is missing.</summary>
+    private static void ProbeClientLibrary(LdapOptions options)
+    {
+        try
+        {
+            LdapDirectory.Create(options).Dispose();
+        }
+        catch (Exception e) when (e is DllNotFoundException or TypeInitializationException or EntryPointNotFoundException)
+        {
+            throw new InvalidOperationException(
+                $"{LdapOptions.SectionName}:Url is set but the LDAP client library can't be loaded: install OpenLDAP's libldap "
+                + "(Debian and Ubuntu: libldap2 or libldap-2.5-0; RHEL: openldap).",
+                e);
+        }
+    }
+
+    /// <summary>Checks a user name and password against the directory and signs the matching user in, linking or creating them.</summary>
+    internal sealed class LdapSignIn(
+        UserManager<TellTailUser> users,
+        SignInManager<TellTailUser> signIn,
+        MetadataDbContext db,
+        UserAuthentication.UserGate gate,
+        IAuditLog audit,
+        ILdapDirectory directory,
+        IOptions<LdapOptions> options,
+        ILogger<LdapSignIn> logger)
+    {
+        /// <summary>Actor of changes the directory drives (provisioning, linking, role mapping) rather than an Admin.</summary>
+        private static readonly AuditActor Mapping = AuditActor.System("LDAP");
+
+        private LdapOptions Options => options.Value;
+
+        /// <summary>
+        /// Signs in with the directory, or returns null when the TellTail password decides instead: an empty user name or
+        /// password, a local user who isn't (and can't be) linked, a linkable one the directory turned down, setup not done.
+        /// </summary>
+        public async Task<IResult?> TrySignInAsync(string userName, string password, CancellationToken cancellationToken)
+        {
+            if (userName.Length == 0 || password.Length == 0)
+            {
+                return null;
+            }
+
+            var local = await users.FindByNameAsync(userName);
+            var logins = local is null ? [] : await users.GetLoginsAsync(local);
+            var linked = logins.Any(l => l.LoginProvider == LoginProvider);
+            var linkable = local is not null && logins.Count == 0 && Options.LinkLocalUsers;
+            if (local is not null ? !linked && !linkable : !await users.Users.AnyAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            if (local is not null)
+            {
+                // As for a TellTail password: a disabled or locked-out user's password isn't even checked.
+                if (!await signIn.CanSignInAsync(local))
+                {
+                    return await RefuseAsync(new Refusal(local, "the user is disabled", InvalidCredentials()), userName, cancellationToken);
+                }
+
+                if (await users.IsLockedOutAsync(local))
+                {
+                    return await RefuseAsync(new Refusal(local, "locked out after too many failed attempts", LockedOut()), userName, cancellationToken);
+                }
+            }
+
+            var result = await directory.AuthenticateAsync(userName, password, cancellationToken);
+            if (result is { Outcome: LdapOutcome.Success, Entry: { } entry })
+            {
+                var (signedIn, refusal) = await CompleteAsync(userName, entry, cancellationToken);
+                return signedIn ?? await RefuseAsync(refusal!, userName, cancellationToken);
+            }
+
+            // Not linked yet: the user still has their TellTail password.
+            if (linkable)
+            {
+                return null;
+            }
+
+            if (result.Outcome == LdapOutcome.Unavailable)
+            {
+                var unavailable = TypedResults.Problem(
+                    statusCode: StatusCodes.Status503ServiceUnavailable, title: "Can’t reach the directory to check the password. Try again later.");
+                return await RefuseAsync(new Refusal(local, "the directory is unavailable", unavailable), userName, cancellationToken);
+            }
+
+            var reason = result.Outcome switch
+            {
+                LdapOutcome.UnknownUser => "unknown user",
+                LdapOutcome.Ambiguous => "several directory entries match the user name",
+                _ => "wrong password",
+            };
+
+            // Failed attempts lock a linked user out as they would a local one (before the directory locks its account).
+            if (linked)
+            {
+                await users.AccessFailedAsync(local!);
+                if (await users.IsLockedOutAsync(local!))
+                {
+                    return await RefuseAsync(new Refusal(local, $"{reason}; locked out after too many failed attempts", LockedOut()), userName, cancellationToken);
+                }
+            }
+
+            return await RefuseAsync(new Refusal(local, reason, InvalidCredentials()), userName, cancellationToken);
+        }
+
+        /// <summary>
+        /// Finds, links or creates the user for a directory account that signed in, applies the mapped role and signs in;
+        /// or why not (with every change rolled back).
+        /// </summary>
+        private async Task<(IResult? SignedIn, Refusal? Refusal)> CompleteAsync(string userName, LdapEntry entry, CancellationToken cancellationToken)
+        {
+            var login = new UserLoginInfo(LoginProvider, entry.Id, "LDAP");
+            var mappedRole = Options.Roles.Count == 0
+                ? null
+                : ExternalSignIn.HighestRole(Options.Roles, group => entry.Groups.Any(dn => LdapFilter.GroupMatches(group, dn))) ?? Options.DefaultRole;
+
+            await using var held = await gate.EnterAsync(db, cancellationToken);
+
+            var user = await users.FindByLoginAsync(LoginProvider, entry.Id);
+            if (user is null)
+            {
+                var name = ExternalSignIn.UserNameFrom(users, entry.UserName ?? userName);
+                user = await users.FindByNameAsync(name);
+                if (user is not null)
+                {
+                    if (!Options.LinkLocalUsers || (await users.GetLoginsAsync(user)).Count > 0)
+                    {
+                        logger.LogWarning(
+                            "LDAP sign-in refused for {Dn}: TellTail user {UserName} exists and isn't linked to that directory account", entry.DistinguishedName, name);
+                        return (null, new Refusal(user, "a user with that name exists and isn't linked to this directory account", NoAccess()));
+                    }
+
+                    if (!await LinkAsync(user, login, cancellationToken))
+                    {
+                        return (null, new Refusal(user, "couldn't link the user", NoAccess()));
+                    }
+                }
+                else if (!Options.AutoProvision)
+                {
+                    logger.LogInformation("LDAP sign-in refused for {Dn}: unknown user and auto-provisioning is off", entry.DistinguishedName);
+                    return (null, new Refusal(null, "unknown user and auto-provisioning is off", NoAccess()));
+                }
+                else if (mappedRole is null && Options.Roles.Count > 0)
+                {
+                    logger.LogInformation("LDAP sign-in refused for {Dn}: no group grants a role", entry.DistinguishedName);
+                    return (null, new Refusal(null, "no group grants a role", NoAccess()));
+                }
+                else
+                {
+                    var role = mappedRole ?? Options.DefaultRole!;
+                    user = await CreateAsync(name, entry, login, role);
+                    if (user is null)
+                    {
+                        return (null, new Refusal(null, "couldn't create the user", NoAccess()));
+                    }
+
+                    await audit.RecordAsync(
+                        AuditActions.UserCreate, UserEndpoints.Target(user), $"Role: {role}; auto-provisioned", actor: Mapping, cancellationToken: cancellationToken);
+                }
+            }
+
+            // The user the directory account maps to may not be the one the typed name found (and checked) before.
+            if (!await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user))
+            {
+                return (null, new Refusal(user, "the user is disabled or locked out", InvalidCredentials()));
+            }
+
+            if (Options.Roles.Count > 0)
+            {
+                if (mappedRole is null)
+                {
+                    logger.LogInformation("LDAP sign-in refused for {UserName}: no group grants a role", user.UserName);
+                    return (null, new Refusal(user, "no group grants a role", NoAccess()));
+                }
+
+                if (!await ExternalSignIn.ApplyRoleAsync(users, db, audit, logger, Mapping, "LDAP", user, mappedRole, cancellationToken))
+                {
+                    return (null, new Refusal(user, "couldn't apply the mapped role", NoAccess()));
+                }
+            }
+
+            if (user.AccessFailedCount > 0
+                && !ExternalSignIn.Succeeded(logger, "LDAP", await users.ResetAccessFailedCountAsync(user), "reset the failed attempts of"))
+            {
+                return (null, new Refusal(user, "couldn't update the user", NoAccess()));
+            }
+
+            await audit.RecordAsync(AuditActions.Login, details: "LDAP", actor: UserEndpoints.Actor(user), cancellationToken: cancellationToken);
+            await held.CommitAsync(cancellationToken);
+            await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: Scheme);
+            var current = Role.All.FirstOrDefault((await users.GetRolesAsync(user)).Contains);
+            return (TypedResults.Ok(new AuthEndpoints.UserDto(user.UserName!, current)), null);
+        }
+
+        /// <summary>Links a local user to the directory account and removes their TellTail password.</summary>
+        private async Task<bool> LinkAsync(TellTailUser user, UserLoginInfo login, CancellationToken cancellationToken)
+        {
+            if (!ExternalSignIn.Succeeded(logger, "LDAP", await users.AddLoginAsync(user, login), "link")
+                || (await users.HasPasswordAsync(user) && !ExternalSignIn.Succeeded(logger, "LDAP", await users.RemovePasswordAsync(user), "link")))
+            {
+                return false;
+            }
+
+            logger.LogInformation("Linked directory account {Id} to user {UserName} by user name", login.ProviderKey, user.UserName);
+            await audit.RecordAsync(
+                AuditActions.UserLink,
+                UserEndpoints.Target(user),
+                "Linked to a directory account by user name; password removed",
+                actor: Mapping,
+                cancellationToken: cancellationToken);
+            return true;
+        }
+
+        private async Task<TellTailUser?> CreateAsync(string name, LdapEntry entry, UserLoginInfo login, string role)
+        {
+            var user = new TellTailUser(name) { Email = entry.Email };
+            var ok = ExternalSignIn.Succeeded(logger, "LDAP", await users.CreateAsync(user), "create")
+                && ExternalSignIn.Succeeded(logger, "LDAP", await users.AddToRoleAsync(user, role), "create")
+                && ExternalSignIn.Succeeded(logger, "LDAP", await users.AddLoginAsync(user, login), "create");
+            if (ok)
+            {
+                logger.LogInformation("Created user {UserName} ({Role}) for directory account {Dn}", user.UserName, role, entry.DistinguishedName);
+            }
+
+            return ok ? user : null;
+        }
+
+        /// <summary>Records a refused sign-in (once whatever it changed was rolled back) and returns its response.</summary>
+        private async Task<IResult> RefuseAsync(Refusal refusal, string userName, CancellationToken cancellationToken)
+        {
+            // Don't let the audit save write what a refused attempt left tracked.
+            db.ChangeTracker.Clear();
+            var actor = refusal.User is { } user ? UserEndpoints.Actor(user) : new AuditActor(AuditActorType.Anonymous, null, userName);
+            await audit.RecordAsync(
+                AuditActions.Login, details: $"LDAP: {refusal.Reason}", outcome: AuditOutcome.Failure, actor: actor, cancellationToken: cancellationToken);
+            return refusal.Response;
+        }
+
+        private static IResult InvalidCredentials() =>
+            TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: "Invalid user name or password.");
+
+        private static IResult LockedOut() =>
+            TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized, title: "Too many failed sign-in attempts. Try again in a few minutes.");
+
+        /// <summary>The directory accepted the password but TellTail doesn't let the account in.</summary>
+        private static IResult NoAccess() =>
+            TypedResults.Problem(statusCode: StatusCodes.Status403Forbidden, title: "Your account can’t sign in to TellTail. Ask an admin for access.");
+
+        /// <summary>Why a sign-in was refused, the user it concerned (if known) and the response.</summary>
+        private sealed record Refusal(TellTailUser? User, string Reason, IResult Response);
+    }
+}
