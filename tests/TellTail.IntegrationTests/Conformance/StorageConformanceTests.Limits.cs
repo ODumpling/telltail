@@ -105,6 +105,11 @@ public abstract partial class StorageConformanceTests<TBackend>
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events/export?format=json&" + query.TrimStart('?'), Ct));
             await AssertRangeTooLargeAsync(await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = Param(query, "from"), to = Param(query, "to") }, Ct));
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
+            if (query.Contains("from=", StringComparison.Ordinal))
+            {
+                // Usage defaults to the last 24 hours, or Query:MaxRange when shorter.
+                await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/admin/storage/usage?by=time&" + query.TrimStart('?'), Ct));
+            }
         }
 
         // An invalid filter is reported before the range.
@@ -161,5 +166,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("properties", () => new HttpRequestMessage(HttpMethod.Get, "/api/properties")),
         ("traces list", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces")),
         ("traces detail", () => new HttpRequestMessage(HttpMethod.Get, $"/api/traces/{TraceId}")),
+        ("storage usage", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=service")),
+        ("storage usage by signal", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=signal")),
     ];
 }
