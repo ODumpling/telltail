@@ -341,6 +341,8 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             db.UserClaims.Add(new IdentityUserClaim<string> { UserId = user.Id, ClaimType = "team", ClaimValue = "ops" });
             db.UserTokens.Add(new IdentityUserToken<string> { UserId = user.Id, LoginProvider = "oidc", Name = "refresh", Value = "token" });
             db.RoleClaims.Add(new IdentityRoleClaim<string> { RoleId = Role.Id(Role.Admin), ClaimType = "scope", ClaimValue = "all" });
+            // A group whose key has a NUL (Postgres refuses it in text): its name has it written out, its values JSON-escaped.
+            var group = TellTail.Alerts.AlertGroupKey.From([("@Service", JsonSerializer.SerializeToElement("check\0out"))]);
             db.AlertHistory.Add(new AlertHistoryEntry
             {
                 RuleId = alertId,
@@ -348,15 +350,15 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 Kind = AlertHistoryKind.Fired,
                 Value = 5,
                 Delivery = AlertDelivery.Sent,
-                GroupId = "0123456789abcdef0123456789abcdef",
-                GroupName = "@Service = checkout",
+                GroupId = group.Id,
+                GroupName = group.Name,
             });
             db.AlertGroups.Add(new AlertGroupState
             {
                 RuleId = alertId,
-                Id = "0123456789abcdef0123456789abcdef",
-                Name = "@Service = checkout",
-                Values = """{"@Service":"checkout"}""",
+                Id = group.Id,
+                Name = group.Name,
+                Values = group.Values,
                 Status = AlertStatus.Firing,
                 LastValue = 5,
                 LastSeenAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(2)),
@@ -404,6 +406,10 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
             var migratedAlert = Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
             Assert.Equal(1, migratedAlert.GetProperty("signalIds").GetArrayLength());
+            var migratedGroup = Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{migratedAlert.GetProperty("id").GetInt32()}/groups", Ct)).EnumerateArray());
+            Assert.Equal(
+                (@"@Service = check\u0000out", "check\0out"),
+                (migratedGroup.GetProperty("name").GetString(), migratedGroup.GetProperty("values").GetProperty("@Service").GetString()));
             Assert.Equal("Errors", (await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct))[0].GetProperty("title").GetString());
             var team = (await admin.GetFromJsonAsync<JsonElement>("/api/workspaces", Ct))[0];
             Assert.Equal(("Team", true, 1, 1), (team.GetProperty("title").GetString(), team.GetProperty("isDefault").GetBoolean(), team.GetProperty("signalIds").GetArrayLength(), team.GetProperty("dashboardIds").GetArrayLength()));

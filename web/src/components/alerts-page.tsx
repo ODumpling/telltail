@@ -290,15 +290,22 @@ const signalsText = (rule: AlertRule, signals: Signal[] | undefined) =>
 
 function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
   const grouped = !!rule.state.groups
-  // The history of one group (its id), or of the whole rule.
-  const [groupFilter, setGroupFilter] = useState('')
-  const { data, isPending, isError } = useQuery(alertHistoryQuery(rule.id, groupFilter || undefined))
+  // The history of one group, or of the whole rule. Kept with its name, so it stays listed after the group is dropped.
+  const [groupFilter, setGroupFilter] = useState<{ id: string; name: string } | null>(null)
+  const { data, isPending, isError } = useQuery(alertHistoryQuery(rule.id, groupFilter?.id))
+  const { data: allHistory } = useQuery(alertHistoryQuery(rule.id))
   const { data: groups } = useQuery({ ...alertGroupsQuery(rule.id), enabled: grouped })
   const { data: channels } = useQuery(channelsQuery)
   const { data: signals } = useQuery(signalsQuery)
   const state = rule.state
   const notifies = channelNames(rule, channels)
   const narrowedBy = signalsText(rule, signals)
+  // The groups to narrow the history to: the current ones, those in the history (dropped since), and the one chosen.
+  const groupOptions = new Map<string, string>()
+  for (const g of grouped ? (groups ?? []) : []) groupOptions.set(g.id, g.name)
+  for (const e of allHistory ?? []) if (e.groupId && !groupOptions.has(e.groupId)) groupOptions.set(e.groupId, e.groupName ?? e.groupId)
+  if (groupFilter && !groupOptions.has(groupFilter.id)) groupOptions.set(groupFilter.id, groupFilter.name)
+  const showGroups = (data ?? []).some((e) => e.groupName != null)
 
   return (
     <section aria-labelledby="alert-details-heading" className="flex flex-col gap-3 rounded-md border p-4">
@@ -348,17 +355,19 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">History</h3>
-        {grouped && groups && groups.length > 0 && (
+        {groupOptions.size > 0 && (
           <select
             aria-label="Show history of"
-            value={groupFilter}
-            onChange={(e) => setGroupFilter(e.target.value)}
+            value={groupFilter?.id ?? ''}
+            onChange={(e) =>
+              setGroupFilter(e.target.value ? { id: e.target.value, name: groupOptions.get(e.target.value) ?? e.target.value } : null)
+            }
             className={`${selectClass} w-64`}
           >
             <option value="">All groups</option>
-            {groups.map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name}
+            {[...groupOptions].map(([id, name]) => (
+              <option key={id} value={id}>
+                {name}
               </option>
             ))}
           </select>
@@ -378,7 +387,7 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
             <TableRow>
               <TableHead>Time</TableHead>
               <TableHead>Event</TableHead>
-              {grouped && <TableHead>Group</TableHead>}
+              {showGroups && <TableHead>Group</TableHead>}
               <TableHead className="text-right">Value</TableHead>
               <TableHead>Notification</TableHead>
               <TableHead>Detail</TableHead>
@@ -389,7 +398,7 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
               <TableRow key={entry.id}>
                 <TableCell className="whitespace-nowrap">{formatTime(entry.at)}</TableCell>
                 <TableCell>{kindLabels[entry.kind]}</TableCell>
-                {grouped && <TableCell className="max-w-xs text-xs break-all">{entry.groupName ?? '—'}</TableCell>}
+                {showGroups && <TableCell className="max-w-xs text-xs break-all">{entry.groupName ?? '—'}</TableCell>}
                 <TableCell className="text-right tabular-nums">{formatValue(entry.value)}</TableCell>
                 <TableCell className={entry.delivery === 'failed' ? 'text-destructive' : undefined}>
                   {deliveryLabels[entry.delivery]}

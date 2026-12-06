@@ -18,7 +18,10 @@ public enum AlertHistoryKind
     /// <summary>A test notification was sent from the UI.</summary>
     Test,
 
-    /// <summary>A grouped rule returned more groups than <c>Alerts:MaxGroupsPerRule</c> (recorded when that starts).</summary>
+    /// <summary>
+    /// A grouped rule returned more groups than <c>Alerts:MaxGroupsPerRule</c>, or more new ones than it can keep (recorded
+    /// when that starts).
+    /// </summary>
     Capped,
 }
 

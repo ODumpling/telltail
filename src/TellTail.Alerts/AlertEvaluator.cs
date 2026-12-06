@@ -25,11 +25,24 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// <item>Firing → OK: a resolve notification, to the channels that got the firing (none if muted).</item>
 /// </list>
 /// A grouped rule (<c>… group by @Service</c>) runs these per group (<see cref="AlertRule.Groups"/>): each group has its
-/// own state, per-channel delivery and mute, and its notifications name it. A group missing from the results has the
-/// value of no events (0 for counts, else none), so <c>count(*) &gt; 10</c> resolves; one missing for
-/// <see cref="GroupExpiry"/> is dropped (resolved first if firing). At most <see cref="AlertOptions.MaxGroupsPerRule"/>
-/// groups are evaluated, furthest past the threshold first; with more, the rule is marked capped, and the groups left
-/// out keep their state unless the last group returned is below the threshold (then so are they).
+/// own state, per-channel delivery and mute, and its notifications name it. At most
+/// <see cref="AlertOptions.MaxGroupsPerRule"/> groups are evaluated, furthest past the threshold first; with more, the
+/// rule is marked capped. A group missing from the results:
+/// <list type="bullet">
+/// <item>has the value of no events (0 for counts, else none), so <c>count(*) &gt; 10</c> resolves and
+/// <c>count(*) &lt; 1</c> fires, unless the results were capped; then it may be past the cap instead, and is judged so
+/// only if both the last group returned and the value of no events don't meet the condition. Otherwise it keeps its
+/// state (a firing group left out by the cap stays firing).</item>
+/// <item>is dropped as soon as it is OK, unless it is muted or the value of no events meets the condition; an OK
+/// group missing for <see cref="GroupExpiry"/> is dropped either way. A firing group is never dropped for being
+/// missing (so never resolved without its condition clearing), except when the rule is grouped by other keys than
+/// before: then all old groups are resolved and dropped.</item>
+/// </list>
+/// A rule keeps at most <see cref="AlertOptions.GroupStoreLimit"/> groups: to make room for new ones, missing OK groups
+/// are dropped (unmuted first, then the longest missing); a new group that still finds no room isn't tracked or
+/// notified, and the rule is marked capped. Once a channel fails for one group, the rest of the evaluation doesn't send
+/// to it (its groups' notifications are tried again on the next evaluation, as after a failure), so a channel that
+/// hangs can't stall the scheduler for every group.
 /// A failed evaluation (including a query that runs past <c>Query:AlertTimeout</c>) keeps the status and records an
 /// error once until it succeeds again. Cancelled after a notification got through, it still returns the state (so the
 /// caller saves it and the notification isn't sent again); cancelled before, it throws.
@@ -42,8 +55,14 @@ public sealed partial class AlertEvaluator(
     IOptions<AlertOptions> options,
     ILogger<AlertEvaluator> logger)
 {
-    /// <summary>How long a group may be missing from a grouped rule's results before it is dropped.</summary>
-    public static readonly TimeSpan GroupExpiry = TimeSpan.FromDays(1);
+    /// <summary>What a channel skipped for a group reports, because it failed for another group of the same evaluation.</summary>
+    public const string SkippedError = "Not sent: this channel failed for another group in this evaluation.";
+
+    /// <summary>
+    /// How long an OK group may be missing from a grouped rule's results before it is dropped: a day, or three of the
+    /// rule's intervals if longer.
+    /// </summary>
+    public static TimeSpan GroupExpiry(TimeSpan interval) => TimeSpan.FromTicks(Math.Max(TimeSpan.FromDays(1).Ticks, interval.Ticks * 3));
 
     /// <param name="rule">
     /// Tracked, with its <see cref="AlertRule.Channels"/>, <see cref="AlertRule.ChannelStates"/>,
@@ -111,7 +130,10 @@ public sealed partial class AlertEvaluator(
 
     /// <summary>
     /// Runs a grouped rule's query (<see cref="AlertQuery.ForGroups"/>) over <paramref name="from"/> to
-    /// <paramref name="to"/>: at most <paramref name="cap"/> groups, furthest past the threshold first.
+    /// <paramref name="to"/>: at most <paramref name="cap"/> groups, furthest past the threshold first. Rows that are the
+    /// same group (a store may group key values apart that read the same here, such as JSON <c>500</c> and
+    /// <c>500.0</c>) are one: counts and sums added, the least of mins and the most of maxes, and of any other aggregate
+    /// the value furthest past the threshold.
     /// </summary>
     public static async Task<AlertGroupResult> GroupsAsync(
         IEventQuery events, AggregateQuery query, AlertOperator op, int cap, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now,
@@ -119,18 +141,56 @@ public sealed partial class AlertEvaluator(
     {
         var result = await events.AggregateAsync(
             new EventAggregation { Query = AlertQuery.ForGroups(query, op), From = from, To = to, Now = now, Limit = cap }, cancellationToken);
-        var groups = new List<(AlertGroupKey, double?)>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var groups = new List<(AlertGroupKey Key, double? Value)>();
+        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+        var merged = false;
         foreach (var row in result.Rows)
         {
             var key = AlertGroupKey.From(result.Columns, row);
-            if (seen.Add(key.Id))
+            var value = row[^1] is { } cell ? Convert.ToDouble(cell, CultureInfo.InvariantCulture) : (double?)null;
+            if (index.TryGetValue(key.Id, out var i))
             {
-                groups.Add((key, row[^1] is { } cell ? Convert.ToDouble(cell, CultureInfo.InvariantCulture) : null));
+                groups[i] = (groups[i].Key, Combine(query.Aggregates[0].Function, op, groups[i].Value, value));
+                merged = true;
+            }
+            else
+            {
+                index[key.Id] = groups.Count;
+                groups.Add((key, value));
             }
         }
 
+        if (merged)
+        {
+            // A merged value may have moved: furthest past the threshold first again (stable, so ties keep their order).
+            var descending = op is AlertOperator.GreaterThan or AlertOperator.GreaterThanOrEqual;
+            groups = descending
+                ? [.. groups.OrderBy(g => g.Value is null).ThenByDescending(g => g.Value)]
+                : [.. groups.OrderBy(g => g.Value is null).ThenBy(g => g.Value)];
+        }
+
         return new AlertGroupResult(groups, result.Truncated);
+    }
+
+    private static double? Combine(AggregateFunction function, AlertOperator op, double? a, double? b)
+    {
+        if (a is not { } x)
+        {
+            return b;
+        }
+
+        if (b is not { } y)
+        {
+            return a;
+        }
+
+        return function switch
+        {
+            AggregateFunction.Count or AggregateFunction.Sum => x + y,
+            AggregateFunction.Min => Math.Min(x, y),
+            AggregateFunction.Max => Math.Max(x, y),
+            _ => op is AlertOperator.GreaterThan or AlertOperator.GreaterThanOrEqual ? Math.Max(x, y) : Math.Min(x, y),
+        };
     }
 
     /// <summary>
@@ -168,9 +228,10 @@ public sealed partial class AlertEvaluator(
         if (rule.Groups.Count > 0)
         {
             // It was grouped: its groups resolve (they are no longer evaluated), and the rule's state starts afresh.
+            var failed = new HashSet<int>();
             foreach (var group in rule.Groups.OrderBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal).ToList())
             {
-                var (sent, cutShort) = await StepGroupAsync(rule, group, null, met: false, now, entries, cancellationToken);
+                var (sent, cutShort) = await StepGroupAsync(rule, group, null, met: false, now, failed, entries, cancellationToken);
                 delivered |= sent;
                 if (cutShort)
                 {
@@ -197,8 +258,9 @@ public sealed partial class AlertEvaluator(
     {
         var delivered = false;
 
-        // It was ungrouped and fired: the channels that got that firing get its resolve (the groups take over).
-        if (rule.ChannelStates.Where(l => l.FiringNotified).ToList<IChannelDelivery>() is { Count: > 0 } notified)
+        // It was ungrouped and firing: its firing resolves (the groups take over), sent to the channels that got it.
+        var notified = rule.ChannelStates.Where(l => l.FiringNotified).ToList<IChannelDelivery>();
+        if (notified.Count > 0 || (rule.Groups.Count == 0 && rule.Status == AlertStatus.Firing))
         {
             var firingSince = rule.FiringSince;
             foreach (var link in rule.ChannelStates)
@@ -206,9 +268,10 @@ public sealed partial class AlertEvaluator(
                 link.FiringNotified = false;
             }
 
-            if (rule.Muted)
+            (rule.Status, rule.FiringSince, rule.FiringNotified) = (AlertStatus.Ok, null, false);
+            if (notified.Count == 0 || rule.Muted)
             {
-                entries.Add(Entry(rule, null, now, AlertHistoryKind.Resolved, null, AlertDelivery.Muted, null));
+                entries.Add(Entry(rule, null, now, AlertHistoryKind.Resolved, null, notified.Count == 0 ? AlertDelivery.None : AlertDelivery.Muted, null));
             }
             else
             {
@@ -218,11 +281,18 @@ public sealed partial class AlertEvaluator(
         }
 
         var noEvents = AlertQuery.NoEventsValue(query);
-        var columns = query.GroupBy.Select(k => k.ToString()!).ToList();
-        var known = rule.Groups.ToDictionary(g => g.Id, StringComparer.Ordinal);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var columns = query.GroupBy.Select(k => k.ToString()!).Order(StringComparer.Ordinal).ToList();
+        var returned = result.Groups.Select(g => g.Key.Id).ToHashSet(StringComparer.Ordinal);
+        var expiry = GroupExpiry(rule.Interval);
+        var failed = new HashSet<int>();
         var stopped = false;
-        foreach (var (key, value) in result.Groups)
+
+        // Groups missing from the results first, so the ones dropped make room for new ones. No events, unless the result
+        // was capped: then they may be past the cap instead, and are known to be below the threshold only if the last
+        // group returned is (and so is no events).
+        var missingKnown = !result.Capped || (result.Groups.Count > 0 && !Met(rule, result.Groups[^1].Value) && !Met(rule, noEvents));
+        var missingValue = result.Capped ? null : noEvents;
+        foreach (var group in rule.Groups.Where(g => !returned.Contains(g.Id)).OrderBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal).ToList())
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -230,16 +300,78 @@ public sealed partial class AlertEvaluator(
                 break;
             }
 
-            seen.Add(key.Id);
+            var sameKeys = SameKeys(group, columns);
+            if (!sameKeys || missingKnown)
+            {
+                // Grouped by other keys than now (the query changed): resolved, and dropped below.
+                if (sameKeys)
+                {
+                    group.LastValue = missingValue;
+                }
+
+                var (sent, cutShort) = await StepGroupAsync(
+                    rule, group, sameKeys ? missingValue : null, sameKeys && Met(rule, missingValue), now, failed, entries, cancellationToken);
+                delivered |= sent;
+                if (cutShort)
+                {
+                    stopped = true;
+                    break;
+                }
+            }
+
+            // Otherwise left out by the cap: its value is unknown, so it keeps its state (a firing group stays firing).
+            // Kept while firing, muted, or a group that could fire with no events; else dropped, as it would be created
+            // again as it is now if it came back. An OK group missing for long is dropped either way.
+            if (!sameKeys || (group.Status == AlertStatus.Ok && ((!group.Muted && !Met(rule, noEvents)) || now - group.LastSeenAt >= expiry)))
+            {
+                rule.Groups.Remove(group);
+            }
+        }
+
+        var limit = options.Value.GroupStoreLimit;
+        var refused = 0;
+        if (!stopped)
+        {
+            // Room for the new groups: missing OK groups go (unmuted first, then the longest missing). Firing groups never do.
+            var fresh = result.Groups.Count(g => rule.Groups.All(s => s.Id != g.Key.Id));
+            var needed = rule.Groups.Count + fresh - limit;
+            if (needed > 0)
+            {
+                foreach (var group in rule.Groups
+                    .Where(g => !returned.Contains(g.Id) && g.Status == AlertStatus.Ok)
+                    .OrderBy(g => g.Muted).ThenBy(g => g.LastSeenAt).ThenBy(g => g.Id, StringComparer.Ordinal)
+                    .Take(needed).ToList())
+                {
+                    rule.Groups.Remove(group);
+                }
+            }
+        }
+
+        var known = rule.Groups.ToDictionary(g => g.Id, StringComparer.Ordinal);
+        foreach (var (key, value) in result.Groups)
+        {
+            if (stopped || cancellationToken.IsCancellationRequested)
+            {
+                stopped = true;
+                break;
+            }
+
             if (!known.TryGetValue(key.Id, out var group))
             {
+                if (rule.Groups.Count >= limit)
+                {
+                    // No room: not tracked, so not notified (the groups before it in the results are further past the threshold).
+                    refused++;
+                    continue;
+                }
+
                 group = new AlertGroupState { RuleId = rule.Id, Id = key.Id, Name = key.Name, Values = key.Values, Status = AlertStatus.Ok };
                 rule.Groups.Add(group);
             }
 
             group.LastSeenAt = now;
             group.LastValue = value;
-            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(rule, value), now, entries, cancellationToken);
+            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(rule, value), now, failed, entries, cancellationToken);
             delivered |= sent;
             if (cutShort)
             {
@@ -248,60 +380,35 @@ public sealed partial class AlertEvaluator(
             }
         }
 
-        // Groups missing from the results: no events, unless the result was capped. Then they may be past the cap
-        // instead, and are known to be below the threshold only if the last group returned is (and so is no events).
-        var missingKnown = !result.Capped || (result.Groups.Count > 0 && !Met(rule, result.Groups[^1].Value) && !Met(rule, noEvents));
-        var missingValue = result.Capped ? null : noEvents;
-        foreach (var group in known.Values.Where(g => !seen.Contains(g.Id)).OrderBy(g => g.Name, StringComparer.Ordinal).ThenBy(g => g.Id, StringComparer.Ordinal))
-        {
-            if (stopped || cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
-
-            // Missing for long, or grouped by other keys than now (the query changed): dropped.
-            var expired = now - group.LastSeenAt >= GroupExpiry || !SameKeys(group, columns);
-            if (missingKnown || expired)
-            {
-                group.LastValue = missingValue;
-                var (sent, cutShort) = await StepGroupAsync(rule, group, missingValue, !expired && Met(rule, missingValue), now, entries, cancellationToken);
-                delivered |= sent;
-                if (cutShort)
-                {
-                    break;
-                }
-            }
-
-            if (expired)
-            {
-                rule.Groups.Remove(group);
-            }
-        }
-
         var firing = rule.Groups.Where(g => g.Status == AlertStatus.Firing).ToList();
         rule.Status = firing.Count > 0 ? AlertStatus.Firing : AlertStatus.Ok;
         rule.FiringSince = firing.Min(g => g.FiringSince);
         rule.FiringNotified = firing.Any(g => g.FiringNotified);
         rule.LastValue = result.Groups.Count > 0 ? result.Groups[0].Value : null;
-        var cap = options.Value.GroupCap;
-        if (result.Capped && !rule.GroupsCapped)
+        var capped = result.Capped || refused > 0;
+        if (capped && !rule.GroupsCapped)
         {
-            LogCapped(rule.Id, cap);
+            var cap = options.Value.GroupCap;
+            LogCapped(rule.Id, cap, limit);
             entries.Add(Entry(
                 rule, null, now, AlertHistoryKind.Capped, null, AlertDelivery.None,
-                $"More than {cap} groups: only the {cap} furthest past the threshold are evaluated (Alerts:MaxGroupsPerRule)."));
+                result.Capped
+                    ? $"More than {cap} groups: only the {cap} furthest past the threshold are evaluated (Alerts:MaxGroupsPerRule)."
+                    : $"{limit} groups are tracked, the most a rule keeps (twice Alerts:MaxGroupsPerRule): new groups are evaluated once others resolve or go."));
         }
 
-        rule.GroupsCapped = result.Capped;
+        // Stopped part way, the groups not reached say nothing about the cap: it stays as it was.
+        rule.GroupsCapped = stopped ? rule.GroupsCapped || capped : capped;
         return delivered;
     }
 
+    // The keys a stored group is for (its values' names), whatever order the query lists them in.
     private static bool SameKeys(AlertGroupState group, List<string> columns)
     {
         try
         {
             using var values = System.Text.Json.JsonDocument.Parse(group.Values);
-            return values.RootElement.EnumerateObject().Select(p => p.Name).SequenceEqual(columns, StringComparer.Ordinal);
+            return values.RootElement.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal).SequenceEqual(columns, StringComparer.Ordinal);
         }
         catch (System.Text.Json.JsonException)
         {
@@ -316,9 +423,10 @@ public sealed partial class AlertEvaluator(
     /// evaluation sends the resolve again) and says so, rather than dropping the other groups' deliveries.
     /// </summary>
     private async Task<(bool Delivered, bool CutShort)> StepGroupAsync(
-        AlertRule rule, AlertGroupState group, double? value, bool met, DateTimeOffset now, List<AlertHistoryEntry> entries, CancellationToken cancellationToken)
+        AlertRule rule, AlertGroupState group, double? value, bool met, DateTimeOffset now, HashSet<int> failed, List<AlertHistoryEntry> entries,
+        CancellationToken cancellationToken)
     {
-        var series = Series.Of(rule, group);
+        var series = Series.Of(rule, group, failed);
         var (status, since, notified, notifiedAt) = (group.Status, group.FiringSince, group.FiringNotified, group.LastNotifiedAt);
         var channels = group.Channels.Select(c => c with { }).ToList();
         try
@@ -415,7 +523,9 @@ public sealed partial class AlertEvaluator(
 
     /// <summary>
     /// Sends to the channels of <paramref name="deliveries"/>, records each outcome (delivery state on the series, the
-    /// error on the rule's link) and adds the history entry; true if any got it.
+    /// error on the rule's link) and adds the history entry; true if any got it. For a group, a channel that already
+    /// failed for another group of this evaluation (<see cref="Series.Failed"/>) is skipped: it counts as failed (a
+    /// firing stays due) without being tried, and its error stays the one it failed with.
     /// </summary>
     private async Task<bool> NotifyAsync(
         AlertRule rule,
@@ -429,13 +539,14 @@ public sealed partial class AlertEvaluator(
         CancellationToken cancellationToken,
         DateTimeOffset? firingSince = null)
     {
-        var ids = deliveries.Select(l => l.ChannelId).ToHashSet();
+        var ids = deliveries.Select(l => l.ChannelId).Where(id => series.Failed?.Contains(id) != true).ToHashSet();
+        var skipped = rule.Channels.Where(c => series.Failed?.Contains(c.Id) == true && deliveries.Any(l => l.ChannelId == c.Id)).ToList();
         var group = series.Group is { } g ? AlertGroupKey.Of(g) : null;
         var notification = new AlertNotification(kind, rule, value, now, firingSince ?? series.State.FiringSince, reminder, group)
         {
             Gate = gate.For(rule, series.Group?.Id),
         };
-        var results = await notifications.SendAsync(notification, rule.Channels.Where(c => ids.Contains(c.Id)), cancellationToken);
+        var results = ids.Count == 0 ? [] : await notifications.SendAsync(notification, rule.Channels.Where(c => ids.Contains(c.Id)), cancellationToken);
         foreach (var (channel, result) in results)
         {
             var delivery = deliveries.First(l => l.ChannelId == channel.Id);
@@ -456,6 +567,7 @@ public sealed partial class AlertEvaluator(
             {
                 // A stopped delivery says nothing about the channel: it keeps its state and is tried again later.
                 link?.NotificationError = Truncate(result.Error);
+                series.Failed?.Add(channel.Id);
             }
         }
 
@@ -467,7 +579,11 @@ public sealed partial class AlertEvaluator(
         }
 
         rule.NotificationError = DescribeErrors(rule);
-        var (outcome, error) = AlertNotifications.Summarize(results);
+        var (outcome, error) = AlertNotifications.Summarize(
+        [
+            .. results.Concat(skipped.Select(c => (c, new DeliveryResult(0, SkippedError))))
+                .OrderBy(r => r.Item1.Name, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.Item1.Id),
+        ]);
         var historyKind = kind == AlertNotificationKind.Resolved ? AlertHistoryKind.Resolved
             : reminder ? AlertHistoryKind.Reminder : AlertHistoryKind.Fired;
         entries.Add(Entry(rule, series.Group, now, historyKind, value, outcome, error));
@@ -491,19 +607,20 @@ public sealed partial class AlertEvaluator(
     private static string? Truncate(string? text) =>
         text is { Length: > AlertRule.MaxErrorLength } ? text[..AlertRule.MaxErrorLength] : text;
 
-    [LoggerMessage(LogLevel.Warning, "Alert rule {RuleId} returned more than {Cap} groups; only the first {Cap} are evaluated (Alerts:MaxGroupsPerRule)")]
-    private partial void LogCapped(int ruleId, int cap);
+    [LoggerMessage(LogLevel.Warning, "Alert rule {RuleId} has too many groups: at most {Cap} are evaluated (Alerts:MaxGroupsPerRule) and {Limit} kept")]
+    private partial void LogCapped(int ruleId, int cap, int limit);
 
     /// <summary>
     /// What one series is: the rule itself (its links hold the per-channel delivery) or one of its groups (per-channel
     /// delivery kept with the group, matched to the rule's links by revision, so a channel added again or pointed
     /// somewhere new starts afresh for every group).
     /// </summary>
-    private sealed record Series(IAlertSeriesState State, IReadOnlyList<IChannelDelivery> Deliveries, AlertGroupState? Group)
+    /// <param name="Failed">A group's: the channels that failed for a group earlier in this evaluation, skipped from then on.</param>
+    private sealed record Series(IAlertSeriesState State, IReadOnlyList<IChannelDelivery> Deliveries, AlertGroupState? Group, HashSet<int>? Failed = null)
     {
         public static Series Of(AlertRule rule) => new(rule, rule.ChannelStates, null);
 
-        public static Series Of(AlertRule rule, AlertGroupState group)
+        public static Series Of(AlertRule rule, AlertGroupState group, HashSet<int> failed)
         {
             group.Channels =
             [
@@ -511,7 +628,7 @@ public sealed partial class AlertEvaluator(
                     group.Channels.FirstOrDefault(c => c.ChannelId == l.ChannelId && c.Revision == l.Revision)
                     ?? new AlertGroupChannel { ChannelId = l.ChannelId, Revision = l.Revision }),
             ];
-            return new(group, group.Channels, group);
+            return new(group, group.Channels, group, failed);
         }
     }
 }

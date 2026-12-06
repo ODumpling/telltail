@@ -36,7 +36,8 @@ public interface IChannelDelivery
 /// <summary>
 /// One group of a grouped rule (<c>select count(*) where … group by @Service</c>): its own state, mute and per-channel
 /// delivery, like an ungrouped rule's. Keyed by <see cref="Id"/>, a hash of the group's key columns and values. Written
-/// by the scheduler, except <see cref="Muted"/>; dropped once the group has been missing from the results for a day.
+/// by the scheduler, except <see cref="Muted"/>; dropped once it is OK and missing from the results (see
+/// <c>AlertEvaluator</c> for when it is kept).
 /// </summary>
 public sealed class AlertGroupState : IAlertSeriesState
 {
@@ -47,10 +48,15 @@ public sealed class AlertGroupState : IAlertSeriesState
 
     public int RuleId { get; set; }
 
-    /// <summary>The first 128 bits of the SHA-256 of the canonical key (column names and full values), in hex.</summary>
+    /// <summary>
+    /// The first 128 bits of the SHA-256 of the canonical key (column names and full values, in column-name order), in hex.
+    /// </summary>
     public required string Id { get; set; }
 
-    /// <summary>The group in words: <c>@Service = checkout, Status = 500</c> (missing values read <c>(none)</c>).</summary>
+    /// <summary>
+    /// The group in words: <c>@Service = checkout, Status = 500</c> (missing values read <c>(none)</c>; control characters
+    /// are written out, <c>\n</c> or <c>\u0000</c>).
+    /// </summary>
     public required string Name { get; set; }
 
     /// <summary>The key as a JSON object, column name → value (null when missing; very long values shortened to text).</summary>

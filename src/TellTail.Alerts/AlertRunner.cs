@@ -130,9 +130,14 @@ public sealed partial class AlertRunner(
         {
             await SaveAsync(db, rule.Id, entries, CancellationToken.None);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex)
         {
-            // Deleted while it was being evaluated.
+            // Deleted while it was being evaluated: nothing to keep. Otherwise the outcome is lost (and its notifications
+            // may go out again), so say so.
+            if (await ExistsAsync(ruleId))
+            {
+                LogSaveFailed(ex, ruleId);
+            }
         }
 
         return true;
@@ -155,12 +160,30 @@ public sealed partial class AlertRunner(
         {
             await SaveAsync(db, ruleId, [entry], cancellationToken);
         }
-        catch (DbUpdateException)
+        catch (DbUpdateException ex)
         {
-            // Deleted meanwhile; the result is still worth returning.
+            // Deleted meanwhile, or not recorded: the result is still worth returning.
+            if (await ExistsAsync(ruleId))
+            {
+                LogSaveFailed(ex, ruleId);
+            }
         }
 
         return entry;
+    }
+
+    // Whether the rule still exists, asked afresh (the failed save's context still holds its changes); true if unknown.
+    private async Task<bool> ExistsAsync(int ruleId)
+    {
+        try
+        {
+            using var scope = scopes.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AnyAsync(r => r.Id == ruleId);
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException)
+        {
+            return true;
+        }
     }
 
     private static async Task SaveAsync(MetadataDbContext db, int ruleId, IReadOnlyList<AlertHistoryEntry> entries, CancellationToken cancellationToken)
@@ -198,4 +221,7 @@ public sealed partial class AlertRunner(
 
     [LoggerMessage(LogLevel.Error, "Evaluating alert rule {RuleId} failed")]
     private partial void LogEvaluationFailed(Exception exception, int ruleId);
+
+    [LoggerMessage(LogLevel.Error, "Saving the evaluation of alert rule {RuleId} failed; its state and history are not updated")]
+    private partial void LogSaveFailed(Exception exception, int ruleId);
 }

@@ -295,7 +295,7 @@ public static class AlertEndpoints
     private static AlertGroupDto ToDto(AlertGroupState group) => new(
         group.Id,
         group.Name,
-        JsonDocument.Parse(group.Values).RootElement.Clone(),
+        JsonElement.Parse(group.Values),
         group.Status == AlertStatus.Firing ? "firing" : "ok",
         group.LastValue,
         group.LastSeenAt,
@@ -347,8 +347,10 @@ public static class AlertEndpoints
         string? NotificationError,
         AlertGroupsDto? Groups = null);
 
-    /// <param name="Count">Groups tracked (seen in the last day).</param>
-    /// <param name="Capped">The last evaluation returned more groups than <c>Alerts:MaxGroupsPerRule</c>.</param>
+    /// <param name="Count">Groups tracked (at most twice <c>Alerts:MaxGroupsPerRule</c>).</param>
+    /// <param name="Capped">
+    /// The last evaluation returned more groups than <c>Alerts:MaxGroupsPerRule</c>, or had more new ones than the rule can keep.
+    /// </param>
     public sealed record AlertGroupsDto(int Count, int Firing, bool Capped);
 
     /// <param name="Id">Stable for the group's key (a hash of its key columns and values).</param>

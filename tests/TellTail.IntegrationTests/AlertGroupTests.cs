@@ -4,6 +4,8 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
+using TellTail.Core.Events;
+using TellTail.Query;
 
 namespace TellTail.IntegrationTests;
 
@@ -45,17 +47,18 @@ public sealed class AlertGroupTests : IAsyncLifetime
 
     private AlertRunner Runner => _server.Services.GetRequiredService<AlertRunner>();
 
-    private object Rule(string query = PerService, string op = ">", double threshold = 3, string suppressFor = "5m", int[]? channels = null) => new
-    {
-        title = "Errors",
-        query,
-        @operator = op,
-        threshold,
-        window = "1m",
-        interval = "10s",
-        suppressFor,
-        channelIds = channels ?? [_hook],
-    };
+    private object Rule(
+        string query = PerService, string op = ">", double threshold = 3, string suppressFor = "5m", int[]? channels = null, string interval = "10s") => new
+        {
+            title = "Errors",
+            query,
+            @operator = op,
+            threshold,
+            window = "1m",
+            interval,
+            suppressFor,
+            channelIds = channels ?? [_hook],
+        };
 
     private async Task<int> Create(object rule)
     {
@@ -147,29 +150,27 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.Equal(["firing @Service = api", "firing @Service = web", "firing @Service = api"], Deliveries());
         Assert.True(_receiver.Deliveries.Last().Json.GetProperty("reminder").GetBoolean());
 
-        // api's errors leave the window, so it is missing from the results: no events, a count of 0, resolved. web fires on
-        // (and is reminded).
+        // api's errors leave the window, so it is missing from the results: no events, a count of 0, resolved (missing
+        // groups go first), then dropped, being OK and unmuted with nothing to keep. web fires on (and is reminded).
         await Runner.EvaluateAsync(id, T0.AddSeconds(55), Ct);
-        Assert.Equal("resolved @Service = api", Deliveries()[^1]);
-        Assert.Equal(0, _receiver.Deliveries.Last().Json.GetProperty("value").GetDouble());
-        Assert.Equal(apiId, _receiver.Deliveries.Last().Json.GetProperty("group").GetProperty("id").GetString());
+        Assert.Equal(["resolved @Service = api", "firing @Service = web"], Deliveries()[^2..]);
+        var resolved = _receiver.Deliveries.ToArray()[^2].Json;
+        Assert.Equal(0, resolved.GetProperty("value").GetDouble());
+        Assert.Equal(apiId, resolved.GetProperty("group").GetProperty("id").GetString());
         groups = await Groups(id);
-        Assert.Equal(("ok", 0.0), (groups["@Service = api"].GetProperty("status").GetString(), groups["@Service = api"].GetProperty("lastValue").GetDouble()));
+        Assert.Equal(["@Service = web"], groups.Keys);
         Assert.Equal("firing", groups["@Service = web"].GetProperty("status").GetString());
-        Assert.Equal((2, 1, false), Brief(await State(id)));
+        Assert.Equal((1, 1, false), Brief(await State(id)));
 
         await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
         Assert.Equal("resolved @Service = web", Deliveries()[^1]);
         Assert.Equal("ok", (await State(id)).GetProperty("status").GetString());
+        Assert.Empty(await Groups(id));
 
         Assert.Equal(
             [("resolved", "sent", 0.0, "@Service = api"), ("reminder", "sent", 4.0, "@Service = api"), ("fired", "sent", 4.0, "@Service = api")],
             await History(id, apiId));
         Assert.Equal(6, (await History(id)).Count);
-
-        // Missing for a day: dropped.
-        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(2), Ct);
-        Assert.Empty(await Groups(id));
         Assert.Equal(6, _receiver.Deliveries.Count);
     }
 
@@ -265,7 +266,7 @@ public sealed class AlertGroupTests : IAsyncLifetime
         // By another key: the old groups are dropped (resolved first), the new ones fire.
         (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule("select count(*) where @Level = 'Error' group by @Service, @Level", suppressFor: "0s"), Ct)).EnsureSuccessStatusCode();
         await Runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
-        Assert.Equal(["firing -", "resolved -", "firing @Service = api", "firing @Service = api, @Level = Error", "resolved @Service = api"], Deliveries());
+        Assert.Equal(["firing -", "resolved -", "firing @Service = api", "resolved @Service = api", "firing @Service = api, @Level = Error"], Deliveries());
         Assert.Equal(["@Service = api, @Level = Error"], (await Groups(id)).Keys);
 
         // Ungrouped again: the groups resolve and go, the rule fires afresh.
@@ -275,5 +276,230 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.Equal("firing -", Deliveries()[^1]);
         Assert.Empty(await Groups(id));
         Assert.Equal("firing", (await State(id)).GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task The_groups_a_rule_keeps_stay_bounded_however_many_keys_come_and_go()
+    {
+        // New services every evaluation, the old ones gone quiet: each fires, then resolves once missing and is dropped.
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s"));
+        for (var i = 0; i < 20; i++)
+        {
+            var at = T0.AddMinutes(2 * i);
+            foreach (var service in new[] { "a", "b", "c" })
+            {
+                await Errors($"{i}-{service}", 1, at.AddSeconds(-10));
+            }
+
+            await Runner.EvaluateAsync(id, at, Ct);
+            Assert.Equal(3, (await Groups(id)).Count);
+        }
+
+        Assert.Equal((20 * 3) + (19 * 3), _receiver.Deliveries.Count);
+        Assert.Equal((3, 3, false), Brief(await State(id)));
+
+        // More services than are evaluated (MaxGroupsPerRule is 3, so a rule keeps 6): the ones left out by the cap while
+        // firing stay firing (their value is unknown, so no resolve), new ones are kept up to 6 and then refused.
+        var capped = await Create(Rule(threshold: 0, suppressFor: "0s"));
+        var t1 = T0.AddHours(2);
+        _receiver.Deliveries.Clear();
+        for (var i = 0; i < 4; i++)
+        {
+            var at = t1.AddMinutes(2 * i);
+            foreach (var (service, count) in new[] { ("a", 4), ("b", 3), ("c", 2), ("d", 1) })
+            {
+                await Errors($"{i}-{service}", count, at.AddSeconds(-10));
+            }
+
+            await Runner.EvaluateAsync(capped, at, Ct);
+            Assert.True((await Groups(capped)).Count <= 6);
+        }
+
+        Assert.Equal(
+            ["0-a", "0-b", "0-c", "1-a", "1-b", "1-c"],
+            (await Groups(capped)).Keys.Select(k => k["@Service = ".Length..]).Order(StringComparer.Ordinal));
+        Assert.Equal(6, _receiver.Deliveries.Count);
+        Assert.All(Deliveries(), d => Assert.StartsWith("firing ", d));
+        Assert.Equal((6, 6, true), Brief(await State(capped)));
+        Assert.Single(await History(capped), h => h.Kind == "capped");
+
+        // No longer capped: the groups missing now have no events, so they resolve and go.
+        await Errors("z", 1, t1.AddMinutes(10).AddSeconds(-10));
+        await Runner.EvaluateAsync(capped, t1.AddMinutes(10), Ct);
+        Assert.Equal(["@Service = z"], (await Groups(capped)).Keys);
+        Assert.Equal(6, Deliveries().Count(d => d.StartsWith("resolved ", StringComparison.Ordinal)));
+        Assert.Equal((1, 1, false), Brief(await State(capped)));
+    }
+
+    [Fact]
+    public async Task A_group_that_goes_quiet_stays_firing_past_a_day_while_no_events_meets_the_condition()
+    {
+        var id = await Create(Rule(op: "<", threshold: 1, suppressFor: "0s"));
+        await Errors("api", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        await Runner.EvaluateAsync(id, T0.AddDays(2), Ct);
+        Assert.Equal(["firing @Service = api"], Deliveries());
+        Assert.Equal("firing", (await Groups(id))["@Service = api"].GetProperty("status").GetString());
+
+        // Its events come back: resolved.
+        await Errors("api", 1, T0.AddDays(2).AddSeconds(5));
+        await Runner.EvaluateAsync(id, T0.AddDays(2).AddSeconds(10), Ct);
+        Assert.Equal(["firing @Service = api", "resolved @Service = api"], Deliveries());
+    }
+
+    [Theory]
+    [InlineData("10s", 1)]
+    [InlineData("1d", 3)]
+    public async Task A_muted_group_that_goes_quiet_keeps_its_mute_until_it_expires(string interval, int days)
+    {
+        // Expiry: a day, or three intervals if longer.
+        var id = await Create(Rule(interval: interval));
+        await Errors("api", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        var api = (await Groups(id))["@Service = api"].GetProperty("id").GetString();
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}/groups/{api}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+
+        await Runner.EvaluateAsync(id, T0.AddHours(12), Ct);
+        await Runner.EvaluateAsync(id, T0.AddDays(days).AddMinutes(-1), Ct);
+        Assert.True((await Groups(id))["@Service = api"].GetProperty("muted").GetBoolean());
+
+        await Runner.EvaluateAsync(id, T0.AddDays(days), Ct);
+        Assert.Empty(await Groups(id));
+        Assert.Empty(_receiver.Deliveries);
+    }
+
+    [Fact]
+    public async Task A_channel_that_fails_for_one_group_is_skipped_for_the_rest_of_the_evaluation()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = true;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, channels: [_hook, down]));
+        foreach (var service in new[] { "a", "b", "c" })
+        {
+            await Errors(service, 2, T0.AddSeconds(-10));
+        }
+
+        // Down is tried for the first group only (its 3 attempts); Hook gets every group.
+        await Runner.EvaluateAsync(id, T0, Ct);
+        int Sent(string path) => _receiver.Deliveries.Count(d => d.Path == path);
+        Assert.Equal((3, 3), (Sent("/down"), Sent("/hook")));
+        var history = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray().ToList();
+        Assert.Equal(3, history.Count(h => h.GetProperty("kind").GetString() == "fired" && h.GetProperty("delivery").GetString() == "sent"));
+        Assert.Equal(2, history.Count(h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true));
+        Assert.StartsWith("Down: ", (await State(id)).GetProperty("notificationError").GetString());
+
+        // Each evaluation tries it again (for one group while it fails); once it works, every group's firing goes out.
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal((6, 3), (Sent("/down"), Sent("/hook")));
+        failing = false;
+        await Runner.EvaluateAsync(id, T0.AddSeconds(20), Ct);
+        Assert.Equal((9, 3), (Sent("/down"), Sent("/hook")));
+        Assert.Equal(JsonValueKind.Null, (await State(id)).GetProperty("notificationError").ValueKind);
+    }
+
+    [Fact]
+    public async Task Listing_the_keys_in_another_order_or_case_keeps_the_groups()
+    {
+        var id = await Create(Rule("select count(*) where @Level = 'Error' group by @Service, @Level"));
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        var before = Assert.Single(await Groups(id)).Value.GetProperty("id").GetString();
+
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule("select count(*) where @level = 'Error' group by @level, @service"), Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["firing @Service = api, @Level = Error"], Deliveries());
+        var after = Assert.Single(await Groups(id));
+        Assert.Equal((before, "firing"), (after.Value.GetProperty("id").GetString(), after.Value.GetProperty("status").GetString()));
+    }
+
+    [Fact]
+    public async Task Control_characters_in_a_key_value_are_written_out_in_its_name()
+    {
+        var id = await Create(Rule(threshold: 0));
+        // (Ingest refuses NUL; A_group_key_is_the_same_in_any_column_order_and_shortened_safely covers it.)
+        await Errors("a\u0001b\nc\u007F", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+
+        // Saved (so fired once), named with the characters written out, with the value as it is.
+        Assert.Equal([@"firing @Service = a\u0001b\nc\u007F"], Deliveries());
+        var group = Assert.Single(await Groups(id)).Value;
+        Assert.Equal("a\u0001b\nc\u007F", group.GetProperty("values").GetProperty("@Service").GetString());
+        Assert.Equal(@"@Service = a\u0001b\nc\u007F", Assert.Single(await History(id)).Group);
+    }
+
+    [Fact]
+    public void A_group_key_is_the_same_in_any_column_order_and_shortened_safely()
+    {
+        static JsonElement Value(object? value) => JsonSerializer.SerializeToElement(value);
+        var key = AlertGroupKey.From([("@Service", Value("api")), ("Region", Value("eu"))]);
+        var reordered = AlertGroupKey.From([("Region", Value("eu")), ("@Service", Value("api"))]);
+        Assert.Equal(key.Id, reordered.Id);
+        Assert.Equal("Region = eu, @Service = api", reordered.Name);
+        Assert.NotEqual(key.Id, AlertGroupKey.From([("@Service", Value("eu")), ("Region", Value("api"))]).Id);
+
+        // NUL, which some stores refuse in text, is written out in the name; the values keep it (JSON-escaped).
+        var nul = AlertGroupKey.From([("@Service", Value("a\0b\tc"))]);
+        Assert.Equal(@"@Service = a\u0000b\tc", nul.Name);
+        Assert.Equal("""{"@Service":"a\u0000b\tc"}""", nul.Values);
+        Assert.Equal("a\0b\tc", JsonElement.Parse(nul.Values).GetProperty("@Service").GetString());
+
+        // A long value is cut before a surrogate pair rather than between its halves, and a link leaves it out.
+        var text = new string('x', AlertGroupKey.MaxDisplayLength - 2) + "😀 and more";
+        var group = AlertGroupKey.From([("Detail", Value(text)), ("@Service", Value("api"))]);
+        Assert.Equal($"Detail = {new string('x', AlertGroupKey.MaxDisplayLength - 2)}…, @Service = api", group.Name);
+        var shortened = JsonElement.Parse(group.Values).GetProperty("Detail");
+        Assert.True(AlertGroupKey.IsShortened(shortened));
+        Assert.False(AlertGroupKey.IsShortened(JsonElement.Parse(group.Values).GetProperty("@Service")));
+        var link = AlertMessage.EventsLink("https://logs.example.com", "select count(*) where @Level = 'Error' group by Detail, @Service", T0, T0, group: group)!;
+        Assert.Contains(Uri.EscapeDataString("(@Level = 'Error') and @Service = 'api'") + "&", link);
+    }
+
+    [Theory]
+    [InlineData("select count(*) group by Status", ">", new double[] { 5, 4 })]
+    [InlineData("select max(Elapsed) group by Status", ">", new double[] { 3, 4 })]
+    [InlineData("select avg(Elapsed) group by Status", "<", new double[] { 2, 4 })]
+    public async Task Rows_that_are_the_same_group_are_one(string query, string op, double[] values)
+    {
+        // JSON 500 and 500.0, grouped apart by the store, read the same: one group.
+        var columns = new[] { new ResultColumn("Status", ColumnType.Json, ColumnKind.Group), new ResultColumn("value", ColumnType.Number, ColumnKind.Aggregate) };
+        object?[][] rows = [[JsonElement.Parse("500"), 3.0], [JsonElement.Parse("600"), 4.0], [JsonSerializer.SerializeToElement(500.0), 2.0]];
+        var store = new StubEvents(new AggregateResult(columns, rows, Truncated: false));
+        var parsed = AlertQuery.Parse(query);
+        var result = await AlertEvaluator.GroupsAsync(
+            store, parsed, op == ">" ? TellTail.Data.Alerts.AlertOperator.GreaterThan : TellTail.Data.Alerts.AlertOperator.LessThan, 10, T0, T0, T0, Ct);
+        Assert.Equal(["Status = 500", "Status = 600"], result.Groups.Select(g => g.Key.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(values, result.Groups.OrderBy(g => g.Key.Name, StringComparer.Ordinal).Select(g => g.Value!.Value));
+        Assert.Equal(
+            op == ">" ? result.Groups.Select(g => g.Value).OrderDescending() : result.Groups.Select(g => g.Value).Order(),
+            result.Groups.Select(g => g.Value));
+    }
+
+    private sealed class StubEvents(AggregateResult result) : IEventQuery
+    {
+        public Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default) =>
+            Task.FromResult(result);
+
+        public Task<IReadOnlyList<LogEvent>> SearchAsync(EventSearch search, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<PropertyCatalog> ListPropertiesAsync(int sampleSize, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task An_ungrouped_firing_never_sent_is_recorded_resolved_when_the_rule_is_grouped()
+    {
+        var id = await Create(Rule(query: "@Level = 'Error'", channels: []));
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(channels: []), Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+
+        Assert.Equal(
+            [("fired", "none", 4.0, "@Service = api"), ("resolved", "none", null, null), ("fired", "none", 4.0, null)],
+            await History(id));
     }
 }

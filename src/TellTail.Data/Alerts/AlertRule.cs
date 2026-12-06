@@ -103,8 +103,8 @@ public sealed class AlertRule : IAlertSeriesState
     public DateTimeOffset? LastNotifiedAt { get; set; }
 
     /// <summary>
-    /// A grouped rule's last evaluation returned more groups than <c>Alerts:MaxGroupsPerRule</c>: only the ones furthest
-    /// past the threshold were evaluated.
+    /// A grouped rule's last evaluation returned more groups than <c>Alerts:MaxGroupsPerRule</c> (only the ones furthest
+    /// past the threshold were evaluated), or more new groups than it can keep (twice that; the rest weren't tracked).
     /// </summary>
     public bool GroupsCapped { get; set; }
 

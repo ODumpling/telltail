@@ -169,7 +169,7 @@ See [Dashboards and alerts](/features/dashboards-alerts).
 | `Alerts:Enabled` | `true` | Run the alert scheduler. `false`: rules are kept but never evaluated |
 | `Alerts:TickInterval` | `00:00:05` | How often the scheduler looks for rules that are due |
 | `Alerts:MaxConcurrency` | `4` | Most rules evaluated at once |
-| `Alerts:MaxGroupsPerRule` | `100` | Most groups a [grouped rule](/features/dashboards-alerts#grouped-rules) evaluates (taken as 1 to 1000); with more, only the ones furthest past the threshold are |
+| `Alerts:MaxGroupsPerRule` | `100` | Most groups a [grouped rule](/features/dashboards-alerts#grouped-rules) evaluates (taken as 1 to 1000); with more, only the ones furthest past the threshold are. A rule keeps at most twice this many groups between evaluations |
 | `Alerts:PublicUrl` | — | The address users reach TellTail at (`https://logs.example.com`); notifications then link to the matching events |
 | `Alerts:Webhook:Timeout` | `00:00:10` | Per attempt, for webhook, Slack and Teams channels |
 | `Alerts:Webhook:MaxAttempts` | `3` | Attempts per notification (network errors, timeouts, `5xx` and `429` are retried) |

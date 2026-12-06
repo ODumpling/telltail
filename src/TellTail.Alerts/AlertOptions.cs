@@ -29,6 +29,12 @@ public sealed class AlertOptions
     public int GroupCap => Math.Clamp(MaxGroupsPerRule, 1, GroupsPerRuleLimit);
 
     /// <summary>
+    /// Most groups a grouped rule keeps (state, mute) between evaluations: twice <see cref="GroupCap"/>, so groups that
+    /// went quiet can still resolve or stay firing while new ones come in.
+    /// </summary>
+    public int GroupStoreLimit => GroupCap * 2;
+
+    /// <summary>
     /// The address users reach this server at (e.g. <c>https://logs.example.com</c>); notifications then link to the
     /// Events page filtered by the rule's query. Unset: no link.
     /// </summary>

@@ -201,7 +201,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `GET` | `/api/alerts` | Viewer | Rules with their state; a grouped rule's `state.groups` is `{ count, firing, capped }` (null for an ungrouped rule) |
 | `GET` | `/api/alerts/{id}` | Viewer | One rule |
 | `GET` | `/api/alerts/{id}/history` | Viewer | The rule's newest history entries (`?limit=`, default 50, at most 200; `?group=` only one group's); a grouped rule's entries carry `groupId` and `groupName` |
-| `GET` | `/api/alerts/{id}/groups` | Viewer | A grouped rule's groups, firing first: `{ id, name, values, status, lastValue, lastSeenAt, firingSince, lastNotifiedAt, muted }` |
+| `GET` | `/api/alerts/{id}/groups` | Viewer | A grouped rule's groups (at most twice `Alerts:MaxGroupsPerRule`), firing first: `{ id, name, values, status, lastValue, lastSeenAt, firingSince, lastNotifiedAt, muted }` |
 | `POST` | `/api/alerts` | Editor | `{ title, query, operator, threshold, window, interval, suppressFor, muted?, channelIds?, signalIds? }`: `signalIds` (at most 50) narrow the query as in [Signals](#signals); unknown ids are a `400` (`409` if a chosen channel or signal is deleted, or the rule or its channels change, while saving). Rules are returned with `channelIds` and `signalIds` |
 | `PUT` | `/api/alerts/{id}` | Editor | Replace a rule (same body; same `409`): omitting `channelIds` or `signalIds` clears them |
 | `PUT` | `/api/alerts/{id}/muted` | Editor | `{ muted }` |

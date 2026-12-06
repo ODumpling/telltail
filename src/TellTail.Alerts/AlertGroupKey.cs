@@ -10,15 +10,20 @@ namespace TellTail.Alerts;
 
 /// <summary>
 /// A group of a grouped rule, from a result row: its stable <see cref="Id"/> (a hash of the key columns and their full
-/// values, so it is the same on every evaluation and node), its <see cref="Name"/> in words and its key
-/// <see cref="Values"/> as a JSON object.
+/// values, taken in column-name order, so it is the same on every evaluation and node and whatever order the query lists
+/// the keys in), its <see cref="Name"/> in words (control characters written out) and its key <see cref="Values"/> as a
+/// JSON object.
 /// </summary>
 public sealed record AlertGroupKey(string Id, string Name, string Values)
 {
     /// <summary>What a missing (null) key value reads as.</summary>
     public const string None = "(none)";
 
-    private const int MaxDisplayLength = 200;
+    /// <summary>Longest a key value is shown (in <see cref="Name"/> and <see cref="Values"/>) before it is shortened.</summary>
+    public const int MaxDisplayLength = 200;
+
+    // What ValuesJson shortens long values to, in turn, until the JSON fits the column.
+    private static readonly int[] ValueLimits = [MaxDisplayLength, 40, 1];
 
     /// <summary>The group of <paramref name="row"/>; its first <paramref name="columns"/> of kind group are the key.</summary>
     public static AlertGroupKey From(IReadOnlyList<ResultColumn> columns, object?[] row)
@@ -35,14 +40,17 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
         return From(key);
     }
 
-    /// <summary>The group with these key columns and values.</summary>
+    /// <summary>
+    /// The group with these key columns and values: its <see cref="Name"/> and <see cref="Values"/> list them in this
+    /// order; its <see cref="Id"/> doesn't depend on the order.
+    /// </summary>
     public static AlertGroupKey From(IReadOnlyList<(string Name, JsonElement Value)> key)
     {
         var canonical = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(canonical))
         {
             writer.WriteStartArray();
-            foreach (var (name, value) in key)
+            foreach (var (name, value) in key.OrderBy(k => k.Name, StringComparer.Ordinal))
             {
                 writer.WriteStartArray();
                 writer.WriteStringValue(name);
@@ -54,20 +62,59 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
         }
 
         var id = Convert.ToHexStringLower(SHA256.HashData(canonical.WrittenSpan))[..AlertGroupState.IdLength];
-        var text = string.Join(", ", key.Select(k => $"{k.Name} = {Display(k.Value)}"));
+        var text = string.Join(", ", key.Select(k => $"{Escape(k.Name)} = {Display(k.Value)}"));
         return new AlertGroupKey(id, Shorten(text, AlertGroupState.MaxNameLength), ValuesJson(key));
     }
 
     /// <summary>The group a stored state is for.</summary>
     public static AlertGroupKey Of(AlertGroupState group) => new(group.Id, group.Name, group.Values);
 
-    /// <summary>A key value as text: a string as is, <see cref="None"/> for null, anything else as JSON.</summary>
+    /// <summary>
+    /// A key value as text: a string as is (control characters written out, see <see cref="Escape"/>), <see cref="None"/>
+    /// for null, anything else as JSON.
+    /// </summary>
     public static string Display(JsonElement value) => value.ValueKind switch
     {
-        JsonValueKind.String => Shorten(value.GetString()!, MaxDisplayLength),
+        JsonValueKind.String => Shorten(Escape(value.GetString()!), MaxDisplayLength),
         JsonValueKind.Null or JsonValueKind.Undefined => None,
         _ => Shorten(value.GetRawText(), MaxDisplayLength),
     };
+
+    /// <summary>
+    /// <paramref name="text"/> with its control characters (U+0000 to U+001F and U+007F) written out: <c>\n</c>,
+    /// <c>\r</c>, <c>\t</c>, else <c>\u0000</c>. A group's name is stored, shown and sent, and some stores refuse NUL in
+    /// text.
+    /// </summary>
+    public static string Escape(string text)
+    {
+        if (!text.Any(IsControl))
+        {
+            return text;
+        }
+
+        var escaped = new StringBuilder(text.Length + 8);
+        foreach (var c in text)
+        {
+            _ = c switch
+            {
+                '\n' => escaped.Append("\\n"),
+                '\r' => escaped.Append("\\r"),
+                '\t' => escaped.Append("\\t"),
+                _ when IsControl(c) => escaped.Append(CultureInfo.InvariantCulture, $"\\u{(int)c:X4}"),
+                _ => escaped.Append(c),
+            };
+        }
+
+        return escaped.ToString();
+    }
+
+    /// <summary>
+    /// Whether a value of <see cref="Values"/> stands in for a longer one: text shortened to one of the lengths values are
+    /// shortened to, ending in <c>…</c>. It can't be matched against events.
+    /// </summary>
+    public static bool IsShortened(JsonElement value) =>
+        value.ValueKind == JsonValueKind.String && value.GetString() is { } text && text.EndsWith('…')
+        && ValueLimits.Any(limit => text.Length == limit || text.Length == limit - 1);
 
     /// <summary>A result cell as JSON (see <c>AggregateResult</c> for what cells hold).</summary>
     public static JsonElement ToJson(object? cell) => cell switch
@@ -80,10 +127,14 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
         _ => JsonSerializer.SerializeToElement(Convert.ToString(cell, CultureInfo.InvariantCulture)),
     };
 
-    // {"@Service":"checkout",...}; a long value is kept as shortened text, and the whole fits the column.
+    private static bool IsControl(char c) => c < 0x20 || c == 0x7F;
+
+    // {"@Service":"checkout",...}: JSON (so control characters are escaped). Long values are kept as shortened text,
+    // shorter until the whole fits the column; the names are kept whole (they come from the query, and say which keys
+    // the group is for).
     private static string ValuesJson(IReadOnlyList<(string Name, JsonElement Value)> key)
     {
-        foreach (var limit in new[] { MaxDisplayLength, 40 })
+        foreach (var limit in ValueLimits)
         {
             var buffer = new ArrayBufferWriter<byte>();
             using (var writer = new Utf8JsonWriter(buffer))
@@ -91,7 +142,7 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
                 writer.WriteStartObject();
                 foreach (var (name, value) in key)
                 {
-                    writer.WritePropertyName(limit == MaxDisplayLength ? name : Shorten(name, limit));
+                    writer.WritePropertyName(name);
                     var raw = value.GetRawText();
                     if (raw.Length > limit)
                     {
@@ -116,5 +167,20 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
         return "{}";
     }
 
-    private static string Shorten(string text, int max) => text.Length <= max ? text : text[..(max - 1)] + "…";
+    // Never between the two halves of a surrogate pair (half of one isn't text a store takes).
+    private static string Shorten(string text, int max)
+    {
+        if (text.Length <= max)
+        {
+            return text;
+        }
+
+        var cut = max - 1;
+        if (cut > 0 && char.IsHighSurrogate(text[cut - 1]))
+        {
+            cut--;
+        }
+
+        return text[..cut] + "…";
+    }
 }

@@ -475,4 +475,25 @@ describe('Alerts', () => {
     await actor.selectOptions(screen.getByRole('combobox', { name: 'Show history of' }), '@Service = web')
     expect(await screen.findByText(/Nothing yet/)).toBeInTheDocument()
   })
+
+  it('labels and narrows the history by the groups in it, also ones no longer tracked', async () => {
+    const actor = userEvent.setup()
+    const old = 'c'.repeat(32)
+    const entry = { id: 5, at: '2026-12-03T11:59:00Z', kind: 'resolved', value: 0, delivery: 'sent', detail: null, groupId: old, groupName: '@Service = old' }
+    // Ungrouped now: no groups to list, but its history still has the old group's entries.
+    stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([rule()]),
+      'GET /api/alerts/1/history': () => Response.json([entry]),
+      [`GET /api/alerts/1/history?group=${old}`]: () => Response.json([entry]),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Error spike' }))
+    const history = await screen.findByRole('table', { name: 'History of Error spike' })
+    expect(within(history).getByRole('columnheader', { name: 'Group' })).toBeInTheDocument()
+
+    await actor.selectOptions(screen.getByRole('combobox', { name: 'Show history of' }), '@Service = old')
+    expect(screen.getByRole('combobox', { name: 'Show history of' })).toHaveValue(old)
+    expect(await within(await screen.findByRole('table', { name: 'History of Error spike' })).findByText('@Service = old')).toBeInTheDocument()
+  })
 })

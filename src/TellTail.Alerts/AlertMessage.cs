@@ -66,8 +66,8 @@ public sealed record AlertMessage(
     /// <summary>
     /// <c>{publicUrl}/events?filter=…&amp;signals=…&amp;from=…&amp;to=…</c>: the events the rule counts (a
     /// <c>select</c>'s <c>where</c>, else the filter itself, narrowed by <paramref name="signalIds"/>), and for a
-    /// <paramref name="group"/> its key values (those that are text, numbers, booleans or missing). Null if
-    /// <paramref name="publicUrl"/> isn't an absolute http(s) URL.
+    /// <paramref name="group"/> its key values (those that are text, numbers, booleans or missing, and not shortened).
+    /// Null if <paramref name="publicUrl"/> isn't an absolute http(s) URL.
     /// </summary>
     public static string? EventsLink(
         string? publicUrl, string query, DateTimeOffset from, DateTimeOffset to, IReadOnlyCollection<int>? signalIds = null, AlertGroupKey? group = null)
@@ -122,7 +122,8 @@ public sealed record AlertMessage(
             var parts = new List<string>();
             foreach (var key in values.RootElement.EnumerateObject())
             {
-                var literal = key.Value.ValueKind switch
+                // A shortened value would match nothing (or the wrong events): its key is left out.
+                var literal = AlertGroupKey.IsShortened(key.Value) ? null : key.Value.ValueKind switch
                 {
                     JsonValueKind.String => new StringLiteral(key.Value.GetString()!, default).ToString(),
                     JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => key.Value.GetRawText(),
@@ -130,8 +131,8 @@ public sealed record AlertMessage(
                     _ => null,
                 };
 
-                // Each condition on its own, so one that doesn't parse (a value shortened, a type the property can't
-                // compare with) only leaves its key out.
+                // Each condition on its own, so one that doesn't parse (a type the property can't compare with) only
+                // leaves its key out.
                 if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part))
                 {
                     parts.Add(part);

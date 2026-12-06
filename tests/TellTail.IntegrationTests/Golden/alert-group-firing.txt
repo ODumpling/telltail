@@ -14,7 +14,8 @@
       "fields": [
         {
           "type": "mrkdwn",
-          "text": "*Group*\n@Service = checkout, Region = (none)"
+          "text": "*Group*\n`@Service = checkout, Region = (none)`",
+          "verbatim": true
         },
         {
           "type": "mrkdwn",
