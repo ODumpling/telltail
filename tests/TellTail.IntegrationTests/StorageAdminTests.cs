@@ -101,7 +101,8 @@ public sealed class StorageAdminTests : IDisposable
         Start = DateTimeOffset.Parse("2026-12-03T10:00:00Z"),
         DurationNs = 1000,
         Status = SpanStatuses.Unset,
-        IngestedAt = DateTimeOffset.Parse("2026-12-03T10:00:00Z"),
+        // Now, not a fixed date: the background sealer seals hot rows ingested more than Storage:Seal:Interval ago.
+        IngestedAt = DateTimeOffset.UtcNow,
     };
 
     private long HotFileBytes() =>
