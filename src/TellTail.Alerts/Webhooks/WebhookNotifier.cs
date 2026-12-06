@@ -41,7 +41,7 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
                 request.Headers.Add(TimestampHeader, timestamp);
                 request.Headers.Add(SignatureHeader, Sign(channel.Secret, timestamp, body));
             }
-        }, gate, cancellationToken);
+        }, gate, cancellationToken, message.Notification.AttemptsFor(channel, http.MaxAttempts));
     }
 
     /// <summary>The request body: <see cref="Payload"/> as UTF-8 JSON (plugin notifiers get exactly these bytes).</summary>

@@ -28,7 +28,7 @@ public sealed partial class PluginNotifier(
         var kind = message.Kind.ToString().ToLowerInvariant();
         var webhook = options.Value.Webhook;
         return await DeliveryRetry.RunAsync(
-            webhook.MaxAttempts,
+            message.Notification.AttemptsFor(channel, webhook.MaxAttempts),
             webhook.RetryDelay,
             time,
             ct => plugins.NotifyAsync(

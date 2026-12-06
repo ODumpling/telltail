@@ -59,6 +59,7 @@ public sealed class RoleTests : IAsyncDisposable
         { "PUT", "/api/alerts/999", 401, 403, 404, 404 },
         { "PUT", "/api/alerts/999/muted", 401, 403, 404, 404 },
         { "PUT", "/api/alerts/999/groups/0123456789abcdef0123456789abcdef/muted", 401, 403, 404, 404 },
+        { "DELETE", "/api/alerts/999/groups/0123456789abcdef0123456789abcdef", 401, 403, 404, 404 },
         { "POST", "/api/alerts/999/test", 401, 403, 404, 404 },
         { "DELETE", "/api/alerts/999", 401, 403, 404, 404 },
         { "GET", "/api/audit", 401, 403, 403, 200 },

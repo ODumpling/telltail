@@ -447,7 +447,12 @@ describe('Alerts', () => {
         groups = [{ ...groups[0], muted: true }, groups[1]]
         return Response.json(groups[0])
       },
+      [`DELETE /api/alerts/1/groups/${'b'.repeat(32)}`]: () => {
+        groups = groups.filter((g) => g.id !== 'b'.repeat(32))
+        return new Response(null, { status: 204 })
+      },
     })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
 
     renderApp('/alerts')
 
@@ -474,6 +479,15 @@ describe('Alerts', () => {
 
     await actor.selectOptions(screen.getByRole('combobox', { name: 'Show history of' }), '@Service = web')
     expect(await screen.findByText(/Nothing yet/)).toBeInTheDocument()
+
+    // Removing a group asks first; declined, nothing is sent.
+    await actor.click(within(web).getByRole('button', { name: 'Remove @Service = web' }))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('no resolve is sent'))
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false)
+    confirm.mockReturnValue(true)
+    await actor.click(within(web).getByRole('button', { name: 'Remove @Service = web' }))
+    await waitFor(() => expect(within(table).queryByText('@Service = web')).not.toBeInTheDocument())
+    expect(fetchMock.mock.calls.some(([u, init]) => String(u) === `/api/alerts/1/groups/${'b'.repeat(32)}` && init?.method === 'DELETE')).toBe(true)
   })
 
   it('labels and narrows the history by the groups in it, also ones no longer tracked', async () => {

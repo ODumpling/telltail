@@ -5,6 +5,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Core.Events;
+using TellTail.Data.Alerts;
 using TellTail.Query;
 
 namespace TellTail.IntegrationTests;
@@ -151,17 +152,19 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.True(_receiver.Deliveries.Last().Json.GetProperty("reminder").GetBoolean());
 
         // api's errors leave the window, so it is missing from the results: no events, a count of 0, resolved (missing
-        // groups go first), then dropped, being OK and unmuted with nothing to keep. web fires on (and is reminded).
+        // groups go first). It is kept while within its suppression (reminded at 30 s), so it would fire suppressed if
+        // it came back now. web fires on (and is reminded).
         await Runner.EvaluateAsync(id, T0.AddSeconds(55), Ct);
         Assert.Equal(["resolved @Service = api", "firing @Service = web"], Deliveries()[^2..]);
         var resolved = _receiver.Deliveries.ToArray()[^2].Json;
         Assert.Equal(0, resolved.GetProperty("value").GetDouble());
         Assert.Equal(apiId, resolved.GetProperty("group").GetProperty("id").GetString());
         groups = await Groups(id);
-        Assert.Equal(["@Service = web"], groups.Keys);
-        Assert.Equal("firing", groups["@Service = web"].GetProperty("status").GetString());
-        Assert.Equal((1, 1, false), Brief(await State(id)));
+        Assert.Equal(["@Service = web", "@Service = api"], groups.Keys);
+        Assert.Equal(("firing", "ok"), (groups["@Service = web"].GetProperty("status").GetString(), groups["@Service = api"].GetProperty("status").GetString()));
+        Assert.Equal((2, 1, false), Brief(await State(id)));
 
+        // Past their suppression, both are dropped once OK and missing (OK and unmuted, nothing left to keep).
         await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
         Assert.Equal("resolved @Service = web", Deliveries()[^1]);
         Assert.Equal("ok", (await State(id)).GetProperty("status").GetString());
@@ -450,17 +453,36 @@ public sealed class AlertGroupTests : IAsyncLifetime
         var text = new string('x', AlertGroupKey.MaxDisplayLength - 2) + "😀 and more";
         var group = AlertGroupKey.From([("Detail", Value(text)), ("@Service", Value("api"))]);
         Assert.Equal($"Detail = {new string('x', AlertGroupKey.MaxDisplayLength - 2)}…, @Service = api", group.Name);
-        var shortened = JsonElement.Parse(group.Values).GetProperty("Detail");
-        Assert.True(AlertGroupKey.IsShortened(shortened));
-        Assert.False(AlertGroupKey.IsShortened(JsonElement.Parse(group.Values).GetProperty("@Service")));
+        Assert.Equal(["Detail"], group.Shortened);
+        Assert.True(group.IsShortened("Detail"));
+        Assert.False(group.IsShortened("@Service"));
         var link = AlertMessage.EventsLink("https://logs.example.com", "select count(*) where @Level = 'Error' group by Detail, @Service", T0, T0, group: group)!;
         Assert.Contains(Uri.EscapeDataString("(@Level = 'Error') and @Service = 'api'") + "&", link);
+
+        // A value that only looks shortened (as long as one, ending in …) is whole, and the link narrows by it.
+        var ellipsis = new string('x', AlertGroupKey.MaxDisplayLength - 1) + "…";
+        var whole = AlertGroupKey.From([("Detail", Value(ellipsis))]);
+        Assert.Empty(whole.Shortened);
+        Assert.Equal(ellipsis, JsonElement.Parse(whole.Values).GetProperty("Detail").GetString());
+        Assert.Contains(
+            Uri.EscapeDataString($"Detail = '{ellipsis}'"),
+            AlertMessage.EventsLink("https://logs.example.com", "select count(*) group by Detail", T0, T0, group: whole));
+
+        // A non-text value too long to keep is shortened to text, and said so.
+        var number = AlertGroupKey.From([("Big", JsonElement.Parse(new string('9', 300)))]);
+        Assert.Equal(["Big"], number.Shortened);
+
+        // Key names too long to keep at all: {} (the keys are unknown), nothing marked shortened.
+        var unnamed = AlertGroupKey.From([(new string('k', TellTail.Data.Alerts.AlertGroupState.MaxValuesLength), Value("api"))]);
+        Assert.Equal(("{}", 0), (unnamed.Values, unnamed.Shortened.Count));
     }
 
     [Theory]
     [InlineData("select count(*) group by Status", ">", new double[] { 5, 4 })]
     [InlineData("select max(Elapsed) group by Status", ">", new double[] { 3, 4 })]
     [InlineData("select avg(Elapsed) group by Status", "<", new double[] { 2, 4 })]
+    [InlineData("select count(distinct Region) group by Status", ">", new double[] { 5, 4 })]
+    [InlineData("select count(distinct Region) group by Status", "<", new double[] { 3, 4 })]
     public async Task Rows_that_are_the_same_group_are_one(string query, string op, double[] values)
     {
         // JSON 500 and 500.0, grouped apart by the store, read the same: one group.
@@ -501,5 +523,185 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.Equal(
             [("fired", "none", 4.0, "@Service = api"), ("resolved", "none", null, null), ("fired", "none", 4.0, null)],
             await History(id));
+    }
+
+    [Theory]
+    [InlineData(PerService, "@Service = api")]
+    [InlineData("@Level = 'Error' and @Service = 'api'", "-")]
+    public async Task A_group_that_resolves_and_comes_back_within_its_suppression_fires_suppressed_as_an_ungrouped_rule_does(string query, string name)
+    {
+        var id = await Create(Rule(query, suppressFor: "5m"));
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+
+        // Quiet: resolved (a group is kept, being within its suppression). Back within 5 minutes of the firing: fires,
+        // suppressed, rather than notifying afresh every time it flaps.
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        if (name != "-")
+        {
+            Assert.Equal("ok", (await Groups(id))[name].GetProperty("status").GetString());
+        }
+
+        await Errors("api", 4, T0.AddMinutes(3));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(3).AddSeconds(10), Ct);
+        Assert.Equal([$"firing {name}", $"resolved {name}"], Deliveries());
+        Assert.Equal(("fired", "suppressed"), (await History(id)).Select(h => (h.Kind, h.Delivery)).First());
+
+        // Still firing once the suppression has passed: its firing goes out (not as a reminder).
+        await Errors("api", 4, T0.AddMinutes(5));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(5).AddSeconds(10), Ct);
+        Assert.Equal([$"firing {name}", $"resolved {name}", $"firing {name}"], Deliveries());
+        Assert.False(_receiver.Deliveries.Last().Json.GetProperty("reminder").GetBoolean());
+
+        // Resolved again, and quiet past its suppression (a group is dropped then): back, it notifies at once.
+        await Runner.EvaluateAsync(id, T0.AddMinutes(7), Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(11), Ct);
+        if (name != "-")
+        {
+            Assert.Empty(await Groups(id));
+        }
+
+        await Errors("api", 4, T0.AddMinutes(12));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(12).AddSeconds(10), Ct);
+        Assert.Equal([$"firing {name}", $"resolved {name}", $"firing {name}", $"resolved {name}", $"firing {name}"], Deliveries());
+    }
+
+    [Fact]
+    public async Task A_muted_group_firing_on_no_events_is_removed_once_missing_for_its_expiry()
+    {
+        var id = await Create(Rule(op: "<", threshold: 1, suppressFor: "0s"));
+        await Errors("api", 1, T0.AddSeconds(-10));
+        await Errors("web", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        Assert.Equal(["firing @Service = api", "firing @Service = web"], Deliveries().Order(StringComparer.Ordinal));
+        var api = (await Groups(id))["@Service = api"].GetProperty("id").GetString();
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}/groups/{api}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+
+        // Missing for a day since last seen: the muted one is removed (no resolve: it is muted), the other fires on.
+        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(-1), Ct);
+        Assert.Equal(2, (await Groups(id)).Count);
+        await Runner.EvaluateAsync(id, T0.AddDays(1), Ct);
+        Assert.Equal(["@Service = web"], (await Groups(id)).Keys);
+        Assert.Equal(2, _receiver.Deliveries.Count);
+        Assert.Equal(("removed", "muted", "@Service = api"), (await History(id, api)).Select(h => (h.Kind, h.Delivery, h.Group)).First());
+        Assert.Equal((1, 1, false), Brief(await State(id)));
+    }
+
+    [Fact]
+    public async Task An_editor_removes_a_group_without_a_resolve_and_it_comes_back_afresh()
+    {
+        var id = await Create(Rule(op: "<", threshold: 1, suppressFor: "0s"));
+        await Errors("api", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        var api = (await Groups(id))["@Service = api"].GetProperty("id").GetString();
+        Assert.Equal("firing", (await State(id)).GetProperty("status").GetString());
+
+        // Editors only; an unknown rule or group 404s.
+        var viewer = _server.CreateAuthenticatedClient(TellTail.Data.Users.Role.Viewer);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.DeleteAsync($"/api/alerts/{id}/groups/{api}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _client.DeleteAsync($"/api/alerts/{id}/groups/{new string('0', 32)}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _client.DeleteAsync($"/api/alerts/{id + 1000}/groups/{api}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await _client.DeleteAsync($"/api/alerts/{id}/groups/{api}", Ct)).StatusCode);
+
+        // Gone and recorded, the rule OK; no resolve is sent, and while missing it isn't evaluated again.
+        Assert.Empty(await Groups(id));
+        var state = await State(id);
+        Assert.Equal(("ok", (0, 0, false)), (state.GetProperty("status").GetString(), Brief(state)));
+        Assert.Equal(("removed", "none", "@Service = api"), (await History(id)).Select(h => (h.Kind, h.Delivery, h.Group)).First());
+        await Runner.EvaluateAsync(id, T0.AddMinutes(3), Ct);
+        Assert.Empty(await Groups(id));
+        Assert.Equal(["firing @Service = api"], Deliveries());
+
+        // Its events back: a new group.
+        await Errors("api", 1, T0.AddMinutes(4));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(4).AddSeconds(10), Ct);
+        Assert.Equal("ok", (await Groups(id))["@Service = api"].GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task A_channel_that_rejects_one_groups_notification_still_gets_the_others()
+    {
+        var picky = await AlertTests.CreateChannel(_client, "Picky", "webhook", _receiver.Url + "/picky");
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(
+            d.Path == "/picky" && d.Json.GetProperty("group").GetProperty("name").GetString() == "@Service = a" ? HttpStatusCode.BadRequest : null);
+        var id = await Create(Rule(threshold: 0, channels: [_hook, picky]));
+        foreach (var (service, count) in new[] { ("a", 3), ("b", 2), ("c", 1) })
+        {
+            await Errors(service, count, T0.AddSeconds(-10));
+        }
+
+        // a, first (furthest past the threshold), is rejected at once (a 4xx isn't retried): b and c still go to Picky.
+        await Runner.EvaluateAsync(id, T0, Ct);
+        string[] PickyGot() => [.. _receiver.Deliveries.Where(d => d.Path == "/picky").Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()!)];
+        Assert.Equal(["@Service = a", "@Service = b", "@Service = c"], PickyGot());
+        Assert.Equal(3, _receiver.Deliveries.Count(d => d.Path == "/hook"));
+        var history = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray().ToList();
+        Assert.StartsWith("Picky: HTTP 400", history.Single(h => h.GetProperty("groupName").GetString() == "@Service = a").GetProperty("detail").GetString());
+        Assert.DoesNotContain(history, h => h.GetProperty("detail").GetString()?.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal) == true);
+
+        // Next evaluation: only a's firing is still due for Picky; b and c aren't sent again.
+        await Runner.EvaluateAsync(id, T0.AddSeconds(10), Ct);
+        Assert.Equal(["@Service = a", "@Service = b", "@Service = c", "@Service = a"], PickyGot());
+    }
+
+    [Fact]
+    public async Task A_resolve_to_a_channel_that_failed_for_another_group_is_tried_once_rather_than_skipped()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [_hook, down]));
+        await Errors("a", 1, T0.AddSeconds(-10));
+        await Errors("b", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        int Sent(string path) => _receiver.Deliveries.Count(d => d.Path == path);
+        Assert.Equal((2, 2), (Sent("/down"), Sent("/hook")));
+
+        // Down goes down as a and b resolve and c fires: a's resolve is tried 3 times (it fails slowly), b's once (a
+        // resolve isn't sent again later, so it isn't skipped), and c's firing is skipped (it stays due).
+        failing = true;
+        await Errors("c", 1, T0.AddMinutes(2).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        Assert.Equal((2 + 3 + 1, 2 + 3), (Sent("/down"), Sent("/hook")));
+        Assert.Equal(
+            ["@Service = a", "@Service = a", "@Service = a", "@Service = b"],
+            _receiver.Deliveries.Where(d => d.Path == "/down" && d.Json.GetProperty("status").GetString() == "resolved")
+                .Select(d => d.Json.GetProperty("group").GetProperty("name").GetString()));
+        var c = (await History(id)).First(h => h.Group == "@Service = c");
+        Assert.Equal(("fired", "sent"), (c.Kind, c.Delivery));
+    }
+
+    [Fact]
+    public async Task A_group_whose_key_names_were_too_long_to_keep_is_not_taken_for_one_of_other_keys()
+    {
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: []));
+        using (var scope = _server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TellTail.Data.MetadataDbContext>();
+            db.AlertGroups.Add(new AlertGroupState
+            {
+                RuleId = id,
+                Id = new string('f', 32),
+                Name = "long…",
+                Values = "{}",
+                Status = AlertStatus.Firing,
+                FiringSince = T0,
+                LastSeenAt = T0,
+            });
+            await db.SaveChangesAsync(Ct);
+        }
+
+        // Capped (4 services, 3 evaluated) with the last one evaluated past the threshold: a missing group's value is
+        // unknown, so it stays firing. Its keys unknown ({}), it isn't resolved as if the query's keys had changed.
+        foreach (var service in new[] { "a", "b", "c", "d" })
+        {
+            await Errors(service, 1, T0.AddMinutes(1));
+        }
+
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1).AddSeconds(10), Ct);
+        Assert.Equal("firing", (await Groups(id))["long…"].GetProperty("status").GetString());
+        Assert.DoesNotContain(await History(id), h => h.Group == "long…");
     }
 }

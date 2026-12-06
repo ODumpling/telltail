@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
-namespace TellTail.Data.Migrations.Sqlite
+namespace TellTail.Data.Migrations.Postgres
 {
     /// <inheritdoc />
     public partial class AlertGroups : Migration
@@ -14,21 +14,21 @@ namespace TellTail.Data.Migrations.Sqlite
             migrationBuilder.AddColumn<bool>(
                 name: "GroupsCapped",
                 table: "AlertRules",
-                type: "INTEGER",
+                type: "boolean",
                 nullable: false,
                 defaultValue: false);
 
             migrationBuilder.AddColumn<string>(
                 name: "GroupId",
                 table: "AlertHistory",
-                type: "TEXT",
+                type: "character varying(32)",
                 maxLength: 32,
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
                 name: "GroupName",
                 table: "AlertHistory",
-                type: "TEXT",
+                type: "character varying(1000)",
                 maxLength: 1000,
                 nullable: true);
 
@@ -36,18 +36,19 @@ namespace TellTail.Data.Migrations.Sqlite
                 name: "AlertGroups",
                 columns: table => new
                 {
-                    RuleId = table.Column<int>(type: "INTEGER", nullable: false),
-                    Id = table.Column<string>(type: "TEXT", maxLength: 32, nullable: false),
-                    Name = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: false),
-                    Values = table.Column<string>(type: "TEXT", maxLength: 4000, nullable: false),
-                    Status = table.Column<string>(type: "TEXT", maxLength: 16, nullable: false),
-                    LastValue = table.Column<double>(type: "REAL", nullable: true),
-                    LastSeenAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
-                    FiringSince = table.Column<DateTimeOffset>(type: "TEXT", nullable: true),
-                    FiringNotified = table.Column<bool>(type: "INTEGER", nullable: false),
-                    LastNotifiedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: true),
-                    Muted = table.Column<bool>(type: "INTEGER", nullable: false),
-                    Channels = table.Column<string>(type: "TEXT", nullable: false)
+                    RuleId = table.Column<int>(type: "integer", nullable: false),
+                    Id = table.Column<string>(type: "character varying(32)", maxLength: 32, nullable: false),
+                    Name = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: false),
+                    Values = table.Column<string>(type: "character varying(4000)", maxLength: 4000, nullable: false),
+                    Shortened = table.Column<string>(type: "text", nullable: false),
+                    Status = table.Column<string>(type: "character varying(16)", maxLength: 16, nullable: false),
+                    LastValue = table.Column<double>(type: "double precision", nullable: true),
+                    LastSeenAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    FiringSince = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                    FiringNotified = table.Column<bool>(type: "boolean", nullable: false),
+                    LastNotifiedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                    Muted = table.Column<bool>(type: "boolean", nullable: false),
+                    Channels = table.Column<string>(type: "text", nullable: false)
                 },
                 constraints: table =>
                 {

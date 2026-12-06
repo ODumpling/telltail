@@ -1247,7 +1247,7 @@ export type AlertRule = AlertRuleInput & {
 export type AlertHistoryEntry = {
   id: number
   at: string
-  kind: 'fired' | 'reminder' | 'resolved' | 'error' | 'test' | 'capped'
+  kind: 'fired' | 'reminder' | 'resolved' | 'error' | 'test' | 'capped' | 'removed'
   value: number | null
   delivery: 'none' | 'sent' | 'failed' | 'muted' | 'suppressed'
   detail: string | null
@@ -1282,6 +1282,11 @@ export const alertGroupsQuery = (id: number) =>
 /** Mutes or unmutes one group of a grouped rule (the rule's own mute silences every group). */
 export async function setAlertGroupMuted(id: number, groupId: string, muted: boolean): Promise<AlertGroup> {
   return (await (await send('PUT', `/api/alerts/${id}/groups/${encodeURIComponent(groupId)}/muted`, { muted })).json()) as AlertGroup
+}
+
+/** Removes one group of a grouped rule (no resolve is sent); it starts afresh if an evaluation returns it again. */
+export async function deleteAlertGroup(id: number, groupId: string): Promise<void> {
+  await send('DELETE', `/api/alerts/${id}/groups/${encodeURIComponent(groupId)}`)
 }
 
 export async function createAlert(rule: AlertRuleInput): Promise<AlertRule> {

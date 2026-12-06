@@ -188,6 +188,11 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         group.Property(g => g.Name).HasMaxLength(AlertGroupState.MaxNameLength);
         group.Property(g => g.Values).HasMaxLength(AlertGroupState.MaxValuesLength);
         group.Property(g => g.Status).HasConversion<string>().HasMaxLength(16);
+        group.Property(g => g.Shortened).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<List<string>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<List<string>>(
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, s) => HashCode.Combine(hash, s)), v => v.ToList()));
         group.Property(g => g.Channels).HasConversion(
             v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
             v => JsonSerializer.Deserialize<List<AlertGroupChannel>>(v, (JsonSerializerOptions?)null) ?? new(),

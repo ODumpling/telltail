@@ -29,6 +29,7 @@ public static class AlertEndpoints
         manage.MapPut("/{id:int}", Update).WithName("UpdateAlert");
         manage.MapPut("/{id:int}/muted", Mute).WithName("MuteAlert");
         manage.MapPut("/{id:int}/groups/{groupId}/muted", MuteGroup).WithName("MuteAlertGroup");
+        manage.MapDelete("/{id:int}/groups/{groupId}", DeleteGroup).WithName("DeleteAlertGroup");
         manage.MapDelete("/{id:int}", Delete).WithName("DeleteAlert");
         manage.MapPost("/{id:int}/test", Test).WithName("TestAlert");
         alerts.MapAlertChannelEndpoints();
@@ -88,6 +89,26 @@ public static class AlertEndpoints
             request.Muted ? AuditActions.AlertGroupMute : AuditActions.AlertGroupUnmute, Target(rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Ok(ToDto(group));
+    }
+
+    /// <summary>
+    /// Removes one group of a grouped rule (state, mute, deliveries; no resolve is sent): for a group that is gone for
+    /// good but would never resolve, such as one firing on no events. It starts afresh if the results have it again.
+    /// </summary>
+    private static async Task<IResult> DeleteGroup(
+        int id, string groupId, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        // The change and its audit entry commit together.
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        if (await rules.GetAsync(id, cancellationToken) is not { } rule
+            || await rules.DeleteGroupAsync(id, groupId, cancellationToken) is not { } group)
+        {
+            return TypedResults.NotFound();
+        }
+
+        await audit.RecordAsync(AuditActions.AlertGroupDelete, Target(rule), $"Group: {group.Name}", cancellationToken: cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return TypedResults.NoContent();
     }
 
     private static async Task<IResult> Create(
@@ -369,7 +390,7 @@ public static class AlertEndpoints
         DateTimeOffset? LastNotifiedAt,
         bool Muted);
 
-    /// <param name="Kind"><c>fired</c>, <c>reminder</c>, <c>resolved</c>, <c>error</c>, <c>test</c> or <c>capped</c>.</param>
+    /// <param name="Kind"><c>fired</c>, <c>reminder</c>, <c>resolved</c>, <c>error</c>, <c>test</c>, <c>capped</c> or <c>removed</c>.</param>
     /// <param name="Delivery"><c>none</c>, <c>sent</c>, <c>failed</c>, <c>muted</c> or <c>suppressed</c>.</param>
     /// <param name="GroupId">The group of a grouped rule the entry is about; null for the rule as a whole.</param>
     /// <param name="GroupName">That group in words.</param>

@@ -196,9 +196,10 @@ public sealed partial class AlertRunner(
                 await db.SaveChangesAsync(cancellationToken);
                 break;
             }
-            catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count > 0 && ex.Entries.All(e => e.Entity is AlertRuleChannel))
+            catch (DbUpdateConcurrencyException ex) when (ex.Entries.Count > 0 && ex.Entries.All(e => e.Entity is AlertRuleChannel or AlertGroupState))
             {
-                // A channel was changed or taken off the rule while it was being notified: its new state wins.
+                // A channel was changed or taken off the rule while it was being notified, or a group removed while it
+                // was being evaluated: the new state wins.
                 foreach (var entry in ex.Entries)
                 {
                     entry.State = EntityState.Detached;

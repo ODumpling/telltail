@@ -23,6 +23,15 @@ public sealed record AlertNotification(
 {
     /// <summary>Checked before each attempt to each channel (none for tests): stops deliveries that are no longer wanted.</summary>
     public Func<NotificationChannel, DeliveryGate>? Gate { get; init; }
+
+    /// <summary>
+    /// Channels (by id) this notification is tried once for, without retries: ones that already failed slowly for another
+    /// group in the same evaluation, so a resolve to them costs at most one attempt.
+    /// </summary>
+    public IReadOnlySet<int>? SingleAttempt { get; init; }
+
+    /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
+    public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;
 }
 
 /// <summary>The outcome of one delivery.</summary>
@@ -31,9 +40,16 @@ public sealed record AlertNotification(
 /// Not (or no longer) attempted because it isn't wanted any more (see <see cref="AlertNotification.Gate"/>) or the
 /// server is stopping: says nothing about the channel.
 /// </param>
-public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false)
+/// <param name="Retryable">
+/// The last attempt failed in a way that is retried (a network error, a timeout, HTTP 5xx, 408 or 429, an SMTP 4xx, a
+/// plugin asking for it): a failure that may have taken up to a timeout, unlike a rejection answered at once.
+/// </param>
+public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Retryable = false)
 {
     public bool Delivered => Error is null;
+
+    /// <summary>A failure that took time (retried, or of a kind that is): the channel may be down or hanging.</summary>
+    public bool Slow => !Delivered && !Stopped && (Attempts > 1 || Retryable);
 }
 
 /// <summary>Delivers to one kind of channel (webhook, email, ...). Registered as a singleton; one call per channel and notification.</summary>

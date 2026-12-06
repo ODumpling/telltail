@@ -77,6 +77,49 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         return updated == 0 ? null : await db.AlertGroups.AsNoTracking().SingleOrDefaultAsync(g => g.RuleId == id && g.Id == groupId, cancellationToken);
     }
 
+    /// <summary>What the history records for a group an Editor removed.</summary>
+    public const string GroupRemovedDetail = "Removed by an Editor; no resolve is sent.";
+
+    /// <summary>
+    /// Removes one group of a rule (its state, mute and deliveries; no resolve is sent, and the group starts afresh if
+    /// the results have it again), records that in the history and summarizes the rule's state from the groups left;
+    /// null if the rule or group doesn't exist (or went meanwhile).
+    /// </summary>
+    public async Task<AlertGroupState?> DeleteGroupAsync(int id, string groupId, CancellationToken cancellationToken = default)
+    {
+        var rule = await db.AlertRules.Include(r => r.Groups).AsSingleQuery().SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
+        if (rule?.Groups.FirstOrDefault(g => g.Id == groupId) is not { } group)
+        {
+            return null;
+        }
+
+        db.AlertGroups.Remove(group);
+        rule.Groups.Remove(group);
+        AlertEvaluator.Summarize(rule);
+        db.AlertHistory.Add(new AlertHistoryEntry
+        {
+            RuleId = id,
+            At = time.GetUtcNow(),
+            Kind = AlertHistoryKind.Removed,
+            Value = group.LastValue,
+            Delivery = AlertDelivery.None,
+            Detail = GroupRemovedDetail,
+            GroupId = group.Id,
+            GroupName = group.Name,
+        });
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            // Dropped by the scheduler meanwhile.
+            return null;
+        }
+
+        return group;
+    }
+
     /// <summary>The new rule, or why the input is invalid.</summary>
     public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, CancellationToken cancellationToken = default)
     {

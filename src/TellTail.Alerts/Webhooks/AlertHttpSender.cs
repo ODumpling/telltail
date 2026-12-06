@@ -37,6 +37,9 @@ public sealed partial class AlertHttpSender : IDisposable
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("TellTail-Alerts/1.0");
     }
 
+    /// <summary>Attempts per notification (<c>Alerts:Webhook:MaxAttempts</c>).</summary>
+    public int MaxAttempts => _options.MaxAttempts;
+
     /// <summary>
     /// Null if <paramref name="url"/> can be saved: absolute http(s), at most <paramref name="maxLength"/> characters,
     /// and if the host is an IP address, one the policy allows. Host names are checked when sending.
@@ -58,10 +61,12 @@ public sealed partial class AlertHttpSender : IDisposable
 
     /// <summary>
     /// POSTs <paramref name="body"/> as JSON; <paramref name="configure"/> adds headers to each attempt, which
-    /// <paramref name="gate"/> (if any) allows first.
+    /// <paramref name="gate"/> (if any) allows first. Makes <paramref name="maxAttempts"/> attempts (default
+    /// <c>Alerts:Webhook:MaxAttempts</c>).
     /// </summary>
     public async Task<DeliveryResult> PostJsonAsync(
-        string channel, string url, byte[] body, Action<HttpRequestMessage>? configure, DeliveryGate? gate, CancellationToken cancellationToken)
+        string channel, string url, byte[] body, Action<HttpRequestMessage>? configure, DeliveryGate? gate, CancellationToken cancellationToken,
+        int? maxAttempts = null)
     {
         if (Validate(url, int.MaxValue) is { } invalid)
         {
@@ -69,7 +74,7 @@ public sealed partial class AlertHttpSender : IDisposable
         }
 
         return await DeliveryRetry.RunAsync(
-            _options.MaxAttempts,
+            maxAttempts ?? _options.MaxAttempts,
             _options.RetryDelay,
             _time,
             ct => AttemptAsync(url, body, configure, ct),

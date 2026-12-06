@@ -50,6 +50,7 @@ const actionLabels: Record<string, string> = {
   'alert.unmute': 'Alert rule unmuted',
   'alert.group_mute': 'Alert group muted',
   'alert.group_unmute': 'Alert group unmuted',
+  'alert.group_delete': 'Alert group removed',
   'alert.delete': 'Alert rule deleted',
   'alert.test': 'Alert test sent',
   'channel.create': 'Channel created',

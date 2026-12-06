@@ -78,7 +78,7 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
 
         var mime = Compose(message, from, recipients);
         return await DeliveryRetry.RunAsync(
-            _options.MaxAttempts,
+            message.Notification.AttemptsFor(channel, _options.MaxAttempts),
             _options.RetryDelay,
             time,
             ct => AttemptAsync(mime, ct),

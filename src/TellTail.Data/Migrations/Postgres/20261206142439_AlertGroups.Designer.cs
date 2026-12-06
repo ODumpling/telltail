@@ -12,7 +12,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Postgres
 {
     [DbContext(typeof(PostgresMetadataDbContext))]
-    [Migration("20261206131518_AlertGroups")]
+    [Migration("20261206142439_AlertGroups")]
     partial class AlertGroups
     {
         /// <inheritdoc />
@@ -249,6 +249,10 @@ namespace TellTail.Data.Migrations.Postgres
                         .IsRequired()
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
+
+                    b.Property<string>("Shortened")
+                        .IsRequired()
+                        .HasColumnType("text");
 
                     b.Property<string>("Status")
                         .IsRequired()

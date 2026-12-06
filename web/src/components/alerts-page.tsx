@@ -19,6 +19,7 @@ import {
   channelsQuery,
   createAlert,
   deleteAlert,
+  deleteAlertGroup,
   errorsFrom,
   setAlertGroupMuted,
   setAlertMuted,
@@ -268,6 +269,7 @@ const kindLabels: Record<AlertHistoryEntry['kind'], string> = {
   error: 'Query error',
   test: 'Test',
   capped: 'Too many groups',
+  removed: 'Group removed',
 }
 
 const deliveryLabels: Record<AlertHistoryEntry['delivery'], string> = {
@@ -413,7 +415,7 @@ function RuleDetails({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
   )
 }
 
-/** A grouped rule's groups, each with its own state; Editors mute and unmute them one by one. */
+/** A grouped rule's groups, each with its own state; Editors mute, unmute and remove them one by one. */
 function GroupsSection({ rule, canEdit }: { rule: AlertRule; canEdit: boolean }) {
   const { data, isPending, isError } = useQuery(alertGroupsQuery(rule.id))
 
@@ -470,6 +472,13 @@ function GroupRow({ rule, group, canEdit }: { rule: AlertRule; group: AlertGroup
     onError: (e) => setError(errorsFrom(e, 'Couldn’t save. Try again.').form ?? 'Couldn’t save. Try again.'),
     onSettled: () => queryClient.invalidateQueries({ queryKey: alertGroupsQuery(rule.id).queryKey }),
   })
+  const remove = useMutation({
+    mutationFn: () => deleteAlertGroup(rule.id, group.id),
+    onMutate: () => setError(null),
+    onError: (e) => setError(errorsFrom(e, 'Couldn’t remove. Try again.').form ?? 'Couldn’t remove. Try again.'),
+    // The rule's state and history change with it.
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['alerts'] }),
+  })
 
   return (
     <TableRow>
@@ -485,15 +494,33 @@ function GroupRow({ rule, group, canEdit }: { rule: AlertRule; group: AlertGroup
       <TableCell className="whitespace-nowrap text-muted-foreground">{formatTime(group.lastSeenAt)}</TableCell>
       {canEdit && (
         <TableCell className="text-right">
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={mute.isPending}
-            aria-label={`${group.muted ? 'Unmute' : 'Mute'} ${group.name}`}
-            onClick={() => mute.mutate()}
-          >
-            {group.muted ? 'Unmute' : 'Mute'}
-          </Button>
+          <div className="flex justify-end gap-1">
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={mute.isPending || remove.isPending}
+              aria-label={`${group.muted ? 'Unmute' : 'Mute'} ${group.name}`}
+              onClick={() => mute.mutate()}
+            >
+              {group.muted ? 'Unmute' : 'Mute'}
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={mute.isPending || remove.isPending}
+              aria-label={`Remove ${group.name}`}
+              onClick={() => {
+                if (
+                  window.confirm(
+                    `Remove “${group.name}”? Its state and mute are forgotten and no resolve is sent; it comes back as a new group if the query returns it again.`,
+                  )
+                )
+                  remove.mutate()
+              }}
+            >
+              Remove
+            </Button>
+          </div>
           {error && (
             <p role="alert" className="mt-1 text-xs text-destructive">
               {error}

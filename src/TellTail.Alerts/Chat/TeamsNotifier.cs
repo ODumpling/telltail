@@ -16,7 +16,9 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
     public ChannelKind Kind => ChannelKind.Teams;
 
     public Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, DeliveryGate? gate, CancellationToken cancellationToken) =>
-        http.PostJsonAsync(channel.Name, channel.Url ?? "", JsonSerializer.SerializeToUtf8Bytes(Payload(message)), null, gate, cancellationToken);
+        http.PostJsonAsync(
+            channel.Name, channel.Url ?? "", JsonSerializer.SerializeToUtf8Bytes(Payload(message)), null, gate, cancellationToken,
+            message.Notification.AttemptsFor(channel, http.MaxAttempts));
 
     public static JsonObject Payload(AlertMessage m)
     {

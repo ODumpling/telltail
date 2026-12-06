@@ -12,9 +12,9 @@ namespace TellTail.Alerts;
 /// A group of a grouped rule, from a result row: its stable <see cref="Id"/> (a hash of the key columns and their full
 /// values, taken in column-name order, so it is the same on every evaluation and node and whatever order the query lists
 /// the keys in), its <see cref="Name"/> in words (control characters written out) and its key <see cref="Values"/> as a
-/// JSON object.
+/// JSON object, with the key columns whose value there was <see cref="Shortened"/>.
 /// </summary>
-public sealed record AlertGroupKey(string Id, string Name, string Values)
+public sealed record AlertGroupKey(string Id, string Name, string Values, IReadOnlyList<string> Shortened)
 {
     /// <summary>What a missing (null) key value reads as.</summary>
     public const string None = "(none)";
@@ -63,11 +63,12 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
 
         var id = Convert.ToHexStringLower(SHA256.HashData(canonical.WrittenSpan))[..AlertGroupState.IdLength];
         var text = string.Join(", ", key.Select(k => $"{Escape(k.Name)} = {Display(k.Value)}"));
-        return new AlertGroupKey(id, Shorten(text, AlertGroupState.MaxNameLength), ValuesJson(key));
+        var (values, shortened) = ValuesJson(key);
+        return new AlertGroupKey(id, Shorten(text, AlertGroupState.MaxNameLength), values, shortened);
     }
 
     /// <summary>The group a stored state is for.</summary>
-    public static AlertGroupKey Of(AlertGroupState group) => new(group.Id, group.Name, group.Values);
+    public static AlertGroupKey Of(AlertGroupState group) => new(group.Id, group.Name, group.Values, group.Shortened);
 
     /// <summary>
     /// A key value as text: a string as is (control characters written out, see <see cref="Escape"/>), <see cref="None"/>
@@ -109,12 +110,10 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
     }
 
     /// <summary>
-    /// Whether a value of <see cref="Values"/> stands in for a longer one: text shortened to one of the lengths values are
-    /// shortened to, ending in <c>…</c>. It can't be matched against events.
+    /// Whether the value of key column <paramref name="name"/> in <see cref="Values"/> stands in for a longer one (it was
+    /// shortened): it can't be matched against events.
     /// </summary>
-    public static bool IsShortened(JsonElement value) =>
-        value.ValueKind == JsonValueKind.String && value.GetString() is { } text && text.EndsWith('…')
-        && ValueLimits.Any(limit => text.Length == limit || text.Length == limit - 1);
+    public bool IsShortened(string name) => Shortened.Contains(name, StringComparer.Ordinal);
 
     /// <summary>A result cell as JSON (see <c>AggregateResult</c> for what cells hold).</summary>
     public static JsonElement ToJson(object? cell) => cell switch
@@ -129,13 +128,14 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
 
     private static bool IsControl(char c) => c < 0x20 || c == 0x7F;
 
-    // {"@Service":"checkout",...}: JSON (so control characters are escaped). Long values are kept as shortened text,
-    // shorter until the whole fits the column; the names are kept whole (they come from the query, and say which keys
-    // the group is for).
-    private static string ValuesJson(IReadOnlyList<(string Name, JsonElement Value)> key)
+    // {"@Service":"checkout",...}: JSON (so control characters are escaped), and the names of the values shortened. Long
+    // values are kept as shortened text, shorter until the whole fits the column; the names are kept whole (they come
+    // from the query, and say which keys the group is for). Names too long for even that: {} (the keys are unknown).
+    private static (string Json, List<string> Shortened) ValuesJson(IReadOnlyList<(string Name, JsonElement Value)> key)
     {
         foreach (var limit in ValueLimits)
         {
+            var shortened = new List<string>();
             var buffer = new ArrayBufferWriter<byte>();
             using (var writer = new Utf8JsonWriter(buffer))
             {
@@ -144,9 +144,12 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
                 {
                     writer.WritePropertyName(name);
                     var raw = value.GetRawText();
-                    if (raw.Length > limit)
+                    var text = value.ValueKind == JsonValueKind.String ? value.GetString()! : raw;
+                    if (raw.Length > limit && Shorten(text, limit) is var cut && (cut != text || value.ValueKind != JsonValueKind.String))
                     {
-                        writer.WriteStringValue(Shorten(value.ValueKind == JsonValueKind.String ? value.GetString()! : raw, limit));
+                        // (A string whose JSON is long only for its escapes is whole at this limit: kept as is.)
+                        writer.WriteStringValue(cut);
+                        shortened.Add(name);
                     }
                     else
                     {
@@ -160,11 +163,11 @@ public sealed record AlertGroupKey(string Id, string Name, string Values)
             var json = Encoding.UTF8.GetString(buffer.WrittenSpan);
             if (json.Length <= AlertGroupState.MaxValuesLength)
             {
-                return json;
+                return (json, shortened);
             }
         }
 
-        return "{}";
+        return ("{}", []);
     }
 
     // Never between the two halves of a surrogate pair (half of one isn't text a store takes).

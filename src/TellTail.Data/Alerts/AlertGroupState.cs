@@ -36,8 +36,8 @@ public interface IChannelDelivery
 /// <summary>
 /// One group of a grouped rule (<c>select count(*) where … group by @Service</c>): its own state, mute and per-channel
 /// delivery, like an ungrouped rule's. Keyed by <see cref="Id"/>, a hash of the group's key columns and values. Written
-/// by the scheduler, except <see cref="Muted"/>; dropped once it is OK and missing from the results (see
-/// <c>AlertEvaluator</c> for when it is kept).
+/// by the scheduler, except <see cref="Muted"/>; dropped once it is missing from the results and has nothing left to
+/// keep (see <c>AlertEvaluator</c>), or removed by an Editor.
 /// </summary>
 public sealed class AlertGroupState : IAlertSeriesState
 {
@@ -61,6 +61,12 @@ public sealed class AlertGroupState : IAlertSeriesState
 
     /// <summary>The key as a JSON object, column name → value (null when missing; very long values shortened to text).</summary>
     public required string Values { get; set; }
+
+    /// <summary>
+    /// The key columns whose value in <see cref="Values"/> was shortened (so stands in for a longer one, which events
+    /// can't be matched against).
+    /// </summary>
+    public List<string> Shortened { get; set; } = [];
 
     public AlertStatus Status { get; set; }
 

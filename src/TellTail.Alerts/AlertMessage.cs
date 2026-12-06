@@ -123,7 +123,7 @@ public sealed record AlertMessage(
             foreach (var key in values.RootElement.EnumerateObject())
             {
                 // A shortened value would match nothing (or the wrong events): its key is left out.
-                var literal = AlertGroupKey.IsShortened(key.Value) ? null : key.Value.ValueKind switch
+                var literal = group.IsShortened(key.Name) ? null : key.Value.ValueKind switch
                 {
                     JsonValueKind.String => new StringLiteral(key.Value.GetString()!, default).ToString(),
                     JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False => key.Value.GetRawText(),

@@ -23,6 +23,12 @@ public enum AlertHistoryKind
     /// when that starts).
     /// </summary>
     Capped,
+
+    /// <summary>
+    /// A group was removed: by an Editor, or because it was muted and missing from the results for long (see
+    /// <c>AlertEvaluator.GroupExpiry</c>). No resolve is sent.
+    /// </summary>
+    Removed,
 }
 
 /// <summary>What became of the notification for a history entry.</summary>
