@@ -72,6 +72,19 @@ public sealed class BackupCliTests : IDisposable
         Assert.Equal(ExitCodes.Usage, piped.Code);
         Assert.Contains("--yes", piped.Error, StringComparison.Ordinal);
 
+        // A file larger than a server restores isn't uploaded.
+        Assert.Equal(MetadataBackup.MaxArchiveBytes, AdminCommands.MaxArchiveBytes);
+        var large = Path.Combine(_folder, "large.ttbackup");
+        await using (var file = File.Create(large))
+        {
+            file.SetLength(AdminCommands.MaxArchiveBytes + 1);
+        }
+
+        var tooLarge = await RunAsync(server, ["admin", "backup", "restore", large, "--yes"]);
+        Assert.Equal(ExitCodes.Error, tooLarge.Code);
+        Assert.Contains("larger than a restore takes", tooLarge.Error, StringComparison.Ordinal);
+        File.Delete(large);
+
         var wrongFile = Path.Combine(_folder, "wrong.txt");
         await File.WriteAllTextAsync(wrongFile, "not the passphrase at all\n", Ct);
         var wrong = await RunAsync(server, ["admin", "backup", "restore", path, "--yes", "--passphrase-file", wrongFile]);

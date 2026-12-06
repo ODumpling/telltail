@@ -53,8 +53,9 @@ public sealed record BackupFile(string Name, long Size, DateTimeOffset CreatedAt
 /// Backs up and restores the metadata store (<see cref="MetadataBackup"/>) for the API, and writes scheduled backups
 /// with retention (<see cref="BackupScheduler"/>). One restore runs at a time: it replaces the metadata (and records
 /// itself in the audit log) in one transaction under the <see cref="UserAuthentication.UserGate"/>, with this node's alert
-/// evaluations and HTTP check runs paused (<see cref="MetadataRestoreGate"/>), then makes this node's caches read it
-/// again (other nodes pick it up on their next refresh).
+/// evaluations and HTTP check runs paused (<see cref="MetadataRestoreGate"/>; in scaled mode they run on the leader, so
+/// only a restore on the leader pauses them), then makes this node's caches read it again (other nodes pick it up on
+/// their next refresh).
 /// </summary>
 public sealed partial class MetadataBackups(
     IServiceScopeFactory scopes,
@@ -133,16 +134,25 @@ public sealed partial class MetadataBackups(
                 // Key derivation is deliberately slow: off the request thread.
                 contents = await Task.Run(() => MetadataBackup.Open(db, archive, passphrase), cancellationToken);
                 var summary = contents.Summary;
+                // Only this node's evaluations and runs: in scaled mode the leader's, unless this is the leader (see MetadataRestoreGate).
                 using (await restores.PauseAsync(cancellationToken))
                 {
-                    await using var held = await gate.EnterAsync(db, cancellationToken);
-                    await MetadataBackup.RestoreAsync(db, contents, cancellationToken);
-                    await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
-                        AuditActions.BackupRestore,
-                        BackupEndpoints.Target,
-                        $"{Rows(summary.Rows)} in {summary.Tables.Count} tables from a backup taken {summary.CreatedAt.ToString("u", CultureInfo.InvariantCulture)} (schema {summary.Schema}, {summary.Provider})",
-                        cancellationToken: cancellationToken);
-                    await held.CommitAsync(cancellationToken);
+                    try
+                    {
+                        await using var held = await gate.EnterAsync(db, cancellationToken);
+                        await MetadataBackup.RestoreAsync(db, contents, cancellationToken);
+                        await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
+                            AuditActions.BackupRestore,
+                            BackupEndpoints.Target,
+                            $"{Rows(summary.Rows)} in {summary.Tables.Count} tables from a backup taken {summary.CreatedAt.ToString("u", CultureInfo.InvariantCulture)} (schema {summary.Schema}, {summary.Provider})",
+                            cancellationToken: cancellationToken);
+                        await held.CommitAsync(cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not BackupException && MetadataBackup.IsBusy(ex))
+                    {
+                        // Taking the write lock, or committing.
+                        throw new BackupException(BackupError.Busy, "The metadata store is busy (a lock couldn't be taken); nothing was restored. Try again.", ex);
+                    }
                 }
             }
 
@@ -206,10 +216,7 @@ public sealed partial class MetadataBackups(
                 var (archive, summary) = await CreateAsync(passphrase, cancellationToken);
                 var folder = Directory;
                 CreatePrivateDirectory(folder);
-                foreach (var stale in System.IO.Directory.EnumerateFiles(folder, FilePrefix + "*.tmp"))
-                {
-                    File.Delete(stale);
-                }
+                DeleteStaleTemporaryFiles(folder);
 
                 var name = FileName(summary.CreatedAt);
                 var path = Path.Combine(folder, name);
@@ -249,6 +256,23 @@ public sealed partial class MetadataBackups(
         finally
         {
             _scheduled.Release();
+        }
+    }
+
+    /// <summary>
+    /// Deletes temporary files a backup left behind (a crash, a full disk) once they are an interval old (at least an
+    /// hour): on a folder the nodes share, a newer one may be the previous leader's, still being written.
+    /// </summary>
+    private void DeleteStaleTemporaryFiles(string folder)
+    {
+        var age = options.Value.Interval > TimeSpan.FromHours(1) ? options.Value.Interval : TimeSpan.FromHours(1);
+        var before = time.GetUtcNow() - age;
+        foreach (var stale in System.IO.Directory.EnumerateFiles(folder, FilePrefix + "*" + MetadataBackup.FileExtension + ".tmp"))
+        {
+            if (File.GetLastWriteTimeUtc(stale) < before.UtcDateTime)
+            {
+                File.Delete(stale);
+            }
         }
     }
 

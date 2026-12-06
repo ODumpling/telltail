@@ -6,4 +6,8 @@
     <ProjectReference Include="..\TellTail.Storage.Embedded\TellTail.Storage.Embedded.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+  </ItemGroup>
+
 </Project>

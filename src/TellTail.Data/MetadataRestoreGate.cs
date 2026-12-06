@@ -5,8 +5,10 @@ namespace TellTail.Data;
 /// metadata restore onto the restored rows. A writer takes <see cref="Generation"/> before it reads, and saves through
 /// <see cref="TryEnterAsync"/>, which waits while a restore runs and refuses once the generation changed;
 /// <see cref="PauseAsync"/> (a restore) changes the generation, waits for saves in progress and holds new ones back until
-/// it ends (when the generation changes again, so what was read meanwhile isn't saved either). Only this node pauses:
-/// another node may still save an evaluation it had read before the restore.
+/// it ends (when the generation changes again, so what was read meanwhile isn't saved either). Only this node pauses: in
+/// scaled mode alert evaluations and scheduled HTTP check runs are the leader's, so a restore on another node doesn't
+/// hold them back, and the leader may still save one it had read before the restore (the next evaluation or run reads
+/// the restored rows). There is deliberately no cross-node epoch: restore through the leader to avoid that.
 /// </summary>
 public sealed class MetadataRestoreGate
 {

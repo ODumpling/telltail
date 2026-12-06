@@ -215,6 +215,52 @@ public sealed class BackupTests : IDisposable
     }
 
     [Fact]
+    public async Task A_backup_is_a_snapshot_that_holds_back_neither_writers_nor_readers_while_it_is_read()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/signals", new { title = "Before", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+        using var scope = server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+
+        // Once the snapshot is taken (before it is read), a change commits and a read after it sees it, without waiting
+        // for the backup (on SQLite a reader lock held meanwhile would make the commit hold back every new reader).
+        var (archive, summary) = await MetadataBackup.CreateAsync(db, Passphrase, null, DateTimeOffset.UtcNow, BackupCipher.MinIterations, async () =>
+        {
+            var timeout = TimeSpan.FromSeconds(10);
+            var created = await admin.PostAsJsonAsync("/api/signals", new { title = "During", filter = "@Level = 'Error'" }, Ct).WaitAsync(timeout, Ct);
+            created.EnsureSuccessStatusCode();
+            var signals = await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct).WaitAsync(timeout, Ct);
+            Assert.Equal(2, signals!.Count);
+        }, Ct);
+
+        // The backup is what was there when the snapshot was taken.
+        using var input = new GZipStream(new MemoryStream(BackupCipher.Decrypt(archive, Passphrase)), CompressionMode.Decompress);
+        var document = JsonNode.Parse(input)!;
+        Assert.Equal(["Before"], document["tables"]!["Signals"]!.AsArray().Select(s => s!["Title"]!.GetValue<string>()));
+        Assert.Equal(1, summary.Tables.Single(t => t.Table == "Signals").Rows);
+    }
+
+    [Fact]
+    public async Task A_backup_whose_contents_are_larger_than_a_restore_takes_is_refused_as_too_large()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        using var compressed = new MemoryStream();
+        await using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            var zeros = new byte[1024 * 1024];
+            for (var i = 0; i <= MetadataBackup.MaxDocumentBytes / zeros.Length; i++)
+            {
+                gzip.Write(zeros);
+            }
+        }
+
+        var archive = BackupCipher.Encrypt(compressed.ToArray(), Passphrase, BackupCipher.MinIterations);
+        Assert.Contains("256 MiB", await AssertRefusedAsync(admin, archive, Passphrase, HttpStatusCode.Conflict, "too_large"), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_newer_schema_or_an_archive_without_an_enabled_admin_is_refused()
     {
         await using var server = BackupServer(_dataPath);
@@ -505,6 +551,25 @@ public sealed class BackupTests : IDisposable
         var run = await server.Services.GetRequiredService<MetadataBackups>().RunScheduledAsync(Ct);
         Assert.True(run.Succeeded, run.Error);
         Assert.Equal([run.File], Directory.GetFiles(folder).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public async Task A_scheduled_backup_deletes_only_temporary_files_older_than_an_interval()
+    {
+        // A crash left the old one; the new one may be another leader's, still being written to a shared folder.
+        var folder = Path.Combine(_dataPath, "backups");
+        Directory.CreateDirectory(folder);
+        var crashed = Path.Combine(folder, "telltail-metadata-20200101-000000-000.ttbackup.tmp");
+        var writing = Path.Combine(folder, "telltail-metadata-29990101-000000-000.ttbackup.tmp");
+        await File.WriteAllBytesAsync(crashed, [1], Ct);
+        await File.WriteAllBytesAsync(writing, [1], Ct);
+        File.SetLastWriteTimeUtc(crashed, DateTime.UtcNow.AddDays(-2));
+        await using var server = BackupServer(_dataPath, new Dictionary<string, string> { ["Backup:Passphrase"] = Passphrase });
+
+        var run = await server.Services.GetRequiredService<MetadataBackups>().RunScheduledAsync(Ct);
+        Assert.True(run.Succeeded, run.Error);
+        Assert.False(File.Exists(crashed));
+        Assert.True(File.Exists(writing));
     }
 
     [Fact]

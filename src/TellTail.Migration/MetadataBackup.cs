@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
@@ -100,27 +102,64 @@ public static class MetadataBackup
     public static string CurrentSchema(DbContext db) => SchemaName(db.Database.GetMigrations().Last());
 
     /// <summary>
-    /// Reads every backed-up table in one snapshot (a transaction) and returns the encrypted archive. Refuses (with a
-    /// <see cref="BackupException"/>, <see cref="BackupError.TooLarge"/>) a backup larger than a restore takes.
+    /// Reads every backed-up table from one snapshot (<see cref="SnapshotAsync"/>) and returns the encrypted archive.
+    /// Refuses (with a <see cref="BackupException"/>, <see cref="BackupError.TooLarge"/>) a backup larger than a restore
+    /// takes, and (<see cref="BackupError.Busy"/>) one whose snapshot couldn't be taken in time.
     /// <paramref name="iterations"/>: PBKDF2 iterations (tests use fewer; at least <see cref="BackupCipher.MinIterations"/>).
     /// </summary>
-    public static async Task<(byte[] Archive, BackupSummary Summary)> CreateAsync(
+    public static Task<(byte[] Archive, BackupSummary Summary)> CreateAsync(
         MetadataDbContext db,
         string passphrase,
         string? serverVersion,
         DateTimeOffset now,
         CancellationToken cancellationToken = default,
-        int iterations = BackupCipher.DefaultIterations)
+        int iterations = BackupCipher.DefaultIterations) =>
+        CreateAsync(db, passphrase, serverVersion, now, iterations, afterSnapshot: null, cancellationToken);
+
+    /// <param name="afterSnapshot">Runs once the snapshot is taken, before it is read (tests).</param>
+    internal static async Task<(byte[] Archive, BackupSummary Summary)> CreateAsync(
+        MetadataDbContext db,
+        string passphrase,
+        string? serverVersion,
+        DateTimeOffset now,
+        int iterations,
+        Func<Task>? afterSnapshot,
+        CancellationToken cancellationToken)
+    {
+        using var buffer = new MemoryStream();
+        try
+        {
+            BackupSummary summary;
+            await using (var snapshot = await SnapshotAsync(db, cancellationToken))
+            {
+                if (afterSnapshot is not null)
+                {
+                    await afterSnapshot();
+                }
+
+                summary = await WriteDocumentAsync(snapshot.Db, buffer, serverVersion, now, cancellationToken);
+            }
+
+            CheckSize(0, buffer.Length + BackupCipher.Overhead);
+            return (BackupCipher.Encrypt(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), passphrase, iterations), summary);
+        }
+        finally
+        {
+            // It holds every secret.
+            CryptographicOperations.ZeroMemory(buffer.GetBuffer());
+        }
+    }
+
+    /// <summary>Writes the gzip-compressed JSON document of every backed-up table of <paramref name="db"/> to <paramref name="buffer"/>.</summary>
+    private static async Task<BackupSummary> WriteDocumentAsync(
+        MetadataDbContext db, MemoryStream buffer, string? serverVersion, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var provider = db.Database.IsNpgsql() ? "Postgres" : "Sqlite";
         var migration = db.Database.GetMigrations().Last();
         var counts = new List<TableCopy>();
-        using var buffer = new MemoryStream();
-        await using (var snapshot = db.Database.CurrentTransaction is null ? await BeginSnapshotAsync(db, cancellationToken) : null)
+        await using (var gzip = new GZipStream(buffer, CompressionLevel.Fastest, leaveOpen: true))
+        await using (var writer = new Utf8JsonWriter(gzip))
         {
-            // Fastest: compressing is most of the time spent reading, and the snapshot holds off writers on SQLite.
-            await using var gzip = new GZipStream(buffer, CompressionLevel.Fastest, leaveOpen: true);
-            await using var writer = new Utf8JsonWriter(gzip);
             writer.WriteStartObject();
             writer.WriteNumber("format", Format);
             writer.WriteString("createdAt", now);
@@ -164,27 +203,78 @@ public static class MetadataBackup
             CheckSize(writer.BytesCommitted, buffer.Length);
         }
 
-        CheckSize(0, buffer.Length + BackupCipher.Overhead);
-        var archive = BackupCipher.Encrypt(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), passphrase, iterations);
-        return (archive, new BackupSummary(Format, SchemaName(migration), now, serverVersion, provider, counts));
+        return new BackupSummary(Format, SchemaName(migration), now, serverVersion, provider, counts);
     }
 
     /// <summary>
-    /// A read-only snapshot: PostgreSQL's repeatable read; on SQLite a deferred transaction, which takes the shared
-    /// lock at the first read and keeps it, so writers wait to commit (not to start) until the backup is read.
+    /// What a backup reads from, so it sees one point in time: the caller's transaction if one is open; on PostgreSQL a
+    /// repeatable-read transaction; on SQLite a copy of the database file taken with SQLite's online backup (which holds
+    /// the database's shared lock only while its pages are copied, not while the copy is read and compressed: a reader
+    /// lock held longer would make a writer that reaches its commit hold back every new reader until the backup ends).
+    /// The copy is in a new temporary folder only the server's user can read (on Linux), deleted when the backup ends.
     /// </summary>
-    private static async Task<IAsyncDisposable> BeginSnapshotAsync(MetadataDbContext db, CancellationToken cancellationToken)
+    private static async Task<Snapshot> SnapshotAsync(MetadataDbContext db, CancellationToken cancellationToken)
     {
-        if (db.Database.IsNpgsql())
+        if (db.Database.CurrentTransaction is not null)
         {
-            return await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
+            return new Snapshot(db, null, null, null);
         }
 
-        // EF's own BeginTransaction takes the write lock (BEGIN IMMEDIATE); this is a plain BEGIN.
-        await db.Database.OpenConnectionAsync(cancellationToken);
-        var transaction = ((SqliteConnection)db.Database.GetDbConnection()).BeginTransaction(System.Data.IsolationLevel.Serializable, deferred: true);
-        await db.Database.UseTransactionAsync(transaction, cancellationToken);
-        return new SqliteSnapshot(db, transaction);
+        if (db.Database.IsNpgsql())
+        {
+            return new Snapshot(db, await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken), null, null);
+        }
+
+        var folder = Directory.CreateTempSubdirectory("telltail-backup-");
+        SqliteConnection? copy = null;
+        try
+        {
+            copy = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(folder.FullName, "metadata.db"), Pooling = false }.ToString());
+            await copy.OpenAsync(cancellationToken);
+            await db.Database.OpenConnectionAsync(cancellationToken);
+            try
+            {
+                await CopyAsync((SqliteConnection)db.Database.GetDbConnection(), copy, cancellationToken);
+            }
+            finally
+            {
+                await db.Database.CloseConnectionAsync();
+            }
+
+            var context = new SqliteMetadataDbContext(new DbContextOptionsBuilder<SqliteMetadataDbContext>().UseSqlite(copy).Options);
+            return new Snapshot(context, null, copy, folder);
+        }
+        catch
+        {
+            await Snapshot.DeleteAsync(copy, folder);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Copies <paramref name="source"/> into <paramref name="target"/> in one step, trying again while a writer holds the
+    /// database (as long as a command would wait for it).
+    /// </summary>
+    private static async Task CopyAsync(SqliteConnection source, SqliteConnection target, CancellationToken cancellationToken)
+    {
+        var waited = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                source.BackupDatabase(target);
+                return;
+            }
+            catch (SqliteException ex) when (IsBusy(ex))
+            {
+                if (waited.Elapsed.TotalSeconds >= source.DefaultTimeout)
+                {
+                    throw new BackupException(BackupError.Busy, "The metadata store is busy (its lock couldn't be taken); no backup was made. Try again.", ex);
+                }
+
+                await Task.Delay(50, cancellationToken);
+            }
+        }
     }
 
     /// <summary>Refuses a backup a restore wouldn't take (<see cref="MaxDocumentBytes"/>, <see cref="MaxArchiveBytes"/>).</summary>
@@ -265,6 +355,11 @@ public static class MetadataBackup
             // A JSON value of the wrong kind (GetString on a number, ...).
             throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.", ex);
         }
+        finally
+        {
+            // It holds every secret (the rows read from it are kept for the restore).
+            CryptographicOperations.ZeroMemory(document.GetBuffer());
+        }
     }
 
     /// <summary>
@@ -290,8 +385,8 @@ public static class MetadataBackup
         }
     }
 
-    /// <summary>A deadlock, or a lock that couldn't be taken in time: worth trying again.</summary>
-    private static bool IsBusy(Exception? ex)
+    /// <summary>A deadlock, or a lock that couldn't be taken in time (also as an inner exception): worth trying again.</summary>
+    public static bool IsBusy(Exception? ex)
     {
         for (; ex is not null; ex = ex.InnerException)
         {
@@ -337,7 +432,7 @@ public static class MetadataBackup
                 }
             }
         }
-        catch (DbUpdateException ex)
+        catch (DbUpdateException ex) when (!IsBusy(ex))
         {
             db.ChangeTracker.Clear();
             throw new BackupException(BackupError.Invalid, $"The backup's rows don't fit this server's metadata store: {(ex.InnerException ?? ex).Message}", ex);
@@ -618,17 +713,18 @@ public static class MetadataBackup
     /// <summary>The document, read from <paramref name="compressed"/> (which is cleared: it holds every secret).</summary>
     private static MemoryStream Decompress(byte[] compressed)
     {
+        var output = new MemoryStream();
+        var chunk = new byte[81920];
         try
         {
             using var gzip = new GZipStream(new MemoryStream(compressed), CompressionMode.Decompress);
-            var output = new MemoryStream();
-            var chunk = new byte[81920];
             int read;
-            while ((read = gzip.Read(chunk)) > 0)
+            while ((read = ReadChunk(gzip, chunk)) > 0)
             {
                 if (output.Length + read > MaxDocumentBytes)
                 {
-                    throw new BackupException(BackupError.Damaged, "The backup is larger than a metadata backup can be.");
+                    throw new BackupException(
+                        BackupError.TooLarge, $"The backup is larger than a restore takes: at most {MaxDocumentBytes / (1024 * 1024)} MiB of uncompressed data.");
                 }
 
                 output.Write(chunk, 0, read);
@@ -636,29 +732,67 @@ public static class MetadataBackup
 
             return output;
         }
-        catch (InvalidDataException ex)
+        catch
         {
-            throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.", ex);
+            // What was read so far holds secrets too.
+            CryptographicOperations.ZeroMemory(output.GetBuffer());
+            output.Dispose();
+            throw;
         }
         finally
         {
             Array.Clear(compressed);
+            Array.Clear(chunk);
         }
-    }
 
-    /// <summary>Ends the SQLite read snapshot: rolls it back and closes the connection it opened.</summary>
-    private sealed class SqliteSnapshot(DbContext db, SqliteTransaction transaction) : IAsyncDisposable
-    {
-        public async ValueTask DisposeAsync()
+        static int ReadChunk(GZipStream gzip, byte[] chunk)
         {
             try
             {
-                await db.Database.UseTransactionAsync(null);
+                return gzip.Read(chunk);
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.", ex);
+            }
+        }
+    }
+
+    /// <summary>A backup's snapshot (<see cref="SnapshotAsync"/>): ends its transaction, or deletes the SQLite copy.</summary>
+    private sealed class Snapshot(MetadataDbContext db, IDbContextTransaction? transaction, SqliteConnection? copy, DirectoryInfo? folder)
+        : IAsyncDisposable
+    {
+        public MetadataDbContext Db => db;
+
+        public async ValueTask DisposeAsync()
+        {
+            if (transaction is not null)
+            {
                 await transaction.DisposeAsync();
             }
-            finally
+
+            if (copy is not null)
             {
-                await db.Database.CloseConnectionAsync();
+                await db.DisposeAsync();
+            }
+
+            await DeleteAsync(copy, folder);
+        }
+
+        public static async Task DeleteAsync(SqliteConnection? copy, DirectoryInfo? folder)
+        {
+            if (copy is not null)
+            {
+                await copy.DisposeAsync();
+            }
+
+            try
+            {
+                folder?.Delete(recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A temporary folder: the system's cleanup takes it.
             }
         }
     }

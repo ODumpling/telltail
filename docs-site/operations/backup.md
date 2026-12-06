@@ -40,8 +40,12 @@ telltail admin backup create --out telltail.ttbackup
 or the API: `POST /api/admin/backup` with `{ "passphrase": "…" }` returns the file. The passphrase needs at least 12
 characters. Keep it: **without it a backup can't be restored**, and there is no way to recover it.
 
-The backup is a consistent snapshot: all tables are read in one transaction (on SQLite, changes saved meanwhile wait
-until it is read). A backup larger than a restore takes (see below) is refused when it is made (`409`, `too_large`), so
+The backup is a consistent snapshot, and making one holds back neither reads nor writes while it is read and
+compressed. On PostgreSQL all tables are read in one transaction. On SQLite the database file is first copied with
+SQLite's online backup (a page copy, usually well under a second; writes wait for it as for any other reader) into a
+new temporary folder that only the server's user can read (on Linux; on Windows, the user's own temporary folder), the
+backup is read from the copy, and the copy is deleted. The copy is of the whole file, audit log included, so the
+temporary folder needs room for it. A backup larger than a restore takes (see below) is refused when it is made (`409`, `too_large`), so
 you don't find out when restoring it.
 
 ## Restore
@@ -66,8 +70,12 @@ ids and the ones used before, so no id is handed out twice. Afterwards:
   other nodes pick the changes up on their next refresh (within seconds).
 - Alert evaluations and HTTP check runs on the node that restores are paused: the restore waits for one that is saving
   its result, and an evaluation or run that read its rule or check before the restore finished doesn't save its result
-  (its notifications may already have gone out). On other nodes, an evaluation in progress may still save what it read
-  before the restore; the next evaluation reads the restored rule.
+  (its notifications may already have gone out). In [scaled mode](/operations/scaling) alert evaluations and scheduled
+  HTTP check runs happen on the leader only, so the pause covers them only when the restore runs on the leader. Restored
+  on another node, an evaluation or run in progress on the leader may still save what it read before the restore (one
+  stale result, such as a rule's state or a check's last result); the next one reads the restored rows and corrects it.
+  To avoid that, send the restore to the leader itself rather than through the load balancer (for example with
+  `kubectl port-forward` to its pod): the leader logs `Node <name> is now the cluster leader` when it takes over.
 - The restore is audit-logged with the number of rows and when the backup was taken (never the passphrase); a refused
   or failed restore is audit-logged as a failure.
 
@@ -81,7 +89,8 @@ A restore is refused, changing nothing, when:
 | Its rows don't fit the metadata store (such as a value too long for PostgreSQL, or two rows with one key) | `400` |
 | It is from a newer TellTail (a newer metadata schema or file format) | `409` |
 | It is from a TellTail too old to restore (see [Versions](#versions)) | `409` |
-| Another restore is running, or the database couldn't take its locks | `409` (try again) |
+| The file is larger than 256 MiB, or its contents larger than 256 MiB uncompressed | `409` |
+| Another restore is running, or the database couldn't take its locks or commit | `409` (try again) |
 
 ### Versions
 
@@ -108,7 +117,9 @@ export Backup__Retain=14
 ```
 
 Each file, named `telltail-metadata-<UTC time>.ttbackup`, is written to a temporary file and renamed when complete, so a
-crash never leaves a partial backup under that name. Files are readable by the server's user only on Linux; on Windows
+crash never leaves a partial backup under that name. A temporary file left by a crash is deleted by a later backup
+once it is an interval old (at least an hour), so a newer one, which may be another node's still being written to a shared
+folder, is left alone. Files are readable by the server's user only on Linux; on Windows
 they inherit the folder's permissions (by default the data folder's), so keep that folder readable by the server's
 account and administrators only. After each backup, the newest `Backup:Retain` (default 7) are kept and older ones
 deleted; with `Backup:MaxAge` set, backups older than that are deleted too (the one just written is always kept). Every
@@ -133,4 +144,6 @@ A backup file is `TTBACKUP`, a format version and a header followed by the encry
   the header (version, iteration count, salt, nonce) is authenticated with it, so changing any byte of the file is
   detected.
 
-Only standard algorithms from .NET are used. Anyone with the file and the passphrase can read every secret in it.
+Only standard algorithms from .NET are used. Anyone with the file and the passphrase can read every secret in it. The
+server clears the decrypted document's buffers after use where practical; the restored rows themselves stay in memory
+until collected.

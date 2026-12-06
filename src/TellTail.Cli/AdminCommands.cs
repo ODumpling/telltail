@@ -13,6 +13,9 @@ public static class AdminCommands
     /// <summary>Where the passphrase comes from when no <c>--passphrase-file</c> is given (never a command-line argument).</summary>
     public const string PassphraseVariable = "TELLTAIL_BACKUP_PASSPHRASE";
 
+    /// <summary>Largest backup a server restores (its <c>MetadataBackup.MaxArchiveBytes</c>): refused before uploading.</summary>
+    public const long MaxArchiveBytes = 256L * 1024 * 1024;
+
     private const string BackupPath = "api/admin/backup";
 
     public static Command Admin(CliHost host, GlobalOptions global) =>
@@ -90,6 +93,11 @@ public static class AdminCommands
             byte[] archive;
             try
             {
+                if (new FileInfo(path).Length > MaxArchiveBytes)
+                {
+                    throw new CliException(ExitCodes.Error, $"{path} is larger than a restore takes ({MaxArchiveBytes / (1024 * 1024)} MiB).");
+                }
+
                 archive = await File.ReadAllBytesAsync(path, cancellationToken);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
