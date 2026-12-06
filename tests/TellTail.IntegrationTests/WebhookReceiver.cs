@@ -47,7 +47,11 @@ public sealed class WebhookReceiver : IAsyncDisposable
             var delivery = new Delivery(
                 http.Request.Path,
                 http.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString(), StringComparer.OrdinalIgnoreCase),
-                body);
+                body)
+            {
+                Method = http.Request.Method,
+                Query = http.Request.QueryString.Value ?? "",
+            };
             receiver.Deliveries.Enqueue(delivery);
             var picked = receiver.OnDelivery is { } onDelivery ? await onDelivery(delivery) : null;
             var status = picked is { } p ? (int)p : receiver._statuses.TryDequeue(out var s) ? s : 200;
@@ -80,6 +84,11 @@ public sealed class WebhookReceiver : IAsyncDisposable
 
     public sealed record Delivery(string Path, IReadOnlyDictionary<string, string> Headers, string Body)
     {
+        public string Method { get; init; } = "POST";
+
+        /// <summary>The query string, with its <c>?</c>; empty for none.</summary>
+        public string Query { get; init; } = "";
+
         public JsonElement Json => JsonDocument.Parse(Body).RootElement;
     }
 }

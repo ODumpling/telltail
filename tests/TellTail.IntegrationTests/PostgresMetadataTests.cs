@@ -295,6 +295,10 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             var createdCheck = await admin.PostAsJsonAsync("/api/http-checks", check, Ct);
             Assert.Equal(HttpStatusCode.Created, createdCheck.StatusCode);
             checkId = (await createdCheck.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+            // A channel with every setting of the issue kinds (token, project, labels, templates...), so they are copied too.
+            var jira = new { name = "Jira", kind = "jira", url = "https://example.atlassian.net", token = "jira-token", project = "OPS", issueType = "Bug", labels = "alerts", username = "bot@example.com", titleTemplate = "{{title}}", bodyTemplate = "{{summary}}" };
+            Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/alerts/channels", jira, Ct)).StatusCode);
+            Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Pager", kind = "pagerduty", token = "routing-key", severity = "critical" }, Ct)).StatusCode);
             var channel = await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Hook", kind = "webhook", url = "https://example.com/hook", secret = "s3cret" }, Ct);
             Assert.Equal(HttpStatusCode.Created, channel.StatusCode);
             var channelId = (await channel.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();

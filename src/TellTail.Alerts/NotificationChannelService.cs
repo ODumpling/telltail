@@ -1,6 +1,9 @@
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using TellTail.Alerts.Email;
+using TellTail.Alerts.Issues;
+using TellTail.Alerts.Paging;
 using TellTail.Alerts.Webhooks;
 using TellTail.Data;
 using TellTail.Data.Alerts;
@@ -10,12 +13,29 @@ namespace TellTail.Alerts;
 /// <summary>
 /// A channel as submitted for create or update: name and kind always; <c>Url</c> for webhook, Slack and Teams;
 /// optional <c>Secret</c> for webhook; <c>Recipients</c> (comma or line separated) for email; <c>PluginInstanceId</c> (a
-/// plugin instance with the notifier capability) for plugin.
+/// plugin instance with the notifier capability) for plugin. The paging and issue kinds take <c>Token</c> (null keeps the
+/// saved one of a channel of the same kind), <c>Url</c> (optional API address; Jira's site, required), <c>Severity</c>
+/// (PagerDuty severity, Opsgenie priority), <c>Project</c> (GitHub <c>owner/repo</c>, Jira project key),
+/// <c>IssueType</c> and <c>Username</c> (Jira), <c>Labels</c> (GitHub, Jira) and the templates.
 /// </summary>
-public sealed record NotificationChannelInput(string? Name, string? Kind, string? Url, string? Secret, string? Recipients, int? PluginInstanceId = null);
+public sealed record NotificationChannelInput(
+    string? Name,
+    string? Kind,
+    string? Url,
+    string? Secret,
+    string? Recipients,
+    int? PluginInstanceId = null,
+    string? Token = null,
+    string? Severity = null,
+    string? Project = null,
+    string? IssueType = null,
+    string? Labels = null,
+    string? Username = null,
+    string? TitleTemplate = null,
+    string? BodyTemplate = null);
 
 /// <summary>Validates, stores and lists notification channels.</summary>
-public sealed class NotificationChannelService(
+public sealed partial class NotificationChannelService(
     MetadataDbContext db,
     AlertHttpSender http,
     AlertNotifications notifications,
@@ -25,6 +45,15 @@ public sealed class NotificationChannelService(
 {
     /// <summary>Channel kinds as the API names them.</summary>
     public static string KindName(ChannelKind kind) => kind.ToString().ToLowerInvariant();
+
+    /// <summary>The kinds that page (trigger and resolve by a dedup key).</summary>
+    public static bool IsPaging(ChannelKind kind) => kind is ChannelKind.PagerDuty or ChannelKind.Opsgenie;
+
+    /// <summary>The kinds that open an issue per firing.</summary>
+    public static bool IsIssue(ChannelKind kind) => kind is ChannelKind.GitHub or ChannelKind.Jira;
+
+    /// <summary>The kinds with a token and templates.</summary>
+    public static bool UsesToken(ChannelKind kind) => IsPaging(kind) || IsIssue(kind);
 
     public static ChannelKind? ParseKind(string? text) =>
         Enum.TryParse<ChannelKind>(text?.Trim(), ignoreCase: true, out var kind) && Enum.IsDefined(kind) && !int.TryParse(text, out _) ? kind : null;
@@ -74,10 +103,17 @@ public sealed class NotificationChannelService(
             Secret = channel.Secret,
             Recipients = channel.Recipients,
             PluginInstanceId = channel.PluginInstanceId,
+            Token = channel.Token,
+            Severity = channel.Severity,
+            Project = channel.Project,
+            IssueType = channel.IssueType,
+            Labels = channel.Labels,
+            Username = channel.Username,
+            TitleTemplate = channel.TitleTemplate,
+            BodyTemplate = channel.BodyTemplate,
             CreatedAt = channel.CreatedAt,
             UpdatedAt = channel.UpdatedAt,
         };
-        var (kind, url, recipients, plugin) = (channel.Kind, channel.Url, channel.Recipients, channel.PluginInstanceId);
         if (await ApplyAsync(input, channel, cancellationToken) is { } errors)
         {
             return (null, null, errors);
@@ -86,7 +122,7 @@ public sealed class NotificationChannelService(
         channel.UpdatedAt = time.GetUtcNow();
         await using var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         await db.SaveChangesAsync(cancellationToken);
-        if (channel.Kind != kind || channel.Url != url || channel.Recipients != recipients || channel.PluginInstanceId != plugin)
+        if (NewReceiver(before, channel))
         {
             // A new receiver hasn't seen its rules' current firings: each rule notifies it afresh (and doesn't send it a
             // resolve it can't match). The new revision stops a delivery to the old receiver that is waiting to retry,
@@ -107,6 +143,15 @@ public sealed class NotificationChannelService(
 
         return (before, channel, null);
     }
+
+    /// <summary>
+    /// Whether <paramref name="after"/> delivers somewhere else than <paramref name="before"/>: another kind, URL,
+    /// recipients, plugin instance, repository or project, or (PagerDuty) routing key, which picks the service.
+    /// </summary>
+    private static bool NewReceiver(NotificationChannel before, NotificationChannel after) =>
+        before.Kind != after.Kind || before.Url != after.Url || before.Recipients != after.Recipients
+        || before.PluginInstanceId != after.PluginInstanceId || before.Project != after.Project
+        || (after.Kind == ChannelKind.PagerDuty && before.Token != after.Token);
 
     /// <summary>
     /// Deletes an unused channel: <c>Deleted</c> false and <c>UsedBy</c> the rule titles if rules still use it;
@@ -167,7 +212,7 @@ public sealed class NotificationChannelService(
         var kind = ParseKind(input.Kind);
         if (kind is null)
         {
-            errors["kind"] = ["Choose webhook, email, slack, teams or plugin."];
+            errors["kind"] = ["Choose webhook, email, slack, teams, plugin, pagerduty, opsgenie, github or jira."];
         }
 
         string? url = null, secret = null, recipients = null;
@@ -217,6 +262,21 @@ public sealed class NotificationChannelService(
             }
         }
 
+        var settings = kind is { } k && UsesToken(k) ? Settings(input, channel, k, errors) : new ChannelSettings();
+        if (kind is { } api && UsesToken(api))
+        {
+            // Optional except for Jira (the site): empty means the service's own address.
+            url = input.Url?.Trim() is { Length: > 0 } entered ? entered.TrimEnd('/') : null;
+            if (url is null && api == ChannelKind.Jira)
+            {
+                errors["url"] = ["Enter your Jira site's address, such as https://example.atlassian.net."];
+            }
+            else if (url is not null && http.Validate(url, NotificationChannel.MaxUrlLength) is { } urlError)
+            {
+                errors["url"] = [urlError];
+            }
+        }
+
         if (errors.Count > 0)
         {
             return errors;
@@ -228,6 +288,137 @@ public sealed class NotificationChannelService(
         channel.Secret = secret;
         channel.Recipients = recipients;
         channel.PluginInstanceId = pluginInstanceId;
+        channel.Token = settings.Token;
+        channel.Severity = settings.Severity;
+        channel.Project = settings.Project;
+        channel.IssueType = settings.IssueType;
+        channel.Labels = settings.Labels;
+        channel.Username = settings.Username;
+        channel.TitleTemplate = settings.TitleTemplate;
+        channel.BodyTemplate = settings.BodyTemplate;
         return null;
+    }
+
+    /// <summary>The settings of the paging and issue kinds.</summary>
+    private sealed record ChannelSettings(
+        string? Token = null,
+        string? Severity = null,
+        string? Project = null,
+        string? IssueType = null,
+        string? Labels = null,
+        string? Username = null,
+        string? TitleTemplate = null,
+        string? BodyTemplate = null);
+
+    [GeneratedRegex(@"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")]
+    private static partial Regex GitHubRepository();
+
+    [GeneratedRegex(@"^[A-Z][A-Z0-9_]{0,99}$")]
+    private static partial Regex JiraProjectKey();
+
+    /// <summary>The settings of a paging or issue channel, checked; errors go in <paramref name="errors"/>.</summary>
+    private static ChannelSettings Settings(NotificationChannelInput input, NotificationChannel channel, ChannelKind kind, Dictionary<string, string[]> errors)
+    {
+        // Write-only: left out (null), the saved token of a channel of the same kind is kept.
+        var token = input.Token is null && channel.Id != 0 && channel.Kind == kind ? channel.Token : input.Token?.Trim();
+        if (string.IsNullOrEmpty(token))
+        {
+            errors["token"] = [kind switch
+            {
+                ChannelKind.PagerDuty => "Enter the integration's routing key.",
+                ChannelKind.Opsgenie => "Enter the API integration's key.",
+                ChannelKind.GitHub => "Enter a token that can create issues in the repository.",
+                _ => "Enter an API token (with the account email) or a personal access token.",
+            }];
+        }
+        else if (token.Length > NotificationChannel.MaxTokenLength || token.Any(char.IsControl))
+        {
+            errors["token"] = [$"Use at most {NotificationChannel.MaxTokenLength} characters, without line breaks or control characters."];
+        }
+
+        string? severity = null;
+        if (IsPaging(kind))
+        {
+            var allowed = kind == ChannelKind.PagerDuty ? PagerDutyNotifier.Severities : OpsgenieNotifier.Priorities;
+            var entered = input.Severity?.Trim();
+            severity = string.IsNullOrEmpty(entered) ? allowed[0] : allowed.FirstOrDefault(s => s.Equals(entered, StringComparison.OrdinalIgnoreCase));
+            if (severity is null)
+            {
+                errors["severity"] = [$"Choose {string.Join(", ", allowed.Order(StringComparer.Ordinal).SkipLast(1))} or {allowed.Order(StringComparer.Ordinal).Last()}."];
+            }
+        }
+
+        string? project = null, issueType = null, labels = null, username = null;
+        if (kind == ChannelKind.GitHub)
+        {
+            project = input.Project?.Trim();
+            if (project is null || !GitHubRepository().IsMatch(project))
+            {
+                errors["project"] = ["Enter the repository as owner/name."];
+            }
+        }
+
+        if (kind == ChannelKind.Jira)
+        {
+            project = input.Project?.Trim().ToUpperInvariant();
+            if (project is null || !JiraProjectKey().IsMatch(project))
+            {
+                errors["project"] = ["Enter the project key, such as OPS."];
+            }
+
+            issueType = input.IssueType?.Trim() is { Length: > 0 } type ? type : JiraNotifier.DefaultIssueType;
+            if (issueType.Length > NotificationChannel.MaxIssueTypeLength || issueType.Any(char.IsControl))
+            {
+                errors["issueType"] = [$"Use at most {NotificationChannel.MaxIssueTypeLength} characters on one line."];
+            }
+
+            username = input.Username?.Trim() is { Length: > 0 } user ? user : null;
+            if (username is not null && (username.Length > NotificationChannel.MaxUsernameLength || username.Any(char.IsControl) || username.Contains(':')))
+            {
+                errors["username"] = [$"Enter the account's email (at most {NotificationChannel.MaxUsernameLength} characters), or leave it empty for a personal access token."];
+            }
+        }
+
+        if (IsIssue(kind))
+        {
+            var list = IssueNotifier.Labels(input.Labels);
+            labels = list.Length == 0 ? null : string.Join(", ", list);
+            if (list.Length > MaxLabels || list.Any(l => l.Length > MaxLabelLength || l.Any(char.IsControl) || (kind == ChannelKind.Jira && l.Any(char.IsWhiteSpace))))
+            {
+                errors["labels"] = [kind == ChannelKind.Jira
+                    ? $"Use at most {MaxLabels} labels of at most {MaxLabelLength} characters each, without spaces, separated by commas."
+                    : $"Use at most {MaxLabels} labels of at most {MaxLabelLength} characters each, separated by commas."];
+            }
+        }
+
+        var title = Template(input.TitleTemplate, "titleTemplate", NotificationChannel.MaxTitleTemplateLength, errors);
+        var body = Template(input.BodyTemplate, "bodyTemplate", NotificationChannel.MaxBodyTemplateLength, errors);
+        return new ChannelSettings(token, severity, project, issueType, labels, username, title, body);
+    }
+
+    /// <summary>Most labels a channel adds to issues, and the longest (GitHub's limit).</summary>
+    public const int MaxLabels = 20;
+
+    public const int MaxLabelLength = 50;
+
+    /// <summary>A template as saved (null: the default), with lines ending in <c>\n</c>; errors go in <paramref name="errors"/>.</summary>
+    private static string? Template(string? text, string field, int maxLength, Dictionary<string, string[]> errors)
+    {
+        var template = text?.ReplaceLineEndings("\n").Trim();
+        if (string.IsNullOrEmpty(template))
+        {
+            return null;
+        }
+
+        if (template.Length > maxLength || template.Contains('\0'))
+        {
+            errors[field] = [$"Use at most {maxLength} characters."];
+        }
+        else if (AlertTemplate.Validate(template) is { } error)
+        {
+            errors[field] = [error];
+        }
+
+        return template;
     }
 }
