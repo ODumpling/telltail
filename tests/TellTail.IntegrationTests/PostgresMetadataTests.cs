@@ -274,6 +274,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             server.CreateAuthenticatedClient(Role.Viewer);
             token = await CreateApiKey(admin);
             (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)).EnsureSuccessStatusCode();
+            (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters = new[] { new { filter = "Noise = true", mode = "drop" } } }, Ct)).EnsureSuccessStatusCode();
             var channel = await admin.PostAsJsonAsync("/api/alerts/channels", new { name = "Hook", kind = "webhook", url = "https://example.com/hook", secret = "s3cret" }, Ct);
             Assert.Equal(HttpStatusCode.Created, channel.StatusCode);
             var channelId = (await channel.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();

@@ -388,6 +388,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("IngestFilters")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("MinimumLevel")
                         .HasMaxLength(16)
                         .HasColumnType("TEXT");
@@ -524,6 +530,27 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasKey("Id");
 
                     b.ToTable("Dashboards");
+                });
+
+            modelBuilder.Entity("TellTail.Data.IngestFilters.IngestFilterSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Filters")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("IngestFilterSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            Filters = "[]"
+                        });
                 });
 
             modelBuilder.Entity("TellTail.Data.Pins.PinnedEvent", b =>

@@ -407,6 +407,12 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("IngestFilters")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("text")
+                        .HasDefaultValue("[]");
+
                     b.Property<string>("MinimumLevel")
                         .HasMaxLength(16)
                         .HasColumnType("character varying(16)");
@@ -547,6 +553,27 @@ namespace TellTail.Data.Migrations.Postgres
                     b.HasKey("Id");
 
                     b.ToTable("Dashboards");
+                });
+
+            modelBuilder.Entity("TellTail.Data.IngestFilters.IngestFilterSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Filters")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("IngestFilterSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            Filters = "[]"
+                        });
                 });
 
             modelBuilder.Entity("TellTail.Data.Pins.PinnedEvent", b =>

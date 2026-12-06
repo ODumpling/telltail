@@ -14,6 +14,7 @@ public sealed class IngestMetrics
     private readonly Histogram<long> _batchSize;
     private readonly Histogram<double> _commitDuration;
     private readonly Counter<long> _gelfChunksDropped;
+    private readonly Counter<long> _filtered;
 
     public IngestMetrics(IMeterFactory meterFactory)
     {
@@ -27,7 +28,16 @@ public sealed class IngestMetrics
         Gelf = new ListenerMetrics(_meter, "gelf", "GELF", truncates: false);
         _gelfChunksDropped = _meter.CreateCounter<long>(
             "telltail.ingest.gelf.chunks.dropped", "{chunk}", "Chunks of chunked GELF UDP messages ignored while reassembling.");
+        _filtered = _meter.CreateCounter<long>(
+            "telltail.ingest.events.filtered", "{event}", "Events dropped at ingest by the global or an API key's ingest filters.");
     }
+
+    /// <param name="scope"><c>global</c> or <c>key</c> (the list that dropped them), recorded as the <c>scope</c> tag.</param>
+    /// <param name="mode">
+    /// <c>drop</c> (a drop filter matched) or <c>keep</c> (keep filters exist and none matched), recorded as the <c>mode</c> tag.
+    /// </param>
+    internal void Filtered(string scope, string mode, int events) =>
+        _filtered.Add(events, new KeyValuePair<string, object?>("scope", scope), new KeyValuePair<string, object?>("mode", mode));
 
     /// <summary><c>telltail.ingest.syslog.*</c>.</summary>
     internal ListenerMetrics Syslog { get; }

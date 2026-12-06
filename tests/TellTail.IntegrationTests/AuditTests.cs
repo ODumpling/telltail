@@ -82,6 +82,10 @@ public sealed class AuditTests : IAsyncDisposable
                 $"/api/apikeys/{keyId}/redaction", new { rules = new[] { new { pattern = "password", action = "keep" } } }, Ct)),
             ("SaveRedaction", AuditActions.RedactionUpdate, () => admin.PutAsJsonAsync(
                 "/api/redaction", new { rules = new[] { new { pattern = "*secret*", action = "drop" } } }, Ct)),
+            ("SaveApiKeyIngestFilters", AuditActions.ApiKeyIngestFilterUpdate, () => admin.PutAsJsonAsync(
+                $"/api/apikeys/{keyId}/ingest-filters", new { filters = new[] { new { filter = "UserId = 'secret-ish filter'", mode = "drop" } } }, Ct)),
+            ("SaveIngestFilters", AuditActions.IngestFilterUpdate, () => admin.PutAsJsonAsync(
+                "/api/ingest-filters", new { filters = new[] { new { filter = "A = 1", mode = "drop" }, new { filter = "B = 2", mode = "drop" } } }, Ct)),
             ("RevokeApiKey", AuditActions.ApiKeyRevoke, () => admin.DeleteAsync($"/api/apikeys/{keyId}", Ct)),
             ("SaveRetention", AuditActions.RetentionUpdate, () => admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)),
             ("RunRetention", AuditActions.RetentionRun, () => admin.PostAsync("/api/retention/run", null, Ct)),
@@ -189,8 +193,10 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.AlertUpdate, Details: "Added channels: Ops hook" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyRedactionUpdate, TargetName: "ci", Details: "Added: password (keep)" });
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
+        Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", adminUser.PasswordHash!, adminUser.SecurityStamp!];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", adminUser.PasswordHash!, adminUser.SecurityStamp!];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

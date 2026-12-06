@@ -42,6 +42,7 @@ export default defineConfig({
           { text: 'GELF', link: '/ingest/gelf' },
           { text: 'Logging library setups', link: '/ingest/examples' },
           { text: 'Redaction', link: '/ingest/redaction' },
+          { text: 'Ingest filters', link: '/ingest/filters' },
         ],
       },
       {

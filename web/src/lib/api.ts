@@ -532,6 +532,8 @@ export type ApiKey = {
   permissions: ApiKeyPermission[]
   /** This key's redaction rules; they override the default rules for the names they match. */
   redactionRules: RedactionRule[]
+  /** This key's ingest filters, tested after the global ones on events sent with it. */
+  ingestFilters: IngestFilter[]
   createdAt: string
   revokedAt: string | null
 }
@@ -618,6 +620,25 @@ export async function saveRedaction(rules: RedactionRule[]): Promise<Redaction> 
 
 export async function saveApiKeyRedaction(id: number, rules: RedactionRule[]): Promise<RedactionRule[]> {
   return (await (await send('PUT', `/api/apikeys/${id}/redaction`, { rules })).json()) as RedactionRule[]
+}
+
+/** `drop`: matching events are dropped; `keep`: only events matching a keep filter (of the same list) are kept. */
+export type IngestFilterMode = 'drop' | 'keep'
+
+/** A TQL filter tested on each event as it arrives. */
+export type IngestFilter = { filter: string; mode: IngestFilterMode }
+
+export const ingestFiltersQuery = queryOptions({
+  queryKey: ['ingest-filters'],
+  queryFn: () => getJson<{ filters: IngestFilter[] }>('/api/ingest-filters'),
+})
+
+export async function saveIngestFilters(filters: IngestFilter[]): Promise<{ filters: IngestFilter[] }> {
+  return (await (await send('PUT', '/api/ingest-filters', { filters })).json()) as { filters: IngestFilter[] }
+}
+
+export async function saveApiKeyIngestFilters(id: number, filters: IngestFilter[]): Promise<IngestFilter[]> {
+  return (await (await send('PUT', `/api/apikeys/${id}/ingest-filters`, { filters })).json()) as IngestFilter[]
 }
 
 /** A sealed Parquet segment from the catalog. `path` is relative to the data folder. */

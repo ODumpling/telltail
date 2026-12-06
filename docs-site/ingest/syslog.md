@@ -168,7 +168,7 @@ Include the intermediate certificates, so senders that trust only the root CA ca
 ## Limits and delivery
 
 - Messages longer than `MaxMessageSize` (64 KiB by default) are cut to it; the rest of the frame is skipped, so the connection carries on.
-- Every message goes through the same ingest queue as HTTP ingest, with the default [redaction](/ingest/redaction) rules (key rules don't apply: there is no key) and the listener's minimum level and properties.
+- Every message goes through the same ingest queue as HTTP ingest, with the listener's minimum level and properties, then the global [ingest filters](/ingest/filters) and the default [redaction](/ingest/redaction) rules (key filters and rules don't apply: there is no key).
 - Syslog has no acknowledgements. While the ingest queue is full, received messages wait (up to 10000, and up to roughly `Ingest:Syslog:MaxBufferedBytes` of memory, 64 MiB by default, estimated from each parsed message with its properties) and are retried; when that fills too, TCP and TLS connections stop being read (senders buffer or block) and UDP datagrams are dropped. A message counts until it is queued for storage; a TCP or TLS message takes its room before it's parsed (the most it can take, until it's parsed). Not counted: each open TCP or TLS connection's frame buffer, so allow for up to `MaxConnections` × `MaxMessageSize` per listener on top (a buffer grown for a message over 64 KiB is given back once it's read), and the datagram each UDP listener is parsing.
 - A TCP or TLS connection that completes no message for `IdleTimeout` (an hour) is closed. While more than half of `MaxConnections` are open, one that has completed no message at all within `FirstMessageTimeout` (30 seconds) is closed too, so silent connections can't hold every slot; with slots to spare, senders that connect early and stay quiet are kept.
 - Messages received but not yet queued when the server stops are lost. The server stops listening first.
@@ -180,7 +180,7 @@ Metrics (meter `TellTail.Ingest`):
 | --- | --- |
 | `telltail.ingest.syslog.messages.received` | Messages received, by `protocol` (`udp`, `tcp`, `tls`) |
 | `telltail.ingest.syslog.messages.truncated` | Messages cut to `MaxMessageSize`, by `protocol` |
-| `telltail.ingest.syslog.messages.dropped` | Messages not stored, by `reason`: `queue_full` (UDP while back-pressured), `error`, `shutdown` |
+| `telltail.ingest.syslog.messages.dropped` | Messages not stored, by `reason`: `filtered` (dropped by an [ingest filter](/ingest/filters)), `queue_full` (UDP while back-pressured), `error`, `shutdown` |
 | `telltail.ingest.syslog.connections` | Open TCP and TLS connections, by `protocol` |
 | `telltail.ingest.syslog.connections.refused` | Connections closed on arrival (`MaxConnections`), by `protocol` |
 

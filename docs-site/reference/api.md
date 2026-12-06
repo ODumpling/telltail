@@ -84,6 +84,7 @@ See [Sending data](/ingest/).
 | `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties? }` → `201 { apiKey, token }` (the only time the token is returned) |
 | `DELETE` | `/api/apikeys/{id}` | Admin | Revoke |
 | `PUT` | `/api/apikeys/{id}/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop`, `keep` |
+| `PUT` | `/api/apikeys/{id}/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep`; see [Ingest filters](/ingest/filters) |
 
 ## Settings
 
@@ -91,6 +92,8 @@ See [Sending data](/ingest/).
 | --- | --- | --- | --- |
 | `GET` | `/api/redaction` | Admin | `{ rules, defaults }` |
 | `PUT` | `/api/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop` |
+| `GET` | `/api/ingest-filters` | Admin | `{ filters }`: the global ingest filters |
+| `PUT` | `/api/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep` |
 | `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays, lastRun }` |
 | `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays }` (null = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |

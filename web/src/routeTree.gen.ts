@@ -23,6 +23,7 @@ import { Route as EventsEventIdRouteImport } from './routes/events.$eventId'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
+import { Route as SettingsIngestFiltersRouteImport } from './routes/settings.ingest-filters'
 import { Route as SettingsPinnedEventsRouteImport } from './routes/settings.pinned-events'
 import { Route as SettingsRedactionRouteImport } from './routes/settings.redaction'
 import { Route as SettingsRetentionRouteImport } from './routes/settings.retention'
@@ -102,6 +103,11 @@ const SettingsAuditLogRoute = SettingsAuditLogRouteImport.update({
   path: '/audit-log',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsIngestFiltersRoute = SettingsIngestFiltersRouteImport.update({
+  id: '/ingest-filters',
+  path: '/ingest-filters',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsPinnedEventsRoute = SettingsPinnedEventsRouteImport.update({
   id: '/pinned-events',
   path: '/pinned-events',
@@ -155,6 +161,7 @@ export interface FileRoutesByFullPath {
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
@@ -178,6 +185,7 @@ export interface FileRoutesByTo {
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
@@ -203,6 +211,7 @@ export interface FileRoutesById {
   '/events/$eventId': typeof EventsEventIdRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
+  '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/pinned-events': typeof SettingsPinnedEventsRoute
   '/settings/redaction': typeof SettingsRedactionRoute
   '/settings/retention': typeof SettingsRetentionRoute
@@ -229,6 +238,7 @@ export interface FileRouteTypes {
     | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/ingest-filters'
     | '/settings/pinned-events'
     | '/settings/redaction'
     | '/settings/retention'
@@ -252,6 +262,7 @@ export interface FileRouteTypes {
     | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/ingest-filters'
     | '/settings/pinned-events'
     | '/settings/redaction'
     | '/settings/retention'
@@ -276,6 +287,7 @@ export interface FileRouteTypes {
     | '/events/$eventId'
     | '/settings/api-keys'
     | '/settings/audit-log'
+    | '/settings/ingest-filters'
     | '/settings/pinned-events'
     | '/settings/redaction'
     | '/settings/retention'
@@ -406,6 +418,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsAuditLogRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/ingest-filters': {
+      id: '/settings/ingest-filters'
+      path: '/ingest-filters'
+      fullPath: '/settings/ingest-filters'
+      preLoaderRoute: typeof SettingsIngestFiltersRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/pinned-events': {
       id: '/settings/pinned-events'
       path: '/pinned-events'
@@ -468,6 +487,7 @@ declare module '@tanstack/react-router' {
 interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsAuditLogRoute: typeof SettingsAuditLogRoute
+  SettingsIngestFiltersRoute: typeof SettingsIngestFiltersRoute
   SettingsPinnedEventsRoute: typeof SettingsPinnedEventsRoute
   SettingsRedactionRoute: typeof SettingsRedactionRoute
   SettingsRetentionRoute: typeof SettingsRetentionRoute
@@ -479,6 +499,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsAuditLogRoute: SettingsAuditLogRoute,
+  SettingsIngestFiltersRoute: SettingsIngestFiltersRoute,
   SettingsPinnedEventsRoute: SettingsPinnedEventsRoute,
   SettingsRedactionRoute: SettingsRedactionRoute,
   SettingsRetentionRoute: SettingsRetentionRoute,
