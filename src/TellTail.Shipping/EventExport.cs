@@ -6,7 +6,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using TellTail.Core.Events;
 
-namespace TellTail.Server;
+namespace TellTail.Shipping;
 
 /// <summary>A download format of <c>GET /api/events/export</c>.</summary>
 public enum ExportFormat

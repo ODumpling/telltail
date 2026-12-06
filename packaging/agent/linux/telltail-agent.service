@@ -1,0 +1,51 @@
+[Unit]
+Description=TellTail log shipping agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# The agent signals READY=1 once it has started.
+Type=notify
+User=telltail-agent
+Group=telltail-agent
+WorkingDirectory=/opt/telltail-agent
+ExecStart=/opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.json
+# Creates /var/lib/telltail-agent (buffer, checkpoints) owned by the service user.
+StateDirectory=telltail-agent
+StateDirectoryMode=0750
+# Agent.DataPath in agent.json points here (install.sh adds a drop-in setting it for an agent.json without one).
+# Overrides (e.g. Agent__Server__ApiKey=...): systemctl edit telltail-agent, or this file.
+EnvironmentFile=-/etc/telltail-agent/agent.env
+Restart=on-failure
+RestartSec=5
+# Inputs hand their last lines to the buffer before it closes.
+TimeoutStopSec=30
+
+# Reading: install.sh adds the user to the systemd-journal and adm groups (where they exist); other log files need
+# a group or an ACL (setfacl -R -m u:telltail-agent:rX /path/to/logs). The file system is read-only to the agent
+# except its state folder, so it can read logs anywhere it has permission but never change them.
+# Hardening. No MemoryDenyWriteExecute: the .NET JIT needs writable+executable memory.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

@@ -15,10 +15,15 @@
     <ProjectReference Include="..\TellTail.Storage.Embedded\TellTail.Storage.Embedded.csproj" />
     <ProjectReference Include="..\TellTail.ServiceDefaults\TellTail.ServiceDefaults.csproj" />
     <ProjectReference Include="..\TellTail.Migration\TellTail.Migration.csproj" />
+    <ProjectReference Include="..\TellTail.Shipping\TellTail.Shipping.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="TellTail.Shipping" />
   </ItemGroup>
 
   <ItemGroup>

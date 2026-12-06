@@ -1,0 +1,22 @@
+{
+  "Agent": {
+    "DataPath": "/var/lib/telltail-agent",
+    "Server": {
+      "Url": "",
+      "Kind": "otlp",
+      "ApiKey": ""
+    },
+    "Inputs": [
+      {
+        "Name": "journal",
+        "Type": "journal"
+      },
+      {
+        "Name": "var-log",
+        "Type": "file",
+        "Paths": [ "/var/log/*.log" ],
+        "Service": "system"
+      }
+    ]
+  }
+}

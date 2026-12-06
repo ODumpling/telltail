@@ -13,6 +13,8 @@ TellTail accepts structured log events and trace spans over these endpoints:
 
 Every format ends up as the same event model, so queries, alerts and dashboards don't care how an event arrived.
 
+For applications that only write log files, and for the systemd journal and the Windows event log, run the [log shipping agent](/ingest/agent) next to them: it reads them and sends them over OTLP or CLEF.
+
 ## The event model
 
 | Field | Query as | Notes |

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Sending events to a receiver over HTTP (CLEF or OTLP) through a durable on-disk queue: event forwarding in the server and the log shipping agent. No ASP.NET or EF dependencies. -->
+
+  <ItemGroup>
+    <ProjectReference Include="..\TellTail.Ingest\TellTail.Ingest.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+    <InternalsVisibleTo Include="TellTail.Agent.Tests" />
+  </ItemGroup>
+
+</Project>

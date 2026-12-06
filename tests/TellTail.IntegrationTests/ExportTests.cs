@@ -96,7 +96,7 @@ public sealed class ExportTests : IAsyncDisposable
     public void Csv_defuses_every_formula_start(string message)
     {
         var output = new System.Buffers.ArrayBufferWriter<byte>();
-        using (var writer = new TellTail.Server.EventExportWriter(TellTail.Server.ExportFormat.Csv, output))
+        using (var writer = new TellTail.Shipping.EventExportWriter(TellTail.Shipping.ExportFormat.Csv, output))
         {
             writer.Write(new LogEvent
             {
@@ -124,7 +124,7 @@ public sealed class ExportTests : IAsyncDisposable
     public void Csv_has_no_formula_cell_when_read_with_semicolons(string message)
     {
         var output = new System.Buffers.ArrayBufferWriter<byte>();
-        using (var writer = new TellTail.Server.EventExportWriter(TellTail.Server.ExportFormat.Csv, output))
+        using (var writer = new TellTail.Shipping.EventExportWriter(TellTail.Shipping.ExportFormat.Csv, output))
         {
             writer.Write(new LogEvent
             {
@@ -141,7 +141,7 @@ public sealed class ExportTests : IAsyncDisposable
         var text = Encoding.UTF8.GetString(output.WrittenSpan);
         // Read as a ';'-separated spreadsheet would: no cell starts a formula.
         var cells = ParseCsv(text, ';').SelectMany(r => r).Where(c => c.Length > 0).ToList();
-        Assert.DoesNotContain(cells, c => TellTail.Server.EventExportWriter.FormulaStart.Contains(c[0]));
+        Assert.DoesNotContain(cells, c => TellTail.Shipping.EventExportWriter.FormulaStart.Contains(c[0]));
     }
 
     [Fact]

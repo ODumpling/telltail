@@ -1,7 +1,8 @@
 name: Release
 
-# Self-contained service packages per OS/arch, and the Helm chart. Tags (v1.2.3) publish a GitHub release and push the
-# chart to oci://ghcr.io/<owner>/charts; PRs that touch packaging build and install-test them without publishing.
+# Self-contained service packages per OS/arch (server and agent), and the Helm chart. Tags (v1.2.3) publish a GitHub
+# release and push the chart to oci://ghcr.io/<owner>/charts; PRs that touch packaging build and install-test them
+# without publishing.
 on:
   push:
     tags: ['v*']
@@ -11,6 +12,8 @@ on:
       - .github/workflows/release.yml
       - src/TellTail.Server/Program.cs
       - src/TellTail.Server/TellTail.Server.csproj
+      - src/TellTail.Agent/Program.cs
+      - src/TellTail.Agent/TellTail.Agent.csproj
   workflow_dispatch:
 
 permissions:
@@ -58,6 +61,7 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
           for rid in win-x64 linux-x64 linux-arm64; do
             packaging/publish.sh "$rid" -p:SkipWebBuild=true
+            packaging/publish-agent.sh "$rid"
           done
 
       - uses: actions/upload-artifact@v7
@@ -103,10 +107,10 @@ jobs:
 
       - name: Install
         run: |
-          tar -xzf telltail-*-linux-x64.tar.gz
-          sudo ./telltail-*-linux-x64/install.sh
+          tar -xzf telltail-[0-9]*-linux-x64.tar.gz
+          sudo ./telltail-[0-9]*-linux-x64/install.sh
           # Re-running is the upgrade path.
-          sudo ./telltail-*-linux-x64/install.sh
+          sudo ./telltail-[0-9]*-linux-x64/install.sh
 
       # Type=notify: "systemctl start" returned only after the app reported ready.
       - name: Smoke test
@@ -125,16 +129,51 @@ jobs:
           curl -fsS -b cookies http://localhost:5341/api/events
           sudo test -f /var/lib/telltail/hot.duckdb
 
+      # The agent, with its example settings (the journal and /var/log), shipping to the server above with a new key.
+      - name: Agent install
+        run: |
+          key=$(curl -fsS -b cookies -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+            -d '{"title":"agent"}' http://localhost:5341/api/apikeys | jq -r .token)
+          tar -xzf telltail-agent-*-linux-x64.tar.gz
+          sudo ./telltail-agent-*-linux-x64/install.sh --url http://localhost:5341 --api-key "$key"
+          # Re-running is the upgrade path; it keeps the settings.
+          sudo ./telltail-agent-*-linux-x64/install.sh
+          test "$(systemctl show -p ActiveState --value telltail-agent)" = active
+          test "$(ps -o user= -p "$(systemctl show -p MainPID --value telltail-agent)")" = telltail-agent
+          # The settings hold the key: root and the agent only.
+          test "$(sudo stat -c %a:%U:%G /etc/telltail-agent)" = 750:root:telltail-agent
+          test "$(sudo stat -c %a:%U:%G /etc/telltail-agent/agent.json)" = 640:root:telltail-agent
+          sudo -u telltail-agent /opt/telltail-agent/TellTail.Agent --config /etc/telltail-agent/agent.json --check
+
+      # Journal entries reach the server. Logged until one arrives: the agent starts at the journal's end.
+      - name: Agent smoke test
+        run: |
+          marker="agent-smoke-$RANDOM$RANDOM"
+          for _ in $(seq 1 30); do
+            logger -t telltail-smoke "$marker"
+            if curl -fsS -b cookies 'http://localhost:5341/api/events?limit=1000' | grep -q "$marker"; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Agent uninstall
+        run: |
+          sudo ./telltail-agent-*-linux-x64/uninstall.sh --purge
+          if systemctl cat telltail-agent >/dev/null 2>&1 || id telltail-agent >/dev/null 2>&1; then exit 1; fi
+          test ! -e /opt/telltail-agent
+          test ! -e /var/lib/telltail-agent
+          test ! -e /etc/telltail-agent
+
       - name: Uninstall
         run: |
-          sudo ./telltail-*-linux-x64/uninstall.sh --purge
+          sudo ./telltail-[0-9]*-linux-x64/uninstall.sh --purge
           if systemctl cat telltail >/dev/null 2>&1 || id telltail >/dev/null 2>&1; then exit 1; fi
           test ! -e /opt/telltail
           test ! -e /var/lib/telltail
 
       - name: Service logs
         if: failure()
-        run: sudo journalctl -u telltail --no-pager
+        run: sudo journalctl -u telltail -u telltail-agent --no-pager
 
   test-windows:
     name: Install test (Windows service)
@@ -152,10 +191,10 @@ jobs:
 
       - name: Install
         run: |
-          Expand-Archive -Path (Get-Item telltail-*-win-x64.zip) -DestinationPath .
-          & (Get-Item telltail-*-win-x64\install.ps1).FullName -Port 5399 -OpenFirewall
+          Expand-Archive -Path (Get-Item telltail-[0-9]*-win-x64.zip) -DestinationPath .
+          & (Get-Item telltail-[0-9]*-win-x64\install.ps1).FullName -Port 5399 -OpenFirewall
           # Re-running is the upgrade path; it must keep the custom port.
-          & (Get-Item telltail-*-win-x64\install.ps1).FullName
+          & (Get-Item telltail-[0-9]*-win-x64\install.ps1).FullName
 
       - name: Smoke test
         run: |
@@ -176,6 +215,51 @@ jobs:
           Invoke-RestMethod http://localhost:5399/api/events -WebSession $session
           if (-not (Test-Path "$env:ProgramData\TellTail\hot.duckdb")) { throw 'no data in ProgramData' }
 
+      # The agent, with its example settings (Application and System logs, warnings and up), shipping to the server
+      # above with a new key; Application log entries reach it. Written until one arrives: the agent starts at the end.
+      - name: Agent install and smoke test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-RestMethod -Method Post http://localhost:5399/api/auth/login -Headers @{ 'X-TellTail-Csrf' = '1' } `
+            -ContentType 'application/json' -Body '{"userName":"admin","password":"smoke test password"}' -SessionVariable session
+          $key = (Invoke-RestMethod -Method Post http://localhost:5399/api/apikeys -WebSession $session -Headers @{ 'X-TellTail-Csrf' = '1' } `
+            -ContentType 'application/json' -Body '{"title":"agent"}').token
+          Expand-Archive -Path (Get-Item telltail-agent-*-win-x64.zip) -DestinationPath .
+          & (Get-Item telltail-agent-*-win-x64\install.ps1).FullName -ServerUrl http://localhost:5399 -ApiKey $key
+          # Re-running is the upgrade path; it keeps the settings.
+          & (Get-Item telltail-agent-*-win-x64\install.ps1).FullName
+          $service = Get-CimInstance Win32_Service -Filter "Name='TellTailAgent'"
+          if ($service.State -ne 'Running') { throw "agent service state: $($service.State)" }
+          if ($service.StartName -ne 'NT SERVICE\TellTailAgent') { throw "agent service account: $($service.StartName)" }
+          # The data folder and agent.json (it holds the key): owned by Administrators, nothing inherited, only SYSTEM,
+          # Administrators and the service (no Users, Everyone or Authenticated Users).
+          $sid = [System.Security.Principal.SecurityIdentifier]
+          $agentSid = (New-Object System.Security.Principal.NTAccount 'NT SERVICE\TellTailAgent').Translate($sid).Value
+          foreach ($path in "$env:ProgramData\TellTail Agent", "$env:ProgramData\TellTail Agent\agent.json") {
+            $acl = Get-Acl -LiteralPath $path
+            if ($acl.GetOwner($sid).Value -ne 'S-1-5-32-544') { throw "$path owner: $($acl.Owner)" }
+            if (-not $acl.AreAccessRulesProtected) { throw "$path inherits access" }
+            $others = @($acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.IdentityReference.Value -notin 'S-1-5-18', 'S-1-5-32-544', $agentSid })
+            if ($others) { throw "$path access: $(($others | ForEach-Object { $_.IdentityReference.Value }) -join ', ')" }
+          }
+          New-EventLog -LogName Application -Source TellTailSmoke
+          $marker = "agent-smoke-$(Get-Random)"
+          for ($i = 0; $i -lt 30; $i++) {
+            Write-EventLog -LogName Application -Source TellTailSmoke -EventId 1 -EntryType Warning -Message $marker
+            $events = Invoke-WebRequest 'http://localhost:5399/api/events?limit=1000' -WebSession $session -UseBasicParsing
+            if ($events.Content -match $marker) { break }
+            Start-Sleep 2
+          }
+          if ($events.Content -notmatch $marker) { throw 'the event log entry did not arrive' }
+
+      - name: Agent uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Get-Item telltail-agent-*-win-x64\uninstall.ps1).FullName -RemoveData
+          if (Get-Service TellTailAgent -ErrorAction SilentlyContinue) { throw 'agent service still installed' }
+          if (Test-Path "$env:ProgramFiles\TellTail Agent") { throw 'agent app still installed' }
+          if (Test-Path "$env:ProgramData\TellTail Agent") { throw 'agent data still there' }
+
       # -RemoveData deletes only TellTail's own files from a data folder shared with others.
       - name: Uninstall
         run: |
@@ -194,7 +278,7 @@ jobs:
           if (-not (Get-ChildItem "$data\keys" -Filter 'key-*.xml' | Where-Object Name -eq 'key-a.xmlx')) {
             Write-Host '::warning::No 8.3 short names on this drive: the look-alike key check proves nothing'
           }
-          & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -RemoveData
+          & (Get-Item telltail-[0-9]*-win-x64\uninstall.ps1).FullName -RemoveData
           if (Get-Service TellTail -ErrorAction SilentlyContinue) { throw 'service still installed' }
           if (Test-Path "$env:ProgramFiles\TellTail") { throw 'app still installed' }
           $left = @(Get-ChildItem $data -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($data.Length + 1) } | Sort-Object)
@@ -209,7 +293,7 @@ jobs:
       - name: Relative data path
         run: |
           $ErrorActionPreference = 'Stop'
-          $install = (Get-Item telltail-*-win-x64\install.ps1).FullName
+          $install = (Get-Item telltail-[0-9]*-win-x64\install.ps1).FullName
           # A data folder inside the install folder is refused however it is spelled.
           try { & $install -Port 5399 -DataDir "$env:ProgramFiles\Other\..\TellTail\data"; throw 'accepted' }
           catch { if ("$_" -notmatch 'must be outside') { throw } }
@@ -228,7 +312,7 @@ jobs:
           if (-not (Test-Path "$data\hot.duckdb")) { throw "no data in $data" }
           # -InstallDir naming another folder: the relative data path still resolves against the service's own folder.
           $elsewhere = New-Item -ItemType Directory -Force "$env:TEMP\elsewhere"
-          & (Get-Item telltail-*-win-x64\uninstall.ps1).FullName -InstallDir $elsewhere.FullName -RemoveData
+          & (Get-Item telltail-[0-9]*-win-x64\uninstall.ps1).FullName -InstallDir $elsewhere.FullName -RemoveData
           if (Test-Path $data) { throw 'data still present' }
           if (-not (Test-Path "$env:ProgramFiles\TellTail\TellTail.Server.exe")) { throw 'removed the service folder, not -InstallDir' }
           Remove-Item -Recurse -Force "$env:ProgramFiles\TellTail"

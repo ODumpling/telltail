@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The log shipping agent: tails files, the system journal and the Windows event log, and ships to TellTail (CLEF or OTLP). -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>TellTail.Agent</AssemblyName>
+    <!-- packaging/publish-agent.sh publishes one self-contained file per platform. -->
+    <EnableCompressionInSingleFile Condition="'$(PublishSingleFile)' == 'true'">true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TellTail.Shipping\TellTail.Shipping.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="TellTail.Agent.Tests" />
+    <InternalsVisibleTo Include="TellTail.IntegrationTests" />
+  </ItemGroup>
+
+</Project>

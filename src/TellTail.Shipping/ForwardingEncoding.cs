@@ -6,13 +6,13 @@ using OpenTelemetry.Proto.Common.V1;
 using OpenTelemetry.Proto.Logs.V1;
 using OpenTelemetry.Proto.Resource.V1;
 using TellTail.Core.Events;
-using TellTail.Data.Forwarding;
 using TellTail.Ingest.Otlp;
 
-namespace TellTail.Server;
+namespace TellTail.Shipping;
 
 /// <summary>
-/// Request bodies for forwarding outputs, and the form events take in an output's queue.
+/// Request bodies for forwarding outputs and the agent (<see cref="ShippingKind"/>), and the form events take in a
+/// <see cref="ForwardingQueue"/>.
 /// </summary>
 /// <remarks>
 /// <para><b>clef</b>: newline-delimited CLEF as <see cref="EventExportWriter"/> writes it (and CLEF ingest reads it back).</para>
@@ -43,10 +43,10 @@ public static class ForwardingEncoding
     public static LogEvent Deserialize(ReadOnlySpan<byte> payload) =>
         JsonSerializer.Deserialize<LogEvent>(payload, Json) ?? throw new JsonException("A queued event is null.");
 
-    public static string ContentType(ForwardingKind kind) => kind == ForwardingKind.Otlp ? OtlpContentType : ClefContentType;
+    public static string ContentType(ShippingKind kind) => kind == ShippingKind.Otlp ? OtlpContentType : ClefContentType;
 
-    public static byte[] Encode(ForwardingKind kind, IReadOnlyList<LogEvent> events) =>
-        kind == ForwardingKind.Otlp ? ToOtlp(events).ToByteArray() : ToClef(events);
+    public static byte[] Encode(ShippingKind kind, IReadOnlyList<LogEvent> events) =>
+        kind == ShippingKind.Otlp ? ToOtlp(events).ToByteArray() : ToClef(events);
 
     public static byte[] ToClef(IReadOnlyList<LogEvent> events)
     {

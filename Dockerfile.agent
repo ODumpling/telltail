@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1
+
+# The log shipping agent. Settings come from environment variables (Agent__Server__Url, Agent__Inputs__0__Type, ...)
+# or a mounted file (--config); buffer and checkpoints in the /data volume.
+#   docker build -f Dockerfile.agent -t telltail-agent .
+#   docker run -v telltail-agent:/data -v /var/log:/host/var/log:ro \
+#     -e Agent__Server__Url=http://telltail:5341 -e Agent__Server__ApiKey=... \
+#     -e Agent__Inputs__0__Type=file -e Agent__Inputs__0__Paths__0='/host/var/log/*.log' telltail-agent
+# The host's journal: mount it (-v /var/log/journal:/host/journal:ro, plus /etc/machine-id:/etc/machine-id:ro), give
+# the container the host's systemd-journal group (--group-add "$(getent group systemd-journal | cut -d: -f3)": the
+# journal files are root:systemd-journal 0640) and set Agent__Inputs__N__Type=journal with
+# Agent__Inputs__N__Directory=/host/journal.
+
+# 1. Publish (framework-dependent: the runtime image has .NET).
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS agent
+WORKDIR /src
+COPY global.json Directory.Build.props ./
+COPY src/ src/
+RUN dotnet restore src/TellTail.Agent
+RUN dotnet publish src/TellTail.Agent -c Release --no-restore -o /app
+
+# 2. Runtime. journalctl comes with the systemd package (only the tool is used; systemd doesn't run).
+FROM mcr.microsoft.com/dotnet/runtime:10.0
+WORKDIR /app
+# tini as PID 1: a process crash (runtime abort) cannot end PID 1 itself, so it would hang instead of exiting.
+RUN apt-get update && apt-get install -y --no-install-recommends tini systemd && rm -rf /var/lib/apt/lists/*
+COPY --from=agent /app ./
+# Created before VOLUME so a fresh named volume inherits the non-root owner.
+RUN mkdir /data && chown $APP_UID:$APP_UID /data
+VOLUME /data
+ENV Agent__DataPath=/data
+# Non-root user shipped with the base image (uid 1654). Mounted logs must be readable by it (or run with --user).
+USER $APP_UID
+ENTRYPOINT ["tini", "--", "dotnet", "TellTail.Agent.dll"]
