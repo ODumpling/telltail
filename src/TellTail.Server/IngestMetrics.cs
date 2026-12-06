@@ -13,11 +13,7 @@ public sealed class IngestMetrics
     private readonly Counter<long> _rejected;
     private readonly Histogram<long> _batchSize;
     private readonly Histogram<double> _commitDuration;
-    private readonly Counter<long> _syslogReceived;
-    private readonly Counter<long> _syslogTruncated;
-    private readonly Counter<long> _syslogDropped;
-    private readonly UpDownCounter<long> _syslogConnections;
-    private readonly Counter<long> _syslogRefused;
+    private readonly Counter<long> _gelfChunksDropped;
 
     public IngestMetrics(IMeterFactory meterFactory)
     {
@@ -27,32 +23,20 @@ public sealed class IngestMetrics
         _rejected = _meter.CreateCounter<long>("telltail.ingest.requests.rejected", "{request}", "Requests refused because the queue was full.");
         _batchSize = _meter.CreateHistogram<long>("telltail.ingest.batch.size", "{record}", "Records per committed batch.");
         _commitDuration = _meter.CreateHistogram<double>("telltail.ingest.commit.duration", "s", "Time to store one batch.");
-        _syslogReceived = _meter.CreateCounter<long>("telltail.ingest.syslog.messages.received", "{message}", "Syslog messages received.");
-        _syslogTruncated = _meter.CreateCounter<long>("telltail.ingest.syslog.messages.truncated", "{message}", "Syslog messages cut to the listener's MaxMessageSize.");
-        _syslogDropped = _meter.CreateCounter<long>("telltail.ingest.syslog.messages.dropped", "{message}", "Syslog messages received but not stored.");
-        _syslogConnections = _meter.CreateUpDownCounter<long>("telltail.ingest.syslog.connections", "{connection}", "Open syslog TCP and TLS connections.");
-        _syslogRefused = _meter.CreateCounter<long>("telltail.ingest.syslog.connections.refused", "{connection}", "Syslog connections closed on arrival because the listener had MaxConnections open.");
+        Syslog = new ListenerMetrics(_meter, "syslog", "Syslog", truncates: true);
+        Gelf = new ListenerMetrics(_meter, "gelf", "GELF", truncates: false);
+        _gelfChunksDropped = _meter.CreateCounter<long>(
+            "telltail.ingest.gelf.chunks.dropped", "{chunk}", "Chunks of chunked GELF UDP messages ignored while reassembling.");
     }
 
-    /// <param name="protocol"><c>udp</c>, <c>tcp</c> or <c>tls</c>, recorded as the <c>protocol</c> tag.</param>
-    internal void SyslogReceived(string protocol, bool truncated)
-    {
-        var tag = new KeyValuePair<string, object?>("protocol", protocol);
-        _syslogReceived.Add(1, tag);
-        if (truncated)
-        {
-            _syslogTruncated.Add(1, tag);
-        }
-    }
+    /// <summary><c>telltail.ingest.syslog.*</c>.</summary>
+    internal ListenerMetrics Syslog { get; }
 
-    /// <param name="reason"><c>queue_full</c>, <c>error</c> or <c>shutdown</c>, recorded as the <c>reason</c> tag.</param>
-    internal void SyslogDropped(string reason, int messages) =>
-        _syslogDropped.Add(messages, new KeyValuePair<string, object?>("reason", reason));
+    /// <summary><c>telltail.ingest.gelf.*</c>.</summary>
+    internal ListenerMetrics Gelf { get; }
 
-    internal void SyslogConnection(string protocol, int delta) =>
-        _syslogConnections.Add(delta, new KeyValuePair<string, object?>("protocol", protocol));
-
-    internal void SyslogRefused(string protocol) => _syslogRefused.Add(1, new KeyValuePair<string, object?>("protocol", protocol));
+    /// <param name="reason"><c>duplicate</c>, <c>invalid</c> or <c>full</c>, recorded as the <c>reason</c> tag.</param>
+    internal void GelfChunkDropped(string reason) => _gelfChunksDropped.Add(1, new KeyValuePair<string, object?>("reason", reason));
 
     internal void ObserveQueueDepth(Func<long> depth) =>
         _meter.CreateObservableGauge("telltail.ingest.queue.depth", depth, "{event}", "Events queued or being committed.");
@@ -69,4 +53,51 @@ public sealed class IngestMetrics
     internal void Failed(string signal, int records) => _failed.Add(records, new KeyValuePair<string, object?>("signal", signal));
 
     internal void Rejected() => _rejected.Add(1);
+}
+
+/// <summary>
+/// The metrics of one network ingest format (<see cref="NetworkListeners{TOptions}"/>):
+/// <c>telltail.ingest.&lt;format&gt;.messages.received</c>, <c>.messages.truncated</c> (formats that cut long messages),
+/// <c>.messages.dropped</c>, <c>.connections</c> and <c>.connections.refused</c>.
+/// </summary>
+internal sealed class ListenerMetrics
+{
+    private readonly Counter<long> _received;
+    private readonly Counter<long>? _truncated;
+    private readonly Counter<long> _dropped;
+    private readonly UpDownCounter<long> _connections;
+    private readonly Counter<long> _refused;
+
+    public ListenerMetrics(Meter meter, string format, string label, bool truncates)
+    {
+        var prefix = $"telltail.ingest.{format}";
+        _received = meter.CreateCounter<long>($"{prefix}.messages.received", "{message}", $"{label} messages received.");
+        if (truncates)
+        {
+            _truncated = meter.CreateCounter<long>($"{prefix}.messages.truncated", "{message}", $"{label} messages cut to the listener's MaxMessageSize.");
+        }
+
+        _dropped = meter.CreateCounter<long>($"{prefix}.messages.dropped", "{message}", $"{label} messages received but not stored.");
+        _connections = meter.CreateUpDownCounter<long>($"{prefix}.connections", "{connection}", $"Open {label} TCP and TLS connections.");
+        _refused = meter.CreateCounter<long>(
+            $"{prefix}.connections.refused", "{connection}", $"{label} connections closed on arrival because the listener had MaxConnections open.");
+    }
+
+    /// <param name="protocol"><c>udp</c>, <c>tcp</c> or <c>tls</c>, recorded as the <c>protocol</c> tag.</param>
+    public void Received(string protocol, bool truncated = false)
+    {
+        var tag = new KeyValuePair<string, object?>("protocol", protocol);
+        _received.Add(1, tag);
+        if (truncated)
+        {
+            _truncated?.Add(1, tag);
+        }
+    }
+
+    /// <param name="reason">Why (<c>queue_full</c>, <c>error</c>, <c>shutdown</c>, or the format's own), recorded as the <c>reason</c> tag.</param>
+    public void Dropped(string reason, int messages) => _dropped.Add(messages, new KeyValuePair<string, object?>("reason", reason));
+
+    public void Connection(string protocol, int delta) => _connections.Add(delta, new KeyValuePair<string, object?>("protocol", protocol));
+
+    public void Refused(string protocol) => _refused.Add(1, new KeyValuePair<string, object?>("protocol", protocol));
 }

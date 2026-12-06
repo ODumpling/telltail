@@ -391,7 +391,7 @@ public sealed class SyslogStartupTests
             ["Ingest:Syslog:MaxBufferedBytes"] = "200000",
         });
 
-        var largest = SyslogByteBudget.MaxEstimate(SyslogListenerOptions.DefaultMaxMessageSize, new Dictionary<string, string>());
+        var largest = SyslogListeners.MaxEstimate(SyslogListenerOptions.DefaultMaxMessageSize, new Dictionary<string, string>());
         Assert.Contains(
             $"Ingest:Syslog:MaxBufferedBytes (200000) must be at least {largest}, the most one message of Ingest:Syslog:Listeners:0:MaxMessageSize (65536 bytes) can take",
             error);
@@ -591,14 +591,14 @@ public sealed class SyslogStartupTests
     }
 }
 
-public sealed class SyslogByteBudgetTests
+public sealed class ListenerByteBudgetTests
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
     public void Takes_until_the_limit_and_always_lets_one_message_in()
     {
-        var budget = new SyslogByteBudget(1000);
+        var budget = new ListenerByteBudget(1000);
 
         Assert.True(budget.TryTake(600));
         Assert.True(budget.TryTake(400));
@@ -615,7 +615,7 @@ public sealed class SyslogByteBudgetTests
     [Fact]
     public async Task Waiting_take_goes_on_once_room_is_released()
     {
-        var budget = new SyslogByteBudget(1000);
+        var budget = new ListenerByteBudget(1000);
         Assert.True(budget.TryTake(900));
 
         var waiting = budget.TakeAsync(500, Ct).AsTask();
@@ -656,9 +656,9 @@ public sealed class SyslogByteBudgetTests
         var e = SyslogParser.Parse(message, DateTimeOffset.UtcNow, defaultHost: "2001:db8::1");
         e = e with { Attributes = new Dictionary<string, JsonElement>(e.Attributes) { ["site"] = JsonSerializer.SerializeToElement("dc1<") } };
 
-        var estimate = SyslogByteBudget.Estimate(e);
+        var estimate = ListenerByteBudget.Estimate(e);
         Assert.True(estimate >= 2L * e.Message.Length);
-        Assert.True(estimate <= SyslogByteBudget.MaxEstimate(Size, properties), $"{estimate} > {SyslogByteBudget.MaxEstimate(Size, properties)}");
+        Assert.True(estimate <= SyslogListeners.MaxEstimate(Size, properties), $"{estimate} > {SyslogListeners.MaxEstimate(Size, properties)}");
     }
 
     [Fact]
@@ -668,13 +668,13 @@ public sealed class SyslogByteBudgetTests
         var structured = SyslogParser.Parse("<13>1 - - - - - [e@1" + string.Concat(Enumerable.Range(0, 200).Select(i => $" p{i}=\"\"")) + "] x", DateTimeOffset.UtcNow);
 
         // Fewer bytes on the wire, far more in memory.
-        Assert.True(SyslogByteBudget.Estimate(structured) > 5 * SyslogByteBudget.Estimate(plain));
+        Assert.True(ListenerByteBudget.Estimate(structured) > 5 * ListenerByteBudget.Estimate(plain));
     }
 
     [Fact]
     public async Task Waiting_take_stops_on_cancel_without_taking()
     {
-        var budget = new SyslogByteBudget(1000);
+        var budget = new ListenerByteBudget(1000);
         Assert.True(budget.TryTake(1000));
         using var cancel = new CancellationTokenSource();
 
