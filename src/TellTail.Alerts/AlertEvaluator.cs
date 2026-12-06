@@ -36,7 +36,8 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// <item>is dropped as soon as it is OK, unless it is muted, the value of no events meets the condition, a channel
 /// got a notification for it within <see cref="AlertRule.SuppressFor"/> (so a group that comes back fires within its
 /// suppression as an ungrouped rule would, not afresh), or a channel still has its resolve due; an OK group missing for
-/// <see cref="GroupExpiry"/> is dropped either way once outside its suppression. A firing group is never dropped for
+/// <see cref="GroupExpiry"/> is dropped either way once outside its suppression (one with a resolve still due counted
+/// from when it became due if later, so the resolve is given up, and recorded, first). A firing group is never dropped for
 /// being missing (so never resolved without its condition clearing), except when it is muted, known to be still firing
 /// (not left out by the cap) and has been missing for <see cref="GroupExpiry"/> (no resolve is sent; recorded as
 /// <see cref="AlertHistoryKind.Removed"/>), or when the rule is grouped by other keys than before: then all old groups
@@ -359,14 +360,21 @@ public sealed partial class AlertEvaluator(
             // Kept while firing, muted, a group that could fire with no events, within its suppression (back, it would
             // fire within it, as an ungrouped rule does) or with a resolve still due to a channel; else dropped, as it
             // would be created again as it is now if it came back. An OK group missing for long is dropped either way
-            // once outside its suppression (a resolve still due is given up), and so is a muted firing one known to be
-            // firing still (no resolve: it is muted), or it would never go (one that fires on no events). One left out
-            // by the cap is kept: it may have resolved (and would come back unmuted).
-            var expired = now - group.LastSeenAt >= expiry;
+            // once outside its suppression (counted, while a resolve is still due, from when it became due if later, so
+            // the step above gives it up and records so first), and so is a muted firing one known to be firing still
+            // (no resolve: it is muted), or it would never go (one that fires on no events). One left out by the cap is
+            // kept: it may have resolved (and would come back unmuted).
+            var expired = now - MissingSince(rule, group) >= expiry;
             if (!sameKeys
                 || (group.Status == AlertStatus.Ok && !WithinSuppression(rule, group, now)
                     && (expired || (!group.Muted && !Met(rule, noEvents) && !Unresolved(rule, group)))))
             {
+                if (sameKeys && expired && Owed(rule, group).ToList<IChannelDelivery>() is { Count: > 0 } owed)
+                {
+                    // Not stepped above (left out by the cap), so its resolve still due wasn't given up there: it is now.
+                    entries.Add(GiveUp(rule, group, owed, now, group.LastValue, rule.Muted || group.Muted, expiry));
+                }
+
                 rule.Groups.Remove(group);
             }
             else if (group.Status == AlertStatus.Firing && group.Muted && expired && missingKnown)
@@ -488,9 +496,41 @@ public sealed partial class AlertEvaluator(
     private static bool Met(AlertRule rule, double? value) => value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
 
     // Whether an OK group still has a resolve due to a channel of the rule (it failed, or was skipped, when the group resolved).
-    private static bool Unresolved(AlertRule rule, AlertGroupState group) =>
+    private static bool Unresolved(AlertRule rule, AlertGroupState group) => Owed(rule, group).Any();
+
+    // An OK group's channels (of the rule, as linked now) that still have its resolve due.
+    private static IEnumerable<AlertGroupChannel> Owed(AlertRule rule, AlertGroupState group) =>
         group.Status == AlertStatus.Ok
-        && group.Channels.Any(c => c.FiringNotified && rule.ChannelStates.Any(l => l.ChannelId == c.ChannelId && l.Revision == c.Revision));
+            ? group.Channels.Where(c => c.FiringNotified && rule.ChannelStates.Any(l => l.ChannelId == c.ChannelId && l.Revision == c.Revision))
+            : [];
+
+    // What a missing group's GroupExpiry counts from: when it was last in the results or, while it still has a resolve
+    // due, when the earliest one became due if later; so that resolve is given up (and recorded) before the group is
+    // dropped, however long the group was missing before it resolved.
+    private static DateTimeOffset MissingSince(AlertRule rule, AlertGroupState group) =>
+        Owed(rule, group).Min(c => c.ResolveDueSince) is { } due && due > group.LastSeenAt ? due : group.LastSeenAt;
+
+    // Gives up a group's resolve still due to the channels of deliveries (muted, or due for the group expiry): no longer
+    // due, and the history entry that says so.
+    private static AlertHistoryEntry GiveUp(
+        AlertRule rule, AlertGroupState group, List<IChannelDelivery> deliveries, DateTimeOffset now, double? value, bool muted, TimeSpan expiry)
+    {
+        foreach (var delivery in deliveries)
+        {
+            delivery.FiringNotified = false;
+            if (delivery is AlertGroupChannel channel)
+            {
+                channel.FiringSince = null;
+                channel.ResolveDueSince = null;
+            }
+        }
+
+        return muted
+            ? Entry(rule, group, now, AlertHistoryKind.Resolved, value, AlertDelivery.Muted, $"{MutedResolveDetail} {Names(rule, deliveries)}.")
+            : Entry(
+                rule, group, now, AlertHistoryKind.Resolved, value, AlertDelivery.Failed,
+                $"{GivenUpResolveDetail} {AlertDuration.Format(expiry)}: the resolve still due is not sent to {Names(rule, deliveries)}.");
+    }
 
     /// <summary>
     /// <see cref="StepAsync"/> for one group. A resolve cut short by a stop puts the group back as it was (so the next
@@ -626,29 +666,18 @@ public sealed partial class AlertEvaluator(
             // cost retries and history on every evaluation); then given up, and recorded so. One due in a state stored
             // before that was kept is taken as due from now.
             var expiry = GroupExpiry(rule.Interval);
-            foreach (var channel in unresolved.OfType<AlertGroupChannel>().Where(c => c.ResolveDueSince is null))
+            if (!muted)
             {
-                channel.ResolveDueSince = now;
+                foreach (var channel in unresolved.OfType<AlertGroupChannel>().Where(c => c.ResolveDueSince is null))
+                {
+                    channel.ResolveDueSince = now;
+                }
             }
 
             var givenUp = muted ? unresolved : [.. unresolved.Where(l => l is AlertGroupChannel { ResolveDueSince: { } since } && now - since >= expiry)];
             if (givenUp.Count > 0)
             {
-                foreach (var delivery in givenUp)
-                {
-                    delivery.FiringNotified = false;
-                    if (delivery is AlertGroupChannel channel)
-                    {
-                        channel.FiringSince = null;
-                        channel.ResolveDueSince = null;
-                    }
-                }
-
-                entries.Add(muted
-                    ? Entry(rule, series.Group, now, AlertHistoryKind.Resolved, value, AlertDelivery.Muted, $"{MutedResolveDetail} {Names(rule, givenUp)}.")
-                    : Entry(
-                        rule, series.Group, now, AlertHistoryKind.Resolved, value, AlertDelivery.Failed,
-                        $"{GivenUpResolveDetail} {AlertDuration.Format(expiry)}: the resolve still due is not sent to {Names(rule, givenUp)}."));
+                entries.Add(GiveUp(rule, series.Group, givenUp, now, value, muted, expiry));
             }
 
             var due = unresolved.Except(givenUp).ToList();

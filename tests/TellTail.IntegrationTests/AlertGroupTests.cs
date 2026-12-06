@@ -910,6 +910,101 @@ public sealed class AlertGroupTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_group_that_resolves_by_going_missing_is_kept_until_its_resolve_still_due_is_given_up_and_recorded()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(suppressFor: "0s", channels: [_hook, down]));
+        int DownGot() => _receiver.Deliveries.Count(d => d.Path == "/down");
+
+        // Fires to both at 12:00 (last in the results), then resolves at 12:01 by going missing while Down fails.
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+        Assert.Equal(1 + 3, DownGot());
+
+        // A day after it was last in the results, but not yet after its resolve became due: sent again, and kept.
+        await Runner.EvaluateAsync(id, T0.AddDays(1), Ct);
+        Assert.Equal(1 + 3 + 3, DownGot());
+        Assert.Equal("ok", (await Groups(id))["@Service = api"].GetProperty("status").GetString());
+
+        // A day after the resolve became due: given up and recorded once, then the group is dropped.
+        var expired = T0.AddMinutes(1).AddDays(1);
+        await Runner.EvaluateAsync(id, expired, Ct);
+        Assert.Equal(1 + 3 + 3, DownGot());
+        Assert.Equal(("resolved", "failed", $"{AlertEvaluator.GivenUpResolveDetail} 1d: the resolve still due is not sent to Down."), (await Details(id, "@Service = api"))[0]);
+        Assert.Empty(await Groups(id));
+        Assert.Single(await Details(id), d => d.Detail?.StartsWith(AlertEvaluator.GivenUpResolveDetail, StringComparison.Ordinal) == true);
+        Assert.Equal(["firing - 12:00", "resolved - 12:00"], Got("/hook"));
+    }
+
+    [Fact]
+    public async Task A_firing_group_left_out_by_the_cap_for_over_a_day_that_resolves_keeps_its_resolve_due_for_a_day()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [down]));
+        string[] GotA() => [.. _receiver.Deliveries.Where(d => d.Json.GetProperty("group").GetProperty("name").GetString() == "@Service = a")
+            .Select(d => d.Json.GetProperty("status").GetString()!)];
+
+        // a fires at 12:00; an hour later four services further past the threshold cap it out, its value unknown, so it
+        // stays firing.
+        await Errors("a", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        foreach (var service in new[] { "b", "c", "d", "e" })
+        {
+            await Errors(service, 3, T0.AddHours(1).AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, T0.AddHours(1), Ct);
+        Assert.Equal("firing", (await Groups(id))["@Service = a"].GetProperty("status").GetString());
+
+        // Two days on, no events: no longer capped, a resolves (missing for two days) while Down fails. Its resolve stays
+        // due, and is sent again, for a day.
+        failing = true;
+        var resolved = T0.AddDays(2);
+        await Runner.EvaluateAsync(id, resolved, Ct);
+        Assert.Equal(["firing", "resolved", "resolved", "resolved"], GotA());
+        Assert.Equal("ok", (await Groups(id))["@Service = a"].GetProperty("status").GetString());
+        failing = false;
+        await Runner.EvaluateAsync(id, resolved.AddHours(1), Ct);
+        Assert.Equal(["firing", "resolved", "resolved", "resolved", "resolved"], GotA());
+        Assert.DoesNotContain(await Details(id), d => d.Detail?.StartsWith(AlertEvaluator.GivenUpResolveDetail, StringComparison.Ordinal) == true);
+        Assert.Empty(await Groups(id));
+    }
+
+    [Fact]
+    public async Task A_resolve_still_due_for_a_group_left_out_by_the_cap_is_given_up_and_recorded_when_the_group_is_dropped()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(d.Path == "/down" && d.Json.GetProperty("status").GetString() == "resolved" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [down]));
+
+        // a fires at 12:00 and resolves at 12:01 (missing) while Down fails its resolve.
+        await Errors("a", 1, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+        Assert.Equal("ok", (await Groups(id))["@Service = a"].GetProperty("status").GetString());
+
+        // A day after the resolve became due, the results are capped with every group returned past the threshold: a's
+        // value is unknown (not evaluated), but its resolve is given up and recorded as it is dropped.
+        var expired = T0.AddMinutes(1).AddDays(1);
+        foreach (var service in new[] { "b", "c", "d", "e" })
+        {
+            await Errors(service, 3, expired.AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, expired, Ct);
+        Assert.DoesNotContain("@Service = a", (await Groups(id)).Keys);
+        Assert.Equal(
+            ("resolved", "failed", $"{AlertEvaluator.GivenUpResolveDetail} 1d: the resolve still due is not sent to Down."),
+            Assert.Single(await Details(id, "@Service = a"), d => d.Detail?.StartsWith(AlertEvaluator.GivenUpResolveDetail, StringComparison.Ordinal) == true));
+    }
+
+    [Fact]
     public async Task A_resolve_that_fails_once_after_a_firing_of_over_a_day_without_reminders_is_sent_again()
     {
         var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
