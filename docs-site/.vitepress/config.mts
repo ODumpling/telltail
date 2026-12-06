@@ -70,6 +70,7 @@ export default defineConfig({
         text: 'Operations',
         items: [
           { text: 'Retention', link: '/operations/retention' },
+          { text: 'Storage usage', link: '/operations/storage-usage' },
           { text: 'Event forwarding', link: '/operations/forwarding' },
           { text: 'Backup and restore', link: '/operations/backup' },
           { text: 'Security', link: '/operations/security' },

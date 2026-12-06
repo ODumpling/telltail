@@ -1,0 +1,59 @@
+# Storage usage
+
+**Settings › Storage** shows how much the store holds: events and spans, the hot table, segment files and the last [retention](/operations/retention) run. Admins also get **What fills the store**, a breakdown of the events of a time range (the last hour to the last 30 days; 24 hours by default):
+
+- **Ingest trend:** events per time bucket over the range, with their estimated size. The bucket width is picked for the range (at most 120 buckets: 1 minute for an hour, 15 minutes for a day, 12 hours for 30 days and so on).
+- **Breakdown** by **service**, **level**, **event type** or **signal**: each group's events, estimated bytes and share of the range. The 10 largest groups are listed, the rest added up as **Other**. Sort by size or by event count.
+- **Noisy event types:** the event types with the most events, each with a link to the Events page filtered on that type (`@EventType = …`) over the same range.
+
+The breakdown counts events only, not spans, and works on both embedded storage and ClickHouse.
+
+## How bytes are estimated
+
+Compressed files can't be split by service or level, so the breakdown estimates each event's size the same way on every store: its text **uncompressed**, as UTF-8 bytes, plus 36 bytes for its fixed-size fields:
+
+- level, message template, message, exception, service, environment, trace id and span id;
+- the properties, as the JSON text the store keeps;
+- the keys and values of its resource attributes;
+- 36 bytes for its id (16), timestamp and ingest time (8 each) and event type (4).
+
+On disk, embedded storage (compressed Parquet segments, after a while in the hot table) and ClickHouse (compressed columns) take several times less, and repeated values compress best. So read the estimate as each group's **share** of what is stored, not as the size of its files; the totals at the top of the page are the real disk use. Properties count as their JSON text, which each store writes a little differently (ClickHouse, for example, rewrites numbers it can't parse), so the same events can be estimated a few bytes apart on the two stores.
+
+## Signals overlap
+
+An event can match several [signals](/features/live-tail-signals), and many events match none, so the signal breakdown lists each signal on its own: the events matching its filter and their size. Added up, signals can come to more than the whole range, or less. At most 50 signals are counted (in title order); a signal whose filter no longer parses is skipped, and the page says how many were.
+
+## Cost
+
+Each view is one scan of the range: the events in it are read, sizes included, so a breakdown over 30 days of a busy store reads 30 days of data. It runs under the same `Query:*` limits as searches: `Query:Timeout` stops it, and `Query:MaxRange` caps the range (a request without `from` covers 24 hours, or `Query:MaxRange` when shorter). Pick a shorter range if it times out.
+
+## API
+
+```http
+GET /api/admin/storage/usage?by=service&from=2026-12-03T00:00:00Z&to=2026-12-04T00:00:00Z&top=10&sort=bytes
+```
+
+```json
+{
+  "by": "service",
+  "from": "2026-12-03T00:00:00+00:00",
+  "to": "2026-12-04T00:00:00+00:00",
+  "total": { "events": 120000, "bytes": 52000000 },
+  "groups": [
+    { "key": "checkout", "label": null, "events": 80000, "bytes": 40000000 },
+    { "key": null, "label": null, "events": 1000, "bytes": 300000 }
+  ],
+  "other": { "groups": 3, "events": 39000, "bytes": 11700000 },
+  "bucketMs": null,
+  "skipped": 0
+}
+```
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `by` | | `service`, `level`, `eventType`, `signal` or `time` |
+| `from`, `to` | the last 24 hours | `from` inclusive, `to` exclusive |
+| `top` | 10 | 1 to 100 largest groups (service, level, event type) |
+| `sort` | `bytes` | `bytes` or `events`: what ranks the groups (and signals) |
+
+`key` is the service or level (null for events without a service), the event type (a number), the bucket start (`by=time`, oldest first, with `bucketMs` its width; buckets without events are left out) or the signal id. `label` is a message template of the event type, or the signal's title. `other` sums the groups past `top` (null when none are); signals have no `other`, and `skipped` says how many weren't counted. Admin only.

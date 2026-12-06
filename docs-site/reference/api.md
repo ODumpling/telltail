@@ -111,6 +111,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |
 | `GET` | `/api/audit` | Admin | `action`, `actor`, `target`, `outcome`, `from`, `to`, `before`, `limit` (default 100, max 500) → `{ entries, next }` |
 | `GET` | `/api/admin/storage` | Viewer | Storage usage (events, and spans under `spans`) and the last retention run |
+| `GET` | `/api/admin/storage/usage` | Admin | `by` (`service`, `level`, `eventType`, `signal`, `time`), `from`, `to` (default the last 24 hours), `top` (default 10, max 100), `sort` (`bytes`, `events`) → `{ by, from, to, total, groups: [{ key, label, events, bytes }], other, bucketMs, skipped }`: events and estimated bytes; see [Storage usage](/operations/storage-usage) |
 
 ## Forwarding
 
