@@ -253,8 +253,15 @@ if ($service) {
     }
 }
 
-if (Test-Path $InstallDir) { Remove-Item -Path $InstallDir -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+if (Test-Path -LiteralPath $InstallDir) {
+    # Never delete through a link (into its target): the folder itself, or anything in it.
+    if ((Test-Link (Get-Item -LiteralPath $InstallDir -Force)) -or @(Get-Tree $InstallDir | Where-Object { Test-Link $_ })) {
+        throw "$InstallDir is, or holds, a link (junction or symbolic link); check it, delete it (or choose another -InstallDir), and run this again"
+    }
+    Remove-Item -LiteralPath $InstallDir -Recurse -Force
+}
+# Created locked, so nobody else can have made it (or add to it) between the delete and the copy.
+New-LockedFolder $InstallDir 'ReadAndExecute'
 Copy-Item -Path (Join-Path $source '*') -Destination $InstallDir -Recurse -Force
 
 # The service first: its account must exist before it can be given access.
