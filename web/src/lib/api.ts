@@ -570,15 +570,17 @@ export function errorsFrom(error: Error, fallback: string): Record<string, strin
     : { form: (error instanceof ApiError && error.title) || fallback }
 }
 
+/** `body` is sent as JSON, or as multipart form data when it is a `FormData` (the browser sets that content type). */
 async function send(method: string, path: string, body?: unknown): Promise<Response> {
+  const form = body instanceof FormData
   const response = await fetch(path, {
     method,
     headers: {
       Accept: 'application/json',
       ...csrfHeaders,
-      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(body === undefined || form ? {} : { 'Content-Type': 'application/json' }),
     },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: body === undefined ? undefined : form ? body : JSON.stringify(body),
   })
   if (response.ok) return response
   if (response.status === 401) throw new UnauthorizedError(`${method} ${path} failed: 401`)
@@ -1025,6 +1027,54 @@ export async function saveRetention(settings: RetentionSettings): Promise<Retent
 
 export async function runRetention(): Promise<RetentionRun> {
   return (await (await send('POST', '/api/retention/run')).json()) as RetentionRun
+}
+
+/** Scheduled metadata backups (`Backup:*` settings); `maxAgeSeconds` 0 keeps them by count only. */
+export type BackupSchedule = { enabled: boolean; directory: string; intervalSeconds: number; retain: number; maxAgeSeconds: number }
+
+/** A scheduled backup on this node since it started; `error` says why it failed. */
+export type BackupRun = { at: string; succeeded: boolean; file: string | null; rows: number; error: string | null }
+
+export type BackupFile = { name: string; size: number; createdAt: string }
+
+/** `files`: scheduled backups in the folder, newest first; `filesError`: why the folder couldn't be read. */
+export type BackupStatus = {
+  schedule: BackupSchedule
+  lastRun: BackupRun | null
+  lastSuccessAt: string | null
+  nextRunAt: string | null
+  files: BackupFile[]
+  filesError: string | null
+}
+
+/** What a restore replaced the metadata with. */
+export type RestoredBackup = {
+  createdAt: string
+  schema: string
+  serverVersion: string | null
+  provider: string
+  rows: number
+  tables: { table: string; rows: number }[]
+}
+
+export const backupStatusQuery = queryOptions({
+  queryKey: ['backup'],
+  queryFn: () => getJson<BackupStatus>('/api/admin/backup'),
+})
+
+/** An encrypted backup of the metadata, named by the server (`telltail-metadata-<time>.ttbackup`). */
+export async function createBackup(passphrase: string): Promise<{ blob: Blob; fileName: string }> {
+  const response = await send('POST', '/api/admin/backup', { passphrase })
+  const fileName = /filename="?([^";]+)"?/.exec(response.headers.get('Content-Disposition') ?? '')?.[1] ?? 'telltail-metadata.ttbackup'
+  return { blob: await response.blob(), fileName }
+}
+
+/** Replaces all metadata with the backup's. A refusal is an {@link ApiError} whose `title` says why. */
+export async function restoreBackup(archive: File, passphrase: string): Promise<RestoredBackup> {
+  const form = new FormData()
+  form.append('archive', archive)
+  form.append('passphrase', passphrase)
+  return (await (await send('POST', '/api/admin/backup/restore', form)).json()) as RestoredBackup
 }
 
 /** `sso`: signs in through the single sign-on provider. */
