@@ -23,7 +23,7 @@ public sealed class OpsgenieNotifier(AlertHttpSender http) : IAlertNotifier
     // Opsgenie's limits.
     public const int MaxMessageLength = 130;
     public const int MaxDescriptionLength = 15000;
-    private const int MaxDetailLength = 8000;
+    public const int MaxDetailsLength = 8000;
 
     public ChannelKind Kind => ChannelKind.Opsgenie;
 
@@ -36,18 +36,18 @@ public sealed class OpsgenieNotifier(AlertHttpSender http) : IAlertNotifier
 
         if (message.Kind == AlertNotificationKind.Resolved)
         {
-            return await http.PostJsonAsync(channel.Name, CloseUrl(root, alias), Close(message), Authorize, gate, cancellationToken, attempts);
+            return await http.PostJsonAsync(channel.Name, CloseUrl(root, alias), Close(message), Authorize, gate, cancellationToken, attempts, AlertHttpSender.PayloadTooLarge);
         }
 
         var result = await http.PostJsonAsync(
-            channel.Name, $"{root}/v2/alerts", JsonSerializer.SerializeToUtf8Bytes(Payload(message, channel, alias)), Authorize, gate, cancellationToken, attempts);
+            channel.Name, $"{root}/v2/alerts", JsonSerializer.SerializeToUtf8Bytes(Payload(message, channel, alias)), Authorize, gate, cancellationToken, attempts, AlertHttpSender.PayloadTooLarge);
         if (message.Kind != AlertNotificationKind.Test || !result.Delivered)
         {
             return result;
         }
 
         // A test closes the alert it opened.
-        var closed = await http.PostJsonAsync(channel.Name, CloseUrl(root, alias), Close(message), Authorize, gate, cancellationToken, attempts);
+        var closed = await http.PostJsonAsync(channel.Name, CloseUrl(root, alias), Close(message), Authorize, gate, cancellationToken, attempts, AlertHttpSender.PayloadTooLarge);
         return closed with { Attempts = result.Attempts + closed.Attempts };
     }
 
@@ -57,32 +57,32 @@ public sealed class OpsgenieNotifier(AlertHttpSender http) : IAlertNotifier
     public static JsonObject Payload(AlertMessage m, NotificationChannel channel, string alias)
     {
         var n = m.Notification;
-        var details = new JsonObject
+        var details = new List<(string Key, string Value)>
         {
-            ["status"] = m.Status,
-            ["rule"] = Detail(n.Rule.Title),
-            ["ruleId"] = n.Rule.Id.ToString(CultureInfo.InvariantCulture),
-            ["condition"] = Detail(m.Condition),
+            ("status", m.Status),
+            ("rule", n.Rule.Title),
+            ("ruleId", n.Rule.Id.ToString(CultureInfo.InvariantCulture)),
+            ("condition", m.Condition),
         };
         if (m.Value is { } value)
         {
-            details["value"] = value;
+            details.Add(("value", value));
         }
 
         if (n.Group is { } group)
         {
-            details["group"] = Detail(group.Name);
-            details["groupId"] = group.Id;
+            details.Add(("group", group.Name));
+            details.Add(("groupId", group.Id));
         }
 
         if (m.FiringSince is { } since && m.Kind != AlertNotificationKind.Test)
         {
-            details["firingSince"] = since;
+            details.Add(("firingSince", since));
         }
 
         if (m.Link is { } link)
         {
-            details["link"] = Detail(link);
+            details.Add(("link", link));
         }
 
         var title = AlertTemplate.Render(channel.TitleTemplate ?? AlertTemplate.DefaultPagingTitle, m);
@@ -94,8 +94,37 @@ public sealed class OpsgenieNotifier(AlertHttpSender http) : IAlertNotifier
             ["priority"] = string.IsNullOrEmpty(channel.Severity) ? Priorities[0] : channel.Severity,
             ["source"] = "TellTail",
             ["entity"] = AlertTemplate.Truncate(m.Title, 512),
-            ["details"] = details,
+            ["details"] = Details(details),
         };
+    }
+
+    /// <summary>
+    /// The details within Opsgenie's limit on all of them together (keys and values, <see cref="MaxDetailsLength"/>):
+    /// the longest value is cut until they fit.
+    /// </summary>
+    public static JsonObject Details(List<(string Key, string Value)> details)
+    {
+        var excess = details.Sum(d => d.Key.Length + d.Value.Length) - MaxDetailsLength;
+        while (excess > 0)
+        {
+            var longest = details.Select((d, i) => (d.Value.Length, i)).Max().i;
+            var (key, text) = details[longest];
+            var cut = AlertTemplate.Truncate(text, Math.Max(1, text.Length - excess));
+            excess -= text.Length - cut.Length;
+            details[longest] = (key, cut);
+            if (cut.Length <= 1)
+            {
+                break;
+            }
+        }
+
+        var json = new JsonObject();
+        foreach (var (key, text) in details)
+        {
+            json[key] = text;
+        }
+
+        return json;
     }
 
     private static byte[] Close(AlertMessage m) => JsonSerializer.SerializeToUtf8Bytes(new JsonObject
@@ -103,6 +132,4 @@ public sealed class OpsgenieNotifier(AlertHttpSender http) : IAlertNotifier
         ["source"] = "TellTail",
         ["note"] = AlertTemplate.Truncate(m.Summary, 1000),
     });
-
-    private static string Detail(string text) => AlertTemplate.Truncate(text, MaxDetailLength);
 }

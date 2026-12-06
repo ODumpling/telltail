@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -5,6 +6,7 @@ using TellTail.Alerts.Email;
 using TellTail.Alerts.Issues;
 using TellTail.Alerts.Paging;
 using TellTail.Alerts.Webhooks;
+using TellTail.Core.Net;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 
@@ -145,13 +147,28 @@ public sealed partial class NotificationChannelService(
     }
 
     /// <summary>
-    /// Whether <paramref name="after"/> delivers somewhere else than <paramref name="before"/>: another kind, URL,
-    /// recipients, plugin instance, repository or project, or (PagerDuty) routing key, which picks the service.
+    /// Whether <paramref name="after"/> delivers somewhere else than <paramref name="before"/>: another kind, URL (the
+    /// service's own when none), recipients, plugin instance, repository or project, or (PagerDuty, Opsgenie) key, which
+    /// picks the service or team.
     /// </summary>
     private static bool NewReceiver(NotificationChannel before, NotificationChannel after) =>
-        before.Kind != after.Kind || before.Url != after.Url || before.Recipients != after.Recipients
+        before.Kind != after.Kind || ApiUrl(before.Kind, before.Url) != ApiUrl(after.Kind, after.Url) || before.Recipients != after.Recipients
         || before.PluginInstanceId != after.PluginInstanceId || before.Project != after.Project
-        || (after.Kind == ChannelKind.PagerDuty && before.Token != after.Token);
+        || (IsPaging(after.Kind) && before.Token != after.Token);
+
+    /// <summary>
+    /// Where a channel of <paramref name="kind"/> with <paramref name="url"/> sends to: the URL, or the service's own
+    /// address when it has none (paging and GitHub channels); for the other kinds, the URL.
+    /// </summary>
+    public static string? ApiUrl(ChannelKind kind, string? url) => string.IsNullOrEmpty(url)
+        ? kind switch
+        {
+            ChannelKind.PagerDuty => PagerDutyNotifier.DefaultUrl,
+            ChannelKind.Opsgenie => OpsgenieNotifier.DefaultUrl,
+            ChannelKind.GitHub => GitHubIssueNotifier.DefaultUrl,
+            _ => url,
+        }
+        : url;
 
     /// <summary>
     /// Deletes an unused channel: <c>Deleted</c> false and <c>UsedBy</c> the rule titles if rules still use it;
@@ -262,7 +279,6 @@ public sealed partial class NotificationChannelService(
             }
         }
 
-        var settings = kind is { } k && UsesToken(k) ? Settings(input, channel, k, errors) : new ChannelSettings();
         if (kind is { } api && UsesToken(api))
         {
             // Optional except for Jira (the site): empty means the service's own address.
@@ -271,11 +287,13 @@ public sealed partial class NotificationChannelService(
             {
                 errors["url"] = ["Enter your Jira site's address, such as https://example.atlassian.net."];
             }
-            else if (url is not null && http.Validate(url, NotificationChannel.MaxUrlLength) is { } urlError)
+            else if (url is not null && (http.Validate(url, NotificationChannel.MaxUrlLength) ?? PlainHttp(url)) is { } urlError)
             {
                 errors["url"] = [urlError];
             }
         }
+
+        var settings = kind is { } k && UsesToken(k) ? Settings(input, channel, k, url, errors) : new ChannelSettings();
 
         if (errors.Count > 0)
         {
@@ -316,12 +334,33 @@ public sealed partial class NotificationChannelService(
     [GeneratedRegex(@"^[A-Z][A-Z0-9_]{0,99}$")]
     private static partial Regex JiraProjectKey();
 
-    /// <summary>The settings of a paging or issue channel, checked; errors go in <paramref name="errors"/>.</summary>
-    private static ChannelSettings Settings(NotificationChannelInput input, NotificationChannel channel, ChannelKind kind, Dictionary<string, string[]> errors)
+    /// <summary>
+    /// Null if a paging or issue channel's own <paramref name="url"/> (valid http(s)) may be used: https, or http to
+    /// <c>localhost</c> or a loopback or private IP address, so the token doesn't cross the internet in the clear.
+    /// </summary>
+    private static string? PlainHttp(string url)
     {
-        // Write-only: left out (null), the saved token of a channel of the same kind is kept.
-        var token = input.Token is null && channel.Id != 0 && channel.Kind == kind ? channel.Token : input.Token?.Trim();
-        if (string.IsNullOrEmpty(token))
+        var uri = new Uri(url);
+        return uri.Scheme == Uri.UriSchemeHttps
+            || uri.IsLoopback
+            || (IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) && OutboundAddressPolicy.IsLoopbackOrPrivate(ip))
+            ? null
+            : "Use an https:// URL (http:// only to localhost or a private IP address): the token is sent with each request.";
+    }
+
+    /// <summary>The settings of a paging or issue channel, checked; errors go in <paramref name="errors"/>.</summary>
+    private static ChannelSettings Settings(
+        NotificationChannelInput input, NotificationChannel channel, ChannelKind kind, string? url, Dictionary<string, string[]> errors)
+    {
+        // Write-only: left out (null), the saved token is kept, but only for the same kind sending to the same address:
+        // changing where it goes takes the token again, so a channel's token can't be redirected to another server.
+        var saved = channel.Id != 0 && channel.Kind == kind && ApiUrl(channel.Kind, channel.Url) == ApiUrl(kind, url);
+        var token = input.Token is null && saved ? channel.Token : input.Token?.Trim();
+        if (string.IsNullOrEmpty(token) && input.Token is null && channel.Id != 0 && channel.Kind == kind && !saved)
+        {
+            errors["token"] = ["Enter the token again: it is sent to the new address."];
+        }
+        else if (string.IsNullOrEmpty(token))
         {
             errors["token"] = [kind switch
             {
@@ -352,7 +391,7 @@ public sealed partial class NotificationChannelService(
         if (kind == ChannelKind.GitHub)
         {
             project = input.Project?.Trim();
-            if (project is null || !GitHubRepository().IsMatch(project))
+            if (project is null || !GitHubRepository().IsMatch(project) || project.Split('/')[1] is "." or "..")
             {
                 errors["project"] = ["Enter the repository as owner/name."];
             }
@@ -383,11 +422,11 @@ public sealed partial class NotificationChannelService(
         {
             var list = IssueNotifier.Labels(input.Labels);
             labels = list.Length == 0 ? null : string.Join(", ", list);
-            if (list.Length > MaxLabels || list.Any(l => l.Length > MaxLabelLength || l.Any(char.IsControl) || (kind == ChannelKind.Jira && l.Any(char.IsWhiteSpace))))
+            if (list.Length > MaxLabels || labels?.Length > NotificationChannel.MaxLabelsLength || list.Any(l => l.Length > MaxLabelLength || l.Any(char.IsControl) || (kind == ChannelKind.Jira && l.Any(char.IsWhiteSpace))))
             {
                 errors["labels"] = [kind == ChannelKind.Jira
-                    ? $"Use at most {MaxLabels} labels of at most {MaxLabelLength} characters each, without spaces, separated by commas."
-                    : $"Use at most {MaxLabels} labels of at most {MaxLabelLength} characters each, separated by commas."];
+                    ? $"Use at most {MaxLabels} labels of at most {MaxLabelLength} characters each ({NotificationChannel.MaxLabelsLength} in all), without spaces, separated by commas."
+                    : $"Use at most {MaxLabels} labels of at most {MaxLabelLength} characters each ({NotificationChannel.MaxLabelsLength} in all), separated by commas."];
             }
         }
 

@@ -6,6 +6,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Alerts.Issues;
+using TellTail.Alerts.Paging;
 using TellTail.Data.Alerts;
 
 namespace TellTail.IntegrationTests;
@@ -108,6 +109,15 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
         var message = (await unknown.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("titleTemplate")[0].GetString()!;
         Assert.StartsWith("Unknown placeholders {{nope}}, {{rule.nope}}; use {{title}}, {{summary}}", message);
 
+        // A plain http API URL only to a local or private address (the token goes with it); no "." or ".." repository.
+        Assert.Equal(["url"], await Errors(new { name = "Pager", kind = "pagerduty", token = "t", url = "http://events.example.com/v2/enqueue" }));
+        Assert.Equal(["project"], await Errors(new { name = "Issues", kind = "github", token = "t", project = "acme/.." }));
+        Assert.Equal(["project"], await Errors(new { name = "Issues", kind = "github", token = "t", project = "acme/." }));
+
+        // At most 1000 characters of labels in all (20 labels of 50 would be 1038 with the separators).
+        var labels = string.Join(",", Enumerable.Range(0, 20).Select(i => $"{i:D2}".PadRight(50, 'x')));
+        Assert.Equal(["labels"], await Errors(new { name = "Issues", kind = "github", token = "t", project = "acme/app", labels }));
+
         // Defaults filled in; the token is never returned, only whether one is saved.
         var id = await Channel(new { name = "Pager", kind = "pagerduty", token = "pd-secret-routing-key" });
         var listed = await _client.GetStringAsync("/api/alerts/channels", Ct);
@@ -121,7 +131,18 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
         var viewer = (await _server.CreateAuthenticatedClient(TellTail.Data.Users.Role.Viewer).GetFromJsonAsync<JsonElement>("/api/alerts/channels", Ct))[0];
         Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (viewer.GetProperty("hasToken").ValueKind, viewer.GetProperty("severity").ValueKind));
 
-        // Left out on update, the token is kept; another kind needs its own.
+        // Left out, the token is kept only while it goes to the same address (none and the default URL are the same):
+        // sending it elsewhere takes it again, so an Editor can't redirect a saved token to their own server.
+        var same = await _client.PutAsJsonAsync($"/api/alerts/channels/{id}", new { name = "Pager", kind = "pagerduty", url = "https://events.pagerduty.com/v2/enqueue/" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, same.StatusCode);
+        var moved = await _client.PutAsJsonAsync($"/api/alerts/channels/{id}", PagerDuty(token: null!), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, moved.StatusCode);
+        Assert.Equal(
+            "Enter the token again: it is sent to the new address.",
+            (await moved.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("token")[0].GetString());
+        (await _client.PutAsJsonAsync($"/api/alerts/channels/{id}", PagerDuty(token: "pd-secret-routing-key"), Ct)).EnsureSuccessStatusCode();
+
+        // Then kept on an update to the same address; another kind needs its own.
         var updated = await _client.PutAsJsonAsync($"/api/alerts/channels/{id}", PagerDuty(token: null!, severity: "critical"), Ct);
         Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
         Assert.Equal("critical", (await updated.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("severity").GetString());
@@ -217,11 +238,17 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
         Assert.Equal("[Firing] Errors", issue.Json.GetProperty("title").GetString());
         Assert.Equal(["alert", "telltail"], issue.Json.GetProperty("labels").EnumerateArray().Select(l => l.GetString()));
 
-        // @Level in the query mentions nobody.
+        // The query is a code span: shown (and copied) as written, and @Level in it mentions nobody.
         var body = issue.Json.GetProperty("body").GetString()!;
-        Assert.Contains("Query: select count(*) where @​Level = 'Error'", body);
+        Assert.Contains("Query: `select count(*) where @Level = 'Error'`", body);
+        Assert.Contains("Condition: count\\(\\*\\) \\> 3 in 5m", body);
         Assert.DoesNotContain("Group:", body);
-        Assert.Equal([("resolved", "sent"), ("reminder", "sent"), ("reminder", "sent"), ("fired", "sent")], await History(id));
+
+        // Reminders and the resolve send nothing to an issue channel, and their history says so.
+        var history = await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct);
+        Assert.Equal(
+            [("resolved", "none", AlertEvaluator.NothingSentDetail), ("reminder", "none", AlertEvaluator.NothingSentDetail), ("reminder", "none", AlertEvaluator.NothingSentDetail), ("fired", "sent", null)],
+            history.EnumerateArray().Select(h => (h.GetProperty("kind").GetString(), h.GetProperty("delivery").GetString(), h.GetProperty("detail").GetString())));
 
         // Firing again is a new issue.
         await Errors(null, 4, T0.AddMinutes(20));
@@ -237,7 +264,7 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
         await Errors("api", 4);
         await Errors("web", 5);
         _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(
-            d.Json.GetProperty("title").GetString()!.Contains("api", StringComparison.Ordinal) ? HttpStatusCode.UnprocessableEntity : null);
+            d.Json.GetProperty("title").GetString()!.Contains("api", StringComparison.Ordinal) ? HttpStatusCode.RequestEntityTooLarge : null);
 
         await Runner.EvaluateAsync(id, T0, Ct);
 
@@ -246,7 +273,61 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
             ["Errors on @Service = api", "Errors on @Service = web"],
             _receiver.Deliveries.Select(d => d.Json.GetProperty("title").GetString()).Order());
         var rule = await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct);
-        Assert.Contains("HTTP 422", rule.GetProperty("state").GetProperty("notificationError").GetString());
+        Assert.Contains("HTTP 413", rule.GetProperty("state").GetProperty("notificationError").GetString());
+    }
+
+    [Fact]
+    public async Task A_400_or_422_from_a_paging_or_issue_service_is_the_channels_failure()
+    {
+        // Mostly a wrong key, project, issue type or label: every group would get it, so the rest of the evaluation
+        // doesn't try the channel again (for webhooks it is a refusal of that one payload).
+        var issues = await Channel(GitHub("{{rule.name}} on {{group.name}}"));
+        var pager = await Channel(PagerDuty());
+        var id = await Rule(PerService, "0s", issues, pager);
+        await Errors("api", 4);
+        await Errors("web", 5);
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(d.Path.EndsWith("/issues", StringComparison.Ordinal) ? HttpStatusCode.UnprocessableEntity : HttpStatusCode.BadRequest);
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+
+        Assert.Equal(1, _receiver.Deliveries.Count(d => d.Path.EndsWith("/issues", StringComparison.Ordinal)));
+        Assert.Equal(1, _receiver.Deliveries.Count(d => d.Path == "/v2/enqueue"));
+        var details = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
+            .Select(h => h.GetProperty("detail").GetString()!).ToArray();
+        Assert.Contains(details, d => d.Contains(AlertEvaluator.SkippedError, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task An_issue_is_not_opened_again_after_an_answer_that_may_mean_it_was()
+    {
+        // A 5xx (or a timeout) may come after the issue was made: not retried, so a test opens at most one.
+        var issues = await Channel(GitHub());
+        _receiver.Respond(HttpStatusCode.BadGateway);
+        var result = await Test(issues);
+        Assert.Equal("Issues: HTTP 502: nope 502", result.GetProperty("error").GetString());
+        Assert.Single(_receiver.Deliveries);
+
+        // A 429 or 408 says it wasn't: retried.
+        _receiver.Respond(HttpStatusCode.TooManyRequests, HttpStatusCode.Created);
+        Assert.True((await Test(issues)).GetProperty("delivered").GetBoolean());
+        Assert.Equal(3, _receiver.Deliveries.Count);
+    }
+
+    [Fact]
+    public async Task A_new_Opsgenie_key_is_a_new_receiver()
+    {
+        var genie = await Channel(Opsgenie());
+        var id = await Rule("select count(*) where @Level = 'Error'", "1h", genie);
+        await Errors(null, 4);
+        await Runner.EvaluateAsync(id, T0, Ct);
+        Assert.Single(_receiver.Deliveries);
+
+        // Another key may be another team's integration: it hasn't heard of the firing, so it gets it now.
+        (await _client.PutAsJsonAsync($"/api/alerts/channels/{genie}", new { name = "Genie", kind = "opsgenie", url = _receiver.Url, token = "other-key", severity = "p2" }, Ct))
+            .EnsureSuccessStatusCode();
+        await Errors(null, 4, T0.AddMinutes(1));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+        Assert.Equal(["GenieKey genie-key", "GenieKey other-key"], _receiver.Deliveries.Select(d => d.Headers["Authorization"]));
     }
 
     [Fact]
@@ -320,8 +401,41 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
         Assert.Equal(
             "Errors {{rule.id}} — @Service = [~admin] {{value}} / 7 / 4\nthreshold 3",
             AlertTemplate.Render("{{ title }} / {{rule.id}} / {{value}}\nLink: {{link}}\nthreshold {{threshold}}\n\n", message));
-        Assert.Equal("@Service = \\[~admin\\] \\{\\{value\\}\\}", AlertTemplate.Render("{{group.name}}", message, JiraNotifier.Escape));
+        Assert.Equal("@Service = \\[\\~admin\\] \\{\\{value\\}\\}", AlertTemplate.Render("{{group.name}}", message, JiraNotifier.Escape));
         Assert.Equal("a\\​\\[", JiraNotifier.Escape("value", "a\\["));
+        Assert.Equal("https://x/?a=[1]", JiraNotifier.Escape("link", "https://x/?a=[1]"));
+        Assert.Equal("\\!x.png\\! \\|a\\|b\\| \\*bold\\* \\_em\\_ \\-del\\- \\+ins\\+ \\^sup\\^ \\~sub\\~ \\?\\?cite\\?\\? \\# x",
+            JiraNotifier.Escape("value", "!x.png! |a|b| *bold* _em_ -del- +ins+ ^sup^ ~sub~ ??cite?? # x"));
+    }
+
+    [Fact]
+    public void GitHub_values_show_as_typed()
+    {
+        // Links, images, HTML, entities, emphasis and mentions stay text.
+        Assert.Equal(
+            "\\[text\\]\\(https://evil\\) \\!\\[\\]\\(x\\) \\<b\\> \\&amp; \\*a\\* \\_b\\_ \\~c\\~ \\`d\\` \\# \\| \\$e\\$ \\\\ @​team",
+            GitHubIssueNotifier.Escape("value", "[text](https://evil) ![](x) <b> &amp; *a* _b_ ~c~ `d` # | $e$ \\ @team"));
+        Assert.Equal("\\- a\n1\\. b\n\\=\\=\\=", GitHubIssueNotifier.Escape("group.name", "- a\n1. b\n==="));
+        Assert.Equal("https://x/?a=[1]", GitHubIssueNotifier.Escape("link", "https://x/?a=[1]"));
+
+        // The query: a code span longer than any run of backticks in it, on one line, exactly as written.
+        Assert.Equal("`select count(*) where @Level = 'x'`", GitHubIssueNotifier.Escape("rule.query", "select count(*) where @Level = 'x'"));
+        Assert.Equal("``a ` b``", GitHubIssueNotifier.Escape("rule.query", "a ` b"));
+        Assert.Equal("``` ``a`` ```", GitHubIssueNotifier.Escape("rule.query", "``a``"));
+        Assert.Equal("`a b`", GitHubIssueNotifier.Escape("rule.query", "a\nb"));
+    }
+
+    [Fact]
+    public void Opsgenie_details_fit_its_limit_together()
+    {
+        var details = OpsgenieNotifier.Details([("status", "Firing"), ("rule", new string('r', 6000)), ("group", new string('g', 5000)), ("ruleId", "7")]);
+        var total = details.Sum(d => d.Key.Length + d.Value!.GetValue<string>().Length);
+        Assert.Equal(OpsgenieNotifier.MaxDetailsLength, total);
+        Assert.Equal(("Firing", "7"), (details["status"]!.GetValue<string>(), details["ruleId"]!.GetValue<string>()));
+        Assert.EndsWith("…", details["rule"]!.GetValue<string>());
+
+        var small = OpsgenieNotifier.Details([("status", "Firing")]);
+        Assert.Equal("Firing", small["status"]!.GetValue<string>());
         Assert.Null(AlertTemplate.Validate("{{ status }}: {{rule.name}} {single} }} {{"));
         Assert.Equal("ab…", AlertTemplate.Truncate("abcdef", 3));
     }

@@ -121,6 +121,13 @@ public sealed class OutboundAddressPolicy
     /// </summary>
     public string? CheckHost(Uri uri) => IPAddress.TryParse(uri.IdnHost.Trim('[', ']'), out var ip) ? Check(ip) : null;
 
+    /// <summary>Whether <paramref name="address"/> is a loopback or private (incl. shared and unique local) address.</summary>
+    public static bool IsLoopbackOrPrivate(IPAddress address)
+    {
+        var ip = Normalize(address);
+        return Loopback.Any(n => n.Contains(ip)) || Private.Any(n => n.Contains(ip));
+    }
+
     /// <summary>The IPv4 address an IPv6 address stands for, if any; else the address itself.</summary>
     public static IPAddress Normalize(IPAddress address)
     {

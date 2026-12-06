@@ -31,7 +31,7 @@ public sealed class PagerDutyNotifier(AlertHttpSender http) : IAlertNotifier
         var url = string.IsNullOrEmpty(channel.Url) ? DefaultUrl : channel.Url;
         var action = message.Kind == AlertNotificationKind.Resolved ? "resolve" : "trigger";
         var result = await http.PostJsonAsync(
-            channel.Name, url, JsonSerializer.SerializeToUtf8Bytes(Payload(message, channel, dedupKey, action)), null, gate, cancellationToken, attempts);
+            channel.Name, url, JsonSerializer.SerializeToUtf8Bytes(Payload(message, channel, dedupKey, action)), null, gate, cancellationToken, attempts, AlertHttpSender.PayloadTooLarge);
         if (message.Kind != AlertNotificationKind.Test || !result.Delivered)
         {
             return result;
@@ -39,7 +39,7 @@ public sealed class PagerDutyNotifier(AlertHttpSender http) : IAlertNotifier
 
         // A test closes the alert it opened.
         var resolved = await http.PostJsonAsync(
-            channel.Name, url, JsonSerializer.SerializeToUtf8Bytes(Payload(message, channel, dedupKey, "resolve")), null, gate, cancellationToken, attempts);
+            channel.Name, url, JsonSerializer.SerializeToUtf8Bytes(Payload(message, channel, dedupKey, "resolve")), null, gate, cancellationToken, attempts, AlertHttpSender.PayloadTooLarge);
         return resolved with { Attempts = result.Attempts + resolved.Attempts };
     }
 

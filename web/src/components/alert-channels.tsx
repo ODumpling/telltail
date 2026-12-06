@@ -273,6 +273,10 @@ function apiUrl(form: FormState): string | null {
   return form.url.trim() || null
 }
 
+/** Where a paging or issue channel sends its token: its URL (without a trailing slash), or the service's own. */
+const tokenAddress = (kind: ApiChannelKind, url: string | null | undefined) =>
+  (url || (kind === 'jira' ? '' : defaultApiUrls[kind])).replace(/\/+$/, '')
+
 const tokenLabels: Record<ApiChannelKind, string> = {
   pagerduty: 'Routing key',
   opsgenie: 'API key',
@@ -286,6 +290,8 @@ const tokenErrors: Record<ApiChannelKind, string> = {
   github: 'Enter a token.',
   jira: 'Enter an API token or a personal access token.',
 }
+
+const tokenMovedError = 'Enter the token again: it is sent to the new address.'
 
 const tokenHints: Record<ApiChannelKind, ReactNode> = {
   pagerduty: 'The integration key of an Events API v2 integration on the service.',
@@ -308,8 +314,11 @@ function generateSecret(): string {
 
 const httpUrl = /^https?:\/\/\S+$/i
 
-/** `tokenSaved`: the channel as saved has a token of this kind, which an empty token field keeps. */
-function validate(form: FormState, tokenSaved: boolean): Record<string, string> {
+/**
+ * `tokenSaved`: the channel as saved has a token of this kind for this address, which an empty token field keeps;
+ * `moved`: it has one of this kind, but the URL or region changed, so the token must be entered again.
+ */
+function validate(form: FormState, tokenSaved: boolean, moved = false): Record<string, string> {
   const errors: Record<string, string> = {}
   if (!form.name.trim()) errors.name = 'Enter a name.'
   if (usesUrl(form.kind) && !httpUrl.test(form.url.trim())) errors.url = 'Enter an http:// or https:// URL.'
@@ -320,7 +329,7 @@ function validate(form: FormState, tokenSaved: boolean): Record<string, string> 
     if (form.kind === 'jira' && !url) errors.url = 'Enter your Jira site’s address.'
     else if (form.kind === 'opsgenie' && form.region === 'other' && !url) errors.url = 'Enter the API’s address.'
     else if (url && !httpUrl.test(url)) errors.url = 'Enter an http:// or https:// URL.'
-    if (!form.token.trim() && !tokenSaved) errors.token = tokenErrors[form.kind]
+    if (!form.token.trim() && !tokenSaved) errors.token = moved ? tokenMovedError : tokenErrors[form.kind]
     if (form.kind === 'github' && !/^[^/\s]+\/[^/\s]+$/.test(form.project.trim())) errors.project = 'Enter the repository as owner/name.'
     if (form.kind === 'jira' && !form.project.trim()) errors.project = 'Enter the project key.'
   }
@@ -370,9 +379,15 @@ function ChannelForm({
     bodyTemplate: channel?.bodyTemplate ?? '',
     region: channel?.kind === 'opsgenie' ? regionOf(channel.url) : 'us',
   }))
-  const tokenSaved = !!channel?.hasToken && channel.kind === form.kind
+  // The saved token is kept only while it goes to the same address: a new URL or region takes it again.
+  const sameKind = !!channel?.hasToken && channel.kind === form.kind && isApiChannelKind(form.kind)
+  const moved = sameKind && isApiChannelKind(form.kind) && tokenAddress(form.kind, channel.url) !== tokenAddress(form.kind, apiUrl(form))
+  const tokenSaved = sameKind && !moved
   const [errors, setErrors] = useState<Record<string, string>>({})
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => setForm((f) => ({ ...f, [key]: value }))
+  /** Another kind; a URL for a webhook, Slack or Teams isn't one for a paging or issue service, or the other way round. */
+  const setKind = (kind: ChannelKind) =>
+    setForm((f) => ({ ...f, kind, url: f.kind !== kind && (isApiChannelKind(f.kind) || isApiChannelKind(kind)) ? '' : f.url }))
 
   const save = useMutation({
     mutationFn: (input: ChannelInput) => (channel ? updateChannel(channel.id, input) : createChannel(input)),
@@ -385,7 +400,7 @@ function ChannelForm({
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    const next = validate(form, tokenSaved)
+    const next = validate(form, tokenSaved, moved)
     setErrors(next)
     if (Object.keys(next).length > 0) return
     const kind = form.kind
@@ -474,8 +489,14 @@ function ChannelForm({
         {field(
           'token',
           tokenLabels[kind],
-          text('token', { type: 'password', mono: true, hint: true, placeholder: tokenSaved ? 'Saved; leave empty to keep it' : undefined }),
+          text('token', {
+            type: 'password',
+            mono: true,
+            hint: true,
+            placeholder: tokenSaved ? 'Saved; leave empty to keep it' : moved ? 'Re-enter the token' : undefined,
+          }),
           <>
+            {moved && 'The address changed: re-enter the token, which is sent to it. '}
             {tokenHints[kind]} Write-only: it is never shown again once saved.
           </>,
         )}
@@ -584,7 +605,7 @@ function ChannelForm({
         <select
           id={`${id}-kind`}
           value={form.kind}
-          onChange={(e) => set('kind', e.target.value as ChannelKind)}
+          onChange={(e) => setKind(e.target.value as ChannelKind)}
           className={`${selectClass} w-56`}
           aria-invalid={!!errors.kind}
           aria-describedby={describedBy('kind')}

@@ -5,8 +5,8 @@ public static class IssueNotifier
 {
     /// <summary>
     /// Whether <paramref name="message"/> opens an issue: a firing (not a reminder: one issue per firing) or a test.
-    /// Reminders and resolves aren't sent to issue channels; they count as delivered, so the rule's state moves on as
-    /// for any channel.
+    /// Reminders and resolves aren't sent to issue channels; they count as delivered (<see cref="NothingToSend"/>), so the
+    /// rule's state moves on as for any channel.
     /// </summary>
     public static bool Opens(AlertMessage message) =>
         message.Kind == AlertNotificationKind.Test || (message.Kind == AlertNotificationKind.Firing && !message.Notification.Reminder);
@@ -16,5 +16,5 @@ public static class IssueNotifier
         [.. (labels ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal)];
 
     /// <summary>A delivery that sent nothing because the issue kinds don't send this notification.</summary>
-    public static readonly DeliveryResult Skipped = new(0, null);
+    public static readonly DeliveryResult NothingToSend = new(0, null, NothingSent: true);
 }

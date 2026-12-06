@@ -11,7 +11,7 @@ namespace TellTail.Alerts.Issues;
 /// the channel's project, of its issue type, with the rendered title (<c>summary</c>) and body (<c>description</c>, wiki
 /// markup) and its labels, once per firing (<see cref="IssueNotifier.Opens"/>). Signs in with the account email and API
 /// token (basic) when the channel has a username, else with the token as a bearer personal access token. Values in the
-/// description are escaped so they can't make links, mentions or macros.
+/// description are escaped (<see cref="Escape"/>) so they show as typed: no links, images, mentions, macros or formatting.
 /// </summary>
 public sealed class JiraNotifier(AlertHttpSender http) : IAlertNotifier
 {
@@ -21,13 +21,16 @@ public sealed class JiraNotifier(AlertHttpSender http) : IAlertNotifier
     public const int MaxSummaryLength = 255;
     public const int MaxDescriptionLength = 32767;
 
+    /// <summary>The wiki markup characters a value gets a backslash before.</summary>
+    private const string Markup = "[]{}!|*_-+^~?#";
+
     public ChannelKind Kind => ChannelKind.Jira;
 
     public Task<DeliveryResult> SendAsync(AlertMessage message, NotificationChannel channel, DeliveryGate? gate, CancellationToken cancellationToken)
     {
         if (!IssueNotifier.Opens(message))
         {
-            return Task.FromResult(IssueNotifier.Skipped);
+            return Task.FromResult(IssueNotifier.NothingToSend);
         }
 
         var authorization = string.IsNullOrEmpty(channel.Username)
@@ -44,7 +47,9 @@ public sealed class JiraNotifier(AlertHttpSender http) : IAlertNotifier
             },
             gate,
             cancellationToken,
-            message.Notification.AttemptsFor(channel, http.MaxAttempts));
+            message.Notification.AttemptsFor(channel, http.MaxAttempts),
+            AlertHttpSender.PayloadTooLarge,
+            retryUnsure: false);
     }
 
     public static JsonObject Payload(AlertMessage m, NotificationChannel channel)
@@ -67,9 +72,10 @@ public sealed class JiraNotifier(AlertHttpSender http) : IAlertNotifier
     }
 
     /// <summary>
-    /// A value for the description: a backslash before the wiki markup characters that start links, mentions and macros
-    /// (<c>[ ] { }</c>), and a zero-width space after each backslash of its own (two would be a line break, and would
-    /// undo the escape). Links as they are.
+    /// A value for the description: a backslash before each wiki markup character (<see cref="Markup"/>: links and
+    /// mentions, macros, images and attachments, tables, bold, emphasis, strikethrough, underline, super- and subscript,
+    /// citations, numbered lists), and a zero-width space after each backslash of its own (two would be a line break, and
+    /// would undo the escape). Links as they are.
     /// </summary>
     public static string Escape(string placeholder, string value)
     {
@@ -78,10 +84,10 @@ public sealed class JiraNotifier(AlertHttpSender http) : IAlertNotifier
             return value;
         }
 
-        var escaped = new StringBuilder(value.Length + 4);
+        var escaped = new StringBuilder(value.Length + 8);
         foreach (var c in value)
         {
-            if (c is '[' or ']' or '{' or '}')
+            if (Markup.Contains(c, StringComparison.Ordinal))
             {
                 escaped.Append('\\');
             }

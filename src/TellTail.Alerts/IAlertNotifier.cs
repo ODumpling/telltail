@@ -47,11 +47,16 @@ public sealed record AlertNotification(
 /// server is stopping: says nothing about the channel.
 /// </param>
 /// <param name="Rejected">
-/// The receiver refused this notification itself (HTTP 400, 413 or 422; a plugin error saying it is too large): a
-/// failure of this payload, not of the channel, so a grouped rule's other groups still try the channel. Every other
-/// failure (any other status, a network error or timeout, every SMTP failure, any other plugin error) is the channel's.
+/// The receiver refused this notification itself (HTTP 400, 413 or 422, only 413 for the paging and issue kinds; a
+/// plugin error saying it is too large): a failure of this payload, not of the channel, so a grouped rule's other groups
+/// still try the channel. Every other failure (any other status, a network error or timeout, every SMTP failure, any
+/// other plugin error) is the channel's.
 /// </param>
-public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Rejected = false)
+/// <param name="NothingSent">
+/// Delivered without sending anything: the channel doesn't take this notification (an issue channel's reminder or
+/// resolve).
+/// </param>
+public sealed record DeliveryResult(int Attempts, string? Error, bool Stopped = false, bool Rejected = false, bool NothingSent = false)
 {
     public bool Delivered => Error is null;
 }

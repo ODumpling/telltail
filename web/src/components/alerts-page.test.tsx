@@ -527,6 +527,49 @@ describe('Alerts', () => {
     })
   })
 
+  it('asks for the token again when the address it goes to changes', async () => {
+    const actor = userEvent.setup()
+    const pager: Channel = {
+      ...channels[1],
+      id: 14,
+      name: 'Pager',
+      kind: 'pagerduty',
+      url: null,
+      hasToken: true,
+      severity: 'error',
+      project: null,
+      issueType: null,
+      labels: null,
+      username: null,
+      titleTemplate: null,
+      bodyTemplate: null,
+    }
+    stubApi('Editor', {
+      'GET /api/alerts': () => Response.json([]),
+      'GET /api/alerts/channels': () => Response.json([pager]),
+    })
+
+    renderApp('/alerts')
+    const table = await screen.findByRole('table', { name: 'Channels' })
+    await actor.click(within(table).getByRole('button', { name: 'Edit Pager' }))
+    const form = screen.getByRole('form', { name: 'Edit Pager' })
+    const token = within(form).getByLabelText('Routing key')
+    // The service's own address typed out is the same address.
+    await actor.type(within(form).getByLabelText('Events API URL'), 'https://events.pagerduty.com/v2/enqueue/')
+    expect(token).toHaveAttribute('placeholder', 'Saved; leave empty to keep it')
+
+    await actor.clear(within(form).getByLabelText('Events API URL'))
+    await actor.type(within(form).getByLabelText('Events API URL'), 'https://events.example.com/v2/enqueue')
+    expect(token).toHaveAttribute('placeholder', 'Re-enter the token')
+    expect(within(form).getByText(/The address changed: re-enter the token/)).toBeInTheDocument()
+    await actor.click(within(form).getByRole('button', { name: 'Save channel' }))
+    expect(within(form).getByText('Enter the token again: it is sent to the new address.')).toBeInTheDocument()
+
+    // Another kind starts without the URL meant for this one.
+    await actor.selectOptions(within(form).getByLabelText('Kind'), 'slack')
+    expect(within(form).getByLabelText('Webhook URL')).toHaveValue('')
+  })
+
   it('asks for the repository, site and project of issue channels', async () => {
     const actor = userEvent.setup()
     stubApi('Editor', { 'GET /api/alerts': () => Response.json([]) })
