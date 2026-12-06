@@ -17,6 +17,10 @@ import {
 
 const globalScope = 'global'
 
+/** The server's limits (`IngestFilter.MaxGlobalFilters`, `MaxKeyFilters`). */
+const maxGlobalFilters = 50
+const maxKeyFilters = 20
+
 const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
 
@@ -27,6 +31,8 @@ export function IngestFiltersPage() {
   const [scope, setScope] = useState(globalScope)
   const activeKeys = (keys.data ?? []).filter((k) => !k.revokedAt)
   const key = activeKeys.find((k) => String(k.id) === scope)
+  // A selected key that is gone (revoked meanwhile) falls back to the global filters, in the selector too.
+  const selected = key ? scope : globalScope
 
   return (
     <section aria-labelledby="ingest-filters-heading" className="flex flex-col gap-4">
@@ -43,7 +49,7 @@ export function IngestFiltersPage() {
 
       <div className="flex max-w-2xl flex-col gap-2">
         <Label htmlFor={`${id}-scope`}>Filters for</Label>
-        <select id={`${id}-scope`} value={scope} onChange={(e) => setScope(e.target.value)} className={selectClass}>
+        <select id={`${id}-scope`} value={selected} onChange={(e) => setScope(e.target.value)} className={selectClass}>
           <option value={globalScope}>All ingest (global filters)</option>
           {activeKeys.map((k) => (
             <option key={k.id} value={String(k.id)}>
@@ -56,16 +62,21 @@ export function IngestFiltersPage() {
             ? 'Filters for events sent with this key, tested after the global filters: an event is stored only if both keep it.'
             : 'Applied to every event: every format, with or without a key, including the syslog and GELF listeners.'}
         </p>
+        {keys.isError && (
+          <p role="alert" className="text-sm text-destructive">
+            Couldn’t load API keys, so only the global filters can be edited. Reload to try again.
+          </p>
+        )}
       </div>
 
-      {filters.isPending ? (
+      {key ? (
+        <FiltersForm key={`key-${key.id}`} filters={key.ingestFilters} apiKey={key} />
+      ) : filters.isPending ? (
         <p className="text-sm text-muted-foreground">Loading ingest filters…</p>
       ) : filters.isError ? (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t load ingest filters. Check that the server is running, then reload.
         </p>
-      ) : key ? (
-        <FiltersForm key={`key-${key.id}`} filters={key.ingestFilters} apiKey={key} />
       ) : (
         <FiltersForm key={globalScope} filters={filters.data.filters} />
       )}
@@ -73,18 +84,22 @@ export function IngestFiltersPage() {
   )
 }
 
-/** A filter being edited; `id` keeps each row's editor while rows are added and removed. */
+/** A filter being edited; `id` keeps each row's editor and error while rows are added and removed. */
 type Row = IngestFilter & { id: number }
 
 function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiKey?: ApiKey }) {
   const id = useId()
   const queryClient = useQueryClient()
+  const max = apiKey ? maxKeyFilters : maxGlobalFilters
   const nextId = useRef(saved.length)
   const [rows, setRows] = useState<Row[]>(() => saved.map((f, i) => ({ ...f, id: i })))
-  const [errors, setErrors] = useState<Record<string, string>>({})
+  // Row errors by row id, so they stay with their row when others are removed; `formError` is for the whole list.
+  const [rowErrors, setRowErrors] = useState<Record<number, string>>({})
+  const [formError, setFormError] = useState<string>()
 
   const save = useMutation({
-    mutationFn: async (next: IngestFilter[]) => {
+    mutationFn: async (submitted: Row[]) => {
+      const next = submitted.map(({ filter, mode }) => ({ filter: filter.trim(), mode }))
       if (apiKey) {
         await saveApiKeyIngestFilters(apiKey.id, next)
         await queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey })
@@ -92,25 +107,46 @@ function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiK
         queryClient.setQueryData(ingestFiltersQuery.queryKey, await saveIngestFilters(next))
       }
     },
-    onSuccess: () => setErrors({}),
-    onError: (error) => setErrors(errorsFrom(error, 'Couldn’t save. Try again.')),
+    onSuccess: () => {
+      setRowErrors({})
+      setFormError(undefined)
+    },
+    onError: (error, submitted) => {
+      // The server keys errors by position in what was sent (`filters[i]`): moved onto those rows.
+      const byRow: Record<number, string> = {}
+      let rest: string | undefined
+      for (const [field, message] of Object.entries(errorsFrom(error, 'Couldn’t save. Try again.'))) {
+        const index = /^filters\[(\d+)\]$/.exec(field)?.[1]
+        const row = index === undefined ? undefined : submitted[Number(index)]
+        if (row) byRow[row.id] = message
+        else rest ??= message
+      }
+      setRowErrors(byRow)
+      setFormError(rest)
+    },
   })
 
-  function update(next: Row[]) {
+  function update(next: Row[], edited?: number) {
     setRows(next)
     save.reset()
+    if (edited !== undefined && rowErrors[edited] !== undefined) {
+      const { [edited]: _, ...others } = rowErrors
+      setRowErrors(others)
+    }
   }
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    const next = rows.map(({ filter, mode }) => ({ filter: filter.trim(), mode }))
-    const local: Record<string, string> = {}
-    next.forEach((f, i) => {
-      if (!f.filter) local[`filters[${i}]`] = 'Enter a filter.'
-    })
-    setErrors(local)
-    if (Object.keys(local).length === 0) save.mutate(next)
+    const local: Record<number, string> = {}
+    for (const row of rows) {
+      if (!row.filter.trim()) local[row.id] = 'Enter a filter.'
+    }
+    setRowErrors(local)
+    setFormError(undefined)
+    if (Object.keys(local).length === 0) save.mutate(rows)
   }
+
+  const atLimit = rows.length >= max
 
   return (
     <form aria-label="Ingest filters" onSubmit={submit} noValidate className="flex max-w-2xl flex-col gap-4 rounded-md border p-4">
@@ -121,7 +157,8 @@ function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiK
       ) : (
         <ul className="flex flex-col gap-2">
           {rows.map((row, i) => {
-            const error = errors[`filters[${i}]`]
+            const error = rowErrors[row.id]
+            const errorId = `${id}-filter-${row.id}-error`
             return (
               <li key={row.id} className="flex flex-col gap-1">
                 <div className="flex items-center gap-2">
@@ -131,18 +168,22 @@ function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiK
                       key={i}
                       label={`Filter ${i + 1}`}
                       value={row.filter}
-                      onChange={(filter) => update(rows.map((r) => (r.id === row.id ? { ...r, filter } : r)))}
+                      onChange={(filter) => update(rows.map((r) => (r.id === row.id ? { ...r, filter } : r)), row.id)}
                       onSubmit={() => undefined}
                       error={null}
+                      invalid={error !== undefined}
                       placeholder="RequestPath = '/health'"
-                      describedBy={error ? `${id}-filter-${row.id}-error` : undefined}
+                      describedBy={error ? errorId : undefined}
                     />
                   </div>
                   <select
                     aria-label={`Mode ${i + 1}`}
                     value={row.mode}
                     onChange={(e) =>
-                      update(rows.map((r) => (r.id === row.id ? { ...r, mode: e.target.value as IngestFilterMode } : r)))
+                      update(
+                        rows.map((r) => (r.id === row.id ? { ...r, mode: e.target.value as IngestFilterMode } : r)),
+                        row.id,
+                      )
                     }
                     className={selectClass}
                   >
@@ -154,13 +195,13 @@ function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiK
                     variant="ghost"
                     size="icon"
                     aria-label={`Remove filter ${i + 1}`}
-                    onClick={() => update(rows.filter((r) => r.id !== row.id))}
+                    onClick={() => update(rows.filter((r) => r.id !== row.id), row.id)}
                   >
                     <Trash2 aria-hidden />
                   </Button>
                 </div>
                 {error && (
-                  <p id={`${id}-filter-${row.id}-error`} className="text-sm text-destructive">
+                  <p id={errorId} role="alert" className="text-sm text-destructive">
                     {error}
                   </p>
                 )}
@@ -170,21 +211,28 @@ function FiltersForm({ filters: saved, apiKey }: { filters: IngestFilter[]; apiK
         </ul>
       )}
 
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
           variant="outline"
           size="sm"
+          disabled={atLimit}
+          aria-describedby={atLimit ? `${id}-limit` : undefined}
           onClick={() => update([...rows, { id: nextId.current++, filter: '', mode: 'drop' }])}
         >
           <Plus aria-hidden />
           Add filter
         </Button>
+        {atLimit && (
+          <p id={`${id}-limit`} className="text-sm text-muted-foreground">
+            {apiKey ? `A key can have at most ${max} filters.` : `There can be at most ${max} global filters.`}
+          </p>
+        )}
       </div>
 
-      {(errors.form ?? errors.filters) && (
+      {formError && (
         <p role="alert" className="text-sm text-destructive">
-          {errors.form ?? errors.filters}
+          {formError}
         </p>
       )}
 

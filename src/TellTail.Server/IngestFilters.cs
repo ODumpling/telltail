@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using TellTail.Core.Events;
 using TellTail.Core.Filters;
 using TellTail.Data.ApiKeys;
@@ -16,23 +17,43 @@ namespace TellTail.Server;
 /// <remarks>
 /// Runs after the minimum level and applied properties, before redaction (dropped events are never redacted or stored).
 /// The global filters are cached and reloaded every <see cref="RefreshInterval"/> (other nodes' changes) or at once after a
-/// change here; compiled filters are cached by content. A stored filter that no longer parses (or fails while tested) is
-/// skipped with one warning, never failing ingest.
+/// change here; each key's compiled filters are cached by key id and compared with the key's filters on use. Filters never
+/// fail ingest, and an error never drops an event: a stored filter that no longer compiles is logged once and, for a drop
+/// filter, skipped; a keep filter that doesn't compile makes its list keep every event. A filter that throws while tested
+/// doesn't drop the event (a keep filter counts as matching).
 /// </remarks>
 public sealed partial class IngestFilters(
     IServiceProvider services, IServiceScopeFactory scopes, IngestMetrics metrics, TimeProvider time, ILogger<IngestFilters> logger)
 {
     public static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(10);
 
-    private const int MaxCachedSets = 1000;
+    /// <summary>
+    /// How long filters compiled without the store's case mapping (not read yet, or failed) are used before they are compiled
+    /// again.
+    /// </summary>
+    private static readonly TimeSpan InexactRefreshInterval = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// The longest ingest waits for the store's case mapping, and only once per read: until it arrives, filters that change
+    /// case use the embedded store's mapping (as close as it gets) and are compiled again.
+    /// </summary>
+    private static readonly TimeSpan CaseMappingWait = TimeSpan.FromSeconds(2);
+
+    private const int MaxCachedKeys = 1000;
     private const int MaxWarned = 1000;
 
     private readonly SemaphoreSlim _reload = new(1, 1);
-    private readonly ConcurrentDictionary<string, FilterSet> _sets = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<int, Compiled> _keys = new();
     private readonly ConcurrentDictionary<string, byte> _warned = new(StringComparer.Ordinal);
-    private volatile Loaded? _global;
+    private volatile Compiled? _global;
+    private int _generation;
+    private Task<CaseMapping>? _waitedFor;
 
-    private sealed record Loaded(FilterSet Filters, DateTimeOffset At);
+    /// <summary>
+    /// A list's filters, compiled at <paramref name="At"/>; <paramref name="Exact"/> is false when one changes case and the
+    /// store's case mapping wasn't available.
+    /// </summary>
+    private sealed record Compiled(IngestFilter[] Filters, FilterSet Set, bool Exact, DateTimeOffset At);
 
     /// <summary>
     /// The events the filters keep (<paramref name="events"/> itself when they keep all); dropped ones are counted in
@@ -46,7 +67,7 @@ public sealed partial class IngestFilters(
         }
 
         var global = await GetGlobalAsync(cancellationToken);
-        var own = key is null || key.IngestFilters.Count == 0 ? FilterSet.Empty : await CompileAsync(key.IngestFilters, cancellationToken);
+        var own = key is null || key.IngestFilters.Count == 0 ? FilterSet.Empty : await GetKeyAsync(key, cancellationToken);
         if (global.IsEmpty && own.IsEmpty)
         {
             return events;
@@ -85,146 +106,15 @@ public sealed partial class IngestFilters(
     }
 
     /// <summary>Forgets the cached global filters, so the next batch reads them again.</summary>
-    public void Invalidate() => _global = null;
-
-    private async ValueTask<FilterSet> GetGlobalAsync(CancellationToken cancellationToken)
+    public void Invalidate()
     {
-        if (_global is { } cached && time.GetUtcNow() - cached.At < RefreshInterval)
-        {
-            return cached.Filters;
-        }
-
-        await _reload.WaitAsync(cancellationToken);
-        try
-        {
-            if (_global is { } fresh && time.GetUtcNow() - fresh.At < RefreshInterval)
-            {
-                return fresh.Filters;
-            }
-
-            var at = time.GetUtcNow();
-            IReadOnlyList<IngestFilter> filters;
-            await using (var scope = scopes.CreateAsyncScope())
-            {
-                filters = await scope.ServiceProvider.GetRequiredService<IngestFilterService>().GetGlobalAsync(cancellationToken);
-            }
-
-            var loaded = new Loaded(await CompileAsync(filters, cancellationToken), at);
-            _global = loaded;
-            return loaded.Filters;
-        }
-        finally
-        {
-            _reload.Release();
-        }
+        // A reload that read the filters before this doesn't store them (see GetGlobalAsync).
+        Interlocked.Increment(ref _generation);
+        _global = null;
     }
 
-    private async ValueTask<FilterSet> CompileAsync(IReadOnlyList<IngestFilter> filters, CancellationToken cancellationToken)
-    {
-        if (filters.Count == 0)
-        {
-            return FilterSet.Empty;
-        }
-
-        var cacheKey = string.Join('\n', filters.Select(f => $"{(int)f.Mode}{f.Filter.ReplaceLineEndings(" ")}"));
-        if (_sets.TryGetValue(cacheKey, out var set))
-        {
-            return set;
-        }
-
-        List<Func<LogEvent, bool>> drop = [];
-        List<Func<LogEvent, bool>> keep = [];
-        var exact = true;
-        foreach (var filter in filters)
-        {
-            var (test, storeCase) = await CompileAsync(filter, cancellationToken);
-            exact &= storeCase;
-            if (test is not null)
-            {
-                (filter.Mode == IngestFilterMode.Keep ? keep : drop).Add(test);
-            }
-        }
-
-        set = new FilterSet([.. drop], [.. keep]);
-        if (!exact)
-        {
-            // Compiled without the store's case mapping: not cached, so it is read again next time.
-            return set;
-        }
-
-        if (_sets.Count >= MaxCachedSets)
-        {
-            _sets.Clear();
-        }
-
-        return _sets.GetOrAdd(cacheKey, set);
-    }
-
-    /// <summary>
-    /// The filter's test, or null (logged once) when it can't be compiled; <c>StoreCase</c> is false when it changes case
-    /// but the store's case mapping couldn't be read.
-    /// </summary>
-    private async ValueTask<(Func<LogEvent, bool>? Test, bool StoreCase)> CompileAsync(IngestFilter filter, CancellationToken cancellationToken)
-    {
-        Predicate predicate;
-        try
-        {
-            predicate = Parse(filter.Filter);
-        }
-        catch (TqlException ex)
-        {
-            Warn(filter.Filter, () => LogInvalid(filter.Filter, ex.Message));
-            return (null, true);
-        }
-
-        // ci_contains, lower() and upper() change case as the store does, so a filter drops what a search would find.
-        CaseMapping? caseMapping = null;
-        var storeCase = true;
-        if (EventPredicate.ChangesCase(predicate))
-        {
-            try
-            {
-                // Read when first needed: the store is the one storage registered (none in some test hosts).
-                if (services.GetService<IEventQuery>() is { } store)
-                {
-                    caseMapping = await store.CaseMappingAsync(cancellationToken);
-                }
-            }
-            catch (InvalidOperationException ex)
-            {
-                storeCase = false;
-                Warn("case mapping", () => LogCaseMappingFailed(ex));
-            }
-        }
-
-        Func<LogEvent, bool> test;
-        try
-        {
-            test = EventPredicate.Compile(predicate, caseMapping, time);
-        }
-        catch (NotSupportedException ex)
-        {
-            Warn(filter.Filter, () => LogInvalid(filter.Filter, ex.Message));
-            return (null, true);
-        }
-
-        // A drop filter that fails keeps the event; so does a keep filter (it counts as matching).
-        var failed = filter.Mode == IngestFilterMode.Keep;
-        var text = filter.Filter;
-        Func<LogEvent, bool> guarded = e =>
-        {
-            try
-            {
-                return test(e);
-            }
-            catch (Exception ex)
-            {
-                Warn(text, () => LogTestFailed(ex, text));
-                return failed;
-            }
-        };
-        return (guarded, storeCase);
-    }
+    /// <summary>Whether <paramref name="exception"/> says a filter can't be an ingest filter (it is never thrown for other reasons).</summary>
+    internal static bool IsInvalid(Exception exception) => exception is TqlException or NotSupportedException or ArgumentException;
 
     /// <summary>Parses a filter as stored: a TQL filter, never an aggregate query.</summary>
     /// <exception cref="TqlException">It isn't a valid filter.</exception>
@@ -232,6 +122,201 @@ public sealed partial class IngestFilters(
         TqlParser.IsAggregate(filter)
             ? throw new TqlException("Expected a filter, not a select query.", new TextSpan(0, filter.Length))
             : TqlParser.Parse(filter);
+
+    /// <summary>
+    /// <paramref name="test"/>, except that when it throws it reports the exception and returns <paramref name="onFailure"/>:
+    /// false for a drop filter (the event isn't dropped), true for a keep filter (it counts as matching).
+    /// </summary>
+    internal static Func<LogEvent, bool> Guard(Func<LogEvent, bool> test, bool onFailure, Action<Exception> report) => e =>
+    {
+        try
+        {
+            return test(e);
+        }
+        catch (Exception ex)
+        {
+            report(ex);
+            return onFailure;
+        }
+    };
+
+    private bool IsCurrent(Compiled compiled, TimeSpan refresh) =>
+        time.GetUtcNow() - compiled.At < (compiled.Exact ? refresh : InexactRefreshInterval);
+
+    private async ValueTask<FilterSet> GetGlobalAsync(CancellationToken cancellationToken)
+    {
+        if (_global is { } cached && IsCurrent(cached, RefreshInterval))
+        {
+            return cached.Set;
+        }
+
+        await _reload.WaitAsync(cancellationToken);
+        try
+        {
+            if (_global is { } fresh && IsCurrent(fresh, RefreshInterval))
+            {
+                return fresh.Set;
+            }
+
+            var generation = Volatile.Read(ref _generation);
+            var at = time.GetUtcNow();
+            IReadOnlyList<IngestFilter> filters;
+            await using (var scope = scopes.CreateAsyncScope())
+            {
+                filters = await scope.ServiceProvider.GetRequiredService<IngestFilterService>().GetGlobalAsync(cancellationToken);
+            }
+
+            var compiled = await CompileAsync(filters, "global", at, cancellationToken);
+
+            // Invalidated meanwhile (saved on this node): what was read may be older than the save, so it isn't kept.
+            if (Volatile.Read(ref _generation) == generation)
+            {
+                _global = compiled;
+            }
+
+            return compiled.Set;
+        }
+        finally
+        {
+            _reload.Release();
+        }
+    }
+
+    private async ValueTask<FilterSet> GetKeyAsync(ApiKey key, CancellationToken cancellationToken)
+    {
+        // The key is read for each request: its compiled filters are reused while its filters are the same.
+        if (_keys.TryGetValue(key.Id, out var cached)
+            && (cached.Exact || IsCurrent(cached, TimeSpan.Zero))
+            && cached.Filters.AsSpan().SequenceEqual(CollectionsMarshal.AsSpan(key.IngestFilters)))
+        {
+            return cached.Set;
+        }
+
+        var compiled = await CompileAsync(key.IngestFilters, $"API key {key.Id}", time.GetUtcNow(), cancellationToken);
+        if (_keys.Count >= MaxCachedKeys)
+        {
+            _keys.Clear();
+        }
+
+        _keys[key.Id] = compiled;
+        return compiled.Set;
+    }
+
+    private async ValueTask<Compiled> CompileAsync(IReadOnlyList<IngestFilter> filters, string scope, DateTimeOffset at, CancellationToken cancellationToken)
+    {
+        IngestFilter[] copy = [.. filters];
+        if (copy.Length == 0)
+        {
+            return new Compiled(copy, FilterSet.Empty, true, at);
+        }
+
+        List<Func<LogEvent, bool>> drop = [];
+        List<Func<LogEvent, bool>> keep = [];
+        var keepAll = false;
+        var exact = true;
+        for (var i = 0; i < copy.Length; i++)
+        {
+            var (test, storeCase) = await CompileAsync(copy[i], scope, i, cancellationToken);
+            exact &= storeCase;
+            if (test is not null)
+            {
+                (copy[i].Mode == IngestFilterMode.Keep ? keep : drop).Add(test);
+            }
+            else if (copy[i].Mode == IngestFilterMode.Keep)
+            {
+                // Fails open, as a keep filter that throws does: the list keeps every event rather than fewer than meant.
+                keepAll = true;
+            }
+        }
+
+        return new Compiled(copy, new FilterSet([.. drop], keepAll ? [] : [.. keep]), exact, at);
+    }
+
+    /// <summary>
+    /// The filter's test, or null (logged once) when it can't be compiled; <c>StoreCase</c> is false when it changes case
+    /// but the store's case mapping isn't available (the embedded store's is used).
+    /// </summary>
+    private async ValueTask<(Func<LogEvent, bool>? Test, bool StoreCase)> CompileAsync(
+        IngestFilter filter, string scope, int index, CancellationToken cancellationToken)
+    {
+        Func<LogEvent, bool> test;
+        var storeCase = true;
+        try
+        {
+            var predicate = Parse(filter.Filter);
+
+            // ci_contains, lower() and upper() change case as the store does, so a filter drops what a search would find.
+            CaseMapping? caseMapping = null;
+            if (EventPredicate.ChangesCase(predicate))
+            {
+                (caseMapping, storeCase) = await CaseMappingAsync(cancellationToken);
+            }
+
+            test = EventPredicate.Compile(predicate, caseMapping, time);
+        }
+        catch (Exception ex) when (IsInvalid(ex))
+        {
+            // Logged by position, never by text: filters hold values (user ids, paths), and TQL errors quote tokens.
+            var position = (ex as TqlException)?.Span.Start;
+            Warn($"invalid\0{scope}\0{index}\0{filter.Mode}\0{filter.Filter}", () =>
+            {
+                if (filter.Mode == IngestFilterMode.Keep)
+                {
+                    LogInvalidKeep(scope, index, position);
+                }
+                else
+                {
+                    LogInvalidDrop(scope, index, position);
+                }
+            });
+            return (null, true);
+        }
+
+        var warnKey = $"failed\0{scope}\0{index}\0{filter.Filter}";
+        return (Guard(test, filter.Mode == IngestFilterMode.Keep, ex => Warn(warnKey, () => LogTestFailed(scope, index, ex.GetType().Name))), storeCase);
+    }
+
+    /// <summary>
+    /// The store's case mapping, and whether it is the store's: null (the embedded store's) with false when it couldn't be
+    /// read, or isn't read yet after <see cref="CaseMappingWait"/>.
+    /// </summary>
+    private async ValueTask<(CaseMapping? Mapping, bool Exact)> CaseMappingAsync(CancellationToken cancellationToken)
+    {
+        // Read when first needed: the store is the one storage registered (none in some test hosts).
+        if (services.GetService<IEventQuery>() is not { } store)
+        {
+            return (null, true);
+        }
+
+        try
+        {
+            var read = store.CaseMappingAsync(CancellationToken.None);
+            if (!read.IsCompleted)
+            {
+                // Ingest waits for a read once, briefly; later compiles while it's still running don't wait.
+                if (ReferenceEquals(Interlocked.Exchange(ref _waitedFor, read), read))
+                {
+                    return (null, false);
+                }
+
+                try
+                {
+                    return (await read.WaitAsync(CaseMappingWait, time, cancellationToken), true);
+                }
+                catch (TimeoutException)
+                {
+                    return (null, false);
+                }
+            }
+
+            return (await read, true);
+        }
+        catch (InvalidOperationException ex)
+        {
+            Warn("case mapping", () => LogCaseMappingFailed(ex));
+            return (null, false);
+        }
+    }
 
     private void Warn(string what, Action log)
     {
@@ -241,11 +326,14 @@ public sealed partial class IngestFilters(
         }
     }
 
-    [LoggerMessage(LogLevel.Warning, "Ingest filter {Filter} is skipped: {Error}")]
-    private partial void LogInvalid(string filter, string error);
+    [LoggerMessage(LogLevel.Warning, "Ingest filter filters[{Index}] ({Scope}, drop) is not valid (error at position {Position}) and is skipped: it drops nothing")]
+    private partial void LogInvalidDrop(string scope, int index, int? position);
 
-    [LoggerMessage(LogLevel.Warning, "Ingest filter {Filter} failed on an event and is treated as not dropping it")]
-    private partial void LogTestFailed(Exception exception, string filter);
+    [LoggerMessage(LogLevel.Warning, "Ingest filter filters[{Index}] ({Scope}, keep) is not valid (error at position {Position}): the list keeps every event until it is fixed")]
+    private partial void LogInvalidKeep(string scope, int index, int? position);
+
+    [LoggerMessage(LogLevel.Warning, "Ingest filter filters[{Index}] ({Scope}) failed on an event ({ExceptionType}) and is treated as not dropping it")]
+    private partial void LogTestFailed(string scope, int index, string exceptionType);
 
     [LoggerMessage(LogLevel.Warning, "Ingest filters couldn't read how the event store changes case; ci_contains, lower() and upper() use the embedded store's mapping")]
     private partial void LogCaseMappingFailed(Exception exception);

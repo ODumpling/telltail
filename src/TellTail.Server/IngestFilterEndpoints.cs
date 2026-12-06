@@ -124,7 +124,7 @@ public static class IngestFilterEndpoints
         {
             return ex.Message;
         }
-        catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
+        catch (Exception ex) when (IngestFilters.IsInvalid(ex))
         {
             return "This filter can't be tested as events arrive.";
         }

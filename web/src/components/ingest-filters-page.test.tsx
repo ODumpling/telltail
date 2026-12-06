@@ -1,8 +1,8 @@
-import { screen } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn, signedInAs } from '@/test/render-app'
-import { editorText, setEditorText } from '@/test/editor'
+import { editorBox, editorText, setEditorText } from '@/test/editor'
 import type { ApiKey, IngestFilter } from '@/lib/api'
 
 const key: ApiKey = {
@@ -18,11 +18,18 @@ const key: ApiKey = {
   revokedAt: null,
 }
 
-function stub(initial: IngestFilter[], put?: (body: unknown) => Response, auth = signedIn) {
+function stub(
+  initial: IngestFilter[],
+  put?: (body: unknown) => Response,
+  auth = signedIn,
+  routes: Record<string, () => Response> = {},
+) {
   let current = initial
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input)
     const method = init?.method ?? 'GET'
+    const route = routes[`${method} ${url}`]
+    if (route) return route()
     if (url === '/api/auth/state') return auth()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
     if (url === '/api/apikeys') return Response.json([key, { ...key, id: 8, title: 'Old', revokedAt: '2026-12-02T00:00:00Z' }])
@@ -98,6 +105,91 @@ describe('Settings > Ingest filters', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }))
     expect(await screen.findByText("Expected a value after '='.")).toBeInTheDocument()
     expect(bodies(fetchMock, '/api/ingest-filters')).toHaveLength(1)
+  })
+
+  it('keeps a server error with its row when rows above it are removed, and clears it when the row is edited', async () => {
+    const user = userEvent.setup()
+    stub(
+      [
+        { filter: 'A = 1', mode: 'drop' },
+        { filter: 'B = 2', mode: 'drop' },
+        { filter: 'C = 3', mode: 'drop' },
+      ],
+      () => Response.json({ errors: { 'filters[2]': ['Not valid here.'] } }, { status: 400 }),
+    )
+
+    renderApp('/settings/ingest-filters')
+
+    await screen.findByRole('textbox', { name: 'Filter 3' })
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Not valid here.')
+    expect(editorBox('Filter 3')).toHaveAttribute('aria-invalid', 'true')
+    expect(editorBox('Filter 3')).toHaveAccessibleDescription('Not valid here.')
+    expect(editorBox('Filter 1')).not.toHaveAttribute('aria-invalid')
+
+    // The row with the error is now the second one: the error moves with it.
+    await user.click(screen.getByRole('button', { name: 'Remove filter 1' }))
+    expect(editorText('Filter 2')).toBe('C = 3')
+    expect(editorBox('Filter 2')).toHaveAccessibleDescription('Not valid here.')
+    expect(editorBox('Filter 1')).not.toHaveAttribute('aria-invalid')
+
+    setEditorText('C = 4', 'Filter 2')
+    await waitFor(() => expect(screen.queryByText('Not valid here.')).not.toBeInTheDocument())
+    expect(editorBox('Filter 2')).not.toHaveAttribute('aria-invalid')
+  })
+
+  it('stops adding filters at the limit', async () => {
+    stub(Array.from({ length: 50 }, (_, i) => ({ filter: `N = ${i}`, mode: 'drop' as const })))
+
+    renderApp('/settings/ingest-filters')
+
+    await screen.findByRole('textbox', { name: 'Filter 50' })
+    expect(screen.getByRole('button', { name: 'Add filter' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Add filter' })).toHaveAccessibleDescription('There can be at most 50 global filters.')
+  })
+
+  it('edits a key’s filters even when the global ones can’t be loaded, and says when keys can’t be', async () => {
+    const user = userEvent.setup()
+    stub([], undefined, signedIn, { 'GET /api/ingest-filters': () => new Response(null, { status: 500 }) })
+
+    renderApp('/settings/ingest-filters')
+
+    expect(await screen.findByText(/Couldn’t load ingest filters/)).toBeInTheDocument()
+    await screen.findByRole('option', { name: 'API key: Orders service' })
+    await user.selectOptions(screen.getByLabelText('Filters for'), 'API key: Orders service')
+    await screen.findByRole('textbox', { name: 'Filter 1' })
+    expect(editorText('Filter 1')).toBe("Area = 'orders'")
+  })
+
+  it('says when API keys can’t be loaded', async () => {
+    stub([], undefined, signedIn, { 'GET /api/apikeys': () => new Response(null, { status: 500 }) })
+
+    renderApp('/settings/ingest-filters')
+
+    expect(await screen.findByText(/Couldn’t load API keys/)).toBeInTheDocument()
+    expect(screen.getByText('No filters: every event is stored.')).toBeInTheDocument()
+  })
+
+  it('goes back to the global filters when the selected key is revoked', async () => {
+    const user = userEvent.setup()
+    let revoked = false
+    stub([{ filter: 'Global = true', mode: 'drop' }], undefined, signedIn, {
+      'GET /api/apikeys': () => Response.json([revoked ? { ...key, revokedAt: '2026-12-03T00:00:00Z' } : key]),
+    })
+
+    renderApp('/settings/ingest-filters')
+
+    await screen.findByRole('option', { name: 'API key: Orders service' })
+    await user.selectOptions(screen.getByLabelText('Filters for'), 'API key: Orders service')
+    expect(await screen.findByRole('textbox', { name: 'Filter 1' })).toBeInTheDocument()
+    expect(editorText('Filter 1')).toBe("Area = 'orders'")
+
+    // Saving refetches the keys: by then this one has been revoked elsewhere.
+    revoked = true
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(screen.getByLabelText('Filters for')).toHaveValue('global'))
+    expect(screen.queryByRole('option', { name: 'API key: Orders service' })).not.toBeInTheDocument()
+    await waitFor(() => expect(editorText('Filter 1')).toBe('Global = true'))
   })
 
   it('edits one API key’s filters', async () => {

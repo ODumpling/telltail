@@ -864,7 +864,7 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
 
     private async Task StoreAsync(List<LogEvent> batch)
     {
-        IReadOnlyList<LogEvent> events;
+        IReadOnlyList<LogEvent> events = batch;
         try
         {
             // The global ingest filters, then the default redaction rules (as for HTTP ingest without a key).
@@ -884,8 +884,9 @@ public abstract partial class NetworkListeners<TOptions> : IHostedService, IDisp
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Stored unredacted would be worse than not stored.
-            LogStoreFailed(ex, batch.Count, _formatInText);
-            Metrics.Dropped("error", batch.Count);
+            // (Those the filters dropped are counted already.)
+            LogStoreFailed(ex, events.Count, _formatInText);
+            Metrics.Dropped("error", events.Count);
             return;
         }
 

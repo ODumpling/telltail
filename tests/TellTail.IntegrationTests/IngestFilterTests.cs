@@ -185,16 +185,133 @@ public sealed class IngestFilterTests
         await udp.SendAsync(Encoding.UTF8.GetBytes($"<14>1 - host cron - - - tick {run}"), endPoint, Ct);
         await udp.SendAsync(Encoding.UTF8.GetBytes($"<14>1 - host app - - - started {run}"), endPoint, Ct);
 
-        var deadline = DateTime.UtcNow.AddSeconds(20);
-        List<EventDto> events;
-        while ((events = await MessagesContaining(admin, run)).Count < 1 && DateTime.UtcNow < deadline)
+        Assert.Equal([$"started {run}"], (await WaitForMessagesContaining(admin, run)).Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Gelf_listener_events_go_through_the_global_filters()
+    {
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>
         {
-            await Task.Delay(50, Ct);
+            ["Ingest:Gelf:Listeners:0:Protocol"] = "Udp",
+            ["Ingest:Gelf:Listeners:0:Port"] = "0",
+            ["Ingest:Gelf:Listeners:0:Address"] = "127.0.0.1",
+        });
+        var admin = factory.CreateAuthenticatedClient();
+        var filters = new[] { new { filter = "Noisy = true", mode = "drop" } };
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters }, Ct)).StatusCode);
+
+        var run = Run();
+        var endPoint = factory.Services.GetRequiredService<GelfListeners>().EndPoints[0];
+        using var udp = new UdpClient();
+        await udp.SendAsync(Encoding.UTF8.GetBytes($$"""{"version":"1.1","host":"h","short_message":"noisy {{run}}","_Noisy":true}"""), endPoint, Ct);
+        await udp.SendAsync(Encoding.UTF8.GetBytes($$"""{"version":"1.1","host":"h","short_message":"quiet {{run}}"}"""), endPoint, Ct);
+
+        Assert.Equal([$"quiet {run}"], (await WaitForMessagesContaining(admin, run)).Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Filters_that_change_case_do_so_as_the_store_does()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        var filters = new[]
+        {
+            new { filter = "@Message ci_contains 'HEARTBEAT'", mode = "drop" },
+            new { filter = "lower(Area) = 'internal'", mode = "drop" },
+        };
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters }, Ct)).StatusCode);
+
+        var run = Run();
+        var json = $$"""
+            [{"message":"Heartbeat ok","Run":"{{run}}"},
+             {"message":"from inside","Area":"INTERNAL","Run":"{{run}}"},
+             {"message":"order placed","Area":"Checkout","Run":"{{run}}"}]
+            """;
+        var response = await factory.CreateClient().PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        Assert.Equal(["order placed"], (await EventsOfRun(factory, run)).Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Another_nodes_change_to_the_global_filters_applies_after_the_refresh_interval()
+    {
+        var clock = new OffsetTime();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services => services.AddSingleton<TimeProvider>(clock));
+        var admin = factory.CreateAuthenticatedClient();
+        var filters = new[] { new { filter = "A = true", mode = "drop" } };
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters }, Ct)).StatusCode);
+
+        var ingest = factory.CreateClient();
+        async Task SendAsync(string run)
+        {
+            var json = $$"""[{"message":"a","A":true,"Run":"{{run}}"},{"message":"b","B":true,"Run":"{{run}}"}]""";
+            var response = await ingest.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         }
 
-        // A moment more, so the dropped one would show up too.
-        await Task.Delay(300, Ct);
-        Assert.Equal([$"started {run}"], (await MessagesContaining(admin, run)).Select(e => e.Message));
+        var first = Run();
+        await SendAsync(first);
+        Assert.Equal(["b"], (await EventsOfRun(factory, first)).Select(e => e.Message));
+
+        // Another node saves: written straight to the metadata store, so this node's cache isn't invalidated.
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var settings = await db.IngestFilterSettings.SingleAsync(Ct);
+            settings.Filters = [new("B = true", IngestFilterMode.Drop)];
+            await db.SaveChangesAsync(Ct);
+        }
+
+        var cached = Run();
+        await SendAsync(cached);
+        Assert.Equal(["b"], (await EventsOfRun(factory, cached)).Select(e => e.Message));
+
+        clock.Offset = IngestFilters.RefreshInterval;
+        var refreshed = Run();
+        await SendAsync(refreshed);
+        Assert.Equal(["a"], (await EventsOfRun(factory, refreshed)).Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task A_keep_filter_that_no_longer_parses_makes_its_list_keep_every_event()
+    {
+        await using var factory = new TellTailFactory();
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var settings = await db.IngestFilterSettings.SingleAsync(Ct);
+            settings.Filters = [new("Broken = ", IngestFilterMode.Keep), new("Area = 'a'", IngestFilterMode.Keep), new("Drop = true", IngestFilterMode.Drop)];
+            await db.SaveChangesAsync(Ct);
+        }
+
+        factory.Services.GetRequiredService<IngestFilters>().Invalidate();
+        var run = Run();
+        var json = $$"""
+            [{"message":"a","Area":"a","Run":"{{run}}"},
+             {"message":"b","Area":"b","Run":"{{run}}"},
+             {"message":"dropped","Area":"a","Drop":true,"Run":"{{run}}"}]
+            """;
+        var response = await factory.CreateClient().PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        // Without the broken filter, "b" would be dropped: an error never drops an event.
+        Assert.Equal(["a", "b"], (await EventsOfRun(factory, run)).Select(e => e.Message).Order());
+    }
+
+    [Fact]
+    public void A_filter_that_throws_while_tested_does_not_drop_the_event()
+    {
+        static bool Throws(TellTail.Core.Events.LogEvent _) => throw new InvalidOperationException("boom");
+        var reported = new List<Exception>();
+
+        // A drop filter that throws doesn't match; a keep filter that throws does.
+        Assert.False(IngestFilters.Guard(Throws, onFailure: false, reported.Add)(null!));
+        Assert.True(IngestFilters.Guard(Throws, onFailure: true, reported.Add)(null!));
+        Assert.Equal(2, reported.Count);
+        Assert.True(IngestFilters.Guard(_ => true, onFailure: false, reported.Add)(null!));
+        Assert.Equal(2, reported.Count);
     }
 
     [Fact]
@@ -263,6 +380,19 @@ public sealed class IngestFilterTests
 
     private static string Run() => Guid.NewGuid().ToString("N");
 
+    /// <summary>The events whose message contains <paramref name="text"/>, once at least one has arrived (and a moment more, so dropped ones would show too).</summary>
+    private static async Task<List<EventDto>> WaitForMessagesContaining(HttpClient client, string text)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while ((await MessagesContaining(client, text)).Count < 1 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(50, Ct);
+        }
+
+        await Task.Delay(300, Ct);
+        return await MessagesContaining(client, text);
+    }
+
     private static async Task<List<EventDto>> MessagesContaining(HttpClient client, string text)
     {
         var filter = Uri.EscapeDataString($"@Message ci_contains '{text}'");
@@ -276,4 +406,12 @@ public sealed class IngestFilterTests
     }
 
     private sealed record ValidationProblem(Dictionary<string, string[]> Errors);
+
+    /// <summary>The system clock moved forward by <see cref="Offset"/> (timers and timestamps unchanged).</summary>
+    private sealed class OffsetTime : TimeProvider
+    {
+        public TimeSpan Offset { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
+    }
 }

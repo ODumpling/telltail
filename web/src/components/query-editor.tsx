@@ -103,6 +103,7 @@ export function QueryEditor({
   label,
   placeholder,
   describedBy,
+  invalid = false,
   target = 'events',
   history,
 }: {
@@ -113,6 +114,8 @@ export function QueryEditor({
   label: string
   placeholder?: string
   describedBy?: string
+  /** Marks the text invalid (`aria-invalid`, red border) without a position, e.g. for an error shown below it. */
+  invalid?: boolean
   /** `spans`: span built-ins, no event property catalog (it samples events). */
   target?: 'events' | 'spans'
   history?: QueryHistory
@@ -250,15 +253,15 @@ export function QueryEditor({
   useEffect(() => {
     const content = view.current?.contentDOM
     if (!content) return
-    if (error) content.setAttribute('aria-invalid', 'true')
+    if (error || invalid) content.setAttribute('aria-invalid', 'true')
     else content.removeAttribute('aria-invalid')
     if (describedBy) content.setAttribute('aria-describedby', describedBy)
     else content.removeAttribute('aria-describedby')
-  }, [error, describedBy])
+  }, [error, invalid, describedBy])
 
   return (
     <div
-      data-invalid={error ? true : undefined}
+      data-invalid={error || invalid ? true : undefined}
       className="flex h-9 min-w-0 flex-1 items-center rounded-md border border-input bg-transparent text-base shadow-xs transition-[color,box-shadow] focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50 data-invalid:border-destructive data-invalid:ring-destructive/20 md:text-sm dark:bg-input/30 dark:data-invalid:ring-destructive/40"
     >
       <div ref={host} className="flex h-full min-w-0 flex-1 items-center" />

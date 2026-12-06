@@ -57,7 +57,13 @@ Filters cost time on every event: prefer `=`, `in`, `like` and `starts_with()` t
 
 ## Changes
 
-Changes apply to new events within about 10 seconds on every node (at once on the node that saved them, and at once for key filters); stored events are not changed. If a stored filter stops being valid (after an upgrade that changes the query language, say), it is skipped and the server logs a warning once; ingest carries on.
+Changes apply to new events within about 10 seconds on every node (at once on the node that saved them, and at once for key filters); stored events are not changed.
+
+Filters never fail ingest, and an error never drops an event:
+
+- If a stored filter stops being valid (after an upgrade that changes the query language, say), the server logs a warning once, naming the list and the filter's position (not its text). A broken `drop` filter is skipped: it drops nothing. A broken `keep` filter makes its whole list keep every event (its `drop` filters still apply) until it is fixed, rather than keeping only what the other `keep` filters match.
+- A filter that fails while testing an event doesn't drop it: a `drop` filter counts as not matching, a `keep` filter as matching.
+- On ClickHouse, `ci_contains`, `lower()` and `upper()` use the server's case mapping, which is read once when first needed. Ingest waits at most 2 seconds for it; until it arrives (or if it can't be read), those filters use the embedded store's mapping, which differs only for a few rare characters.
 
 ## Limits
 
