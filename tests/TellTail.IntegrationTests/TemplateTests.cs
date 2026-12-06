@@ -444,6 +444,15 @@ public sealed class TemplateTests : IAsyncDisposable
             File.WriteAllText(Path.Combine(folder, path), json);
         }
 
+        // A mounted ConfigMap also holds its files in "..data" and a timestamped folder; .git and editors' files are hidden too.
+        foreach (var hidden in new[] { "..data", "..2026_12_06_10_00_00.1", ".git" })
+        {
+            Directory.CreateDirectory(Path.Combine(folder, hidden));
+            File.WriteAllText(Path.Combine(folder, hidden, "errors.json"), files[0].Json);
+        }
+
+        File.WriteAllText(Path.Combine(folder, "signals", ".errors.json"), files[0].Json);
+
         var errors = new List<TemplateError>();
         var read = TemplateDocuments.ReadDirectory(folder, errors);
         Assert.Empty(errors);

@@ -91,7 +91,9 @@ public static class TemplateDocuments
 
     /// <summary>
     /// Every <c>*.json</c> file under <paramref name="directory"/> (any depth, in path order), merged into one bundle:
-    /// the directory layout <see cref="ToFiles"/> writes, bundles, or both. Errors (also an unreadable or missing
+    /// the directory layout <see cref="ToFiles"/> writes, bundles, or both. Files and folders whose name starts with
+    /// <c>.</c> are skipped (<c>.git</c>, and the <c>..data</c> and timestamped copies a mounted ConfigMap holds besides
+    /// its links), so each object is read once. Errors (also an unreadable or missing
     /// directory) go in <paramref name="errors"/>; null if there were any.
     /// </summary>
     public static TemplateBundle? ReadDirectory(string directory, List<TemplateError> errors)
@@ -100,6 +102,7 @@ public static class TemplateDocuments
         try
         {
             files = [.. Directory.EnumerateFiles(directory, "*.json", SearchOption.AllDirectories)
+                .Where(f => !Path.GetRelativePath(directory, f).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Any(p => p.StartsWith('.')))
                 .Order(StringComparer.Ordinal)];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
