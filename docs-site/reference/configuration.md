@@ -187,6 +187,20 @@ See [Dashboards and alerts](/features/dashboards-alerts).
 | `Alerts:Email:MaxAttempts` | `3` | Attempts per notification (connection errors, timeouts and `4xx` replies are retried) |
 | `Alerts:Email:RetryDelay` | `00:00:02` | Wait before the second attempt; doubles for each later one |
 
+## HTTP checks
+
+See [HTTP checks](/features/http-checks).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `HttpChecks:Enabled` | `true` | Run checks on their schedule (on the leader). `false`: checks are kept and can be run by hand |
+| `HttpChecks:MaxConcurrency` | `16` | Most checks running at once |
+| `HttpChecks:RefreshInterval` | `00:00:10` | How often the scheduler reads the checks again (changes made on another node) |
+| `HttpChecks:AllowLoopback` | `false` | Allow `127.0.0.0/8` and `::1` |
+| `HttpChecks:AllowPrivateNetworks` | `true` | Allow `10/8`, `172.16/12`, `192.168/16`, `100.64/10` and `fc00::/7` |
+| `HttpChecks:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |
+| `HttpChecks:DeniedNetworks` | — | List of CIDRs always blocked, unless also allowed |
+
 ## Hosting settings
 
 Standard ASP.NET Core settings that matter for TellTail:

@@ -13,6 +13,7 @@ using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Dashboards;
 using TellTail.Data.Forwarding;
+using TellTail.Data.HttpChecks;
 using TellTail.Data.IngestFilters;
 using TellTail.Data.Pins;
 using TellTail.Data.QueryHistory;
@@ -40,6 +41,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<IngestFilterSettings> IngestFilterSettings => Set<IngestFilterSettings>();
 
     public DbSet<ForwardingOutput> ForwardingOutputs => Set<ForwardingOutput>();
+
+    public DbSet<HttpCheck> HttpChecks => Set<HttpCheck>();
 
     public DbSet<AlertRule> AlertRules => Set<AlertRule>();
 
@@ -98,6 +101,31 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         output.Property(o => o.ApiKey).HasMaxLength(ForwardingOutput.MaxApiKeyLength);
         output.Property(o => o.ApiKeyHeader).HasMaxLength(ForwardingOutput.MaxHeaderLength);
         output.Property(o => o.Filter).HasMaxLength(ForwardingOutput.MaxFilterLength);
+
+        var check = modelBuilder.Entity<HttpCheck>();
+        check.Property(c => c.Name).HasMaxLength(HttpCheck.MaxNameLength);
+        check.HasIndex(c => c.Name).IsUnique();
+        check.Property(c => c.Url).HasMaxLength(HttpCheck.MaxUrlLength);
+        check.Property(c => c.Method).HasMaxLength(16);
+        check.Property(c => c.Headers).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<List<HttpCheckHeader>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<List<HttpCheckHeader>>(
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, header) => HashCode.Combine(hash, header)), v => new List<HttpCheckHeader>(v)));
+        check.Property(c => c.Body).HasMaxLength(HttpCheck.MaxBodyLength);
+        check.Property(c => c.ContentType).HasMaxLength(HttpCheck.MaxContentTypeLength);
+        check.Property(c => c.ExpectedStatus).HasMaxLength(HttpCheck.MaxExpectedStatusLength);
+        check.Property(c => c.ExpectedBody).HasMaxLength(HttpCheck.MaxExpectedBodyLength);
+        check.Property(c => c.Properties).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<Dictionary<string, string>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<Dictionary<string, string>>(
+                (a, b) => a!.Count == b!.Count && !a.Except(b).Any(),
+                v => v.Aggregate(0, (hash, kv) => HashCode.Combine(hash, kv.Key, kv.Value)),
+                v => new Dictionary<string, string>(v)));
+        check.Property(c => c.Version).IsConcurrencyToken();
+        check.Property(c => c.LastOutcome).HasMaxLength(16);
+        check.Property(c => c.LastError).HasMaxLength(HttpCheck.MaxErrorLength);
 
         modelBuilder.Entity<IdentityRole>().HasData(Role.All.Select(role => new IdentityRole(role)
         {

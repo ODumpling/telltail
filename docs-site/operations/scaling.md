@@ -25,7 +25,7 @@ Metadata__ConnectionString='Host=postgres;Database=telltail;Username=...;Passwor
 ```
 
 - A node with `Cluster:Enabled=true` refuses to start with the embedded store or SQLite.
-- Nodes are stateless. Alerts and retention run on one node at a time (the leader, chosen with a PostgreSQL lock); if it stops, another takes over within seconds (`Cluster:LeaderCheckInterval`, default 5 s).
+- Nodes are stateless. Alerts, [HTTP checks](/features/http-checks) and retention run on one node at a time (the leader, chosen with a PostgreSQL lock); if it stops, another takes over within seconds (`Cluster:LeaderCheckInterval`, default 5 s).
 - Sign-in cookie keys are kept in PostgreSQL, so any node accepts any session.
 - Live tail fans out through Redis pub/sub. Give each deployment its own Redis: nodes talk over a fixed channel.
 - The load balancer must keep a browser on one node (a sticky cookie) and allow WebSockets on `/hubs/`.

@@ -9,7 +9,7 @@ Self-hosted structured logs and traces. One process, one data folder. Send logs 
 - **Ingest**: CLEF and JSON over HTTP, OpenTelemetry logs and traces over HTTP or gRPC. API keys with per-key minimum level, applied properties and redaction rules.
 - **Query**: TQL filters with typed comparisons, text search and nested properties; aggregates with `group by` and time buckets.
 - **Traces**: span list filtered by TQL, waterfall view, log ↔ trace navigation.
-- **Watch**: live tail, saved signals, dashboards of aggregate panels, alerts to email, Slack, Teams or a signed webhook.
+- **Watch**: live tail, saved signals, dashboards of aggregate panels, HTTP health checks, alerts to email, Slack, Teams or a signed webhook.
 - **Run it your way**: Docker, a Linux or Windows service package, or several nodes on ClickHouse, PostgreSQL and Redis (Compose or Helm). Embedded mode keeps events in DuckDB + Parquet and metadata in SQLite.
 - **Operations**: retention and compaction, online migration to ClickHouse, OIDC sign-in, roles, audit log.
 
@@ -52,7 +52,7 @@ Full walkthrough: [Quick start](docs-site/guide/getting-started.md).
 | [Install](docs-site/guide/install.md) | Docker, systemd, Windows service, from source, reverse proxy |
 | [Ingest](docs-site/ingest/index.md) | [HTTP](docs-site/ingest/http.md), [OpenTelemetry](docs-site/ingest/otlp.md), [examples](docs-site/ingest/examples.md), [redaction](docs-site/ingest/redaction.md) |
 | [Query language](docs-site/query/index.md) | [TQL reference](docs-site/query/reference.md) |
-| Features | [Traces](docs-site/features/traces.md), [live tail & signals](docs-site/features/live-tail-signals.md), [dashboards & alerts](docs-site/features/dashboards-alerts.md) |
+| Features | [Traces](docs-site/features/traces.md), [live tail & signals](docs-site/features/live-tail-signals.md), [dashboards & alerts](docs-site/features/dashboards-alerts.md), [HTTP checks](docs-site/features/http-checks.md) |
 | Operations | [Security](docs-site/operations/security.md), [retention](docs-site/operations/retention.md), [scaling](docs-site/operations/scaling.md), [migration](docs-site/operations/migration.md) |
 | Reference | [Configuration](docs-site/reference/configuration.md), [HTTP API](docs-site/reference/api.md) |
 

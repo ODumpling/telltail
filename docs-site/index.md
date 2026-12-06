@@ -24,7 +24,7 @@ features:
     details: TQL filters with typed comparisons, text search and nested properties; aggregates with group by and time buckets.
     link: /query/reference
   - title: Watch
-    details: Live tail, saved signals, dashboards of aggregate panels and alerts to email, Slack, Teams or a signed webhook.
+    details: Live tail, saved signals, dashboards of aggregate panels, HTTP health checks and alerts to email, Slack, Teams or a signed webhook.
     link: /features/dashboards-alerts
   - title: Run it your way
     details: Docker, a Linux or Windows service package, or several nodes on ClickHouse, PostgreSQL and Redis (Compose or Helm).
