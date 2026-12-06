@@ -192,13 +192,20 @@ public static class TemplateCommands
         })];
 
     /// <summary>
-    /// Writes the files, after removing <c>*.json</c> files in <paramref name="folders"/> that this export doesn't
-    /// write (objects deleted or renamed since an earlier export).
+    /// Writes the files, then removes <c>*.json</c> files in <paramref name="folders"/> that this export didn't write
+    /// (objects deleted or renamed since an earlier export). Written first, so a failure leaves the old files, not none.
     /// </summary>
     private static void WriteDirectory(string directory, IReadOnlyList<(string Path, string Json)> files, IReadOnlyList<string> folders)
     {
         try
         {
+            foreach (var (path, json) in files)
+            {
+                var target = Path.Combine(directory, path);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.WriteAllText(target, json);
+            }
+
             var written = files.Select(f => Path.GetFullPath(Path.Combine(directory, f.Path))).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var folder in folders.Select(f => Path.Combine(directory, f)).Where(Directory.Exists))
             {
@@ -206,13 +213,6 @@ public static class TemplateCommands
                 {
                     File.Delete(stale);
                 }
-            }
-
-            foreach (var (path, json) in files)
-            {
-                var target = Path.Combine(directory, path);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.WriteAllText(target, json);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

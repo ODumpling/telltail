@@ -116,7 +116,7 @@
       "properties": {
         "name": { "$ref": "#/$defs/name" },
         "kind": { "enum": ["webhook", "email", "slack", "teams", "plugin", "pagerduty", "opsgenie", "github", "jira"] },
-        "url": { "type": ["string", "null"], "maxLength": 2000, "description": "Webhook URL; API address of the paging and issue kinds (Jira: the site)." },
+        "url": { "type": ["string", "null"], "maxLength": 2000, "description": "Webhook URL; API address of the paging and issue kinds (Jira: the site). Never a secret one (Slack, Teams, or one holding a key): leave it out and list url in secrets." },
         "recipients": { "type": ["string", "null"], "maxLength": 2000, "description": "Email: addresses, comma-separated." },
         "plugin": { "type": ["string", "null"], "description": "Plugin: the plugin instance's name." },
         "severity": { "type": ["string", "null"], "maxLength": 16, "description": "PagerDuty severity or Opsgenie priority." },
@@ -145,7 +145,7 @@
         "window": { "$ref": "#/$defs/duration" },
         "interval": { "$ref": "#/$defs/duration" },
         "suppressFor": { "oneOf": [{ "$ref": "#/$defs/duration" }, { "type": "null" }], "description": "Least time between firing notifications; none: 0s." },
-        "muted": { "type": "boolean" },
+        "muted": { "type": "boolean", "description": "Whether a rule the import creates is muted; an update keeps the server's." },
         "signals": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Signals that narrow the query, by title." },
         "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Channels to notify, by name." }
       }

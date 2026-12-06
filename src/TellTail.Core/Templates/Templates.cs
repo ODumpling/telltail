@@ -53,7 +53,7 @@ public sealed record PanelTemplate(string Title, string Query, string Visualizat
 
 /// <summary>
 /// A notification channel without its secrets. <see cref="Secrets"/> names the secret settings the channel had where it
-/// was exported (<c>url</c> for Slack and Teams, and for a webhook whose URL carries credentials; <c>secret</c>, a
+/// was exported (<c>url</c> for Slack and Teams, and for a URL that holds a key; <c>secret</c>, a
 /// webhook's signing secret; <c>token</c>, the paging and issue kinds'): an import keeps the existing channel's, and a
 /// channel created without them is reported as needing them.
 /// </summary>

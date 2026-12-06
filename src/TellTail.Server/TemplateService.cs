@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using TellTail.Alerts;
@@ -71,7 +72,7 @@ public sealed record TemplateImportResult(bool DryRun, bool CreateOnly, bool App
 /// one's, and one created without them is reported (and doesn't deliver until an Editor enters them). Imports run one at a
 /// time across nodes (<see cref="TemplateGate"/>), so two of them can't both create the same object.
 /// </summary>
-public sealed class TemplateService(
+public sealed partial class TemplateService(
     MetadataDbContext db,
     SignalService signalService,
     DashboardService dashboardService,
@@ -109,7 +110,7 @@ public sealed class TemplateService(
         var rules = kinds.HasFlag(TemplateKinds.Alerts)
             ? await _db.AlertRules.AsNoTracking().Include(r => r.Channels).Include(r => r.Signals).AsSplitQuery().ToListAsync(cancellationToken)
             : null;
-        var plugins = await PluginNamesAsync(cancellationToken);
+        var plugins = channels is null ? null : await PluginNamesAsync(cancellationToken);
 
         var duplicates = new List<string>();
         Duplicates(SignalItem, signals?.Select(s => s.Title));
@@ -124,7 +125,7 @@ public sealed class TemplateService(
         return (new TemplateBundle(
             signals?.Select(ToTemplate).ToList(),
             dashboards?.Select(ToTemplate).ToList(),
-            channels?.Select(c => ToTemplate(c, plugins)).ToList(),
+            channels?.Select(c => ToTemplate(c, plugins!)).ToList(),
             rules?.Select(ToTemplate).ToList()), []);
 
         void Duplicates(string kind, IEnumerable<string>? names)
@@ -196,9 +197,8 @@ public sealed class TemplateService(
         [.. dashboard.Panels.Select(p => new PanelTemplate(p.Title, p.Query, p.Visualization.ToString().ToLowerInvariant(), p.Width, p.Height))]);
 
     /// <summary>
-    /// The channel without its secrets: the token, the webhook signing secret, and the URL of Slack and Teams channels
-    /// (it is their credential) and of a webhook whose URL carries a user name, password or query string (often a key).
-    /// <see cref="ChannelTemplate.Secrets"/> names the ones it has.
+    /// The channel without its secrets: the token, the webhook signing secret, and the URL when it is one
+    /// (<see cref="UrlIsSecret"/>). <see cref="ChannelTemplate.Secrets"/> names the ones it has.
     /// </summary>
     public static ChannelTemplate ToTemplate(NotificationChannel channel, IReadOnlyDictionary<int, string> plugins)
     {
@@ -236,16 +236,28 @@ public sealed class TemplateService(
     }
 
     /// <summary>
-    /// Whether a channel's URL is a secret, never exported: Slack's and Teams' are their credential; a webhook's when it
-    /// carries a user name, password or query string (where services put keys).
+    /// Whether a channel's URL is a secret, never exported nor imported: Slack's and Teams' are their credential; any
+    /// other kind's when it carries a user name or password, a query string or a fragment (where services put keys), or a
+    /// path segment that looks like a key (<see cref="LooksLikeKey"/>, as in <c>/api/webhooks/{id}/{token}</c>).
     /// </summary>
-    public static bool UrlIsSecret(ChannelKind kind, string? url) => kind switch
-    {
-        ChannelKind.Slack or ChannelKind.Teams => !string.IsNullOrEmpty(url),
-        ChannelKind.Webhook => !string.IsNullOrEmpty(url)
-            && (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.UserInfo.Length > 0 || uri.Query.Length > 1 || uri.Fragment.Length > 1),
-        _ => false,
-    };
+    public static bool UrlIsSecret(ChannelKind kind, string? url) =>
+        !string.IsNullOrEmpty(url)
+        && (kind is ChannelKind.Slack or ChannelKind.Teams
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || uri.UserInfo.Length > 0
+            || uri.Query.Length > 1
+            || uri.Fragment.Length > 1
+            || uri.AbsolutePath.Split('/').Any(segment => LooksLikeKey(Uri.UnescapeDataString(segment))));
+
+    /// <summary>
+    /// Whether a URL path segment looks like a key, a hash or a UUID: 20 or more letters, digits, <c>-</c> and <c>_</c>
+    /// (base64url or hex, with up to two <c>=</c> of padding) mixing letters and digits. Words joined by hyphens, or a
+    /// long number (an id), aren't keys.
+    /// </summary>
+    public static bool LooksLikeKey(string segment) => KeyLike().IsMatch(segment);
+
+    [GeneratedRegex("^(?=[^0-9]*[0-9])(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9_-]{20,}={0,2}$")]
+    private static partial Regex KeyLike();
 
     public static AlertRuleTemplate ToTemplate(AlertRule rule) => new(
         rule.Title,
@@ -340,14 +352,21 @@ public sealed class TemplateService(
             var dashboards = bundle.Dashboards ?? [];
             var alerts = bundle.Alerts ?? [];
 
+            // Names are matched trimmed (as the services save them), against the server's objects and those this import
+            // created so far (added to the lists as they are created).
             var existingSignals = await _db.Signals.AsNoTracking().ToListAsync(cancellationToken);
             var signalDuplicates = Duplicated(signals.Select(s => s.Title));
+            var groupSpellings = GroupSpellings(signals);
             foreach (var template in signals)
             {
-                var error = signalDuplicates.Contains(template.Title) ? "Another signal in the template has this title." : null;
+                var error = signalDuplicates.Contains(template.Title.Trim())
+                    ? (Field: "title", Message: "Another signal in the template has this title.")
+                    : SignalFilter.NormalizeGroup(template.Group) is { } group && groupSpellings.TryGetValue(group, out var spellings)
+                        ? (Field: "group", Message: $"Signals in the template spell this group {spellings}: spell it one way (the group takes one spelling).")
+                        : default((string Field, string Message)?);
                 if (!await ImportSignalAsync(template, existingSignals, error, cancellationToken))
                 {
-                    _failedSignals.Add(template.Title);
+                    _failedSignals.Add(template.Title.Trim());
                 }
             }
 
@@ -356,10 +375,10 @@ public sealed class TemplateService(
             var channelDuplicates = Duplicated(channels.Select(c => c.Name));
             foreach (var template in channels)
             {
-                var error = channelDuplicates.Contains(template.Name) ? "Another channel in the template has this name." : null;
+                var error = channelDuplicates.Contains(template.Name.Trim()) ? "Another channel in the template has this name." : null;
                 if (!await ImportChannelAsync(template, existingChannels, plugins, error, cancellationToken))
                 {
-                    _failedChannels.Add(template.Name);
+                    _failedChannels.Add(template.Name.Trim());
                 }
             }
 
@@ -367,7 +386,7 @@ public sealed class TemplateService(
             var dashboardDuplicates = Duplicated(dashboards.Select(d => d.Title));
             foreach (var template in dashboards)
             {
-                var error = dashboardDuplicates.Contains(template.Title) ? "Another dashboard in the template has this title." : null;
+                var error = dashboardDuplicates.Contains(template.Title.Trim()) ? "Another dashboard in the template has this title." : null;
                 await ImportDashboardAsync(template, existingDashboards, error, cancellationToken);
             }
 
@@ -380,30 +399,46 @@ public sealed class TemplateService(
             var ruleDuplicates = Duplicated(alerts.Select(a => a.Title));
             foreach (var template in alerts)
             {
-                var error = ruleDuplicates.Contains(template.Title) ? "Another alert rule in the template has this title." : null;
+                var error = ruleDuplicates.Contains(template.Title.Trim()) ? "Another alert rule in the template has this title." : null;
                 await ImportRuleAsync(template, existingRules, signalNames, channelNames, error, cancellationToken);
             }
         }
 
+        /// <summary>The names (trimmed) that several objects of the template share.</summary>
         private static HashSet<string> Duplicated(IEnumerable<string> names) =>
-            names.GroupBy(n => n, TemplateDocuments.NameComparer).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet(TemplateDocuments.NameComparer);
+            names.GroupBy(n => n.Trim(), TemplateDocuments.NameComparer).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet(TemplateDocuments.NameComparer);
+
+        /// <summary>
+        /// The groups the template's signals spell in more than one way (<c>“Level” and “level”</c>, by group): a group
+        /// has one spelling, and which one the import left would depend on the order of the signals.
+        /// </summary>
+        private static Dictionary<string, string> GroupSpellings(IEnumerable<SignalTemplate> signals) =>
+            signals.Select(s => SignalFilter.NormalizeGroup(s.Group)).OfType<string>()
+                .GroupBy(g => g, SignalFilter.GroupComparer)
+                .Select(g => g.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList())
+                .Where(spellings => spellings.Count > 1)
+                .ToDictionary(
+                    spellings => spellings[0],
+                    spellings => string.Join(" and ", spellings.Select(s => $"“{s}”")),
+                    SignalFilter.GroupComparer);
 
         /// <summary>The existing object with <paramref name="name"/>; an error if several have it.</summary>
         private static (T? Match, string? Error) Match<T>(IEnumerable<T> existing, Func<T, string> name, string target, string noun)
             where T : class
         {
-            var matches = existing.Where(e => TemplateDocuments.NameComparer.Equals(name(e), target.Trim())).Take(2).ToList();
+            var matches = existing.Where(e => TemplateDocuments.NameComparer.Equals(name(e).Trim(), target.Trim())).Take(2).ToList();
             return matches.Count > 1
                 ? (null, $"Several {noun} on this server are named “{target.Trim()}”: rename all but one, then import again.")
                 : (matches.SingleOrDefault(), null);
         }
 
-        private async Task<bool> ImportSignalAsync(SignalTemplate template, List<Signal> existing, string? error, CancellationToken cancellationToken)
+        private async Task<bool> ImportSignalAsync(
+            SignalTemplate template, List<Signal> existing, (string Field, string Message)? error, CancellationToken cancellationToken)
         {
             var (match, ambiguous) = Match(existing, s => s.Title, template.Title, "signals");
-            if ((error ?? ambiguous) is { } problem)
+            if ((ambiguous is null ? error : ("title", ambiguous)) is var (field, problem))
             {
-                return Fail(SignalItem, template.Title, match, "title", problem);
+                return Fail(SignalItem, template.Title, match, field, problem);
             }
 
             var input = new SignalInput(template.Title, template.Filter, template.Group);
@@ -418,11 +453,29 @@ public sealed class TemplateService(
                     if (match is null)
                     {
                         var (created, errors) = await service._signals.CreateAsync(input, cancellationToken);
-                        return (null, created is null ? null : ToTemplate(created), created?.Id, created?.Title, errors, []);
+                        if (created is not null)
+                        {
+                            existing.Add(created);
+                        }
+
+                        return new Applied<SignalTemplate>(null, created is null ? null : ToTemplate(created), created?.Id, created?.Title, errors);
                     }
 
-                    var (before, saved, updateErrors, _) = await service._signals.UpdateAsync(match.Id, input, cancellationToken);
-                    return (before is null ? null : ToTemplate(before), saved is null ? null : ToTemplate(saved), saved?.Id, saved?.Title, updateErrors ?? Gone(saved), []);
+                    var (before, saved, updateErrors, renamed) = await service._signals.UpdateAsync(match.Id, input, cancellationToken);
+
+                    // Changing only the case of the signal's group re-spells the whole group, as an edit in the UI does:
+                    // the plan says so, and the audit entry as the UI's does.
+                    var rename = renamed is not null && renamed.From != renamed.To
+                        ? $"Renamed group {renamed.From} → {renamed.To} ({renamed.Count.ToString(CultureInfo.InvariantCulture)} signals)"
+                        : null;
+                    return new Applied<SignalTemplate>(
+                        before is null ? null : ToTemplate(before),
+                        saved is null ? null : ToTemplate(saved),
+                        saved?.Id,
+                        saved?.Title,
+                        updateErrors ?? Gone(saved),
+                        rename is null ? [] : [$"{rename}: the other signals in it take the new spelling."],
+                        rename);
                 },
                 cancellationToken);
         }
@@ -451,7 +504,12 @@ public sealed class TemplateService(
                     if (match is null)
                     {
                         var (created, errors) = await service._dashboards.CreateAsync(input, cancellationToken);
-                        return (null, created is null ? null : ToTemplate(created), created?.Id, created?.Title, errors, []);
+                        if (created is not null)
+                        {
+                            existing.Add(created);
+                        }
+
+                        return new Applied<DashboardTemplate>(null, created is null ? null : ToTemplate(created), created?.Id, created?.Title, errors);
                     }
 
                     var (before, saved, updateErrors, conflict) = await service._dashboards.UpdateAsync(match.Id, input, cancellationToken);
@@ -460,7 +518,8 @@ public sealed class TemplateService(
                         updateErrors = new() { ["title"] = ["The dashboard was saved meanwhile; import again."] };
                     }
 
-                    return (before is null ? null : ToTemplate(before), saved is null ? null : ToTemplate(saved), saved?.Id, saved?.Title, updateErrors ?? Gone(saved), []);
+                    return new Applied<DashboardTemplate>(
+                        before is null ? null : ToTemplate(before), saved is null ? null : ToTemplate(saved), saved?.Id, saved?.Title, updateErrors ?? Gone(saved));
                 },
                 cancellationToken);
         }
@@ -484,7 +543,7 @@ public sealed class TemplateService(
             int? pluginId = null;
             if (kind == ChannelKind.Plugin)
             {
-                var named = plugins.Where(p => TemplateDocuments.NameComparer.Equals(p.Name, template.Plugin?.Trim())).ToList();
+                var named = plugins.Where(p => TemplateDocuments.NameComparer.Equals(p.Name.Trim(), template.Plugin?.Trim())).ToList();
                 if (named.Count == 1)
                 {
                     pluginId = named[0].Id;
@@ -493,8 +552,18 @@ public sealed class TemplateService(
                 {
                     errors["plugin"] = [string.IsNullOrWhiteSpace(template.Plugin)
                         ? "Name the plugin instance that delivers."
-                        : $"No plugin instance on this server is named “{template.Plugin.Trim()}”: an Admin sets it up under Settings → Plugins first."];
+                        : named.Count > 1
+                            ? $"Several plugin instances on this server are named “{template.Plugin.Trim()}”: an Admin renames all but one under Settings → Plugins."
+                            : $"No plugin instance on this server is named “{template.Plugin.Trim()}”: an Admin sets it up under Settings → Plugins first."];
                 }
+            }
+
+            // A template never sets a secret, and a URL can be one.
+            if (kind is { } urlKind && UrlIsSecret(urlKind, template.Url))
+            {
+                errors["url"] = [urlKind is ChannelKind.Slack or ChannelKind.Teams
+                    ? "The URL is this channel's key, and templates never hold secrets: leave it out, list \"url\" in secrets, and enter it under Alerts → Channels."
+                    : "This URL holds a secret (a user name or password, a query string, a fragment or a key in its path), and templates never do: leave it out, list \"url\" in secrets, and enter it under Alerts → Channels."];
             }
 
             if (errors.Count > 0)
@@ -503,11 +572,12 @@ public sealed class TemplateService(
                 return false;
             }
 
-            // Secrets stay as they are on this server: the URL when the template leaves it out (Slack, Teams, a webhook
-            // whose URL is a secret), the signing secret, and the token (kept by the channel service only while the kind
-            // and the address it is sent to stay the same).
+            // Secrets stay as they are on this server: the URL when the template leaves it out and it is a secret there
+            // (Slack, Teams, a URL holding a key) or the template lists it as one, the signing secret, and the token (kept
+            // by the channel service only while the kind and the address it is sent to stay the same).
             var sameKind = match is not null && match.Kind == kind;
-            var url = template.Url ?? (sameKind && UrlIsSecret(match!.Kind, match.Url) ? match.Url : null);
+            var url = template.Url
+                ?? (sameKind && (UrlIsSecret(match!.Kind, match.Url) || template.Secrets?.Contains(TemplateFormat.SecretUrl) == true) ? match!.Url : null);
             var input = new NotificationChannelInput(
                 template.Name,
                 template.Kind,
@@ -537,6 +607,10 @@ public sealed class TemplateService(
                     if (match is null)
                     {
                         (saved, saveErrors) = await service._channels.CreateAsync(input, secretsOptional: true, cancellationToken);
+                        if (saved is not null)
+                        {
+                            existing.Add(saved);
+                        }
                     }
                     else
                     {
@@ -563,8 +637,13 @@ public sealed class TemplateService(
                         }
                     }
 
-                    return (before is null ? null : ToTemplate(before, pluginNames), saved is null ? null : ToTemplate(saved, pluginNames), saved?.Id, saved?.Name,
-                        saveErrors is null ? null : Rename(saveErrors, ("pluginInstanceId", "plugin")), warnings);
+                    return new Applied<ChannelTemplate>(
+                        before is null ? null : ToTemplate(before, pluginNames),
+                        saved is null ? null : ToTemplate(saved, pluginNames),
+                        saved?.Id,
+                        saved?.Name,
+                        saveErrors is null ? null : Rename(saveErrors, ("pluginInstanceId", "plugin")),
+                        warnings);
                 },
                 cancellationToken);
         }
@@ -592,6 +671,8 @@ public sealed class TemplateService(
                 return false;
             }
 
+            // Muting is operational state (on-call mutes a noisy rule): a template sets it only on the rules it creates,
+            // and an update keeps the server's.
             var input = new AlertRuleInput(
                 template.Title,
                 template.Query,
@@ -600,7 +681,7 @@ public sealed class TemplateService(
                 template.Window,
                 template.Interval,
                 template.SuppressFor ?? "0s",
-                template.Muted,
+                match?.Muted ?? template.Muted,
                 channelIds,
                 signalIds);
             return await ApplyAsync<AlertRuleTemplate>(
@@ -616,6 +697,10 @@ public sealed class TemplateService(
                     if (match is null)
                     {
                         (saved, saveErrors) = await service._rules.CreateAsync(input, cancellationToken);
+                        if (saved is not null)
+                        {
+                            existing.Add(saved);
+                        }
                     }
                     else
                     {
@@ -625,7 +710,7 @@ public sealed class TemplateService(
                     // The rule as saved, with its signals' and channels' names.
                     var after = saved is null ? null : await service._rules.GetAsync(saved.Id, cancellationToken);
                     var ruleErrors = saveErrors is null ? Gone(after) : Rename(saveErrors.Errors, ("channelIds", "channels"), ("signalIds", "signals"));
-                    return (before is null ? null : ToTemplate(before), after is null ? null : ToTemplate(after), after?.Id, after?.Title, ruleErrors, []);
+                    return new Applied<AlertRuleTemplate>(before is null ? null : ToTemplate(before), after is null ? null : ToTemplate(after), after?.Id, after?.Title, ruleErrors);
                 },
                 cancellationToken);
         }
@@ -701,7 +786,7 @@ public sealed class TemplateService(
             object? match,
             string auditTarget,
             string auditAction,
-            Func<Task<(T? Before, T? After, int? Id, string? SavedName, IReadOnlyDictionary<string, string[]>? Errors, IReadOnlyList<string> Warnings)>> apply,
+            Func<Task<Applied<T>>> apply,
             CancellationToken cancellationToken)
             where T : class
         {
@@ -713,7 +798,8 @@ public sealed class TemplateService(
 
             var savepoint = $"template_{(++_savepoint).ToString(CultureInfo.InvariantCulture)}";
             await transaction.CreateSavepointAsync(savepoint, cancellationToken);
-            var (before, after, id, savedName, errors, warnings) = await apply();
+            var (before, after, id, savedName, errors, warnings, auditNote) = await apply();
+            warnings ??= [];
             if (errors is { Count: > 0 } || after is null)
             {
                 await transaction.RollbackToSavepointAsync(savepoint, cancellationToken);
@@ -738,7 +824,8 @@ public sealed class TemplateService(
                 await service._audit.RecordAsync(
                     auditAction,
                     new AuditTarget(auditTarget, id?.ToString(CultureInfo.InvariantCulture), savedName),
-                    match is null ? "Imported from a template" : $"Imported from a template; changed {string.Join(", ", fields)}",
+                    (match is null ? "Imported from a template" : $"Imported from a template; changed {string.Join(", ", fields)}")
+                        + (auditNote is null ? "" : $". {auditNote}"),
                     actor: options.Actor,
                     cancellationToken: cancellationToken);
             }
@@ -748,4 +835,18 @@ public sealed class TemplateService(
             return true;
         }
     }
+
+    /// <summary>
+    /// One object as an import applied it: as it was (null: created) and as saved (null: not saved), or the errors;
+    /// <c>Warnings</c> for the plan, <c>AuditNote</c> appended to its audit entry.
+    /// </summary>
+    private sealed record Applied<T>(
+        T? Before,
+        T? After,
+        int? Id,
+        string? SavedName,
+        IReadOnlyDictionary<string, string[]>? Errors,
+        IReadOnlyList<string>? Warnings = null,
+        string? AuditNote = null)
+        where T : class;
 }

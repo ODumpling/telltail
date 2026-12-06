@@ -48,7 +48,17 @@ public sealed class TemplateGate
             transaction = await db.Database.BeginTransactionAsync(cancellationToken);
             if (db.Database.IsNpgsql())
             {
-                await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({LockKey})", cancellationToken);
+                // Waits as long as another node's import takes (as Cluster's startup lock does), not the command timeout.
+                var timeout = db.Database.GetCommandTimeout();
+                db.Database.SetCommandTimeout(0);
+                try
+                {
+                    await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({LockKey})", cancellationToken);
+                }
+                finally
+                {
+                    db.Database.SetCommandTimeout(timeout);
+                }
             }
 
             return new Held(this, transaction);

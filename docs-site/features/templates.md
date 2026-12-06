@@ -81,6 +81,10 @@ The fields are those of the API (see the [API reference](/reference/api)), witho
 
 Fields that are empty are left out of exports; left out of a template, they are empty (`muted`: `false`).
 
+`muted` is operational state (on-call mutes a noisy rule, then unmutes it): an import uses it only when it creates the
+rule. Updating a rule keeps whether it is muted on the server, so templates applied at every startup don't undo a mute,
+and the dry run doesn't list it as a change.
+
 The JSON schema is published at [`/schemas/templates-v1.json`](/schemas/templates-v1.json): add
 `"$schema": "https://odumpling.github.io/telltail/schemas/templates-v1.json"` to a document (it is otherwise ignored)
 for completion and checking in your editor. The server checks every document against the same rules: an unknown
@@ -113,8 +117,14 @@ An import takes any number of documents and, for each object:
 - **updates** it when one does and it differs (renamed only in case: it takes the template's case),
 - leaves it **unchanged** when it is the same.
 
-Names are matched ignoring case. Two objects of a kind with the same name in the templates are an error; so is a name
-that matches more than one object on the server (rename one, then import again). An alert rule's `signals` and
+Names are matched ignoring case and the spaces around them (which are never saved). Two objects of a kind with the same
+name in the templates are an error; so is a name that matches more than one object on the server (rename one, then
+import again).
+
+A signal's group is matched ignoring case too. A template that changes only the case of a signal's group renames the
+group, as **Signals** does: every signal in it takes the new spelling, which the plan and the audit entry say
+(`Renamed group Level → level (3 signals)`). Signals in the templates that spell one group in different ways are an
+error, since the group can have only one spelling. An alert rule's `signals` and
 `channels` are looked up the same way, among the server's objects and those created by the same import. An import
 never deletes anything: an object removed from the templates stays on the server until you delete it.
 
@@ -152,12 +162,30 @@ Templates never carry secrets, and an import never asks for them:
 
 | Kind | Secret |
 | --- | --- |
-| Webhook | The signing secret; the URL too when it holds credentials (a user name or password, a query string or a fragment) |
+| Webhook | The signing secret; the URL when it holds a key ([below](#urls-that-are-secrets)) |
 | Slack, Teams | The URL (it is the key) |
-| PagerDuty, Opsgenie, GitHub, Jira | The token (routing key, API key, token) |
+| PagerDuty, Opsgenie, GitHub, Jira | The token (routing key, API key, token); the URL when it holds a key |
 
-A channel's `secrets` field lists the ones it had where it was exported (`["token"]`), never their values; a template
-that tries to set one (`"token": "..."`) is refused.
+A channel's `secrets` field lists the ones it had where it was exported (`["token"]`), never their values. A template
+that tries to set one is refused: a `"token"` property, or a `url` that is a secret, which is an error on `url` (leave
+it out, list `"url"` in `secrets`, and enter it under **Alerts › Channels**).
+
+### URLs that are secrets
+
+Slack and Teams URLs are always secrets. Any other channel's URL is one when it holds:
+
+- a user name or password (`https://user:password@host/...`),
+- a query string or a fragment (`?token=...`, `#...`), where many services put a key,
+- a path segment that looks like a key: 20 or more letters, digits, `-` or `_` (base64url or hex, up to two `=` of
+  padding) mixing letters and digits, such as a token, a hash or a UUID (`/api/webhooks/123456789012345678/Ab9_cDeF…`,
+  `/hooks/3f2504e0-4f89-11d3-9a0c-0305e82c3301`). Words joined by hyphens (`/alertmanager-webhook-receiver`) and long
+  numbers (ids) aren't keys.
+
+A URL that holds a key some other way (a short key in its path, a key in the host name) isn't recognised: keep such a
+channel's URL out of the templates you write, and list `"url"` in its `secrets` instead. An import keeps the URL of an
+existing channel of the same kind when the template leaves `url` out and either lists `"url"` in `secrets` or the
+server's URL is a secret. The paging and issue kinds sign in with their token, so their URL can't hold a user name or
+password.
 
 When an import **updates** a channel, it keeps the channel's secrets. The token is kept only while the channel keeps
 its kind and sends it to the same address: a template that changes the URL, the Opsgenie region or the Jira site drops

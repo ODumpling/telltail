@@ -316,7 +316,7 @@ public sealed partial class NotificationChannelService(
             {
                 errors["url"] = ["Enter your Jira site's address, such as https://example.atlassian.net."];
             }
-            else if (url is not null && (http.Validate(url, NotificationChannel.MaxUrlLength) ?? PlainHttp(url)) is { } urlError)
+            else if (url is not null && (http.Validate(url, NotificationChannel.MaxUrlLength) ?? PlainHttp(url) ?? SignIn(url)) is { } urlError)
             {
                 errors["url"] = [urlError];
             }
@@ -376,6 +376,13 @@ public sealed partial class NotificationChannelService(
             ? null
             : "Use an https:// URL (http:// only to localhost or a private IP address): the token is sent with each request.";
     }
+
+    /// <summary>
+    /// Null if a paging or issue channel's own <paramref name="url"/> (valid http(s)) holds no user name or password:
+    /// these channels sign in with their token, and the URL isn't a secret (it is shown to Editors and exported).
+    /// </summary>
+    private static string? SignIn(string url) =>
+        new Uri(url).UserInfo.Length == 0 ? null : "Leave the user name and password out of the URL: the channel signs in with its token.";
 
     /// <summary>The settings of a paging or issue channel, checked; errors go in <paramref name="errors"/>.</summary>
     private static ChannelSettings Settings(

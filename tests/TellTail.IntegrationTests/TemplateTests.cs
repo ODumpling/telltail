@@ -365,6 +365,195 @@ public sealed class TemplateTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Urls_holding_a_key_are_secrets_for_every_kind_and_token_kinds_refuse_a_sign_in_in_theirs()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        await ChannelAsync(client, new { name = "Pager", kind = "pagerduty", url = "https://pager.example/v2/enqueue?key=pager-query-secret", token = PagerToken });
+        await ChannelAsync(client, new { name = "Genie", kind = "opsgenie", url = "https://genie.example/#genie-fragment-secret", token = PagerToken });
+        await ChannelAsync(client, new { name = "Pathed hook", kind = "webhook", url = "https://hooks.example.test/api/webhooks/123456789012345678/Ab9_cDeF-0123456789xyzQ" });
+        await ChannelAsync(client, new { name = "Signed in hook", kind = "webhook", url = "https://hook-user:hook-password@hooks.example.test/in" });
+        await ChannelAsync(client, new { name = "Plain hook", kind = "webhook", url = "https://hooks.example.test/alertmanager-webhook-receiver/v2/1234567890123456789012" });
+
+        var text = await client.GetStringAsync("/api/templates/export?kinds=channels", Ct);
+        foreach (var secret in new[] { "pager-query-secret", "genie-fragment-secret", "Ab9_cDeF-0123456789xyzQ", "hook-password" })
+        {
+            Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
+        }
+
+        var channels = JsonNode.Parse(text)!["channels"]!.AsArray().ToDictionary(c => c!["name"]!.GetValue<string>(), c => c!.AsObject());
+        Assert.Equal(["url", "token"], Names(channels["Pager"]["secrets"]));
+        Assert.Equal(["url", "token"], Names(channels["Genie"]["secrets"]));
+        Assert.Equal(["url"], Names(channels["Pathed hook"]["secrets"]));
+        Assert.Equal(["url"], Names(channels["Signed in hook"]["secrets"]));
+        Assert.Equal(
+            "https://hooks.example.test/alertmanager-webhook-receiver/v2/1234567890123456789012", channels["Plain hook"]["url"]!.GetValue<string>());
+
+        // The paging and issue kinds sign in with their token, never with credentials in the URL.
+        foreach (var channel in new object[]
+        {
+            new { name = "Jira", kind = "jira", url = "https://jira-user:jira-password@jira.example.test", project = "OPS", token = PagerToken },
+            new { name = "Pager 2", kind = "pagerduty", url = "https://pager-user@pager.example/v2/enqueue", token = PagerToken },
+        })
+        {
+            var refused = await client.PostAsJsonAsync("/api/alerts/channels", channel, Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            var errors = (await refused.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+            Assert.Contains("user name and password", errors.GetProperty("url")[0].GetString(), StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("Ab9_cDeF-0123456789xyzQ", true)]
+    [InlineData("3f2504e0-4f89-11d3-9a0c-0305e82c3301", true)]
+    [InlineData("0123456789abcdef0123456789abcdef", true)]
+    [InlineData("dGhpcyBpcyBhIGtleSAxMjM0NQ==", true)]
+    [InlineData("alertmanager-webhook-receiver", false)]
+    [InlineData("12345678901234567890123", false)]
+    [InlineData("v2", false)]
+    [InlineData("Ab9cDeF0123", false)]
+    [InlineData("some.host-name-2026.example", false)]
+    public void Url_path_segments_that_look_like_keys_are_secrets(string segment, bool key) =>
+        Assert.Equal(key, TemplateService.LooksLikeKey(segment));
+
+    [Fact]
+    public async Task A_template_cant_set_a_secret_url_on_create_or_update()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        await ChannelAsync(client, new { name = "Slack", kind = "slack", url = SlackUrl });
+
+        var response = await client.PostAsync(
+            "/api/templates/import",
+            Content("""
+                {"kind":"Bundle","version":1,"channels":[
+                  {"name":"Slack","kind":"slack","url":"https://hooks.slack.example/services/T1/B1/new-slack-secret"},
+                  {"name":"New chat","kind":"teams","url":"https://teams.example/webhook/teams-secret"},
+                  {"name":"Keyed","kind":"webhook","url":"http://127.0.0.1:9/keyed?token=webhook-url-secret"},
+                  {"name":"Pager","kind":"pagerduty","url":"https://pager.example/v2/enqueue?key=pager-secret","secrets":["token"]}
+                ]}
+                """),
+            Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+        Assert.Equal(4, result.Summary.Invalid);
+        Assert.Equal("update", Item(result, "channel", "Slack").Action);
+        foreach (var name in new[] { "Slack", "New chat", "Keyed", "Pager" })
+        {
+            Assert.Contains("list \"url\" in secrets", Assert.Single(Item(result, "channel", name).Errors["url"]), StringComparison.Ordinal);
+        }
+
+        // The update wasn't taken as unchanged and ignored: the URL is the one entered on the server.
+        await using var scope = server.Services.CreateAsyncScope();
+        var saved = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().NotificationChannels.AsNoTracking().ToListAsync(Ct);
+        Assert.Equal(SlackUrl, Assert.Single(saved).Url);
+    }
+
+    [Fact]
+    public async Task A_template_listing_its_url_as_a_secret_keeps_the_url_of_the_existing_channel()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        await ChannelAsync(client, new { name = "Plain hook", kind = "webhook", url = "http://127.0.0.1:9/plain" });
+        await ChannelAsync(client, new { name = "Other hook", kind = "webhook", url = "http://127.0.0.1:9/other" });
+
+        // Written by hand, or exported where the URL was a secret: the URL on this server stays, whatever it is.
+        var result = await ImportAsync(client, """
+            {"kind":"Bundle","version":1,"channels":[
+              {"name":"Plain hook","kind":"webhook","secrets":["url"]},
+              {"name":"Other hook","kind":"slack","secrets":["url"]}
+            ]}
+            """);
+        Assert.Equal("unchanged", Item(result, "channel", "Plain hook").Action);
+        Assert.Empty(Item(result, "channel", "Plain hook").Warnings);
+
+        // Another kind doesn't take the old kind's URL.
+        Assert.Contains("Needs its URL", Assert.Single(Item(result, "channel", "Other hook").Warnings), StringComparison.Ordinal);
+
+        await using var scope = server.Services.CreateAsyncScope();
+        var saved = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().NotificationChannels.AsNoTracking().ToDictionaryAsync(c => c.Name, Ct);
+        Assert.Equal("http://127.0.0.1:9/plain", saved["Plain hook"].Url);
+        Assert.Null(saved["Other hook"].Url);
+    }
+
+    [Fact]
+    public async Task Names_that_differ_only_in_surrounding_whitespace_are_the_same_name()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        var response = await client.PostAsync(
+            "/api/templates/import",
+            Content("""
+                {"kind":"Bundle","version":1,
+                 "signals":[{"title":"Errors","filter":"a = 1"},{"title":" errors ","filter":"a = 2"}],
+                 "channels":[{"name":"Hook","kind":"webhook","url":"http://127.0.0.1:9/hook"},{"name":"Hook ","kind":"webhook","url":"http://127.0.0.1:9/hook"}],
+                 "dashboards":[{"title":"Ops"},{"title":"\tOps"}],
+                 "alerts":[
+                   {"title":"Spike","query":"select count(*)","operator":">","threshold":1,"window":"5m","interval":"1m"},
+                   {"title":"Spike  ","query":"select count(*)","operator":">","threshold":1,"window":"5m","interval":"1m"}
+                 ]}
+                """),
+            Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+        Assert.Equal(8, result.Summary.Invalid);
+        Assert.All(result.Items, i => Assert.Contains("in the template has this", i.Errors.Values.Single()[0], StringComparison.Ordinal));
+
+        // Matched against the server's objects trimmed too: an update, not a second one.
+        (await client.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "a = 1" }, Ct)).EnsureSuccessStatusCode();
+        var updated = await ImportAsync(client, """{"kind":"Signal","version":1,"spec":{"title":"  Errors ","filter":"a = 2"}}""");
+        Assert.Equal(new TemplateSummary(0, 1, 0, 0, 0), updated.Summary);
+        Assert.Single((await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!);
+    }
+
+    [Fact]
+    public async Task Muted_is_set_only_on_rules_an_import_creates()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        const string Rule = """{"kind":"AlertRule","version":1,"spec":{"title":"Spike","query":"select count(*)","operator":">","threshold":1,"window":"5m","interval":"1m","muted":true}}""";
+        Assert.Equal("create", Assert.Single((await ImportAsync(client, Rule)).Items).Action);
+        var rule = Assert.Single((await client.GetFromJsonAsync<List<JsonElement>>("/api/alerts", Ct))!);
+        Assert.True(rule.GetProperty("muted").GetBoolean());
+
+        // On-call unmutes it; the templates (applied again at every startup) don't mute it again, and the plan agrees.
+        var id = rule.GetProperty("id").GetInt32();
+        (await client.PutAsJsonAsync($"/api/alerts/{id}/muted", new { muted = false }, Ct)).EnsureSuccessStatusCode();
+        var plan = await ImportAsync(client, Rule, "?dryRun=true");
+        Assert.Equal("unchanged", Assert.Single(plan.Items).Action);
+        var again = await ImportAsync(client, Rule.Replace("\"threshold\":1", "\"threshold\":2", StringComparison.Ordinal));
+        Assert.Equal([new TemplateChange("threshold", "1", "2")], Assert.Single(again.Items).Changes);
+        Assert.False(Assert.Single((await client.GetFromJsonAsync<List<JsonElement>>("/api/alerts", Ct))!).GetProperty("muted").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_group_spelled_two_ways_is_refused_and_re_spelling_one_renames_the_group_as_the_ui_does()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        var response = await client.PostAsync(
+            "/api/templates/import",
+            Content("""{"kind":"Bundle","version":1,"signals":[{"title":"A","filter":"a = 1","group":"Level"},{"title":"B","filter":"b = 1","group":"level"}]}"""),
+            Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var refused = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+        Assert.All(refused.Items, i => Assert.Contains("“Level” and “level”", Assert.Single(i.Errors["group"]), StringComparison.Ordinal));
+
+        foreach (var title in new[] { "A", "B" })
+        {
+            (await client.PostAsJsonAsync("/api/signals", new { title, filter = "a = 1", group = "Level" }, Ct)).EnsureSuccessStatusCode();
+        }
+
+        const string Respelled = """{"kind":"Signal","version":1,"spec":{"title":"A","filter":"a = 1","group":"level"}}""";
+        var plan = await ImportAsync(client, Respelled, "?dryRun=true");
+        Assert.Contains("Renamed group Level → level (2 signals)", Assert.Single(Assert.Single(plan.Items).Warnings), StringComparison.Ordinal);
+
+        await ImportAsync(client, Respelled);
+        Assert.All((await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!, s => Assert.Equal("level", s.Group));
+        await using var scope = server.Services.CreateAsyncScope();
+        var entry = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking()
+            .SingleAsync(e => e.Action == AuditActions.SignalUpdate, Ct);
+        Assert.Equal("Imported from a template; changed group. Renamed group Level → level (2 signals)", entry.Details);
+    }
+
+    [Fact]
     public async Task Startup_applies_the_template_directory_as_the_system_and_again_changes_nothing()
     {
         var folder = Folder();

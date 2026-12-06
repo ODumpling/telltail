@@ -252,10 +252,10 @@ function Plan({ result }: { result: TemplateImportResult }) {
           </tr>
         </thead>
         <tbody>
-          {result.items.map((item) => {
+          {result.items.map((item, index) => {
             const errors = Object.entries(item.errors)
             return (
-              <tr key={`${item.kind}-${item.name}`} className="border-t align-top">
+              <tr key={`${index}-${item.kind}-${item.name}`} className="border-t align-top">
                 <td className="py-1.5 pr-3">
                   <Badge variant={errors.length > 0 ? 'destructive' : item.action === 'unchanged' || item.action === 'skip' ? 'outline' : 'secondary'}>
                     {errors.length > 0 ? 'Invalid' : actionLabel[item.action]}
