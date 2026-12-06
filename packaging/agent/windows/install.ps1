@@ -86,19 +86,26 @@ function Test-Locked([string]$Path) {
         Where-Object { $_.IdentityReference.Value -notin $system, $administrators, $serviceSid })
 }
 
-# Owned by Administrators; SYSTEM and Administrators full control, the service modify; nothing inherited, nobody else.
+# Owned by Administrators; SYSTEM and Administrators full control; nothing inherited, nobody else but the service (granted
+# modify once its account exists, see Grant-ServiceAccess: icacls can't name an account that doesn't exist yet).
 # Changes the folder itself, never a link's target (/L): if it was swapped for a link meanwhile, the link is refused after.
 function Lock-DataFolder([string]$Path) {
     $linked = "The data folder ($Path) is a link (junction or symbolic link); choose a real folder with -DataDir"
     Assert-NotLink $Path $linked
     Invoke-Native icacls.exe @($Path, '/setowner', "*$administrators", '/L', '/Q')
-    Invoke-Native icacls.exe @($Path, '/inheritance:r', '/grant:r', "*${system}:(OI)(CI)F", "*${administrators}:(OI)(CI)F", "*${serviceSid}:(OI)(CI)M", '/L', '/Q')
+    Invoke-Native icacls.exe @($Path, '/inheritance:r', '/grant:r', "*${system}:(OI)(CI)F", "*${administrators}:(OI)(CI)F", '/L', '/Q')
     $acl = Get-Acl -LiteralPath $Path
     $others = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
         ForEach-Object { $_.IdentityReference.Value } | Where-Object { $_ -notin $system, $administrators, $serviceSid } | Sort-Object -Unique)
     foreach ($sid in $others) { Invoke-Native icacls.exe @($Path, '/remove', "*$sid", '/L', '/Q') }
     # Locked: from here on only trusted accounts can replace it, so this check holds.
     Assert-NotLink $Path "$linked. It was replaced by one while installing: check who can change $(Split-Path $Path)"
+}
+
+# The service's modify access to the (locked) data folder, once the service and its account exist.
+function Grant-ServiceAccess([string]$Path) {
+    Assert-NotLink $Path "The data folder ($Path) is a link (junction or symbolic link); choose a real folder with -DataDir"
+    Invoke-Native icacls.exe @($Path, '/grant:r', "${account}:(OI)(CI)M", '/L', '/Q')
 }
 
 # Creates the data folder with that access from the start (and its owner), so nobody else can change it in between.
@@ -207,6 +214,7 @@ if ($service) {
 }
 # Least privilege: a per-service virtual account that can change only the data folder.
 Invoke-Native sc.exe @('config', $name, 'obj=', $account)
+Grant-ServiceAccess $DataDir
 
 # The data folder's contents (it is locked: nobody else can add to it now). Refused if it holds links, or anything other
 # accounts may change, or (unless an earlier install locked it) anything an untrusted account owns.
