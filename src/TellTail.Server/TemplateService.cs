@@ -258,9 +258,10 @@ public sealed partial class TemplateService(
     /// <c>..</c> and what it undoes) and percent-decoded, holds a piece that looks like a key (<see cref="LooksLikeKey"/>):
     /// the path is cut at every character other than letters, digits, <c>-</c> and <c>_</c>, so a key between dots (a
     /// JWT), after a <c>:</c>, <c>~</c>, <c>+</c> or <c>;key=</c> counts as one. Each segment between <c>/</c> and
-    /// <c>\</c> as written is also percent-decoded and checked whole (<see cref="SegmentLooksLikeKey"/>), so cutting
-    /// doesn't hide a standard base64 key (with <c>+</c>, <c>=</c>, and <c>/</c> escaped as <c>%2F</c>); words joined
-    /// by escaped spaces stay apart, as a space isn't a key character.
+    /// <c>\</c> as written is also percent-decoded, cut at every character other than letters, digits and
+    /// <c>+ / _ = % -</c>, and each piece checked (<see cref="SegmentLooksLikeKey"/>), so cutting doesn't hide a
+    /// standard base64 key (with <c>+</c>, <c>=</c>, and <c>/</c> escaped as <c>%2F</c>), also after a <c>:</c> or
+    /// <c>;key=</c>; words joined by escaped spaces stay apart, as a space isn't a key character.
     /// </summary>
     public static bool PathHoldsKey(string url)
     {
@@ -274,7 +275,7 @@ public sealed partial class TemplateService(
 
         // UnescapeDataString leaves a malformed escape as written, never throws.
         return NotKeyChars().Split(Uri.UnescapeDataString(path)).Any(LooksLikeKey)
-            || path.Split('/', '\\').Any(s => SegmentLooksLikeKey(Uri.UnescapeDataString(s)));
+            || path.Split('/', '\\').Any(s => NotSegmentKeyChars().Split(Uri.UnescapeDataString(s)).Any(SegmentLooksLikeKey));
     }
 
     /// <summary>
@@ -298,6 +299,9 @@ public sealed partial class TemplateService(
 
     [GeneratedRegex("[^A-Za-z0-9_-]+")]
     private static partial Regex NotKeyChars();
+
+    [GeneratedRegex("[^A-Za-z0-9+/_=%-]+")]
+    private static partial Regex NotSegmentKeyChars();
 
     public static AlertRuleTemplate ToTemplate(AlertRule rule) => new(
         rule.Title,
@@ -592,9 +596,10 @@ public sealed partial class TemplateService(
             ChannelTemplate template, List<NotificationChannel> existing, List<Data.Plugins.PluginInstance> plugins, string? error, CancellationToken cancellationToken)
         {
             // An empty or blank URL is no URL: the existing one is kept when it is a secret, and Jira asks for its site.
-            if (template.Url is not null && string.IsNullOrWhiteSpace(template.Url))
+            // Any other is trimmed, as the channel service stores it, so the checks see the stored value.
+            if (template.Url is not null)
             {
-                template = template with { Url = null };
+                template = template with { Url = string.IsNullOrWhiteSpace(template.Url) ? null : template.Url.Trim() };
             }
 
             var (match, ambiguous) = Match(existing, c => c.Name, template.Name, "channels");

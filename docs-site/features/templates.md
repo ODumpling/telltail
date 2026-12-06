@@ -188,10 +188,12 @@ The paging and issue kinds (PagerDuty, Opsgenie, GitHub, Jira) sign in with thei
   other than letters, digits, `-` and `_` (so at `/`, `.`, `:`, `~`, `+`, `;` and `=`). A piece of 20 or more letters,
   digits, `-` or `_` that mixes letters and digits is a key, such as a token, a hash, part of a JWT or a UUID
   (`/v2/3f2504e0-4f89-11d3-9a0c-0305e82c3301`). Each piece between `/`s (or `\`s) as written is also percent-decoded
-  and checked whole, allowing `+`, `=` and `/` (from `%2F`) too, so a standard base64 key (`Ab12Cd34+Ef56Gh78Ij90==`,
-  or escaped, `Ab1%2FCd2%2BEf3%2FGh4%2BIj5%2FKl%3D%3D`) isn't hidden by the cutting, while words joined by escaped
-  spaces stay apart (`/secure%20area%20for%20ops` isn't a key). Words
-  joined by hyphens, without digits (`/rest-api`), and long numbers (ids) aren't keys.
+  and cut only at characters other than letters, digits and `+ / _ = % -`, so its pieces may also hold `%`, `+`, `=`
+  and `/` (from `%2F`): a standard base64 key (`Ab12Cd34+Ef56Gh78Ij90==`, or escaped,
+  `Ab1%2FCd2%2BEf3%2FGh4%2BIj5%2FKl%3D%3D`, also after a `:` or `;key=`) isn't hidden by the cutting, while words
+  joined by escaped spaces stay apart (`/secure%20area%20for%20ops` isn't a key). Words joined by hyphens, without
+  digits (`/rest-api`), and long numbers (ids) aren't keys. An escaped `/` between words with digits can look like a
+  key; list `url` in `secrets`.
 
 Keep a URL that holds a key some other way (a short key, a key in the host name) out of the templates you write, and
 list `"url"` in its `secrets` instead. An import keeps the URL of an existing channel of the same kind when the

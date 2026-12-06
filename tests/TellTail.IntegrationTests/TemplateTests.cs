@@ -458,6 +458,9 @@ public sealed class TemplateTests : IAsyncDisposable
     [InlineData(ChannelKind.Jira, "https://jira.example.test/caf%C3%A9-notifications", false)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/Ab1%2FCd2%2BEf3%2FGh4%2BIj5%2FKl%3D%3D", true)]
     [InlineData(ChannelKind.PagerDuty, "https://pager.example/release%20notes%20for%202024%20q1", false)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/key%3AAb1+Cd2+Ef3+Gh4+Ij5+Kl6", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/key:Ab1+Cd2+Ef3+Gh4+Ij5+Kl6", true)]
+    [InlineData(ChannelKind.PagerDuty, "https://pager.example/v2/;key=Ab1+Cd2+Ef3+Gh4+Ij5+Kl6", true)]
     public void Which_channel_urls_are_secrets(ChannelKind kind, string url, bool secret) =>
         Assert.Equal(secret, TemplateService.UrlIsSecret(kind, url));
 
@@ -564,6 +567,27 @@ public sealed class TemplateTests : IAsyncDisposable
         Assert.Equal(site, channel.Url);
         Assert.True(channel.HasToken);
         Assert.Null(channel.NeedsSecret);
+    }
+
+    [Fact]
+    public async Task A_channel_url_with_surrounding_spaces_imports_trimmed_as_the_channel_stores_it()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        const string site = "https://jira.example.test";
+        await ChannelAsync(client, new { name = "Tickets", kind = "jira", url = site, project = "OPS", token = PagerToken });
+
+        var result = await ImportAsync(client, JsonSerializer.Serialize(new
+        {
+            kind = "Bundle",
+            version = 1,
+            channels = new[] { new { name = "Tickets", kind = "jira", url = $"  {site}  ", project = "OPS", secrets = new[] { "token" } } },
+        }));
+        Assert.True(result.Applied);
+        Assert.Equal("unchanged", Item(result, "channel", "Tickets").Action);
+
+        var channel = (await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!.Single();
+        Assert.Equal(site, channel.Url);
+        Assert.True(channel.HasToken);
     }
 
     [Fact]
