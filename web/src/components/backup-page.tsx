@@ -19,6 +19,9 @@ import { formatBytes, formatCount, formatDateTime, formatEvery } from '@/lib/for
 /** The server refuses shorter ones (`MetadataBackups.MinPassphraseLength`). */
 const minPassphraseLength = 12
 
+/** The largest backup file a restore takes (`MetadataBackup.MaxArchiveBytes`): checked before uploading it. */
+const maxArchiveBytes = 256 * 1024 * 1024
+
 export function BackupPage() {
   return (
     <section aria-labelledby="backup-heading" className="flex flex-col gap-6">
@@ -140,6 +143,7 @@ function RestoreBackup() {
     event.preventDefault()
     const next: Record<string, string> = {}
     if (!file) next.archive = 'Choose a backup file.'
+    else if (file.size > maxArchiveBytes) next.archive = `A backup can be at most ${formatBytes(maxArchiveBytes)}.`
     if (passphrase === '') next.passphrase = 'Enter the backup’s passphrase.'
     setErrors(next)
     if (!file || Object.keys(next).length > 0) return

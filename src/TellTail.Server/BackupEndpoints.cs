@@ -1,4 +1,3 @@
-using System.Globalization;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 using TellTail.Data.Audit;
@@ -56,7 +55,18 @@ public static class BackupEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["passphrase"] = [problem] });
         }
 
-        var (archive, summary) = await backups.CreateAsync(request.Passphrase!, cancellationToken);
+        byte[] archive;
+        BackupSummary summary;
+        try
+        {
+            (archive, summary) = await backups.CreateAsync(request.Passphrase!, cancellationToken);
+        }
+        catch (BackupException ex)
+        {
+            await audit.RecordAsync(AuditActions.BackupCreate, Target, $"Refused: {Reason(ex.Error)}", AuditOutcome.Failure, cancellationToken: cancellationToken);
+            return Problem(ex);
+        }
+
         await audit.RecordAsync(
             AuditActions.BackupCreate,
             Target,
@@ -104,33 +114,41 @@ public static class BackupEndpoints
             return Invalid("archive", $"A backup can be at most {MetadataBackups.MaxArchiveBytes / (1024 * 1024)} MiB.");
         }
 
-        var archive = new byte[file.Length];
-        await using (var stream = file.OpenReadStream())
-        {
-            await stream.ReadExactlyAsync(archive, cancellationToken);
-        }
-
+        // Recorded with the restore, in its transaction; a refusal or failure is recorded here.
         BackupSummary summary;
         try
         {
-            summary = await backups.RestoreAsync(archive, passphrase, cancellationToken);
+            await using var stream = file.OpenReadStream();
+            summary = await backups.RestoreAsync(stream, passphrase, cancellationToken);
         }
         catch (BackupException ex)
         {
             await audit.RecordAsync(AuditActions.BackupRestore, Target, $"Refused: {Reason(ex.Error)}", AuditOutcome.Failure, cancellationToken: cancellationToken);
-            return TypedResults.Problem(
-                statusCode: ex.Error is BackupError.NewerSchema or BackupError.NewerFormat ? StatusCodes.Status409Conflict : StatusCodes.Status400BadRequest,
-                title: ex.Message,
-                extensions: new Dictionary<string, object?> { ["code"] = Code(ex.Error) });
+            return Problem(ex);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await audit.RecordAsync(AuditActions.BackupRestore, Target, "Failed: unexpected error (see the server log); nothing was restored", AuditOutcome.Failure, cancellationToken: CancellationToken.None);
+            }
+            catch (Exception auditError) when (auditError is not OperationCanceledException)
+            {
+                // The metadata store may be what failed: the error itself is logged as the request fails.
+            }
+
+            throw;
         }
 
-        await audit.RecordAsync(
-            AuditActions.BackupRestore,
-            Target,
-            $"{MetadataBackups.Rows(summary.Rows)} in {summary.Tables.Count} tables from a backup taken {summary.CreatedAt.ToString("u", CultureInfo.InvariantCulture)} (schema {summary.Schema}, {summary.Provider})",
-            cancellationToken: cancellationToken);
         return TypedResults.Ok(new RestoredDto(summary.CreatedAt, summary.Schema, summary.ServerVersion, summary.Provider, summary.Rows, summary.Tables));
     }
+
+    private static IResult Problem(BackupException ex) => TypedResults.Problem(
+        statusCode: ex.Error is BackupError.NewerSchema or BackupError.NewerFormat or BackupError.OlderSchema or BackupError.Busy or BackupError.TooLarge
+            ? StatusCodes.Status409Conflict
+            : StatusCodes.Status400BadRequest,
+        title: ex.Message,
+        extensions: new Dictionary<string, object?> { ["code"] = Code(ex.Error) });
 
     private static IResult Invalid(string field, string message) =>
         TypedResults.ValidationProblem(new Dictionary<string, string[]> { [field] = [message] });
@@ -142,8 +160,11 @@ public static class BackupEndpoints
         BackupError.Damaged => "damaged",
         BackupError.NewerFormat => "newer_format",
         BackupError.NewerSchema => "newer_schema",
+        BackupError.OlderSchema => "older_schema",
         BackupError.Invalid => "invalid",
         BackupError.NoAdmin => "no_admin",
+        BackupError.TooLarge => "too_large",
+        BackupError.Busy => "busy",
         _ => "invalid",
     };
 
@@ -154,8 +175,11 @@ public static class BackupEndpoints
         BackupError.Damaged => "damaged backup",
         BackupError.NewerFormat => "newer backup format",
         BackupError.NewerSchema => "newer metadata schema",
+        BackupError.OlderSchema => "metadata schema too old to restore",
         BackupError.Invalid => "rows don't fit the metadata store",
         BackupError.NoAdmin => "no enabled Admin",
+        BackupError.TooLarge => "too large",
+        BackupError.Busy => "busy (another restore, or a database lock)",
         _ => "invalid",
     };
 

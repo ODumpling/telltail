@@ -87,6 +87,7 @@ public sealed partial class HttpCheckRunner(
     IngestFilters filters,
     IngestRedaction redaction,
     IServiceScopeFactory scopes,
+    MetadataRestoreGate restores,
     IOptions<HttpCheckOptions> options,
     IOptions<IngestOptions> ingestOptions,
     TimeProvider time,
@@ -136,8 +137,12 @@ public sealed partial class HttpCheckRunner(
     /// Runs <paramref name="check"/>, stores the event and saves the latest result. Storing and saving are logged when
     /// they fail, not thrown: the run's result stands either way.
     /// </summary>
+    /// <param name="readIn">
+    /// <see cref="MetadataRestoreGate.Generation"/> taken before <paramref name="check"/> was read: the result isn't saved
+    /// if the metadata was restored since.
+    /// </param>
     /// <param name="manual">Run by hand: the result is always saved.</param>
-    public async Task<HttpCheckResult> RunAsync(HttpCheck check, bool manual, CancellationToken cancellationToken)
+    public async Task<HttpCheckResult> RunAsync(HttpCheck check, long readIn, bool manual, CancellationToken cancellationToken)
     {
         var result = await ExecuteAsync(check, cancellationToken);
         try
@@ -151,7 +156,7 @@ public sealed partial class HttpCheckRunner(
 
         try
         {
-            await SaveAsync(check, result, manual, cancellationToken);
+            await SaveAsync(check, readIn, result, manual, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -365,15 +370,22 @@ public sealed partial class HttpCheckRunner(
 
     /// <summary>
     /// Saves the latest result, unless the check was edited since it was read (a new version): a run of the old version
-    /// mustn't overwrite the new version's result, or bring back the one an edit of the URL or method cleared.
+    /// mustn't overwrite the new version's result, or bring back the one an edit of the URL or method cleared. Nor after
+    /// a restore since it was read: the restored check may have the same id and version.
     /// </summary>
-    private async Task SaveAsync(HttpCheck check, HttpCheckResult result, bool manual, CancellationToken cancellationToken)
+    private async Task SaveAsync(HttpCheck check, long readIn, HttpCheckResult result, bool manual, CancellationToken cancellationToken)
     {
         var id = check.Id;
         // Throttled per version: after an edit on any node (a new version) the next result is saved, so a cleared latest
         // result doesn't read "never run" for long.
         if (!manual && _saved.TryGetValue(id, out var saved) && saved.Version == check.Version && saved.Outcome == result.Outcome
             && result.At - saved.At < SaveEvery)
+        {
+            return;
+        }
+
+        using var hold = await restores.TryEnterAsync(readIn, cancellationToken);
+        if (hold is null)
         {
             return;
         }

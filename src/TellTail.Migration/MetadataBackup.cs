@@ -4,11 +4,13 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
+using Npgsql;
 using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 using TellTail.Data;
 using TellTail.Data.Audit;
@@ -37,7 +39,10 @@ public sealed class BackupContents
 
     public BackupSummary Summary { get; }
 
-    /// <summary>Taken before the last schema change: tables and columns added since are left at their defaults (and seed rows).</summary>
+    /// <summary>
+    /// Taken before the last schema change (but not before <see cref="MetadataBackup.RestorableFrom"/>): tables and columns
+    /// added since are left at their defaults (and seed rows).
+    /// </summary>
     public bool OlderSchema { get; }
 
     internal IReadOnlyList<(IEntityType Type, List<object> Rows)> Tables { get; }
@@ -57,8 +62,20 @@ public static class MetadataBackup
 
     public const string FileExtension = ".ttbackup";
 
-    /// <summary>Largest decompressed document read (a forged archive can't expand without bound).</summary>
-    public const long MaxDocumentBytes = 1L << 30;
+    /// <summary>
+    /// The oldest metadata schema a backup may come from (a migration name, as in <see cref="BackupSummary.Schema"/>).
+    /// Restoring an older schema fills what was added since with defaults, which is only right while every migration
+    /// since is additive: <b>move it to a new migration that moves, renames, splits or rewrites existing data</b> (as
+    /// <c>AlertChannelDelivery</c> copied each rule's delivery state onto its channel links), or whose new columns
+    /// need values other than the model's defaults. Both providers must have a migration of this name.
+    /// </summary>
+    public const string RestorableFrom = "AlertChannelDelivery";
+
+    /// <summary>Largest decompressed document read or written (a forged archive can't expand without bound).</summary>
+    public const long MaxDocumentBytes = 256L * 1024 * 1024;
+
+    /// <summary>Largest archive a restore takes (and a backup may be).</summary>
+    public const long MaxArchiveBytes = 256L * 1024 * 1024;
 
     private const int BatchSize = 1000;
 
@@ -83,7 +100,8 @@ public static class MetadataBackup
     public static string CurrentSchema(DbContext db) => SchemaName(db.Database.GetMigrations().Last());
 
     /// <summary>
-    /// Reads every backed-up table in one snapshot (a transaction) and returns the encrypted archive.
+    /// Reads every backed-up table in one snapshot (a transaction) and returns the encrypted archive. Refuses (with a
+    /// <see cref="BackupException"/>, <see cref="BackupError.TooLarge"/>) a backup larger than a restore takes.
     /// <paramref name="iterations"/>: PBKDF2 iterations (tests use fewer; at least <see cref="BackupCipher.MinIterations"/>).
     /// </summary>
     public static async Task<(byte[] Archive, BackupSummary Summary)> CreateAsync(
@@ -98,11 +116,10 @@ public static class MetadataBackup
         var migration = db.Database.GetMigrations().Last();
         var counts = new List<TableCopy>();
         using var buffer = new MemoryStream();
-        await using (var snapshot = db.Database.CurrentTransaction is null
-            ? await db.Database.BeginTransactionAsync(db.Database.IsNpgsql() ? System.Data.IsolationLevel.RepeatableRead : System.Data.IsolationLevel.Serializable, cancellationToken)
-            : null)
+        await using (var snapshot = db.Database.CurrentTransaction is null ? await BeginSnapshotAsync(db, cancellationToken) : null)
         {
-            await using var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true);
+            // Fastest: compressing is most of the time spent reading, and the snapshot holds off writers on SQLite.
+            await using var gzip = new GZipStream(buffer, CompressionLevel.Fastest, leaveOpen: true);
             await using var writer = new Utf8JsonWriter(gzip);
             writer.WriteStartObject();
             writer.WriteNumber("format", Format);
@@ -133,6 +150,7 @@ public static class MetadataBackup
                     if (writer.BytesPending > 64 * 1024)
                     {
                         await writer.FlushAsync(cancellationToken);
+                        CheckSize(writer.BytesCommitted, buffer.Length);
                     }
                 }
 
@@ -142,10 +160,43 @@ public static class MetadataBackup
 
             writer.WriteEndObject();
             writer.WriteEndObject();
+            await writer.FlushAsync(cancellationToken);
+            CheckSize(writer.BytesCommitted, buffer.Length);
         }
 
+        CheckSize(0, buffer.Length + BackupCipher.Overhead);
         var archive = BackupCipher.Encrypt(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), passphrase, iterations);
         return (archive, new BackupSummary(Format, SchemaName(migration), now, serverVersion, provider, counts));
+    }
+
+    /// <summary>
+    /// A read-only snapshot: PostgreSQL's repeatable read; on SQLite a deferred transaction, which takes the shared
+    /// lock at the first read and keeps it, so writers wait to commit (not to start) until the backup is read.
+    /// </summary>
+    private static async Task<IAsyncDisposable> BeginSnapshotAsync(MetadataDbContext db, CancellationToken cancellationToken)
+    {
+        if (db.Database.IsNpgsql())
+        {
+            return await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
+        }
+
+        // EF's own BeginTransaction takes the write lock (BEGIN IMMEDIATE); this is a plain BEGIN.
+        await db.Database.OpenConnectionAsync(cancellationToken);
+        var transaction = ((SqliteConnection)db.Database.GetDbConnection()).BeginTransaction(System.Data.IsolationLevel.Serializable, deferred: true);
+        await db.Database.UseTransactionAsync(transaction, cancellationToken);
+        return new SqliteSnapshot(db, transaction);
+    }
+
+    /// <summary>Refuses a backup a restore wouldn't take (<see cref="MaxDocumentBytes"/>, <see cref="MaxArchiveBytes"/>).</summary>
+    private static void CheckSize(long documentBytes, long archiveBytes)
+    {
+        if (documentBytes > MaxDocumentBytes || archiveBytes > MaxArchiveBytes)
+        {
+            throw new BackupException(
+                BackupError.TooLarge,
+                $"The metadata is too large to back up: a restore takes at most {MaxDocumentBytes / (1024 * 1024)} MiB of uncompressed data " +
+                $"in a file of at most {MaxArchiveBytes / (1024 * 1024)} MiB.");
+        }
     }
 
     /// <summary>
@@ -153,12 +204,56 @@ public static class MetadataBackup
     /// <see cref="BackupException"/>) a wrong passphrase, a changed or damaged archive, a newer format or schema, rows
     /// that don't fit the model, and a backup without an enabled Admin.
     /// </summary>
-    public static BackupContents Open(MetadataDbContext db, ReadOnlySpan<byte> archive, string passphrase)
+    public static BackupContents Open(MetadataDbContext db, ReadOnlySpan<byte> archive, string passphrase) =>
+        Open(db, Decompress(BackupCipher.Decrypt(archive, passphrase)));
+
+    /// <summary>
+    /// <see cref="Open(MetadataDbContext, ReadOnlySpan{byte}, string)"/> for an archive of at most
+    /// <see cref="MaxArchiveBytes"/> read from <paramref name="archive"/>: the archive and the decrypted document are let
+    /// go as soon as they are read, so a restore holds one of them (and the rows) at a time.
+    /// </summary>
+    public static BackupContents Open(MetadataDbContext db, Stream archive, string passphrase) =>
+        Open(db, Decompress(Decrypt(archive, passphrase)));
+
+    private static byte[] Decrypt(Stream stream, string passphrase)
     {
-        var document = Decompress(BackupCipher.Decrypt(archive, passphrase));
+        if (stream.CanSeek)
+        {
+            var length = stream.Length - stream.Position;
+            if (length > MaxArchiveBytes)
+            {
+                throw TooLarge();
+            }
+
+            var archive = new byte[length];
+            stream.ReadExactly(archive);
+            return BackupCipher.Decrypt(archive, passphrase);
+        }
+
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = stream.Read(chunk)) > 0)
+        {
+            if (buffer.Length + read > MaxArchiveBytes)
+            {
+                throw TooLarge();
+            }
+
+            buffer.Write(chunk, 0, read);
+        }
+
+        return BackupCipher.Decrypt(buffer.GetBuffer().AsSpan(0, (int)buffer.Length), passphrase);
+
+        static BackupException TooLarge() => new(BackupError.TooLarge, $"A backup can be at most {MaxArchiveBytes / (1024 * 1024)} MiB.");
+    }
+
+    private static BackupContents Open(MetadataDbContext db, MemoryStream document)
+    {
+        using var owned = document;
         try
         {
-            using var json = JsonDocument.Parse(document);
+            using var json = JsonDocument.Parse(document.GetBuffer().AsMemory(0, (int)document.Length));
             return Read(db, json.RootElement);
         }
         catch (JsonException ex)
@@ -184,6 +279,34 @@ public static class MetadataBackup
             throw new InvalidOperationException("Restore runs in the caller's transaction.");
         }
 
+        try
+        {
+            await ReplaceAsync(db, contents, cancellationToken);
+        }
+        catch (Exception ex) when (IsBusy(ex))
+        {
+            db.ChangeTracker.Clear();
+            throw new BackupException(BackupError.Busy, "The metadata store is busy (a lock couldn't be taken); nothing was restored. Try again.", ex);
+        }
+    }
+
+    /// <summary>A deadlock, or a lock that couldn't be taken in time: worth trying again.</summary>
+    private static bool IsBusy(Exception? ex)
+    {
+        for (; ex is not null; ex = ex.InnerException)
+        {
+            if (ex is PostgresException { SqlState: PostgresErrorCodes.DeadlockDetected or PostgresErrorCodes.LockNotAvailable }
+                or SqliteException { SqliteErrorCode: 5 or 6 })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static async Task ReplaceAsync(MetadataDbContext db, BackupContents contents, CancellationToken cancellationToken)
+    {
         var types = Tables(db);
         var helper = db.GetService<ISqlGenerationHelper>();
         string Table(IEntityType type) => helper.DelimitIdentifier(type.GetTableName()!, type.GetSchema());
@@ -262,14 +385,19 @@ public static class MetadataBackup
 
     private static BackupContents Read(MetadataDbContext db, JsonElement root)
     {
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("format", out var format) || format.ValueKind != JsonValueKind.Number)
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("format", out var formatElement) || formatElement.ValueKind != JsonValueKind.Number)
         {
             throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.");
         }
 
-        if (format.GetInt32() > Format)
+        if (!formatElement.TryGetInt32(out var format) || format < 1)
         {
-            throw new BackupException(BackupError.NewerFormat, $"The backup's format ({format.GetInt32()}) is newer than this server reads; restore it with a newer TellTail.");
+            throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.");
+        }
+
+        if (format > Format)
+        {
+            throw new BackupException(BackupError.NewerFormat, $"The backup's format ({format}) is newer than this server reads; restore it with a newer TellTail.");
         }
 
         var migration = root.GetProperty("migration").GetString() ?? "";
@@ -281,6 +409,14 @@ public static class MetadataBackup
             throw new BackupException(
                 BackupError.NewerSchema,
                 $"The backup is from a newer TellTail (metadata schema {schema}; this server has {current}). Upgrade this server first, then restore.");
+        }
+
+        if (olderSchema && !Restorable(db, schema))
+        {
+            throw new BackupException(
+                BackupError.OlderSchema,
+                $"The backup is from a TellTail too old to restore here (metadata schema {schema}; this server restores {RestorableFrom} and later). " +
+                "Restore it into the TellTail version it was taken with, upgrade that server, then back it up again.");
         }
 
         var tables = root.GetProperty("tables");
@@ -301,9 +437,17 @@ public static class MetadataBackup
                 }
 
                 var members = Members(type);
+                var key = type.FindPrimaryKey()!.Properties;
+                var keys = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var element in array.EnumerateArray())
                 {
-                    rows.Add(Materialize(type, members, element, name, olderSchema));
+                    var row = Materialize(type, members, element, name, olderSchema);
+                    if (!keys.Add(KeyOf(row, key)))
+                    {
+                        throw new BackupException(BackupError.Invalid, $"The backup's {name} table has two rows with the same key.");
+                    }
+
+                    rows.Add(row);
                 }
 
                 counts.Add(new TableCopy(name, rows.Count));
@@ -330,7 +474,9 @@ public static class MetadataBackup
             result.Add((type, rows));
         }
 
-        if (!olderSchema && tableNames.Count > 0)
+        // Also from an older schema: every migration it may come from on is additive, so a table this model doesn't have
+        // would be lost.
+        if (tableNames.Count > 0)
         {
             throw new BackupException(BackupError.Damaged, $"The backup has tables this schema doesn't: {string.Join(", ", tableNames.Order(StringComparer.Ordinal))}.");
         }
@@ -343,7 +489,7 @@ public static class MetadataBackup
 
         var createdAt = root.TryGetProperty("createdAt", out var created) && created.ValueKind == JsonValueKind.String ? created.GetDateTimeOffset() : default;
         var summary = new BackupSummary(
-            format.GetInt32(),
+            format,
             schema,
             createdAt,
             root.TryGetProperty("serverVersion", out var version) && version.ValueKind == JsonValueKind.String ? version.GetString() : null,
@@ -383,7 +529,8 @@ public static class MetadataBackup
             }
         }
 
-        if (!olderSchema && element.EnumerateObject().Select(p => p.Name).Except(members.Select(m => m.Name)).FirstOrDefault() is { } unknown)
+        // Also from an older schema (see the tables).
+        if (element.EnumerateObject().Select(p => p.Name).Except(members.Select(m => m.Name)).FirstOrDefault() is { } unknown)
         {
             throw new BackupException(BackupError.Damaged, $"A row of the backup's {table} table has {unknown}, which this schema doesn't.");
         }
@@ -391,9 +538,37 @@ public static class MetadataBackup
         return row;
     }
 
+    /// <summary>A row's primary key as text (JSON: unambiguous for composite keys).</summary>
+    private static string KeyOf(object row, IReadOnlyList<IProperty> key) =>
+        JsonSerializer.Serialize(key.Select(p => row is Dictionary<string, object> bag ? bag.GetValueOrDefault(p.Name) : p.GetGetter().GetClrValue(row)), Values);
+
+    /// <summary>
+    /// Whether a backup of the older <paramref name="schema"/> may be restored: it's one of this provider's migrations from
+    /// <see cref="RestorableFrom"/> on (both providers share every migration name since).
+    /// </summary>
+    private static bool Restorable(DbContext db, string schema)
+    {
+        var migrations = db.Database.GetMigrations().Select(SchemaName).ToList();
+        var floor = migrations.IndexOf(RestorableFrom);
+        if (floor < 0)
+        {
+            throw new InvalidOperationException($"MetadataBackup.RestorableFrom ({RestorableFrom}) isn't a migration of this provider.");
+        }
+
+        return migrations.IndexOf(schema) >= floor;
+    }
+
     /// <summary>The values a row is made of: its properties and the owned values stored with it (dashboard panels, ...).</summary>
-    private static List<IPropertyBase> Members(IEntityType type) =>
-        [.. type.GetProperties(), .. type.GetNavigations().Where(n => n.ForeignKey.IsOwnership && !n.IsOnDependent)];
+    private static List<IPropertyBase> Members(IEntityType type)
+    {
+        // A table shared by several types would need a discriminator and per-type members.
+        if (type.BaseType is not null || type.GetDirectlyDerivedTypes().Any())
+        {
+            throw new NotSupportedException($"{type.DisplayName()} is part of an inheritance hierarchy; the metadata backup can't copy it.");
+        }
+
+        return [.. type.GetProperties(), .. type.GetNavigations().Where(n => n.ForeignKey.IsOwnership && !n.IsOnDependent)];
+    }
 
     private static object New(IEntityType type) =>
         type.HasSharedClrType ? new Dictionary<string, object>(StringComparer.Ordinal) : Activator.CreateInstance(type.ClrType, nonPublic: true)!;
@@ -440,12 +615,13 @@ public static class MetadataBackup
         db.ChangeTracker.Clear();
     }
 
-    private static byte[] Decompress(byte[] compressed)
+    /// <summary>The document, read from <paramref name="compressed"/> (which is cleared: it holds every secret).</summary>
+    private static MemoryStream Decompress(byte[] compressed)
     {
         try
         {
             using var gzip = new GZipStream(new MemoryStream(compressed), CompressionMode.Decompress);
-            using var output = new MemoryStream();
+            var output = new MemoryStream();
             var chunk = new byte[81920];
             int read;
             while ((read = gzip.Read(chunk)) > 0)
@@ -458,11 +634,32 @@ public static class MetadataBackup
                 output.Write(chunk, 0, read);
             }
 
-            return output.ToArray();
+            return output;
         }
         catch (InvalidDataException ex)
         {
             throw new BackupException(BackupError.Damaged, "The backup's contents aren't valid.", ex);
+        }
+        finally
+        {
+            Array.Clear(compressed);
+        }
+    }
+
+    /// <summary>Ends the SQLite read snapshot: rolls it back and closes the connection it opened.</summary>
+    private sealed class SqliteSnapshot(DbContext db, SqliteTransaction transaction) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            try
+            {
+                await db.Database.UseTransactionAsync(null);
+                await transaction.DisposeAsync();
+            }
+            finally
+            {
+                await db.Database.CloseConnectionAsync();
+            }
         }
     }
 

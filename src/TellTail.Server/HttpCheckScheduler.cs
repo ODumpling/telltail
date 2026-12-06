@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Cluster;
 using TellTail.Data;
@@ -21,6 +22,7 @@ public static class HttpCheckServices
                 $"HttpChecks: AllowedMethods must list one or more of {string.Join(", ", HttpCheckOptions.SupportedMethods)}, comma-separated.")
             .Validate(ValidNetworks, "HttpChecks: AllowedNetworks and DeniedNetworks must be CIDRs such as 10.1.0.0/16.")
             .ValidateOnStart();
+        builder.Services.TryAddSingleton<MetadataRestoreGate>();
         builder.Services.AddSingleton<HttpCheckRunner>();
         builder.Services.AddSingleton<HttpCheckScheduler>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<HttpCheckScheduler>());
@@ -56,6 +58,7 @@ public static class HttpCheckServices
 /// </summary>
 public sealed partial class HttpCheckScheduler(
     HttpCheckRunner runner,
+    MetadataRestoreGate restores,
     IServiceScopeFactory scopes,
     ILeaderElection leadership,
     IOptions<HttpCheckOptions> options,
@@ -140,7 +143,7 @@ public sealed partial class HttpCheckScheduler(
                         continue;
                     }
 
-                    running[entry.Check.Id] = (RunAsync(entry.Check, slots, latest, cancellationToken), entry.Check.Version);
+                    running[entry.Check.Id] = (RunAsync(entry.Check, entry.ReadIn, slots, latest, cancellationToken), entry.Check.Version);
                 }
 
                 // Entries still due wait for their previous version's run, which wakes the loop when it ends.
@@ -168,6 +171,7 @@ public sealed partial class HttpCheckScheduler(
         Dictionary<int, Scheduled> schedule, ConcurrentDictionary<int, int> latest, DateTimeOffset now, CancellationToken cancellationToken)
     {
         List<HttpCheck> checks;
+        var readIn = restores.Generation;
         try
         {
             using var scope = scopes.CreateScope();
@@ -197,16 +201,17 @@ public sealed partial class HttpCheckScheduler(
             if (schedule.TryGetValue(check.Id, out var entry) && entry.Check.Version == check.Version)
             {
                 entry.Check = check;
+                entry.ReadIn = readIn;
                 continue;
             }
 
             // A run of an earlier version still going (at most one run per check) holds this one back until it ends.
             var spread = TimeSpan.FromSeconds(Math.Min(check.IntervalSeconds, MaxFirstDelay.TotalSeconds) * Random.Shared.NextDouble());
-            schedule[check.Id] = new Scheduled(check, now + spread);
+            schedule[check.Id] = new Scheduled(check, now + spread) { ReadIn = readIn };
         }
     }
 
-    private async Task RunAsync(HttpCheck check, SemaphoreSlim slots, ConcurrentDictionary<int, int> latest, CancellationToken cancellationToken)
+    private async Task RunAsync(HttpCheck check, long readIn, SemaphoreSlim slots, ConcurrentDictionary<int, int> latest, CancellationToken cancellationToken)
     {
         try
         {
@@ -230,7 +235,7 @@ public sealed partial class HttpCheckScheduler(
                 return;
             }
 
-            await runner.RunAsync(check, manual: false, cancellationToken);
+            await runner.RunAsync(check, readIn, manual: false, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -252,6 +257,9 @@ public sealed partial class HttpCheckScheduler(
         public HttpCheck Check { get; set; } = check;
 
         public DateTimeOffset Next { get; set; } = next;
+
+        /// <summary>The <see cref="MetadataRestoreGate.Generation"/> <see cref="Check"/> was read in.</summary>
+        public long ReadIn { get; set; }
 
         /// <summary>
         /// Due and waiting for its previous version's run (logged once). Never reset: it belongs to this version's entry,

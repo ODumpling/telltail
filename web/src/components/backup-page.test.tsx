@@ -172,6 +172,24 @@ describe('Settings > Backup', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('The passphrase is wrong, or the backup was changed.')
   })
 
+  it('refuses a file larger than a restore takes without uploading it', async () => {
+    const user = userEvent.setup()
+    const fetchMock = stubBackup(off)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    renderApp('/settings/backup')
+
+    const huge = new File(['x'], 'metadata.ttbackup')
+    Object.defineProperty(huge, 'size', { value: 256 * 1024 * 1024 + 1 })
+    await user.upload(await screen.findByLabelText('Backup file'), huge)
+    await user.type(screen.getAllByLabelText('Passphrase')[1], passphrase)
+    await user.click(screen.getByRole('button', { name: 'Restore' }))
+
+    expect(screen.getByLabelText('Backup file')).toHaveAccessibleDescription('A backup can be at most 256 MB.')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(calls(fetchMock, 'POST', '/api/admin/backup/restore')).toHaveLength(0)
+  })
+
   it('shows the schedule, a failed run and the files in the folder', async () => {
     stubBackup({
       schedule: { enabled: true, directory: '/data/backups', intervalSeconds: 21_600, retain: 5, maxAgeSeconds: 30 * 86_400 },

@@ -233,7 +233,7 @@ public sealed class HttpCheckTests : IAsyncLifetime
             return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().HttpChecks.AsNoTracking().SingleAsync(c => c.Id == id, Ct);
         }
 
-        await runner.RunAsync(await ReadAsync(), manual: false, Ct);
+        await runner.RunAsync(await ReadAsync(), 0, manual: false, Ct);
         Assert.NotNull((await ReadAsync()).LastRunAt);
 
         // Another node changes the URL (clearing the latest result) without this node's runner hearing of it.
@@ -245,7 +245,7 @@ public sealed class HttpCheckTests : IAsyncLifetime
         }
 
         // Same outcome within a minute, but a new version: saved.
-        await runner.RunAsync(await ReadAsync(), manual: false, Ct);
+        await runner.RunAsync(await ReadAsync(), 0, manual: false, Ct);
         Assert.NotNull((await ReadAsync()).LastRunAt);
     }
 

@@ -34,6 +34,9 @@ public static class BackupCipher
 
     private static readonly int HeaderSize = Magic.Length + 1 + 1 + 4 + SaltSize + NonceSize;
 
+    /// <summary>Bytes an archive adds to its plaintext (the header and the tag).</summary>
+    public static int Overhead => HeaderSize + TagSize;
+
     /// <summary>Whether <paramref name="data"/> starts like an archive of any version.</summary>
     public static bool LooksLikeArchive(ReadOnlySpan<byte> data) => data.StartsWith(Magic);
 
@@ -78,10 +81,16 @@ public static class BackupCipher
         }
 
         var header = archive[..HeaderSize];
-        if (header[Magic.Length] != Version || header[Magic.Length + 1] != Pbkdf2Sha256)
+        if (header[Magic.Length] > Version)
         {
             throw new BackupException(
                 BackupError.NewerFormat, $"The backup's format (version {header[Magic.Length]}) is newer than this server reads; restore it with a newer TellTail.");
+        }
+
+        // Version 0 was never written, and version 1 knows one key derivation.
+        if (header[Magic.Length] != Version || header[Magic.Length + 1] != Pbkdf2Sha256)
+        {
+            throw new BackupException(BackupError.Damaged, "The backup's header is damaged.");
         }
 
         var iterations = BinaryPrimitives.ReadInt32BigEndian(header[(Magic.Length + 2)..]);
@@ -135,11 +144,20 @@ public enum BackupError
     /// <summary>The metadata schema is newer than this server's (or unknown to it).</summary>
     NewerSchema,
 
-    /// <summary>The rows don't fit the schema (a missing user for a key, a value too long, ...).</summary>
+    /// <summary>The metadata schema is older than <see cref="MetadataBackup.RestorableFrom"/>.</summary>
+    OlderSchema,
+
+    /// <summary>The rows don't fit the schema (a missing user for a key, a value too long, two rows with one key, ...).</summary>
     Invalid,
 
     /// <summary>No enabled Admin would be left.</summary>
     NoAdmin,
+
+    /// <summary>Larger than a restore takes (<see cref="MetadataBackup.MaxArchiveBytes"/>, <see cref="MetadataBackup.MaxDocumentBytes"/>).</summary>
+    TooLarge,
+
+    /// <summary>Another restore is running, or the database couldn't take its locks (a deadlock): try again.</summary>
+    Busy,
 }
 
 public sealed class BackupException(BackupError error, string message, Exception? inner = null) : Exception(message, inner)

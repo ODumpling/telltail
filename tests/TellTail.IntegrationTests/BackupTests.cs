@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -8,6 +9,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -176,17 +178,29 @@ public sealed class BackupTests : IDisposable
         await AssertRefusedAsync(admin, archive[..30], Passphrase, HttpStatusCode.BadRequest, "damaged");
         await AssertRefusedAsync(admin, "{\"not\":\"a backup\"}"u8.ToArray(), Passphrase, HttpStatusCode.BadRequest, "not_a_backup");
 
-        // A newer envelope version, or another key derivation.
+        // A newer envelope version; version 0 (never written) or an unknown key derivation is damage.
         var newer = archive.ToArray();
         newer[8] = 2;
         await AssertRefusedAsync(admin, newer, Passphrase, HttpStatusCode.Conflict, "newer_format");
+        var zero = archive.ToArray();
+        zero[8] = 0;
+        await AssertRefusedAsync(admin, zero, Passphrase, HttpStatusCode.BadRequest, "damaged");
         var otherKdf = archive.ToArray();
         otherKdf[9] = 2;
-        await AssertRefusedAsync(admin, otherKdf, Passphrase, HttpStatusCode.Conflict, "newer_format");
+        await AssertRefusedAsync(admin, otherKdf, Passphrase, HttpStatusCode.BadRequest, "damaged");
+
+        // A document format below 1, and two rows with one key.
+        await AssertRefusedAsync(admin, Rewrite(archive, document => document["format"] = 0), Passphrase, HttpStatusCode.BadRequest, "damaged");
+        var twice = Rewrite(archive, document =>
+        {
+            var users = document["tables"]!["AspNetUsers"]!.AsArray();
+            users.Add(users[0]!.DeepClone());
+        });
+        Assert.Contains("AspNetUsers", await AssertRefusedAsync(admin, twice, Passphrase, HttpStatusCode.BadRequest, "invalid"), StringComparison.Ordinal);
 
         Assert.Single(await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct) ?? []);
         var failures = await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=backup.restore&outcome=failure&limit=50", Ct);
-        Assert.Equal(11, failures.GetProperty("entries").GetArrayLength());
+        Assert.Equal(14, failures.GetProperty("entries").GetArrayLength());
         Assert.Contains(failures.GetProperty("entries").EnumerateArray(), e => e.GetProperty("details").GetString() == "Refused: wrong passphrase or changed backup");
 
         var missing = new MultipartFormDataContent { { new StringContent(Passphrase), "passphrase" } };
@@ -262,12 +276,139 @@ public sealed class BackupTests : IDisposable
             }
         });
 
+        // Columns or tables this schema doesn't have would be lost: refused, older or not.
+        var extraColumn = Rewrite(older, document => document["tables"]!["AlertRules"]![0]!["WebhookUrl"] = "https://hooks.example.com/x");
+        Assert.Contains("WebhookUrl", await AssertRefusedAsync(admin, extraColumn, Passphrase, HttpStatusCode.BadRequest, "damaged"), StringComparison.Ordinal);
+        var extraTable = Rewrite(older, document => document["tables"]!["AlertWebhooks"] = new JsonArray());
+        Assert.Contains("AlertWebhooks", await AssertRefusedAsync(admin, extraTable, Passphrase, HttpStatusCode.BadRequest, "damaged"), StringComparison.Ordinal);
+
         var response = await RestoreAsync(admin, older);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("Plugins", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("schema").GetString());
         Assert.Equal("Errors", (await admin.GetFromJsonAsync<List<JsonElement>>("/api/alerts", Ct))![0].GetProperty("title").GetString());
         var redaction = await admin.GetFromJsonAsync<JsonElement>("/api/redaction", Ct);
         Assert.Equal(redaction.GetProperty("defaults").GetRawText(), redaction.GetProperty("rules").GetRawText());
+    }
+
+    [Fact]
+    public async Task A_backup_older_than_the_last_migration_that_moved_data_is_refused()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/signals", new { title = "Kept", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+        var archive = await CreateAsync(admin);
+
+        // Before NotificationChannels moved the rules' webhooks into channels (and AlertChannelDelivery copied each
+        // rule's delivery state onto its links): restoring it with defaults would drop them. Its rows here are today's,
+        // as a forged or hand-made backup's would be; the schema alone decides.
+        var tooOld = Rewrite(archive, document => document["migration"] = "20261203044618_NotificationChannels");
+        var title = await AssertRefusedAsync(admin, tooOld, Passphrase, HttpStatusCode.Conflict, "older_schema");
+        Assert.Contains(MetadataBackup.RestorableFrom, title, StringComparison.Ordinal);
+        var postgresOnly = Rewrite(archive, document => document["migration"] = "20261203050922_InitialPostgres");
+        await AssertRefusedAsync(admin, postgresOnly, Passphrase, HttpStatusCode.Conflict, "older_schema");
+        Assert.Single(await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct) ?? []);
+
+        // The floor itself restores; it is a migration of both providers.
+        var floor = Rewrite(archive, document => document["migration"] = "20261203210149_" + MetadataBackup.RestorableFrom);
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, floor)).StatusCode);
+        var migrations = typeof(MetadataDbContext).Assembly.GetTypes()
+            .Select(t => (Context: t.GetCustomAttribute<DbContextAttribute>()?.ContextType, Id: t.GetCustomAttribute<MigrationAttribute>()?.Id))
+            .Where(m => m.Id is not null)
+            .ToList();
+        Assert.Contains(migrations, m => m.Context == typeof(SqliteMetadataDbContext) && m.Id!.EndsWith("_" + MetadataBackup.RestorableFrom, StringComparison.Ordinal));
+        Assert.Contains(migrations, m => m.Context == typeof(PostgresMetadataDbContext) && m.Id!.EndsWith("_" + MetadataBackup.RestorableFrom, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_restore_waits_for_saves_in_progress_runs_one_at_a_time_and_drops_what_was_read_before_it()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var archive = await CreateAsync(admin);
+        var restores = server.Services.GetRequiredService<MetadataRestoreGate>();
+
+        // An alert evaluation (or HTTP check run) on this node is saving: the restore waits for it.
+        var readBefore = restores.Generation;
+        var saving = await restores.TryEnterAsync(readBefore, Ct);
+        Assert.NotNull(saving);
+        var first = RestoreAsync(admin, archive);
+        await WaitUntilAsync(() => restores.Generation != readBefore);
+        await Task.Delay(200, Ct);
+        Assert.False(first.IsCompleted);
+
+        // Meanwhile another restore is refused, and nothing saves.
+        await AssertRefusedAsync(admin, archive, Passphrase, HttpStatusCode.Conflict, "busy");
+        var waiting = restores.TryEnterAsync(restores.Generation, Ct);
+        Assert.False(waiting.IsCompleted);
+
+        saving!.Dispose();
+        Assert.Equal(HttpStatusCode.OK, (await first).StatusCode);
+
+        // What was read before or during the restore isn't saved over the restored rows.
+        Assert.Null(await waiting);
+        Assert.Null(await restores.TryEnterAsync(readBefore, Ct));
+        using var after = await restores.TryEnterAsync(restores.Generation, Ct);
+        Assert.NotNull(after);
+    }
+
+    [Fact]
+    public async Task An_alert_evaluation_that_read_its_rule_before_a_restore_is_not_saved()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var created = await admin.PostAsJsonAsync("/api/alerts", new { title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "1m", suppressFor = "5m" }, Ct);
+        var id = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        var restores = server.Services.GetRequiredService<MetadataRestoreGate>();
+        var runner = server.Services.GetRequiredService<TellTail.Alerts.AlertRunner>();
+
+        async Task<DateTimeOffset?> LastEvaluatedAsync()
+        {
+            using var scope = server.Services.CreateScope();
+            return (await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AsNoTracking().SingleAsync(r => r.Id == id, Ct)).LastEvaluatedAt;
+        }
+
+        // Read and evaluated while the metadata is being restored: its outcome waits, then is dropped.
+        Task<bool> evaluation;
+        using (await restores.PauseAsync(Ct))
+        {
+            evaluation = runner.EvaluateAsync(id, DateTimeOffset.UtcNow, Ct);
+            await Task.Delay(500, Ct);
+            Assert.False(evaluation.IsCompleted);
+        }
+
+        Assert.True(await evaluation);
+        Assert.Null(await LastEvaluatedAsync());
+
+        Assert.True(await runner.EvaluateAsync(id, DateTimeOffset.UtcNow, Ct));
+        Assert.NotNull(await LastEvaluatedAsync());
+    }
+
+    [Fact]
+    public async Task A_restore_whose_audit_entry_fails_changes_nothing_and_unexpected_failures_are_audited()
+    {
+        var audit = new SwitchableAuditLog();
+        await using var server = BackupServer(_dataPath, services: services => services.AddSingleton<IAuditLog>(audit));
+        var admin = server.CreateAuthenticatedClient();
+        var archive = await CreateAsync(admin);
+        (await admin.PostAsJsonAsync("/api/signals", new { title = "Kept", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+
+        // The restore's own entry fails: the restore is rolled back, and the failure is recorded (here: tried).
+        audit.FailOn = AuditOutcome.Success;
+        try
+        {
+            Assert.Equal(HttpStatusCode.InternalServerError, (await RestoreAsync(admin, archive)).StatusCode);
+        }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith("Audit store unavailable", StringComparison.Ordinal))
+        {
+            // The test server rethrows what the request threw.
+        }
+
+        Assert.Single(await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct) ?? []);
+        Assert.Contains(audit.Recorded, e => e is (AuditActions.BackupRestore, AuditOutcome.Failure, "Failed: unexpected error (see the server log); nothing was restored"));
+
+        audit.FailOn = null;
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
+        Assert.Empty(await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct) ?? []);
     }
 
     [Fact]
@@ -348,6 +489,21 @@ public sealed class BackupTests : IDisposable
     }
 
     [Fact]
+    public async Task Retention_keeps_the_backup_just_written_even_when_another_file_is_named_newer()
+    {
+        // A file named for a time ahead of this server's clock (copied from another server, or a clock set back).
+        var folder = Path.Combine(_dataPath, "backups");
+        Directory.CreateDirectory(folder);
+        var ahead = Path.Combine(folder, "telltail-metadata-29990101-000000-000.ttbackup");
+        await File.WriteAllBytesAsync(ahead, [1], Ct);
+        await using var server = BackupServer(_dataPath, new Dictionary<string, string> { ["Backup:Passphrase"] = Passphrase, ["Backup:Retain"] = "1" });
+
+        var run = await server.Services.GetRequiredService<MetadataBackups>().RunScheduledAsync(Ct);
+        Assert.True(run.Succeeded, run.Error);
+        Assert.Equal([run.File], Directory.GetFiles(folder).Select(Path.GetFileName));
+    }
+
+    [Fact]
     public async Task A_failed_scheduled_backup_is_logged_audited_and_degrades_health_until_one_succeeds()
     {
         var passphraseFile = Path.Combine(_dataPath, "passphrase.txt");
@@ -394,10 +550,11 @@ public sealed class BackupTests : IDisposable
     }
 
     /// <summary>A server on <paramref name="dataPath"/> whose backups use the fewest key derivation iterations allowed (fast tests).</summary>
-    internal static TellTailFactory BackupServer(string dataPath, IReadOnlyDictionary<string, string>? settings = null, bool requireApiKey = false)
+    internal static TellTailFactory BackupServer(
+        string dataPath, IReadOnlyDictionary<string, string>? settings = null, bool requireApiKey = false, Action<IServiceCollection>? services = null)
     {
         var all = new Dictionary<string, string>(settings ?? new Dictionary<string, string>()) { ["Alerts:Enabled"] = "false" };
-        var server = TellTailFactory.WithDataPath(dataPath, all, requireApiKey);
+        var server = TellTailFactory.WithDataPath(dataPath, all, requireApiKey, services);
         server.Services.GetRequiredService<MetadataBackups>().Iterations = BackupCipher.MinIterations;
         return server;
     }
@@ -476,6 +633,31 @@ public sealed class BackupTests : IDisposable
             }
 
             await Task.Delay(100, Ct);
+        }
+    }
+
+    /// <summary>Keeps what is recorded; throws (as a lost database connection would) for entries of <see cref="FailOn"/>.</summary>
+    private sealed class SwitchableAuditLog : IAuditLog
+    {
+        public AuditOutcome? FailOn { get; set; }
+
+        public System.Collections.Concurrent.ConcurrentQueue<(string Action, AuditOutcome Outcome, string? Details)> Recorded { get; } = new();
+
+        public Task RecordAsync(
+            string action,
+            AuditTarget? target = null,
+            string? details = null,
+            AuditOutcome outcome = AuditOutcome.Success,
+            AuditActor? actor = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (FailOn == outcome)
+            {
+                throw new InvalidOperationException($"Audit store unavailable ({action}).");
+            }
+
+            Recorded.Enqueue((action, outcome, details));
+            return Task.CompletedTask;
         }
     }
 

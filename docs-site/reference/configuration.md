@@ -213,7 +213,7 @@ Scheduled, encrypted [metadata backups](/operations/backup). Read at startup.
 | `Backup:Directory` | `backups` | Folder for scheduled backups, relative to `Storage:DataPath` (or absolute) |
 | `Backup:Interval` | `1.00:00:00` | Time between backups, from `00:01:00` to `30.00:00:00`; the first is due an interval after the newest in the folder |
 | `Backup:Retain` | `7` | Backups kept, newest first; older ones are deleted after each backup |
-| `Backup:MaxAge` | `00:00:00` | Also delete backups older than this (never the newest); `00:00:00` keeps them by count only |
+| `Backup:MaxAge` | `00:00:00` | Also delete backups older than this (never the one just written); `00:00:00` keeps them by count only |
 | `Backup:Passphrase` | — | Passphrase backups are encrypted with, at least 12 characters. Never logged |
 | `Backup:PassphraseFile` | — | A file whose first line is the passphrase (relative to the content root), read before each backup; used instead of `Passphrase` |
 

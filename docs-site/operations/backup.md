@@ -40,7 +40,9 @@ telltail admin backup create --out telltail.ttbackup
 or the API: `POST /api/admin/backup` with `{ "passphrase": "…" }` returns the file. The passphrase needs at least 12
 characters. Keep it: **without it a backup can't be restored**, and there is no way to recover it.
 
-The backup is a consistent snapshot: all tables are read in one transaction.
+The backup is a consistent snapshot: all tables are read in one transaction (on SQLite, changes saved meanwhile wait
+until it is read). A backup larger than a restore takes (see below) is refused when it is made (`409`, `too_large`), so
+you don't find out when restoring it.
 
 ## Restore
 
@@ -51,7 +53,8 @@ Under **Settings › Backup** (**Restore a backup**), with the command-line clie
 telltail admin backup restore telltail.ttbackup
 ```
 
-A restore **replaces all the metadata** with the backup's, in one transaction: if anything fails, nothing changes. Ids are
+A restore **replaces all the metadata** with the backup's, in one transaction with its audit entry: if anything fails,
+nothing changes. One restore runs at a time; the file can be at most 256 MiB, and its contents 256 MiB uncompressed. Ids are
 kept, so dashboards, alert rules and links to them keep working; in PostgreSQL, id sequences move past both the restored
 ids and the ones used before, so no id is handed out twice. Afterwards:
 
@@ -60,9 +63,13 @@ ids and the ones used before, so no id is handed out twice. Afterwards:
   or a server's own first admin when restoring into a new server) stops: sign in again with the backup's credentials. API
   keys are the backup's too.
 - This node reloads its ingest filters, redaction rules, HTTP checks, plugin instances and forwarding outputs at once;
-  other nodes pick the changes up on their next refresh (within seconds). An alert evaluation or check run already in
-  progress finishes against what it read.
-- The restore is audit-logged with the number of rows and when the backup was taken (never the passphrase).
+  other nodes pick the changes up on their next refresh (within seconds).
+- Alert evaluations and HTTP check runs on the node that restores are paused: the restore waits for one that is saving
+  its result, and an evaluation or run that read its rule or check before the restore finished doesn't save its result
+  (its notifications may already have gone out). On other nodes, an evaluation in progress may still save what it read
+  before the restore; the next evaluation reads the restored rule.
+- The restore is audit-logged with the number of rows and when the backup was taken (never the passphrase); a refused
+  or failed restore is audit-logged as a failure.
 
 A restore is refused, changing nothing, when:
 
@@ -71,15 +78,20 @@ A restore is refused, changing nothing, when:
 | The passphrase is wrong, or the file was changed or damaged (the encryption can't tell these apart) | `400` |
 | The file isn't a TellTail backup | `400` |
 | The backup has no enabled Admin (no one could manage the server) | `400` |
-| Its rows don't fit the metadata store (such as a value too long for PostgreSQL) | `400` |
+| Its rows don't fit the metadata store (such as a value too long for PostgreSQL, or two rows with one key) | `400` |
 | It is from a newer TellTail (a newer metadata schema or file format) | `409` |
+| It is from a TellTail too old to restore (see [Versions](#versions)) | `409` |
+| Another restore is running, or the database couldn't take its locks | `409` (try again) |
 
 ### Versions
 
 A backup records the metadata schema it was taken with (the last metadata migration). A server restores backups of its
-own schema and of **older** ones: tables and columns added since are left at their defaults (and settings tables get the
-values a new install starts with). It refuses backups from a **newer** schema: upgrade the server first, then restore.
-Backups taken on SQLite restore into PostgreSQL and the other way round.
+own schema and of **older** ones back to the last migration that moved or rewrote existing data (currently
+`AlertChannelDelivery`): tables and columns added since are left at their defaults (and settings tables get the values
+a new install starts with). A backup with a table or column this server doesn't have is refused, so nothing is dropped
+silently. It refuses backups from a **newer** schema (upgrade the server first, then restore) and from before that
+migration (restore it into the TellTail version it was taken with, upgrade that server, then back up again). Backups
+taken on SQLite restore into PostgreSQL and the other way round.
 
 ## Scheduled backups
 
@@ -96,9 +108,12 @@ export Backup__Retain=14
 ```
 
 Each file, named `telltail-metadata-<UTC time>.ttbackup`, is written to a temporary file and renamed when complete, so a
-crash never leaves a partial backup under that name. Files are readable by the server's user only (Linux). After each
-backup, the newest `Backup:Retain` (default 7) are kept and older ones deleted; with `Backup:MaxAge` set, backups older
-than that are deleted too (the newest is always kept). Other files in the folder are left alone.
+crash never leaves a partial backup under that name. Files are readable by the server's user only on Linux; on Windows
+they inherit the folder's permissions (by default the data folder's), so keep that folder readable by the server's
+account and administrators only. After each backup, the newest `Backup:Retain` (default 7) are kept and older ones
+deleted; with `Backup:MaxAge` set, backups older than that are deleted too (the one just written is always kept). Every
+file in the folder named like a scheduled backup counts, so don't keep downloaded backups there under their original
+names; other files are left alone.
 
 Failures (an unreadable passphrase file, a full disk, the database down) are logged as errors, audit-logged
 (`backup.create`, failure, as the system), shown under **Settings › Backup** with the error, and turn the `backup`

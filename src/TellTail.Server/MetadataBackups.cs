@@ -6,6 +6,7 @@ using TellTail.Core.Cluster;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Migration;
+using TellTail.Shipping;
 
 namespace TellTail.Server;
 
@@ -32,13 +33,13 @@ public sealed class BackupOptions
     /// <summary>Scheduled backups kept (newest first); older ones are deleted after each backup.</summary>
     public int Retain { get; set; } = 7;
 
-    /// <summary>Also delete scheduled backups older than this (the newest is always kept); zero keeps them by count only.</summary>
+    /// <summary>Also delete scheduled backups older than this (the one just written is always kept); zero keeps them by count only.</summary>
     public TimeSpan MaxAge { get; set; }
 
     /// <summary>The passphrase scheduled backups are encrypted with (at least 12 characters). Never logged.</summary>
     public string? Passphrase { get; set; }
 
-    /// <summary>A file holding the passphrase instead (relative to the content root), read before each backup.</summary>
+    /// <summary>A file whose first line is the passphrase instead (relative to the content root), read before each backup.</summary>
     public string? PassphraseFile { get; set; }
 }
 
@@ -50,15 +51,17 @@ public sealed record BackupFile(string Name, long Size, DateTimeOffset CreatedAt
 
 /// <summary>
 /// Backs up and restores the metadata store (<see cref="MetadataBackup"/>) for the API, and writes scheduled backups
-/// with retention (<see cref="BackupScheduler"/>). A restore replaces the metadata in one transaction under the
-/// <see cref="UserAuthentication.UserGate"/>, then makes this node's caches read it again (other nodes pick it up on their
-/// next refresh).
+/// with retention (<see cref="BackupScheduler"/>). One restore runs at a time: it replaces the metadata (and records
+/// itself in the audit log) in one transaction under the <see cref="UserAuthentication.UserGate"/>, with this node's alert
+/// evaluations and HTTP check runs paused (<see cref="MetadataRestoreGate"/>), then makes this node's caches read it
+/// again (other nodes pick it up on their next refresh).
 /// </summary>
 public sealed partial class MetadataBackups(
     IServiceScopeFactory scopes,
     IServiceProvider services,
     IOptions<BackupOptions> options,
     UserAuthentication.UserGate gate,
+    MetadataRestoreGate restores,
     IHostEnvironment environment,
     TimeProvider time,
     ILogger<MetadataBackups> logger)
@@ -67,7 +70,7 @@ public sealed partial class MetadataBackups(
     public const int MinPassphraseLength = 12;
 
     /// <summary>Largest archive a restore takes.</summary>
-    public const long MaxArchiveBytes = 256L * 1024 * 1024;
+    public const long MaxArchiveBytes = MetadataBackup.MaxArchiveBytes;
 
     private const string FilePrefix = "telltail-metadata-";
     private const string StampFormat = "yyyyMMdd-HHmmss-fff";
@@ -75,6 +78,7 @@ public sealed partial class MetadataBackups(
     private static readonly string Version = BuildInfo.FromAssembly(typeof(MetadataBackups).Assembly).Version;
 
     private readonly SemaphoreSlim _scheduled = new(1, 1);
+    private readonly SemaphoreSlim _restoring = new(1, 1);
     private volatile BackupRun? _lastRun;
     private volatile BackupRun? _lastSuccess;
 
@@ -106,26 +110,50 @@ public sealed partial class MetadataBackups(
     }
 
     /// <summary>
-    /// Replaces the metadata with the backup's (see <see cref="MetadataBackup.Open"/> for what is refused, as a
-    /// <see cref="BackupException"/>), then reloads this node's caches.
+    /// Replaces the metadata with the backup read from <paramref name="archive"/> (see <see cref="MetadataBackup.Open(MetadataDbContext, Stream, string)"/>
+    /// for what is refused, as a <see cref="BackupException"/>; <see cref="BackupError.Busy"/> while another restore runs)
+    /// and records it in the audit log (<c>backup.restore</c>, the request's user) in the same transaction, then reloads
+    /// this node's caches.
     /// </summary>
-    public async Task<BackupSummary> RestoreAsync(byte[] archive, string passphrase, CancellationToken cancellationToken)
+    public async Task<BackupSummary> RestoreAsync(Stream archive, string passphrase, CancellationToken cancellationToken)
     {
-        BackupContents contents;
-        await using (var scope = scopes.CreateAsyncScope())
+        // Taken before decrypting: two restores would hold two decrypted copies (and derive two keys) at once.
+        if (!_restoring.Wait(0, CancellationToken.None))
         {
-            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-
-            // Key derivation is deliberately slow: off the request thread.
-            contents = await Task.Run(() => MetadataBackup.Open(db, archive, passphrase), cancellationToken);
-            await using var held = await gate.EnterAsync(db, cancellationToken);
-            await MetadataBackup.RestoreAsync(db, contents, cancellationToken);
-            await held.CommitAsync(cancellationToken);
+            throw new BackupException(BackupError.Busy, "A restore is already running.");
         }
 
-        LogRestored(contents.Summary.Rows, contents.Summary.Schema, contents.Summary.CreatedAt);
-        await ReloadAsync();
-        return contents.Summary;
+        try
+        {
+            BackupContents contents;
+            await using (var scope = scopes.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+
+                // Key derivation is deliberately slow: off the request thread.
+                contents = await Task.Run(() => MetadataBackup.Open(db, archive, passphrase), cancellationToken);
+                var summary = contents.Summary;
+                using (await restores.PauseAsync(cancellationToken))
+                {
+                    await using var held = await gate.EnterAsync(db, cancellationToken);
+                    await MetadataBackup.RestoreAsync(db, contents, cancellationToken);
+                    await scope.ServiceProvider.GetRequiredService<IAuditLog>().RecordAsync(
+                        AuditActions.BackupRestore,
+                        BackupEndpoints.Target,
+                        $"{Rows(summary.Rows)} in {summary.Tables.Count} tables from a backup taken {summary.CreatedAt.ToString("u", CultureInfo.InvariantCulture)} (schema {summary.Schema}, {summary.Provider})",
+                        cancellationToken: cancellationToken);
+                    await held.CommitAsync(cancellationToken);
+                }
+            }
+
+            LogRestored(contents.Summary.Rows, contents.Summary.Schema, contents.Summary.CreatedAt);
+            await ReloadAsync();
+            return contents.Summary;
+        }
+        finally
+        {
+            _restoring.Release();
+        }
     }
 
     /// <summary>The scheduled backups in <see cref="Directory"/>, newest first.</summary>
@@ -194,7 +222,7 @@ public sealed partial class MetadataBackups(
                 }
 
                 File.Move(temporary, path, overwrite: false);
-                var deleted = Prune(folder, summary.CreatedAt);
+                var deleted = Prune(folder, name, summary.CreatedAt);
                 run = new BackupRun(started, true, name, summary.Rows, null);
                 LogWritten(path, summary.Rows, deleted);
                 await AuditAsync(AuditOutcome.Success, $"Scheduled: {name}, {Rows(summary.Rows)} in {summary.Tables.Count} tables; schema {summary.Schema}", cancellationToken);
@@ -230,24 +258,30 @@ public sealed partial class MetadataBackups(
     {
         var settings = options.Value;
         var passphrase = settings.PassphraseFile is { Length: > 0 } file
-            ? (await File.ReadAllTextAsync(Path.GetFullPath(file, environment.ContentRootPath), cancellationToken)).TrimEnd('\r', '\n')
+            ? SecretFile.FirstLine(await File.ReadAllTextAsync(Path.GetFullPath(file, environment.ContentRootPath), cancellationToken))
             : settings.Passphrase;
         return CheckPassphrase(passphrase) is { } problem ? throw new InvalidOperationException($"Backup passphrase: {problem}") : passphrase!;
     }
 
-    /// <summary>Deletes scheduled backups past the count and age limits (never the newest); returns how many.</summary>
-    private int Prune(string folder, DateTimeOffset now)
+    /// <summary>
+    /// Deletes backups in the folder (files named like scheduled ones) past the count and age limits, newest first, never
+    /// <paramref name="written"/> (the one just written, which counts as kept); returns how many.
+    /// </summary>
+    private int Prune(string folder, string written, DateTimeOffset now)
     {
         var settings = options.Value;
+        var kept = 1;
         var deleted = 0;
-        var files = Files();
-        for (var i = 1; i < files.Count; i++)
+        foreach (var file in Files().Where(f => f.Name != written))
         {
-            if (i >= settings.Retain || (settings.MaxAge > TimeSpan.Zero && now - files[i].CreatedAt > settings.MaxAge))
+            if (kept < settings.Retain && (settings.MaxAge <= TimeSpan.Zero || now - file.CreatedAt <= settings.MaxAge))
             {
-                File.Delete(Path.Combine(folder, files[i].Name));
-                deleted++;
+                kept++;
+                continue;
             }
+
+            File.Delete(Path.Combine(folder, file.Name));
+            deleted++;
         }
 
         return deleted;

@@ -6,8 +6,10 @@ using System.Text;
 using System.Text.Json;
 using cli::TellTail.Cli;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data.Users;
 using TellTail.Migration;
+using TellTail.Server;
 using static TellTail.Server.AccessTokenEndpoints;
 
 namespace TellTail.IntegrationTests;
@@ -87,6 +89,28 @@ public sealed class BackupCliTests : IDisposable
         _environment["TELLTAIL_TOKEN"] = await AccessTokenAsync(viewer);
         Assert.Equal(ExitCodes.Auth, (await RunAsync(server, ["admin", "backup", "create", "--out", Path.Combine(_folder, "viewer.ttbackup")])).Code);
         Assert.False(File.Exists(Path.Combine(_folder, "viewer.ttbackup")));
+    }
+
+    [Fact]
+    public async Task A_scheduled_backup_restores_with_the_same_passphrase_file_when_it_has_more_lines()
+    {
+        // Only the first line is the passphrase, for the server and the command-line client alike.
+        var passphraseFile = Path.Combine(_folder, "passphrase.txt");
+        await File.WriteAllTextAsync(passphraseFile, BackupTests.Passphrase + "\r\nrotated on 2026-12-01 by ops\n", Ct);
+        await using var server = BackupTests.BackupServer(_dataPath, new Dictionary<string, string>
+        {
+            ["Backup:PassphraseFile"] = passphraseFile,
+        });
+        var admin = server.CreateAuthenticatedClient();
+        _environment["TELLTAIL_TOKEN"] = await AccessTokenAsync(admin);
+        var run = await server.Services.GetRequiredService<MetadataBackups>().RunScheduledAsync(Ct);
+        Assert.True(run.Succeeded, run.Error);
+        (await admin.PostAsJsonAsync("/api/signals", new { title = "After the backup", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+
+        var backup = Path.Combine(_dataPath, "backups", run.File!);
+        var restored = await RunAsync(server, ["admin", "backup", "restore", backup, "--yes", "--passphrase-file", passphraseFile]);
+        Assert.Equal(0, restored.Code);
+        Assert.Empty((await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct))!);
     }
 
     private static async Task<string> AccessTokenAsync(HttpClient client)

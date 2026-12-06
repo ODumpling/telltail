@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TellTail.Shipping;
 
 namespace TellTail.Cli;
 
@@ -43,6 +44,12 @@ public static class AdminCommands
         };
         return command.WithAction(async (parse, cancellationToken) =>
         {
+            // Before the server spends time on a backup that couldn't be written (the server names the file otherwise).
+            if (parse.GetValue(output) is { } chosen && File.Exists(Path.GetFullPath(chosen)) && !parse.GetValue(force))
+            {
+                throw CliException.Usage($"{Path.GetFullPath(chosen)} exists; choose another --out, or pass --force to replace it.");
+            }
+
             var passphrase = await PassphraseAsync(host, parse.GetValue(passphraseFile), confirm: true, cancellationToken);
             var context = CliContext.Resolve(host, global, parse);
             using var api = context.Api();
@@ -186,7 +193,7 @@ public static class AdminCommands
         if (file is not null)
         {
             var text = await CliApp.ReadInputAsync(host, file, cancellationToken);
-            passphrase = text.Split('\n')[0].TrimEnd('\r');
+            passphrase = SecretFile.FirstLine(text);
         }
         else if (host.GetEnvironmentVariable(PassphraseVariable) is { Length: > 0 } fromEnvironment)
         {
