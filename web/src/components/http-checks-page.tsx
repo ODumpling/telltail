@@ -306,7 +306,8 @@ function CheckForm({ check, onDone }: { check: HttpCheck | null; onDone: () => v
   function submit(event: FormEvent) {
     event.preventDefault()
     const next = validate(form)
-    if (!allowed(form.method)) next.method = 'Choose a method this server allows.'
+    // A check saved before its method was disallowed can still be edited (it runs as blocked meanwhile).
+    if (!allowed(form.method) && form.method !== check?.method) next.method = 'Choose a method this server allows.'
     setErrors(next)
     if (Object.keys(next).length > 0) return
     const body = withBody(form.method) ? form.body : ''
@@ -442,7 +443,7 @@ function CheckForm({ check, onDone }: { check: HttpCheck | null; onDone: () => v
             aria-describedby={describedBy('method', !allowed(form.method))}
           >
             {httpCheckMethods.map((m) => (
-              <option key={m} value={m} disabled={!allowed(m) && m !== form.method}>
+              <option key={m} value={m} disabled={!allowed(m) && m !== form.method && m !== check?.method}>
                 {allowed(m) ? m : `${m} (not allowed)`}
               </option>
             ))}

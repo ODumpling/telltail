@@ -114,7 +114,7 @@ public sealed partial class HttpCheckRunner(
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
 
     private readonly OutboundAddressPolicy _policy = Policy(options.Value);
-    private readonly ConcurrentDictionary<int, (string Outcome, DateTimeOffset At)> _saved = new();
+    private readonly ConcurrentDictionary<int, (int Version, string Outcome, DateTimeOffset At)> _saved = new();
     private readonly ConcurrentDictionary<int, Regex> _patterns = new();
     private readonly IReadOnlySet<string> _allowedMethods =
         HttpCheckOptions.ParseMethods(options.Value.AllowedMethods) ?? HttpCheckOptions.ParseMethods(new HttpCheckOptions().AllowedMethods)!;
@@ -172,13 +172,15 @@ public sealed partial class HttpCheckRunner(
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
 
-        // The certificate is the last hop's, and only when that hop is HTTPS.
-        HttpCheckResult Finish(string outcome, int? status, string? error) => new(
+        int Elapsed() => (int)Math.Min(int.MaxValue, Math.Round(time.GetElapsedTime(started).TotalMilliseconds));
+
+        // The certificate is the last hop's, and only when that hop is HTTPS. The duration is up to now unless given.
+        HttpCheckResult Finish(string outcome, int? status, string? error, int? durationMs = null) => new(
             at,
             outcome == HttpCheckOutcome.Ok,
             outcome,
             status,
-            (int)Math.Min(int.MaxValue, Math.Round(time.GetElapsedTime(started).TotalMilliseconds)),
+            durationMs ?? Elapsed(),
             error is null ? null : Truncate(error, HttpCheck.MaxErrorLength),
             url.Scheme == Uri.UriSchemeHttps && tls.NotAfter is { } notAfter ? (int)Math.Floor((notAfter - time.GetUtcNow()).TotalDays) : null);
 
@@ -246,9 +248,10 @@ public sealed partial class HttpCheckRunner(
                 // body times out, and the duration includes reading it. The rest is never read (disposing the response
                 // closes the connection).
                 var (buffer, read) = method == "HEAD" ? ([], 0) : await ReadBodyAsync(response, deadline.Token);
+                var duration = Elapsed(); // Not the decoding and matching below.
                 if (!HttpStatusRanges.Parse(check.ExpectedStatus).Matches(status.Value))
                 {
-                    return Finish(HttpCheckOutcome.Status, status, $"Expected status {check.ExpectedStatus}, got {status}.");
+                    return Finish(HttpCheckOutcome.Status, status, $"Expected status {check.ExpectedStatus}, got {status}.", duration);
                 }
 
                 if (check.ExpectedBody is { } expected)
@@ -256,11 +259,11 @@ public sealed partial class HttpCheckRunner(
                     var text = EncodingOf(response.Content.Headers.ContentType).GetString(buffer, 0, read);
                     if (MatchBody(check, expected, text) is { } mismatch)
                     {
-                        return Finish(HttpCheckOutcome.Body, status, mismatch);
+                        return Finish(HttpCheckOutcome.Body, status, mismatch, duration);
                     }
                 }
 
-                return Finish(HttpCheckOutcome.Ok, status, null);
+                return Finish(HttpCheckOutcome.Ok, status, null, duration);
             }
         }
         catch (Exception ex) when ((ex is OperationCanceledException || (ex is IOException or HttpRequestException && deadline.IsCancellationRequested))
@@ -367,7 +370,10 @@ public sealed partial class HttpCheckRunner(
     private async Task SaveAsync(HttpCheck check, HttpCheckResult result, bool manual, CancellationToken cancellationToken)
     {
         var id = check.Id;
-        if (!manual && _saved.TryGetValue(id, out var saved) && saved.Outcome == result.Outcome && result.At - saved.At < SaveEvery)
+        // Throttled per version: after an edit on any node (a new version) the next result is saved, so a cleared latest
+        // result doesn't read "never run" for long.
+        if (!manual && _saved.TryGetValue(id, out var saved) && saved.Version == check.Version && saved.Outcome == result.Outcome
+            && result.At - saved.At < SaveEvery)
         {
             return;
         }
@@ -383,7 +389,12 @@ public sealed partial class HttpCheckRunner(
             cancellationToken);
         if (updated > 0)
         {
-            _saved[id] = (result.Outcome, result.At);
+            if (_saved.Count >= 4 * HttpCheckEndpoints.MaxChecks)
+            {
+                _saved.Clear();
+            }
+
+            _saved[id] = (check.Version, result.Outcome, result.At);
         }
     }
 
@@ -392,6 +403,20 @@ public sealed partial class HttpCheckRunner(
     {
         _saved.TryRemove(id, out _);
         _patterns.TryRemove(id, out _);
+    }
+
+    /// <summary>Forgets the save throttle and pattern of every check but <paramref name="ids"/> (the ones the scheduler runs).</summary>
+    public void Retain(IReadOnlySet<int> ids)
+    {
+        foreach (var id in _saved.Keys.Where(id => !ids.Contains(id)))
+        {
+            _saved.TryRemove(id, out _);
+        }
+
+        foreach (var id in _patterns.Keys.Where(id => !ids.Contains(id)))
+        {
+            _patterns.TryRemove(id, out _);
+        }
     }
 
     private static HttpRequestMessage CreateRequest(HttpCheck check, Uri url, string method, string? body, bool sameOrigin)
@@ -415,7 +440,8 @@ public sealed partial class HttpCheckRunner(
                 }
 
                 // Content headers (Content-Language, ...) describe the body: saving refuses them without one, and they
-                // go with it (not after a redirect that turned the request into a GET without a body).
+                // go with it (not after a redirect that turned the request into a GET without a body). Request headers
+                // take every other name: response-only ones (ETag, Server, ...) are sent as custom headers.
                 if (!request.Headers.TryAddWithoutValidation(header.Name, header.Value))
                 {
                     request.Content?.Headers.TryAddWithoutValidation(header.Name, header.Value);

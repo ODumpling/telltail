@@ -228,8 +228,10 @@ public static partial class HttpCheckEndpoints
         {
             errors["method"] = [$"Choose {string.Join(", ", Methods.SkipLast(1))} or {Methods[^1]}."];
         }
-        else if (!runner.AllowedMethods.Contains(method))
+        else if (!runner.AllowedMethods.Contains(method) && (check.Id == 0 || method != check.Method))
         {
+            // Enforced where the method is set: a check saved before an admin disallowed its method can still be
+            // disabled, renamed or deleted (it runs as blocked meanwhile).
             errors["method"] = [HttpCheckRunner.MethodNotAllowed(method)];
         }
 

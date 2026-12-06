@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -203,6 +204,49 @@ public sealed class HttpCheckTests : IAsyncLifetime
         Assert.Equal("Blocked: " + HttpCheckRunner.MethodNotAllowed("POST"), result.Error);
         Assert.DoesNotContain(_target.Requests, r => r.Path == "/echo");
         Assert.Equal("blocked", (await editor.GetFromJsonAsync<HttpCheckDto>($"/api/http-checks/{id}", Ct))!.LastRun!.Outcome);
+
+        // It can still be renamed and disabled, keeping its method; changing it to another disallowed method can't.
+        var edited = await editor.PutAsJsonAsync(
+            $"/api/http-checks/{id}", new { name = "older, off", url = _target.Url + "/echo", method = "POST", body = "{}", enabled = false, version = 1 }, Ct);
+        Assert.True(edited.IsSuccessStatusCode, await edited.Content.ReadAsStringAsync(Ct));
+        var dto = (await edited.Content.ReadFromJsonAsync<HttpCheckDto>(Ct))!;
+        Assert.Equal(("older, off", "POST", false), (dto.Name, dto.Method, dto.Enabled));
+        var changed = await editor.PutAsJsonAsync(
+            $"/api/http-checks/{id}", new { name = "older, off", url = _target.Url + "/echo", method = "PUT", body = "{}", enabled = false, version = 2 }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, changed.StatusCode);
+        Assert.Equal(
+            HttpCheckRunner.MethodNotAllowed("PUT"),
+            (await changed.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("method")[0].GetString());
+    }
+
+    [Fact]
+    public async Task An_edit_on_another_node_saves_the_next_scheduled_result()
+    {
+        await using var server = TellTailFactory.With(Manual);
+        var admin = server.CreateAuthenticatedClient();
+        var id = (await CreateAsync(admin, new { name = "edited", url = _target.Url + "/ok" })).Id;
+        var runner = server.Services.GetRequiredService<HttpCheckRunner>();
+
+        async Task<HttpCheck> ReadAsync()
+        {
+            using var scope = server.Services.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().HttpChecks.AsNoTracking().SingleAsync(c => c.Id == id, Ct);
+        }
+
+        await runner.RunAsync(await ReadAsync(), manual: false, Ct);
+        Assert.NotNull((await ReadAsync()).LastRunAt);
+
+        // Another node changes the URL (clearing the latest result) without this node's runner hearing of it.
+        using (var scope = server.Services.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().HttpChecks.Where(c => c.Id == id).ExecuteUpdateAsync(
+                u => u.SetProperty(c => c.Url, _target.Url + "/ok?v=2").SetProperty(c => c.Version, 2).SetProperty(c => c.LastRunAt, (DateTimeOffset?)null),
+                Ct);
+        }
+
+        // Same outcome within a minute, but a new version: saved.
+        await runner.RunAsync(await ReadAsync(), manual: false, Ct);
+        Assert.NotNull((await ReadAsync()).LastRunAt);
     }
 
     [Theory]
@@ -332,6 +376,11 @@ public sealed class HttpCheckTests : IAsyncLifetime
         result = await RunAsync(admin, followed.Id);
         Assert.Equal((true, 200), (result.Success, result.StatusCode));
         Assert.Equal("origin-only", _target.Requests.Last(r => r.Path == "/echo").Headers["X-Secret"]);
+
+        // A response header name is sent like any other (as a custom header), not dropped.
+        var etag = await CreateAsync(admin, new { name = "etag", url = _target.Url + "/echo", headers = new[] { new { name = "ETag", value = "\"v1\"" } } });
+        Assert.True((await RunAsync(admin, etag.Id)).Success);
+        Assert.Equal("\"v1\"", _target.Requests.Last(r => r.Path == "/echo").Headers["ETag"]);
 
         // Another origin (localhost, not 127.0.0.1) doesn't get the check's headers.
         var away = await CreateAsync(admin, new { name = "away", url = _target.Url + "/redirect-away", followRedirects = true, headers = secret });

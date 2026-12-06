@@ -181,7 +181,7 @@ describe('Checks', () => {
     })
   })
 
-  it('lists every method, marking those the server doesn’t allow, and won’t save one of them', async () => {
+  it('lists every method, marking those the server doesn’t allow, and keeps a saved one editable', async () => {
     const user = userEvent.setup()
     const fetchMock = stub({ allowedMethods: ['GET', 'HEAD', 'OPTIONS'], routes: { 'PUT /api/http-checks/7': () => Response.json(login) } })
 
@@ -190,20 +190,34 @@ describe('Checks', () => {
     const form = screen.getByRole('form', { name: 'Edit Login API' })
     const method = within(form).getByLabelText('Method')
 
-    // The saved POST stays selectable, but says why it can't be saved; other disallowed methods can't be picked.
+    // The saved POST stays selectable and says why it's blocked; other disallowed methods can't be picked.
     expect(await within(form).findByRole('option', { name: 'POST (not allowed)' })).not.toBeDisabled()
     expect(within(form).getByRole('option', { name: 'PUT (not allowed)' })).toBeDisabled()
     expect(within(form).getByRole('option', { name: 'GET' })).not.toBeDisabled()
     expect(method).toHaveAccessibleDescription(/POST isn’t allowed on this server; an admin can allow it with HttpChecks:AllowedMethods./)
-    await user.click(within(form).getByRole('button', { name: 'Save check' }))
-    expect(within(form).getByText('Choose a method this server allows.')).toBeInTheDocument()
-    expect(sent(fetchMock, 'PUT', '/api/http-checks/7')).toHaveLength(0)
 
+    // Switching away and back keeps it selectable.
     await user.selectOptions(method, 'GET')
     expect(within(form).queryByText(/isn’t allowed on this server/)).not.toBeInTheDocument()
+    expect(within(form).getByRole('option', { name: 'POST (not allowed)' })).not.toBeDisabled()
+    await user.selectOptions(method, 'POST')
+    expect(method).toHaveAccessibleDescription(/POST isn’t allowed on this server/)
+
+    // The check can still be disabled with its method unchanged.
+    await user.click(within(form).getByLabelText('Enabled'))
     await user.click(within(form).getByRole('button', { name: 'Save check' }))
     await waitFor(() => expect(sent(fetchMock, 'PUT', '/api/http-checks/7')).toHaveLength(1))
-    expect(sent(fetchMock, 'PUT', '/api/http-checks/7')[0]).toMatchObject({ method: 'GET', body: null })
+    expect(sent(fetchMock, 'PUT', '/api/http-checks/7')[0]).toMatchObject({ method: 'POST', body: '{"ping":true}', enabled: false })
+  })
+
+  it('won’t create a check with a method the server doesn’t allow', async () => {
+    const user = userEvent.setup()
+    stub({ checks: [], allowedMethods: ['GET', 'HEAD', 'OPTIONS'] })
+
+    renderApp('/checks')
+    await user.click(await screen.findByRole('button', { name: 'New check' }))
+    const form = screen.getByRole('form', { name: 'New check' })
+    expect(await within(form).findByRole('option', { name: 'POST (not allowed)' })).toBeDisabled()
   })
 
   it('runs a check now and shows the result', async () => {

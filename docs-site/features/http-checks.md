@@ -106,7 +106,7 @@ A URL whose host is an IP address is checked when you save it; a host name is ch
 A check is a request the server makes on an Editor's behalf, from inside your network. Editors choose:
 
 - the URL: any address the policy above allows, which by default includes your private networks;
-- the method: `GET`, `HEAD` or `OPTIONS` by default. `POST`, `PUT` and `PATCH` send a body the Editor writes, which can change things, so they are off until an Admin lists them in `HttpChecks:AllowedMethods` (for example `GET, HEAD, OPTIONS, POST`). Saving a check with a method that isn't listed is refused, and a saved check whose method is no longer listed doesn't run: its runs are `blocked` and say why;
+- the method: `GET`, `HEAD` or `OPTIONS` by default. `POST`, `PUT` and `PATCH` send a body the Editor writes, which can change things, so they are off until an Admin lists them in `HttpChecks:AllowedMethods` (for example `GET, HEAD, OPTIONS, POST`). Setting a check's method to one that isn't listed is refused, and a saved check whose method is no longer listed doesn't run: its runs are `blocked` and say why (it can still be edited with its method kept, such as disabled or renamed, or deleted);
 - headers (such as `Authorization`) and, where the method allows one, a body of up to 16 KiB.
 
 They learn the status, the timing and whether the body contains the text they expect, never the body itself. Tighten the address settings or the methods, or limit who is an Editor, if that is more than you want.

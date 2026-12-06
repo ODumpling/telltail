@@ -157,6 +157,8 @@ public sealed partial class HttpCheckScheduler(
             schedule.Remove(id);
         }
 
+        runner.Retain(ids);
+
         foreach (var check in checks)
         {
             if (schedule.TryGetValue(check.Id, out var entry) && entry.Check.Version == check.Version)
