@@ -52,14 +52,14 @@ A manifest that isn't valid is listed with its error under **Settings › Plugin
 
 Each message is one JSON object on one line, UTF-8, ending with `\n` (a `\r` before it is ignored). Both sides send **requests** (with an `id`; the other side answers with a response carrying the same `id`), and **notifications** (no `id`, no answer). Requests can overlap: answer each when it is done, in any order. Write only protocol messages to standard output; standard error is for anything else and goes to the server's log.
 
-Lines from the plugin may be at most `Plugins:MaxLineBytes` (1 MiB by default); a longer one is skipped, and so is a line that isn't a JSON object. Lines from the server are as long as the events they carry (a forwarding batch is at most `Forwarding:MaxBatchBytes`).
+Lines from the plugin may be at most `Plugins:MaxLineBytes` (1 MiB by default); a longer one is skipped, and so is a line that isn't a JSON object or a message that can't be handled (such as a response whose members have the wrong types). Lines from the server are as long as the events they carry (a forwarding batch is at most `Forwarding:MaxBatchBytes`). Keep reading standard input while you work: a request the server can't finish writing within `Plugins:RequestTimeout` fails, and the server kills and restarts the plugin (a pipe holds only a few KiB).
 
 ### Lifecycle
 
 1. The server starts the process in the plugin's folder with the environment variables `TELLTAIL_PLUGIN_INSTANCE` (the instance's id) and `TELLTAIL_PLUGIN_PROTOCOL` (`1`), and without its own configuration variables.
 2. It sends `initialize`. The plugin must answer within `Plugins:StartTimeout`; an error answer, no answer or exiting fails the start.
 3. The server sends `events` and `notify` requests; an input sends `events` to the server.
-4. To stop the plugin (the instance was changed, disabled or deleted, leadership moved, or the server is stopping), the server sends `shutdown`, waits up to `Plugins:StopTimeout` for the process to exit, then kills its process tree. Closing its standard input means the same. The plugin closing its standard output, or exiting, counts as a crash: it is restarted with back-off.
+4. To stop the plugin (the instance was changed, disabled or deleted, leadership moved, or the server is stopping), the server sends `shutdown`, waits up to `Plugins:StopTimeout` for the process to exit, then kills it and the processes it started. Closing its standard input means the same. The plugin closing its standard output (it is killed if it doesn't exit within a second), exiting, or not reading its standard input counts as a crash: it is restarted with back-off. Processes it started are killed when it exits (see [Security](/features/plugins#security)).
 
 ### `initialize` (server → plugin)
 
@@ -87,7 +87,7 @@ A batch of forwarded events, as CLEF objects (`@t`, `@mt`, `@m`, `@l`, `@x`, `@i
 {"jsonrpc":"2.0","id":12,"method":"events","params":{"events":[{"@t":"2026-12-06T10:15:00.123Z","@mt":"Order {OrderId} paid","@l":"Information","OrderId":42,"Service":"shop"}]}}
 ```
 
-Answer once the batch is delivered (any `result`). Answering with an error, not answering within `Plugins:RequestTimeout` or exiting fails the batch, and forwarding sends it again later (with back-off), so events can arrive more than once. Batches for one instance can overlap when several forwarding outputs use it.
+Answer once the batch is delivered (any `result`). Answering with an error, not answering within `Plugins:RequestTimeout` or exiting fails the batch, and forwarding sends it again later (with back-off), so events can arrive more than once. An error with `data.retry` `false` means the batch can never be delivered: forwarding drops it (counted as `rejected`) and goes on with the next, so use it only for that, never for an outage. Batches for one instance can overlap when several forwarding outputs use it.
 
 ### `notify` (server → notifier)
 
@@ -118,7 +118,9 @@ The server answers once they are queued for storage, and waits while its ingest 
 {"jsonrpc":"2.0","id":1,"result":{"accepted":1,"rejected":0,"errors":[]}}
 ```
 
-`rejected` counts objects that aren't valid CLEF events, listed in `errors` as `{ index, error }` (the first 100). The events are read like [CLEF ingest](/ingest/http), get the resource attributes `telltail.plugin` and `telltail.plugin.instance`, and go through the global ingest filters and default redaction rules; `accepted` counts those read, before filters drop any. An error answer means nothing was stored.
+`rejected` counts objects that aren't valid CLEF events, listed in `errors` as `{ index, error }` (the first 100). The events are read like [CLEF ingest](/ingest/http), get the resource attributes `telltail.plugin` and `telltail.plugin.instance`, and go through the global ingest filters and default redaction rules; `accepted` counts those read, before filters drop any. An error answer means the events may not have been stored (one sent while the plugin is being stopped may still be): sending them again can store them twice.
+
+At most 4 `events` requests of one instance are stored at once; while 4 are, the server stops reading the plugin's output until one is answered, so a plugin that sends without waiting for answers blocks on writing.
 
 `events` can also be sent as a notification (no `id`, no answer, no back-pressure); if more than 4 are being stored at once, the rest are dropped and logged.
 
@@ -157,7 +159,7 @@ An error answer:
 | `-32603` | Internal error |
 | `-32000` | The operation failed |
 
-`data.retry` (default `true`) says whether trying again may succeed. The message is shown as the instance's last error (or the forwarding output's or channel's), so make it useful and keep secrets out of it.
+Any `error` other than `null` fails the request: an object's `code`, `message` and `data.retry` are used when they have the right types, and a string is taken as the message. `data.retry` (default `true`) says whether trying again may succeed. For outputs, `false` drops the batch (see above). The message is shown as the instance's last error (or the forwarding output's or channel's), so make it useful and keep secrets out of it.
 
 ## Example in Python
 

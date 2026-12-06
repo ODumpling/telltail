@@ -137,11 +137,22 @@ public sealed partial class PluginSupervisor : BackgroundService
     /// <summary>Discovers plugins and reads the instances again now: new and changed ones (re)start, deleted ones stop.</summary>
     public async Task ReloadAsync(CancellationToken cancellationToken)
     {
+        if (_stopped)
+        {
+            return;
+        }
+
         await _reload.WaitAsync(cancellationToken);
         try
         {
+            if (_stopped)
+            {
+                // Stopped while waiting: the processes are stopped and stay so.
+                return;
+            }
+
             var scan = _catalog.Scan();
-            if (!_options.Enabled || _stopped)
+            if (!_options.Enabled)
             {
                 return;
             }
@@ -179,7 +190,8 @@ public sealed partial class PluginSupervisor : BackgroundService
 
     /// <summary>
     /// Sends a forwarding batch to an output instance (CLEF objects in an <c>events</c> request); fails (to be retried)
-    /// when the instance isn't running here, errs or doesn't answer in time.
+    /// when the instance isn't running here, errs or doesn't answer in time; <see cref="SendOutcome.Rejected"/> (dropped by
+    /// forwarding) when the plugin errs with <c>retry: false</c>.
     /// </summary>
     public async Task<SendResult> SendEventsAsync(int instanceId, IReadOnlyList<LogEvent> events, CancellationToken cancellationToken)
     {
@@ -189,7 +201,7 @@ public sealed partial class PluginSupervisor : BackgroundService
         }
 
         var clef = ForwardingEncoding.ToClef(events);
-        var (failure, _) = await RequestAsync(
+        var (failure, retry) = await RequestAsync(
             process,
             PluginProtocol.Events,
             writer =>
@@ -205,7 +217,9 @@ public sealed partial class PluginSupervisor : BackgroundService
                 writer.WriteEndObject();
             },
             cancellationToken);
-        return failure is null ? new SendResult(SendOutcome.Sent) : new SendResult(SendOutcome.Failed, failure);
+        return failure is null
+            ? new SendResult(SendOutcome.Sent)
+            : new SendResult(retry ? SendOutcome.Failed : SendOutcome.Rejected, failure);
     }
 
     /// <summary>Sends a <c>notify</c> request to a notifier instance: the error (null when delivered) and whether to retry.</summary>
@@ -224,7 +238,15 @@ public sealed partial class PluginSupervisor : BackgroundService
         if (!_options.Enabled)
         {
             // Still discovered, for the Settings page.
-            _catalog.Scan();
+            try
+            {
+                _catalog.Scan();
+            }
+            catch (Exception ex)
+            {
+                LogReloadFailed(_logger, ex);
+            }
+
             return;
         }
 
@@ -325,8 +347,29 @@ public sealed partial class PluginSupervisor : BackgroundService
         try
         {
             await base.StopAsync(cancellationToken);
-            await _reload.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            await Task.WhenAll(_runners.Values.Select(r => r.StopAsync()));
+            var entered = false;
+            try
+            {
+                // A reload under way finishes first, so it can't start processes after these are stopped.
+                await _reload.WaitAsync(cancellationToken);
+                entered = true;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+
+            try
+            {
+                await Task.WhenAll(_runners.Values.Select(r => r.StopAsync()));
+            }
+            finally
+            {
+                if (entered)
+                {
+                    // A reload that waited sees _stopped and returns.
+                    _reload.Release();
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -381,7 +424,10 @@ public sealed partial class PluginSupervisor : BackgroundService
         }
         catch (TimeoutException)
         {
-            return ($"The plugin didn't answer within {_options.RequestTimeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s.", true);
+            var seconds = _options.RequestTimeout.TotalSeconds.ToString(CultureInfo.InvariantCulture);
+            return (process.Broken
+                ? $"The plugin didn't take the request within {seconds} s (it isn't reading its input); it is restarted."
+                : $"The plugin didn't answer within {seconds} s.", true);
         }
         catch (PluginConnectionClosedException)
         {
@@ -436,6 +482,9 @@ public sealed partial class PluginSupervisor : BackgroundService
     [LoggerMessage(LogLevel.Warning, "Plugin instance {Instance} can't run: {Error}")]
     private static partial void LogCantRun(ILogger logger, string instance, string error);
 
+    [LoggerMessage(LogLevel.Error, "Plugin instance {Instance}: running it failed unexpectedly; handled as a crash")]
+    private static partial void LogRunFailed(ILogger logger, Exception exception, string instance);
+
     [LoggerMessage(LogLevel.Information, "Plugin instance {Instance}: stopped")]
     private static partial void LogStopped(ILogger logger, string instance);
 
@@ -473,6 +522,16 @@ public sealed partial class PluginSupervisor : BackgroundService
         }
 
         private sealed record ErrorState(string Message, DateTimeOffset At);
+
+        /// <summary>What the loop keeps between turns.</summary>
+        private sealed class RunState
+        {
+            /// <summary>Crashes in a row (for the back-off).</summary>
+            public int Consecutive;
+
+            /// <summary>The problem last logged, so it is logged once.</summary>
+            public string? ReportedProblem;
+        }
 
         private PluginLog Log { get; set; }
 
@@ -563,115 +622,153 @@ public sealed partial class PluginSupervisor : BackgroundService
 
         private void SetError(string message) => _lastError = new ErrorState(message, _owner._time.GetUtcNow());
 
+        /// <summary>The loop; never faults: anything unexpected is logged, recorded as the last error and handled like a crash.</summary>
         private async Task RunAsync(CancellationToken stop)
         {
-            var consecutive = 0;
-            string? reportedProblem = null;
+            var run = new RunState();
             while (!stop.IsCancellationRequested)
             {
                 var changed = Volatile.Read(ref _changed).Token;
                 var spec = _spec;
-                if (spec.Problem is not null || spec.Plugin is null)
-                {
-                    _state = "failed";
-                    if (reportedProblem != spec.Problem)
-                    {
-                        reportedProblem = spec.Problem;
-                        SetError(spec.Problem ?? "Can't run.");
-                        LogCantRun(_owner._logger, spec.Instance.Name, spec.Problem ?? "");
-                    }
-
-                    await WaitAsync(Timeout.InfiniteTimeSpan, changed, stop);
-                    continue;
-                }
-
-                reportedProblem = null;
-                if (!spec.Instance.Enabled || spec.Capabilities.Count == 0)
-                {
-                    _state = spec.Instance.Enabled ? "standby" : "stopped";
-                    await WaitAsync(Timeout.InfiniteTimeSpan, changed, stop);
-                    continue;
-                }
-
-                if (_failedKey is not null)
-                {
-                    if (_failedKey == spec.Key)
-                    {
-                        _state = "failed";
-                        await WaitAsync(Timeout.InfiniteTimeSpan, changed, stop);
-                        continue;
-                    }
-
-                    // Changed or restarted: a fresh start.
-                    _failedKey = null;
-                    _crashes.Clear();
-                    consecutive = 0;
-                }
-
-                _state = "starting";
-                PluginProcess process;
                 try
                 {
-                    process = await PluginProcess.StartAsync(Start(spec), stop);
+                    await RunOnceAsync(spec, run, changed, stop);
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested)
                 {
                     break;
                 }
-                catch (PluginStartException ex)
+                catch (Exception ex)
                 {
-                    consecutive = await CrashedAsync(spec, ex.Message, ++consecutive, changed, stop);
-                    continue;
-                }
-
-                _reportedVersion = process.ReportedVersion;
-                _startedAt = _owner._time.GetUtcNow();
-                _process = process;
-                _state = "running";
-                LogStarted(_owner._logger, spec.Instance.Name, spec.Plugin.Manifest.Id, process.ReportedVersion ?? spec.Plugin.Manifest.Version, string.Join(", ", process.Capabilities));
-
-                using (var linked = CancellationTokenSource.CreateLinkedTokenSource(changed, stop))
-                {
+                    LogRunFailed(_owner._logger, ex, spec.Instance.Name);
                     try
                     {
-                        await process.Exited.WaitAsync(linked.Token);
+                        if (Interlocked.Exchange(ref _process, null) is { } broken)
+                        {
+                            await broken.KillAsync();
+                            await broken.DisposeAsync();
+                        }
+
+                        run.Consecutive = await CrashedAsync(spec, $"Failed: {ex.Message}", ++run.Consecutive, changed, stop);
                     }
-                    catch (OperationCanceledException)
+                    catch (Exception again)
                     {
+                        // Can't even record it: wait for a change rather than spin.
+                        LogRunFailed(_owner._logger, again, spec.Instance.Name);
+                        _state = "failed";
+                        await WaitAsync(Timeout.InfiniteTimeSpan, changed, stop);
                     }
                 }
-
-                _process = null;
-                if (!process.Exited.IsCompleted)
-                {
-                    // Changed, or the server is stopping.
-                    _state = "stopping";
-                    await process.StopAsync();
-                    await process.DisposeAsync();
-                    LogStopped(_owner._logger, spec.Instance.Name);
-                    consecutive = 0;
-                    continue;
-                }
-
-                var ran = _owner._time.GetUtcNow() - _startedAt.Value;
-                var exit = $"Exited{process.ExitText()}";
-                await process.DisposeAsync();
-                if (ran >= StableAfter)
-                {
-                    consecutive = 0;
-                }
-
-                consecutive = await CrashedAsync(spec, exit, ++consecutive, changed, stop);
             }
 
-            if (_process is { } left)
+            try
             {
-                _process = null;
-                await left.StopAsync();
-                await left.DisposeAsync();
+                if (Interlocked.Exchange(ref _process, null) is { } left)
+                {
+                    await left.StopAsync();
+                    await left.DisposeAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                LogRunFailed(_owner._logger, ex, _spec.Instance.Name);
             }
 
             _state = "stopped";
+        }
+
+        /// <summary>One turn of the loop: waits while the instance can't or needn't run, else starts the process and watches it.</summary>
+        private async Task RunOnceAsync(RunSpec spec, RunState run, CancellationToken changed, CancellationToken stop)
+        {
+            if (spec.Problem is not null || spec.Plugin is null)
+            {
+                _state = "failed";
+                if (run.ReportedProblem != spec.Problem)
+                {
+                    run.ReportedProblem = spec.Problem;
+                    SetError(spec.Problem ?? "Can't run.");
+                    LogCantRun(_owner._logger, spec.Instance.Name, spec.Problem ?? "");
+                }
+
+                await WaitAsync(Timeout.InfiniteTimeSpan, changed, stop);
+                return;
+            }
+
+            run.ReportedProblem = null;
+            if (!spec.Instance.Enabled || spec.Capabilities.Count == 0)
+            {
+                _state = spec.Instance.Enabled ? "standby" : "stopped";
+                await WaitAsync(Timeout.InfiniteTimeSpan, changed, stop);
+                return;
+            }
+
+            if (_failedKey is not null)
+            {
+                if (_failedKey == spec.Key)
+                {
+                    _state = "failed";
+                    await WaitAsync(Timeout.InfiniteTimeSpan, changed, stop);
+                    return;
+                }
+
+                // Changed or restarted: a fresh start.
+                _failedKey = null;
+                _crashes.Clear();
+                run.Consecutive = 0;
+            }
+
+            _state = "starting";
+            PluginProcess process;
+            try
+            {
+                process = await PluginProcess.StartAsync(Start(spec), stop);
+            }
+            catch (PluginStartException ex)
+            {
+                run.Consecutive = await CrashedAsync(spec, ex.Message, ++run.Consecutive, changed, stop);
+                return;
+            }
+
+            _reportedVersion = process.ReportedVersion;
+            _startedAt = _owner._time.GetUtcNow();
+            _process = process;
+            _state = "running";
+            LogStarted(_owner._logger, spec.Instance.Name, spec.Plugin.Manifest.Id, process.ReportedVersion ?? spec.Plugin.Manifest.Version, string.Join(", ", process.Capabilities));
+
+            using (var linked = CancellationTokenSource.CreateLinkedTokenSource(changed, stop))
+            {
+                try
+                {
+                    await process.Exited.WaitAsync(linked.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            _process = null;
+            if (!process.Exited.IsCompleted)
+            {
+                // Changed, or the server is stopping.
+                _state = "stopping";
+                await process.StopAsync();
+                await process.DisposeAsync();
+                LogStopped(_owner._logger, spec.Instance.Name);
+                run.Consecutive = 0;
+                return;
+            }
+
+            var ran = _owner._time.GetUtcNow() - _startedAt.Value;
+
+            // Read before disposing: the process can't be asked afterwards.
+            var exit = process.ExitDescription;
+            await process.DisposeAsync();
+            if (ran >= StableAfter)
+            {
+                run.Consecutive = 0;
+            }
+
+            run.Consecutive = await CrashedAsync(spec, exit, ++run.Consecutive, changed, stop);
         }
 
         /// <summary>Records a crash, then waits to restart (or marks the instance failed); returns the crashes in a row.</summary>
@@ -702,8 +799,9 @@ public sealed partial class PluginSupervisor : BackgroundService
             _state = "backoff";
             LogCrashed(_owner._logger, spec.Instance.Name, error, delay);
             await WaitAsync(delay, changed, stop);
-            if (!stop.IsCancellationRequested)
+            if (!stop.IsCancellationRequested && !changed.IsCancellationRequested)
             {
+                // A restart after the crash (one cut short by a change starts the changed instance instead).
                 Interlocked.Increment(ref _restarts);
             }
 
@@ -743,7 +841,8 @@ public sealed partial class PluginSupervisor : BackgroundService
 /// Stores the events inputs send (<c>events</c> messages of CLEF objects): read like CLEF ingest, tagged with the resource
 /// attributes <see cref="PluginResource"/> and <see cref="InstanceResource"/>, then through the global ingest filters and
 /// default redaction rules (as for HTTP ingest without an API key) into the ingest queue, waiting while it is full. The
-/// reply comes once they are stored: <c>{ accepted, rejected, errors: [{ index, error }] }</c>.
+/// reply comes once they are stored: <c>{ accepted, rejected, errors: [{ index, error }] }</c>. An error reply means they
+/// may not have been stored (sending them again can duplicate them).
 /// </summary>
 public sealed class PluginInputSink(
     IngestFilters filters,
@@ -787,8 +886,9 @@ public sealed class PluginInputSink(
                 var resource = new Dictionary<string, string>(e.Resource) { [PluginResource] = pluginId, [InstanceResource] = instanceName };
                 events.Add(e with { Resource = resource });
             }
-            catch (Exception ex) when (ex is Ingest.InvalidEventException or JsonException or InvalidOperationException or FormatException)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                // Only this object is rejected, whatever is wrong with it.
                 rejected++;
                 if (errors.Count < MaxReportedErrors)
                 {
@@ -810,7 +910,16 @@ public sealed class PluginInputSink(
                 var result = queue.TryEnqueue(stored, out var committed);
                 if (result == EnqueueResult.Accepted)
                 {
-                    await committed.WaitAsync(cancellationToken);
+                    try
+                    {
+                        await committed.WaitAsync(cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Queued: they are most likely stored, so "not stored" would be wrong; resending may duplicate them.
+                        throw new PluginRpcException(PluginErrorCodes.Failed, "Queued, but the plugin stopped before they were confirmed stored; they may be stored.");
+                    }
+
                     break;
                 }
 
@@ -863,6 +972,12 @@ public static class PluginInstanceSettings
 {
     /// <summary>Longest string or secret value.</summary>
     public const int MaxValueLength = 4000;
+
+    /// <summary>
+    /// Saved with the settings: the names of those that were secrets when saved, so a value stays hidden if a plugin upgrade
+    /// declares the setting otherwise. Never a setting name (those start with a letter).
+    /// </summary>
+    internal const string SecretsKey = "$secrets";
 
     /// <summary>The saved settings (JSON object text), or <c>{}</c> if they can't be read.</summary>
     public static JsonObject Parse(string? json)
@@ -1015,6 +1130,12 @@ public static class PluginInstanceSettings
             }
         }
 
+        var secretNames = manifest.Settings.Where(f => f.Type == PluginSettingTypes.Secret && result[f.Name] is not null).Select(f => (JsonNode)f.Name).ToArray();
+        if (secretNames.Length > 0)
+        {
+            result[SecretsKey] = new JsonArray(secretNames);
+        }
+
         return errors.Count > 0 ? null : result;
     }
 
@@ -1038,38 +1159,52 @@ public static class PluginInstanceSettings
         return result;
     }
 
-    /// <summary>The saved settings without secrets (for the API), and the names of the secrets that are set.</summary>
+    /// <summary>
+    /// The saved settings the API may show, and the names of the secrets that are set: only values of settings the current
+    /// manifest declares and not as secrets. A value saved under a name the manifest no longer has (or no longer declares
+    /// that way, after an upgrade) may have been a secret, so it isn't shown; without the manifest none is.
+    /// </summary>
     public static (JsonObject Values, IReadOnlyList<string> SecretsSet) Shown(PluginManifest? manifest, string? saved)
     {
         var values = Parse(saved);
-        var secrets = manifest?.Settings.Where(f => f.Type == PluginSettingTypes.Secret).Select(f => f.Name).ToHashSet() ?? [];
+        var savedSecrets = SavedSecrets(values);
         var shown = new JsonObject();
         var set = new List<string>();
-        foreach (var (name, value) in values)
+        foreach (var field in manifest?.Settings ?? [])
         {
-            if (manifest is null || secrets.Contains(name))
+            if (values[field.Name] is not { } value)
             {
-                // Without the manifest, any value could be a secret: none is shown.
-                if (secrets.Contains(name))
-                {
-                    set.Add(name);
-                }
-
                 continue;
             }
 
-            shown[name] = value?.DeepClone();
+            if (field.Type == PluginSettingTypes.Secret)
+            {
+                set.Add(field.Name);
+            }
+            else if (!savedSecrets.Contains(field.Name))
+            {
+                // Saved as a secret, declared otherwise since (an upgrade): still not shown until saved again.
+                shown[field.Name] = value.DeepClone();
+            }
         }
 
         return (shown, set);
     }
+
+    /// <summary>The names <see cref="SecretsKey"/> lists: the settings that were secrets when saved.</summary>
+    private static HashSet<string> SavedSecrets(JsonObject values) =>
+        values[SecretsKey] is JsonArray names
+            ? [.. names.OfType<JsonValue>().Select(n => n.TryGetValue<string>(out var name) ? name : null).OfType<string>()]
+            : [];
 
     /// <summary>Names of the settings that differ (for the audit log: never values).</summary>
     public static IReadOnlyList<string> Changed(string? before, string? after)
     {
         var a = Parse(before);
         var b = Parse(after);
-        return [.. a.Select(p => p.Key).Union(b.Select(p => p.Key)).Where(k => !JsonNode.DeepEquals(a[k], b[k])).Order(StringComparer.Ordinal)];
+        return [.. a.Select(p => p.Key).Union(b.Select(p => p.Key))
+            .Where(k => k != SecretsKey && !JsonNode.DeepEquals(a[k], b[k]))
+            .Order(StringComparer.Ordinal)];
     }
 
     internal static string Serialize(JsonObject settings) => settings.ToJsonString();

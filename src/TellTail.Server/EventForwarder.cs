@@ -826,6 +826,12 @@ public sealed partial class EventForwarder : BackgroundService, ICommittedEvents
                     Drop("rejected", 1);
                     RecordError($"{result.Error}: an event larger than the receiver accepts was dropped.");
                     return (failures, limit);
+                case SendOutcome.Rejected:
+                    // Refused for good (a plugin's retry: false): retrying would block the queue behind it forever.
+                    Drop("damaged", Queue.Commit(batch, events.Count));
+                    Drop("rejected", events.Count);
+                    RecordError($"{result.Error}: refused for good, {events.Count} event{(events.Count == 1 ? " was" : "s were")} dropped.");
+                    return (0, limit);
                 default:
                     owner._metrics.Failed(settings.Name);
                     RecordError(result.Error);

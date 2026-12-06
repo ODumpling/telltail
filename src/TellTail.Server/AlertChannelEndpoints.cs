@@ -146,7 +146,7 @@ public static class AlertChannelEndpoints
         editor ? channel.Url : null,
         editor ? channel.Secret : null,
         editor ? channel.Recipients : null,
-        channel.PluginInstanceId,
+        editor ? channel.PluginInstanceId : null,
         [.. channel.Rules.Select(r => r.Id).Order()],
         channel.CreatedAt,
         channel.UpdatedAt);
@@ -155,7 +155,7 @@ public static class AlertChannelEndpoints
     /// <param name="Url">Webhook, Slack, Teams; null for Viewers.</param>
     /// <param name="Secret">Webhook signing secret; null for Viewers.</param>
     /// <param name="Recipients">Email, comma-separated; null for Viewers.</param>
-    /// <param name="PluginInstanceId">Plugin: the plugin instance that delivers.</param>
+    /// <param name="PluginInstanceId">Plugin: the plugin instance that delivers; null for Viewers.</param>
     /// <param name="RuleIds">Rules that notify this channel.</param>
     public sealed record ChannelDto(
         int Id,

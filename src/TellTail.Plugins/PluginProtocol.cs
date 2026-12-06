@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace TellTail.Plugins;
 
 /// <summary>
@@ -62,4 +64,29 @@ public enum PluginLogLevel
     Information,
     Warning,
     Error,
+}
+
+/// <summary>Reads of JSON from the other side (or a manifest) that never throw on a value of the wrong kind.</summary>
+internal static class JsonValues
+{
+    /// <summary>The member of an object; false when <paramref name="element"/> isn't an object or has no such member.</summary>
+    public static bool TryMember(this JsonElement element, string name, out JsonElement value)
+    {
+        value = default;
+        return element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out value);
+    }
+
+    /// <summary>A number that fits an <see cref="int"/>; false for any other kind of value.</summary>
+    public static bool TryInt32(this JsonElement element, out int value)
+    {
+        value = 0;
+        return element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out value);
+    }
+
+    /// <summary>A number that fits a <see cref="long"/>; false for any other kind of value.</summary>
+    public static bool TryInt64(this JsonElement element, out long value)
+    {
+        value = 0;
+        return element.ValueKind == JsonValueKind.Number && element.TryGetInt64(out value);
+    }
 }

@@ -36,18 +36,18 @@ The repository has a webhook plugin, `plugins/webhook`: it posts alert notificat
 dotnet publish plugins/webhook -c Release -o /data/plugins/webhook
 ```
 
-In the Docker image, copy the published folder into the `/data/plugins/webhook` volume path.
+In the Docker image, copy the published folder into the `/data/plugins/webhook` volume path. Its settings: `url`, an optional signing `secret`, and `timeoutSeconds` (10 by default, at most 25, so it answers before `Plugins:RequestTimeout`). A notification the URL refuses with a status other than 408, 429 or 5xx fails at once; forwarded events are always retried, as forwarding does for its HTTP outputs.
 
 ## Instances
 
-Admins add instances under **Settings › Plugins**: pick a plugin, name the instance and fill in its settings (the form comes from the plugin's manifest). Settings are checked against the manifest when saved. A **secret** setting (a password or token) is write-only: it is never shown again, and saving without a new value keeps it. An instance can be disabled, which stops its process everywhere.
+Admins add instances under **Settings › Plugins**: pick a plugin, name the instance and fill in its settings (the form comes from the plugin's manifest). Settings are checked against the manifest when saved. A **secret** setting (a password or token) is write-only: it is never shown again, and saving without a new value keeps it. An instance can be disabled, which stops its process everywhere. An instance whose plugin was removed (from the node that answers) can still be renamed, enabled or disabled; its settings are kept as they are and shown again once the plugin is back. After an upgrade, only the settings the plugin's manifest declares (and not as secrets) are shown: a value saved under a setting it no longer has, or that was a secret when saved, stays hidden.
 
 Saving an instance, enabling or disabling it, or pressing **Restart** restarts its process on every node with the new settings. An instance can't be deleted while a forwarding output or an alert channel uses it. There can be at most 50 instances.
 
 Then use it:
 
-- **Inputs** start as soon as the instance is enabled. Their events go through the same pipeline as events ingested without an API key: the global [ingest filters](/ingest/filters) and the default [redaction rules](/ingest/redaction) apply, then they are stored, shown in live tail and [forwarded](/operations/forwarding). Each event gets the resource attributes `telltail.plugin` (the plugin's id) and `telltail.plugin.instance` (the instance's name), so `@Resource.telltail.plugin.instance = 'Orders queue'` finds them. When the server can't keep up, the plugin waits.
-- **Outputs**: add a forwarding output of kind **Plugin** and choose the instance. The output keeps everything forwarding does (its filter, the queue on disk, retries with back-off); the plugin receives the batches instead of a URL. A batch the plugin fails, doesn't answer within `Plugins:RequestTimeout`, or can't receive because the instance isn't running is retried like a failed HTTP request.
+- **Inputs** start as soon as the instance is enabled. Their events go through the same pipeline as events ingested without an API key: the global [ingest filters](/ingest/filters) and the default [redaction rules](/ingest/redaction) apply, then they are stored, shown in live tail and [forwarded](/operations/forwarding). Each event gets the resource attributes `telltail.plugin` (the plugin's id) and `telltail.plugin.instance` (the instance's name), so `@Resource.telltail.plugin.instance = 'Orders queue'` finds them. When the server can't keep up, the plugin waits: an answer comes once the events are queued for storage, and at most 4 `events` requests of one instance are stored at once (beyond that the server stops reading the plugin's output until one is answered).
+- **Outputs**: add a forwarding output of kind **Plugin** and choose the instance. The output keeps everything forwarding does (its filter, the queue on disk, retries with back-off); the plugin receives the batches instead of a URL. A batch the plugin fails, doesn't answer within `Plugins:RequestTimeout`, or can't receive because the instance isn't running is retried like a failed HTTP request. A batch the plugin refuses with `retry` `false` is dropped instead (counted as `rejected`), so it can't hold up the queue.
 - **Notifiers**: add an alert channel of kind **Plugin** and choose the instance. Each notification is retried like a webhook's (`Alerts:Webhook:MaxAttempts`, `Alerts:Webhook:RetryDelay`) unless the plugin says retrying won't help. **Test** sends a test notification through it.
 
 Changing a plugin's files (an upgrade) restarts its instances when its manifest's `version`, `command`, `args` or capabilities change; otherwise press **Restart**.
@@ -68,7 +68,7 @@ Each instance shows the state of its process on the node that answered:
 
 With it: how often it was restarted, the last error and the version the plugin reported. A process that ran a minute or more counts as stable again, so occasional crashes don't add up to `failed`.
 
-A plugin's standard error, and the `log` messages it sends, go to the server's log prefixed with the instance's name (at most `Plugins:MaxLogLinesPerMinute` lines a minute per instance; the rest are counted). Lines it writes to standard output that aren't valid messages are skipped and logged.
+A plugin's standard error, and the `log` messages it sends, go to the server's log prefixed with the instance's name (at most `Plugins:MaxLogLinesPerMinute` lines a minute per instance; the rest are counted). Lines it writes to standard output that aren't valid messages are skipped and logged. A plugin that stops reading its standard input (a request to it isn't taken within `Plugins:RequestTimeout`) is killed and restarted, as is one that closes its standard output.
 
 ## Scaled mode
 
@@ -87,7 +87,7 @@ A plugin runs with the same operating system account and network access as the s
 - An input's events go through the global ingest filters and default redaction rules, never past them; an output receives only the events its forwarding output's filter keeps, after redaction.
 - Only Admins see or change plugins and instances, every change is in the [audit log](/operations/security#audit-log), and secret settings are never returned by the API. They are stored in the metadata database like forwarding API keys, so protect it.
 - The server's outbound address checks for webhooks (`Alerts:Webhook:*`) don't apply: a plugin makes its own connections, so the webhook plugin can reach any address the host can.
-- Lines the plugin writes are capped (`Plugins:MaxLineBytes`), malformed ones skipped, requests time out, and stopping a plugin (deleting or disabling the instance, or shutting the server down) kills its whole process tree if it doesn't exit within `Plugins:StopTimeout`.
+- Lines the plugin writes are capped (`Plugins:MaxLineBytes`), malformed ones skipped, requests time out (writing them included), and stopping a plugin (deleting or disabling the instance, or shutting the server down) kills it and the processes it started if it doesn't exit within `Plugins:StopTimeout`. Processes a plugin started are also killed when it exits by itself: on Windows every process it starts is in a job object of its own; on Linux the plugin starts in a session of its own (through `setsid`, which util-linux and BusyBox provide) and the processes of that session are killed. A child that leaves the session (calling `setsid` itself), and on other systems any child still running after the plugin exited, isn't found.
 
 The plugins folder must be writable only by the account that administers the server, since whoever can write it can run code as the server.
 

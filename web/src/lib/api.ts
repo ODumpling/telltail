@@ -1628,12 +1628,13 @@ export type PluginInstance = {
 
 /**
  * `settings`: name → value. A secret left out (or null) keeps its saved value and `''` removes it; any other setting left
- * out is unset (its default applies). `pluginId` can't change on update.
+ * out is unset (its default applies). `pluginId` can't change on update. Left out for an instance whose plugin isn't
+ * installed: its settings are kept.
  */
 export type PluginInstanceInput = {
   name: string
   pluginId: string
-  settings: Record<string, string | number | boolean | null>
+  settings?: Record<string, string | number | boolean | null>
   enabled: boolean
 }
 

@@ -74,6 +74,12 @@ public sealed partial record PluginManifest(
             error = $"Not valid JSON: {ex.Message}";
             return null;
         }
+        catch (InvalidOperationException ex)
+        {
+            // A value of an unexpected kind that the checks in Read missed: still only an invalid manifest.
+            error = $"Not a valid manifest: {ex.Message}";
+            return null;
+        }
     }
 
     private static PluginManifest? Read(JsonElement root, out string? error)
@@ -113,9 +119,9 @@ public sealed partial record PluginManifest(
             return null;
         }
 
-        if (!root.TryGetProperty("protocol", out var protocolElement) || !protocolElement.TryGetInt32(out var protocol))
+        if (!root.TryGetProperty("protocol", out var protocolElement) || !protocolElement.TryInt32(out var protocol))
         {
-            error = "protocol: required (1).";
+            error = $"protocol: required, the number {PluginProtocol.Version}.";
             return null;
         }
 

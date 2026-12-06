@@ -71,7 +71,7 @@ public sealed class ForwardingMetrics
 
     /// <param name="reason">
     /// <c>queue_full</c> (the queue's size limit, or the hand-off to it: then counted for every enabled output, before its
-    /// filter), <c>rejected</c> (413 for a single event),
+    /// filter), <c>rejected</c> (413 for a single event, or a batch a plugin output refused for good),
     /// <c>filter_error</c> (the output's filter is invalid or failed on the event), <c>error</c> (the queue couldn't be
     /// written or read) or <c>damaged</c> (a torn or corrupt record in the queue); the <c>reason</c> tag.
     /// </param>

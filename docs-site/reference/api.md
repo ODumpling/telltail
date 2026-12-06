@@ -206,7 +206,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `PUT` | `/api/alerts/{id}/muted` | Editor | `{ muted }` |
 | `DELETE` | `/api/alerts/{id}` | Editor | Delete |
 | `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |
-| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret and recipients only for Editors) |
+| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients and plugin instance only for Editors) |
 | `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients?, pluginInstanceId? }`; kinds `email`, `slack`, `teams`, `webhook`, `plugin` (a [plugin](/features/plugins) instance with the `notifier` capability) |
 | `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel |
 | `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
@@ -236,7 +236,7 @@ See [Plugins](/features/plugins). Plugins are installed as folders on each node,
 | `GET` | `/api/plugins/notifiers` | Editor | The instances an alert channel can use (their plugin has the `notifier` capability, or isn't installed on this node) → `[{ id, name, pluginName, enabled }]` |
 | `GET` | `/api/plugins/instances` | Admin | `{ enabled, leader, instances: [{ id, name, pluginId, pluginName, capabilities, enabled, settings, secretsSet, version, createdAt, updatedAt, usedBy: { outputs, channels }, status }] }`; `status`: `{ state, restarts, lastError, lastErrorAt, startedAt, capabilities, pluginVersion }` (null when this node doesn't run plugins). States: `starting`, `running`, `backoff`, `failed`, `stopped`, `standby` (an input on a node that isn't the leader), `stopping` |
 | `POST` | `/api/plugins/instances` | Admin | `{ name, pluginId, settings?, enabled? }` → `201`; settings are checked against the plugin's manifest; at most 50 instances (`409`) |
-| `PUT` | `/api/plugins/instances/{id}` | Admin | Same body (`pluginId` can't change). A secret left out or null keeps its value, `""` removes it; any other setting left out is unset. Every change restarts the instance on every node |
+| `PUT` | `/api/plugins/instances/{id}` | Admin | Same body (`pluginId` can't change). A secret left out or null keeps its value, `""` removes it; any other setting left out is unset. An instance whose plugin isn't installed (on this node) can still be renamed, enabled or disabled: leave `settings` out, they are kept. Every change restarts the instance on every node |
 | `DELETE` | `/api/plugins/instances/{id}` | Admin | Delete and stop it (`409` while forwarding outputs or alert channels use it) |
 | `POST` | `/api/plugins/instances/{id}/restart` | Admin | Restart on every node, also out of `failed` → `204` |
 

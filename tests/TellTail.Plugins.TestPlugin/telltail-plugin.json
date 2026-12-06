@@ -14,13 +14,14 @@
       "type": "select",
       "required": true,
       "default": "output",
-      "options": ["input", "output", "notifier", "crash-on-start", "crash-after", "garbage", "huge-line", "hang", "hang-start", "env"]
+      "options": ["input", "output", "notifier", "crash-on-start", "crash-after", "garbage", "huge-line", "hang", "hang-start", "env", "no-read", "close-stdout", "spawn-child", "reject"]
     },
     { "name": "count", "label": "Events to send", "type": "number", "default": 3 },
     { "name": "failTimes", "label": "Requests to fail first", "type": "number", "default": 0 },
     { "name": "delayMs", "label": "Delay (ms)", "type": "number", "default": 200 },
     { "name": "recordPath", "label": "Record to", "type": "string", "help": "File the plugin appends what it receives to." },
     { "name": "pidPath", "label": "PID file", "type": "string" },
+    { "name": "childPidPath", "label": "Child PID file", "type": "string" },
     { "name": "token", "label": "Token", "type": "secret" },
     { "name": "verbose", "label": "Verbose", "type": "boolean", "default": false }
   ]

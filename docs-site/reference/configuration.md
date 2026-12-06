@@ -212,8 +212,8 @@ See [HTTP checks](/features/http-checks).
 | `Plugins:Path` | — | The folder plugins are installed in, one sub-folder each (relative to the content root). Empty: `plugins` in `Storage:DataPath` |
 | `Plugins:RefreshInterval` | `00:00:10` | How often plugins are discovered again and instances read again (changes made on another node) |
 | `Plugins:StartTimeout` | `00:00:10` | How long a starting plugin may take to answer `initialize` |
-| `Plugins:RequestTimeout` | `00:00:30` | How long a plugin may take to answer an `events` or `notify` request; then the delivery fails and is retried |
-| `Plugins:StopTimeout` | `00:00:05` | How long a stopping plugin may take to exit after `shutdown` before its process tree is killed |
+| `Plugins:RequestTimeout` | `00:00:30` | How long a plugin may take to take and answer an `events` or `notify` request (writing it included); then the delivery fails and is retried. A plugin that hasn't read a request by then (or any answer the server writes to it) is killed and restarted |
+| `Plugins:StopTimeout` | `00:00:05` | How long a stopping plugin may take to exit after `shutdown` before it and the processes it started are killed |
 | `Plugins:RestartDelay` | `00:00:01` | Wait before restarting a plugin that exited or failed to start; doubles with each crash in a row |
 | `Plugins:MaxRestartDelay` | `00:05:00` | Longest wait before a restart (at least `RestartDelay`) |
 | `Plugins:MaxCrashes` | `5` | Crashes within `CrashWindow` after which an instance is `failed` and not restarted until it is changed or restarted |

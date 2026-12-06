@@ -16,6 +16,9 @@ public enum SendOutcome
 
     /// <summary>Anything else: retried with back-off.</summary>
     Failed,
+
+    /// <summary>The receiver refused the batch for good (only a plugin output answering <c>retry: false</c>): dropped, not retried.</summary>
+    Rejected,
 }
 
 /// <summary>

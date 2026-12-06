@@ -38,6 +38,8 @@ public sealed class PluginTests
         plugins.Write("escapes", Manifest("escapes", command: "../../outside"));
         plugins.Write("old-protocol", Manifest("old-protocol").Replace("\"protocol\": 1", "\"protocol\": 2", StringComparison.Ordinal));
         plugins.Write("zz-duplicate", Manifest(TestPlugin));
+        plugins.Write("protocol-text", Manifest("protocol-text").Replace("\"protocol\": 1", "\"protocol\": \"1\"", StringComparison.Ordinal));
+        plugins.Write("args-text", Manifest("args-text").Replace("[\"TellTail.Plugins.TestPlugin.dll\"]", "true", StringComparison.Ordinal));
         Directory.CreateDirectory(Path.Combine(plugins.Path, "not-a-plugin"));
         await using var factory = Factory(plugins);
         var admin = factory.CreateAuthenticatedClient();
@@ -51,7 +53,9 @@ public sealed class PluginTests
         Assert.Contains(plugin.Settings, s => s is { Name: "token", Type: "secret" });
 
         var errors = list.Errors.ToDictionary(e => e.Folder, e => e.Error);
-        Assert.Equal(["broken-json", "escapes", "old-protocol", "zz-duplicate"], errors.Keys.Order());
+        Assert.Equal(["args-text", "broken-json", "escapes", "old-protocol", "protocol-text", "zz-duplicate"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal("protocol: required, the number 1.", errors["protocol-text"]);
+        Assert.StartsWith("args:", errors["args-text"], StringComparison.Ordinal);
         Assert.StartsWith("Not valid JSON", errors["broken-json"], StringComparison.Ordinal);
         Assert.Contains("outside the plugin's folder", errors["escapes"], StringComparison.Ordinal);
         Assert.Contains("protocol 1, the plugin 2", errors["old-protocol"], StringComparison.Ordinal);
@@ -166,6 +170,9 @@ public sealed class PluginTests
         Assert.Equal(["Test event 1 from Feeder", "Test event 3 from Feeder"], events.Select(e => e.Message).Order());
         Assert.All(events, e => Assert.Equal(TestPlugin, e.Resource["telltail.plugin"]));
         Assert.Equal("Warning", events.Single(e => e.Attributes["N"].GetInt32() == 1).Level);
+
+        // The default redaction rules apply ("*secret*" masks Secretish).
+        Assert.All(events, e => Assert.DoesNotContain("hunter2", e.Attributes["Secretish"].GetString(), StringComparison.Ordinal));
     }
 
     [Fact]
@@ -241,6 +248,8 @@ public sealed class PluginTests
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
         var channel = await created.Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.Equal(("plugin", instance.Id), (channel.GetProperty("kind").GetString(), channel.GetProperty("pluginInstanceId").GetInt32()));
+        var asViewer = await factory.CreateAuthenticatedClient(Role.Viewer).GetFromJsonAsync<JsonElement>("/api/alerts/channels", Ct);
+        Assert.Equal(JsonValueKind.Null, asViewer.EnumerateArray().Single().GetProperty("pluginInstanceId").ValueKind);
 
         var test = await (await editor.PostAsync($"/api/alerts/channels/{channel.GetProperty("id").GetInt32()}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
         Assert.True(test.GetProperty("delivered").GetBoolean(), test.ToString());
@@ -256,14 +265,20 @@ public sealed class PluginTests
         using var plugins = PluginsFolder.Create("testplugin");
         await using var factory = Factory(plugins);
         var admin = factory.CreateAuthenticatedClient();
-        var crashing = await CreateAsync(admin, new { name = "Crashes later", pluginId = TestPlugin, settings = new { mode = "crash-after", delayMs = 50 } });
+        var crashing = await CreateAsync(admin, new { name = "Crashes later", pluginId = TestPlugin, settings = new { mode = "crash-after", delayMs = 1000 } });
         var dead = await CreateAsync(admin, new { name = "Crashes at once", pluginId = TestPlugin, settings = new { mode = "crash-on-start" } });
+        var mute = await CreateAsync(admin, new { name = "Closes its output", pluginId = TestPlugin, settings = new { mode = "close-stdout" } });
 
         var failed = await WaitForStateAsync(admin, crashing.Id, "failed");
         Assert.Equal("Exited with code 4", failed.Status!.LastError);
         Assert.Equal(2, failed.Status.Restarts);
         var neverStarted = await WaitForStateAsync(admin, dead.Id, "failed");
         Assert.Equal("Exited with code 3 while starting.", neverStarted.Status!.LastError);
+
+        // Its output ended before it exited, while starting: its exit is still reported, and it goes through back-off.
+        var closed = await WaitForStateAsync(admin, mute.Id, "failed");
+        Assert.Equal("Exited with code 5 while starting.", closed.Status!.LastError);
+        Assert.Equal(2, closed.Status.Restarts);
 
         // The server is fine, and a restart tries again.
         Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().GetAsync("/api/version", Ct)).StatusCode);
@@ -392,6 +407,124 @@ public sealed class PluginTests
         Assert.Equal("forwarded", JsonDocument.Parse(events.Body.Split('\n')[0]).RootElement.GetProperty("@m").GetString());
     }
 
+    [Fact]
+    public async Task A_manifest_of_the_wrong_shape_doesnt_stop_a_server_with_plugins_turned_off()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        plugins.Write("protocol-text", Manifest("protocol-text").Replace("\"protocol\": 1", "\"protocol\": true", StringComparison.Ordinal));
+        await using var factory = Factory(plugins, new() { ["Plugins:Enabled"] = "false" });
+        var admin = factory.CreateAuthenticatedClient();
+
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().GetAsync("/api/version", Ct)).StatusCode);
+        var list = (await admin.GetFromJsonAsync<PluginsDto>("/api/plugins", Ct))!;
+        Assert.False(list.Enabled);
+        Assert.Equal(TestPlugin, Assert.Single(list.Plugins).Id);
+        Assert.Equal("protocol-text", Assert.Single(list.Errors).Folder);
+        await CreateAsync(admin, new { name = "Off", pluginId = TestPlugin });
+        Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync("/api/plugins/instances", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_plugin_that_stops_reading_its_input_fails_the_request_in_time_and_is_restarted()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        var record = plugins.File("record.jsonl");
+        await using var factory = Factory(plugins);
+        var admin = factory.CreateAuthenticatedClient();
+        var instance = await CreateAsync(admin, new { name = "Deaf", pluginId = TestPlugin, settings = new { mode = "no-read", recordPath = record } });
+        await WaitForStateAsync(admin, instance.Id, "running");
+        (await admin.PostAsJsonAsync("/api/forwarding/outputs", new { name = "Deaf", kind = "plugin", pluginInstanceId = instance.Id }, Ct)).EnsureSuccessStatusCode();
+
+        // Far more than any pipe holds: the write to the plugin can't finish.
+        var padding = new string('x', 8 * 1024);
+        await IngestAsync(factory, [.. Enumerable.Range(0, 300).Select(n => (object)new { message = "big", level = "Error", N = n, Padding = padding })]);
+
+        var watch = Stopwatch.StartNew();
+        await WaitUntilAsync(async () => (await admin.GetFromJsonAsync<ForwardingEndpoints.ForwardingDto>("/api/forwarding/outputs", Ct))!
+            .Outputs.Single().Status!.LastError?.Contains("isn't reading its input", StringComparison.Ordinal) == true);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(30), $"Took {watch.Elapsed}.");
+
+        // Killed and started again.
+        await WaitUntilAsync(() => Records(record).Count(r => r["started"] is not null) >= 2);
+        var status = (await GetAsync(admin, instance.Id)).Status!;
+        Assert.True(status.Restarts >= 1);
+        Assert.StartsWith("Killed: it didn't read its input", status.LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Output_batches_the_plugin_refuses_for_good_are_dropped_not_retried()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        var record = plugins.File("record.jsonl");
+        await using var factory = Factory(plugins);
+        var admin = factory.CreateAuthenticatedClient();
+        var instance = await CreateAsync(admin, new { name = "Picky", pluginId = TestPlugin, settings = new { mode = "reject", failTimes = 1, recordPath = record } });
+        await WaitForStateAsync(admin, instance.Id, "running");
+        (await admin.PostAsJsonAsync("/api/forwarding/outputs", new { name = "Picky", kind = "plugin", pluginInstanceId = instance.Id }, Ct)).EnsureSuccessStatusCode();
+
+        await IngestAsync(factory, new { message = "refused", level = "Error" });
+        await WaitUntilAsync(async () => (await admin.GetFromJsonAsync<ForwardingEndpoints.ForwardingDto>("/api/forwarding/outputs", Ct))!
+            .Outputs.Single().Status!.Dropped == 1);
+        var status = (await admin.GetFromJsonAsync<ForwardingEndpoints.ForwardingDto>("/api/forwarding/outputs", Ct))!.Outputs.Single().Status!;
+        Assert.Contains("refused for good", status.LastError, StringComparison.Ordinal);
+
+        // The queue moved on.
+        await IngestAsync(factory, new { message = "taken", level = "Error" });
+        await WaitUntilAsync(() => Records(record).Any(r => r["events"] is not null));
+        var e = Assert.Single(Records(record).Single(r => r["events"] is not null)["events"]!.AsArray())!;
+        Assert.Equal("taken", e["@m"]?.GetValue<string>() ?? e["@mt"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Processes_a_plugin_started_are_killed_when_it_exits()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        var childPid = plugins.File("child.pid");
+        await using var factory = Factory(plugins);
+        var admin = factory.CreateAuthenticatedClient();
+        await CreateAsync(admin, new { name = "Parent", pluginId = TestPlugin, settings = new { mode = "spawn-child", childPidPath = childPid, delayMs = 2000 } });
+
+        await WaitUntilAsync(() => File.Exists(childPid) && File.ReadAllText(childPid).Trim().Length > 0);
+        var child = Pid(childPid);
+
+        // The plugin exits by itself (code 6); its child goes with it.
+        Assert.True(HasExited(child, TimeSpan.FromSeconds(30)), $"The child process {child} is still running.");
+    }
+
+    [Fact]
+    public async Task Instances_of_a_plugin_no_longer_installed_can_be_renamed_and_disabled_with_their_settings_kept()
+    {
+        using var plugins = PluginsFolder.Create("testplugin");
+        await using var factory = Factory(plugins);
+        var admin = factory.CreateAuthenticatedClient();
+        var created = await CreateAsync(admin, new { name = "Orphan", pluginId = TestPlugin, settings = new { mode = "output", token = "kept-secret" } });
+        await WaitForStateAsync(admin, created.Id, "running");
+
+        // Uninstalled (its manifest gone): the instance can't run.
+        var manifest = Path.Combine(plugins.Path, "testplugin", "telltail-plugin.json");
+        File.Move(manifest, manifest + ".removed");
+        try
+        {
+            Assert.Equal(
+                HttpStatusCode.BadRequest,
+                (await admin.PutAsJsonAsync($"/api/plugins/instances/{created.Id}", new { name = "Orphan", settings = new { mode = "input" } }, Ct)).StatusCode);
+            var renamed = await UpdateAsync(admin, created.Id, new { name = "Orphan (old)", enabled = false });
+            Assert.Equal(("Orphan (old)", false), (renamed.Name, renamed.Enabled));
+            Assert.Null(renamed.PluginName);
+            Assert.Empty(renamed.Settings);
+            Assert.Empty(renamed.SecretsSet);
+            await WaitForStateAsync(admin, created.Id, "failed");
+
+            await using var scope = factory.Services.CreateAsyncScope();
+            var saved = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().PluginInstances.AsNoTracking().SingleAsync(i => i.Id == created.Id, Ct);
+            Assert.Contains("kept-secret", saved.Settings, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Move(manifest + ".removed", manifest);
+        }
+    }
+
     private static string Manifest(string id, string command = "dotnet") =>
         $$"""{ "id": "{{id}}", "name": "{{id}}", "version": "1", "protocol": 1, "capabilities": ["output"], "command": "{{command}}", "args": ["TellTail.Plugins.TestPlugin.dll"] }""";
 
@@ -484,12 +617,12 @@ public sealed class PluginTests
 
     private static int Pid(string path) => int.Parse(File.ReadAllText(path).Trim(), System.Globalization.CultureInfo.InvariantCulture);
 
-    private static bool HasExited(int pid)
+    private static bool HasExited(int pid, TimeSpan? wait = null)
     {
         try
         {
             using var process = Process.GetProcessById(pid);
-            return process.HasExited || process.WaitForExit(TimeSpan.FromSeconds(10));
+            return process.HasExited || process.WaitForExit(wait ?? TimeSpan.FromSeconds(10));
         }
         catch (ArgumentException)
         {

@@ -17,10 +17,10 @@ public sealed class PluginOptions
     /// <summary>How long a starting plugin may take to answer <c>initialize</c>.</summary>
     public TimeSpan StartTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
-    /// <summary>How long a plugin may take to answer an <c>events</c> or <c>notify</c> request.</summary>
+    /// <summary>How long a plugin may take to take (read) and answer an <c>events</c> or <c>notify</c> request; one it hasn't read by then gets it killed and restarted.</summary>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>How long a stopping plugin may take to exit after <c>shutdown</c> before its process tree is killed.</summary>
+    /// <summary>How long a stopping plugin may take to exit after <c>shutdown</c> before it and the processes it started are killed.</summary>
     public TimeSpan StopTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>Wait before restarting a plugin that exited; it doubles with each crash in a row, up to <see cref="MaxRestartDelay"/>.</summary>

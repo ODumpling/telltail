@@ -395,7 +395,7 @@ function InstanceForm({
     event.preventDefault()
     const next: Record<string, string> = {}
     if (!name.trim()) next.name = 'Enter a name.'
-    if (!plugin) next.pluginId = 'Choose a plugin.'
+    if (!plugin && !instance) next.pluginId = 'Choose a plugin.'
     for (const setting of plugin?.settings ?? []) {
       const value = values[setting.name]
       const empty = typeof value === 'string' && value.trim() === ''
@@ -406,7 +406,12 @@ function InstanceForm({
         next[`settings.${setting.name}`] = 'Enter a number.'
     }
     setErrors(next)
-    if (Object.keys(next).length > 0 || !plugin) return
+    if (Object.keys(next).length > 0) return
+    // A plugin no longer installed: renamed, enabled or disabled with its settings kept (left out).
+    if (!plugin) {
+      if (instance) save.mutate({ name: name.trim(), pluginId: instance.pluginId, enabled })
+      return
+    }
     save.mutate({ name: name.trim(), pluginId: plugin.id, settings: settingsToSend(plugin, values, removeSecrets), enabled })
   }
 
@@ -553,7 +558,7 @@ function InstanceForm({
             'Plugin',
             <p id={controlId('pluginId')} className="text-sm">
               {plugin?.name ?? instance.pluginId}
-              {!plugin && <span className="text-destructive"> (not installed on this node: its settings can’t be edited)</span>}
+              {!plugin && <span className="text-destructive"> (not installed on this node: its settings are kept and can’t be edited)</span>}
             </p>,
           )
         : field(
@@ -612,7 +617,7 @@ function InstanceForm({
       )}
 
       <div className="flex gap-2">
-        <Button type="submit" disabled={save.isPending || (instance !== null && !plugin)}>
+        <Button type="submit" disabled={save.isPending}>
           {save.isPending ? 'Saving…' : instance ? 'Save instance' : 'Create instance'}
         </Button>
         <Button type="button" variant="ghost" onClick={onDone} disabled={save.isPending}>

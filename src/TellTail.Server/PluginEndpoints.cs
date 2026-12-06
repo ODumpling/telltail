@@ -234,6 +234,25 @@ public static class PluginEndpoints
         }
 
         var manifest = catalog.Scan().Find(instance.PluginId)?.Manifest;
+        if (manifest is null && instance.Id != 0)
+        {
+            // Removed (from this node) since: it can still be renamed, disabled or enabled, its settings kept as they are
+            // (they can't be checked without the manifest).
+            if (input.Settings is { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) })
+            {
+                errors["settings"] = [$"The plugin {instance.PluginId} isn't installed (on this node): its settings can't be changed. Leave them out to keep them."];
+            }
+
+            if (errors.Count > 0)
+            {
+                return (null, errors);
+            }
+
+            instance.Name = name;
+            instance.Enabled = input.Enabled ?? instance.Enabled;
+            return (null, null);
+        }
+
         if (manifest is null)
         {
             errors["pluginId"] = [instance.PluginId.Length == 0 ? "Choose a plugin." : $"The plugin {instance.PluginId} isn't installed (on this node)."];
@@ -396,7 +415,7 @@ public static class PluginEndpoints
     public sealed record UsageDto(IReadOnlyList<string> Outputs, IReadOnlyList<string> Channels);
 
     /// <param name="PluginId">The installed plugin's manifest id; can't change once created.</param>
-    /// <param name="Settings">Name → value. A secret left out or null keeps its value, an empty one removes it; any other setting left out is unset (its default applies).</param>
+    /// <param name="Settings">Name → value. A secret left out or null keeps its value, an empty one removes it; any other setting left out is unset (its default applies). Leave it out for an instance whose plugin isn't installed: its settings are kept.</param>
     /// <param name="Enabled">Null: enabled for a new instance, unchanged for an update.</param>
     public sealed record InstanceInput(string? Name, string? PluginId, JsonElement? Settings, bool? Enabled);
 }

@@ -191,6 +191,28 @@ describe('Settings > Plugins', () => {
     ])
   })
 
+  it('renames and disables an instance whose plugin isn’t installed, keeping its settings', async () => {
+    const user = userEvent.setup()
+    const orphan: PluginInstance = { ...pager, pluginId: 'gone', pluginName: null, settings: {}, secretsSet: [], usedBy: { outputs: [], channels: [] } }
+    const fetchMock = stub({
+      instances: [orphan],
+      routes: { 'PUT /api/plugins/instances/7': (body) => Response.json({ ...orphan, ...(body as object) }) },
+    })
+
+    renderApp('/settings/plugins')
+
+    await user.click(await screen.findByRole('button', { name: 'Edit Pager' }))
+    const form = screen.getByRole('form', { name: 'Edit Pager' })
+    expect(within(form).getByText(/its settings are kept and can’t be edited/)).toBeInTheDocument()
+    await user.clear(within(form).getByLabelText('Name'))
+    await user.type(within(form).getByLabelText('Name'), 'Pager (old)')
+    await user.click(within(form).getByRole('checkbox', { name: 'Enabled' }))
+    await user.click(within(form).getByRole('button', { name: 'Save instance' }))
+
+    await waitFor(() => expect(screen.queryByRole('form', { name: 'Edit Pager' })).not.toBeInTheDocument())
+    expect(sent(fetchMock, 'PUT', '/api/plugins/instances/7')).toEqual([{ name: 'Pager (old)', pluginId: 'gone', enabled: false }])
+  })
+
   it('restarts an instance, and won’t delete one in use', async () => {
     const user = userEvent.setup()
     vi.spyOn(window, 'confirm').mockReturnValue(true)

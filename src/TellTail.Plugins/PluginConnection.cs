@@ -14,15 +14,22 @@ public sealed class PluginRpcException(int code, string message, bool retry = tr
     public bool Retry { get; } = retry;
 }
 
-/// <summary>The other side closed its stream (or the connection was disposed) before replying.</summary>
+/// <summary>The other side closed its stream (or the connection was disposed or broken) before replying.</summary>
 public sealed class PluginConnectionClosedException() : Exception("The plugin connection closed.");
 
 /// <summary>
 /// Newline-delimited JSON-RPC 2.0 over a pair of streams, used by both sides of <see cref="PluginProtocol"/>: requests
 /// with a numeric <c>id</c> and their responses, and notifications. Lines longer than the limit, lines that aren't JSON
-/// objects and responses to unknown requests are reported to <see cref="OnProtocolError"/> and skipped; they never end
-/// the connection. Incoming requests run concurrently; notifications are handled in order, on the reading loop.
+/// objects, messages that can't be handled and responses to unknown requests are reported to
+/// <see cref="OnProtocolError"/> and skipped; they never end the connection. Incoming requests run concurrently (at most
+/// <see cref="MaxConcurrentRequests"/>: beyond it reading waits, so the other side's writes block); notifications are
+/// handled in order, on the reading loop.
 /// </summary>
+/// <remarks>
+/// A write that doesn't finish in time (a request's timeout, or <see cref="WriteTimeout"/>) leaves the stream with part of
+/// a message in it: the connection is then <see cref="IsBroken">broken</see> and <see cref="Closed"/>, and every later
+/// write fails. Only ending the other side (killing the process) gets a stuck pipe write going again.
+/// </remarks>
 public sealed class PluginConnection : IAsyncDisposable
 {
     /// <summary>Handles an incoming request; returns its result (null: <c>{}</c>) or throws (a <see cref="PluginRpcException"/> sets the code).</summary>
@@ -39,8 +46,10 @@ public sealed class PluginConnection : IAsyncDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly CancellationTokenSource _closed = new();
+    private SemaphoreSlim? _inbound;
     private long _nextId;
     private int _disposed;
+    private int _broken;
 
     /// <param name="input">Where messages from the other side are read.</param>
     /// <param name="output">Where messages to the other side are written.</param>
@@ -60,12 +69,29 @@ public sealed class PluginConnection : IAsyncDisposable
     /// <summary>A line that was skipped, and why (never its content).</summary>
     public Action<string>? OnProtocolError { get; init; }
 
-    /// <summary>Cancelled once reading has ended (the other side closed its stream) or the connection was disposed.</summary>
+    /// <summary>
+    /// Most incoming requests handled at once; while that many are, the next one waits and reading stops (back-pressure
+    /// through the stream). 0 (the default): no limit.
+    /// </summary>
+    public int MaxConcurrentRequests { get; init; }
+
+    /// <summary>Longest a write that isn't part of a request (an answer, a notification) may take before the connection is broken; infinite by default.</summary>
+    public TimeSpan WriteTimeout { get; init; } = Timeout.InfiniteTimeSpan;
+
+    /// <summary>Cancelled once reading has ended (the other side closed its stream), the connection broke or was disposed.</summary>
     public CancellationToken Closed => _closed.Token;
+
+    /// <summary>Whether a write didn't finish in time: the stream may hold part of a message, so nothing more can be sent.</summary>
+    public bool IsBroken => Volatile.Read(ref _broken) == 1;
 
     /// <summary>Reads and handles messages until the input ends or <paramref name="cancellationToken"/> fires.</summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
+        if (MaxConcurrentRequests > 0)
+        {
+            _inbound = new SemaphoreSlim(MaxConcurrentRequests, MaxConcurrentRequests);
+        }
+
         var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(64 * 1024, _maxLineBytes + 1));
         int start = 0, end = 0;
         var discarding = false;
@@ -76,13 +102,14 @@ public sealed class PluginConnection : IAsyncDisposable
                 var newline = Array.IndexOf(buffer, (byte)'\n', start, end - start);
                 if (newline >= 0)
                 {
-                    if (!discarding)
-                    {
-                        Handle(buffer.AsSpan(start, newline - start));
-                    }
-
+                    var request = discarding ? null : TryHandle(buffer.AsSpan(start, newline - start));
                     discarding = false;
                     start = newline + 1;
+                    if (request is { } r && !await DispatchAsync(r, cancellationToken))
+                    {
+                        return;
+                    }
+
                     continue;
                 }
 
@@ -115,9 +142,9 @@ public sealed class PluginConnection : IAsyncDisposable
                 var read = await _input.ReadAsync(buffer.AsMemory(end, Math.Min(buffer.Length, _maxLineBytes + 1) - end), cancellationToken);
                 if (read == 0)
                 {
-                    if (!discarding && end > start)
+                    if (!discarding && end > start && TryHandle(buffer.AsSpan(start, end - start)) is { } last)
                     {
-                        Handle(buffer.AsSpan(start, end - start));
+                        await DispatchAsync(last, cancellationToken);
                     }
 
                     return;
@@ -137,9 +164,12 @@ public sealed class PluginConnection : IAsyncDisposable
         }
     }
 
-    /// <summary>Sends a request and waits for its result.</summary>
+    /// <summary>
+    /// Sends a request and waits for its result. <paramref name="timeout"/> covers all of it: waiting to write, writing
+    /// (a write cut short breaks the connection) and the reply.
+    /// </summary>
     /// <exception cref="PluginRpcException">The other side replied with an error.</exception>
-    /// <exception cref="TimeoutException">No reply within <paramref name="timeout"/>.</exception>
+    /// <exception cref="TimeoutException">Not sent and answered within <paramref name="timeout"/>.</exception>
     /// <exception cref="PluginConnectionClosedException">The connection closed first.</exception>
     public Task<JsonElement> RequestAsync(string method, JsonNode? parameters, TimeSpan timeout, CancellationToken cancellationToken) =>
         RequestAsync(method, parameters is null ? null : writer => parameters.WriteTo(writer), timeout, cancellationToken);
@@ -152,6 +182,12 @@ public sealed class PluginConnection : IAsyncDisposable
         var id = Interlocked.Increment(ref _nextId);
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = reply;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (timeout != Timeout.InfiniteTimeSpan)
+        {
+            deadline.CancelAfter(timeout);
+        }
+
         try
         {
             if (_closed.IsCancellationRequested)
@@ -171,8 +207,14 @@ public sealed class PluginConnection : IAsyncDisposable
                         writeParameters(writer);
                     }
                 },
-                cancellationToken);
-            return await reply.Task.WaitAsync(timeout, cancellationToken);
+                deadline.Token);
+            return await reply.Task.WaitAsync(deadline.Token);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(IsBroken
+                ? $"The request wasn't taken within {timeout}: the other side isn't reading."
+                : $"No answer within {timeout}.");
         }
         finally
         {
@@ -180,9 +222,11 @@ public sealed class PluginConnection : IAsyncDisposable
         }
     }
 
-    /// <summary>Sends a notification (no reply).</summary>
-    public Task NotifyAsync(string method, JsonNode? parameters, CancellationToken cancellationToken) =>
-        WriteAsync(
+    /// <summary>Sends a notification (no reply); <see cref="WriteTimeout"/> applies.</summary>
+    public async Task NotifyAsync(string method, JsonNode? parameters, CancellationToken cancellationToken)
+    {
+        using var timeout = WriteDeadline(cancellationToken);
+        await WriteAsync(
             writer =>
             {
                 writer.WriteString("jsonrpc", "2.0");
@@ -193,7 +237,8 @@ public sealed class PluginConnection : IAsyncDisposable
                     parameters.WriteTo(writer);
                 }
             },
-            cancellationToken);
+            timeout.Token);
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -203,8 +248,23 @@ public sealed class PluginConnection : IAsyncDisposable
         }
 
         Close();
-        await _writeLock.WaitAsync();
-        _writeLock.Release();
+
+        // Lets a write in progress finish; a stuck one (the other side isn't reading) is left behind.
+        if (await _writeLock.WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private CancellationTokenSource WriteDeadline(CancellationToken cancellationToken)
+    {
+        var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (WriteTimeout != Timeout.InfiniteTimeSpan)
+        {
+            source.CancelAfter(WriteTimeout);
+        }
+
+        return source;
     }
 
     private void Close()
@@ -226,7 +286,10 @@ public sealed class PluginConnection : IAsyncDisposable
         }
     }
 
-    /// <summary>Writes one message (the members of its object) and a newline, then flushes; messages never interleave.</summary>
+    /// <summary>
+    /// Writes one message (the members of its object) and a newline, then flushes; messages never interleave. Cancelled
+    /// while waiting for its turn: nothing was written. Cancelled while writing: the connection breaks.
+    /// </summary>
     private async Task WriteAsync(Action<Utf8JsonWriter> writeMembers, CancellationToken cancellationToken)
     {
         var buffer = new ArrayBufferWriter<byte>();
@@ -241,13 +304,27 @@ public sealed class PluginConnection : IAsyncDisposable
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
-            if (_closed.IsCancellationRequested && Volatile.Read(ref _disposed) == 1)
+            if (IsBroken || (_closed.IsCancellationRequested && Volatile.Read(ref _disposed) == 1))
             {
                 throw new PluginConnectionClosedException();
             }
 
-            await _output.WriteAsync(buffer.WrittenMemory, cancellationToken);
-            await _output.FlushAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Not every stream gives up a write in progress when cancelled (a pipe on Windows doesn't): it is waited for
+            // with the token, and abandoned (the connection broken) when that fires first.
+            var write = WriteAndFlushAsync(buffer.WrittenMemory, cancellationToken);
+            try
+            {
+                await write.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                _ = write.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                Interlocked.Exchange(ref _broken, 1);
+                Close();
+                throw;
+            }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
@@ -260,7 +337,59 @@ public sealed class PluginConnection : IAsyncDisposable
         }
     }
 
-    private void Handle(ReadOnlySpan<byte> line)
+    private async Task WriteAndFlushAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken)
+    {
+        await _output.WriteAsync(bytes, cancellationToken);
+        await _output.FlushAsync(cancellationToken);
+    }
+
+    /// <summary>Starts answering a request once fewer than <see cref="MaxConcurrentRequests"/> are; false when the connection closed meanwhile.</summary>
+    private async Task<bool> DispatchAsync(InboundRequest request, CancellationToken cancellationToken)
+    {
+        var gate = _inbound;
+        if (gate is not null)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
+            try
+            {
+                await gate.WaitAsync(linked.Token);
+            }
+            catch (OperationCanceledException) when (_closed.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await AnswerAsync(request.Id, request.Method, request.Parameters);
+            }
+            finally
+            {
+                gate?.Release();
+            }
+        });
+        return true;
+    }
+
+    /// <summary><see cref="Handle"/>, but a message that can't be handled is reported and skipped.</summary>
+    private InboundRequest? TryHandle(ReadOnlySpan<byte> line)
+    {
+        try
+        {
+            return Handle(line);
+        }
+        catch (Exception ex)
+        {
+            OnProtocolError?.Invoke($"A message that couldn't be handled was skipped ({ex.GetType().Name}).");
+            return null;
+        }
+    }
+
+    /// <summary>Handles a response or notification; returns a request, to be answered.</summary>
+    private InboundRequest? Handle(ReadOnlySpan<byte> line)
     {
         if (line.Length > 0 && line[^1] == (byte)'\r')
         {
@@ -269,7 +398,7 @@ public sealed class PluginConnection : IAsyncDisposable
 
         if (line.Trim(" \t"u8).IsEmpty)
         {
-            return;
+            return null;
         }
 
         JsonDocument document;
@@ -280,7 +409,7 @@ public sealed class PluginConnection : IAsyncDisposable
         catch (JsonException)
         {
             OnProtocolError?.Invoke("A line that isn't JSON was skipped.");
-            return;
+            return null;
         }
 
         using (document)
@@ -289,7 +418,7 @@ public sealed class PluginConnection : IAsyncDisposable
             if (root.ValueKind != JsonValueKind.Object)
             {
                 OnProtocolError?.Invoke("A line that isn't a JSON object was skipped.");
-                return;
+                return null;
             }
 
             var hasId = root.TryGetProperty("id", out var id) && id.ValueKind is JsonValueKind.Number or JsonValueKind.String;
@@ -298,55 +427,72 @@ public sealed class PluginConnection : IAsyncDisposable
                 if (methodElement.ValueKind != JsonValueKind.String || methodElement.GetString() is not { Length: > 0 } method)
                 {
                     OnProtocolError?.Invoke("A message with an invalid method was skipped.");
-                    return;
+                    return null;
                 }
 
                 var parameters = root.TryGetProperty("params", out var p) && p.ValueKind == JsonValueKind.Object ? p.Clone() : EmptyObject;
                 if (hasId)
                 {
-                    var requestId = id.Clone();
-                    _ = Task.Run(() => AnswerAsync(requestId, method, parameters));
-                }
-                else
-                {
-                    try
-                    {
-                        OnNotification?.Invoke(method, parameters);
-                    }
-                    catch (Exception ex)
-                    {
-                        OnProtocolError?.Invoke($"Handling a {method} notification failed: {ex.Message}");
-                    }
+                    return new InboundRequest(id.Clone(), method, parameters);
                 }
 
-                return;
+                try
+                {
+                    OnNotification?.Invoke(method, parameters);
+                }
+                catch (Exception ex)
+                {
+                    OnProtocolError?.Invoke($"Handling a {method} notification failed: {ex.Message}");
+                }
+
+                return null;
             }
 
-            if (!hasId || id.ValueKind != JsonValueKind.Number || !id.TryGetInt64(out var responseId))
+            if (!hasId || !id.TryInt64(out var responseId))
             {
                 OnProtocolError?.Invoke("A message that is neither a request, a notification nor a response was skipped.");
-                return;
+                return null;
             }
 
             if (!_pending.TryRemove(responseId, out var reply))
             {
                 OnProtocolError?.Invoke("A response to an unknown (or timed out) request was skipped.");
-                return;
+                return null;
             }
 
-            if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+            try
             {
-                var code = error.TryGetProperty("code", out var c) && c.TryGetInt32(out var n) ? n : PluginErrorCodes.Failed;
-                var message = error.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()! : "Failed.";
-                var retry = !(error.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object
-                    && data.TryGetProperty("retry", out var r) && r.ValueKind == JsonValueKind.False);
-                reply.TrySetException(new PluginRpcException(code, message, retry));
+                Complete(reply, root);
             }
-            else
+            catch (Exception)
             {
-                reply.TrySetResult(root.TryGetProperty("result", out var result) ? result.Clone() : EmptyObject);
+                // Never left waiting: the request fails (and may be retried).
+                reply.TrySetException(new PluginRpcException(PluginErrorCodes.Failed, "The answer couldn't be read."));
+                throw;
             }
+
+            return null;
         }
+    }
+
+    /// <summary>
+    /// Completes a request with its response: any <c>error</c> other than null fails it (an object's <c>code</c>,
+    /// <c>message</c> and <c>data.retry</c> are read when they have the right type; a string is the message).
+    /// </summary>
+    private static void Complete(TaskCompletionSource<JsonElement> reply, JsonElement response)
+    {
+        if (response.TryGetProperty("error", out var error) && error.ValueKind is not JsonValueKind.Null)
+        {
+            var code = error.TryMember("code", out var c) && c.TryInt32(out var n) ? n : PluginErrorCodes.Failed;
+            var message = error.ValueKind == JsonValueKind.String
+                ? error.GetString()!
+                : error.TryMember("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()! : "Failed.";
+            var retry = !(error.TryMember("data", out var data) && data.TryMember("retry", out var r) && r.ValueKind == JsonValueKind.False);
+            reply.TrySetException(new PluginRpcException(code, message.Length == 0 ? "Failed." : message, retry));
+            return;
+        }
+
+        reply.TrySetResult(response.TryGetProperty("result", out var result) ? result.Clone() : EmptyObject);
     }
 
     private async Task AnswerAsync(JsonElement id, string method, JsonElement parameters)
@@ -375,6 +521,7 @@ public sealed class PluginConnection : IAsyncDisposable
 
         try
         {
+            using var timeout = WriteDeadline(CancellationToken.None);
             await WriteAsync(
                 writer =>
                 {
@@ -405,10 +552,14 @@ public sealed class PluginConnection : IAsyncDisposable
                         writer.WriteEndObject();
                     }
                 },
-                CancellationToken.None);
+                timeout.Token);
         }
-        catch (PluginConnectionClosedException)
+        catch (Exception ex) when (ex is PluginConnectionClosedException or OperationCanceledException)
         {
+            // Gone, or not reading (then broken): nobody to answer.
         }
     }
+
+    /// <summary>A request from the other side, to answer.</summary>
+    private readonly record struct InboundRequest(JsonElement Id, string Method, JsonElement Parameters);
 }

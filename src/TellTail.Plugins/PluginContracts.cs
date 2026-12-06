@@ -53,8 +53,8 @@ public sealed record PluginNotification(string Kind, string Delivery, long Times
         return new PluginNotification(
             p.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString()! : "",
             p.TryGetProperty("delivery", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString()! : "",
-            p.TryGetProperty("timestamp", out var t) && t.TryGetInt64(out var seconds) ? seconds : DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            p.TryGetProperty("channel", out var c) && c.TryGetProperty("id", out var id) && id.TryGetInt32(out var n) ? n : 0,
+            p.TryGetProperty("timestamp", out var t) && t.TryInt64(out var seconds) ? seconds : DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            p.TryGetProperty("channel", out var c) && c.TryMember("id", out var id) && id.TryInt32(out var n) ? n : 0,
             c.ValueKind == JsonValueKind.Object && c.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "",
             message);
     }

@@ -14,8 +14,8 @@ namespace TellTail.Plugins.Webhook;
 /// <c>X-TellTail-Delivery</c>, and with a secret <c>X-TellTail-Timestamp</c> and <c>X-TellTail-Signature</c>
 /// (<c>sha256=</c> + hex HMAC-SHA256 of <c>{timestamp}.{body}</c>). Events (output): newline-delimited CLEF, signed the
 /// same way, with <c>X-TellTail-Event: events</c>. No redirects are followed. Network errors, timeouts, 408, 429 and 5xx
-/// are retried by the server; other statuses fail for good (notifications) or are retried later (forwarding retries
-/// everything).
+/// are retried by the server; other statuses fail notifications for good, while forwarded events are always retried (as
+/// forwarding retries HTTP outputs: an output answering <c>retry: false</c> would have its batch dropped).
 /// </summary>
 /// <remarks>
 /// Unlike the built-in channel this plugin doesn't restrict which addresses it connects to: plugins run as trusted code on
@@ -27,6 +27,9 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
     public const string TimestampHeader = "X-TellTail-Timestamp";
     public const string EventHeader = "X-TellTail-Event";
     public const string DeliveryHeader = "X-TellTail-Delivery";
+
+    /// <summary>Longest timeout: below the server's default <c>Plugins:RequestTimeout</c> (30 s), so the plugin answers first.</summary>
+    public const int MaxTimeoutSeconds = 25;
 
     private readonly Uri _url;
     private readonly string? _secret;
@@ -42,7 +45,7 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
 
         _url = uri;
         _secret = settings.GetString("secret") is { Length: > 0 } secret ? secret : null;
-        var timeout = settings.GetNumber("timeoutSeconds") is { } seconds && seconds > 0 ? TimeSpan.FromSeconds(Math.Min(seconds, 300)) : TimeSpan.FromSeconds(10);
+        var timeout = settings.GetNumber("timeoutSeconds") is { } seconds && seconds > 0 ? TimeSpan.FromSeconds(Math.Min(seconds, MaxTimeoutSeconds)) : TimeSpan.FromSeconds(10);
         _http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, PooledConnectionLifetime = TimeSpan.FromMinutes(2) })
         {
             Timeout = timeout,
@@ -57,6 +60,7 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
             notification.Kind,
             notification.Delivery,
             notification.Timestamp,
+            alwaysRetry: false,
             cancellationToken);
 
     public Task SendAsync(IReadOnlyList<JsonElement> events, CancellationToken cancellationToken)
@@ -74,6 +78,7 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
             "events",
             Guid.CreateVersion7().ToString(),
             DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            alwaysRetry: true,
             cancellationToken);
     }
 
@@ -90,7 +95,8 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
     public void Dispose() => _http.Dispose();
 
     private async Task PostAsync(
-        byte[] body, MediaTypeHeaderValue contentType, string kind, string delivery, long timestamp, CancellationToken cancellationToken)
+        byte[] body, MediaTypeHeaderValue contentType, string kind, string delivery, long timestamp, bool alwaysRetry,
+        CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, _url) { Content = new ByteArrayContent(body) };
         request.Content.Headers.ContentType = contentType;
@@ -127,10 +133,10 @@ public sealed class WebhookPlugin : INotifierPlugin, IOutputPlugin, IDisposable
 
             if (status is >= 300 and < 400)
             {
-                throw new PluginRpcException(PluginErrorCodes.Failed, $"HTTP {status}: redirects are not followed; use the final URL.", retry: false);
+                throw new PluginRpcException(PluginErrorCodes.Failed, $"HTTP {status}: redirects are not followed; use the final URL.", retry: alwaysRetry);
             }
 
-            var retry = status >= 500 || response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout;
+            var retry = alwaysRetry || status >= 500 || response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout;
             throw new PluginRpcException(PluginErrorCodes.Failed, $"HTTP {status}", retry);
         }
     }

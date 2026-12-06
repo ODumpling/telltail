@@ -12,13 +12,13 @@ public sealed class PluginContext
     internal PluginContext(PluginConnection connection, JsonElement initialize)
     {
         _connection = connection;
-        InstanceId = initialize.TryGetProperty("instanceId", out var id) && id.TryGetInt32(out var n) ? n : 0;
+        InstanceId = initialize.TryGetProperty("instanceId", out var id) && id.TryInt32(out var n) ? n : 0;
         InstanceName = initialize.TryGetProperty("instanceName", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "";
         Capabilities = initialize.TryGetProperty("capabilities", out var caps) && caps.ValueKind == JsonValueKind.Array
             ? caps.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!).ToHashSet()
             : [];
         Settings = new PluginSettings(initialize.TryGetProperty("settings", out var settings) ? settings.Clone() : default);
-        MaxBatchEvents = initialize.TryGetProperty("maxBatchEvents", out var max) && max.TryGetInt32(out var m) && m > 0 ? m : 1000;
+        MaxBatchEvents = initialize.TryGetProperty("maxBatchEvents", out var max) && max.TryInt32(out var m) && m > 0 ? m : 1000;
     }
 
     public int InstanceId { get; }
@@ -59,8 +59,8 @@ public sealed class PluginContext
                 },
                 Timeout.InfiniteTimeSpan,
                 cancellationToken);
-            accepted += result.TryGetProperty("accepted", out var a) && a.TryGetInt32(out var na) ? na : 0;
-            rejected += result.TryGetProperty("rejected", out var r) && r.TryGetInt32(out var nr) ? nr : 0;
+            accepted += result.TryMember("accepted", out var a) && a.TryInt32(out var na) ? na : 0;
+            rejected += result.TryMember("rejected", out var r) && r.TryInt32(out var nr) ? nr : 0;
         }
 
         return new PluginEventsResult(accepted, rejected);
@@ -199,7 +199,7 @@ public static class PluginRunner
                 throw new PluginRpcException(PluginErrorCodes.InvalidRequest, "Already initialized.", retry: false);
             }
 
-            if (!parameters.TryGetProperty("protocol", out var p) || !p.TryGetInt32(out var protocol) || protocol != PluginProtocol.Version)
+            if (!parameters.TryGetProperty("protocol", out var p) || !p.TryInt32(out var protocol) || protocol != PluginProtocol.Version)
             {
                 throw new PluginRpcException(PluginErrorCodes.InvalidParams, $"This plugin speaks protocol {PluginProtocol.Version}.", retry: false);
             }

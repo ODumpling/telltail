@@ -10,6 +10,6 @@
   "settings": [
     { "name": "url", "label": "URL", "type": "string", "required": true, "help": "The absolute http(s) URL requests are POSTed to. The plugin connects to any address the host can reach." },
     { "name": "secret", "label": "Signing secret", "type": "secret", "help": "Signs each request: X-TellTail-Signature: sha256=<hex HMAC-SHA256 of '{timestamp}.{body}'> with X-TellTail-Timestamp." },
-    { "name": "timeoutSeconds", "label": "Timeout (seconds)", "type": "number", "default": 10 }
+    { "name": "timeoutSeconds", "label": "Timeout (seconds)", "type": "number", "default": 10, "help": "How long to wait for the URL to answer, at most 25: the server waits Plugins:RequestTimeout (30 s by default) for the plugin, so a longer wait there counts as no answer." }
   ]
 }

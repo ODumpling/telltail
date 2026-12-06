@@ -88,7 +88,7 @@ public sealed partial class PluginCatalog
         return scan;
     }
 
-    /// <summary>The plugin of a folder; neither when the folder has no manifest (not a plugin).</summary>
+    /// <summary>The plugin of a folder; neither when the folder has no manifest (not a plugin). Never throws.</summary>
     internal static (InstalledPlugin? Plugin, string? Error) Load(DirectoryInfo folder)
     {
         try
@@ -126,6 +126,11 @@ public sealed partial class PluginCatalog
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return (null, $"Couldn't read the plugin: {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            // Whatever goes wrong with one folder stays that folder's error: discovery (and the server) carries on.
+            return (null, $"Couldn't load the plugin: {ex.Message}");
         }
     }
 
