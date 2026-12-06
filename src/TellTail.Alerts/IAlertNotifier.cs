@@ -133,6 +133,12 @@ public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IO
             return new DeliveryResult(0, $"No notifier for {channel.Kind} channels.");
         }
 
+        if (NotificationChannelService.MissingSecret(channel) is { } missing)
+        {
+            // Imported from a template, which never carries secrets: nothing to send to until an Editor enters it.
+            return new DeliveryResult(0, $"Not sent: the channel has no {(missing == "url" ? "URL" : missing)} yet. An Editor enters it under Alerts → Channels.");
+        }
+
         try
         {
             return await notifier.SendAsync(message, channel, gate, cancellationToken);

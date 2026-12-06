@@ -31,6 +31,8 @@
     <!-- The docs site's pages, checked against the code (DocsSite). -->
     <Compile Include="..\Shared\DocsSite.cs" Link="Shared\DocsSite.cs" />
     <None Include="..\..\docs-site\**\*.md" Exclude="..\..\docs-site\node_modules\**" LinkBase="docs-site" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The published template schema, checked against the template types (TemplateTests). -->
+    <None Include="..\..\docs-site\public\schemas\*.json" LinkBase="docs-site\public\schemas" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

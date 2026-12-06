@@ -101,6 +101,7 @@ public static class AuditActions
     public const string SignalCreate = "signal.create";
     public const string SignalUpdate = "signal.update";
     public const string SignalDelete = "signal.delete";
+    public const string TemplateImport = "template.import";
     public const string WorkspaceCreate = "workspace.create";
     public const string WorkspaceUpdate = "workspace.update";
     public const string WorkspaceDelete = "workspace.delete";
@@ -140,6 +141,7 @@ public static class AuditTargets
     public const string Alert = "alert";
     public const string Dashboard = "dashboard";
     public const string Signal = "signal";
+    public const string Templates = "templates";
     public const string Workspace = "workspace";
     public const string Event = "event";
     public const string Channel = "channel";

@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "templates-v1.json",
+  "title": "TellTail templates, version 1",
+  "description": "Signals, dashboards, notification channels and alert rules as portable, secret-free templates. A document is a bundle, or one object in a single-object document. Objects are matched by name (title; name for channels), ignoring case, and refer to each other by name.",
+  "oneOf": [
+    { "$ref": "#/$defs/bundleDocument" },
+    { "$ref": "#/$defs/signalDocument" },
+    { "$ref": "#/$defs/dashboardDocument" },
+    { "$ref": "#/$defs/channelDocument" },
+    { "$ref": "#/$defs/alertRuleDocument" }
+  ],
+  "$defs": {
+    "schema": { "type": "string", "description": "Ignored: lets an editor find this schema." },
+    "version": { "const": 1, "description": "The template format version." },
+    "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "nameList": { "type": "array", "items": { "$ref": "#/$defs/name" } },
+    "duration": { "type": "string", "pattern": "^\\s*\\d{1,6}\\s*[smhdSMHD]\\s*$", "description": "A whole number and a unit: 30s, 5m, 2h, 1d." },
+    "bundleDocument": {
+      "type": "object",
+      "required": ["kind", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "$ref": "#/$defs/schema" },
+        "kind": { "const": "Bundle" },
+        "version": { "$ref": "#/$defs/version" },
+        "signals": { "type": "array", "items": { "$ref": "#/$defs/signal" } },
+        "dashboards": { "type": "array", "items": { "$ref": "#/$defs/dashboard" } },
+        "channels": { "type": "array", "items": { "$ref": "#/$defs/channel" } },
+        "alerts": { "type": "array", "items": { "$ref": "#/$defs/alertRule" } }
+      }
+    },
+    "signalDocument": {
+      "type": "object",
+      "required": ["kind", "version", "spec"],
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "$ref": "#/$defs/schema" },
+        "kind": { "const": "Signal" },
+        "version": { "$ref": "#/$defs/version" },
+        "spec": { "$ref": "#/$defs/signal" }
+      }
+    },
+    "dashboardDocument": {
+      "type": "object",
+      "required": ["kind", "version", "spec"],
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "$ref": "#/$defs/schema" },
+        "kind": { "const": "Dashboard" },
+        "version": { "$ref": "#/$defs/version" },
+        "spec": { "$ref": "#/$defs/dashboard" }
+      }
+    },
+    "channelDocument": {
+      "type": "object",
+      "required": ["kind", "version", "spec"],
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "$ref": "#/$defs/schema" },
+        "kind": { "const": "Channel" },
+        "version": { "$ref": "#/$defs/version" },
+        "spec": { "$ref": "#/$defs/channel" }
+      }
+    },
+    "alertRuleDocument": {
+      "type": "object",
+      "required": ["kind", "version", "spec"],
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "$ref": "#/$defs/schema" },
+        "kind": { "const": "AlertRule" },
+        "version": { "$ref": "#/$defs/version" },
+        "spec": { "$ref": "#/$defs/alertRule" }
+      }
+    },
+    "signal": {
+      "type": "object",
+      "description": "A named, shared TQL filter.",
+      "required": ["title", "filter"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "$ref": "#/$defs/name" },
+        "filter": { "type": "string", "minLength": 1, "maxLength": 4000, "description": "A TQL filter (not a select)." },
+        "group": { "type": ["string", "null"], "maxLength": 100, "description": "Selected signals in one group are ORed; none: ANDed on its own." }
+      }
+    },
+    "dashboard": {
+      "type": "object",
+      "required": ["title"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "$ref": "#/$defs/name" },
+        "timeRange": { "enum": ["5m", "15m", "1h", "4h", "24h", "7d", "30d", null], "description": "Default relative time range; none: all time." },
+        "refreshInterval": { "enum": ["10s", "30s", "1m", "5m", "15m", "30m", "1h", null], "description": "Auto-refresh; none: only on demand." },
+        "panels": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/panel" } }
+      }
+    },
+    "panel": {
+      "type": "object",
+      "required": ["title", "query", "visualization", "width", "height"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "$ref": "#/$defs/name" },
+        "query": { "type": "string", "maxLength": 4000, "description": "A TQL aggregate (select ...)." },
+        "visualization": { "enum": ["chart", "table", "value"] },
+        "width": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Grid columns." },
+        "height": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Grid rows." }
+      }
+    },
+    "channel": {
+      "type": "object",
+      "description": "A notification channel, without its secrets (the token, a webhook's signing secret, the URL of Slack and Teams channels and of webhooks whose URL carries credentials).",
+      "required": ["name", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/name" },
+        "kind": { "enum": ["webhook", "email", "slack", "teams", "plugin", "pagerduty", "opsgenie", "github", "jira"] },
+        "url": { "type": ["string", "null"], "maxLength": 2000, "description": "Webhook URL; API address of the paging and issue kinds (Jira: the site)." },
+        "recipients": { "type": ["string", "null"], "maxLength": 2000, "description": "Email: addresses, comma-separated." },
+        "plugin": { "type": ["string", "null"], "description": "Plugin: the plugin instance's name." },
+        "severity": { "type": ["string", "null"], "maxLength": 16, "description": "PagerDuty severity or Opsgenie priority." },
+        "project": { "type": ["string", "null"], "maxLength": 200, "description": "GitHub owner/repo or Jira project key." },
+        "issueType": { "type": ["string", "null"], "maxLength": 100, "description": "Jira issue type." },
+        "labels": { "type": ["string", "null"], "maxLength": 1000, "description": "GitHub and Jira labels, comma-separated." },
+        "username": { "type": ["string", "null"], "maxLength": 200, "description": "Jira account email (with an API token)." },
+        "titleTemplate": { "type": ["string", "null"], "maxLength": 500 },
+        "bodyTemplate": { "type": ["string", "null"], "maxLength": 4000 },
+        "secrets": {
+          "type": ["array", "null"],
+          "items": { "enum": ["url", "secret", "token"] },
+          "description": "The secret settings the channel had where it was exported (never their values): kept from the existing channel on import, else reported as needed."
+        }
+      }
+    },
+    "alertRule": {
+      "type": "object",
+      "required": ["title", "query", "operator", "threshold", "window", "interval"],
+      "additionalProperties": false,
+      "properties": {
+        "title": { "$ref": "#/$defs/name" },
+        "query": { "type": "string", "description": "A TQL filter (events counted) or a select with one aggregate, optionally grouped." },
+        "operator": { "enum": [">", ">=", "<", "<="] },
+        "threshold": { "type": "number" },
+        "window": { "$ref": "#/$defs/duration" },
+        "interval": { "$ref": "#/$defs/duration" },
+        "suppressFor": { "oneOf": [{ "$ref": "#/$defs/duration" }, { "type": "null" }], "description": "Least time between firing notifications; none: 0s." },
+        "muted": { "type": "boolean" },
+        "signals": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Signals that narrow the query, by title." },
+        "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Channels to notify, by name." }
+      }
+    }
+  }
+}

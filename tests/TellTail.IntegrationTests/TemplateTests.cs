@@ -1,0 +1,596 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Core.Templates;
+using TellTail.Data;
+using TellTail.Data.Audit;
+using TellTail.Data.Users;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Config as code: export as templates (no secrets, references by name, stable), import by name (create, update,
+/// unchanged, skip), dry runs, all-or-nothing validation, permissions, audit entries, startup apply, and the published
+/// schema matching the template types.
+/// </summary>
+public sealed class TemplateTests : IAsyncDisposable
+{
+    private const string WebhookSecret = "webhook-signing-secret-value";
+    private const string PagerToken = "pager-routing-key-value";
+    private const string SlackUrl = "https://hooks.slack.example/services/T000/B000/slack-url-secret";
+    private const string KeyedWebhookUrl = "http://127.0.0.1:9/keyed?token=webhook-url-secret";
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private readonly List<TellTailFactory> _servers = [];
+    private readonly List<string> _folders = [];
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var server in _servers)
+        {
+            await server.DisposeAsync();
+        }
+
+        SqliteConnection.ClearAllPools();
+        foreach (var folder in _folders)
+        {
+            try
+            {
+                Directory.Delete(folder, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Export_holds_every_kind_by_name_in_a_stable_order_without_secrets()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        await SeedAsync(client);
+
+        var text = await client.GetStringAsync("/api/templates/export", Ct);
+        Assert.StartsWith("{\n  \"kind\": \"Bundle\",\n  \"version\": 1,\n  \"signals\": [", text, StringComparison.Ordinal);
+        foreach (var secret in new[] { WebhookSecret, PagerToken, "slack-url-secret", "webhook-url-secret" })
+        {
+            Assert.DoesNotContain(secret, text, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(text, await client.GetStringAsync("/api/templates/export", Ct));
+        var bundle = JsonNode.Parse(text)!;
+        Assert.DoesNotContain("\"id\"", text, StringComparison.Ordinal);
+        Assert.Equal(["Errors", "Slow requests"], Names(bundle["signals"], "title"));
+        Assert.Equal("Level", bundle["signals"]![0]!["group"]!.GetValue<string>());
+        Assert.Equal(["Keyed hook", "Mail", "Ops hook", "Pager", "Slack"], Names(bundle["channels"], "name"));
+
+        var channels = bundle["channels"]!.AsArray().ToDictionary(c => c!["name"]!.GetValue<string>(), c => c!.AsObject());
+        Assert.Equal("http://127.0.0.1:9/hook", channels["Ops hook"]["url"]!.GetValue<string>());
+        Assert.Equal(["secret"], Names(channels["Ops hook"]["secrets"]));
+        Assert.False(channels["Keyed hook"].ContainsKey("url"));
+        Assert.Equal(["url"], Names(channels["Keyed hook"]["secrets"]));
+        Assert.False(channels["Slack"].ContainsKey("url"));
+        Assert.Equal(["token"], Names(channels["Pager"]["secrets"]));
+        Assert.Equal("warning", channels["Pager"]["severity"]!.GetValue<string>());
+        Assert.False(channels["Mail"].ContainsKey("secrets"));
+
+        var rule = bundle["alerts"]!.AsArray().Single()!;
+        Assert.Equal("Error spike", rule["title"]!.GetValue<string>());
+        Assert.Equal(">=", rule["operator"]!.GetValue<string>());
+        Assert.Equal("5m", rule["window"]!.GetValue<string>());
+        Assert.Equal(["Errors"], Names(rule["signals"]));
+        Assert.Equal(["Ops hook", "Pager"], Names(rule["channels"]));
+
+        var dashboard = bundle["dashboards"]!.AsArray().Single()!;
+        Assert.Equal(["Errors", "Slowest"], Names(dashboard["panels"], "title"));
+
+        // One kind at a time; anything else is refused.
+        var signalsOnly = JsonNode.Parse(await client.GetStringAsync("/api/templates/export?kinds=signals", Ct))!.AsObject();
+        Assert.Equal(["kind", "version", "signals"], signalsOnly.Select(p => p.Key));
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync("/api/templates/export?kinds=users", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Exported_config_imports_into_a_fresh_server_as_the_same_config_and_again_as_unchanged()
+    {
+        var source = Server().CreateAuthenticatedClient();
+        await SeedAsync(source);
+        var exported = await source.GetStringAsync("/api/templates/export", Ct);
+
+        var target = Server().CreateAuthenticatedClient();
+        var result = await ImportAsync(target, exported);
+        Assert.True(result.Applied);
+        Assert.Equal(new TemplateSummary(Create: 9, Update: 0, Unchanged: 0, Skip: 0, Invalid: 0), result.Summary);
+        Assert.All(result.Items, i => Assert.Equal("create", i.Action));
+        var created = result.Items.Single(i => i.Kind == "signal" && i.Name == "Errors");
+        Assert.Contains(created.Changes, c => c is { Field: "filter", Before: null, After: "@Level = 'Error'" });
+
+        // The channels without their secrets say so, and the rest is the same config.
+        Assert.Contains("Needs its token", Assert.Single(Item(result, "channel", "Pager").Warnings), StringComparison.Ordinal);
+        Assert.Contains("Needs its URL", Assert.Single(Item(result, "channel", "Slack").Warnings), StringComparison.Ordinal);
+        Assert.Contains("Needs its URL", Assert.Single(Item(result, "channel", "Keyed hook").Warnings), StringComparison.Ordinal);
+        Assert.Contains("signing secret", Assert.Single(Item(result, "channel", "Ops hook").Warnings), StringComparison.Ordinal);
+        Assert.Empty(Item(result, "channel", "Mail").Warnings);
+        Assert.Equal(WithoutSecrets(exported), WithoutSecrets(await target.GetStringAsync("/api/templates/export", Ct)));
+
+        var channels = await target.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct);
+        Assert.Equal("token", channels!.Single(c => c.Name == "Pager").NeedsSecret);
+        Assert.Equal("url", channels!.Single(c => c.Name == "Slack").NeedsSecret);
+        Assert.Null(channels!.Single(c => c.Name == "Ops hook").NeedsSecret);
+
+        // Idempotent: nothing to do the second time (and nothing recorded but the import).
+        var again = await ImportAsync(target, exported);
+        Assert.Equal(new TemplateSummary(0, 0, 9, 0, 0), again.Summary);
+        Assert.All(again.Items, i => Assert.Empty(i.Changes));
+    }
+
+    [Fact]
+    public async Task Import_updates_by_name_ignoring_case_and_keeps_the_secrets_of_existing_channels()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        await SeedAsync(client);
+
+        var bundle = JsonNode.Parse(await client.GetStringAsync("/api/templates/export", Ct))!;
+        bundle["signals"]![0]!["title"] = "ERRORS";
+        bundle["signals"]![0]!["filter"] = "@Level in ['Error', 'Fatal']";
+        bundle["channels"]!.AsArray().Single(c => (string)c!["name"]! == "Pager")!["severity"] = "critical";
+        bundle["dashboards"]![0]!["panels"]![1]!["width"] = 12;
+        var result = await ImportAsync(client, bundle.ToJsonString());
+
+        Assert.Equal(new TemplateSummary(0, 3, 6, 0, 0), result.Summary);
+        var signal = Item(result, "signal", "ERRORS");
+        Assert.Equal("update", signal.Action);
+        Assert.Equal(
+            [new TemplateChange("title", "Errors", "ERRORS"), new TemplateChange("filter", "@Level = 'Error'", "@Level in ['Error', 'Fatal']")],
+            signal.Changes.OrderByDescending(c => c.Field));
+        Assert.Equal([new TemplateChange("panels[1].width", "6", "12")], Item(result, "dashboard", "Ops").Changes);
+        Assert.Equal([new TemplateChange("severity", "warning", "critical")], Item(result, "channel", "Pager").Changes);
+        Assert.Equal("unchanged", Item(result, "channel", "Ops hook").Action);
+        Assert.Equal("unchanged", Item(result, "alert", "Error spike").Action);
+
+        // Secrets stay: the token, the signing secret, and the URLs that are secrets.
+        await using var scope = server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var saved = await db.NotificationChannels.AsNoTracking().ToDictionaryAsync(c => c.Name, Ct);
+        Assert.Equal(PagerToken, saved["Pager"].Token);
+        Assert.Equal("critical", saved["Pager"].Severity);
+        Assert.Equal(WebhookSecret, saved["Ops hook"].Secret);
+        Assert.Equal(SlackUrl, saved["Slack"].Url);
+        Assert.Equal(KeyedWebhookUrl, saved["Keyed hook"].Url);
+        Assert.Equal("ERRORS", (await db.Signals.AsNoTracking().SingleAsync(s => s.Group == "Level", Ct)).Title);
+
+        // A token isn't kept when the channel now sends somewhere else.
+        bundle = JsonNode.Parse(await client.GetStringAsync("/api/templates/export", Ct))!;
+        bundle["channels"]!.AsArray().Single(c => (string)c!["name"]! == "Pager")!["url"] = "https://pager.example/v2/enqueue";
+        var moved = await ImportAsync(client, bundle.ToJsonString());
+        Assert.Contains("Needs its token again", Assert.Single(Item(moved, "channel", "Pager").Warnings), StringComparison.Ordinal);
+        Assert.Null((await db.NotificationChannels.AsNoTracking().SingleAsync(c => c.Name == "Pager", Ct)).Token);
+    }
+
+    [Fact]
+    public async Task A_dry_run_shows_the_plan_and_saves_nothing()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        await SeedAsync(client);
+        var before = await client.GetStringAsync("/api/templates/export", Ct);
+        var audited = await CountAuditAsync(server);
+
+        var bundle = JsonNode.Parse(before)!;
+        bundle["signals"]![1]!["filter"] = "Duration > 2000";
+        bundle["signals"]!.AsArray().Add(new JsonObject { ["title"] = "Warnings", ["filter"] = "@Level = 'Warning'" });
+        var response = await client.PostAsync("/api/templates/import?dryRun=true", Content(bundle.ToJsonString()), Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var plan = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+
+        Assert.True(plan.DryRun);
+        Assert.True(plan.Valid);
+        Assert.False(plan.Applied);
+        Assert.Equal(new TemplateSummary(1, 1, 8, 0, 0), plan.Summary);
+        Assert.Equal([new TemplateChange("filter", "Duration > 1000", "Duration > 2000")], Item(plan, "signal", "Slow requests").Changes);
+        Assert.Equal("create", Item(plan, "signal", "Warnings").Action);
+        Assert.Equal(before, await client.GetStringAsync("/api/templates/export", Ct));
+        Assert.Equal(audited, await CountAuditAsync(server));
+    }
+
+    [Fact]
+    public async Task An_import_with_any_invalid_object_saves_nothing_and_says_what_is_wrong_with_each()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        var bundle = """
+            {
+              "kind": "Bundle",
+              "version": 1,
+              "signals": [ { "title": "Fine", "filter": "@Level = 'Error'" }, { "title": "Broken", "filter": "@Level =" } ],
+              "dashboards": [ { "title": "Board", "panels": [ { "title": "Count", "query": "not a select", "visualization": "chart", "width": 6, "height": 2 } ] } ],
+              "alerts": [
+                { "title": "Rule", "query": "@Level = 'Error'", "operator": ">", "threshold": 1, "window": "5m", "interval": "1m", "signals": ["Fine", "Broken"], "channels": ["Nowhere"] },
+                { "title": "Twice", "query": "count", "operator": ">", "threshold": 1, "window": "5m", "interval": "1m" },
+                { "title": "twice", "query": "count", "operator": "??", "threshold": 1, "window": "5m", "interval": "1m" }
+              ]
+            }
+            """;
+        var response = await client.PostAsync("/api/templates/import", Content(bundle), Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+
+        Assert.False(result.Applied);
+        Assert.False(result.Valid);
+        Assert.Equal(5, result.Summary.Invalid);
+        Assert.Empty(Item(result, "signal", "Fine").Errors);
+        Assert.True(Item(result, "signal", "Broken").Errors.ContainsKey("filter"));
+        Assert.True(Item(result, "dashboard", "Board").Errors.ContainsKey("panels[0].query"));
+        var rule = Item(result, "alert", "Rule").Errors;
+        Assert.Contains("can't be imported", Assert.Single(rule["signals"]), StringComparison.Ordinal);
+        Assert.Contains("No channel named “Nowhere”", Assert.Single(rule["channels"]), StringComparison.Ordinal);
+        Assert.Contains("Another alert rule", Item(result, "alert", "Twice").Errors["title"][0], StringComparison.Ordinal);
+
+        // All or nothing: the valid signal wasn't saved either.
+        Assert.Empty((await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!);
+    }
+
+    [Fact]
+    public async Task Malformed_documents_are_refused_with_where_and_why()
+    {
+        var client = Server().CreateAuthenticatedClient();
+
+        async Task<Dictionary<string, string[]>> RefusedAsync(string body)
+        {
+            var response = await client.PostAsync("/api/templates/import", Content(body), Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            var problem = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            return problem.GetProperty("errors").Deserialize<Dictionary<string, string[]>>()!;
+        }
+
+        Assert.Contains("Not valid JSON", (await RefusedAsync("{ \"kind\": ")).Values.Single()[0], StringComparison.Ordinal);
+        Assert.Contains("this server reads version 1", (await RefusedAsync("""{"kind":"Bundle","version":2}""")).Values.Single()[0], StringComparison.Ordinal);
+        Assert.Contains("Unknown kind", (await RefusedAsync("""{"kind":"User","version":1,"spec":{}}""")).Values.Single()[0], StringComparison.Ordinal);
+        Assert.True((await RefusedAsync("""{"kind":"Signal","version":1,"spec":{"title":"A","filter":"B","token":"x"}}""")).ContainsKey("$.spec.token"));
+        Assert.True((await RefusedAsync("""{"kind":"Bundle","version":1,"signals":[{"title":"A"}]}""")).ContainsKey("$.signals[0]"));
+        Assert.True((await RefusedAsync("""[{"kind":"Bundle","version":1},{"kind":"Signal","version":1,"spec":{"title":"A","filter":1}}]""")).ContainsKey("[1] $.spec.filter"));
+
+        // A list of documents is one import; comments and trailing commas are fine.
+        var ok = await ImportAsync(client, """
+            [
+              // From two files
+              {"kind": "Signal", "version": 1, "spec": {"title": "A", "filter": "@Level = 'Error'",}},
+              {"kind": "Bundle", "version": 1, "$schema": "templates-v1.json", "signals": [{"title": "B", "filter": "x = 1"}]},
+            ]
+            """);
+        Assert.Equal(2, ok.Summary.Create);
+    }
+
+    [Fact]
+    public async Task Names_several_objects_share_are_refused_on_export_and_import()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        foreach (var filter in new[] { "a = 1", "a = 2" })
+        {
+            (await client.PostAsJsonAsync("/api/signals", new { title = "Same", filter }, Ct)).EnsureSuccessStatusCode();
+        }
+
+        var export = await client.GetAsync("/api/templates/export", Ct);
+        Assert.Equal(HttpStatusCode.Conflict, export.StatusCode);
+        Assert.Equal("signal “Same” (2)", (await export.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("detail").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/templates/export?kinds=dashboards", Ct)).StatusCode);
+
+        var response = await client.PostAsync(
+            "/api/templates/import", Content("""{"kind":"Signal","version":1,"spec":{"title":"same","filter":"a = 3"}}"""), Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var result = (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+        Assert.Contains("Several signals on this server", Item(result, "signal", "same").Errors["title"][0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Create_only_skips_what_exists()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        (await client.PostAsJsonAsync("/api/signals", new { title = "Kept", filter = "a = 1" }, Ct)).EnsureSuccessStatusCode();
+
+        var result = await ImportAsync(
+            client,
+            """{"kind":"Bundle","version":1,"signals":[{"title":"Kept","filter":"a = 2"},{"title":"New","filter":"b = 1"}]}""",
+            "?createOnly=true");
+        Assert.True(result.CreateOnly);
+        Assert.Equal(new TemplateSummary(1, 0, 0, 1, 0), result.Summary);
+        Assert.Equal("skip", Item(result, "signal", "Kept").Action);
+        var signals = await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct);
+        Assert.Equal("a = 1", signals!.Single(s => s.Title == "Kept").Filter);
+    }
+
+    [Fact]
+    public async Task Only_editors_export_and_import()
+    {
+        var server = Server();
+        var viewer = server.CreateAuthenticatedClient(Role.Viewer);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync("/api/templates/export", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsync("/api/templates/import", Content("""{"kind":"Bundle","version":1}"""), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await server.CreateClient().GetAsync("/api/templates/export", Ct)).StatusCode);
+
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        Assert.Equal(HttpStatusCode.OK, (await editor.GetAsync("/api/templates/export", Ct)).StatusCode);
+        Assert.True((await ImportAsync(editor, """{"kind":"Signal","version":1,"spec":{"title":"By editor","filter":"a = 1"}}""")).Applied);
+    }
+
+    [Fact]
+    public async Task Imports_are_audited_per_object_and_once_in_all_without_secrets()
+    {
+        var server = Server();
+        var client = server.CreateAuthenticatedClient();
+        await ImportAsync(client, """
+            {"kind":"Bundle","version":1,
+             "signals":[{"title":"Audited","filter":"a = 1"}],
+             "channels":[{"name":"Hook","kind":"webhook","url":"http://127.0.0.1:9/hook","secrets":["secret"]}]}
+            """);
+        await ImportAsync(client, """{"kind":"Signal","version":1,"spec":{"title":"Audited","filter":"a = 2"}}""");
+
+        await using var scope = server.Services.CreateAsyncScope();
+        var entries = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking().OrderBy(e => e.Id).ToListAsync(Ct);
+        Assert.Contains(entries, e => e is { Action: AuditActions.SignalCreate, TargetName: "Audited", Details: "Imported from a template", ActorType: AuditActorType.User });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ChannelCreate, TargetName: "Hook", Details: "Imported from a template" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetName: "Audited", Details: "Imported from a template; changed filter" });
+        var imports = entries.Where(e => e.Action == AuditActions.TemplateImport).ToList();
+        Assert.Equal(
+            ["Created 2, updated 0, unchanged 0, skipped 0", "Created 0, updated 1, unchanged 0, skipped 0"],
+            imports.Select(e => e.Details));
+        Assert.All(imports, e => Assert.Equal((AuditTargets.Templates, "API"), (e.TargetType, e.TargetName)));
+    }
+
+    [Fact]
+    public async Task A_channel_imported_without_its_secret_doesnt_deliver_until_one_is_entered()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        await ImportAsync(client, """{"kind":"Channel","version":1,"spec":{"name":"Team chat","kind":"slack","secrets":["url"]}}""");
+        var channel = (await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct))!.Single();
+        Assert.Equal("url", channel.NeedsSecret);
+
+        var test = await (await client.PostAsync($"/api/alerts/channels/{channel.Id}/test", null, Ct))
+            .Content.ReadFromJsonAsync<AlertChannelEndpoints.ChannelTestDto>(Ct);
+        Assert.False(test!.Delivered);
+        Assert.Contains("has no URL yet", test.Error, StringComparison.Ordinal);
+
+        // Saving it in the UI asks for it, as for any channel.
+        var edit = await client.PutAsJsonAsync($"/api/alerts/channels/{channel.Id}", new { name = "Team chat", kind = "slack" }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, edit.StatusCode);
+    }
+
+    [Fact]
+    public async Task Startup_applies_the_template_directory_as_the_system_and_again_changes_nothing()
+    {
+        var folder = Folder();
+        Directory.CreateDirectory(Path.Combine(folder, "signals"));
+        await File.WriteAllTextAsync(
+            Path.Combine(folder, "signals", "errors.json"), """{"kind":"Signal","version":1,"spec":{"title":"Errors","filter":"@Level = 'Error'"}}""", Ct);
+        await File.WriteAllTextAsync(
+            Path.Combine(folder, "bundle.json"),
+            """{"kind":"Bundle","version":1,"dashboards":[{"title":"Ops","panels":[{"title":"Count","query":"select count(*)","visualization":"value","width":3,"height":1}]}]}""",
+            Ct);
+        var settings = new Dictionary<string, string> { ["Templates:Directory"] = folder, ["Templates:ApplyOnStartup"] = "true" };
+
+        var data = Folder();
+        var first = TellTailFactory.WithDataPath(data, settings);
+        _servers.Add(first);
+        var client = first.CreateAuthenticatedClient();
+        Assert.Equal("Errors", Assert.Single((await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!).Title);
+        Assert.Equal("Ops", Assert.Single((await client.GetFromJsonAsync<List<DashboardEndpoints.DashboardDto>>("/api/dashboards", Ct))!).Title);
+        Assert.Equal(1, await CountAuditAsync(first, AuditActions.TemplateImport, AuditActorType.System));
+        Assert.Equal(1, await CountAuditAsync(first, AuditActions.SignalCreate, AuditActorType.System));
+        await first.DisposeAsync();
+        SqliteConnection.ClearAllPools();
+        _servers.Remove(first);
+
+        // A restart (or another node) finds nothing to do, and records nothing.
+        var second = TellTailFactory.WithDataPath(data, settings);
+        _servers.Add(second);
+        var again = second.CreateAuthenticatedClient();
+        Assert.Single((await again.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!);
+        Assert.Equal(1, await CountAuditAsync(second, AuditActions.TemplateImport, AuditActorType.System));
+    }
+
+    [Fact]
+    public async Task A_failing_startup_apply_is_logged_and_skipped_unless_strict()
+    {
+        var folder = Folder();
+        await File.WriteAllTextAsync(Path.Combine(folder, "bad.json"), """{"kind":"Signal","version":1,"spec":{"title":"Bad","filter":"@Level ="}}""", Ct);
+        var settings = new Dictionary<string, string> { ["Templates:Directory"] = folder, ["Templates:ApplyOnStartup"] = "true" };
+
+        var lenient = Server(settings);
+        var client = lenient.CreateAuthenticatedClient();
+        Assert.Empty((await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!);
+        await using (var scope = lenient.Services.CreateAsyncScope())
+        {
+            var entry = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries.AsNoTracking()
+                .SingleAsync(e => e.Action == AuditActions.TemplateImport, Ct);
+            Assert.Equal(AuditOutcome.Failure, entry.Outcome);
+            Assert.StartsWith("Not applied at startup", entry.Details, StringComparison.Ordinal);
+        }
+
+        var strict = TellTailFactory.With(new Dictionary<string, string>(settings) { ["Templates:Strict"] = "true" });
+        var error = Assert.Throws<InvalidOperationException>(() => strict.CreateClient());
+        Assert.Contains("Templates:Strict", error.InnerException?.Message ?? error.Message, StringComparison.Ordinal);
+        await strict.DisposeAsync();
+    }
+
+    [Fact]
+    public void Directory_layout_writes_one_file_per_object_and_reads_back_the_same_bundle()
+    {
+        var bundle = new TemplateBundle(
+            [new SignalTemplate("Errors", "@Level = 'Error'"), new SignalTemplate("errors?", "x = 1", "G")],
+            [new DashboardTemplate("Ops board", "1h", null, [new PanelTemplate("Count", "select count(*)", "value", 3, 1)])],
+            [new ChannelTemplate("Ops: hook", "webhook", "http://example.test/hook")],
+            [new AlertRuleTemplate("Spike", "count", ">", 1.5, "5m", "1m", "0s", Signals: ["errors?", "Errors"])]);
+
+        var files = TemplateDocuments.ToFiles(bundle);
+        Assert.Equal(
+            ["signals/errors.json", "signals/errors-2.json", "dashboards/ops-board.json", "channels/ops-hook.json", "alerts/spike.json"],
+            files.Select(f => f.Path));
+        Assert.StartsWith("{\n  \"kind\": \"Signal\",\n  \"version\": 1,\n  \"spec\": {\n    \"title\": \"Errors\",", files[0].Json, StringComparison.Ordinal);
+        Assert.Contains("\"filter\": \"@Level = 'Error'\"", files[0].Json, StringComparison.Ordinal);
+
+        var folder = Folder();
+        foreach (var (path, json) in files)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(folder, path))!);
+            File.WriteAllText(Path.Combine(folder, path), json);
+        }
+
+        var errors = new List<TemplateError>();
+        var read = TemplateDocuments.ReadDirectory(folder, errors);
+        Assert.Empty(errors);
+        Assert.Equal(TemplateDocuments.Serialize(bundle), TemplateDocuments.Serialize(read!));
+
+        File.WriteAllText(Path.Combine(folder, "signals", "broken.json"), """{"kind":"Signal","version":1,"spec":{"title":"X"}}""");
+        Assert.Null(TemplateDocuments.ReadDirectory(folder, errors));
+        Assert.Equal("signals/broken.json", Assert.Single(errors).Source);
+    }
+
+    /// <summary>The published schema describes the template types: the same properties, the same required ones.</summary>
+    [Fact]
+    public void Published_schema_matches_the_template_types()
+    {
+        var schema = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "docs-site", "public", "schemas", "templates-v1.json")))!;
+        var definitions = schema["$defs"]!;
+        foreach (var (name, type) in new (string, Type)[]
+        {
+            ("signal", typeof(SignalTemplate)), ("dashboard", typeof(DashboardTemplate)), ("panel", typeof(PanelTemplate)),
+            ("channel", typeof(ChannelTemplate)), ("alertRule", typeof(AlertRuleTemplate)),
+        })
+        {
+            var parameters = type.GetConstructors().Single().GetParameters();
+            var definition = definitions[name]!;
+            Assert.Equal(
+                parameters.Select(p => JsonNamingPolicy.CamelCase.ConvertName(p.Name!)).Order(),
+                definition["properties"]!.AsObject().Select(p => p.Key).Order());
+            Assert.Equal(
+                parameters.Where(p => !p.HasDefaultValue).Select(p => JsonNamingPolicy.CamelCase.ConvertName(p.Name!)).Order(),
+                definition["required"]!.AsArray().Select(r => r!.GetValue<string>()).Order());
+            Assert.False(definition["additionalProperties"]!.GetValue<bool>());
+        }
+
+        var bundle = typeof(TemplateBundle).GetConstructors().Single().GetParameters().Select(p => JsonNamingPolicy.CamelCase.ConvertName(p.Name!));
+        Assert.Equal(
+            bundle.Concat(["$schema", "kind", "version"]).Order(),
+            definitions["bundleDocument"]!["properties"]!.AsObject().Select(p => p.Key).Order());
+    }
+
+    /// <summary>
+    /// Two signals (one grouped), a dashboard, five channels (a signed webhook, a webhook whose URL holds a key, Slack,
+    /// PagerDuty with a token, email) and an alert rule using a signal and two channels.
+    /// </summary>
+    private static async Task SeedAsync(HttpClient client)
+    {
+        (await client.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'", group = "Level" }, Ct)).EnsureSuccessStatusCode();
+        (await client.PostAsJsonAsync("/api/signals", new { title = "Slow requests", filter = "Duration > 1000" }, Ct)).EnsureSuccessStatusCode();
+        (await client.PostAsJsonAsync(
+            "/api/dashboards",
+            new
+            {
+                title = "Ops",
+                timeRange = "1h",
+                refreshInterval = "1m",
+                panels = new[]
+                {
+                    new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 6, height = 2 },
+                    new { title = "Slowest", query = "select max(Duration)", visualization = "value", width = 6, height = 1 },
+                },
+            },
+            Ct)).EnsureSuccessStatusCode();
+        await ChannelAsync(client, new { name = "Ops hook", kind = "webhook", url = "http://127.0.0.1:9/hook", secret = WebhookSecret });
+        await ChannelAsync(client, new { name = "Keyed hook", kind = "webhook", url = KeyedWebhookUrl });
+        await ChannelAsync(client, new { name = "Slack", kind = "slack", url = SlackUrl });
+        await ChannelAsync(client, new { name = "Pager", kind = "pagerduty", token = PagerToken, severity = "warning" });
+        await ChannelAsync(client, new { name = "Mail", kind = "email", recipients = "ops@example.test" });
+
+        var signals = await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct);
+        var channels = await client.GetFromJsonAsync<List<AlertChannelEndpoints.ChannelDto>>("/api/alerts/channels", Ct);
+        (await client.PostAsJsonAsync(
+            "/api/alerts",
+            new
+            {
+                title = "Error spike",
+                query = "select count(*)",
+                @operator = ">=",
+                threshold = 10,
+                window = "5m",
+                interval = "1m",
+                suppressFor = "30m",
+                channelIds = channels!.Where(c => c.Name is "Ops hook" or "Pager").Select(c => c.Id).ToArray(),
+                signalIds = signals!.Where(s => s.Title == "Errors").Select(s => s.Id).ToArray(),
+            },
+            Ct)).EnsureSuccessStatusCode();
+    }
+
+    private static async Task ChannelAsync(HttpClient client, object channel)
+    {
+        var response = await client.PostAsJsonAsync("/api/alerts/channels", channel, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+    }
+
+    private static async Task<TemplateImportResult> ImportAsync(HttpClient client, string body, string query = "")
+    {
+        var response = await client.PostAsync($"/api/templates/import{query}", Content(body), Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.OK, await response.Content.ReadAsStringAsync(Ct));
+        return (await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!;
+    }
+
+    private static StringContent Content(string json) => new(json, Encoding.UTF8, "application/json");
+
+    private static TemplateItem Item(TemplateImportResult result, string kind, string name) =>
+        result.Items.Single(i => i.Kind == kind && i.Name == name);
+
+    private static List<string> Names(JsonNode? list, string? property = null) =>
+        [.. list!.AsArray().Select(n => property is null ? n!.GetValue<string>() : n![property]!.GetValue<string>())];
+
+    /// <summary>The export with each channel's <c>secrets</c> left out (a server that never had them doesn't list them).</summary>
+    private static string WithoutSecrets(string export)
+    {
+        var bundle = JsonNode.Parse(export)!;
+        foreach (var channel in bundle["channels"]!.AsArray())
+        {
+            channel!.AsObject().Remove("secrets");
+        }
+
+        return bundle.ToJsonString();
+    }
+
+    private TellTailFactory Server(IReadOnlyDictionary<string, string>? extra = null)
+    {
+        var settings = new Dictionary<string, string>(AlertTests.Settings())
+        {
+            ["Alerts:Email:Host"] = "localhost",
+            ["Alerts:Email:From"] = "telltail@example.test",
+        };
+        foreach (var (key, value) in extra ?? new Dictionary<string, string>())
+        {
+            settings[key] = value;
+        }
+
+        var server = TellTailFactory.With(settings);
+        _servers.Add(server);
+        return server;
+    }
+
+    private string Folder()
+    {
+        var folder = Directory.CreateTempSubdirectory("telltail-templates-").FullName;
+        _folders.Add(folder);
+        return folder;
+    }
+
+    private static async Task<int> CountAuditAsync(TellTailFactory server, string? action = null, AuditActorType? actor = null)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AuditEntries
+            .CountAsync(e => (action == null || e.Action == action) && (actor == null || e.ActorType == actor), Ct);
+    }
+}

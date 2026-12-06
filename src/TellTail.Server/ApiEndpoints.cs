@@ -35,6 +35,7 @@ public static class ApiEndpoints
         api.MapPluginEndpoints();
         api.MapDashboardEndpoints();
         api.MapSignalEndpoints();
+        api.MapTemplateEndpoints();
         api.MapWorkspaceEndpoints();
         api.MapPinEndpoints();
         api.MapQueryHistoryEndpoints();
