@@ -30,6 +30,12 @@ public sealed record AlertNotification(
     /// </summary>
     public IReadOnlySet<int>? SingleAttempt { get; init; }
 
+    /// <summary>
+    /// Channels (by id) told another firing start than <see cref="FiringSince"/>: ones that still show an earlier firing
+    /// of the group (kept across a re-fire within their suppression), or whose resolve of one is still due.
+    /// </summary>
+    public IReadOnlyDictionary<int, DateTimeOffset>? ChannelFiringSince { get; init; }
+
     /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
     public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;
 }
@@ -89,8 +95,14 @@ public sealed class AlertNotifications(IEnumerable<IAlertNotifier> notifiers, IO
             return [];
         }
 
-        var message = AlertMessage.From(notification, options.Value.PublicUrl);
-        return await Task.WhenAll(ordered.Select(async c => (c, await SendAsync(message, c, notification.Gate?.Invoke(c), cancellationToken))));
+        var url = options.Value.PublicUrl;
+        var message = AlertMessage.From(notification, url);
+        var shown = notification.ChannelFiringSince?.Values.Distinct()
+            .ToDictionary(s => s, s => AlertMessage.From(notification with { FiringSince = s }, url));
+        return await Task.WhenAll(ordered.Select(async c => (c, await SendAsync(MessageFor(c), c, notification.Gate?.Invoke(c), cancellationToken))));
+
+        AlertMessage MessageFor(NotificationChannel channel) =>
+            shown is not null && notification.ChannelFiringSince!.TryGetValue(channel.Id, out var since) ? shown[since] : message;
     }
 
     /// <summary>

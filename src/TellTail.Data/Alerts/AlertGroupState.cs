@@ -108,8 +108,10 @@ public sealed record AlertGroupChannel : IChannelDelivery
     public DateTimeOffset? LastNotifiedAt { get; set; }
 
     /// <summary>
-    /// While the group is OK and this channel still has a resolve due (<see cref="FiringNotified"/>): when the firing it is
-    /// for started, so the resolve sent again says so. Null otherwise.
+    /// When the firing this channel was told about started, where that isn't the group's current firing: while the group
+    /// is OK and this channel still has a resolve due (<see cref="FiringNotified"/>), the firing it is for, so the resolve
+    /// sent again says so; while the group is firing again and this channel still shows the earlier firing (it was within
+    /// its suppression when the group fired again), that firing, so its reminders and resolve say so. Null otherwise.
     /// </summary>
     public DateTimeOffset? FiringSince { get; set; }
 }

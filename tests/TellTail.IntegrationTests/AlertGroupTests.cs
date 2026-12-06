@@ -856,6 +856,159 @@ public sealed class AlertGroupTests : IAsyncLifetime
         Assert.Equal(17, _receiver.Deliveries.Count);
     }
 
+    /// <summary>The rule's history entries (newest first) as kind, delivery and detail, for one group (by name) or all.</summary>
+    private async Task<List<(string Kind, string Delivery, string? Detail)>> Details(int id, string? group = null) =>
+        [.. (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
+            .Where(h => group is null || h.GetProperty("groupName").GetString() == group)
+            .Select(h => (h.GetProperty("kind").GetString()!, h.GetProperty("delivery").GetString()!, h.GetProperty("detail").GetString()))];
+
+    /// <summary>What <paramref name="path"/> got, as <c>status reminder firingSince</c>.</summary>
+    private string[] Got(string path) =>
+    [
+        .. _receiver.Deliveries.Where(d => d.Path == path).Select(d =>
+            $"{d.Json.GetProperty("status").GetString()} {(d.Json.TryGetProperty("reminder", out var r) && r.GetBoolean() ? "reminder" : "-")} {d.Json.GetProperty("firingSince").GetDateTimeOffset():HH:mm}"),
+    ];
+
+    [Fact]
+    public async Task A_resolve_still_due_to_a_channel_that_stays_down_is_given_up_once_the_group_expiry_passes()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(channels: [_hook, down]));
+        int DownGot() => _receiver.Deliveries.Count(d => d.Path == "/down");
+
+        // Fires to both, then resolves (still in the results, below the threshold) while Down fails: its resolve stays
+        // due, and is sent again on each evaluation while the group stays OK.
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        failing = true;
+        await Errors("api", 1, T0.AddMinutes(5).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(5), Ct);
+        await Errors("api", 1, T0.AddHours(1).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddHours(1), Ct);
+        Assert.Equal(1 + 3 + 3, DownGot());
+
+        // A day after Down's firing notification (the group expiry for a 10s interval), the resolve is given up and
+        // recorded once; Down isn't tried again.
+        await Errors("api", 1, T0.AddDays(1).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddDays(1), Ct);
+        Assert.Equal(1 + 3 + 3, DownGot());
+        Assert.Equal(("resolved", "failed", $"{AlertEvaluator.GivenUpResolveDetail} 1d: the resolve still due is not sent to Down."), (await Details(id, "@Service = api"))[0]);
+        var count = (await Details(id)).Count;
+        await Errors("api", 1, T0.AddDays(1).AddMinutes(1).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddDays(1).AddMinutes(1), Ct);
+        Assert.Equal((1 + 3 + 3, count), (DownGot(), (await Details(id)).Count));
+        Assert.Equal("ok", (await Groups(id))["@Service = api"].GetProperty("status").GetString());
+        Assert.Equal(["firing - 12:00", "resolved - 12:00"], Got("/hook"));
+    }
+
+    [Fact]
+    public async Task A_channel_still_showing_the_earlier_firing_is_reminded_of_it_once_the_suppression_passes_while_the_other_gets_the_firing()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(suppressFor: "15m", channels: [_hook, down]));
+
+        // Fires to both (12:00), resolves while Down fails (its resolve stays due), and fires again at 12:10 within both
+        // channels' suppression: nothing is sent, Down still shows the first firing.
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(5), Ct);
+        failing = false;
+        await Errors("api", 4, T0.AddMinutes(10).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(10), Ct);
+
+        // Still firing once the window passes: Down is reminded of the firing it shows (since 12:00), Hook gets this
+        // firing (since 12:10) as a new one. Each resolve then says when the firing it got started.
+        await Errors("api", 4, T0.AddMinutes(16).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(16), Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(20), Ct);
+        Assert.Equal(["firing - 12:00", "resolved - 12:00", "resolved - 12:00", "resolved - 12:00", "firing reminder 12:00", "resolved - 12:00"], Got("/down"));
+        Assert.Equal(["firing - 12:00", "resolved - 12:00", "firing - 12:10", "resolved - 12:10"], Got("/hook"));
+        Assert.Equal(
+            [("resolved", "sent"), ("reminder", "sent"), ("fired", "sent"), ("fired", "suppressed")],
+            (await History(id)).Take(4).Select(h => (h.Kind, h.Delivery)));
+    }
+
+    [Fact]
+    public async Task An_ungrouped_rule_whose_resolve_failed_gets_a_fresh_firing_once_the_suppression_passes_as_before()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(query: "select count(*) where @Level = 'Error'", suppressFor: "15m", channels: [_hook, down]));
+
+        // The same timeline as a group's: an ungrouped rule's failed resolve isn't kept, so the firing again within the
+        // suppression starts afresh on both channels, and each gets it as a new firing once the window passes.
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(5), Ct);
+        failing = false;
+        await Errors("api", 4, T0.AddMinutes(10).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(10), Ct);
+        Assert.Equal(("fired", "suppressed"), (await History(id)).Select(h => (h.Kind, h.Delivery)).First());
+        await Errors("api", 4, T0.AddMinutes(16).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(16), Ct);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(20), Ct);
+        Assert.Equal(["firing - 12:00", "resolved - 12:00", "resolved - 12:00", "resolved - 12:00", "firing - 12:10", "resolved - 12:10"], Got("/down"));
+        Assert.Equal(["firing - 12:00", "resolved - 12:00", "firing - 12:10", "resolved - 12:10"], Got("/hook"));
+        Assert.All(_receiver.Deliveries, d => Assert.Equal(JsonValueKind.Null, d.Json.GetProperty("group").ValueKind));
+    }
+
+    [Fact]
+    public async Task A_resolve_still_due_when_a_muted_group_fires_again_outside_its_suppression_is_recorded_given_up()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var failing = false;
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(failing && d.Path == "/down" ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(suppressFor: "0s", channels: [down]));
+        await Errors("api", 4, T0.AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0, Ct);
+        failing = true;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+        failing = false;
+
+        // Muted, it fires again before its resolve is sent again: the resolve is given up, recorded so.
+        var group = (await Groups(id))["@Service = api"].GetProperty("id").GetString();
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}/groups/{group}/muted", new { muted = true }, Ct)).EnsureSuccessStatusCode();
+        await Errors("api", 4, T0.AddMinutes(2).AddSeconds(-10));
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        var details = await Details(id);
+        Assert.Contains(("resolved", "muted", $"{AlertEvaluator.MutedResolveDetail} Down."), details);
+        Assert.Contains(("fired", "muted", null), details);
+        Assert.Equal(1 + 3, _receiver.Deliveries.Count);
+    }
+
+    [Fact]
+    public async Task A_resolve_sent_again_names_the_channels_skipped_for_it()
+    {
+        var down = await AlertTests.CreateChannel(_client, "Down", "webhook", _receiver.Url + "/down");
+        var (hookFails, downFails) = (false, false);
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(
+            (d.Path == "/hook" && hookFails) || (d.Path == "/down" && downFails) ? HttpStatusCode.InternalServerError : null);
+        var id = await Create(Rule(threshold: 0, suppressFor: "0s", channels: [_hook, down]));
+        foreach (var service in new[] { "a", "b", "c" })
+        {
+            await Errors(service, 1, T0.AddSeconds(-10));
+        }
+
+        await Runner.EvaluateAsync(id, T0, Ct);
+
+        // All three resolve while both channels fail: every resolve stays due on both.
+        (hookFails, downFails) = (true, true);
+        await Runner.EvaluateAsync(id, T0.AddMinutes(1), Ct);
+
+        // Hook answers again; Down fails a's resolve and b's, so is skipped for c's: c's entry says so.
+        hookFails = false;
+        await Runner.EvaluateAsync(id, T0.AddMinutes(2), Ct);
+        Assert.Equal(("resolved", "sent", $"Down: {AlertEvaluator.SkippedError}"), (await Details(id, "@Service = c"))[0]);
+        Assert.Equal(["a", "b", "c"], (await Groups(id)).Keys.Select(k => k[^1..]).Order());
+    }
+
     [Fact]
     public async Task A_failed_sign_in_to_smtp_is_tried_once_per_evaluation_not_once_per_group()
     {
