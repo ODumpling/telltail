@@ -384,6 +384,9 @@ export type AggregateResult = { columns: ResultColumn[]; rows: unknown[][]; trun
 export const isAggregateQuery = (text: string) =>
   /^\s*select(?![\p{L}\p{N}_.])\s*(?!(?:like|ci_contains|matches|in|not)(?![\p{L}\p{N}_.]))[@\p{L}_]/iu.test(text)
 
+/** Same rule as the server: `metric`, a function name and `(` (so `metric = 1` stays a filter on an attribute called metric). */
+export const isMetricQuery = (text: string) => /^\s*metric\s+[\p{L}_][\p{L}\p{N}_]*\s*\(/iu.test(text)
+
 /** Server maximum (`EventAggregation.MaxLimit`; `Query:MaxRows` may lower it). */
 export const aggregateRowLimit = 10_000
 
@@ -411,17 +414,21 @@ export const dropsGroups = (query: string) =>
 
 type InvalidQueryProblem = { errors?: { query?: string[] }; position?: number; length?: number }
 
-/** Runs a TQL `select` over the time range (a relative range is resolved when it runs). Reset it to rerun. */
+/**
+ * Runs a TQL `select` (or a `metric` query, which signals don't narrow) over the time range (a relative range is
+ * resolved when it runs). Reset it to rerun.
+ */
 export const aggregateQuery = ({
   query,
   range = {},
-  signals = noSignals,
+  signals: selected = noSignals,
 }: {
   query: string
   range?: TimeRange
   signals?: SelectedSignals
-}) =>
-  queryOptions({
+}) => {
+  const signals = isMetricQuery(query) ? noSignals : selected
+  return queryOptions({
     queryKey: ['query', { query, ...range, ...(signals.ids.length > 0 && { signals: signals.key }) }],
     queryFn: async (): Promise<AggregateQueryResult> => {
       const bounds = resolveTimeRange(range)
@@ -431,6 +438,7 @@ export const aggregateQuery = ({
     gcTime: 0,
     structuralSharing: false, // it would copy raw JSON numbers into plain objects
   })
+}
 
 /** `POST /api/query` over concrete bounds; `signals` ids are ANDed with the query's `where` by the server. */
 async function runAggregate(query: string, bounds: { from?: string; to?: string }, signals: number[]): Promise<AggregateResult> {
@@ -1059,7 +1067,7 @@ export type SpanStorage = {
   segments: Segment[]
 }
 
-/** `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events and spans. */
+/** `totalRows`, `hotRows`, `segment*`: events. `totalBytes`: everything on disk, events, spans and metrics. */
 export type StorageUsage = {
   totalRows: number
   totalBytes: number
@@ -1071,6 +1079,8 @@ export type StorageUsage = {
   /** Newest data first. */
   segments: Segment[]
   spans: SpanStorage
+  /** Metric data points, like `spans`. */
+  metrics?: SpanStorage
   /** Since the server started; `null` until the first pass. */
   lastRetentionRun: RetentionRun | null
 }
@@ -1212,7 +1222,8 @@ export async function changeStorageMigration(action: 'pause' | 'resume' | 'cutov
 
 /**
  * One retention pass. `eventsCutoff` is `null` when events are kept forever; `error` is set if it failed. `rowsDeleted`
- * counts events and spans; `spansDeleted` of them were spans. `paused`: skipped while a ClickHouse cutover ran.
+ * counts events, spans and metric data points; `spansDeleted` of them were spans, `metricPointsDeleted` data points.
+ * `paused`: skipped while a ClickHouse cutover ran.
  */
 export type RetentionRun = {
   startedAt: string
@@ -1221,6 +1232,7 @@ export type RetentionRun = {
   segmentsDeleted: number
   rowsDeleted: number
   spansDeleted?: number
+  metricPointsDeleted?: number
   paused?: boolean
   bytesDeleted: number
   auditEntriesDeleted: number
@@ -1236,6 +1248,7 @@ export type EventRetentionRule = { filter: string; days: number }
 export type RetentionSettings = {
   eventsDays: number | null
   spansDays: number | null
+  metricsDays?: number | null
   auditDays: number | null
   eventRules?: EventRetentionRule[]
 }
@@ -2170,3 +2183,47 @@ export async function importTemplates(
   const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
   throw new ApiError(`POST ${path} failed: ${response.status}`, problem?.errors, problem?.title, response.status)
 }
+
+export type MetricType = 'gauge' | 'sum' | 'histogram'
+
+/** One metric with a data point in the range: what its newest points say about it. */
+export type MetricInfo = {
+  name: string
+  type: MetricType
+  unit: string | null
+  description: string | null
+  /** `Delta`, `Cumulative` or `Unspecified` (gauges). */
+  temporality: string
+  monotonic: boolean
+  points: number
+  lastSeen: string
+}
+
+/** Attribute and resource attribute names on a metric's newest data points. */
+export type MetricAttributes = { attributes: string[]; resource: string[] }
+
+const rangeParams = (range: TimeRange) => {
+  const bounds = resolveTimeRange(range)
+  const params = new URLSearchParams()
+  if (bounds.from) params.set('from', bounds.from)
+  if (bounds.to) params.set('to', bounds.to)
+  return params
+}
+
+/** Metrics with a data point in the range, by name then type (`GET /api/metrics`). */
+export const metricsQuery = (range: TimeRange = {}) =>
+  queryOptions({
+    queryKey: ['metrics', 'list', range],
+    queryFn: () => getJson<MetricInfo[]>(`/api/metrics?${rangeParams(range)}`),
+  })
+
+/** A metric's attribute names, for its filter and group by (`GET /api/metrics/attributes`). */
+export const metricAttributesQuery = (name: string, range: TimeRange = {}) =>
+  queryOptions({
+    queryKey: ['metrics', 'attributes', name, range],
+    queryFn: () => {
+      const params = rangeParams(range)
+      params.set('name', name)
+      return getJson<MetricAttributes>(`/api/metrics/attributes?${params}`)
+    },
+  })

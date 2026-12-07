@@ -132,7 +132,7 @@ describe('Settings > Storage', () => {
     expect(screen.getByRole('link', { name: 'Retention settings' })).toHaveAttribute('href', '/settings/retention')
   })
 
-  it('counts deleted spans apart from events, and says when a pass was skipped for a cutover', async () => {
+  it('counts deleted spans and metric data points apart from events, and says when a pass was skipped for a cutover', async () => {
     const run = {
       startedAt: '2026-12-03T11:00:00Z',
       finishedAt: '2026-12-03T11:00:01Z',
@@ -140,6 +140,7 @@ describe('Settings > Storage', () => {
       segmentsDeleted: 2,
       rowsDeleted: 1_500,
       spansDeleted: 400,
+      metricPointsDeleted: 100,
       bytesDeleted: 3 * 1024 * 1024,
       auditEntriesDeleted: 0,
       error: null,
@@ -151,7 +152,7 @@ describe('Settings > Storage', () => {
     renderApp('/settings/storage')
 
     expect(await screen.findByText(/^Last run/)).toHaveTextContent(
-      `deleted 2 segments (${(1_100).toLocaleString()} events, 400 spans, 3.0 MB).`,
+      `deleted 2 segments (${(1_000).toLocaleString()} events, 400 spans, 100 metric data points, 3.0 MB).`,
     )
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
     expect(await screen.findByText(/skipped while a ClickHouse cutover was running/)).toBeInTheDocument()
