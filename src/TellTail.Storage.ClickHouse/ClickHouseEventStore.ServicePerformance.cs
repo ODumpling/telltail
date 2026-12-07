@@ -24,11 +24,16 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
     /// </summary>
     internal long ServicePerformanceSpillBytes { get; set; } = 512L * 1024 * 1024;
 
-    public Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
-        GetRequestStatsAsync(query, "request_service", cancellationToken);
+    public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        (await GetRequestStatsAsync(query, "request_service", null, cancellationToken)).Rows;
 
-    public Task<IReadOnlyList<RequestStatsRow>> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
-        GetRequestStatsAsync(Required(query) with { Operation = null }, "request_name", cancellationToken);
+    /// <inheritdoc />
+    public async Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
+    {
+        var (rows, total, selected) = await GetRequestStatsAsync(Required(query) with { Operation = null }, "request_name", query.Operation, cancellationToken);
+        return new ServiceOperationStats(
+            rows, (total ?? new RequestStatsRow(null, RequestStats.None, RequestStats.None)) with { Name = query.Service }, selected);
+    }
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
@@ -97,13 +102,29 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
         }, cancellationToken);
     }
 
-    // Per service or name: both periods' numbers in one aggregation, conditional on the period (the If combinators).
-    private async Task<IReadOnlyList<RequestStatsRow>> GetRequestStatsAsync(
-        ServicePerformanceQuery query, string key, CancellationToken cancellationToken)
+    /// <summary>
+    /// Per service or name: both periods' numbers in one aggregation, conditional on the period (the If combinators);
+    /// the first <see cref="ServicePerformanceQuery.Limit"/> rows in order. For operations, also the whole service's row
+    /// (a grouping set without the key, so the requests are read and deduplicated once) and the selected operation's,
+    /// ranked apart so neither counts toward the limit or is cut off by it.
+    /// </summary>
+    private async Task<(IReadOnlyList<RequestStatsRow> Rows, RequestStatsRow? Total, RequestStatsRow? Selected)> GetRequestStatsAsync(
+        ServicePerformanceQuery query, string key, string? selected, CancellationToken cancellationToken)
     {
         var parameters = new ClickHouseParameterCollection();
         var requests = Requests(query, query.PreviousFrom, parameters);
         parameters.AddParameter("perf_limit", query.Limit);
+        // grouping() is 1 on the row aggregated over every name (the standard's meaning, pinned by the setting).
+        var operations = key == "request_name";
+        var (isTotal, grouping) = operations
+            ? ("grouping(request_name) = 1", "GROUPING SETS ((request_name), ())")
+            : ("toUInt8(0)", key);
+        var pick = "";
+        if (selected is not null)
+        {
+            pick = " OR (NOT is_total AND row_key = {perf_selected:String})";
+            parameters.AddParameter("perf_selected", selected);
+        }
         var order = query.Sort switch
         {
             RequestSort.Errors => "toFloat64(current_errors)",
@@ -117,30 +138,55 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
         // Without requests in a period, its quantiles are NaN (read as null); rows with none in the range sort last.
         var sql =
             $$"""
-            SELECT {{key}} AS row_key,
-                   countIf(is_current) AS current_requests,
-                   countIf(is_current AND request_status = '{{SpanStatuses.Error}}') AS current_errors,
-                   quantilesExactInclusiveIf(0.5, 0.95, 0.99)(toFloat64(request_duration), is_current) AS current_latency,
-                   countIf(NOT is_current) AS previous_requests,
-                   countIf(NOT is_current AND request_status = '{{SpanStatuses.Error}}') AS previous_errors,
-                   quantilesExactInclusiveIf(0.5, 0.95, 0.99)(toFloat64(request_duration), NOT is_current) AS previous_latency
-            FROM ({{requests}})
-            GROUP BY row_key
-            ORDER BY current_requests = 0, if(current_requests > 0, {{order}}, 0) DESC,
-                     previous_requests DESC, row_key ASC NULLS FIRST
-            LIMIT {perf_limit:UInt32}
-            {{Spill}}
+            SELECT row_key, is_total, position <= {perf_limit:UInt32} AS listed,
+                   current_requests, current_errors, current_latency, previous_requests, previous_errors, previous_latency
+            FROM (
+                SELECT *, row_number() OVER (
+                           PARTITION BY is_total
+                           ORDER BY current_requests = 0, if(current_requests > 0, {{order}}, 0) DESC,
+                                    previous_requests DESC, row_key ASC NULLS FIRST) AS position
+                FROM (
+                    SELECT {{key}} AS row_key, {{isTotal}} AS is_total,
+                           countIf(is_current) AS current_requests,
+                           countIf(is_current AND request_status = '{{SpanStatuses.Error}}') AS current_errors,
+                           quantilesExactInclusiveIf(0.5, 0.95, 0.99)(toFloat64(request_duration), is_current) AS current_latency,
+                           countIf(NOT is_current) AS previous_requests,
+                           countIf(NOT is_current AND request_status = '{{SpanStatuses.Error}}') AS previous_errors,
+                           quantilesExactInclusiveIf(0.5, 0.95, 0.99)(toFloat64(request_duration), NOT is_current) AS previous_latency
+                    FROM ({{requests}})
+                    GROUP BY {{grouping}}
+                )
+            )
+            WHERE is_total OR position <= {perf_limit:UInt32}{{pick}}
+            ORDER BY is_total, position
+            {{Spill}}, force_grouping_standard_compatibility = 1
             """;
 
         return await ReadAsync(sql, parameters, async reader =>
         {
             var rows = new List<RequestStatsRow>();
+            RequestStatsRow? total = null, chosen = null;
             while (await reader.ReadAsync(cancellationToken))
             {
-                rows.Add(new RequestStatsRow(NullableString(reader, 0), ReadStats(reader, 1), ReadStats(reader, 4)));
+                var row = new RequestStatsRow(NullableString(reader, 0), ReadStats(reader, 3), ReadStats(reader, 6));
+                if (Convert.ToBoolean(reader.GetValue(1), CultureInfo.InvariantCulture))
+                {
+                    total = row;
+                    continue;
+                }
+
+                if (Convert.ToBoolean(reader.GetValue(2), CultureInfo.InvariantCulture))
+                {
+                    rows.Add(row);
+                }
+
+                if (selected is not null && row.Name == selected)
+                {
+                    chosen = row;
+                }
             }
 
-            return rows;
+            return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
         }, cancellationToken);
     }
 

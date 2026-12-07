@@ -30,9 +30,10 @@ public interface IServicePerformanceQuery
 
     /// <summary>
     /// Per operation of <see cref="ServicePerformanceQuery.Service"/>: as <see cref="GetServicesAsync"/>, the rows named
-    /// by span name.
+    /// by span name (at most <see cref="ServicePerformanceQuery.Limit"/>); with the service's own numbers and, when
+    /// <see cref="ServicePerformanceQuery.Operation"/> is set, that operation's (listed or not), all from one pass.
     /// </summary>
-    Task<IReadOnlyList<RequestStatsRow>> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default);
+    Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// How many requests of <see cref="ServicePerformanceQuery.Service"/> (and <see cref="ServicePerformanceQuery.Operation"/>
@@ -69,7 +70,10 @@ public sealed record ServicePerformanceQuery
     /// <summary>The service whose operations, histogram or series are read (required for those); a filter on the services listed.</summary>
     public string? Service { get; init; }
 
-    /// <summary>Only this operation (span name) of the service, for the services listed, the histogram and the series (not the operations).</summary>
+    /// <summary>
+    /// Only this operation (span name) of the service, for the services listed, the histogram and the series; for the
+    /// operations, the one whose numbers come alongside (<see cref="ServiceOperationStats.Selected"/>).
+    /// </summary>
     public string? Operation { get; init; }
 
     /// <summary>Most rows of a list.</summary>
@@ -106,6 +110,13 @@ public sealed record RequestStats(long Requests, long Errors, double? P50Ns, dou
 
 /// <summary>A service or operation (<paramref name="Name"/>) in the range and in the previous period.</summary>
 public sealed record RequestStatsRow(string? Name, RequestStats Current, RequestStats Previous);
+
+/// <summary>
+/// A service's operations in <see cref="ServicePerformanceQuery.Sort"/> order, the service's own numbers
+/// (<paramref name="Total"/>, named by the service; no requests when it has none) and the selected operation's
+/// (<paramref name="Selected"/>: null when none was asked for, or when it has no requests in either period).
+/// </summary>
+public sealed record ServiceOperationStats(IReadOnlyList<RequestStatsRow> Operations, RequestStatsRow Total, RequestStatsRow? Selected);
 
 /// <summary>Requests starting in [<paramref name="Start"/>, <paramref name="Start"/> + step).</summary>
 public sealed record RequestStatsPoint(DateTimeOffset Start, RequestStats Stats);

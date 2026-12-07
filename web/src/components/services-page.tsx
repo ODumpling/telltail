@@ -77,6 +77,11 @@ export function ServicesPage() {
                 <span className="text-muted-foreground" title="Spans without a service.name">
                   unknown
                 </span>
+              ) : row.name === '' ? (
+                // No page of its own: an empty path segment doesn't name it.
+                <span className="text-muted-foreground" title="Spans with an empty service.name">
+                  (empty)
+                </span>
               ) : (
                 <Link
                   to="/services/$service"

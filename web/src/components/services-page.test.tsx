@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import type { Options } from 'uplot'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
-import type { RequestStats, ServiceLatency, ServiceOperations, ServicePerformance, ServiceSeries } from '@/lib/api'
+import type { PerformanceRow, RequestStats, ServiceLatency, ServiceOperations, ServicePerformance, ServiceSeries } from '@/lib/api'
 
 // uPlot draws on a canvas jsdom doesn't have; record what the charts are given instead.
 const plots = vi.hoisted(() => [] as { options: Options; data: (number | null)[][] }[])
@@ -40,6 +40,8 @@ const services: ServicePerformance = {
     { name: 'checkout', current: stats(7200, 72, 180e6), previous: stats(3600, 0, 120e6) },
     { name: null, current: stats(10, 0, 1e6), previous: stats(0, 0, null) },
     { name: 'legacy', current: stats(0, 0, null), previous: stats(5, 1, 7e6) },
+    { name: '', current: stats(2, 0, 1e6), previous: stats(0, 0, null) },
+    { name: 'team/api', current: stats(1, 0, 1e6), previous: stats(0, 0, null) },
   ],
 }
 
@@ -50,11 +52,15 @@ const operations: ServiceOperations = {
   service: 'checkout',
   truncated: false,
   total: { name: 'checkout', current: stats(7200, 72, 180e6), previous: stats(3600, 0, 120e6) },
+  selected: null,
   operations: [
     { name: 'GET /orders/{id}', current: stats(7000, 70, 150e6), previous: stats(3500, 0, 100e6) },
     { name: 'POST /pay', current: stats(200, 2, 900e6), previous: stats(100, 0, 800e6) },
   ],
 }
+
+// An operation past the ones listed.
+const hidden: PerformanceRow = { name: 'GET /rare', current: stats(3, 1, 4_200e6), previous: stats(0, 0, null) }
 
 const latency: ServiceLatency = {
   from,
@@ -84,7 +90,11 @@ function stubApi() {
     if (url.pathname === '/api/auth/state') return signedIn()
     if (url.pathname === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
     if (url.pathname === '/api/traces/services') return Response.json(services)
-    if (url.pathname.endsWith('/operations')) return Response.json(operations)
+    if (url.pathname.endsWith('/operations')) {
+      // The asked-for operation's numbers, listed or not.
+      const operation = url.searchParams.get('operation')
+      return Response.json({ ...operations, selected: operation === null ? null : ([...operations.operations, hidden].find((o) => o.name === operation) ?? null) })
+    }
     if (url.pathname.endsWith('/latency')) return Response.json({ ...latency, operation: url.searchParams.get('operation') })
     if (url.pathname.endsWith('/series')) return Response.json(series)
     if (url.pathname === '/api/traces') return Response.json({ traces: [], truncated: false })
@@ -139,9 +149,61 @@ describe('Services page', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/services/checkout'))
     expect(router.state.location.search).toMatchObject({ from, to })
   })
+
+  it('links a service with a slash in its name to its own page, and an empty name to none', async () => {
+    const fetchMock = stubApi()
+    const user = userEvent.setup()
+    const { router } = renderApp('/services')
+    const rows = within(await screen.findByRole('table', { name: 'Services' })).getAllByRole('row')
+
+    expect(within(rows[4]).getByText('(empty)')).toBeInTheDocument()
+    expect(within(rows[4]).queryByRole('link')).toBeNull()
+
+    // The '/' escaped in the path, read back by the page, and escaped again to the server.
+    const link = within(rows[5]).getByRole('link', { name: 'team/api' })
+    expect(link.getAttribute('href')).toMatch(/^\/services\/team%2Fapi(\?|$)/)
+    await user.click(link)
+    await waitFor(() => expect(router.state.location.pathname).toBe('/services/team%2Fapi'))
+    expect(await screen.findByRole('heading', { name: 'team/api' })).toBeInTheDocument()
+    await waitFor(() => expect(requested(fetchMock, '/operations').at(-1)?.pathname).toBe('/api/traces/services/team%2Fapi/operations'))
+  })
 })
 
 describe('Service page', () => {
+  it('refreshes every panel, also on a fixed range', async () => {
+    const fetchMock = stubApi()
+    const user = userEvent.setup()
+    renderApp(`/services/checkout?from=${from}&to=${to}`)
+    await screen.findByRole('region', { name: 'Latency histogram' })
+    const counts = () => ['/operations', '/latency', '/series'].map((suffix) => requested(fetchMock, suffix).length)
+    await waitFor(() => expect(counts()).toEqual([1, 1, 1]))
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    // The charts and histogram are read again although their range (and so their keys) didn't change.
+    await waitFor(() => expect(counts().every((n) => n >= 2)).toBe(true))
+    expect(await screen.findByRole('region', { name: 'Latency histogram' })).toBeInTheDocument()
+  })
+
+  it('shows the numbers of an operation past the ones listed', async () => {
+    const fetchMock = stubApi()
+    renderApp(`/services/checkout?operation=${encodeURIComponent('GET /rare')}`)
+
+    expect(await screen.findByText('1 error')).toBeInTheDocument()
+    expect(screen.queryByText(/^No numbers/)).toBeNull()
+    expect(requested(fetchMock, '/operations').at(-1)!.searchParams.get('operation')).toBe('GET /rare')
+  })
+
+  it('reads a blank operation as every operation', async () => {
+    const fetchMock = stubApi()
+    const { router } = renderApp('/services/checkout?operation=')
+
+    expect(await screen.findByRole('table', { name: 'Operations' })).toBeInTheDocument()
+    expect(router.state.location.search.operation).toBeUndefined()
+    expect(requested(fetchMock, '/operations').at(-1)!.searchParams.has('operation')).toBe(false)
+    expect(screen.queryByRole('button', { name: 'Show all operations' })).toBeNull()
+  })
+
   it('shows the numbers, charts, histogram and operations over the range the operations list read', async () => {
     plots.length = 0
     const fetchMock = stubApi()

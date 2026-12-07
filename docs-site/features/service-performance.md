@@ -11,7 +11,7 @@ A request is:
 
 A request belongs to its span's service (`service.name`), and its **operation** is its span name, such as `GET /orders/{id}`. Its latency is the span's duration, and it failed when its status is `Error`.
 
-Services whose spans carry no kind (every span `Unspecified` or `Internal`) count their root spans only. A child span with a parent in another service would be an entry into the service too, but telling that takes a join over the trace, which these one-pass queries don't make. Spans without a service are listed as **unknown** (they have no page of their own).
+Services whose spans carry no kind (every span `Unspecified` or `Internal`) count their root spans only. A child span with a parent in another service would be an entry into the service too, but telling that takes a join over the trace, which these one-pass queries don't make. Spans without a service are listed as **unknown**, and spans whose service name is empty as **(empty)**; neither has a page of its own.
 
 A request sent more than once (an export retried after a lost response) counts once, as its first stored copy, like the trace list and waterfall.
 
@@ -58,10 +58,10 @@ A bucket includes its lower bound and excludes its upper one, as the filter does
 All take `from` (default an hour before `to`, or `Query:MaxRange` when shorter) and `to` (default now), are read like `GET /api/traces` (a signed-in user or a read key), stop at `Query:Timeout` and refuse a range past `Query:MaxRange` (`range_too_large`). Durations are in nanoseconds; `rate` is per second; `errorRate` and percentiles are null without requests. A service name with a `/` is sent escaped (`%2F`).
 
 - `GET /api/traces/services?from=&to=&sort=&limit=` → `{ from, to, previousFrom, services, truncated }`: each `{ name, current, previous }` with `{ requests, rate, errors, errorRate, p50Ns, p95Ns, p99Ns }`. `sort` is `requests` (default), `errors`, `errorRate`, `p50`, `p95` or `p99`; `limit` 1 to 1000 (default 1000).
-- `GET /api/traces/services/{service}/operations?from=&to=&sort=&limit=` → `{ from, to, previousFrom, service, total, operations, truncated }`: the same per operation, and the service's own numbers (`total`).
+- `GET /api/traces/services/{service}/operations?from=&to=&sort=&limit=&operation=` → `{ from, to, previousFrom, service, total, selected, operations, truncated }`: the same per operation, the service's own numbers (`total`) and, given an `operation`, that operation's (`selected`), whether or not it is among those listed (null when it has no requests in either period). A blank `operation` is every operation, here and below.
 - `GET /api/traces/services/{service}/latency?from=&to=&operation=` → `{ from, to, previousFrom, service, operation, buckets }`: each `{ minNs, maxNs, current, previous }` (`maxNs` null for the last bucket).
 - `GET /api/traces/services/{service}/series?from=&to=&operation=` → `{ from, to, stepSeconds, service, operation, points }`: each `{ start, stats }` for a step with requests (the rate over the part of the step in the range).
 
 ## How it's computed
 
-Both stores read the requests of the range and of the previous period in one pass, counting each period with conditional aggregation; a service's queries read only its spans (ClickHouse orders spans by service, then start). On ClickHouse, the aggregation that keeps one copy of each request spills to disk past 512 MiB.
+Both stores read the requests of the range and of the previous period in one pass, counting each period with conditional aggregation; a service's operations and its own numbers come from the same pass. On ClickHouse, which orders spans by service, then start, a service's queries read only its spans, and the aggregation that keeps one copy of each request spills to disk past 512 MiB. The embedded store's span segments are sorted by trace, then start, so its queries read every span stored in the two periods and keep the service's.

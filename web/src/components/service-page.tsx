@@ -10,6 +10,7 @@ import {
   queryErrorMessage,
   serviceLatencyQuery,
   serviceOperationsQuery,
+  serviceQueriesKey,
   serviceSeriesQuery,
   type PerformanceRow,
   type PerformanceSort,
@@ -40,16 +41,24 @@ export function ServicePage({ service }: { service: string }) {
   )
   const navigate = useNavigate({ from: '/services/$service' })
   const queryClient = useQueryClient()
-  const operationsQuery = serviceOperationsQuery(service, range, sort)
-  // A new order keeps the list (and the range the panels show) until the reordered one arrives.
-  const operations = useQuery({ ...operationsQuery, placeholderData: keepPreviousData })
+  // A new order or operation keeps the list (and the range the panels show) until the new one arrives; the panels then
+  // read the range it did.
+  const operations = useQuery({ ...serviceOperationsQuery(service, range, sort, operation), placeholderData: keepPreviousData })
   const data = operations.data
   const shown = useMemo<TimeRange | null>(() => (data ? { from: data.from, to: data.to } : null), [data])
-  const latency = useQuery({ ...serviceLatencyQuery(service, operation, shown ?? {}), enabled: shown !== null })
-  const series = useQuery({ ...serviceSeriesQuery(service, operation, shown ?? {}), enabled: shown !== null })
-  const selected = operation === undefined ? data?.total : data?.operations.find((o) => o.name === operation)
+  const ready = shown !== null && !operations.isPlaceholderData
+  const latency = useQuery({ ...serviceLatencyQuery(service, operation, shown ?? {}), enabled: ready })
+  const series = useQuery({ ...serviceSeriesQuery(service, operation, shown ?? {}), enabled: ready })
+  // The operation's own numbers (listed or not); its row meanwhile, while they load.
+  const selected =
+    operation === undefined
+      ? data?.total
+      : data?.selected?.name === operation
+        ? data.selected
+        : data?.operations.find((o) => o.name === operation)
 
-  const reload = () => void queryClient.resetQueries({ queryKey: operationsQuery.queryKey, exact: true })
+  // Every panel: on a fixed range their keys don't change, so resetting the list alone would leave them as they were.
+  const reload = () => void queryClient.resetQueries({ queryKey: serviceQueriesKey(service) })
   const applyRange = (next: TimeRange) =>
     void navigate({ search: (prev) => ({ ...prev, range: next.range, from: next.from, to: next.to }) })
   const applySort = (next: PerformanceSort) =>
@@ -109,10 +118,10 @@ export function ServicePage({ service }: { service: string }) {
         <>
           {selected ? (
             <Tiles row={selected} />
+          ) : operations.isPlaceholderData ? (
+            <div className="h-24" aria-hidden />
           ) : (
-            <p className="text-sm text-muted-foreground">
-              No numbers for {operation}: it has no requests in this time range or the one before, or isn’t among the operations listed.
-            </p>
+            <p className="text-sm text-muted-foreground">No numbers for {operation}: it has no requests in this time range or the one before.</p>
           )}
 
           <Panel query={series} what="the charts">
@@ -159,17 +168,24 @@ export function ServicePage({ service }: { service: string }) {
                 sort={sort}
                 onSort={applySort}
                 selected={(row) => row.name === operation}
-                name={(row) => (
-                  <button
-                    type="button"
-                    className="max-w-full truncate text-left font-medium hover:underline"
-                    aria-pressed={row.name === operation}
-                    title={row.name === operation ? 'Show all operations' : `Show ${row.name} only`}
-                    onClick={() => chooseOperation(row.name === operation ? undefined : (row.name ?? undefined))}
-                  >
-                    {row.name}
-                  </button>
-                )}
+                name={(row) =>
+                  // An unnamed span's operation can't be chosen: a blank operation is every operation.
+                  !row.name ? (
+                    <span className="text-muted-foreground" title="Spans with an empty name">
+                      (empty)
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="max-w-full truncate text-left font-medium hover:underline"
+                      aria-pressed={row.name === operation}
+                      title={row.name === operation ? 'Show all operations' : `Show ${row.name} only`}
+                      onClick={() => chooseOperation(row.name === operation ? undefined : (row.name ?? undefined))}
+                    >
+                      {row.name}
+                    </button>
+                  )
+                }
                 actions={(row) => (
                   <Link
                     to="/traces"

@@ -57,9 +57,13 @@ public static class ServicePerformanceEndpoints
         return TypedResults.Ok(new ServicesDto(query.From, query.To, query.PreviousFrom, Rows(rows, query), rows.Count > query.Limit));
     }
 
-    /// <summary>As <see cref="ListServices"/>, per operation (span name) of <c>service</c>, plus the service's <c>total</c>.</summary>
+    /// <summary>
+    /// As <see cref="ListServices"/>, per operation (span name) of <c>service</c>, plus the service's <c>total</c> and,
+    /// given an <c>operation</c>, that operation's numbers as <c>selected</c> (listed or not; null when it has no requests
+    /// in either period), from the same pass.
+    /// </summary>
     private static async Task<IResult> ListOperations(
-        string service, IServicePerformanceQuery store, DateTimeOffset? from, DateTimeOffset? to, string? sort, int? limit,
+        string service, string? operation, IServicePerformanceQuery store, DateTimeOffset? from, DateTimeOffset? to, string? sort, int? limit,
         IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         var (query, problem) = Prepare(from, to, sort, limit, limits.Value, time);
@@ -68,16 +72,11 @@ public static class ServicePerformanceEndpoints
             return problem!;
         }
 
-        var name = Unescape(service);
-        query = query with { Service = name };
-        // The service's own numbers too (one row, the same filter without the grouping by name), alongside.
-        var operations = store.GetOperationsAsync(query with { Limit = query.Limit + 1 }, cancellationToken);
-        var total = store.GetServicesAsync(query with { Limit = 1 }, cancellationToken);
-        await Task.WhenAll(operations, total);
-        var rows = await operations;
-        var summary = (await total).FirstOrDefault() ?? new RequestStatsRow(name, RequestStats.None, RequestStats.None);
+        query = query with { Service = Unescape(service), Operation = Blank(operation) };
+        var stats = await store.GetOperationsAsync(query with { Limit = query.Limit + 1 }, cancellationToken);
         return TypedResults.Ok(new OperationsDto(
-            query.From, query.To, query.PreviousFrom, name, Row(summary, query), Rows(rows, query), rows.Count > query.Limit));
+            query.From, query.To, query.PreviousFrom, query.Service, Row(stats.Total, query),
+            stats.Selected is { } selected ? Row(selected, query) : null, Rows(stats.Operations, query), stats.Operations.Count > query.Limit));
     }
 
     /// <summary>
@@ -94,9 +93,9 @@ public static class ServicePerformanceEndpoints
             return problem!;
         }
 
-        query = query with { Service = Unescape(service), Operation = operation };
+        query = query with { Service = Unescape(service), Operation = Blank(operation) };
         var buckets = await store.GetLatencyHistogramAsync(query, cancellationToken);
-        return TypedResults.Ok(new LatencyDto(query.From, query.To, query.PreviousFrom, query.Service, operation, buckets));
+        return TypedResults.Ok(new LatencyDto(query.From, query.To, query.PreviousFrom, query.Service, query.Operation, buckets));
     }
 
     /// <summary>
@@ -113,11 +112,11 @@ public static class ServicePerformanceEndpoints
             return problem!;
         }
 
-        query = query with { Service = Unescape(service), Operation = operation };
+        query = query with { Service = Unescape(service), Operation = Blank(operation) };
         var step = StepFor(query.To - query.From);
         var points = await store.GetRequestSeriesAsync(query, step, cancellationToken);
         return TypedResults.Ok(new SeriesDto(
-            query.From, query.To, (long)step.TotalSeconds, query.Service, operation,
+            query.From, query.To, (long)step.TotalSeconds, query.Service, query.Operation,
             [.. points.Select(p => new SeriesPointDto(p.Start, Stats(p.Stats, Min(step, query.To - p.Start))))]));
     }
 
@@ -139,7 +138,9 @@ public static class ServicePerformanceEndpoints
     private static (ServicePerformanceQuery? Query, IResult? Problem) Prepare(
         DateTimeOffset? from, DateTimeOffset? to, string? sort, int? limit, QueryLimitOptions limits, TimeProvider time)
     {
-        var end = to ?? time.GetUtcNow();
+        // Now in whole milliseconds, as the range is sent back (ISO 8601 from the panels' JavaScript dates): the panels
+        // then read exactly the window the list did.
+        var end = to ?? TruncateToMilliseconds(time.GetUtcNow());
         var length = limits.MaxRange is { } max && max < ServicePerformanceQuery.DefaultRange ? max : ServicePerformanceQuery.DefaultRange;
         var start = from ?? (end - DateTimeOffset.MinValue > length ? end - length : DateTimeOffset.MinValue);
         if (start >= end)
@@ -175,6 +176,12 @@ public static class ServicePerformanceEndpoints
     // The router leaves an escaped '/' (%2F) escaped in a route value.
     private static string Unescape(string service) => service.Replace("%2F", "/", StringComparison.OrdinalIgnoreCase);
 
+    // A blank ?operation= is every operation.
+    private static string? Blank(string? operation) => string.IsNullOrEmpty(operation) ? null : operation;
+
+    private static DateTimeOffset TruncateToMilliseconds(DateTimeOffset time) =>
+        time.AddTicks(-(time.UtcTicks % TimeSpan.TicksPerMillisecond));
+
     private static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
 
     private static List<PerformanceRowDto> Rows(IReadOnlyList<RequestStatsRow> rows, ServicePerformanceQuery query) =>
@@ -204,9 +211,13 @@ public static class ServicePerformanceEndpoints
     public sealed record ServicesDto(
         DateTimeOffset From, DateTimeOffset To, DateTimeOffset PreviousFrom, IReadOnlyList<PerformanceRowDto> Services, bool Truncated);
 
+    /// <summary>
+    /// A service's operations, its own numbers (<paramref name="Total"/>) and the operation asked for's
+    /// (<paramref name="Selected"/>, listed or not; null when none was asked for or it has no requests in either period).
+    /// </summary>
     public sealed record OperationsDto(
         DateTimeOffset From, DateTimeOffset To, DateTimeOffset PreviousFrom, string Service, PerformanceRowDto Total,
-        IReadOnlyList<PerformanceRowDto> Operations, bool Truncated);
+        PerformanceRowDto? Selected, IReadOnlyList<PerformanceRowDto> Operations, bool Truncated);
 
     public sealed record LatencyDto(
         DateTimeOffset From, DateTimeOffset To, DateTimeOffset PreviousFrom, string Service, string? Operation, IReadOnlyList<LatencyBucket> Buckets);

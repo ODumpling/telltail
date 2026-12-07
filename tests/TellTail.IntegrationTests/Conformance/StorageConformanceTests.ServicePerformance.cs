@@ -145,6 +145,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var byP99 = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/api/operations?sort=p99&limit=3&{PerformanceRange}");
         Assert.Equal(["GET /orders", "cron tick", "self"], byP99.Operations.Select(o => o.Name));
         Assert.True(byP99.Truncated);
+        Assert.Null(byP99.Selected);
 
         // A service without requests has no operations, and no numbers.
         var none = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/nothing/operations?{PerformanceRange}");
@@ -155,6 +156,63 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         var backwards = await data.Client.GetAsync($"/api/traces/services?from={Uri.EscapeDataString(T0.ToString("O"))}&to={Uri.EscapeDataString(T0.ToString("O"))}", Ct);
         Assert.Equal(HttpStatusCode.BadRequest, backwards.StatusCode);
+    }
+
+    [Fact]
+    public async Task Service_performance_gives_the_selected_operations_numbers_whether_listed_or_not()
+    {
+        var data = await PerformanceDatasetAsync();
+        var operations = (string operation, string query) =>
+            PerformanceAsync<OperationsDto>(data, $"/api/traces/services/api/operations?operation={Uri.EscapeDataString(operation)}&{query}{PerformanceRange}");
+
+        // Cut off by the limit: still its numbers, and neither it nor the total counts toward the limit.
+        var cut = await operations("GET /legacy", "limit=2&");
+        Assert.Equal(("GET /orders, cron tick", true), (string.Join(", ", cut.Operations.Select(o => o.Name)), cut.Truncated));
+        Assert.Equal(("GET /legacy", 0L, 1L), (cut.Selected!.Name, cut.Selected.Current.Requests, cut.Selected.Previous.Requests));
+        AssertNear([8e6], [cut.Selected.Previous.P50Ns]);
+        Assert.Equal(("api", 6L, 2L), (cut.Total.Name, cut.Total.Current.Requests, cut.Total.Previous.Requests));
+
+        // Listed: the same numbers as its row.
+        var listed = await operations("GET /orders", "");
+        Assert.Equal(JsonSerializer.Serialize(listed.Operations[0]), JsonSerializer.Serialize(listed.Selected));
+        Assert.Equal(4, listed.Operations.Count);
+
+        // Without requests in either period (or another service's), none; a blank operation is every operation.
+        Assert.Null((await operations("process order", "")).Selected);
+        var blank = await operations("", "");
+        Assert.Null(blank.Selected);
+        Assert.Equal(4, blank.Operations.Count);
+        var latency = await PerformanceAsync<LatencyDto>(data, $"/api/traces/services/api/latency?operation=&{PerformanceRange}");
+        Assert.Equal((null, 6), (latency.Operation, latency.Buckets.Count));
+        var series = await PerformanceAsync<SeriesDto>(data, $"/api/traces/services/api/series?operation=&{PerformanceRange}");
+        Assert.Equal((null, 5), (series.Operation, series.Points.Count));
+
+        // ClickHouse: the same numbers when the aggregation (and its grouping sets) spills to disk.
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            var spillBytes = clickHouse.ServicePerformanceSpillBytes;
+            clickHouse.ServicePerformanceSpillBytes = 1;
+            try
+            {
+                Assert.Equal(JsonSerializer.Serialize(cut), JsonSerializer.Serialize(await operations("GET /legacy", "limit=2&")));
+            }
+            finally
+            {
+                clickHouse.ServicePerformanceSpillBytes = spillBytes;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Service_performance_defaults_to_now_in_whole_milliseconds()
+    {
+        var data = await PerformanceDatasetAsync();
+
+        // The panels send the range back as JavaScript dates (milliseconds): they then read exactly the list's window.
+        var operations = await PerformanceAsync<OperationsDto>(data, "/api/traces/services/api/operations");
+
+        Assert.Equal(0, operations.To.UtcTicks % TimeSpan.TicksPerMillisecond);
+        Assert.Equal(operations.To - TimeSpan.FromHours(1), operations.From);
     }
 
     [Fact]
@@ -219,6 +277,28 @@ public abstract partial class StorageConformanceTests<TBackend>
         var operations = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/{Uri.EscapeDataString("team/api")}/operations?{PerformanceRange}");
 
         Assert.Equal(("team/api", "op"), (operations.Service, Assert.Single(operations.Operations).Name));
+    }
+
+    [Fact]
+    public async Task Service_performance_counts_a_request_stored_twice_as_its_first_copy_on_ties_too()
+    {
+        var data = Backend.New();
+        var at = T0.AddMinutes(30);
+        // Copies alike in ingest time, start, duration and status: the one with a service before the one without (nulls
+        // last), then the lesser name.
+        await Backend.SeedAsync(data, new[]
+        {
+            Span(TraceA, "0000000000000001", T0.AddMinutes(1), 10, service: null, name: "op", kind: SpanKinds.Server) with { IngestedAt = at },
+            Span(TraceA, "0000000000000001", T0.AddMinutes(1), 10, service: "copies", name: "op", kind: SpanKinds.Server) with { IngestedAt = at },
+            Span(TraceA, "0000000000000002", T0.AddMinutes(2), 10, service: "copies", name: "b", kind: SpanKinds.Server) with { IngestedAt = at },
+            Span(TraceA, "0000000000000002", T0.AddMinutes(2), 10, service: "copies", name: "a", kind: SpanKinds.Server) with { IngestedAt = at },
+        });
+
+        var services = await PerformanceAsync<ServicesDto>(data, "/api/traces/services?" + PerformanceRange);
+        var operations = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/copies/operations?{PerformanceRange}");
+
+        Assert.Equal("copies 2", string.Join(", ", services.Services.Select(s => $"{s.Name ?? "(none)"} {s.Current.Requests}")));
+        Assert.Equal("a 1, op 1", string.Join(", ", operations.Operations.Select(o => $"{o.Name} {o.Current.Requests}")));
     }
 
     // Each actual value is set and within a millionth (relative) of the expected one.

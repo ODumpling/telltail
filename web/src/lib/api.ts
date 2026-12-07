@@ -1501,13 +1501,17 @@ export const performanceSorts: readonly PerformanceSort[] = ['requests', 'errors
 /** Requests over [`from`, `to`), compared with [`previousFrom`, `from`); `truncated` when the server left out rows. */
 export type ServicePerformance = { from: string; to: string; previousFrom: string; services: PerformanceRow[]; truncated: boolean }
 
-/** A service's operations, and the service's own numbers (`total`). */
+/**
+ * A service's operations, the service's own numbers (`total`) and the operation asked for's (`selected`, listed or not;
+ * null when none was asked for or it has no requests in either period).
+ */
 export type ServiceOperations = {
   from: string
   to: string
   previousFrom: string
   service: string
   total: PerformanceRow
+  selected: PerformanceRow | null
   operations: PerformanceRow[]
   truncated: boolean
 }
@@ -1561,13 +1565,23 @@ export const servicePerformanceQuery = (range: TimeRange, sort: PerformanceSort 
     gcTime: 0,
   })
 
-/** As {@link servicePerformanceQuery}, per operation (span name) of one service. */
-export const serviceOperationsQuery = (service: string, range: TimeRange, sort: PerformanceSort = 'requests') =>
+/**
+ * The key every query of one service's page starts with (its operations, latency and series): resetting it refetches
+ * them all.
+ */
+export const serviceQueriesKey = (service: string) => ['traces', 'services', service] as const
+
+/**
+ * As {@link servicePerformanceQuery}, per operation (span name) of one service; with `operation`, that operation's
+ * numbers as `selected` too (listed or not).
+ */
+export const serviceOperationsQuery = (service: string, range: TimeRange, sort: PerformanceSort = 'requests', operation?: string) =>
   queryOptions({
-    queryKey: ['traces', 'services', service, 'operations', { ...range, sort }],
+    queryKey: [...serviceQueriesKey(service), 'operations', { ...range, sort, operation }],
     queryFn: () => {
       const params = rangeParams(range)
       params.set('sort', sort)
+      if (operation !== undefined) params.set('operation', operation)
       return getJson<ServiceOperations>(`${servicePath(service)}/operations?${params}`)
     },
     staleTime: Infinity,
@@ -1577,7 +1591,7 @@ export const serviceOperationsQuery = (service: string, range: TimeRange, sort: 
 /** A service's (or one operation's) latency histogram, in the range and the previous period. */
 export const serviceLatencyQuery = (service: string, operation: string | undefined, range: TimeRange) =>
   queryOptions({
-    queryKey: ['traces', 'services', service, 'latency', { ...range, operation }],
+    queryKey: [...serviceQueriesKey(service), 'latency', { ...range, operation }],
     queryFn: () => {
       const params = rangeParams(range)
       if (operation !== undefined) params.set('operation', operation)
@@ -1590,7 +1604,7 @@ export const serviceLatencyQuery = (service: string, operation: string | undefin
 /** A service's (or one operation's) requests over time in the range. */
 export const serviceSeriesQuery = (service: string, operation: string | undefined, range: TimeRange) =>
   queryOptions({
-    queryKey: ['traces', 'services', service, 'series', { ...range, operation }],
+    queryKey: [...serviceQueriesKey(service), 'series', { ...range, operation }],
     queryFn: () => {
       const params = rangeParams(range)
       if (operation !== undefined) params.set('operation', operation)

@@ -56,7 +56,7 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
     public Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
         RunAsync(ct => performance.GetServicesAsync(query, ct), cancellationToken);
 
-    public Task<IReadOnlyList<RequestStatsRow>> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+    public Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
         RunAsync(ct => performance.GetOperationsAsync(query, ct), cancellationToken);
 
     public Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>

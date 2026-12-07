@@ -12,11 +12,16 @@ public sealed partial class DuckDbEventStore : IServicePerformanceQuery
     private const string IsRequest =
         $"(kind IN ('{SpanKinds.Server}', '{SpanKinds.Consumer}') OR parent_span_id IS NULL OR parent_span_id = span_id)";
 
-    public Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
-        GetRequestStatsAsync(query, "service", cancellationToken);
+    public async Task<IReadOnlyList<RequestStatsRow>> GetServicesAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
+        (await GetRequestStatsAsync(query, "service", null, cancellationToken)).Rows;
 
-    public Task<IReadOnlyList<RequestStatsRow>> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default) =>
-        GetRequestStatsAsync(Required(query) with { Operation = null }, "name", cancellationToken);
+    /// <inheritdoc />
+    public async Task<ServiceOperationStats> GetOperationsAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
+    {
+        var (rows, total, selected) = await GetRequestStatsAsync(Required(query) with { Operation = null }, "name", query.Operation, cancellationToken);
+        return new ServiceOperationStats(
+            rows, (total ?? new RequestStatsRow(null, RequestStats.None, RequestStats.None)) with { Name = query.Service }, selected);
+    }
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<LatencyBucket>> GetLatencyHistogramAsync(ServicePerformanceQuery query, CancellationToken cancellationToken = default)
@@ -79,9 +84,14 @@ public sealed partial class DuckDbEventStore : IServicePerformanceQuery
             }, cancellationToken);
     }
 
-    // Per key column (service or name): both periods' numbers in one aggregation, conditional on the period.
-    private async Task<IReadOnlyList<RequestStatsRow>> GetRequestStatsAsync(
-        ServicePerformanceQuery query, string key, CancellationToken cancellationToken)
+    /// <summary>
+    /// Per key column (service or name): both periods' numbers in one aggregation, conditional on the period; the first
+    /// <see cref="ServicePerformanceQuery.Limit"/> rows in order. For operations (<paramref name="selected"/> given, or
+    /// not), also the whole service's row (a grouping set without the key, so the requests are read and deduplicated
+    /// once) and the selected operation's, ranked apart so neither counts toward the limit or is cut off by it.
+    /// </summary>
+    private async Task<(IReadOnlyList<RequestStatsRow> Rows, RequestStatsRow? Total, RequestStatsRow? Selected)> GetRequestStatsAsync(
+        ServicePerformanceQuery query, string key, string? selected, CancellationToken cancellationToken)
     {
         var order = query.Sort switch
         {
@@ -92,33 +102,68 @@ public sealed partial class DuckDbEventStore : IServicePerformanceQuery
             RequestSort.P99 => "current_latency[3]",
             _ => "current_requests",
         };
+        var operations = key == "name";
+        var (isTotal, grouping) = operations ? ("grouping(name) = 1", "GROUPING SETS ((name), ())") : ("false", key);
+        var pick = selected is null ? "" : " OR (NOT is_total AND row_key = $perf_selected)";
 
         return await ReadRequestsAsync(query, query.PreviousFrom,
             requests =>
                 $"""
-                SELECT {key} AS row_key,
-                       count(*) FILTER (WHERE start >= $perf_from) AS current_requests,
-                       count(*) FILTER (WHERE start >= $perf_from AND status = '{SpanStatuses.Error}') AS current_errors,
-                       quantile_cont(CAST(duration_ns AS DOUBLE), [0.5, 0.95, 0.99]) FILTER (WHERE start >= $perf_from) AS current_latency,
-                       count(*) FILTER (WHERE start < $perf_from) AS previous_requests,
-                       count(*) FILTER (WHERE start < $perf_from AND status = '{SpanStatuses.Error}') AS previous_errors,
-                       quantile_cont(CAST(duration_ns AS DOUBLE), [0.5, 0.95, 0.99]) FILTER (WHERE start < $perf_from) AS previous_latency
-                FROM ({requests})
-                GROUP BY row_key
-                ORDER BY current_requests = 0, CASE WHEN current_requests > 0 THEN {order} END DESC NULLS LAST,
-                         previous_requests DESC, row_key NULLS FIRST
-                LIMIT $perf_limit
+                SELECT row_key, is_total, position <= $perf_limit AS listed,
+                       current_requests, current_errors, current_latency, previous_requests, previous_errors, previous_latency
+                FROM (
+                    SELECT *, row_number() OVER (
+                               PARTITION BY is_total
+                               ORDER BY current_requests = 0, CASE WHEN current_requests > 0 THEN {order} END DESC NULLS LAST,
+                                        previous_requests DESC, row_key NULLS FIRST) AS position
+                    FROM (
+                        SELECT {key} AS row_key, {isTotal} AS is_total,
+                               count(*) FILTER (WHERE start >= $perf_from) AS current_requests,
+                               count(*) FILTER (WHERE start >= $perf_from AND status = '{SpanStatuses.Error}') AS current_errors,
+                               quantile_cont(CAST(duration_ns AS DOUBLE), [0.5, 0.95, 0.99]) FILTER (WHERE start >= $perf_from) AS current_latency,
+                               count(*) FILTER (WHERE start < $perf_from) AS previous_requests,
+                               count(*) FILTER (WHERE start < $perf_from AND status = '{SpanStatuses.Error}') AS previous_errors,
+                               quantile_cont(CAST(duration_ns AS DOUBLE), [0.5, 0.95, 0.99]) FILTER (WHERE start < $perf_from) AS previous_latency
+                        FROM ({requests})
+                        GROUP BY {grouping}
+                    )
+                )
+                WHERE is_total OR position <= $perf_limit{pick}
+                ORDER BY is_total, position
                 """,
-            (command, _) => command.Parameters.Add(new DuckDBParameter("perf_limit", query.Limit)),
+            (command, _) =>
+            {
+                command.Parameters.Add(new DuckDBParameter("perf_limit", query.Limit));
+                if (selected is not null)
+                {
+                    command.Parameters.Add(new DuckDBParameter("perf_selected", selected));
+                }
+            },
             async reader =>
             {
                 var rows = new List<RequestStatsRow>();
+                RequestStatsRow? total = null, chosen = null;
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    rows.Add(new RequestStatsRow(GetNullableString(reader, 0), ReadStats(reader, 1), ReadStats(reader, 4)));
+                    var row = new RequestStatsRow(GetNullableString(reader, 0), ReadStats(reader, 3), ReadStats(reader, 6));
+                    if (reader.GetBoolean(1))
+                    {
+                        total = row;
+                        continue;
+                    }
+
+                    if (reader.GetBoolean(2))
+                    {
+                        rows.Add(row);
+                    }
+
+                    if (selected is not null && row.Name == selected)
+                    {
+                        chosen = row;
+                    }
                 }
 
-                return rows;
+                return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
             }, cancellationToken);
     }
 
@@ -156,11 +201,22 @@ public sealed partial class DuckDbEventStore : IServicePerformanceQuery
             command.Parameters.Add(new DuckDBParameter("perf_operation", query.Operation));
         }
 
+        // Each request's first copy (FirstCopyOrder, as GetTraceAsync) by a GROUP BY rather than a sort, as the
+        // ClickHouse store: arg_min over a key struct ordered as FirstCopyOrder, its nullable fields split into
+        // (is null, value) so nulls sort last without comparing a null in a struct. Copies tied on the whole key are
+        // alike in every column read.
         var requests =
             $"""
-            SELECT service, name, start, duration_ns, status FROM ({source})
-            WHERE {string.Join(" AND ", conditions)}
-            QUALIFY row_number() OVER (PARTITION BY trace_id, span_id ORDER BY {FirstCopyOrder}) = 1
+            SELECT copy.service AS service, copy.name AS name, copy.start AS start, copy.duration_ns AS duration_ns, copy.status AS status
+            FROM (
+                SELECT arg_min(
+                           struct_pack(service := service, name := name, start := start, duration_ns := duration_ns, status := status),
+                           struct_pack(k1 := ingested_at, k2 := start, k3 := duration_ns, k4 := status, k5 := parent_span_id IS NULL,
+                                       k6 := coalesce(parent_span_id, ''), k7 := name, k8 := service IS NULL, k9 := coalesce(service, ''))) AS copy
+                FROM ({source})
+                WHERE {string.Join(" AND ", conditions)}
+                GROUP BY trace_id, span_id
+            )
             """;
         command.CommandText = select(requests);
         command.Parameters.Add(new DuckDBParameter("perf_window_from", from));
