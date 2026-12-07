@@ -1,0 +1,183 @@
+using System.Globalization;
+using System.Text.Json;
+using ClickHouse.Driver.ADO.Parameters;
+using ClickHouse.Driver.Utility;
+using TellTail.Core.Profiles;
+using TellTail.Query.Sql;
+
+namespace TellTail.Storage.ClickHouse;
+
+// Profiles: the `profile_samples` table (daily partitions, sorted by type, unit, service, time; see ClickHouseSchema).
+public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
+{
+    private const string ProfileColumns =
+        "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels, resource, " +
+        "profile_id, ingested_at, api_key_id";
+
+    private static readonly string[] ProfileColumnNames = ProfileColumns.Split(", ");
+
+    public async Task AppendAsync(IReadOnlyList<ProfileSample> samples, CancellationToken cancellationToken = default)
+    {
+        if (samples.Count == 0)
+        {
+            return;
+        }
+
+        var rows = samples.Select(s => new object?[]
+        {
+            Microseconds(s.Timestamp),
+            Microseconds(s.EndTime),
+            s.Service,
+            s.Environment,
+            s.Type,
+            s.Unit,
+            s.StackId,
+            s.Stack.ToArray(),
+            s.Value,
+            s.TraceId,
+            s.SpanId,
+            JsonSerializer.Serialize(s.Labels),
+            new Dictionary<string, string>(s.Resource),
+            s.ProfileId,
+            Microseconds(s.IngestedAt),
+            s.ApiKeyId,
+        });
+
+        await _client.InsertBinaryAsync("profile_samples", ProfileColumnNames, rows!, InsertOptionsFor(samples.Count), cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<ProfileTypeInfo>> ListProfileTypesAsync(ProfileTypeQuery query, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        var conditions = TimeConditions(query.From, query.To, parameters, "timestamp");
+        parameters.AddParameter("limit", query.Limit);
+        // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
+        var sql =
+            "SELECT service, profile_type, unit, uniqExact(profile_id) AS p_profiles, sum(value) AS p_total, max(timestamp) AS p_last FROM profile_samples"
+            + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
+            + " GROUP BY service, profile_type, unit ORDER BY service NULLS LAST, profile_type, unit LIMIT {limit:UInt32}";
+
+        return await ReadAsync(sql, parameters, async reader =>
+        {
+            var types = new List<ProfileTypeInfo>();
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                types.Add(new ProfileTypeInfo(
+                    NullableString(reader, 0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture),
+                    Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture),
+                    Utc(reader.GetValue(5))));
+            }
+
+            return types;
+        }, cancellationToken);
+    }
+
+    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        var where = ProfileConditions(filter, overlapping: true, parameters);
+
+        var (total, count) = await ReadAsync(
+            $"SELECT sum(value) AS p_total, uniqExact(stack_id) AS p_stacks FROM profile_samples WHERE {where}", parameters, async reader =>
+            {
+                await reader.ReadAsync(cancellationToken);
+                return (Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture), Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture));
+            }, cancellationToken);
+
+        parameters.AddParameter("limit", Math.Max(1, maxStacks));
+        var stacks = await ReadAsync(
+            $"SELECT any(stack) AS p_stack, sum(value) AS p_value FROM profile_samples WHERE {where} "
+            + "GROUP BY stack_id ORDER BY p_value DESC, stack_id LIMIT {limit:UInt32}",
+            parameters,
+            async reader =>
+            {
+                var result = new List<StackValue>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var frames = ((System.Collections.IEnumerable)reader.GetValue(0)).Cast<object>().Select(f => f.ToString()!).ToList();
+                    result.Add(new StackValue(frames, Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)));
+                }
+
+                return result;
+            },
+            cancellationToken);
+
+        return new ProfileStacks(stacks, total, count);
+    }
+
+    public async Task<IReadOnlyList<ProfilePoint>> ReadSeriesAsync(ProfileFilter filter, TimeSpan step, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        var where = ProfileConditions(filter, overlapping: false, parameters);
+        parameters.AddParameter("step", (long)step.TotalMilliseconds);
+        var sql =
+            $"SELECT {ClickHouseDialect.Instance.TimeBucket("timestamp", "{step:Int64}")} AS p_time, sum(value) AS p_value "
+            + $"FROM profile_samples WHERE {where} GROUP BY p_time ORDER BY p_time";
+
+        return await ReadAsync(sql, parameters, async reader =>
+        {
+            var points = new List<ProfilePoint>();
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                points.Add(new ProfilePoint(Utc(reader.GetValue(0)), Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)));
+            }
+
+            return points;
+        }, cancellationToken);
+    }
+
+    /// <summary>Rows and bytes on disk of the profile samples table (active parts).</summary>
+    public Task<(long Rows, long Bytes)> GetProfileUsageAsync(CancellationToken cancellationToken = default) => GetUsageAsync("profile_samples", cancellationToken);
+
+    // As the embedded store's: overlapping (flame graphs) reads from ReadFrom and keeps profiles that start in the range
+    // or end after its start; else (series) those starting in the range. Both bounds prune partitions.
+    private static string ProfileConditions(ProfileFilter filter, bool overlapping, ClickHouseParameterCollection parameters)
+    {
+        var conditions = new List<string> { "profile_type = {type:String}", "unit = {unit:String}" };
+        parameters.AddParameter("type", filter.Type);
+        parameters.AddParameter("unit", filter.Unit);
+        if (filter.From is { } from)
+        {
+            var bound = ClickHouseDialect.Bound("{from:DateTime64(9, 'UTC')}", from);
+            parameters.AddParameter("from", Microseconds(from));
+            if (overlapping && filter.ReadFrom is { } readFrom)
+            {
+                parameters.AddParameter("read_from", Microseconds(readFrom));
+                conditions.Add($"timestamp >= {ClickHouseDialect.Bound("{read_from:DateTime64(9, 'UTC')}", readFrom)} AND (timestamp >= {bound} OR end_time > {bound})");
+            }
+            else
+            {
+                conditions.Add($"timestamp >= {bound}");
+            }
+        }
+
+        if (filter.To is { } to)
+        {
+            conditions.Add($"timestamp < {ClickHouseDialect.Bound("{to:DateTime64(9, 'UTC')}", to)}");
+            parameters.AddParameter("to", Microseconds(to));
+        }
+
+        if (filter.Service is not null)
+        {
+            conditions.Add("service = {service:String}");
+            parameters.AddParameter("service", filter.Service);
+        }
+
+        if (filter.TraceId is not null)
+        {
+            conditions.Add("trace_id = {trace_id:String}");
+            parameters.AddParameter("trace_id", filter.TraceId);
+        }
+
+        if (filter.SpanId is not null)
+        {
+            conditions.Add("span_id = {span_id:String}");
+            parameters.AddParameter("span_id", filter.SpanId);
+        }
+
+        return string.Join(" AND ", conditions);
+    }
+}

@@ -17,6 +17,8 @@ public sealed class RetentionSettings
 
     public int? MetricsDays { get; set; }
 
+    public int? ProfilesDays { get; set; }
+
     /// <summary>Audit log entries older than this are pruned by the retention job.</summary>
     public int? AuditDays { get; set; } = DefaultAuditDays;
 

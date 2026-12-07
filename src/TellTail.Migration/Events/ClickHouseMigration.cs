@@ -61,7 +61,7 @@ public sealed class VerificationFailedException(IReadOnlyList<DayCount> days)
 }
 
 /// <summary>
-/// Moves the embedded store's events, spans and metric data points into ClickHouse:
+/// Moves the embedded store's events, spans, metric data points and profile samples into ClickHouse:
 /// <list type="number">
 /// <item><see cref="OpenAsync"/>: creates the ClickHouse schema and, on first run, records the segment files that
 /// exist (the snapshot) in <see cref="EventMigrationState"/>. From then on a running embedded server dual-writes:
@@ -121,6 +121,18 @@ public sealed class ClickHouseMigration : IDisposable
             "hist_sum Nullable(Float64), hist_min Nullable(Float64), hist_max Nullable(Float64), bounds Array(Float64), bucket_counts Array(Int64), " +
             "service Nullable(String), environment Nullable(String), attributes String, resource Map(String, String), scope_name Nullable(String), " +
             "scope_version Nullable(String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
+            new Dictionary<string, string>()),
+        new(
+            "profile_samples",
+            DuckDbEventStore.ProfileSegmentsFolder,
+            "timestamp",
+            // One distinct stack, label set and trace link of one profile per row; a profile sent twice is stored twice, ingested at different times.
+            "(profile_id, profile_type, unit, stack_id, coalesce(trace_id, ''), coalesce(span_id, ''), labels, ingested_at)",
+            "concat(profile_id, '/', profile_type, '/', unit, '/', toString(stack_id), '/', toString(ingested_at))",
+            "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels, resource, profile_id, ingested_at, api_key_id",
+            "timestamp DateTime64(6, 'UTC'), end_time DateTime64(6, 'UTC'), service Nullable(String), environment Nullable(String), " +
+            "profile_type String, unit String, stack_id UInt64, stack Array(String), value Int64, trace_id Nullable(String), span_id Nullable(String), " +
+            "labels String, resource Map(String, String), profile_id String, ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
             new Dictionary<string, string>()),
     ];
 
@@ -293,11 +305,13 @@ public sealed class ClickHouseMigration : IDisposable
         await store.SealAsync(cancellationToken);
         await store.SealSpansAsync(cancellationToken);
         await store.SealMetricsAsync(cancellationToken);
+        await store.SealProfilesAsync(cancellationToken);
         var catalog = new Dictionary<string, IReadOnlyList<SegmentInfo>>
         {
             ["events"] = await store.ListSegmentsAsync(cancellationToken),
             ["spans"] = await store.ListSpanSegmentsAsync(cancellationToken),
             ["metric_points"] = await store.ListMetricSegmentsAsync(cancellationToken),
+            ["profile_samples"] = await store.ListProfileSegmentsAsync(cancellationToken),
         };
 
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));
@@ -489,6 +503,11 @@ public sealed class ClickHouseMigration : IDisposable
     private async Task<Dictionary<string, string>> AttributeFixesAsync(Signal signal, string staging, CancellationToken cancellationToken)
     {
         var fixes = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (!signal.ColumnList.Contains("attributes"))
+        {
+            return fixes;
+        }
+
         using var reader = await _client.ExecuteReaderAsync(
             $"SELECT {signal.FixKey}, attributes FROM {staging} WHERE NOT isValidJSON(attributes)", null, null, cancellationToken);
         while (await reader.ReadAsync(cancellationToken))

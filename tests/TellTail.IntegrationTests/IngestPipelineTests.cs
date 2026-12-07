@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
 using TellTail.Server;
@@ -130,7 +131,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         var committed = Enumerable.Range(0, 5).Select(i =>
@@ -159,7 +160,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
@@ -185,7 +186,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
@@ -198,6 +199,32 @@ public sealed class IngestPipelineTests
 
         Assert.Equal(["e"], store.Committed.Select(e => e.Message));
         Assert.Equal(["m1", "m2"], Assert.Single(store.MetricBatches).Select(p => p.Name));
+        Assert.Equal(0, queue.Depth);
+    }
+
+    [Fact]
+    public async Task Profile_samples_share_the_queue_bound_and_commit_beside_events()
+    {
+        var store = new FakeStore();
+        var options = Options.Create(new IngestOptions { QueueCapacity = 3, BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
+        using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var metrics = new IngestMetrics(meters.GetRequiredService<IMeterFactory>());
+        var queue = new IngestQueue(options, metrics);
+        var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
+        using var writer = new BatchWriter(
+            queue, store, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+        await writer.StartAsync(Ct);
+
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Sample("p1"), Sample("p2")], out var samples));
+        Assert.Equal(EnqueueResult.Full, queue.TryEnqueue([Sample("p3")], out _));
+
+        lifetime.StopApplication();
+        await Task.WhenAll(events, samples).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await writer.StopAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Equal(["e"], store.Committed.Select(e => e.Message));
+        Assert.Equal(["p1", "p2"], Assert.Single(store.ProfileBatches).Select(p => p.Stack[0]));
         Assert.Equal(0, queue.Depth);
     }
 
@@ -251,6 +278,7 @@ public sealed class IngestPipelineTests
             s.AddSingleton<IEventStore>(store);
             s.AddSingleton<ISpanStore>(store);
             s.AddSingleton<IMetricStore>(store);
+            s.AddSingleton<IProfileStore>(store);
             services?.Invoke(s);
         });
 
@@ -280,6 +308,18 @@ public sealed class IngestPipelineTests
         IngestedAt = DateTimeOffset.UtcNow,
     };
 
+    private static ProfileSample Sample(string frame) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        EndTime = DateTimeOffset.UtcNow,
+        Type = "cpu",
+        Unit = "nanoseconds",
+        Stack = [frame],
+        Value = 1,
+        ProfileId = "p",
+        IngestedAt = DateTimeOffset.UtcNow,
+    };
+
     private static Span Span(string name) => new()
     {
         TraceId = "4bf92f3577b34da6a3ce929d0e0e4736",
@@ -292,7 +332,7 @@ public sealed class IngestPipelineTests
         IngestedAt = DateTimeOffset.UtcNow,
     };
 
-    private sealed class FakeStore : IEventStore, ISpanStore, IMetricStore
+    private sealed class FakeStore : IEventStore, ISpanStore, IMetricStore, IProfileStore
     {
         private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -309,6 +349,14 @@ public sealed class IngestPipelineTests
         public ConcurrentQueue<IReadOnlyList<Span>> SpanBatches { get; } = new();
 
         public ConcurrentQueue<IReadOnlyList<MetricPoint>> MetricBatches { get; } = new();
+
+        public ConcurrentQueue<IReadOnlyList<ProfileSample>> ProfileBatches { get; } = new();
+
+        public Task AppendAsync(IReadOnlyList<ProfileSample> samples, CancellationToken cancellationToken = default)
+        {
+            ProfileBatches.Enqueue([.. samples]);
+            return Task.CompletedTask;
+        }
 
         public Task AppendAsync(IReadOnlyList<MetricPoint> points, CancellationToken cancellationToken = default)
         {

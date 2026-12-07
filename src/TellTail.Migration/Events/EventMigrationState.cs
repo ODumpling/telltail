@@ -7,7 +7,7 @@ namespace TellTail.Migration.Events;
 [JsonConverter(typeof(JsonStringEnumConverter<EventMigrationPhase>))]
 public enum EventMigrationPhase
 {
-    /// <summary>Copying segments; the embedded server also writes new events, spans and metric data points to ClickHouse.</summary>
+    /// <summary>Copying segments; the embedded server also writes new events, spans, metric data points and profile samples to ClickHouse.</summary>
     Backfilling,
 
     /// <summary>Verified and switched: the server uses ClickHouse; the embedded data is no longer read or written.</summary>
@@ -15,7 +15,7 @@ public enum EventMigrationPhase
 }
 
 /// <summary>One sealed segment's copy: written once the segment is in ClickHouse and verified.</summary>
-/// <param name="Signal"><c>events</c>, <c>spans</c> or <c>metric_points</c>.</param>
+/// <param name="Signal"><c>events</c>, <c>spans</c>, <c>metric_points</c> or <c>profile_samples</c>.</param>
 /// <param name="Path">Relative to the data folder, as in the segment catalog.</param>
 /// <param name="Rows">Rows in the segment file.</param>
 /// <param name="Inserted">Rows the copy added (the others were already there: dual-written or copied before a crash).</param>

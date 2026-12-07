@@ -3,6 +3,7 @@ using Google.Protobuf;
 using Microsoft.AspNetCore.Http.Features;
 using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
+using OpenTelemetry.Proto.Collector.Profiles.V1Development;
 using OpenTelemetry.Proto.Collector.Trace.V1;
 using TellTail.Ingest;
 using TellTail.Ingest.Otlp;
@@ -10,7 +11,7 @@ using TellTail.Ingest.Otlp;
 namespace TellTail.Server;
 
 /// <summary>
-/// OTLP/HTTP ingest (<c>POST /v1/logs</c>, <c>POST /v1/traces</c>, <c>POST /v1/metrics</c>): binary protobuf or OTLP/JSON, optionally gzip-compressed, authenticated
+/// OTLP/HTTP ingest (<c>POST /v1/logs</c>, <c>POST /v1/traces</c>, <c>POST /v1/metrics</c>, <c>POST /v1development/profiles</c>): binary protobuf or OTLP/JSON, optionally gzip-compressed, authenticated
 /// like every other ingest endpoint (API key via <c>Authorization: Bearer</c> or the compat header).
 /// </summary>
 /// <remarks>
@@ -23,6 +24,12 @@ public static class OtlpEndpoints
 {
     public const string Prefix = "/v1";
 
+    /// <summary>
+    /// Where OTLP profiles go while the signal is in development: the path OTLP/HTTP exporters use for
+    /// <c>opentelemetry.proto.collector.profiles.v1development</c> (it moves to <c>/v1/profiles</c> once stable).
+    /// </summary>
+    public const string ProfilesPrefix = "/v1development";
+
     private const long DefaultMaxBodyBytes = 30_000_000; // Kestrel's default request body limit
 
     public static IEndpointRouteBuilder MapOtlpHttp(this IEndpointRouteBuilder app)
@@ -30,6 +37,7 @@ public static class OtlpEndpoints
         app.MapPost($"{Prefix}/logs", IngestLogs).WithName("OtlpLogs").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         app.MapPost($"{Prefix}/traces", IngestTraces).WithName("OtlpTraces").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         app.MapPost($"{Prefix}/metrics", IngestMetrics).WithName("OtlpMetrics").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        app.MapPost($"{ProfilesPrefix}/profiles", IngestProfiles).WithName("OtlpProfiles").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         return app;
     }
 
@@ -44,6 +52,10 @@ public static class OtlpEndpoints
     private static Task<IResult> IngestMetrics(HttpContext http, CancellationToken cancellationToken) =>
         IngestAsync<ExportMetricsServiceRequest>(http, cancellationToken, async (request, encoding) =>
             Respond(await ExportMetricsAsync(http, request, cancellationToken), encoding));
+
+    private static Task<IResult> IngestProfiles(HttpContext http, CancellationToken cancellationToken) =>
+        IngestAsync<ExportProfilesServiceRequest>(http, cancellationToken, async (request, encoding) =>
+            Respond(await ExportProfilesAsync(http, request, cancellationToken), encoding));
 
     /// <summary>
     /// Normalizes a logs request, applies the request's API key and stores the events: the response (with
@@ -106,6 +118,27 @@ public static class OtlpEndpoints
         if (batch.Rejected > 0)
         {
             response.PartialSuccess = new ExportMetricsPartialSuccess { RejectedDataPoints = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+        }
+
+        return (response, null);
+    }
+
+    /// <summary><see cref="ExportLogsAsync"/> for profiles (see <see cref="OtlpProfileNormalizer"/>); <c>rejected_profiles</c> counts whole profiles.</summary>
+    internal static async Task<(ExportProfilesServiceResponse? Response, StoreFailure? Failure)> ExportProfilesAsync(
+        HttpContext http, ExportProfilesServiceRequest request, CancellationToken cancellationToken)
+    {
+        var batch = OtlpProfileNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        var key = http.GetApiKey();
+        var accepted = key is null ? batch.Samples : ApiKeyIngest.Apply(batch.Samples, key);
+        if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
+        {
+            return (null, failure);
+        }
+
+        var response = new ExportProfilesServiceResponse();
+        if (batch.Rejected > 0)
+        {
+            response.PartialSuccess = new ExportProfilesPartialSuccess { RejectedProfiles = batch.Rejected, ErrorMessage = batch.Error ?? "" };
         }
 
         return (response, null);

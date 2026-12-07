@@ -1,6 +1,7 @@
 using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Data.ApiKeys;
 
@@ -44,6 +45,21 @@ public static class ApiKeyIngest
     {
         var applied = AppliedProperties(key);
         return [.. points.Select(p => p with { Attributes = Merge(p.Attributes, applied), ApiKeyId = (uint)key.Id })];
+    }
+
+    /// <summary>Adds the key's applied properties to each profile sample's labels (as text, overriding labels of the same name) and stamps the key id.</summary>
+    public static IReadOnlyList<ProfileSample> Apply(IReadOnlyList<ProfileSample> samples, ApiKey key)
+    {
+        var applied = key.AppliedProperties;
+        return [.. samples.Select(s => s with
+        {
+            Labels = applied.Count == 0 ? s.Labels : applied.Aggregate(new Dictionary<string, string>(s.Labels, StringComparer.Ordinal), (labels, p) =>
+            {
+                labels[p.Key] = p.Value;
+                return labels;
+            }),
+            ApiKeyId = (uint)key.Id,
+        })];
     }
 
     private static List<(string Key, JsonElement Value)> AppliedProperties(ApiKey key) =>

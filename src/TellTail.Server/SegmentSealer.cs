@@ -5,7 +5,7 @@ using TellTail.Storage.Embedded;
 namespace TellTail.Server;
 
 /// <summary>
-/// Seals each hot table (events, spans, metric points) into a Parquet segment when it holds <see cref="SealOptions.MaxRows"/> rows
+/// Seals each hot table (events, spans, metric points, profile samples) into a Parquet segment when it holds <see cref="SealOptions.MaxRows"/> rows
 /// or its oldest unsealed row was ingested <see cref="SealOptions.Interval"/> ago (also across restarts).
 /// </summary>
 public sealed partial class SegmentSealer(
@@ -27,6 +27,7 @@ public sealed partial class SegmentSealer(
             new("events", () => store.HotRowCount, store.GetOldestHotIngestedAtAsync, store.SealAsync),
             new("spans", () => store.SpanHotRowCount, store.GetOldestHotSpanIngestedAtAsync, store.SealSpansAsync),
             new("metrics", () => store.MetricHotRowCount, store.GetOldestHotMetricIngestedAtAsync, store.SealMetricsAsync),
+            new("profiles", () => store.ProfileHotRowCount, store.GetOldestHotProfileIngestedAtAsync, store.SealProfilesAsync),
         ];
 
         using var timer = new PeriodicTimer(period, time);

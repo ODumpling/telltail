@@ -1,0 +1,200 @@
+using System.Globalization;
+using System.IO.Compression;
+using Google.Protobuf;
+using Perftools.Profiles;
+using TellTail.Core.Profiles;
+using TellTail.Ingest.Profiles;
+
+namespace TellTail.Ingest.Pprof;
+
+/// <summary>What a pprof upload doesn't say about itself: given as query parameters, they win over the profile's own.</summary>
+public sealed record PprofOptions
+{
+    public string? Service { get; init; }
+
+    public string? Environment { get; init; }
+
+    /// <summary>When the profile started; else its <c>time_nanos</c>, else the ingest time less its duration.</summary>
+    public DateTimeOffset? Time { get; init; }
+
+    /// <summary>How long it ran; else its <c>duration_nanos</c>.</summary>
+    public TimeSpan? Duration { get; init; }
+
+    /// <summary>Labels added to every sample (a sample's own label of the same key wins).</summary>
+    public IReadOnlyDictionary<string, string> Labels { get; init; } = new Dictionary<string, string>();
+
+    public IReadOnlyDictionary<string, string> Resource { get; init; } = new Dictionary<string, string>();
+}
+
+/// <summary>
+/// Reads a pprof <c>profile.proto</c> (gzip-compressed, as Go and most agents write it, or not) into
+/// <see cref="ProfileSample"/>s: one per sample type of each distinct stack and label set, values summed.
+/// </summary>
+/// <remarks>
+/// A frame is its function's name (else its system name; a location without lines is its address in hex, after its
+/// mapping's file name when known); inlined functions are frames of their own, innermost first, as pprof lists them.
+/// String labels are kept as they are, numeric ones as decimal text. <c>trace_id</c> and <c>span_id</c> labels holding
+/// hex ids link a sample to a trace (see <see cref="ProfileSampleBuilder"/>). <c>drop_frames</c>/<c>keep_frames</c>
+/// are ignored. Rejected (<see cref="InvalidEventException"/>): bytes that aren't a profile, a string table not starting
+/// with "", an index or id that refers to nothing, a sample whose value count differs from the sample types', no sample
+/// types, or a time after 2149-06-06.
+/// </remarks>
+public static class PprofParser
+{
+    private static readonly byte[] GzipMagic = [0x1f, 0x8b];
+
+    /// <summary>Whether <paramref name="body"/> starts like a gzip stream.</summary>
+    public static bool IsGzip(ReadOnlySpan<byte> body) => body.StartsWith(GzipMagic);
+
+    /// <summary>
+    /// Gunzips <paramref name="body"/> if it is gzip, refusing more than <paramref name="maxBytes"/> decompressed:
+    /// <c>null</c> then. Throws <see cref="InvalidDataException"/> on a corrupt stream.
+    /// </summary>
+    public static ReadOnlyMemory<byte>? Decompress(ReadOnlyMemory<byte> body, long maxBytes)
+    {
+        if (!IsGzip(body.Span))
+        {
+            return body.Length > maxBytes ? null : body;
+        }
+
+        using var input = new MemoryStream(body.ToArray(), writable: false);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = gzip.Read(chunk)) > 0)
+        {
+            if (output.Length + read > maxBytes)
+            {
+                return null;
+            }
+
+            output.Write(chunk, 0, read);
+        }
+
+        return output.GetBuffer().AsMemory(0, (int)output.Length);
+    }
+
+    /// <summary>Parses an uncompressed profile (see <see cref="Decompress"/>).</summary>
+    /// <exception cref="InvalidEventException">The profile is malformed.</exception>
+    public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt)
+    {
+        Profile profile;
+        try
+        {
+            profile = Profile.Parser.ParseFrom(profileBytes.Span);
+        }
+        catch (InvalidProtocolBufferException ex)
+        {
+            throw new InvalidEventException($"The body is not a pprof profile: {ex.Message}");
+        }
+
+        return new ProfileBatch([.. Read(profile, options, ingestedAt)], 1);
+    }
+
+    private static IEnumerable<ProfileSample> Read(Profile profile, PprofOptions options, DateTimeOffset ingestedAt)
+    {
+        var strings = profile.StringTable;
+        if (strings.Count == 0 || strings[0] != "")
+        {
+            throw new InvalidEventException("The profile's string table must start with an empty string.");
+        }
+
+        string Str(long index, string field) => index >= 0 && index < strings.Count
+            ? OtlpNoNul(strings[(int)index], field)
+            : throw new InvalidEventException($"'{field}' refers to string {index}, past the string table.");
+
+        if (profile.SampleType.Count == 0)
+        {
+            throw new InvalidEventException("The profile has no sample types.");
+        }
+
+        var types = profile.SampleType.Select(t => (Type: Str(t.Type, "sample_type.type"), Unit: Str(t.Unit, "sample_type.unit"))).ToList();
+        if (types.Any(t => t.Type.Length == 0))
+        {
+            throw new InvalidEventException("Every sample type must have a name.");
+        }
+
+        var functions = new Dictionary<ulong, Function>();
+        foreach (var function in profile.Function)
+        {
+            functions[function.Id] = function;
+        }
+
+        var mappings = new Dictionary<ulong, Mapping>();
+        foreach (var mapping in profile.Mapping)
+        {
+            mappings[mapping.Id] = mapping;
+        }
+
+        var locations = new Dictionary<ulong, string[]>();
+        foreach (var location in profile.Location)
+        {
+            locations[location.Id] = Frames(location);
+        }
+
+        string[] Frames(Location location)
+        {
+            if (location.Line.Count == 0)
+            {
+                var file = location.MappingId != 0 && mappings.TryGetValue(location.MappingId, out var mapping) ? Str(mapping.Filename, "mapping.filename") : "";
+                var address = "0x" + location.Address.ToString("x", CultureInfo.InvariantCulture);
+                return [file.Length > 0 ? $"{Path.GetFileName(file)} {address}" : address];
+            }
+
+            return [.. location.Line.Select(line =>
+            {
+                if (!functions.TryGetValue(line.FunctionId, out var function))
+                {
+                    throw new InvalidEventException($"A line refers to function {line.FunctionId}, which the profile doesn't have.");
+                }
+
+                var name = Str(function.Name, "function.name");
+                return name.Length > 0 ? name : Str(function.SystemName, "function.system_name") is { Length: > 0 } system ? system : "(unknown)";
+            })];
+        }
+
+        var duration = options.Duration ?? TimeSpan.FromTicks(Math.Max(0, profile.DurationNanos) / 100);
+        var start = options.Time
+            ?? (profile.TimeNanos > 0 ? DateTimeOffset.UnixEpoch.AddTicks(profile.TimeNanos / 100) : ingestedAt - duration);
+        if (start > EventNormalizer.MaxTimestamp || start + duration > EventNormalizer.MaxTimestamp || start < DateTimeOffset.UnixEpoch)
+        {
+            throw new InvalidEventException("The profile's time must be between 1970 and 2149-06-06.");
+        }
+
+        var builder = new ProfileSampleBuilder(new ProfileSampleBuilder.Profile(
+            start, start + duration, options.Service, options.Environment, options.Resource, ProfileSampleBuilder.NewProfileId(), ingestedAt));
+        foreach (var sample in profile.Sample)
+        {
+            if (sample.Value.Count != types.Count)
+            {
+                throw new InvalidEventException($"A sample has {sample.Value.Count} values for {types.Count} sample types.");
+            }
+
+            var stack = new List<string>(sample.LocationId.Count);
+            foreach (var id in sample.LocationId)
+            {
+                stack.AddRange(locations.TryGetValue(id, out var frames)
+                    ? frames
+                    : throw new InvalidEventException($"A sample refers to location {id}, which the profile doesn't have."));
+            }
+
+            var labels = new Dictionary<string, string>(options.Labels, StringComparer.Ordinal);
+            foreach (var label in sample.Label)
+            {
+                labels[Str(label.Key, "label.key")] = label.Str != 0
+                    ? Str(label.Str, "label.str")
+                    : label.Num.ToString(CultureInfo.InvariantCulture);
+            }
+
+            for (var i = 0; i < types.Count; i++)
+            {
+                builder.Add(types[i].Type, types[i].Unit, stack, sample.Value[i], labels);
+            }
+        }
+
+        return builder.Samples;
+    }
+
+    private static string OtlpNoNul(string value, string field) => Otlp.OtlpValues.NoNul(value, field);
+}

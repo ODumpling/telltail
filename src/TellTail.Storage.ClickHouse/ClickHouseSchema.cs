@@ -57,6 +57,9 @@ public static class ClickHouseSchema
         return ran;
     }
 
+    /// <summary>Every schema step's version, in order: a database migrated to the latest has one <c>schema_migrations</c> row per entry.</summary>
+    public static IReadOnlyList<int> Versions { get; } = [.. Steps().Select(s => s.Version)];
+
     // Tables start without a TTL: each retention pass sets it from the retention policy (see ClickHouseEventStore).
     private static IEnumerable<(int Version, string Sql)> Steps()
     {
@@ -154,6 +157,33 @@ public static class ClickHouseSchema
             PARTITION BY toDate(timestamp)
             ORDER BY (name, series_id, timestamp)
             SETTINGS materialize_ttl_recalculate_only = 1
+            """);
+
+        // Profile samples: one distinct stack of one profile per row, frames root first. A flame graph reads one service's
+        // profile type over a time range and sums by stack_id; frames repeat across rows, so they are LowCardinality.
+        yield return (5,
+            """
+            CREATE TABLE IF NOT EXISTS profile_samples (
+                timestamp    DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
+                end_time     DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
+                service      LowCardinality(Nullable(String)),
+                environment  LowCardinality(Nullable(String)),
+                profile_type LowCardinality(String),
+                unit         LowCardinality(String),
+                stack_id     UInt64,
+                stack        Array(LowCardinality(String)) CODEC(ZSTD),
+                value        Int64 CODEC(ZSTD),
+                trace_id     Nullable(String),
+                span_id      Nullable(String),
+                labels       String CODEC(ZSTD),
+                resource     Map(LowCardinality(String), String),
+                profile_id   String CODEC(ZSTD),
+                ingested_at  DateTime64(6, 'UTC'),
+                api_key_id   Nullable(UInt32)
+            ) ENGINE = MergeTree
+            PARTITION BY toDate(timestamp)
+            ORDER BY (profile_type, unit, service, timestamp)
+            SETTINGS materialize_ttl_recalculate_only = 1, allow_nullable_key = 1
             """);
     }
 

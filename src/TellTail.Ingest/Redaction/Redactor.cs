@@ -163,6 +163,35 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         return result ?? points;
     }
 
+    public IReadOnlyList<TellTail.Core.Profiles.ProfileSample> Apply(IReadOnlyList<TellTail.Core.Profiles.ProfileSample> samples) =>
+        IsEmpty ? samples : [.. samples.Select(Redact)];
+
+    /// <summary>A profile sample's labels and resource attributes, both matched like resource attributes (frames are code, never redacted).</summary>
+    public TellTail.Core.Profiles.ProfileSample Redact(TellTail.Core.Profiles.ProfileSample sample)
+    {
+        List<string>? secrets = null;
+        var labels = RedactResource(sample.Labels, ref secrets);
+        var resource = RedactResource(sample.Resource, ref secrets);
+        if (labels is null && resource is null)
+        {
+            return sample;
+        }
+
+        if (secrets is not null)
+        {
+            labels = Scrub(labels ?? new Dictionary<string, string>(sample.Labels, StringComparer.Ordinal), secrets);
+            resource = Scrub(resource ?? new Dictionary<string, string>(sample.Resource, StringComparer.Ordinal), secrets);
+        }
+
+        return sample with
+        {
+            Labels = labels ?? sample.Labels,
+            Resource = resource ?? sample.Resource,
+            Service = Scrub(Derived(sample.Service, sample.Resource, ServiceKeys), secrets),
+            Environment = Scrub(Derived(sample.Environment, sample.Resource, EnvironmentKeys), secrets),
+        };
+    }
+
     /// <summary>A data point's attributes and resource attributes, as a span's (its series follows what is stored).</summary>
     public MetricPoint Redact(MetricPoint point)
     {
