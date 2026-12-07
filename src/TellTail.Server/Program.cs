@@ -38,6 +38,8 @@ try
     builder.AddIngestPipeline();
     builder.AddSyslogIngest();
     builder.AddGelfIngest();
+    builder.AddKafkaIngest();
+    builder.AddS3Ingest();
     builder.AddOtlpGrpc();
     builder.AddLiveTail();
     builder.AddMetadataStorage();
