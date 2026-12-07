@@ -63,6 +63,7 @@ How features work: the docs site (`docs-site/`: TQL, API, config, operations) an
 
 - `TellTailFactory`: `CreateAuthenticatedClient()` = admin with CSRF header, `CreateAuthenticatedClient(Role.Viewer)` = new user with that role, `CreateClient()` for ingest/public; `With(settings, services)` swaps services, `WithDataPath(...)` for restarts. Defaults: temp data dir, no API key needed, compaction off. Alert tests set `Alerts:Enabled=false` and call `AlertRunner.EvaluateAsync(id, now)`.
 - Testcontainers tests (ClickHouse, Postgres, Keycloak, cluster) skip without Docker; ClickHouse ones fail in CI.
+- CI runs the .NET tests in parallel shards (`TEST_SHARDS` in `.github/workflows/ci.yml`): named IntegrationTests classes in their own shards, everything else in `other`. A new slow class can move to a shard (or a new one, added to the matrix too); per-class times are in each shard's `test-results-*` artifact.
 - Alert message goldens: `UPDATE_GOLDEN=1`.
 - `web/src/lib/property-filter.cases.json` is checked by the web tests and run for real by `StorageConformanceTests`.
 - Web: type into `QueryEditor` via `test/editor.ts` (jsdom can't); `@microsoft/signalr` is mocked.

@@ -29,6 +29,9 @@
     <!-- The pprof fixture the ingest tests build and check (PprofFixture). -->
     <None Include="..\TellTail.Ingest.Tests\Fixtures\cpu.pb.gz" Link="fixtures\cpu.pb.gz" CopyToOutputDirectory="PreserveNewest" />
     <None Update="telltail-realm.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- A test running for 2 minutes is noted in the test host's diagnostic log (with dotnet test, only there), which CI
+         reads: xUnit sends long-running notices as diagnostic messages. -->
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
