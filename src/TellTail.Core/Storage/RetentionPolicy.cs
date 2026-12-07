@@ -16,6 +16,9 @@ public sealed record RetentionPolicy(TimeSpan? Events, TimeSpan? Spans)
 {
     public static readonly RetentionPolicy KeepForever = new(null, null);
 
+    /// <summary>How long metric data points are kept; <c>null</c> keeps them forever.</summary>
+    public TimeSpan? Metrics { get; init; }
+
     /// <summary>Per-filter event ages, in priority order.</summary>
     public IReadOnlyList<RetentionRule> EventRules { get; init; } = [];
 
@@ -27,9 +30,9 @@ public sealed record RetentionPolicy(TimeSpan? Events, TimeSpan? Spans)
 /// <summary>Events matching <paramref name="Filter"/> (a TQL filter) are kept for <paramref name="Age"/>.</summary>
 public sealed record RetentionRule(Predicate Filter, TimeSpan Age);
 
-/// <summary>What one retention pass removed (event and span segments together).</summary>
+/// <summary>What one retention pass removed (event, span and metric segments together).</summary>
 /// <param name="EventsCutoff">Events older than this were eligible; <c>null</c> when events are kept forever.</param>
-/// <param name="RowsDeleted">Events and spans; <see cref="SpansDeleted"/> says how many were spans.</param>
+/// <param name="RowsDeleted">Events, spans and metric data points; <see cref="SpansDeleted"/> and <see cref="MetricPointsDeleted"/> say how many were spans and points.</param>
 /// <param name="SpansCutoff">Spans older than this were eligible; <c>null</c> when spans are kept forever.</param>
 /// <param name="SegmentsRewritten">Segments rewritten without their expired rows (per-filter rules).</param>
 public sealed record RetentionResult(
@@ -44,9 +47,15 @@ public sealed record RetentionResult(
     /// <summary>Spans among <see cref="RowsDeleted"/>.</summary>
     public long SpansDeleted { get; init; }
 
+    /// <summary>Metric data points among <see cref="RowsDeleted"/>.</summary>
+    public long MetricPointsDeleted { get; init; }
+
+    /// <summary>Metric data points older than this were eligible; <c>null</c> when they are kept forever.</summary>
+    public DateTimeOffset? MetricsCutoff { get; init; }
+
     /// <summary>The pass was skipped; see <see cref="PausedResult"/>.</summary>
     public bool Paused { get; init; }
 
     /// <summary>Events among <see cref="RowsDeleted"/>.</summary>
-    public long EventsDeleted => RowsDeleted - SpansDeleted;
+    public long EventsDeleted => RowsDeleted - SpansDeleted - MetricPointsDeleted;
 }
