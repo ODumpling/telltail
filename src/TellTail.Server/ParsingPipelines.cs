@@ -123,6 +123,20 @@ public sealed partial class ParsingPipelines(
     {
         var steps = new List<StepTrace>();
         var state = new PipelineEvent(input);
+
+        // A draft's lookup may name a table no saved pipeline uses (so not held): it is read for this test only.
+        var drafted = new Dictionary<string, LookupTableData>(StringComparer.Ordinal);
+        foreach (var table in draft.OfType<LookupProcessor>().Select(l => l.Table.Trim()).Distinct(StringComparer.Ordinal))
+        {
+            if (await lookupTables.GetOrReadAsync(table, cancellationToken) is { } data)
+            {
+                drafted[table] = data;
+            }
+        }
+
+        var services = drafted.Count == 0
+            ? enrichment
+            : new PipelineServices(enrichment.GeoIp, enrichment.UserAgents, new DraftTables(drafted, enrichment.LookupTables));
         var processors = new List<CompiledProcessor>(draft.Count);
         for (var i = 0; i < draft.Count; i++)
         {
@@ -132,7 +146,7 @@ public sealed partial class ParsingPipelines(
             }
 
             var condition = draft[i].Condition is { } text ? (await filters.CompileAsync(text, cancellationToken)).Test : null;
-            processors.Add(new CompiledProcessor(i, draft[i].Type, PipelineCompiler.Compile(draft[i], time, enrichment), condition, draft[i].IgnoreFailure));
+            processors.Add(new CompiledProcessor(i, draft[i].Type, PipelineCompiler.Compile(draft[i], time, services), condition, draft[i].IgnoreFailure));
         }
 
         var global = asKey ? await GetGlobalAsync(cancellationToken) : CompiledPipeline.Empty;
@@ -153,14 +167,15 @@ public sealed partial class ParsingPipelines(
     }
 
     /// <summary>
-    /// Readies what the processors of these types look things up in: lookup tables brought up to date with the store (at
-    /// most every few seconds), the GeoIP databases' first load after startup. Never throws but for cancellation.
+    /// Readies what the processors of these types look things up in: the lookup tables' and the GeoIP databases' first
+    /// load after startup (waited for a little), and a refresh of the lookup tables started in the background when they
+    /// are due (the batch uses the ones held). Never throws but for cancellation.
     /// </summary>
     private async ValueTask PrepareAsync(IReadOnlyList<string> types, CancellationToken cancellationToken)
     {
         if (types.Contains(LookupProcessor.TypeName))
         {
-            await lookupTables.RefreshAsync(cancellationToken);
+            await lookupTables.WhenReadyAsync(cancellationToken);
         }
 
         if (types.Contains(GeoIpProcessor.TypeName))
@@ -348,6 +363,12 @@ public sealed partial class ParsingPipelines(
         {
             cache.TryRemove(keys.ElementAt(Random.Shared.Next(keys.Count)), out _);
         }
+    }
+
+    /// <summary>The tables a draft pipeline's test read, then the ones held.</summary>
+    private sealed class DraftTables(Dictionary<string, LookupTableData> drafted, ILookupTableSource? held) : ILookupTableSource
+    {
+        public LookupTableData? Find(string name) => drafted.GetValueOrDefault(name) ?? held?.Find(name);
     }
 
     [LoggerMessage(LogLevel.Warning, "Parsing pipeline processors[{Index}] ({Scope}, {Type}) is not valid ({Setting}) and is skipped until it is fixed")]

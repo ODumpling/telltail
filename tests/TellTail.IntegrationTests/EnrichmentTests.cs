@@ -1,12 +1,20 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using TellTail.Core.Pipelines;
+using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.LookupTables;
 using TellTail.Data.Users;
@@ -156,6 +164,29 @@ public sealed class EnrichmentTests : IDisposable
         Assert.Equal("bot", bot.GetProperty("device_type").GetString());
         Assert.False(bot.TryGetProperty("device_brand", out _));
 
+        // Reduced Android user agents name no model: "K" is the same on every device.
+        var reduced = await ParseAsync("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");
+        Assert.Equal("mobile", reduced.GetProperty("device_type").GetString());
+        Assert.False(reduced.TryGetProperty("device_model", out _));
+
+        // Televisions and streaming sticks (a Samsung Tizen TV, an LG webOS TV, a Fire TV stick).
+        string[] tvs =
+        [
+            "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36",
+            "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.79 Safari/537.36 WebAppManager",
+            "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7633.3445N; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.135 Mobile Safari/537.36",
+        ];
+        foreach (var tv in tvs)
+        {
+            Assert.Equal("tv", (await ParseAsync(tv)).GetProperty("device_type").GetString());
+        }
+
+        // Desktops can name a brand and model too.
+        var mac = await ParseAsync("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15");
+        Assert.Equal("desktop", mac.GetProperty("device_type").GetString());
+        Assert.Equal("Apple", mac.GetProperty("device_brand").GetString());
+        Assert.Equal("Mac", mac.GetProperty("device_model").GetString());
+
         // Ingest stores the same.
         Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
             "/api/pipelines", new { processors = new[] { new { type = "useragent", field = "ua", target = "client" } } }, Ct)).StatusCode);
@@ -209,6 +240,7 @@ public sealed class EnrichmentTests : IDisposable
         Assert.Contains("isn't closed", (await ErrorsAsync(await admin.PutAsync("/api/lookup-tables/bad", Csv("a,b\n\"1,2\n"), Ct)))["file"][0], StringComparison.Ordinal);
         Assert.Contains("UTF-8", (await ErrorsAsync(await admin.PutAsync("/api/lookup-tables/bad", new ByteArrayContent([0x61, 0x0a, 0xff, 0xfe, 0x0a]), Ct)))["file"][0], StringComparison.Ordinal);
         Assert.Contains("file", await ErrorsAsync(await admin.PutAsync("/api/lookup-tables/bad", Csv(""), Ct)));
+        Assert.Contains("@Level can't start with @", (await ErrorsAsync(await admin.PutAsync("/api/lookup-tables/bad", Csv("key,@Level\n1,Error\n"), Ct)))["file"][0], StringComparison.Ordinal);
         var huge = new ByteArrayContent(Encoding.UTF8.GetBytes("a\n" + new string('x', LookupTables.MaxBytes)));
         Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await admin.PutAsync("/api/lookup-tables/bad", huge, Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync("/api/lookup-tables/bad", Ct)).StatusCode);
@@ -336,39 +368,303 @@ public sealed class EnrichmentTests : IDisposable
 
         run = await IngestAsync(factory, """{"svc":"billing"}""");
         Assert.Equal("one", Assert.Single(await EventsOfRun(factory, run)).Attributes["team"].GetString());
+
+        // After the interval, ingest starts a refresh in the background: a batch soon after sees it.
         clock.Offset = LookupTableCache.RefreshInterval;
-        run = await IngestAsync(factory, """{"svc":"billing"}""");
-        Assert.Equal("two", Assert.Single(await EventsOfRun(factory, run)).Attributes["team"].GetString());
+        Assert.Equal("two", await TeamOnceChangedAsync(factory, "one"));
     }
 
+    // Ingest never waits for a refresh (but the first load): a slow store holds up the refresh, not the events.
     [Fact]
-    public async Task Enrichment_from_a_redacted_field_stored_where_no_rule_redacts_it_is_a_warning()
+    public async Task Only_tables_pipelines_use_are_held_and_ingest_doesnt_wait_for_a_refresh()
+    {
+        var clock = new OffsetTime();
+        var reads = new LookupTableReads();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services =>
+        {
+            services.AddSingleton<TimeProvider>(clock);
+            services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(reads));
+        });
+        var admin = factory.CreateAuthenticatedClient();
+        var cache = factory.Services.GetRequiredService<LookupTableCache>();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/teams", Csv("service,team\nbilling,one\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/unused", Csv("a,b\n1,2\n"), Ct)).StatusCode);
+        Assert.Null(cache.Get("teams"));
+
+        // Saving a pipeline that uses a table reads it (on that request): ingest finds it held.
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "lookup", field = "svc", table = "teams", keyColumn = "service" } } }, Ct)).StatusCode);
+        Assert.NotNull(cache.Get("teams"));
+        Assert.Null(cache.Get("unused"));
+        var run = await IngestAsync(factory, """{"svc":"billing"}""");
+        Assert.Equal("one", Assert.Single(await EventsOfRun(factory, run)).Attributes["team"].GetString());
+
+        // Another node replaces it; this node's store reads are slow from now on.
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<LookupTableService>().SaveAsync(
+                "teams", ["service", "team"], 1, "service,team\nbilling,two\n", 25, clock.GetUtcNow(), Ct);
+        }
+
+        reads.Delay = TimeSpan.FromSeconds(3);
+        clock.Offset = LookupTableCache.RefreshInterval;
+        var started = Stopwatch.GetTimestamp();
+        run = await IngestAsync(factory, """{"svc":"billing"}""");
+        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(2), $"Ingest took {Stopwatch.GetElapsedTime(started)}.");
+        Assert.Equal("one", Assert.Single(await EventsOfRun(factory, run)).Attributes["team"].GetString());
+
+        reads.Delay = TimeSpan.Zero;
+        Assert.Equal("two", await TeamOnceChangedAsync(factory, "one"));
+    }
+
+    // The version poll (every 10 s on every node), listing tables and replacing or deleting one never read the tables'
+    // contents (up to 50 MiB) out of the store.
+    [Fact]
+    public async Task Polling_listing_replacing_and_deleting_tables_dont_read_their_contents()
+    {
+        var reads = new LookupTableReads();
+        await using var factory = TellTailFactory.With(
+            new Dictionary<string, string>(), services => services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(reads)));
+        var admin = factory.CreateAuthenticatedClient();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/teams", Csv("service,team\nbilling,one\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/other", Csv("a,b\n1,2\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "lookup", field = "svc", table = "teams", keyColumn = "service" } } }, Ct)).StatusCode);
+        reads.Commands.Clear();
+
+        var cache = factory.Services.GetRequiredService<LookupTableCache>();
+        cache.Invalidate();
+        await cache.RefreshAsync(Ct);
+        Assert.Contains((await admin.GetFromJsonAsync<List<LookupTableEndpoints.LookupTableDto>>("/api/lookup-tables", Ct))!, t => t.Name == "teams");
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsync("/api/lookup-tables/other", Csv("a,b\n3,4\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.DeleteAsync("/api/lookup-tables/other", Ct)).StatusCode);
+
+        var selects = reads.Commands.Where(c => c.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.Contains(selects, c => c.Contains("\"Version\"", StringComparison.Ordinal));
+        Assert.All(selects, c => Assert.DoesNotContain("\"Content\"", c, StringComparison.Ordinal));
+    }
+
+    // A stored table that doesn't parse (saved by a version with other rules, or changed in the store) is read once per
+    // version, not again at every refresh, nor by every lookup that misses it.
+    [Fact]
+    public async Task A_table_that_doesnt_parse_is_read_once_per_version()
+    {
+        var reads = new LookupTableReads();
+        var logs = new ListLoggerProvider();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services =>
+        {
+            services.AddSingleton<ILoggerProvider>(logs);
+            services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(reads));
+        });
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<LookupTableService>().SaveAsync("bad", ["a"], 1, "a,a\n1,2\n", 8, DateTimeOffset.UtcNow, Ct);
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            (await db.PipelineSettings.SingleAsync(Ct)).Processors = [new LookupProcessor { Field = "a", Table = "bad", KeyColumn = "a" }];
+            await db.SaveChangesAsync(Ct);
+        }
+
+        var cache = factory.Services.GetRequiredService<LookupTableCache>();
+        int ContentReads() => reads.Commands.Count(c =>
+            c.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) && c.Contains("\"Content\"", StringComparison.Ordinal));
+        for (var i = 0; i < 3; i++)
+        {
+            cache.Invalidate();
+            await cache.RefreshAsync(Ct);
+            Assert.Null(cache.Find("bad"));
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(1.2), Ct);
+        Assert.Null(cache.Find("bad"));
+        await Task.Delay(TimeSpan.FromMilliseconds(300), Ct);
+        Assert.Equal(1, ContentReads());
+        Assert.Single(logs.Messages, m => m.Text.StartsWith("Lookup table bad can't be read", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs.Messages, m => m.Text.Contains("doesn't exist", StringComparison.Ordinal));
+    }
+
+    // Uploads, deletes and pipeline saves hold one lock from their checks to their commit. Here the test holds it and
+    // makes a change meanwhile: what waits for it checks what the test committed, not what was there before.
+    [Fact]
+    public async Task Table_changes_and_pipeline_saves_wait_for_each_other()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/teams", Csv("service,team\nbilling,one\n"), Ct)).StatusCode);
+        object[] processors = [new { type = "lookup", field = "svc", table = "teams", keyColumn = "service" }];
+
+        // A delete waiting for a pipeline save that starts using the table: refused.
+        var deleted = await WhileLockedAsync(
+            factory,
+            () => admin.DeleteAsync("/api/lookup-tables/teams", Ct),
+            async db => (await db.PipelineSettings.SingleAsync(Ct)).Processors = [new LookupProcessor { Field = "svc", Table = "teams", KeyColumn = "service" }]);
+        Assert.Equal(HttpStatusCode.Conflict, deleted.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/pipelines", new { processors = Array.Empty<object>() }, Ct)).StatusCode);
+
+        // A pipeline save waiting for the table's delete: refused.
+        var saved = await WhileLockedAsync(
+            factory,
+            () => admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct),
+            async db => db.LookupTables.Remove(await db.LookupTables.SingleAsync(t => t.Name == "teams", Ct)));
+        Assert.Contains("There is no lookup table named teams", (await ErrorsAsync(saved))["processors[0].table"][0], StringComparison.Ordinal);
+
+        // An upload waiting for another counts it in the limit on all tables.
+        var uploaded = await WhileLockedAsync(
+            factory,
+            () => admin.PutAsync("/api/lookup-tables/late", Csv("a\n1\n"), Ct),
+            db =>
+            {
+                db.LookupTables.Add(new LookupTable
+                {
+                    Name = "big",
+                    Columns = ["a"],
+                    Rows = 1,
+                    Content = "a\n1\n",
+                    Bytes = LookupTables.MaxTotalBytes,
+                    Version = Guid.NewGuid(),
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    UpdatedAt = DateTimeOffset.UtcNow,
+                });
+                return Task.CompletedTask;
+            });
+        Assert.Equal(HttpStatusCode.Conflict, uploaded.StatusCode);
+        Assert.Contains("at most 50 MiB together", await TitleAsync(uploaded), StringComparison.Ordinal);
+    }
+
+    // Runs the request while the test holds the lookup table lock: it must wait until change (made under the lock) commits.
+    private static async Task<HttpResponseMessage> WhileLockedAsync(TellTailFactory factory, Func<Task<HttpResponseMessage>> request, Func<MetadataDbContext, Task> change)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        Task<HttpResponseMessage> waiting;
+        await using (var locked = await db.LockLookupTablesAsync(Ct))
+        {
+            Assert.True(db.HoldsLookupTableLock());
+            waiting = Task.Run(request, Ct);
+            await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromMilliseconds(500), Ct));
+            Assert.False(waiting.IsCompleted, "It didn't wait for the lock.");
+            await change(db);
+            await db.SaveChangesAsync(Ct);
+            await locked.CommitAsync(Ct);
+        }
+
+        return await waiting;
+    }
+
+    /// <summary>Ingests until the lookup gives another team than <paramref name="before"/> (a refresh in the background); returns it.</summary>
+    private static async Task<string?> TeamOnceChangedAsync(TellTailFactory factory, string before)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var run = await IngestAsync(factory, """{"svc":"billing"}""");
+            var team = Assert.Single(await EventsOfRun(factory, run)).Attributes["team"].GetString();
+            if (team != before || attempt == 100)
+            {
+                return team;
+            }
+
+            await Task.Delay(100, Ct);
+        }
+    }
+
+    // A lookup's columns (a user id's email, ...) can say who someone is: a warning. A coarse location or parsed user agent
+    // kept while the address or header is masked is a common privacy setup: said, without asking for a change.
+    [Fact]
+    public async Task Enrichment_from_a_redacted_field_stored_where_no_rule_redacts_it_is_a_warning_for_lookups_and_said_for_the_rest()
     {
         await using var factory = new TellTailFactory();
         var admin = factory.CreateAuthenticatedClient();
         Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
-            "/api/redaction", new { rules = new[] { new { pattern = "client_ip", action = "mask" }, new { pattern = "user_id", action = "drop" } } }, Ct)).StatusCode);
+            "/api/redaction",
+            new { rules = new[] { new { pattern = "client_ip", action = "mask" }, new { pattern = "user_id", action = "drop" }, new { pattern = "ua", action = "mask" } } },
+            Ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/users", Csv("id,email,team\n7,ada@example.com,x\n"), Ct)).StatusCode);
         object[] processors =
         [
             new { type = "geoip", field = "client_ip" },
             new { type = "useragent", field = "ua" },
             new { type = "lookup", field = "user_id", table = "users", keyColumn = "id", prefix = "user." },
+            new { type = "useragent", field = "agent" },
         ];
 
         var saved = await admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct);
         Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
         var warnings = (await saved.Content.ReadFromJsonAsync<PipelineEndpoints.PipelineDto>(Ct))!.Warnings!;
-        Assert.StartsWith(
-            "Redaction masks client_ip, but no rule matches client_ip_geo: the location and network looked up from it are stored unredacted.",
-            Assert.Single(warnings["processors[0].field"]),
-            StringComparison.Ordinal);
-        Assert.False(warnings.ContainsKey("processors[1].field"));
-        Assert.StartsWith(
-            "Redaction drops user_id, but no rule matches user.email, user.team: the columns looked up with it are stored unredacted.",
-            Assert.Single(warnings["processors[2].field"]),
-            StringComparison.Ordinal);
+        Assert.Equal(
+            "Redaction masks client_ip; the approximate location and network looked up from it are stored in client_ip_geo.",
+            Assert.Single(warnings["processors[0].field"]));
+        Assert.Equal(
+            "Redaction masks ua; the browser, system and device parsed from it are stored in ua_ua.",
+            Assert.Single(warnings["processors[1].field"]));
+        Assert.Equal(
+            "Redaction drops user_id, but no rule matches user.email, user.team: the columns looked up with it are stored unredacted. "
+                + "Add a rule for them, or remove the processor if they shouldn't be kept.",
+            Assert.Single(warnings["processors[2].field"]));
+        Assert.False(warnings.ContainsKey("processors[3].field"));
     }
+
+    // A pattern's time limit can be hit on an ordinary string when the server is busy: a failure isn't kept for good.
+    [Fact]
+    public void A_user_agent_that_failed_to_parse_is_tried_again_a_minute_later()
+    {
+        var clock = new OffsetTime();
+        var real = UAParser.Parser.GetDefault();
+        var calls = 0;
+        var failing = true;
+        var parser = new UserAgents(NullLogger<UserAgents>.Instance, clock, ua =>
+        {
+            calls++;
+            return failing ? throw new RegexMatchTimeoutException() : real.Parse(ua);
+        });
+
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.True(parser.Parse("curl/8.5.0")!.IsEmpty);
+        Assert.Equal(1, calls); // not tried again at once
+
+        failing = false;
+        clock.Offset = UserAgents.FailureRetryInterval;
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal("curl", parser.Parse("curl/8.5.0")!.Browser);
+        Assert.Equal(2, calls); // one that parsed is kept
+    }
+
+    [Fact]
+    public async Task A_database_of_the_wrong_kind_is_a_warning_and_failed_lookups_are_logged_again_after_a_reload()
+    {
+        var logs = new ListLoggerProvider();
+        new MmdbWriter("GeoLite2-ASN").Add("81.2.69.0/24", MmdbWriter.Asn(64500, "Example Net")).Write(Path.Combine(_dataPath, "geo", "asn.mmdb"));
+        var broken = Path.Combine(_dataPath, "geo", "broken.mmdb");
+        WriteBroken(broken, "not a number");
+        var settings = new Dictionary<string, string>
+        {
+            ["Enrichment:GeoIp:CityDatabase"] = "geo/asn.mmdb", // the wrong way round
+            ["Enrichment:GeoIp:AsnDatabase"] = "geo/broken.mmdb",
+        };
+        await using var factory = TellTailFactory.WithDataPath(_dataPath, settings, services: services => services.AddSingleton<ILoggerProvider>(logs));
+        var admin = factory.CreateAuthenticatedClient();
+        var geo = factory.Services.GetRequiredService<GeoIpDatabases>();
+        await geo.WhenLoadedAsync(Ct);
+
+        var saved = await admin.PutAsJsonAsync("/api/pipelines", new { processors = new[] { new { type = "geoip", field = "client" } } }, Ct);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        Assert.Equal(
+            "On this server the city database (Enrichment:GeoIp:CityDatabase) is a GeoLite2-ASN database, not a city or country one: it finds no locations. "
+                + "Set it as the other database.",
+            Assert.Single((await saved.Content.ReadFromJsonAsync<PipelineEndpoints.PipelineDto>(Ct))!.Warnings!["processors[0].type"]));
+        Assert.Contains(logs.Messages, m => m.Text.Contains("is a GeoLite2-ASN database, not a city or country one", StringComparison.Ordinal));
+
+        // A failed lookup is logged once per database loaded: again after a reload.
+        static int Failed(ListLoggerProvider logs) => logs.Messages.Count(m => m.Text.StartsWith("A GeoIP lookup failed", StringComparison.Ordinal));
+        await IngestAsync(factory, """{"client":"81.2.69.160"}""", """{"client":"81.2.69.161"}""");
+        Assert.Equal(1, Failed(logs));
+        WriteBroken(broken, "still not a number");
+        geo.Check();
+        await IngestAsync(factory, """{"client":"81.2.69.160"}""");
+        Assert.Equal(2, Failed(logs));
+    }
+
+    // An ASN database whose record has text where the number goes: it loads, but a lookup in it fails.
+    private static void WriteBroken(string path, string number) =>
+        new MmdbWriter("GeoLite2-ASN").Add("81.2.69.0/24", new Dictionary<string, object> { ["autonomous_system_number"] = number }).Write(path);
 
     private static void WriteCity(string path, string city) => new MmdbWriter("GeoLite2-City")
         .Add("81.2.69.0/24", MmdbWriter.City("NO", "Norway", "03", "Oslo", city, 59.9127, 10.7461))
@@ -411,6 +707,29 @@ public sealed class EnrichmentTests : IDisposable
     }
 
     private sealed record ValidationProblem(Dictionary<string, string[]> Errors);
+
+    /// <summary>Records the store's reads of lookup tables, and can make them slow.</summary>
+    private sealed class LookupTableReads : DbCommandInterceptor
+    {
+        public ConcurrentQueue<string> Commands { get; } = new();
+
+        public TimeSpan Delay { get; set; }
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("\"LookupTables\"", StringComparison.Ordinal))
+            {
+                Commands.Enqueue(command.CommandText);
+                if (Delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(Delay, cancellationToken);
+                }
+            }
+
+            return result;
+        }
+    }
 
     /// <summary>The system clock moved forward by <see cref="Offset"/>.</summary>
     private sealed class OffsetTime : TimeProvider

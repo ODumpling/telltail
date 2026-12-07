@@ -176,15 +176,23 @@ public static class IpAddresses
     private const int MaxLength = 100;
 
     /// <summary>
-    /// Reads an IPv4 address (four decimal numbers: <c>1</c> or <c>0x7f.1</c> aren't addresses here), optionally with a
-    /// port (<c>203.0.113.9:443</c>), or an IPv6 address, optionally in brackets with a port (<c>[2001:db8::1]:443</c>).
-    /// White space around it is ignored; an IPv4-mapped IPv6 address (<c>::ffff:203.0.113.9</c>) is read as its IPv4
-    /// address.
+    /// Reads an IPv4 address (four decimal numbers, each 0–255; leading zeros are decimal too, so <c>010.0.0.1</c> is
+    /// <c>10.0.0.1</c>; <c>1</c> or <c>0x7f.1</c> aren't addresses here), optionally with a port 0–65535
+    /// (<c>203.0.113.9:443</c>), or an IPv6 address, optionally in brackets with a port (<c>[2001:db8::1]:443</c>). White
+    /// space around it is ignored; an IPv4-mapped IPv6 address (<c>::ffff:203.0.113.9</c>) is read as its IPv4 address.
+    /// A comma-separated list (an <c>X-Forwarded-For</c> header: <c>203.0.113.9, 10.0.0.1</c>) is read as its first
+    /// entry, the client as the proxies report it.
     /// </summary>
     public static bool TryParse(string text, out IPAddress address)
     {
         address = IPAddress.None;
-        var span = text.AsSpan().Trim();
+        var span = text.AsSpan();
+        if (span[..Math.Min(span.Length, MaxLength + 1)].IndexOf(',') is var comma and >= 0)
+        {
+            span = span[..comma];
+        }
+
+        span = span.Trim();
         if (span.Length is 0 or > MaxLength)
         {
             return false;
@@ -205,13 +213,13 @@ public static class IpAddresses
         var colons = span.Count(':');
         if (colons == 0)
         {
-            return IsDottedQuad(span) && Parse(span, out address);
+            return TryParseV4(span, out address);
         }
 
         if (colons == 1)
         {
             var at = span.IndexOf(':');
-            return IsPort(span[at..]) && IsDottedQuad(span[..at]) && Parse(span[..at], out address);
+            return IsPort(span[at..]) && TryParseV4(span[..at], out address);
         }
 
         return Parse(span, out address);
@@ -229,24 +237,44 @@ public static class IpAddresses
         return true;
     }
 
-    /// <summary><c>:</c> and 1–5 digits.</summary>
+    /// <summary><c>:</c> and a number 0–65535 (1–5 digits).</summary>
     private static bool IsPort(ReadOnlySpan<char> text) =>
-        text.Length is >= 2 and <= 6 && text[0] == ':' && text[1..].IndexOfAnyExceptInRange('0', '9') < 0;
+        text.Length is >= 2 and <= 6 && text[0] == ':' && text[1..].IndexOfAnyExceptInRange('0', '9') < 0
+        && int.Parse(text[1..], NumberStyles.None, CultureInfo.InvariantCulture) <= ushort.MaxValue;
 
-    private static bool IsDottedQuad(ReadOnlySpan<char> text)
+    /// <summary>
+    /// Four decimal numbers 0–255 of 1–3 digits, separated by dots, built byte by byte (the system's parser reads a leading
+    /// zero as octal: <c>010</c> would be 8).
+    /// </summary>
+    private static bool TryParseV4(ReadOnlySpan<char> text, out IPAddress address)
     {
+        address = IPAddress.None;
+        Span<byte> bytes = stackalloc byte[4];
         var parts = 0;
         foreach (var range in text.Split('.'))
         {
             var part = text[range];
-            if (++parts > 4 || part.Length is 0 or > 3 || part.IndexOfAnyExceptInRange('0', '9') >= 0
-                || int.Parse(part, NumberStyles.None, CultureInfo.InvariantCulture) > 255)
+            if (parts == 4 || part.Length is 0 or > 3 || part.IndexOfAnyExceptInRange('0', '9') >= 0)
             {
                 return false;
             }
+
+            var value = int.Parse(part, NumberStyles.None, CultureInfo.InvariantCulture);
+            if (value > 255)
+            {
+                return false;
+            }
+
+            bytes[parts++] = (byte)value;
         }
 
-        return parts == 4;
+        if (parts != 4)
+        {
+            return false;
+        }
+
+        address = new IPAddress(bytes);
+        return true;
     }
 
     /// <summary>

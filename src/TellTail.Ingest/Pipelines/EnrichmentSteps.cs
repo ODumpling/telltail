@@ -1,3 +1,5 @@
+using TellTail.Core.Pipelines;
+
 namespace TellTail.Ingest.Pipelines;
 
 /// <summary>Looks the field's IP address up in the GeoIP databases; stores what they know as an object in the target.</summary>
@@ -72,18 +74,22 @@ internal sealed class LookupStep(
 
         // A column the table no longer has (it was replaced) is skipped: the table's owner was told when replacing it.
         var keyIndex = data.ColumnIndex(keyColumn);
-        if (keyIndex < 0 || data.Find(keyIndex, key, ignoreCase) is not { } row)
+        var row = keyIndex < 0 ? -1 : data.Find(keyIndex, key, ignoreCase);
+        if (row < 0)
         {
             return null;
         }
 
+        // Only the copied cells are read out of the row.
+        Span<int> wanted = stackalloc int[LookupTables.MaxColumns];
+        var count = 0;
         if (columns.Length == 0)
         {
             for (var i = 0; i < data.Columns.Count; i++)
             {
                 if (i != keyIndex)
                 {
-                    Set(e, data.Columns[i], row[i]);
+                    wanted[count++] = i;
                 }
             }
         }
@@ -91,11 +97,18 @@ internal sealed class LookupStep(
         {
             foreach (var column in columns)
             {
-                if (data.ColumnIndex(column) is var i and >= 0)
+                if (data.ColumnIndex(column) is var i and >= 0 && count < wanted.Length)
                 {
-                    Set(e, column, row[i]);
+                    wanted[count++] = i;
                 }
             }
+        }
+
+        var values = new string[count];
+        data.Read(row, wanted[..count], values);
+        for (var i = 0; i < count; i++)
+        {
+            Set(e, data.Columns[wanted[i]], values[i]);
         }
 
         applied = true;

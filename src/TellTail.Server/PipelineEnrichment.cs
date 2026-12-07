@@ -11,6 +11,13 @@ namespace TellTail.Server;
 /// <c>lookup</c>'s table and columns exist, and the warnings: GeoIP databases not loaded on this node, keys that repeat in
 /// a lookup's key column, and values derived from a field that redaction masks or drops stored where no rule redacts them.
 /// </summary>
+/// <remarks>
+/// What is derived from a redacted field is told apart by how much it can say about a person. A lookup copies whatever
+/// its table holds for the key (a user id's email, name, team), so it is a warning saying to add a rule or remove it. A
+/// geoip location (a city's centre, the network) and parsed user agent parts (browser, system, device model) are coarse,
+/// and keeping them while the address or the header is masked is a common privacy setup: for those the message only says
+/// what is stored, without asking for a change.
+/// </remarks>
 public sealed class PipelineEnrichment(LookupTableService service, LookupTableCache cache, GeoIpDatabases geoIp)
 {
     /// <summary>Every lookup table (without contents), by name.</summary>
@@ -54,11 +61,6 @@ public sealed class PipelineEnrichment(LookupTableService service, LookupTableCa
         Dictionary<string, string[]> warnings,
         CancellationToken cancellationToken)
     {
-        if (processors.Any(p => p is LookupProcessor))
-        {
-            await cache.RefreshAsync(cancellationToken);
-        }
-
         for (var i = 0; i < processors.Count; i++)
         {
             var key = $"processors[{i}]";
@@ -70,14 +72,14 @@ public sealed class PipelineEnrichment(LookupTableService service, LookupTableCa
                         Add(warnings, $"{key}.type", problem);
                     }
 
-                    Redacted(p.Field, [PipelineCompiler.EnrichmentTarget(p.Field, p.Target, GeoIpProcessor.TargetSuffix)], "the location and network looked up from it are");
+                    Coarse(p.Field, PipelineCompiler.EnrichmentTarget(p.Field, p.Target, GeoIpProcessor.TargetSuffix), "the approximate location and network looked up from it");
                     break;
                 case UserAgentProcessor p:
-                    Redacted(p.Field, [PipelineCompiler.EnrichmentTarget(p.Field, p.Target, UserAgentProcessor.TargetSuffix)], "the browser, system and device parsed from it are");
+                    Coarse(p.Field, PipelineCompiler.EnrichmentTarget(p.Field, p.Target, UserAgentProcessor.TargetSuffix), "the browser, system and device parsed from it");
                     break;
                 case LookupProcessor p when tables.TryGetValue(p.Table.Trim(), out var table):
                     Redacted(p.Field, [.. LookupOutputs(p, table.Columns)], "the columns looked up with it are");
-                    if (cache.Get(table.Name) is { } data && data.ColumnIndex(p.KeyColumn.Trim()) is var column and >= 0
+                    if (await cache.GetOrReadAsync(table.Name, cancellationToken) is { } data && data.ColumnIndex(p.KeyColumn.Trim()) is var column and >= 0
                         && data.Duplicates(column, p.IgnoreCase) is var repeats and > 0)
                     {
                         Add(
@@ -94,22 +96,37 @@ public sealed class PipelineEnrichment(LookupTableService service, LookupTableCa
             // stored under a name no rule matches is stored unredacted (see SecretWarnings for renames and copies).
             void Redacted(string field, IReadOnlyList<string> outputs, string what)
             {
-                var source = field.Trim();
-                if (PipelineFields.BuiltIn(source) is not null || redactor.ActionFor(source) is not { } action)
+                if (Unmatched(field, outputs) is not var (source, redacts, unmatched))
                 {
                     return;
                 }
 
-                var unmatched = outputs.Where(o => redactor.ActionFor(o) is null).ToList();
-                if (unmatched.Count > 0)
+                Add(
+                    warnings,
+                    $"{key}.field",
+                    $"Redaction {redacts} {source}, but no rule matches {string.Join(", ", unmatched)}: {what} stored unredacted. Add a rule for "
+                        + $"{(unmatched.Count == 1 ? "it" : "them")}, or remove the processor if they shouldn't be kept.");
+            }
+
+            // Coarse data derived from a redacted field: said, not warned against (see the remarks).
+            void Coarse(string field, string output, string what)
+            {
+                if (Unmatched(field, [output]) is var (source, redacts, _))
                 {
-                    var redacts = action == RedactionAction.Drop ? "drops" : "masks";
-                    Add(
-                        warnings,
-                        $"{key}.field",
-                        $"Redaction {redacts} {source}, but no rule matches {string.Join(", ", unmatched)}: {what} stored unredacted. Add a rule for "
-                            + $"{(unmatched.Count == 1 ? "it" : "them")}, or remove the processor if they shouldn't be kept.");
+                    Add(warnings, $"{key}.field", $"Redaction {redacts} {source}; {what} are stored in {output}.");
                 }
+            }
+
+            (string Source, string Redacts, List<string> Unmatched)? Unmatched(string field, IReadOnlyList<string> outputs)
+            {
+                var source = field.Trim();
+                if (PipelineFields.BuiltIn(source) is not null || redactor.ActionFor(source) is not { } action)
+                {
+                    return null;
+                }
+
+                var unmatched = outputs.Where(o => redactor.ActionFor(o) is null).ToList();
+                return unmatched.Count == 0 ? null : (source, action == RedactionAction.Drop ? "drops" : "masks", unmatched);
             }
         }
     }

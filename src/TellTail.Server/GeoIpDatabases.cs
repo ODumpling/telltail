@@ -40,6 +40,19 @@ public sealed partial class GeoIpDatabases(IOptions<EnrichmentOptions> options, 
 
         /// <summary>Why the last read failed (null after one that worked).</summary>
         public volatile string? Error;
+
+        /// <summary>Why the loaded file may not be the kind this setting is for (a city database set as the ASN one, ...), or null.</summary>
+        public volatile string? Mismatch;
+
+        /// <summary>Whether a file of this database type holds what this setting looks up (unknown types are taken as they are).</summary>
+        public string? Check(string databaseType)
+        {
+            var asn = databaseType.Contains("ASN", StringComparison.OrdinalIgnoreCase) || databaseType.Contains("ISP", StringComparison.OrdinalIgnoreCase);
+            var place = databaseType.Contains("City", StringComparison.OrdinalIgnoreCase) || databaseType.Contains("Country", StringComparison.OrdinalIgnoreCase);
+            return Setting.EndsWith("AsnDatabase", StringComparison.Ordinal)
+                ? place && !asn ? $"the {Name} database ({Setting}) is a {databaseType} database, not an ASN one: it finds no networks" : null
+                : asn && !place ? $"the {Name} database ({Setting}) is a {databaseType} database, not a city or country one: it finds no locations" : null;
+        }
     }
 
     /// <summary>Whether any database is configured.</summary>
@@ -59,16 +72,19 @@ public sealed partial class GeoIpDatabases(IOptions<EnrichmentOptions> options, 
                 + "this processor does nothing until one is.";
         }
 
+        var mismatched = databases.Where(d => d.Reader is not null && d.Mismatch is not null).Select(d => d.Mismatch).ToList();
+        var wrongKind = mismatched.Count == 0 ? null : $"On this server {string.Join("; ", mismatched)}. Set it as the other database.";
         var missing = databases.Where(d => d.Reader is null).ToList();
         if (missing.Count == 0)
         {
-            return null;
+            return wrongKind;
         }
 
         var why = string.Join("; ", missing.Select(d => $"the {d.Name} database ({d.Setting}) isn't loaded: {d.Error ?? "not read yet"}"));
-        return missing.Count == databases.Count
+        var problem = missing.Count == databases.Count
             ? $"On this server {why}. This processor does nothing until it is."
             : $"On this server {why}. This processor stores what the other database knows.";
+        return wrongKind is null ? problem : $"{problem} {wrongKind}";
     }
 
     /// <summary>Waits (a little) for the first load of the databases, so the first events after startup are enriched.</summary>
@@ -220,9 +236,17 @@ public sealed partial class GeoIpDatabases(IOptions<EnrichmentOptions> options, 
         {
             // Read into memory: the file isn't held open, so an update can replace (or rewrite) it at any time.
             var reader = new Reader(database.Path, FileAccessMode.Memory);
+            database.Mismatch = database.Check(reader.Metadata.DatabaseType);
             database.Reader = reader;
             database.Error = null;
             LogLoaded(database.Name, database.Path, reader.Metadata.DatabaseType, reader.Metadata.BuildDate);
+            if (database.Mismatch is { } mismatch)
+            {
+                LogWrongKind(mismatch);
+            }
+
+            // A failed lookup on the database loaded before is logged again for this one.
+            Volatile.Write(ref _warnedLookup, 0);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDatabaseException or DeserializationException or ArgumentException)
         {
@@ -268,6 +292,9 @@ public sealed partial class GeoIpDatabases(IOptions<EnrichmentOptions> options, 
 
     [LoggerMessage(LogLevel.Information, "Loaded the GeoIP {Name} database {Path} ({DatabaseType}, built {BuildDate:yyyy-MM-dd})")]
     private partial void LogLoaded(string name, string path, string databaseType, DateTime buildDate);
+
+    [LoggerMessage(LogLevel.Warning, "GeoIP: {Mismatch}; set it as the other database")]
+    private partial void LogWrongKind(string mismatch);
 
     [LoggerMessage(LogLevel.Warning, "The GeoIP {Name} database {Path} isn't there; geoip processors use what else is loaded")]
     private partial void LogMissing(string name, string path);

@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Core.Pipelines;
@@ -20,6 +22,11 @@ public sealed class EnrichmentTests
     [InlineData("[2a02:ff00::1]:8443", "2a02:ff00::1")]
     [InlineData("::ffff:81.2.69.160", "81.2.69.160")]
     [InlineData("fe80::1%eth0", "fe80::1%eth0")]
+    [InlineData("010.001.002.003", "10.1.2.3")] // leading zeros are decimal, never octal
+    [InlineData("081.002.069.160:0", "81.2.69.160")]
+    [InlineData("81.2.69.160:65535", "81.2.69.160")]
+    [InlineData("81.2.69.160, 10.0.0.1", "81.2.69.160")] // a forwarded list: its first entry
+    [InlineData(" 2a02:ff00::1 ,10.0.0.1,10.0.0.2", "2a02:ff00::1")]
     public void Ip_addresses_are_read_with_or_without_a_port(string text, string expected)
     {
         Assert.True(IpAddresses.TryParse(text, out var address));
@@ -35,6 +42,10 @@ public sealed class EnrichmentTests
     [InlineData("1.2.3.4.5")]
     [InlineData("1.2.3.4:")]
     [InlineData("1.2.3.4:1234567")]
+    [InlineData("1.2.3.4:65536")]
+    [InlineData("1.2.3.4:99999")]
+    [InlineData("0100.1.2.3")]
+    [InlineData(", 1.2.3.4")]
     [InlineData("1.2.3.4:http")]
     [InlineData("[1.2.3.4]:80")]
     [InlineData("[2a02:ff00::1]x")]
@@ -252,22 +263,32 @@ public sealed class EnrichmentTests
         var table = LookupTableData.Parse("﻿ key , \"value, quoted\" ,note\r\n1,\"a \"\"b\"\"\r\nc\",\r\n\r\n2,,\"\"\r\n3\n\"\",x,y\r");
 
         Assert.Equal(["key", "value, quoted", "note"], table.Columns);
-        Assert.Equal(4, table.Rows.Count);
-        Assert.Equal(["1", "a \"b\"\r\nc", ""], table.Rows[0]);
-        Assert.Equal(["2", "", ""], table.Rows[1]);
-        Assert.Equal(["3", "", ""], table.Rows[2]); // fewer cells than columns: the rest are empty
-        Assert.Equal(["", "x", "y"], table.Rows[3]); // "" alone is a cell, not a blank line
+        Assert.Equal(4, table.RowCount);
+        var rows = table.FirstRows(10);
+        Assert.Equal(["1", "a \"b\"\r\nc", ""], rows[0]);
+        Assert.Equal(["2", "", ""], rows[1]);
+        Assert.Equal(["3", "", ""], rows[2]); // fewer cells than columns: the rest are empty
+        Assert.Equal(["", "x", "y"], rows[3]); // "" alone is a cell, not a blank line
+
+        // Looked up, the same cells.
+        var row = table.Find(0, "1", ignoreCase: false);
+        Assert.Equal("a \"b\"\r\nc", table.Cell(row, 1));
+        Assert.Equal("y", table.Cell(table.Find(1, "x", ignoreCase: false), 2));
+        Assert.Equal("", table.Cell(table.Find(0, "3", ignoreCase: false), 2));
     }
 
     [Fact]
     public void Csv_keeps_cells_as_written_and_reads_a_header_alone()
     {
         var table = LookupTableData.Parse("a,b\n x , y \n");
-        Assert.Equal([" x ", " y "], Assert.Single(table.Rows));
+        Assert.Equal([" x ", " y "], Assert.Single(table.FirstRows(10)));
+        Assert.Equal(" y ", table.Cell(table.Find(0, " x ", ignoreCase: false), 1));
+        Assert.Equal(-1, table.Find(0, "x", ignoreCase: false));
 
         var empty = LookupTableData.Parse("only,columns");
         Assert.Equal(["only", "columns"], empty.Columns);
-        Assert.Empty(empty.Rows);
+        Assert.Equal(0, empty.RowCount);
+        Assert.Equal(-1, empty.Find(0, "x", ignoreCase: false));
     }
 
     [Theory]
@@ -280,6 +301,8 @@ public sealed class EnrichmentTests
     [InlineData("a,b\n1,\"x\"y\n", 2, "must end at a comma")]
     [InlineData("a,b\n1,\0\n", 2, "NUL")]
     [InlineData("a,b\n\"multi\nline\",x\n1,2,3\n", 4, "Line 4 has 3 cells")]
+    [InlineData("key,@Level\n", 1, "@Level can't start with @")]
+    [InlineData(" @x ,y\n", 1, "@x can't start with @")]
     public void Csv_errors_say_where(string csv, int line, string message)
     {
         var ex = Assert.Throws<CsvException>(() => LookupTableData.Parse(csv));
@@ -305,12 +328,94 @@ public sealed class EnrichmentTests
     {
         var table = LookupTableData.Parse("k,v\na,1\nA,2\na,3\n,4\n,5\n");
 
-        Assert.Equal("1", table.Find(0, "a", ignoreCase: false)![1]);
-        Assert.Equal("2", table.Find(0, "A", ignoreCase: false)![1]);
-        Assert.Equal("1", table.Find(0, "A", ignoreCase: true)![1]);
-        Assert.Null(table.Find(0, "", ignoreCase: false));
+        Assert.Equal("1", table.Cell(table.Find(0, "a", ignoreCase: false), 1));
+        Assert.Equal("2", table.Cell(table.Find(0, "A", ignoreCase: false), 1));
+        Assert.Equal("1", table.Cell(table.Find(0, "A", ignoreCase: true), 1));
+        Assert.Equal(-1, table.Find(0, "", ignoreCase: false));
+        Assert.Equal(-1, table.Find(0, "b", ignoreCase: true));
         Assert.Equal(1, table.Duplicates(0, ignoreCase: false));
         Assert.Equal(2, table.Duplicates(0, ignoreCase: true));
+    }
+
+    [Fact]
+    public void Lookups_find_every_key_of_a_large_table_and_none_that_isnt_there()
+    {
+        var csv = new StringBuilder("key,quoted,value\n");
+        for (var i = 0; i < 50_000; i++)
+        {
+            csv.Append(CultureInfo.InvariantCulture, $"k{i},\"q,\"\"{i}\"\"\",v{i}\n");
+        }
+
+        var table = LookupTableData.Parse(csv.ToString());
+        Assert.Equal(50_000, table.RowCount);
+
+        // Concurrent first lookups share one index (built once), by key and by a quoted column.
+        Parallel.For(0, 50_000, i =>
+        {
+            var row = table.Find(0, $"k{i}", ignoreCase: false);
+            Assert.Equal($"v{i}", table.Cell(row, 2));
+            Assert.Equal(row, table.Find(1, $"q,\"{i}\"", ignoreCase: false));
+            Assert.Equal(row, table.Find(0, $"K{i}", ignoreCase: true));
+        });
+        Assert.Equal(-1, table.Find(0, "k50000", ignoreCase: false));
+        Assert.Equal(-1, table.Find(0, "K1", ignoreCase: false));
+        Assert.Equal(0, table.Duplicates(0, ignoreCase: true));
+
+        string[] values = ["", ""];
+        table.Read(table.Find(0, "k7", ignoreCase: false), [2, 1], values);
+        Assert.Equal(["v7", "q,\"7\""], values);
+    }
+
+    [Fact]
+    public void A_preview_reads_only_the_first_rows()
+    {
+        // The rows after the ones previewed (here, a quoted cell that isn't closed) aren't read.
+        var csv = "a,b\n\n1,\"x\ny\"\n2,z\n3\n" + string.Concat(Enumerable.Repeat("4,4\n", 100_000)) + "\"open";
+        Assert.Throws<CsvException>(() => LookupTableData.Parse(csv));
+        Assert.Equal([["1", "x\ny"], ["2", "z"], ["3", ""]], LookupTableData.Preview(csv, 3));
+        Assert.Equal([["1", "x\ny"]], LookupTableData.Preview("\uFEFFa,b\r\n1,\"x\ny\"", 20));
+        Assert.Empty(LookupTableData.Preview("a,b", 20));
+    }
+
+    // Tables are held compactly (every node holds the ones pipelines use): the file's bytes and an index of 4-byte slots,
+    // not a string per cell. Parsed as a string per cell, the shapes below took 9 to 33 times their file's size.
+    [Theory]
+    [InlineData(64, 1)] // 64 columns of 1-character cells: the most cells a file can have
+    [InlineData(2, 1)] // 2 columns of 1-character cells
+    [InlineData(64, 0)] // empty cells
+    [InlineData(1, 5)] // a unique key per row, nothing else: the index's share is at its largest
+    [InlineData(4, 20)]
+    public void A_parsed_table_takes_about_its_files_size(int columns, int cellLength)
+    {
+        var csv = new StringBuilder(string.Join(',', Enumerable.Range(0, columns).Select(c => $"c{c}"))).Append('\n');
+        for (var row = 0; row < LookupTables.MaxRows && csv.Length < LookupTables.MaxBytes - 1024; row++)
+        {
+            for (var column = 0; column < columns; column++)
+            {
+                var cell = cellLength switch
+                {
+                    0 => "",
+                    1 => "a",
+                    _ => row.ToString("x" + cellLength, CultureInfo.InvariantCulture),
+                };
+                csv.Append(column == 0 ? "" : ",").Append(cell);
+            }
+
+            csv.Append('\n');
+        }
+
+        var text = csv.ToString();
+        var bytes = Encoding.UTF8.GetByteCount(text);
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        var table = LookupTableData.Parse(text);
+        table.Prepare(0, ignoreCase: false);
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+
+        // Held: the file, and at most 4/3 of a 4-byte slot per row for the index.
+        Assert.InRange(table.MemoryBytes, bytes, bytes + 1024 + (long)(LookupTableData.IndexBytesPerRow * table.RowCount) + 16);
+        Assert.True(table.MemoryBytes <= 2.5 * bytes, $"{table.MemoryBytes} bytes held for a {bytes}-byte file");
+        // Everything parsing allocated (what is held, and what was briefly needed): a small multiple, not one per cell.
+        Assert.True(allocated <= (3 * bytes) + (1 << 20), $"{allocated} bytes allocated for a {bytes}-byte file");
     }
 
     [Theory]

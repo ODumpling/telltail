@@ -40,25 +40,33 @@ public static class LookupTableEndpoints
         return TypedResults.Ok((await service.ListAsync(cancellationToken)).Select(t => ToDto(t, uses)).ToList());
     }
 
-    private static async Task<IResult> Get(string name, LookupTableService service, CancellationToken cancellationToken)
+    private static async Task<IResult> Get(string name, LookupTableService service, LookupTableCache cache, CancellationToken cancellationToken)
     {
-        if (!LookupTables.IsValidName(name) || await service.FindAsync(name, cancellationToken) is not { } table)
+        if (!LookupTables.IsValidName(name) || await service.FindInfoAsync(name, cancellationToken) is not { } info)
         {
             return TypedResults.NotFound();
         }
 
-        // Checked when uploaded, so it parses (or the cache has logged why not).
-        IReadOnlyList<string[]> preview;
-        try
+        // The table as held when a pipeline uses it; else only its first rows are read (checked when uploaded, so they
+        // parse, or the cache has logged why not).
+        IReadOnlyList<string[]> preview = [];
+        if (cache.Get(name, info.Version) is { } held)
         {
-            preview = [.. LookupTableData.Parse(table.Content).Rows.Take(PreviewRows)];
+            preview = held.FirstRows(PreviewRows);
         }
-        catch (CsvException)
+        else if (await service.FindAsync(name, cancellationToken) is { } table)
         {
-            preview = [];
+            try
+            {
+                preview = LookupTableData.Preview(table.Content, PreviewRows);
+            }
+            catch (CsvException)
+            {
+                // Shown without rows.
+            }
         }
 
-        return TypedResults.Ok(ToDto(Info(table), await service.UsesAsync(cancellationToken)) with { Preview = preview });
+        return TypedResults.Ok(ToDto(info, await service.UsesAsync(cancellationToken)) with { Preview = preview });
     }
 
     private static async Task<IResult> Download(string name, LookupTableService service, HttpContext http, CancellationToken cancellationToken)
@@ -119,8 +127,8 @@ public static class LookupTableEndpoints
             return Invalid("file", ex.Message);
         }
 
-        // The change and its audit entry commit together.
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        // The change and its audit entry commit together; from the checks on, uploads, deletes and pipeline saves wait.
+        await using var locked = await db.LockLookupTablesAsync(cancellationToken);
         var tables = await service.ListAsync(cancellationToken);
         var existing = tables.FirstOrDefault(t => t.Name == name);
         if (existing is null && tables.Count >= LookupTables.MaxTables)
@@ -143,7 +151,7 @@ public static class LookupTableEndpoints
         LookupTableInfo? before;
         try
         {
-            before = await service.SaveAsync(name, data.Columns, data.Rows.Count, content, size, time.GetUtcNow(), cancellationToken);
+            before = await service.SaveAsync(name, data.Columns, data.RowCount, content, size, time.GetUtcNow(), cancellationToken);
         }
         catch (DbUpdateException)
         {
@@ -151,14 +159,14 @@ public static class LookupTableEndpoints
             return Conflict($"Table {name} was added meanwhile. Upload it again to replace it.");
         }
 
-        var shape = Shape(data.Columns.Count, data.Rows.Count, size);
+        var shape = Shape(data.Columns.Count, data.RowCount, size);
         await audit.RecordAsync(
             before is null ? AuditActions.LookupTableCreate : AuditActions.LookupTableUpdate,
             Target(name),
             before is null ? shape : $"{shape}; was {Shape(before.Columns.Count, before.Rows, before.Bytes)}",
             cancellationToken: cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        cache.Invalidate();
+        await locked.CommitAsync(cancellationToken);
+        await RefreshAsync(cache, cancellationToken);
 
         var saved = (await service.ListAsync(cancellationToken)).Single(t => t.Name == name);
         var dto = ToDto(saved, await service.UsesAsync(cancellationToken));
@@ -173,8 +181,8 @@ public static class LookupTableEndpoints
             return TypedResults.NotFound();
         }
 
-        // The change and its audit entry commit together.
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        // The change and its audit entry commit together; from the in-use check on, pipeline saves wait.
+        await using var locked = await db.LockLookupTablesAsync(cancellationToken);
         var uses = (await service.UsesAsync(cancellationToken)).Where(u => u.Table == name).Select(u => u.Use).ToList();
         if (uses.Count > 0 && (await service.ListAsync(cancellationToken)).Any(t => t.Name == name))
         {
@@ -188,9 +196,19 @@ public static class LookupTableEndpoints
 
         await audit.RecordAsync(
             AuditActions.LookupTableDelete, Target(name), Shape(deleted.Columns.Count, deleted.Rows, deleted.Bytes), cancellationToken: cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        cache.Invalidate();
+        await locked.CommitAsync(cancellationToken);
+        await RefreshAsync(cache, cancellationToken);
         return TypedResults.NoContent();
+    }
+
+    /// <summary>
+    /// Brings this node's tables up to date after a change (a replaced table a pipeline uses is read and indexed now, on
+    /// this request, rather than by ingest). Saved already: a store that fails now leaves it to the next refresh.
+    /// </summary>
+    private static async Task RefreshAsync(LookupTableCache cache, CancellationToken cancellationToken)
+    {
+        cache.Invalidate();
+        await cache.RefreshAsync(CancellationToken.None).WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     /// <summary>
@@ -299,9 +317,6 @@ public static class LookupTableEndpoints
         string.Join(", ", uses.Select(u => u.Key is null
             ? $"the global pipeline (processors[{u.Index}])"
             : $"API key {u.Key.Title}'s pipeline (processors[{u.Index}])"));
-
-    private static LookupTableInfo Info(LookupTable table) =>
-        new(table.Name, table.Columns, table.Rows, table.Bytes, table.Version, table.CreatedAt, table.UpdatedAt);
 
     private static LookupTableDto ToDto(LookupTableInfo table, IReadOnlyList<(string Table, LookupTableUse Use)> uses) => new(
         table.Name,

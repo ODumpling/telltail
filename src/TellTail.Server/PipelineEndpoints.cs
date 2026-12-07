@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using TellTail.Core.Events;
 using TellTail.Core.Pipelines;
 using TellTail.Core.Redaction;
+using TellTail.Data;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.LookupTables;
@@ -58,9 +59,13 @@ public static class PipelineEndpoints
         ParsingPipelines pipelines,
         IngestRedaction redaction,
         PipelineEnrichment enrichment,
+        LookupTableCache lookupTables,
+        MetadataDbContext db,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
+        // From reading the tables to the commit, no table its lookups use can be deleted or replaced without their columns.
+        await using var locked = await db.LockLookupTablesAsync(cancellationToken);
         var saved = await service.GetGlobalAsync(cancellationToken);
         var tables = await enrichment.TablesAsync(cancellationToken);
         if (Parse(request.Processors, Pipeline.MaxGlobalProcessors, saved, tables, out var processors, out var warnings) is { } errors)
@@ -72,8 +77,12 @@ public static class PipelineEndpoints
         SecretWarnings(processors, redactor, warnings, await service.GetKeysWithPipelinesAsync(cancellationToken));
         await enrichment.WarnAsync(processors, redactor, tables, warnings, cancellationToken);
         var before = await service.SaveGlobalAsync(processors, cancellationToken);
-        pipelines.Invalidate();
         await audit.RecordAsync(AuditActions.PipelineUpdate, PipelineTarget, Changes(before, processors), cancellationToken: cancellationToken);
+        await locked.CommitAsync(cancellationToken);
+
+        // The tables its lookups use are held (and indexed) before it runs.
+        await RefreshTablesAsync(lookupTables, cancellationToken);
+        pipelines.Invalidate();
         return TypedResults.Ok(new PipelineDto(ToDto(processors), warnings));
     }
 
@@ -83,9 +92,12 @@ public static class PipelineEndpoints
         PipelineService service,
         IngestRedaction redaction,
         PipelineEnrichment enrichment,
+        LookupTableCache lookupTables,
+        MetadataDbContext db,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
+        await using var locked = await db.LockLookupTablesAsync(cancellationToken);
         if (await service.FindKeyAsync(id, cancellationToken) is not { } found)
         {
             return TypedResults.NotFound();
@@ -115,7 +127,19 @@ public static class PipelineEndpoints
             new AuditTarget(AuditTargets.ApiKey, key.Id.ToString(CultureInfo.InvariantCulture), key.Title),
             Changes(before, processors),
             cancellationToken: cancellationToken);
+        await locked.CommitAsync(cancellationToken);
+        await RefreshTablesAsync(lookupTables, cancellationToken);
         return TypedResults.Ok(new PipelineDto(ToDto(processors), warnings));
+    }
+
+    /// <summary>
+    /// Brings the lookup tables held here up to date after a save (a table it starts using is read and indexed now, on
+    /// this request, rather than by ingest). Saved already: a store that fails now leaves it to the next refresh.
+    /// </summary>
+    private static async Task RefreshTablesAsync(LookupTableCache lookupTables, CancellationToken cancellationToken)
+    {
+        lookupTables.Invalidate();
+        await lookupTables.RefreshAsync(CancellationToken.None).WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     /// <summary>A key whose events are never ingested (revoked, or without the ingest permission) can't have a pipeline: 409.</summary>
