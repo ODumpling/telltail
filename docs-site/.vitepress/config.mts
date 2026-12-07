@@ -76,6 +76,7 @@ export default defineConfig({
           { text: 'Workspaces', link: '/features/workspaces' },
           { text: 'Plugins', link: '/features/plugins' },
           { text: 'Config as code', link: '/features/templates' },
+          { text: 'Assistant', link: '/features/assistant' },
         ],
       },
       {
