@@ -1,10 +1,12 @@
-import { useId } from 'react'
+import { useId, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { queryErrorMessage, rateChangeQuery, type SelectedSignals } from '@/lib/api'
 import { formatDateTime } from '@/lib/format'
+import { fromLocalInput, toLocalInput } from '@/lib/time-range'
 import {
   baselineOptions,
   baselineWindow,
@@ -13,6 +15,7 @@ import {
   formatChange,
   formatRatio,
   formatShare,
+  isSignificant,
   type BaselineOption,
   type RateChange,
   type TimeWindow,
@@ -23,8 +26,8 @@ const selectClass =
 
 /**
  * Rate change analysis: the property values whose share of the events matching the list's filter changed most from a
- * baseline window to the `spike` (picked on the histogram), the largest change first. Clicking a value adds it to the
- * filter (`onFilter` gets the clause).
+ * baseline window to the `spike` (picked on the histogram, or typed in here: `onSpikeChange`), significant changes
+ * first, then the largest. Clicking a value adds it to the filter (`onFilter` gets the clause).
  */
 export function RateChangePanel({
   filter,
@@ -32,6 +35,7 @@ export function RateChangePanel({
   spike,
   shown,
   baseline,
+  onSpikeChange,
   onBaselineChange,
   onFilter,
   onClose,
@@ -42,6 +46,7 @@ export function RateChangePanel({
   /** The whole span the histogram shows: the `range` baseline. */
   shown: TimeWindow
   baseline: BaselineOption
+  onSpikeChange: (spike: TimeWindow) => void
   onBaselineChange: (baseline: BaselineOption) => void
   onFilter: (clause: string) => void
   onClose: () => void
@@ -88,6 +93,7 @@ export function RateChangePanel({
           </Button>
         </div>
       </div>
+      <SpikeForm key={`${spike.from}/${spike.to}`} spike={spike} onSpikeChange={onSpikeChange} />
       {isPending ? (
         <p className="text-sm text-muted-foreground">Comparing…</p>
       ) : error ? (
@@ -97,7 +103,7 @@ export function RateChangePanel({
       ) : data.events === 0 && data.baselineEvents === 0 ? (
         <p className="text-sm text-muted-foreground">No matching events in either window.</p>
       ) : data.changes.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No property values to compare.</p>
+        <p className="text-sm text-muted-foreground">No property value’s share changed by half a point or more.</p>
       ) : (
         <div className="min-h-0 overflow-y-auto">
           <Table aria-label="Property values whose share changed most">
@@ -116,8 +122,11 @@ export function RateChangePanel({
               ))}
             </TableBody>
           </Table>
-          {data.truncated && (
-            <p className="mt-1 text-xs text-muted-foreground">Showing the {data.changes.length} largest changes.</p>
+          {data.truncated && <p className="mt-1 text-xs text-muted-foreground">Showing the {data.changes.length} largest changes.</p>}
+          {data.changes.some((c) => !isSignificant(c)) && (
+            <p className="mt-1 text-xs text-muted-foreground">
+              Changes marked “may be chance” rest on too few events to tell them from chance; they come last.
+            </p>
           )}
         </div>
       )}
@@ -125,12 +134,70 @@ export function RateChangePanel({
   )
 }
 
+/** The spike's bounds as inputs, so it can be picked from the keyboard too (to the minute). */
+function SpikeForm({ spike, onSpikeChange }: { spike: TimeWindow; onSpikeChange: (spike: TimeWindow) => void }) {
+  const id = useId()
+  const [from, setFrom] = useState(toLocalInput(spike.from))
+  const [to, setTo] = useState(toLocalInput(spike.to))
+  const [error, setError] = useState<string | null>(null)
+  return (
+    <form
+      aria-label="Spike window"
+      className="flex flex-wrap items-center gap-2"
+      onSubmit={(e) => {
+        e.preventDefault()
+        const next = { from: fromLocalInput(from), to: fromLocalInput(to) }
+        if (!next.from || !next.to || next.from >= next.to) {
+          setError('Give a spike start before its end.')
+          return
+        }
+        setError(null)
+        onSpikeChange({ from: next.from, to: next.to })
+      }}
+    >
+      <label htmlFor={`${id}-from`} className="text-sm text-muted-foreground">
+        Spike from
+      </label>
+      <Input
+        id={`${id}-from`}
+        type="datetime-local"
+        className="h-8 w-auto"
+        value={from}
+        onChange={(e) => setFrom(e.target.value)}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? `${id}-error` : undefined}
+      />
+      <label htmlFor={`${id}-to`} className="text-sm text-muted-foreground">
+        to
+      </label>
+      <Input
+        id={`${id}-to`}
+        type="datetime-local"
+        className="h-8 w-auto"
+        value={to}
+        onChange={(e) => setTo(e.target.value)}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? `${id}-error` : undefined}
+      />
+      <Button type="submit" variant="outline" size="sm">
+        Compare this window
+      </Button>
+      {error && (
+        <p id={`${id}-error`} role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+    </form>
+  )
+}
+
 function ChangeRow({ change, onFilter }: { change: RateChange; onFilter: (clause: string) => void }) {
   const clause = changeClause(change)
   const value = displayValue(change)
   const up = change.change > 0
+  const significant = isSignificant(change)
   return (
-    <TableRow>
+    <TableRow className={significant ? undefined : 'text-muted-foreground'}>
       <TableCell className="font-mono text-xs">{change.property.name}</TableCell>
       <TableCell className="max-w-96">
         {clause ? (
@@ -162,6 +229,14 @@ function ChangeRow({ change, onFilter }: { change: RateChange; onFilter: (clause
           {formatChange(change.change)}
         </span>{' '}
         <span className="text-xs text-muted-foreground">{formatRatio(change)}</span>
+        {!significant && (
+          <span
+            className="ml-1 text-xs text-muted-foreground italic"
+            title={`Too few events to tell this change from chance (z = ${change.zScore?.toFixed(1)})`}
+          >
+            may be chance
+          </span>
+        )}
       </TableCell>
     </TableRow>
   )

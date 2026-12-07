@@ -10,8 +10,8 @@ namespace TellTail.Storage.Embedded;
 public sealed partial class DuckDbEventStore
 {
     /// <summary>
-    /// Aggregates over the hot table plus the cataloged segments overlapping the time range, in one snapshot
-    /// (a seal committing meanwhile can't hide or double rows).
+    /// Aggregates over the hot table plus the cataloged segments overlapping the time range (and one of its
+    /// <see cref="EventAggregation.Ranges"/>), in one snapshot (a seal committing meanwhile can't hide or double rows).
     /// </summary>
     public async Task<AggregateResult> AggregateAsync(EventAggregation aggregation, CancellationToken cancellationToken = default)
     {
@@ -20,7 +20,7 @@ public sealed partial class DuckDbEventStore
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         var segments = await ListSegmentsToSearchAsync(
-            connection, new EventSearch { From = aggregation.From, To = aggregation.To }, cancellationToken);
+            connection, new EventSearch { From = aggregation.From, To = aggregation.To }, cancellationToken, ranges: aggregation.Ranges);
         if (await BloomCheckAsync(connection, aggregation.Query.Where, cancellationToken) is { } mayMatch)
         {
             segments = [.. segments.Where(s => mayMatch(s.Path))];
@@ -32,7 +32,8 @@ public sealed partial class DuckDbEventStore
         var source = new QuerySource(read, segments);
         var (relation, relationParameters) = source.Relation(this, hot: true, segments);
 
-        var conditions = new List<string>(2);
+        await using var command = connection.CreateCommand();
+        var conditions = new List<string>(3);
         if (aggregation.From is not null)
         {
             conditions.Add("timestamp >= $from");
@@ -43,10 +44,14 @@ public sealed partial class DuckDbEventStore
             conditions.Add("timestamp < $to");
         }
 
+        if (aggregation.Ranges is { } ranges)
+        {
+            conditions.Add(RangesCondition(command, ranges, "timestamp", "timestamp"));
+        }
+
         var statement = SqlTranslator.TranslateAggregate(
             aggregation.Query, DuckDbDialect.Instance, relation, conditions, "$limit", columns: source.IsEmpty ? null : source.Column, now: now);
 
-        await using var command = connection.CreateCommand();
         command.CommandText = statement.Sql;
         command.Parameters.Add(new DuckDBParameter("limit", aggregation.RowsToRead));
         AddTimeParameters(command, aggregation.From, aggregation.To);

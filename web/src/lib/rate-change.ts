@@ -22,7 +22,12 @@ export type RateChange = {
   change: number
   /** `share / baselineShare`; null with no baseline events. */
   ratio: number | null
+  /** The change's two-proportion z-score; null when a window had no events. */
+  zScore: number | null
 }
+
+/** Whether a change is too large to be chance (95%, two-sided), or a window had no events to tell. */
+export const isSignificant = (change: RateChange) => change.zScore === null || Math.abs(change.zScore) >= 1.96
 
 export type RateChangeResult = {
   from: string

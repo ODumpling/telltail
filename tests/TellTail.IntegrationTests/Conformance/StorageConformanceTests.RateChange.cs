@@ -39,10 +39,11 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal("2026-12-03T11:00:00.0000000+00:00 2026-12-03T12:00:00.0000000+00:00", $"{Time(result, "baselineFrom")} {Time(result, "baselineTo")}");
         Assert.Equal((20, 10), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
-        // @Level, @Service, @Environment, @EventType, then Region, Customer.Tier and Code (not RequestId).
-        Assert.Equal(7, result.GetProperty("properties").GetInt32());
+        // @Level, @Service, @EventType, then Region, Customer.Tier and Code: not @Environment (none has one, so it didn't
+        // change) nor RequestId (every value differs).
+        Assert.Equal(6, result.GetProperty("properties").GetInt32());
         Assert.False(result.GetProperty("truncated").GetBoolean());
-        // Largest change first; ties by events in the spike, then by name and value.
+        // All significant; largest change first, ties by events in the spike, then by name and value.
         Assert.Equal(
             [
                 "@EventType=Upstream failed 12/0 +0.6", "@Level=Error 12/0 +0.6", "Code=503 12/0 +0.6", "Customer.Tier=gold 12/0 +0.6",
@@ -60,6 +61,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(("Level", "Error"), (level.GetProperty("property").GetProperty("builtIn").GetString(), level.GetProperty("value").GetString()));
         var web = result.GetProperty("changes")[7];
         Assert.Equal((0.6, 0.2, 3.0), (web.GetProperty("share").GetDouble(), web.GetProperty("baselineShare").GetDouble(), Math.Round(web.GetProperty("ratio").GetDouble(), 9)));
+        // (0.6 - 0.2) / sqrt(p (1 - p) (1/20 + 1/10)), p = 14/30 pooled.
+        Assert.Equal(2.070, Math.Round(web.GetProperty("zScore").GetDouble(), 3));
     }
 
     [Fact]
@@ -69,16 +72,17 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         // Only web events: 12 in the spike, 2 in the baseline, the 10:30 one in a baseline that reaches back to 10:00.
         var filter = Uri.EscapeDataString("@Service = 'web'");
-        var result = await RateChangeAsync(data, $"{RateSpike}&baselineFrom=2026-12-03T10:00:00Z&baselineTo=2026-12-03T12:00:00Z&filter={filter}&limit=7");
+        var result = await RateChangeAsync(data, $"{RateSpike}&baselineFrom=2026-12-03T10:00:00Z&baselineTo=2026-12-03T12:00:00Z&filter={filter}&limit=6");
 
         Assert.Equal((12, 3), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
         Assert.True(result.GetProperty("truncated").GetBoolean());
         // Failures: all of the spike, a third of the baseline. Handled requests: none in the spike, two thirds of the
-        // baseline. @Service and Region didn't change (web, us) and are past the limit.
+        // baseline (Customer.Tier=free is past the limit). @Service and Region didn't change (web, us): not compared.
+        Assert.Equal(4, result.GetProperty("properties").GetInt32());
         Assert.Equal(
             [
                 "@EventType=Upstream failed 12/1 +0.667", "@Level=Error 12/1 +0.667", "Code=503 12/1 +0.667", "Customer.Tier=gold 12/1 +0.667",
-                "@EventType=Handled request 0/2 -0.667", "@Level=Information 0/2 -0.667", "Customer.Tier=free 0/2 -0.667",
+                "@EventType=Handled request 0/2 -0.667", "@Level=Information 0/2 -0.667",
             ],
             Changes(result));
         Assert.Equal(3, Math.Round(result.GetProperty("changes")[1].GetProperty("ratio").GetDouble(), 9));
@@ -88,6 +92,46 @@ public abstract partial class StorageConformanceTests<TBackend>
         var overlap = await RateChangeAsync(data, $"{RateSpike}&baselineFrom=2026-12-03T11:00:00Z&baselineTo=2026-12-03T13:00:00Z&limit=1");
         Assert.Equal((20, 30), (overlap.GetProperty("events").GetInt64(), overlap.GetProperty("baselineEvents").GetInt64()));
         Assert.Equal(["@EventType=Upstream failed 12/12 +0.2"], Changes(overlap));
+
+        // Windows apart: the hour between them (10 events) is counted in neither. The baseline holds only the 10:30 failure.
+        var apart = await RateChangeAsync(data, $"{RateSpike}&baselineFrom=2026-12-03T10:00:00Z&baselineTo=2026-12-03T11:00:00Z&limit=3");
+        Assert.Equal((20, 1), (apart.GetProperty("events").GetInt64(), apart.GetProperty("baselineEvents").GetInt64()));
+        Assert.Equal(["@EventType=Upstream failed 12/1 -0.4", "@Level=Error 12/1 -0.4", "@Service=web 12/1 -0.4"], Changes(apart));
+    }
+
+    [Fact]
+    public async Task Rate_change_samples_across_each_window_and_skips_what_didnt_change()
+    {
+        // A burst of failures early in the spike hour (12:10-12:21, with a Code only they have), then 600 handled requests
+        // (12:30-12:59) newer than it, as in the baseline hour. Thirteen attributes every event has with the same value
+        // would take every attribute's place if the ones most events have were compared.
+        var constant = string.Concat(Enumerable.Range(0, 13).Select(i => $$""", "A{{i}}": "x" """));
+        var id = 0;
+        string Handled(DateTimeOffset at) =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request", "RequestId": "r{{id++}}"{{constant}} }""";
+        string Failed(int minute) =>
+            $$"""{ "timestamp": "2026-12-03T12:{{minute}}:00Z", "service": "api", "level": "Error", "messageTemplate": "Upstream failed", "message": "Upstream failed", "Code": 503, "RequestId": "r{{id++}}"{{constant}} }""";
+
+        var hour = new DateTimeOffset(2026, 12, 3, 11, 0, 0, TimeSpan.Zero);
+        var baseline = Enumerable.Range(0, 600).Select(i => Handled(hour.AddSeconds(i * 6)));
+        var failures = Enumerable.Range(10, 12).Select(Failed);
+        var handled = Enumerable.Range(0, 600).Select(i => Handled(hour.AddMinutes(90).AddSeconds(i * 3)));
+        var data = await Backend.DatasetAsync("rate-change-early",
+            "[" + string.Join(",", baseline) + "]",
+            "[" + string.Join(",", failures) + "]",
+            "[" + string.Join(",", handled) + "]");
+
+        var result = await RateChangeAsync(data, RateSpike);
+
+        Assert.Equal((612, 600), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64()));
+        // @Level, @EventType and Code: not @Service (api throughout), A0-A12 (x throughout) nor RequestId.
+        Assert.Equal(3, result.GetProperty("properties").GetInt32());
+        Assert.Equal(
+            [
+                "@EventType=Handled request 600/600 -0.02", "@Level=Information 600/600 -0.02",
+                "@EventType=Upstream failed 12/0 +0.02", "@Level=Error 12/0 +0.02", "Code=503 12/0 +0.02",
+            ],
+            Changes(result));
     }
 
     [Fact]

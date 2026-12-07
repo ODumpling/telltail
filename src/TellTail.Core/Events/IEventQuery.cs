@@ -55,6 +55,13 @@ public sealed record EventAggregation
     /// <summary>Only events before this time.</summary>
     public DateTimeOffset? To { get; init; }
 
+    /// <summary>
+    /// Only events in one of these time ranges (they may overlap; none matches nothing), as well as from
+    /// <see cref="From"/> to <see cref="To"/>; null for every time between those. Ranges far apart cost what they hold,
+    /// not the time between them: the embedded store doesn't open the segments in the gap.
+    /// </summary>
+    public IReadOnlyList<TimeWindow>? Ranges { get; init; }
+
     /// <summary>The time <c>now()</c> in the filter stands for; the current time when null.</summary>
     public DateTimeOffset? Now { get; init; }
 
@@ -64,6 +71,9 @@ public sealed record EventAggregation
     /// </summary>
     public int RowsToRead => Math.Min(Query.Limit ?? int.MaxValue, Limit + 1);
 }
+
+/// <summary>A time range: from <paramref name="From"/>, before <paramref name="To"/>.</summary>
+public readonly record struct TimeWindow(DateTimeOffset From, DateTimeOffset To);
 
 /// <summary>
 /// An aggregate query's result: <see cref="AggregateQuery.Columns"/> and one row of values per group, in column order.

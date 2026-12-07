@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -26,6 +27,7 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     [InlineData(Spike + "&baselineFrom=2026-12-03T10:00:00Z", "baselineFrom", "Give both baselineFrom and baselineTo, or neither for the window just before from.")]
     [InlineData(Spike + "&baselineFrom=2026-12-03T11:00:00Z&baselineTo=2026-12-03T10:00:00Z", "baselineFrom", "BaselineFrom must be before baselineTo.")]
     [InlineData("from=0001-01-01T00:10:00Z&to=0001-01-01T01:00:00Z", "baselineFrom", "There is no window as long before from; give baselineFrom and baselineTo.")]
+    [InlineData(Spike + "&baselineFrom=2026-12-03T12:00:00Z&baselineTo=2026-12-03T13:00:00Z", "baselineFrom", "The baseline is the spike window itself; compare it with another window.")]
     [InlineData(Spike + "&limit=0", "limit", "The limit must be from 1 to 100.")]
     [InlineData(Spike + "&limit=101", "limit", "The limit must be from 1 to 100.")]
     public async Task Invalid_requests_are_400(string query, string key, string message)
@@ -75,4 +77,70 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
         Assert.Equal(2, result.GetProperty("changes").GetArrayLength());
         Assert.True(result.GetProperty("truncated").GetBoolean());
     }
+
+    [Fact]
+    public async Task Significant_changes_come_first_and_unchanged_values_are_left_out()
+    {
+        // 20 events an hour. Color: red 7 then 13, blue the rest (a 30 point swing a z-score of 1.9 can't tell from
+        // chance). Code=503 on 5 spike events (25 points, z 2.39). Team: core on every event.
+        await using var server = TellTailFactory.With(new Dictionary<string, string>());
+        var client = server.CreateAuthenticatedClient();
+        var events = Enumerable.Range(0, 20).Select(i => Event(11, i, $"\"Color\": \"{(i < 7 ? "red" : "blue")}\""))
+            .Concat(Enumerable.Range(0, 20).Select(i => Event(12, i, $"\"Color\": \"{(i < 13 ? "red" : "blue")}\"" + (i % 4 == 0 ? ", \"Code\": 503" : ""))));
+        await IngestAsync(client, events);
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        // Team, @Level and @EventType didn't change: not compared, and no 0 point rows.
+        Assert.Equal(2, result.GetProperty("properties").GetInt32());
+        Assert.Equal(["Code=503 5/0 +0.25 z2.39", "Color=red 13/7 +0.3 z1.9", "Color=blue 7/13 -0.3 z-1.9"], Changes(result));
+        Assert.False(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Values_per_property_are_capped_while_others_wait()
+    {
+        // Region us replaces eu; Shard s0 gives way to s1-s5 (4 events each); Zone z1 is new on 4 spike events.
+        await using var server = TellTailFactory.With(new Dictionary<string, string>());
+        var client = server.CreateAuthenticatedClient();
+        var events = Enumerable.Range(0, 20).Select(i => Event(11, i, "\"Region\": \"eu\", \"Shard\": \"s0\""))
+            .Concat(Enumerable.Range(0, 20).Select(i => Event(12, i, $"\"Region\": \"us\", \"Shard\": \"s{1 + (i % 5)}\"" + (i < 4 ? ", \"Zone\": \"z1\"" : ""))));
+        await IngestAsync(client, events);
+
+        // Three of Shard's six changes, then Zone's (ranked after all of Shard's) rather than a fourth.
+        var capped = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike + "&limit=6", Ct);
+        Assert.Equal(
+            ["Region=us 20/0 +1 z6.32", "Region=eu 0/20 -1 z-6.32", "Shard=s0 0/20 -1 z-6.32", "Shard=s1 4/0 +0.2 z2.11", "Shard=s2 4/0 +0.2 z2.11", "Zone=z1 4/0 +0.2 z2.11"],
+            Changes(capped));
+        Assert.True(capped.GetProperty("truncated").GetBoolean());
+
+        // With room for every change, all of them in order.
+        var all = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+        Assert.Equal(
+            [
+                "Region=us 20/0 +1 z6.32", "Region=eu 0/20 -1 z-6.32", "Shard=s0 0/20 -1 z-6.32", "Shard=s1 4/0 +0.2 z2.11", "Shard=s2 4/0 +0.2 z2.11",
+                "Shard=s3 4/0 +0.2 z2.11", "Shard=s4 4/0 +0.2 z2.11", "Shard=s5 4/0 +0.2 z2.11", "Zone=z1 4/0 +0.2 z2.11",
+            ],
+            Changes(all));
+        Assert.False(all.GetProperty("truncated").GetBoolean());
+    }
+
+    // An event at hour:minute with these attributes (JSON members).
+    private static string Event(int hour, int minute, string attributes) =>
+        $$"""{ "timestamp": "2026-12-03T{{hour}}:{{minute:00}}:00Z", "message": "m", "Team": "core", {{attributes}} }""";
+
+    private static async Task IngestAsync(HttpClient client, IEnumerable<string> events) =>
+        (await client.PostAsync("/api/ingest/json", new StringContent($"[{string.Join(",", events)}]", Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
+
+    private static string[] Changes(JsonElement result) =>
+    [
+        .. result.GetProperty("changes").EnumerateArray().Select(c =>
+        {
+            var value = c.GetProperty("value") is { ValueKind: JsonValueKind.String } text ? text.GetString() : c.GetProperty("value").GetRawText();
+            var change = c.GetProperty("change").GetDouble();
+            return $"{c.GetProperty("property").GetProperty("name").GetString()}={value} {c.GetProperty("events").GetInt64()}/{c.GetProperty("baselineEvents").GetInt64()} "
+                + (change >= 0 ? "+" : "") + Math.Round(change, 3).ToString(CultureInfo.InvariantCulture)
+                + " z" + Math.Round(c.GetProperty("zScore").GetDouble(), 2).ToString(CultureInfo.InvariantCulture);
+        }),
+    ];
 }

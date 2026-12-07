@@ -286,6 +286,7 @@ export function EventsPage() {
           spike={comparison.spike}
           shown={comparison.shown}
           baseline={baseline}
+          onSpikeChange={(spike) => setComparison({ spike, shown: comparison.shown })}
           onBaselineChange={setBaseline}
           onFilter={(clause) => applyFilter(appendFilter(filter, clause))}
           onClose={() => {

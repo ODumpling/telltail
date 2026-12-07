@@ -52,9 +52,10 @@ public abstract partial class StorageConformanceTests<TBackend>
                 // On ClickHouse the service map's query takes 130-230 ms on CI over no spans, nearly all of it analysis and
                 // planning (its pipeline ran in 1-7 ms): it answers under a 2 s timeout here, on the same server, while the
                 // 200 ms one stopped it above. Each attempt's server time is reported.
-                // Rate change runs several queries one after another (the totals and samples, then one per property).
+                // Rate change runs a dozen queries, a few at a time (the totals and samples, then one per property): 2 s, 5 s on
+                // ClickHouse.
                 var serviceMap = clickHouse && name == "service map";
-                limits.Timeout = serviceMap || (clickHouse && name == "rate change") ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
+                limits.Timeout = name == "rate change" ? TimeSpan.FromSeconds(clickHouse ? 5 : 2) : serviceMap ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
                 var since = serviceMap ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
                 HttpStatusCode status;
                 var attempts = 0;

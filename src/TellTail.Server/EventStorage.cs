@@ -65,6 +65,7 @@ public static class EventStorage
 
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<PropertyCatalogCache>();
+        builder.Services.AddSingleton<RateChangeGate>();
         builder.Services.TryAddSingleton<ILeaderElection, SingleNodeLeaderElection>();
         builder.Services.AddSingleton<RetentionRunner>();
         builder.Services.AddHostedService<RetentionJob>();
