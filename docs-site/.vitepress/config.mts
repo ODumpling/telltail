@@ -65,6 +65,7 @@ export default defineConfig({
           { text: 'Pinned events', link: '/features/pinned-events' },
           { text: 'Workspaces', link: '/features/workspaces' },
           { text: 'Plugins', link: '/features/plugins' },
+          { text: 'Config as code', link: '/features/templates' },
         ],
       },
       {

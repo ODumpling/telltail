@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus } from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -206,7 +207,14 @@ function ChannelRow({
 
   return (
     <TableRow>
-      <TableCell className="font-medium">{channel.name}</TableCell>
+      <TableCell className="font-medium">
+        {channel.name}
+        {channel.needsSecret && (
+          <Badge variant="destructive" className="ml-2" title="Imported from a template, which never holds secrets: edit the channel to enter it. It doesn’t deliver until then.">
+            Needs {channel.needsSecret === 'url' ? 'URL' : 'token'}
+          </Badge>
+        )}
+      </TableCell>
       <TableCell>{kindLabel(channel.kind)}</TableCell>
       {canEdit && <TableCell className="max-w-xs truncate text-muted-foreground">{destination(channel, notifiers)}</TableCell>}
       <TableCell className="text-muted-foreground">{used === 0 ? 'No rules' : used === 1 ? '1 rule' : `${used} rules`}</TableCell>

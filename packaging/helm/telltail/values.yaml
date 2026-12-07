@@ -124,6 +124,16 @@ gelf:
     externalTrafficPolicy: ""
     loadBalancerSourceRanges: []
 
+# Config as code: templates applied as the server starts (Templates:ApplyOnStartup), on every pod.
+templates:
+  # A ConfigMap whose keys are template files (`*.json`: bundles or single objects), mounted at
+  # /etc/telltail/templates. Empty: no templates are applied.
+  configMap: ""
+  # Only create what is missing: objects that exist keep changes made in the UI (Templates:CreateOnly).
+  createOnly: false
+  # Invalid templates stop the server from starting instead of being logged and skipped (Templates:Strict).
+  strict: false
+
 # Single mode: the volume for events and metadata.
 persistence:
   size: 10Gi

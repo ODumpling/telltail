@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
@@ -70,7 +71,12 @@ public sealed class ApiClient : IDisposable
     }
 
     /// <summary>Sends the request; any answer but 2xx is thrown as a <see cref="CliException"/>.</summary>
-    public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken, HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
+    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken, HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead) =>
+        SendAsync(request, [], cancellationToken, completion);
+
+    /// <summary>Sends the request; any answer but 2xx and <paramref name="accepted"/> is thrown as a <see cref="CliException"/>.</summary>
+    public async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, IReadOnlyCollection<HttpStatusCode> accepted, CancellationToken cancellationToken, HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
     {
         if (Cookie is not null)
         {
@@ -87,7 +93,7 @@ public sealed class ApiClient : IDisposable
             throw new CliException(ExitCodes.Error, $"Can't reach {Server}: {ex.Message}");
         }
 
-        if (response.IsSuccessStatusCode)
+        if (response.IsSuccessStatusCode || accepted.Contains(response.StatusCode))
         {
             return response;
         }

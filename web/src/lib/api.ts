@@ -1719,6 +1719,8 @@ export type ChannelInput = {
 export type Channel = Omit<ChannelInput, 'token'> & {
   id: number
   hasToken?: boolean | null
+  /** The secret a channel imported from a template still needs before it can deliver (Editors); null if none. */
+  needsSecret?: 'url' | 'token' | null
   /** Rules that notify this channel. */
   ruleIds: number[]
   createdAt: string
@@ -1943,4 +1945,80 @@ export async function deletePluginInstance(id: number): Promise<void> {
 /** Restarts the instance on every node (also out of `failed`). */
 export async function restartPluginInstance(id: number): Promise<void> {
   await send('POST', `/api/plugins/instances/${id}/restart`)
+}
+
+/** Kinds of objects templates hold, as `GET /api/templates/export?kinds=` names them. */
+export type TemplateKind = 'signals' | 'dashboards' | 'channels' | 'alerts'
+
+export const templateKinds: readonly { kind: TemplateKind; label: string }[] = [
+  { kind: 'signals', label: 'Signals' },
+  { kind: 'dashboards', label: 'Dashboards' },
+  { kind: 'channels', label: 'Notification channels' },
+  { kind: 'alerts', label: 'Alert rules' },
+]
+
+/** One changed field of an object (`panels[1].query`); null: no value. */
+export type TemplateChange = { field: string; before: string | null; after: string | null }
+
+export type TemplateAction = 'create' | 'update' | 'unchanged' | 'skip'
+
+/** What an import does (or would do) with one object; `errors` (by field) keep the whole import from being saved. */
+export type TemplateItem = {
+  kind: 'signal' | 'dashboard' | 'channel' | 'alert'
+  name: string
+  action: TemplateAction
+  changes: TemplateChange[]
+  warnings: string[]
+  errors: Record<string, string[]>
+}
+
+export type TemplateImportResult = {
+  dryRun: boolean
+  createOnly: boolean
+  applied: boolean
+  valid: boolean
+  summary: { create: number; update: number; unchanged: number; skip: number; invalid: number }
+  items: TemplateItem[]
+}
+
+/**
+ * The chosen kinds as a template bundle (JSON text, as the server formats it: sorted, no secrets). Fails with 409
+ * (`ApiError.title`, names in `ApiError.message`) when two objects of a kind share a name.
+ */
+export async function exportTemplates(kinds: readonly TemplateKind[]): Promise<string> {
+  const path = `/api/templates/export?kinds=${kinds.join(',')}`
+  const response = await fetch(path, { headers: { Accept: 'application/json' } })
+  if (response.status === 401) throw new UnauthorizedError(`${path} failed: 401`)
+  if (response.status === 403) throw new ForbiddenError(`${path} failed: 403`)
+  if (!response.ok) {
+    const problem = (await response.json().catch(() => null)) as { title?: string; detail?: string } | null
+    throw new ApiError(problem?.detail ?? `${path} failed: ${response.status}`, {}, problem?.title, response.status)
+  }
+  return await response.text()
+}
+
+/**
+ * Imports template documents (one per file, each a bundle or a single object). The plan or outcome comes back for a
+ * valid import and for one with invalid objects (422, nothing saved); a body that isn't valid templates fails with
+ * `ApiError.errors` keyed by `[file index] path`.
+ */
+export async function importTemplates(
+  documents: readonly unknown[],
+  { dryRun, createOnly }: { dryRun: boolean; createOnly: boolean },
+): Promise<TemplateImportResult> {
+  const params = new URLSearchParams()
+  if (dryRun) params.set('dryRun', 'true')
+  if (createOnly) params.set('createOnly', 'true')
+  const query = params.toString()
+  const path = `/api/templates/import${query ? `?${query}` : ''}`
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders },
+    body: JSON.stringify(documents),
+  })
+  if (response.ok || response.status === 422) return (await response.json()) as TemplateImportResult
+  if (response.status === 401) throw new UnauthorizedError(`POST ${path} failed: 401`)
+  if (response.status === 403) throw new ForbiddenError(`POST ${path} failed: 403`)
+  const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
+  throw new ApiError(`POST ${path} failed: ${response.status}`, problem?.errors, problem?.title, response.status)
 }

@@ -152,6 +152,13 @@ public sealed class AuditTests : IAsyncDisposable
             }),
             ("UpdateDashboard", AuditActions.DashboardUpdate, () => admin.PutAsJsonAsync($"/api/dashboards/{dashboardId}", Dashboard("Ops v2"), Ct)),
             ("DeleteDashboard", AuditActions.DashboardDelete, () => admin.DeleteAsync($"/api/dashboards/{dashboardId}", Ct)),
+            ("ImportTemplates", AuditActions.TemplateImport, () => admin.PostAsync(
+                "/api/templates/import",
+                new StringContent(
+                    """{"kind":"Channel","version":1,"spec":{"name":"Imported pager","kind":"pagerduty","secrets":["token"]}}""",
+                    System.Text.Encoding.UTF8,
+                    "application/json"),
+                Ct)),
             // Nothing listens on port 9: refusals are audited as failures, without the password.
             ("TestStorageMigration", AuditActions.StorageMigrationTest, () => Expect(HttpStatusCode.OK, admin.PostAsJsonAsync("/api/admin/storage/migration/test", ClickHouse(), Ct))),
             ("StartStorageMigration", AuditActions.StorageMigrationStart, () => Expect(HttpStatusCode.BadRequest, admin.PostAsJsonAsync("/api/admin/storage/migration", ClickHouse(), Ct))),

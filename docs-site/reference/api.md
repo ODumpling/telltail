@@ -225,11 +225,20 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | `DELETE` | `/api/alerts/{id}/groups/{groupId}` | Editor | Remove one group of a grouped rule (its state, mute and deliveries; no resolve is sent, a history entry `removed` is recorded): for a group gone for good that would never resolve, such as one firing on no events. It is tracked afresh if the results have it again |
 | `DELETE` | `/api/alerts/{id}` | Editor | Delete |
 | `POST` | `/api/alerts/{id}/test` | Editor | Send a test notification to the rule's channels |
-| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients, plugin instance and the settings below only for Editors). The token is never returned: `hasToken` says whether one is saved |
+| `GET` | `/api/alerts/channels` | Viewer | Channels (URL, secret, recipients, plugin instance and the settings below only for Editors). The token is never returned: `hasToken` says whether one is saved; `needsSecret` (`url` or `token`) names the secret (`url` also for a Jira channel without its site) a channel [imported from a template](/features/templates#secrets) still needs before it can deliver |
 | `POST` | `/api/alerts/channels` | Editor | `{ name, kind, url?, secret?, recipients?, pluginInstanceId?, token?, severity?, project?, issueType?, labels?, username?, titleTemplate?, bodyTemplate? }`; kinds `email`, `slack`, `teams`, `webhook`, `plugin` (a [plugin](/features/plugins) instance with the `notifier` capability), `pagerduty`, `opsgenie`, `github` and `jira` ([paging and issue channels](/features/dashboards-alerts#paging-and-issue-channels): `token` is the routing key, API key or token; `url` the API address, empty for the default, required for Jira; `severity` the PagerDuty severity or Opsgenie priority; `project` the GitHub `owner/repo` or Jira project key; `issueType` and `username` for Jira; `labels` comma-separated; `titleTemplate` and `bodyTemplate` with placeholders) |
 | `PUT` | `/api/alerts/channels/{id}` | Editor | Replace a channel (`token` left out or null keeps the saved one only if the kind and the address it is sent to stay the same: an empty `url` and the service's own address count as the same; otherwise it must be given again) |
 | `DELETE` | `/api/alerts/channels/{id}` | Editor | Delete (`409` while rules use it) |
 | `POST` | `/api/alerts/channels/{id}/test` | Editor | Send a test notification → `{ delivered, error }` |
+
+## Templates
+
+Config as code: signals, dashboards, notification channels and alert rules as portable JSON templates, without secrets and with references by name. See [Config as code](/features/templates) for the format and how imports match and update.
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/templates/export` | Editor | A template bundle (`{ kind: "Bundle", version: 1, signals, dashboards, channels, alerts }`), sorted by name; `kinds` (comma-separated `signals`, `dashboards`, `channels`, `alerts`; default all) picks what it holds. Secrets are left out. `409` if two objects of a kind share a name (`detail` lists them) |
+| `POST` | `/api/templates/import` | Editor | The body is one template document (a bundle or a single object) or a JSON array of them. Each object is created or updated by name (ignoring case), all in one transaction → `{ dryRun, createOnly, applied, valid, summary: { create, update, unchanged, skip, invalid }, items: [{ kind, name, action, changes: [{ field, before, after }], warnings, errors }] }`. `dryRun=true` works out and checks everything, then saves nothing; `createOnly=true` skips objects that exist. `400` if the body isn't valid templates (`errors` by document and path), `413` past 10 MB, `422` with the result if any object is invalid (nothing is saved) |
 
 ## HTTP checks
 

@@ -14,6 +14,7 @@ export const settingsSections: readonly {
     | '/settings/backup'
     | '/settings/audit-log'
     | '/settings/storage'
+    | '/settings/templates'
     | '/settings/pinned-events'
     | '/settings/access-tokens'
   label: string
@@ -30,6 +31,7 @@ export const settingsSections: readonly {
   { to: '/settings/backup', label: 'Backup', minimum: 'Admin' },
   { to: '/settings/audit-log', label: 'Audit log', minimum: 'Admin' },
   { to: '/settings/storage', label: 'Storage', minimum: 'Viewer' },
+  { to: '/settings/templates', label: 'Templates', minimum: 'Editor' },
   { to: '/settings/pinned-events', label: 'Pinned events', minimum: 'Viewer' },
   { to: '/settings/access-tokens', label: 'Access tokens', minimum: 'Viewer' },
 ]
