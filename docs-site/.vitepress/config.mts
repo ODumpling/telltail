@@ -41,6 +41,8 @@ export default defineConfig({
           { text: 'OpenTelemetry (OTLP)', link: '/ingest/otlp' },
           { text: 'Syslog', link: '/ingest/syslog' },
           { text: 'GELF', link: '/ingest/gelf' },
+          { text: 'Kafka', link: '/ingest/kafka' },
+          { text: 'Object storage (S3)', link: '/ingest/object-storage' },
           { text: 'Log shipping agent', link: '/ingest/agent' },
           { text: 'Logging library setups', link: '/ingest/examples' },
           { text: 'Redaction', link: '/ingest/redaction' },

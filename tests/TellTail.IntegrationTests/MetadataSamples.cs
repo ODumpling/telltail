@@ -12,6 +12,7 @@ using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Errors;
+using TellTail.Data.Inputs;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -171,6 +172,28 @@ internal static class MetadataSamples
         });
         db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
         db.UsedSamlMessages.Add(new UsedSamlMessage { Id = new string('a', UsedSamlMessage.IdLength), ExpiresAt = new DateTimeOffset(2026, 12, 1, 12, 5, 0, TimeSpan.Zero) });
+        db.S3Inputs.Add(new S3InputState
+        {
+            Name = "archive",
+            Bucket = "logs",
+            Prefix = "app/",
+            Endpoint = "http://minio:9000/",
+            Since = new DateTimeOffset(2026, 12, 1, 11, 0, 0, TimeSpan.Zero),
+            CreatedAt = new DateTimeOffset(2026, 12, 1, 11, 0, 0, TimeSpan.Zero),
+        });
+        db.S3InputObjects.Add(new S3InputObject
+        {
+            Input = "archive",
+            Key = "app/2026/12/01/part-0001.json.gz",
+            ETag = "\"9b2cf535f27731c974343645a3985328\"",
+            Lines = 1000,
+            Offset = 0,
+            Completed = true,
+            Unreadable = true,
+            Failures = 5,
+            Error = "Reading app/2026/12/01/part-0001.json.gz failed: The connection was reset.",
+            UpdatedAt = new DateTimeOffset(2026, 12, 1, 11, 30, 0, TimeSpan.Zero),
+        });
         await db.SaveChangesAsync(Ct);
         return new Sample(token, dashboardId, checkId, checkRunAt);
     }

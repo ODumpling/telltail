@@ -52,20 +52,8 @@ public static class ComputedFieldStore
         var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         try
         {
-            if (db.Database.IsNpgsql())
-            {
-                // Waits as long as the holder takes (an import can take a while), not the command timeout.
-                var timeout = db.Database.GetCommandTimeout();
-                db.Database.SetCommandTimeout(0);
-                try
-                {
-                    await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({LockKey})", cancellationToken);
-                }
-                finally
-                {
-                    db.Database.SetCommandTimeout(timeout);
-                }
-            }
+            // Waits as long as the holder takes (an import can take a while), not the command timeout.
+            await db.Database.WaitForTransactionLockAsync(LockKey, cancellationToken);
 
             Holders.AddOrUpdate(db.Database.CurrentTransaction!, new());
             return new ComputedFieldLock(transaction);
