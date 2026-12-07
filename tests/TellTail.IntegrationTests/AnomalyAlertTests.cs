@@ -291,16 +291,17 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
         Assert.Equal(["firing -"], Deliveries());
 
-        // The count goes quiet, and a refresh after the firing started learned its outage as normal (as one that has gone
-        // on for nine tenths of the lookback is): the next evaluation resolves, but not as a recovery.
+        // A refresh after the firing started learned an outage that began then as normal (as one that has gone on for nine
+        // tenths of the lookback is; the slots here are made up, so the next window is within them): the next evaluation
+        // resolves, but not as a recovery.
         using (var scope = _server.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var baseline = await db.AlertBaselines.SingleAsync(b => b.RuleId == id, Ct);
             baseline.Slots = baseline.Slots with
             {
-                Expected = [.. baseline.Slots.Expected.Select(_ => (double?)0)],
-                Spread = [.. baseline.Slots.Spread.Select(_ => (double?)1)],
+                Expected = [.. baseline.Slots.Expected.Select(_ => (double?)4)],
+                Spread = [.. baseline.Slots.Spread.Select(_ => (double?)3)],
                 StoppedAt = Day.AddHours(3).AddMinutes(30),
             };
             baseline.ComputedAt = Day.AddHours(4).AddMinutes(30);

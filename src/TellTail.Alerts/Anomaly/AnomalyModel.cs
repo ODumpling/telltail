@@ -353,7 +353,7 @@ public static class AnomalyModel
             (s, at) = (c, index[c - 1] + 1);
         }
 
-        return z.Count - s >= MinShiftValues && (Math.Abs(Trend(Residuals(level, daily, s), 0)) >= TrendCorrelation || Intermittent(z, daily, s, side)) ? null : at;
+        return z.Count - s >= MinShiftValues && ((s == 0 && Math.Abs(Trend(Residuals(level, daily, s), 0)) >= TrendCorrelation) || Intermittent(z, daily, s, side)) ? null : at;
     }
 
     // The latest change of level in level[from..] (each value's ratio to what was expected, or its z; `daily`: each one's
@@ -655,6 +655,16 @@ public static class AnomalyModel
         if (IncidentDays(values, window, Day, scale, null, out var marked) is null || IncidentDays(values, window, Day, scale, Stretches(marked, 7), out _) is not { } sides)
         {
             return values;
+        }
+
+        // The second pass clears days the first found (each hour's level from days at another level made them look off), and
+        // adds at most a day either side of one it found on that side (an incident's edge, a day partly of it): no more, as a
+        // trend's old level, measured against the trend alone, would look further off still, its days up to the trend's
+        // middle with it.
+        for (var d = 0; d < sides.Length; d++)
+        {
+            var edge = (d > 0 && marked[d - 1] == sides[d]) || (d + 1 < sides.Length && marked[d + 1] == sides[d]);
+            sides[d] = sides[d] == marked[d] || (marked[d] == 0 && edge) ? sides[d] : 0;
         }
 
         var left = sides.Count(s => s != 0);
