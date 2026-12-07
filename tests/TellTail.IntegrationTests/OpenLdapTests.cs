@@ -152,7 +152,10 @@ public sealed class OpenLdapTests : IAsyncDisposable
     /// <summary>
     /// Starts the OpenLDAP container (skipping the test without Docker) and returns its <c>ldap://</c> URL. The image is
     /// osixia/openldap: unmaintained, but nothing as simple is; its slapd hangs at startup under a very high open-files
-    /// limit (as some CI runners' Docker sets), so the limit is lowered.
+    /// limit (as some CI runners' Docker sets), so the limit is lowered. On first start the image runs a setup slapd on
+    /// port 389 that writes nothing to the container log (no <c>-d</c>), stops it, then runs the real one with <c>-d</c>:
+    /// only that one prints "slapd starting". Waiting for the port alone lets the tests' operations reach the setup slapd,
+    /// and then they never show in the log the tests read.
     /// </summary>
     private async Task<string> StartOpenLdapAsync()
     {
@@ -167,7 +170,7 @@ public sealed class OpenLdapTests : IAsyncDisposable
                 .WithEnvironment("LDAP_LOG_LEVEL", "256") // stats: each operation, with extended operations' OIDs
                 .WithCreateParameterModifier(p => (p.HostConfig ??= new HostConfig()).Ulimits = [new Ulimit { Name = "nofile", Soft = 1024, Hard = 1024 }])
                 .WithPortBinding(389, assignRandomHostPort: true)
-                .WithWaitStrategy(Wait.ForUnixContainer().UntilInternalTcpPortIsAvailable(389))
+                .WithWaitStrategy(Wait.ForUnixContainer().UntilMessageIsLogged("slapd starting").UntilInternalTcpPortIsAvailable(389))
                 .Build();
             await _openLdap.StartAsync(Ct);
         }
@@ -232,7 +235,7 @@ public sealed class OpenLdapTests : IAsyncDisposable
             }
             catch (LdapException) when (attempt < 30)
             {
-                // The image restarts slapd once its first-run setup is done.
+                // slapd may not take connections yet.
                 await Task.Delay(TimeSpan.FromSeconds(1), Ct);
             }
         }
