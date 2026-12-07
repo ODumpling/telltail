@@ -63,6 +63,11 @@ internal static class MetadataSamples
         (await admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct)).EnsureSuccessStatusCode();
         var forwardTo = new { name = "Central", kind = "clef", url = "https://central.example.com/ingest/clef", apiKey = "forward-key", filter = "@Level = 'Error'", enabled = false };
         Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/forwarding/outputs", forwardTo, Ct)).StatusCode);
+        // The assistant: on, with a key (write-only) and data sharing.
+        (await admin.PutAsJsonAsync(
+            "/api/assistant/settings",
+            new { enabled = true, provider = "anthropic", baseUrl = "https://models.example.com", model = "claude-opus-5-5", apiKey = "assistant-key", dataSharing = true },
+            Ct)).EnsureSuccessStatusCode();
         // A plugin instance (the webhook plugin built with the tests, installed in the data folder) and an output using it.
         CopyFolder(Path.Combine(AppContext.BaseDirectory, "TestPlugins", "webhook"), Path.Combine(dataPath, "plugins", "webhook"));
         var plugin = await admin.PostAsJsonAsync(

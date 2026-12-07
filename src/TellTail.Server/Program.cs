@@ -45,6 +45,7 @@ try
     builder.AddMetadataStorage();
     builder.Services.AddAlerts();
     builder.AddHttpChecks();
+    builder.AddAssistant();
     builder.AddTemplates();
     builder.AddMetadataBackups();
     builder.AddApiKeyAuthentication();

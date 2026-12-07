@@ -11,8 +11,8 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261207203810_AnomalyDetection")]
-    partial class AnomalyDetection
+    [Migration("20261207203806_AssistantSettings")]
+    partial class AssistantSettings
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -203,52 +203,6 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.ToTable("AspNetUserTokens", (string)null);
                 });
 
-            modelBuilder.Entity("TellTail.Data.Alerts.AlertBaseline", b =>
-                {
-                    b.Property<int>("RuleId")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("SeriesId")
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Basis")
-                        .IsRequired()
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset>("ComputedAt")
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset>("HistoryFrom")
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset>("LearnedFrom")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Name")
-                        .HasMaxLength(1000)
-                        .HasColumnType("TEXT");
-
-                    b.Property<int>("Samples")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<bool>("Shortened")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("Slots")
-                        .IsRequired()
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Values")
-                        .HasMaxLength(4000)
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("RuleId", "SeriesId");
-
-                    b.ToTable("AlertBaselines", (string)null);
-                });
-
             modelBuilder.Entity("TellTail.Data.Alerts.AlertGroupState", b =>
                 {
                     b.Property<int>("RuleId")
@@ -256,9 +210,6 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<string>("Id")
                         .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset?>("BandlessSince")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Channels")
@@ -270,9 +221,6 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<DateTimeOffset?>("FiringSince")
                         .HasColumnType("TEXT");
-
-                    b.Property<double?>("LastExpected")
-                        .HasColumnType("REAL");
 
                     b.Property<DateTimeOffset?>("LastNotifiedAt")
                         .HasColumnType("TEXT");
@@ -359,39 +307,6 @@ namespace TellTail.Data.Migrations.Sqlite
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
 
-                    b.Property<string>("AnomalyDirection")
-                        .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("TEXT");
-
-                    b.Property<double>("AnomalyMinDeviation")
-                        .HasColumnType("REAL");
-
-                    b.Property<TimeSpan>("AnomalyMinHistory")
-                        .HasColumnType("TEXT");
-
-                    b.Property<double>("AnomalySensitivity")
-                        .HasColumnType("REAL");
-
-                    b.Property<DateTimeOffset?>("BandlessSince")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("BaselineBasis")
-                        .HasMaxLength(32)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("BaselineError")
-                        .HasMaxLength(1000)
-                        .HasColumnType("TEXT");
-
-                    b.Property<DateTimeOffset?>("BaselineRefreshedAt")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Condition")
-                        .IsRequired()
-                        .HasMaxLength(16)
-                        .HasColumnType("TEXT");
-
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("TEXT");
 
@@ -428,9 +343,6 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<DateTimeOffset?>("LastEvaluatedAt")
                         .HasColumnType("TEXT");
-
-                    b.Property<double?>("LastExpected")
-                        .HasColumnType("REAL");
 
                     b.Property<DateTimeOffset?>("LastNotifiedAt")
                         .HasColumnType("TEXT");
@@ -662,6 +574,54 @@ namespace TellTail.Data.Migrations.Sqlite
                         .IsUnique();
 
                     b.ToTable("ApiKeys");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Assistant.AssistantSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ApiKey")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("BaseUrl")
+                        .HasMaxLength(2000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("DataSharing")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Model")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Provider")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset?>("UpdatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("AssistantSettings");
+
+                    b.HasData(
+                        new
+                        {
+                            Id = 1,
+                            DataSharing = false,
+                            Enabled = false,
+                            Provider = 0,
+                            Version = 0
+                        });
                 });
 
             modelBuilder.Entity("TellTail.Data.Audit.AuditEntry", b =>
@@ -1660,15 +1620,6 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.HasOne("TellTail.Data.Users.TellTailUser", null)
                         .WithMany()
                         .HasForeignKey("UserId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
-            modelBuilder.Entity("TellTail.Data.Alerts.AlertBaseline", b =>
-                {
-                    b.HasOne("TellTail.Data.Alerts.AlertRule", null)
-                        .WithMany()
-                        .HasForeignKey("RuleId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

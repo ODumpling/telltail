@@ -11,6 +11,7 @@ using TellTail.Core.Pipelines;
 using TellTail.Core.Redaction;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
+using TellTail.Data.Assistant;
 using TellTail.Data.Audit;
 using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
@@ -48,6 +49,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<IngestFilterSettings> IngestFilterSettings => Set<IngestFilterSettings>();
 
     public DbSet<PipelineSettings> PipelineSettings => Set<PipelineSettings>();
+
+    public DbSet<AssistantSettings> AssistantSettings => Set<AssistantSettings>();
 
     public DbSet<LookupTable> LookupTables => Set<LookupTable>();
 
@@ -127,6 +130,14 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         pipelines.Property(p => p.Id).ValueGeneratedNever();
         pipelines.Property(p => p.Processors).HasConversion(PipelineConverter, PipelineComparer);
         pipelines.HasData(new PipelineSettings());
+
+        var assistant = modelBuilder.Entity<AssistantSettings>();
+        assistant.Property(a => a.Id).ValueGeneratedNever();
+        assistant.Property(a => a.BaseUrl).HasMaxLength(Assistant.AssistantSettings.MaxUrlLength);
+        assistant.Property(a => a.Model).HasMaxLength(Assistant.AssistantSettings.MaxModelLength);
+        assistant.Property(a => a.ApiKey).HasMaxLength(Assistant.AssistantSettings.MaxApiKeyLength);
+        assistant.Property(a => a.Version).IsConcurrencyToken();
+        assistant.HasData(new AssistantSettings());
 
         var lookup = modelBuilder.Entity<LookupTable>();
         lookup.Property(t => t.Name).HasMaxLength(Core.Pipelines.LookupTables.MaxNameLength);
