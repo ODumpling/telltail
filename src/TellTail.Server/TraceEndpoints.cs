@@ -10,6 +10,9 @@ public static class TraceEndpoints
 {
     private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789abcdefABCDEF");
 
+    /// <summary>Whether <paramref name="id"/> is a trace id: 32 hexadecimal digits (either case).</summary>
+    internal static bool IsTraceId(string id) => id.Length == 32 && !id.AsSpan().ContainsAnyExcept(HexDigits);
+
     public static RouteGroupBuilder MapTraceEndpoints(this RouteGroupBuilder api)
     {
         api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
@@ -68,7 +71,7 @@ public static class TraceEndpoints
     /// </summary>
     private static async Task<IResult> GetTrace(string traceId, ITraceQuery query, IOptions<QueryLimitOptions> limits, CancellationToken cancellationToken)
     {
-        if (traceId.Length != 32 || traceId.AsSpan().ContainsAnyExcept(HexDigits))
+        if (!IsTraceId(traceId))
         {
             return TypedResults.ValidationProblem(
                 new Dictionary<string, string[]> { ["traceId"] = ["A trace id is 32 hexadecimal digits."] });
