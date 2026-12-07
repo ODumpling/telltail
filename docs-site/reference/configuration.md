@@ -91,6 +91,16 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:Gelf:MaxBufferedBytes` | `67108864` | Like `Ingest:Syslog:MaxBufferedBytes`, for the GELF listeners (a budget of their own). At least the most one message of each listener's `MaxMessageSize` can take once parsed (about 1.8 MB for 128 KiB, 13.7 MB for 1 MiB) |
 | `Ingest:Gelf:HttpMaxMessageSize` | `1048576` | `POST /ingest/gelf`: the largest message (decompressed) in bytes; a larger one gets `413` (1024 to 8388608) |
 
+## Enrichment
+
+The GeoIP databases the [`geoip` processor](/ingest/enrichment#ip-geolocation-geoip) looks addresses up in. Each node reads its own files.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Enrichment:GeoIp:CityDatabase` | — | A MaxMind DB (`.mmdb`) city or country database (GeoLite2, DB-IP Lite, or their commercial versions); relative to `Storage:DataPath`, or absolute |
+| `Enrichment:GeoIp:AsnDatabase` | — | A MaxMind DB ASN database; relative to `Storage:DataPath`, or absolute |
+| `Enrichment:GeoIp:CheckInterval` | `00:01:00` | How often the files are checked for changes (size and modification time) and read again when they changed (1 second to 1 day) |
+
 ## Forwarding
 
 [Event forwarding](/operations/forwarding) to the outputs set up under **Settings › Forwarding**. Each node forwards the events it stored itself, from its own queues under `<Storage:DataPath>/forwarding`.

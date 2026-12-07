@@ -17,6 +17,7 @@ using TellTail.Data.Dashboards;
 using TellTail.Data.Forwarding;
 using TellTail.Data.HttpChecks;
 using TellTail.Data.IngestFilters;
+using TellTail.Data.LookupTables;
 using TellTail.Data.Pins;
 using TellTail.Data.Pipelines;
 using TellTail.Data.Plugins;
@@ -45,6 +46,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<IngestFilterSettings> IngestFilterSettings => Set<IngestFilterSettings>();
 
     public DbSet<PipelineSettings> PipelineSettings => Set<PipelineSettings>();
+
+    public DbSet<LookupTable> LookupTables => Set<LookupTable>();
 
     public DbSet<ForwardingOutput> ForwardingOutputs => Set<ForwardingOutput>();
 
@@ -112,6 +115,15 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         pipelines.Property(p => p.Id).ValueGeneratedNever();
         pipelines.Property(p => p.Processors).HasConversion(PipelineConverter, PipelineComparer);
         pipelines.HasData(new PipelineSettings());
+
+        var lookup = modelBuilder.Entity<LookupTable>();
+        lookup.Property(t => t.Name).HasMaxLength(Core.Pipelines.LookupTables.MaxNameLength);
+        lookup.HasIndex(t => t.Name).IsUnique();
+        lookup.Property(t => t.Columns).HasConversion(
+            v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+            v => JsonSerializer.Deserialize<List<string>>(v, (JsonSerializerOptions?)null) ?? new(),
+            new ValueComparer<List<string>>(
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, s) => HashCode.Combine(hash, s)), v => v.ToList()));
 
         var output = modelBuilder.Entity<ForwardingOutput>();
         output.Property(o => o.Name).HasMaxLength(ForwardingOutput.MaxNameLength);

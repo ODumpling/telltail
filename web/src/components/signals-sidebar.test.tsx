@@ -49,13 +49,16 @@ const eventRequests = (fetchMock: ReturnType<typeof stubApi>) =>
 
 afterEach(() => vi.restoreAllMocks())
 
-describe('Signals sidebar', () => {
+// The first render of the events page (and its sidebar) can take over findBy's default second under a loaded CI runner.
+const loaded = { timeout: 5000 }
+
+describe('Signals sidebar', { timeout: 15_000 }, () => {
   it('ANDs the checked signals into the search and keeps them in the URL', async () => {
     const fetchMock = stubApi({ signals: [signal(1, 'Errors', "@Level = 'Error'"), signal(4, 'Api', "@Service = 'api'"), signal(7, 'Web', "@Service = 'web'")] })
     const user = userEvent.setup()
     const { router } = renderApp('/events?filter=timeout')
 
-    await user.click(await screen.findByRole('checkbox', { name: 'Api' }))
+    await user.click(await screen.findByRole('checkbox', { name: 'Api' }, loaded))
     await user.click(screen.getByRole('checkbox', { name: 'Errors' }))
 
     await waitFor(() => expect(router.state.location.href).toBe('/events?filter=timeout&signals=1%2C4'))
@@ -71,7 +74,7 @@ describe('Signals sidebar', () => {
     const fetchMock = stubApi({ signals: [signal(4, 'Api', "@Service = 'api'")] })
     const { router } = renderApp('/events?signals=4,99')
 
-    expect(await screen.findByRole('checkbox', { name: 'Api' })).toBeChecked()
+    expect(await screen.findByRole('checkbox', { name: 'Api' }, loaded)).toBeChecked()
     await waitFor(() => expect(router.state.location.href).toBe('/events?signals=4'))
     // The search waited for the list, so it never asked for the missing id.
     expect(eventRequests(fetchMock)).toEqual(['/api/events?limit=500&signals=4'])
@@ -80,7 +83,7 @@ describe('Signals sidebar', () => {
   it('keeps an id the loaded list doesn’t know yet once a refetch finds it', async () => {
     const fetchMock = stubApi({ signals: [signal(4, 'Api', "@Service = 'api'")] })
     const { router } = renderApp('/events')
-    await screen.findByRole('checkbox', { name: 'Api' })
+    await screen.findByRole('checkbox', { name: 'Api' }, loaded)
     // Someone else creates a signal (id 11) and shares a link to it.
     await fetch('/api/signals', { method: 'POST', body: JSON.stringify({ title: 'New', filter: 'n = 1' }) })
 
@@ -94,7 +97,7 @@ describe('Signals sidebar', () => {
   it('keeps the ids when the refetch that would confirm them fails', async () => {
     const fetchMock = stubApi({ signals: [signal(4, 'Api', "@Service = 'api'")] })
     const { router } = renderApp('/events')
-    await screen.findByRole('checkbox', { name: 'Api' })
+    await screen.findByRole('checkbox', { name: 'Api' }, loaded)
     const base = fetchMock.getMockImplementation()!
     fetchMock.mockImplementation(async (input, init) => (String(input) === '/api/signals' ? new Response(null, { status: 500 }) : base(input, init)))
 
