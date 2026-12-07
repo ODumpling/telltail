@@ -5,7 +5,7 @@
 The UI and API need a signed-in user. On a new server, the first visit creates the first **Admin** account. Anyone who reaches a new server first can do this, so create the admin before exposing the server to others. Setup is refused as soon as any user exists.
 
 - Passwords need at least 12 characters.
-- Five wrong passwords lock the account for 5 minutes. Setup and sign-in are also rate limited per client IP (`Auth:LoginAttemptsPerMinute`, default 10; [SAML sign-in](#single-sign-on-saml) has a limit of its own).
+- Five wrong passwords lock the account for 5 minutes. Setup and sign-in are also rate limited per client IP (`Auth:LoginAttemptsPerMinute`, default 10; [SAML](#single-sign-on-saml) and [Windows](#windows-integrated-sign-in) sign-in have limits of their own).
 - Sessions use the `TellTail.Auth` cookie (HttpOnly, SameSite=Strict), valid for 7 days and renewed while in use.
 - Every request reloads the user: role changes apply immediately, and disabling, deleting or resetting a user's password ends their sessions and revokes their [access tokens](#access-tokens).
 - `Auth:Enabled=false` turns sign-in off entirely: every API is open and the UI skips setup and sign-in, and there are no access tokens (none are needed). Only for local development; ingest API keys are unaffected.
@@ -212,6 +212,102 @@ AD FS's metadata is at `https://<adfs-host>/FederationMetadata/2007-06/Federatio
 - **Disabling:** disable the user in TellTail to end their sessions and tokens at once; disabling them at the identity provider stops new sign-ins only. Deleting the user isn't enough with `AutoProvision=true`: their next sign-in creates them again.
 - **Not supported:** IdP-initiated sign-in (an unsolicited response, such as a tile in the identity provider's app portal, is refused: link the tile to `https://<your-host>/api/auth/saml/login` instead) and single logout (signing out of TellTail doesn't sign out of the identity provider, and the reverse).
 - SAML sign-in is refused until setup has created the first Admin. SAML sign-in has its own rate limit per client IP, apart from password sign-in's so neither can use up the other: three times `Auth:LoginAttemptsPerMinute` (30 a minute by default), of which starting sign-in and the assertion consumer each take one (`/complete` takes none: it does nothing without the assertion consumer's ticket). Over it, the browser lands on the login page, which says to try again in a minute. The page to return to after sign-in is kept in the state cookie up to 512 bytes (as JSON-escaped); a longer one returns to Events. Refused sign-ins are recorded in the audit log with the reason (never the assertion) and land on the login page with an error.
+
+## Windows integrated sign-in
+
+Optional, alongside passwords, OIDC, LDAP and SAML: users on computers joined to an Active Directory domain sign in with the Windows account they are logged on with, with no password to type, through a "Sign in with Windows" button on the login page (or on their own, with `AutoSignIn`). The button opens `GET /api/auth/windows/login`, which answers `401` with `WWW-Authenticate: Negotiate`; the browser answers with a Kerberos ticket, and TellTail signs the user in with its usual cookie and returns them to the page they came from. Only that path takes Negotiate: other requests never ask for it, so browsers outside the domain see the normal login page.
+
+| Setting | Meaning |
+| --- | --- |
+| `Auth:Windows:Enabled` | `true` turns Windows sign-in on |
+| `Auth:Windows:DisplayName` | Sign-in button text: "Sign in with …" (default `Windows`) |
+| `Auth:Windows:AutoProvision` | `true` creates unknown users on their first sign-in; default `false` (only users already linked) |
+| `Auth:Windows:DefaultRole` | Role for new users, and for mapped users whose groups match nothing: `Viewer` (default), `Editor`, `Admin` or `none` (refused) |
+| `Auth:Windows:Roles:Admin:0` (`Editor`, `Viewer`; `:1`, ...) | Groups granting that role (see [Groups](#windows-groups)). When any are set, Windows sign-in owns the roles of users who sign in with it: each sign-in applies the highest match, else `DefaultRole` (the last enabled Admin is never demoted) |
+| `Auth:Windows:UserNameFormat` | How new users are named: `Account` (`alice`, default) or `Qualified` (`alice@CORP`, or `alice@CORP.EXAMPLE.COM` for a Kerberos principal) |
+| `Auth:Windows:AutoSignIn` | `true`: the login page starts Windows sign-in by itself |
+| `Auth:Windows:AllowNtlm` | `true` also accepts NTLM (see [NTLM](#windows-ntlm)) |
+| `Auth:Windows:LdapGroups`, `Auth:Windows:LdapUserFilter` | Read groups from the `Auth:Ldap` directory instead of the Windows token: needed off Windows |
+
+All settings, with their defaults, are in the [configuration reference](/reference/configuration#auth). Typical values:
+
+```sh
+# Server on Windows, in the domain
+Auth__Windows__Enabled=true
+Auth__Windows__AutoProvision=true
+Auth__Windows__Roles__Admin__0='CORP\TellTail Admins'
+Auth__Windows__Roles__Editor__0=S-1-5-21-1004336348-1177238915-682003330-1107
+
+# Server on Linux (or in a container): a keytab, and groups from the directory
+KRB5_KTNAME=FILE:/etc/telltail/kerberos/telltail.keytab
+Auth__Windows__Enabled=true
+Auth__Windows__AutoProvision=true
+Auth__Windows__LdapGroups=true
+Auth__Windows__Roles__Admin__0='CN=TellTail Admins,OU=Groups,DC=corp,DC=example,DC=com'
+Auth__Ldap__Url=ldaps://corp.example.com
+Auth__Ldap__BindDn=CN=svc-telltail,OU=Service Accounts,DC=corp,DC=example,DC=com
+Auth__Ldap__BindPasswordFile=/run/secrets/ldap-bind-password
+Auth__Ldap__SearchBase=DC=corp,DC=example,DC=com
+```
+
+### Service principal name
+
+Browsers ask the domain for a ticket to `HTTP/<host name>`, the host name in the address bar (not a DNS alias's target). That service principal name (SPN) must belong to the account TellTail runs as, and to no other account:
+
+- **TellTail on Windows as a service account** (recommended in a domain): register the SPN on that account, once per name users type:
+
+  ```powershell
+  setspn -S HTTP/telltail.corp.example.com CORP\svc-telltail
+  setspn -S HTTP/telltail CORP\svc-telltail     # if users type the short name too
+  ```
+
+  Run the service as that account (`sc.exe config TellTail obj= CORP\svc-telltail password= ...`, or a group managed service account), and give it write access to the data folder.
+- **TellTail on Windows as `NT SERVICE\TellTail`** (the service package's default) on a computer joined to the domain: when users reach it by the computer's own name, the computer account's `HOST/` SPN already covers `HTTP/`, and nothing needs registering. For any other name (an alias), register it on the computer account: `setspn -S HTTP/telltail.corp.example.com CORP\TELLTAIL-SRV$`.
+
+`setspn -Q HTTP/telltail.corp.example.com` shows which account holds it: two accounts holding one SPN break Kerberos for it.
+
+### Keytab (Linux and containers)
+
+Off Windows, TellTail checks tickets with the system's Kerberos library (GSSAPI: `libgssapi-krb5-2` on Debian and Ubuntu, `krb5-libs` on RHEL; in the container image) and the service account's key from a keytab file. Startup fails when the library is missing, and warns when no keytab is found. Create the account and its keytab on a domain controller (`ktpass`, here with AES only):
+
+```powershell
+setspn -S HTTP/telltail.corp.example.com CORP\svc-telltail
+ktpass -out telltail.keytab -princ HTTP/telltail.corp.example.com@CORP.EXAMPLE.COM `
+  -mapUser CORP\svc-telltail -pass * -ptype KRB5_NT_PRINCIPAL -crypto AES256-SHA1
+```
+
+(or `msktutil` from a Linux host joined to the domain), then give the server the file, readable only by its user:
+
+- **Linux service:** copy it to `/etc/telltail/telltail.keytab` (owner `telltail`, mode `0400`) and add `KRB5_KTNAME=FILE:/etc/telltail/telltail.keytab` to `/etc/telltail/telltail.env`. Without the variable, the library reads `/etc/krb5.keytab`.
+- **Docker:** mount it and point the variable at it: `-v ./telltail.keytab:/etc/telltail/kerberos/telltail.keytab:ro -e KRB5_KTNAME=FILE:/etc/telltail/kerberos/telltail.keytab`.
+- **Helm:** keep it in a Secret (`kubectl create secret generic telltail-keytab --from-file=telltail.keytab`) and mount it with `extraVolumes` (`- name: keytab` with `secret: { secretName: telltail-keytab }`) and `extraVolumeMounts` (`- name: keytab` with `mountPath: /etc/telltail/kerberos` and `readOnly: true`), with `KRB5_KTNAME` in `env`.
+
+Resetting the account's password changes its keys: make a new keytab then. Tickets carry no group names off Windows, so map roles there with `LdapGroups`.
+
+### Browsers
+
+Browsers send a Kerberos ticket only to sites they trust for it:
+
+- **Edge, Chrome and other Chromium browsers on Windows, and Internet Options:** add `https://telltail.corp.example.com` to the **Local intranet** zone (Group Policy: *Site to Zone Assignment List*, zone `1`). Chromium browsers on any OS also take the `AuthServerAllowlist` policy (`telltail.corp.example.com`, or `*.corp.example.com`).
+- **Firefox:** `network.negotiate-auth.trusted-uris` set to `https://telltail.corp.example.com` (enterprise policy `Authentication` › `SPNEGO`).
+- **macOS and Linux clients:** a Kerberos ticket for the domain (`kinit alice@CORP.EXAMPLE.COM`, or logging on with a domain account), and the settings above.
+
+Open TellTail by its host name: an IP address, or a name that has no SPN, gets no Kerberos ticket. A browser that doesn't answer the challenge lands back on the login page, which says how to set it up.
+
+### How it signs in {#windows-sign-in-rules}
+
+- <span id="windows-ntlm"></span>**NTLM:** a browser that can't get a Kerberos ticket may answer with NTLM instead: weaker (no mutual authentication, open to relaying) and refused unless `Auth:Windows:AllowNtlm=true` (startup warns while it is). A refused NTLM sign-in lands on the login page, which explains it. Other protocols are refused.
+- <span id="windows-groups"></span>**Groups:** a role's values are, on a server on Windows, group SIDs (`S-1-5-21-...-1107`, recommended: they never change) or `DOMAIN\Group` names (`CORP\TellTail Admins`, also built-in ones such as `BUILTIN\Users`), matched against the groups of the user's Windows token (nested groups and the primary group included; names are looked up only when a role is mapped by name). With `Auth:Windows:LdapGroups=true`, the user is looked up in the [LDAP](#directory-sign-in-ldap) directory with `Auth:Windows:LdapUserFilter` (as the `Auth:Ldap` service account, without the user's password; `{0}` is the account name, `{1}` the full name), and roles map from that entry's groups, as group DNs (recommended) or group names, exactly as `Auth:Ldap:Roles` does. `LdapGroups` needs `Auth:Ldap:Url` and also turns LDAP password sign-in on. Startup refuses a value that is neither a SID, a `DOMAIN\Group` name nor (with `LdapGroups`) a directory group, and warns about SIDs or `DOMAIN\Group` names on a server off Windows, where tokens carry neither. A group lookup that fails (a directory that is down, a name that can't be looked up) refuses the sign-in rather than applying `DefaultRole`, so an outage never demotes anyone.
+- **Linking:** each Windows account is linked to one TellTail user by its SID (on Windows), else its Kerberos principal name (`alice@CORP.EXAMPLE.COM`, ignoring case): renaming the account keeps its user on Windows. An account unknown to TellTail creates a user with `AutoProvision=true`, named per `UserNameFormat`, else is refused. A name a local user already has is refused (no suffix is added), unless `LinkLocalUsers` links them.
+- **Name clashes and `LinkLocalUsers`:** a new account is never signed in as an existing local user, unless `Auth:Windows:LinkLocalUsers=true`: then a local user whose user name equals the account's (per `UserNameFormat`) exactly, ignoring case (ASCII letters only), is linked to it on its first sign-in and their TellTail password is removed. Local Admins, and users already linked to single sign-on, LDAP or another Windows account, are never linked. Turn it on only while moving users whose names are the same person's in the domain.
+- **Accounts that never sign in:** anonymous logons, guest accounts and computer or managed service accounts (names ending in `$`), whatever the settings.
+- **Disabling:** disable the user in TellTail to end their sessions and tokens at once; disabling the account in the domain stops new sign-ins only (as soon as its tickets expire, up to 10 hours). Deleting the user isn't enough with `AutoProvision=true`: their next sign-in creates them again. A locked-out user is refused too. Admins can still set a Windows user's TellTail password.
+- **Automatic sign-in:** with `Auth:Windows:AutoSignIn=true`, opening the login page starts Windows sign-in once, without a click. It never loops: it doesn't start again after a failed or refused attempt (the page shows the error and the button), nor in a tab where the user signed out, until they click the button.
+- **Login CSRF:** the sign-in is a top-level `GET` the browser makes with its own Windows credentials, so another site can at most sign a browser in as its own Windows user, never as someone else; the page to return to is only ever one of TellTail's own, and the sign-in cookie keeps `SameSite=Strict`.
+- **Rate limit:** Windows sign-in has its own rate limit per client IP, apart from password sign-in's: three times `Auth:LoginAttemptsPerMinute` (30 a minute by default; a sign-in takes one or two requests). Over it, the browser lands on the login page, which says to try again in a minute.
+- **Reverse proxies and load balancers:** a proxy in front must pass the `Authorization` and `WWW-Authenticate` headers through. Kerberos takes one request. NTLM takes two on the same connection, so through a proxy each client connection needs its own connection to TellTail for the whole handshake (connection affinity), which a proxy that pools its upstream connections doesn't give: use Kerberos, or a proxy that passes connections through. TellTail keeps no authentication on a connection after the handshake, so a pooled connection never carries one user's sign-in to another's request. In scaled mode, the sticky cookie also keeps the browser on one node.
+- **HTTP/2 and HTTP/3:** Negotiate authenticates a connection, and those share one between requests, so it works over HTTP/1.1 only. Over HTTP/2 or HTTP/3, the login path resets the request with the code that asks the browser to retry it over HTTP/1.1 (`HTTP_1_1_REQUIRED`, `H3_VERSION_FALLBACK`), which browsers do by themselves; the rest of TellTail stays on HTTP/2. A proxy that speaks HTTP/2 to TellTail must use HTTP/1.1 for `/api/auth/windows/login`.
+- Windows sign-in is refused until setup has created the first Admin. Sign-ins and refusals (with the reason), provisioning, linking and role changes are recorded in the audit log.
 
 ## Redaction and parsing pipelines
 

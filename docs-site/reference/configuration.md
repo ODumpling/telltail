@@ -179,6 +179,17 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | `Auth:Saml:CertificateFile` | — | PFX file (relative to the content root) with TellTail's own certificate and RSA private key: decrypts encrypted assertions and, with `SignAuthnRequests`, signs sign-in requests. Published in TellTail's metadata |
 | `Auth:Saml:CertificatePassword` | — | Password of that PFX file |
 | `Auth:Saml:SignAuthnRequests` | `false` | Sign sign-in requests with `CertificateFile` |
+| `Auth:Windows:Enabled` | `false` | Turn on [Windows integrated sign-in](/operations/security#windows-integrated-sign-in) (Negotiate: Kerberos, NTLM only with `AllowNtlm`) |
+| `Auth:Windows:DisplayName` | `Windows` | Sign-in button text: "Sign in with …" |
+| `Auth:Windows:AutoSignIn` | `false` | The login page starts Windows sign-in on its own, once: not after a failed attempt or after signing out in that tab |
+| `Auth:Windows:AllowNtlm` | `false` | Also accept sign-ins the browser made with NTLM instead of Kerberos (weaker: no mutual authentication, open to relaying) |
+| `Auth:Windows:UserNameFormat` | `Account` | New users' names, and the name `LinkLocalUsers` compares: `Account` (`alice`) or `Qualified` (`alice@CORP` for `CORP\alice`; a Kerberos principal `alice@CORP.EXAMPLE.COM` as is) |
+| `Auth:Windows:AutoProvision` | `false` | Create unknown users on their first sign-in |
+| `Auth:Windows:LinkLocalUsers` | `false` | Link a local user whose user name equals the Windows account's (`UserNameFormat`) exactly (ignoring ASCII case) to that account the first time it signs in (their TellTail password is removed). Never links an Admin or a user with another sign-in |
+| `Auth:Windows:DefaultRole` | `Viewer` | Role for new users and for mapped users whose groups match nothing; `none` refuses them (needs `Roles`) |
+| `Auth:Windows:Roles:<Role>` | — | List of groups granting `Admin`, `Editor` or `Viewer`: SIDs (`S-1-5-21-…`) or `DOMAIN\Group` names from the Windows token (a server on Windows), or with `LdapGroups` directory group DNs or names (`Auth:Windows:Roles:Admin:0=S-1-5-21-…-1107`). When set, Windows sign-in owns the roles of its users |
+| `Auth:Windows:LdapGroups` | `false` | Look the user up in the `Auth:Ldap` directory (as its service account, no password) and map roles from their groups there; needed on Linux, where a Kerberos ticket carries no groups |
+| `Auth:Windows:LdapUserFilter` | `(&(objectCategory=person)(objectClass=user)(sAMAccountName={0}))` | Finds the user's directory entry for `LdapGroups`: `{0}` is the account name (`alice`), `{1}` the name as signed in (`CORP\alice` or `alice@CORP.EXAMPLE.COM`), both escaped |
 | `DataProtection:CertificatePath` | — | PFX file (relative to the content root) whose certificate encrypts new sign-in cookie keys; it must hold the private key |
 | `DataProtection:CertificatePassword` | — | Password of that PFX file |
 
