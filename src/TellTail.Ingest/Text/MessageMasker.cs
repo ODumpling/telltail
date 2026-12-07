@@ -16,9 +16,12 @@ namespace TellTail.Ingest.Text;
 /// <c>Mon, 07 Dec 2026 10:00:00 GMT</c>) <c>&lt;ts&gt;</c>, MAC addresses <c>&lt;mac&gt;</c>, IPv4 and IPv6 addresses
 /// <c>&lt;ip&gt;</c>, Unix paths of two or more segments and Windows paths <c>&lt;path&gt;</c>, quoted text
 /// (<c>'…'</c>, <c>"…"</c>, <c>`…`</c>, curly quotes; up to 500 characters on one line, opening at the start of a word)
-/// <c>&lt;str&gt;</c>, except a key (<c>{"level":</c>) and the value of a key (<c>"level":"info"</c>,
-/// <c>msg="request done"</c>), whose text is masked like any other and keeps its quotes, hex (<c>0x1f</c>, or 7 or more
-/// hex digits with a digit and a letter) <c>&lt;hex&gt;</c>, random-looking ids (12 or more letters and digits
+/// <c>&lt;str&gt;</c>, except a key (<c>{"level":</c>), and the value of a key that says something (under <c>msg</c>,
+/// <c>message</c>, <c>error</c>, <c>err</c>, <c>level</c>, <c>lvl</c>, <c>severity</c> or <c>event</c>, with whitespace
+/// in it, or only placeholders once masked: <c>"level":"info"</c>, <c>msg="request done"</c>, <c>"host":"10.0.0.1"</c>),
+/// whose text is masked like any other and keeps its quotes (another key's one-word value, <c>"user":"alice"</c>, is
+/// <c>&lt;str&gt;</c>), hex (<c>0x1f</c>, or 7 or more hex digits with a letter and two digits or digits and letters
+/// interleaved) <c>&lt;hex&gt;</c>, random-looking ids (12 or more letters and digits
 /// alternating at least three times, or 20 or more with a digit) <c>&lt;id&gt;</c>, Kubernetes pod name suffixes
 /// (<c>payments-7d9f8c6b5-x2k4p</c> to <c>payments-&lt;pod&gt;</c>), the value of a <c>key=value</c> pair that isn't a
 /// plain word <c>&lt;*&gt;</c> (or the placeholder of what it is), and numbers (<c>42</c>, <c>1.5</c>, <c>1,024</c>,
@@ -65,6 +68,9 @@ public static class MessageMasker
     private const string Months = "JanFebMarAprMayJunJulAugSepOctNovDec";
     private const string Weekdays = "MonTueWedThuFriSatSun";
 
+    // Keys whose quoted value says something even when it is one word ("level":"info", msg="started"), so it is kept.
+    private static readonly string[] MessageKeys = ["msg", "message", "error", "err", "level", "lvl", "severity", "event"];
+
     /// <summary>
     /// <paramref name="message"/> with what varies masked (see <see cref="MessageMasker"/>): at most
     /// <see cref="MaxLength"/> characters, plus <see cref="Cut"/> when cut.
@@ -105,6 +111,9 @@ public static class MessageMasker
         // stop where the value does (k=a://k=a://...) would otherwise read the rest of the text again for each pair.
         private Scanned _urlEnd = Scanned.None;
         private Scanned _windowsPathEnd = Scanned.None;
+
+        // The ':' after the last quoted key (IsKey): quoted text after it is that key's value.
+        private int _keyColon = -1;
 
         // Whole-input checks that let most messages skip the rarer matchers.
         private readonly bool _hasAt = text.Contains('@');
@@ -180,9 +189,14 @@ public static class MessageMasker
 
             if (IsQuote(c) && OpensQuote(previous, i) && Quoted(i, end) is { Length: > 0 } quoted)
             {
-                // A key (JSON or a dictionary) or the value after one names or says something: its text is masked like
-                // any other, rather than the whole of it varying.
-                return IsKey(i, quoted.Length, end) || IsKeyedValue(i) ? Contents(i, quoted.Length) : quoted;
+                // A key (JSON or a dictionary) names something: its text is masked like any other, rather than the whole
+                // of it varying. So is the value after one when it says something (Keyed).
+                if (IsKey(i, quoted.Length, end))
+                {
+                    return Contents(i, quoted.Length);
+                }
+
+                return KeyedValueKey(i) is >= 0 and var keyEnd ? Keyed(i, quoted.Length, keyEnd, quotedKey: true) : quoted;
             }
 
             if (c == '=' && i > 0 && Value(i, end) is { Length: > 0 } pair)
@@ -321,7 +335,9 @@ public static class MessageMasker
 
             if (IsQuote(first))
             {
-                return Quoted(i + 1, end) is { Length: > 0 } quoted ? new Match(quoted.Length + 1, "=" + Contents(i + 1, quoted.Length).Output) : default;
+                return Quoted(i + 1, end) is { Length: > 0 } quoted
+                    ? new Match(quoted.Length + 1, "=" + Keyed(i + 1, quoted.Length, i, quotedKey: false).Output)
+                    : default;
             }
 
             // A whole token (a URL with its own query string, a number list), up to where a value ends.
@@ -429,12 +445,22 @@ public static class MessageMasker
         }
 
         // Quoted text at i of the given length that is a key: after { or , (a JSON object's or a dictionary's) and
-        // followed by ':'.
-        private bool IsKey(int i, int length, int end) =>
-            i + length < end && _text[i + length] == ':' && Before(i) is '{' or ',';
+        // followed by ':'. Remembers the ':' (KeyedValueKey).
+        private bool IsKey(int i, int length, int end)
+        {
+            if (i + length < end && _text[i + length] == ':' && Before(i) is '{' or ',')
+            {
+                _keyColon = i + length;
+                return true;
+            }
 
-        // Quoted text at i that is a key's value: after ':' (and maybe spaces) that closes a quoted key ("key": "value").
-        private bool IsKeyedValue(int i)
+            return false;
+        }
+
+        // For quoted text at i that is a key's value (after the ':' and maybe spaces that follow a key IsKey took, so
+        // x "name":"ada" is two quoted texts like 'a': b): where the key's text ends (its closing quote); otherwise -1.
+        // Each run of whitespace is read once (only asked for quoted text that matched).
+        private int KeyedValueKey(int i)
         {
             var k = i - 1;
             while (k >= 0 && char.IsWhiteSpace(_text[k]))
@@ -442,7 +468,42 @@ public static class MessageMasker
                 k--;
             }
 
-            return k >= 1 && _text[k] == ':' && _text[k - 1] is '"' or '\'' or '”' or '’';
+            return k >= 1 && k == _keyColon ? k - 1 : -1;
+        }
+
+        // The quoted value at i of the given length of the key whose text ends at keyEnd (quoted: at its closing quote;
+        // otherwise at '='). One that says something keeps its quotes and has its text masked like any other: under a key
+        // that holds a message, an error or a level (MessageKeys), with whitespace in it, or when masked it is only
+        // placeholders ('10.0.0.1' is '<ip>'). Any other (a name, a user, an id: "user":"alice") varies whole: <str>.
+        private Match Keyed(int i, int length, int keyEnd, bool quotedKey)
+        {
+            var contents = Contents(i, length);
+            if (IsMessageKey(keyEnd, quotedKey) || HasWhitespace(_text[(i + 1)..(i + length - 1)]))
+            {
+                return contents;
+            }
+
+            return contents.Output.Length > 2 && contents.Output != "<str>" && IsMasked(contents.Output.AsSpan(1, contents.Output.Length - 2))
+                ? contents
+                : new Match(length, "<str>");
+        }
+
+        // Whether the key whose text ends at keyEnd is one of MessageKeys (any case): the whole key, after its opening quote
+        // (quoted) or after the start or a character that can't be in a key (key=value). Reads at most a key's length back.
+        private readonly bool IsMessageKey(int keyEnd, bool quoted)
+        {
+            foreach (var key in MessageKeys)
+            {
+                var from = keyEnd - key.Length;
+                if (from >= 0
+                    && _text[from..keyEnd].Equals(key, StringComparison.OrdinalIgnoreCase)
+                    && (quoted ? from > 0 && IsQuote(_text[from - 1]) : from == 0 || !IsTokenCharacter(_text[from - 1])))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         // The last character before i that isn't whitespace, or ' ' at the start. Only asked for quoted text that matched,
@@ -1086,7 +1147,8 @@ public static class MessageMasker
             return !(after < end && char.IsDigit(_text[after]));
         }
 
-        // 0x1f, or 7+ hex digits with both a digit and a letter (a short commit id); a whole word.
+        // 0x1f, or 7+ hex digits with a letter and either two digits or a digit between letters or a letter between
+        // digits (a short commit id, not a word with one digit after it: facade1 is facade<n>, like accepted1); a whole word.
         private int Hex(int i, int end)
         {
             var j = i;
@@ -1101,15 +1163,17 @@ public static class MessageMasker
                 return j < end && char.IsLetterOrDigit(_text[j]) ? 0 : j - i;
             }
 
-            bool digit = false, letter = false;
+            int digits = 0, changes = 0;
             while (j < end && char.IsAsciiHexDigit(_text[j]))
             {
-                digit |= char.IsAsciiDigit(_text[j]);
-                letter |= char.IsAsciiLetter(_text[j]);
+                var isDigit = char.IsAsciiDigit(_text[j]);
+                digits += isDigit ? 1 : 0;
+                changes += j > i && isDigit != char.IsAsciiDigit(_text[j - 1]) ? 1 : 0;
                 j++;
             }
 
-            return j - i >= 7 && digit && letter && !(j < end && char.IsLetterOrDigit(_text[j])) ? j - i : 0;
+            var mixed = digits < j - i && (digits >= 2 || changes >= 2);
+            return j - i >= 7 && mixed && !(j < end && char.IsLetterOrDigit(_text[j])) ? j - i : 0;
         }
 
         // A random-looking run of letters and digits: 12+ alternating at least three times, or 20+ with a digit.
@@ -1268,24 +1332,54 @@ public static class MessageMasker
         var inside = false;
         foreach (var chunk in text.GetChunks())
         {
-            foreach (var c in chunk.Span)
+            if (!IsMasked(chunk.Span, ref inside))
             {
-                if (c == '<')
-                {
-                    inside = true;
-                }
-                else if (c == '>')
-                {
-                    inside = false;
-                }
-                else if (!inside && char.IsLetterOrDigit(c))
-                {
-                    return false;
-                }
+                return false;
             }
         }
 
         return true;
+    }
+
+    private static bool IsMasked(ReadOnlySpan<char> text)
+    {
+        var inside = false;
+        return IsMasked(text, ref inside);
+    }
+
+    // inside: whether the text before was inside <...>.
+    private static bool IsMasked(ReadOnlySpan<char> text, ref bool inside)
+    {
+        foreach (var c in text)
+        {
+            if (c == '<')
+            {
+                inside = true;
+            }
+            else if (c == '>')
+            {
+                inside = false;
+            }
+            else if (!inside && char.IsLetterOrDigit(c))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool HasWhitespace(ReadOnlySpan<char> text)
+    {
+        foreach (var c in text)
+        {
+            if (char.IsWhiteSpace(c))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // A value that names something rather than varies (status=ok, method=GET): letters with - _ . inside, kept as it is.

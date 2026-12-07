@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using TellTail.Core.Events;
 using TellTail.Ingest.Text;
 
@@ -69,7 +70,9 @@ public sealed class MessageMaskerTests
     [InlineData("Deployed to k8s.io with i18n and log4j", "Deployed to k8s.io with i18n and log4j")]
     [InlineData("Nodes a1b2c3 and nvme0n1 and user42", "Nodes a<n>b<n>c<n> and nvme<n>n<n> and user<n>")]
     [InlineData("Commit 4f3a9b2 merged", "Commit <hex> merged")]
-    [InlineData("Words facade1 and decaf stay", "Words <hex> and decaf stay")]
+    [InlineData("Words facade1 and decaf stay", "Words facade<n> and decaf stay")]
+    [InlineData("Words decade1 and accepted1", "Words decade<n> and accepted<n>")]
+    [InlineData("Commits abc1234 and 1234abc and f00dfa1", "Commits <hex> and <hex> and <hex>")]
     [InlineData("Token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl expired", "Token <jwt> expired")]
     [InlineData("Pod payments-7d9f8c6b5-x2k4p restarted", "Pod payments-<pod> restarted")]
     [InlineData("Pod web-0 restarted", "Pod web-<n> restarted")]
@@ -78,8 +81,8 @@ public sealed class MessageMaskerTests
     [InlineData("Unknown command \"deploy --force\"", "Unknown command <str>")]
     [InlineData("Can't open 'report final.pdf': not found", "Can't open <str>: not found")]
     [InlineData("It's the user's call, isn't it", "It's the user's call, isn't it")]
-    [InlineData("Payload {\"id\":42,\"name\":\"Ada\"}", "Payload {\"id\":<n>,\"name\":\"Ada\"}")]
-    [InlineData("{\"level\": \"info\", \"user\": \"u-42\", \"tags\": [\"a b\"]}", "{\"level\": \"info\", \"user\": \"u-<n>\", \"tags\": [<str>]}")]
+    [InlineData("Payload {\"id\":42,\"name\":\"Ada\"}", "Payload {\"id\":<n>,\"name\":<str>}")]
+    [InlineData("{\"level\": \"info\", \"user\": \"u-42\", \"tags\": [\"a b\"]}", "{\"level\": \"info\", \"user\": <str>, \"tags\": [<str>]}")]
     [InlineData("{'retries': 3, 'host': '10.0.0.1'}", "{'retries': <n>, 'host': '<ip>'}")]
     [InlineData("Said “hello there” and ‘bye’", "Said <str> and <str>")]
     [InlineData("Escaped \"a \\\"b\\\" c\" ok", "Escaped <str> ok")]
@@ -89,6 +92,8 @@ public sealed class MessageMaskerTests
     [InlineData("status=500 took=12ms id=abc123 host=10.0.0.1:443", "status=<n> took=<*> id=<*> host=<ip>:<n>")]
     [InlineData("msg=\"request done\" path=/api/v1/x", "msg=\"request done\" path=<path>")]
     [InlineData("msg=\"user 42 signed in from 10.0.0.1\"", "msg=\"user <n> signed in from <ip>\"")]
+    [InlineData("user=\"alice\" action=login lvl='warn'", "user=<str> action=login lvl='warn'")]
+    [InlineData("x \"name\":\"alice\" and \"msg\":\"hi there\"", "x <str>:<str> and <str>:<str>")]
     [InlineData("a=b=c x==y z!=1", "a=b=c x==y z!=<n>")]
     [InlineData("url=https://example.com/a?b=1 ok", "url=https://example.com/<path> ok")]
     [InlineData("when=2026-12-07T10:00:00Z", "when=<ts>")]
@@ -127,18 +132,29 @@ public sealed class MessageMaskerTests
     [Fact]
     public void Structured_messages_keep_their_keys_and_what_their_values_say()
     {
-        // JSON and logfmt: the keys stay, and a quoted value is masked like any text rather than replaced whole, so
-        // messages that say different things don't share a pattern...
+        // JSON and logfmt: the keys stay, and a quoted value that says something (a message, an error, a level, or text
+        // with spaces) is masked like any text rather than replaced whole, so messages that say different things don't
+        // share a pattern...
         Assert.NotEqual(
             MessageMasker.Mask("{\"level\":\"info\",\"msg\":\"request done\"}"),
             MessageMasker.Mask("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"));
         Assert.NotEqual(MessageMasker.Mask("{\"msg\":\"request done\"}"), MessageMasker.Mask("{\"msg\":\"cache miss\"}"));
+        Assert.NotEqual(MessageMasker.Mask("{\"level\":\"info\"}"), MessageMasker.Mask("{\"level\":\"warn\"}"));
         Assert.NotEqual(MessageMasker.Mask("msg=\"starting server\""), MessageMasker.Mask("msg=\"request failed\""));
-        Assert.Equal("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:<n>\"}", MessageMasker.Mask("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"));
+        Assert.NotEqual(MessageMasker.Mask("MSG=\"started\""), MessageMasker.Mask("MSG=\"stopped\""));
+        Assert.NotEqual(MessageMasker.Mask("{\"error\": \"timeout\"}"), MessageMasker.Mask("{\"error\": \"refused\"}"));
+        Assert.Equal("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":<str>}", MessageMasker.Mask("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"));
+        Assert.Equal("{\"host\":\"<ip>:<n>\",\"user\":<str>}", MessageMasker.Mask("{\"host\":\"10.0.0.1:443\",\"user\":\"ada\"}"));
 
-        // ... while the numbers, ids and addresses in them still vary.
+        // ... while a one-word value under any other key (a user, a name, an id) varies whole, as do the numbers, ids and
+        // addresses in them.
         string[][] same =
         [
+            ["{\"user\":\"alice\"}", "{\"user\":\"bob\"}"],
+            ["{\"msg\":\"signed in\",\"user\":\"alice\"}", "{\"msg\":\"signed in\",\"user\":\"bob\"}"],
+            ["user=\"alice\" action=login", "user=\"bob\" action=login"],
+            ["{'user': 'alice', 'role': 'admin'}", "{'user': 'bob', 'role': 'viewer'}"],
+            ["x \"name\":\"alice\"", "x \"name\":\"bob\""],
             ["{\"msg\":\"user 42 signed in\",\"id\":\"3f2504e0-4f89-11d3-9a0c-0305e82c3301\"}", "{\"msg\":\"user 7 signed in\",\"id\":\"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\"}"],
             ["msg=\"took 12ms\" peer=\"10.0.0.1:443\"", "msg=\"took 340ms\" peer=\"10.0.0.2:8443\""],
             ["10.0.0.1 - - [07/Dec/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200", "10.0.0.9 - - [21/Jan/2027:23:59:59 -0500] \"GET /x HTTP/1.1\" 404"],
@@ -250,24 +266,27 @@ public sealed class MessageMaskerTests
     [MemberData(nameof(Hostile))]
     public void Hostile_input_takes_linear_time(string name, string message)
     {
-        // Every input is cut to MaxInputLength. A plain message as long is the yardstick: a hostile one may take a few
-        // times as long (more matchers try at each position), never the hundred times a superlinear matcher takes. The
-        // floor keeps a fast machine's noise from failing it.
+        // Every input is cut to MaxInputLength. A plain message as long is the yardstick. A hostile one costs a constant
+        // factor more per character (more matchers try at each position: up to about ten times, as a=a=a=... does), while
+        // a superlinear matcher reads the rest of the text again at each position: hundreds of times (k=a://k=a://... took
+        // 2.7 ms when it did). Timed warm, alternating the two, the best of several rounds (Compare), so a busy machine or
+        // the JIT slows both; the floor keeps a fast machine's noise from failing it.
         var plain = string.Concat(Enumerable.Repeat("User 42 signed in from 10.0.0.7 at 2026-12-07T10:00:00Z ", 80))[..MessageMasker.MaxInputLength];
-        var yardstick = Math.Max(PerMask(plain), 0.05);
-        var took = PerMask(message);
-        Assert.True(took <= 5 * yardstick, $"{name}: {took:0.000} ms a mask, a plain message {yardstick:0.000} ms");
+        var (took, yardstick) = Compare(message, plain);
+        Assert.True(took <= 25 * Math.Max(yardstick, 0.02), $"{name}: {took:0.0000} ms a mask, a plain message {yardstick:0.0000} ms");
     }
 
     [Fact]
     public void Every_position_is_read_a_bounded_number_of_times()
     {
-        // Doubling the input (below the cap) about doubles the time, for the worst inputs above.
-        foreach (var unit in new[] { " “", " ‘a", "a.", "='a", "1.", "/a", " eyJ", "a=" })
+        // Four times the input (below the cap) takes at most about four times as long, for the worst inputs above (a
+        // superlinear matcher: sixteen).
+        foreach (var unit in new[] { " “", " ‘a", "a.", "='a", "1.", "/a", " eyJ", "a=", "a:", "k=a://" })
         {
             var small = string.Concat(Enumerable.Repeat(unit, MessageMasker.MaxInputLength / unit.Length / 4));
             var large = string.Concat(Enumerable.Repeat(unit, MessageMasker.MaxInputLength / unit.Length));
-            var ratio = Time(large) / Time(small);
+            var (took, yardstick) = Compare(large, small);
+            var ratio = took / Math.Max(yardstick, 0.002);
             Assert.True(ratio < 12, $"'{unit}': 4x the input took {ratio:0.0}x as long");
         }
     }
@@ -320,10 +339,33 @@ public sealed class MessageMaskerTests
     [InlineData("Saw {{literal}} then {X}")]
     public void A_template_whose_properties_are_missing_keeps_its_pattern(string template)
     {
-        // Rendered without its properties, the message is the template: still the template's pattern, not a masked one.
-        var missing = EventPatterns.Of(template, template);
+        // Sent as a template and rendered without its properties, the message is the template: still the template's
+        // pattern, not a masked one.
+        var missing = EventPatterns.Of(template, template, explicitTemplate: true);
         Assert.True(missing.Templated);
         Assert.Equal(EventPatterns.Of(template, "rendered with them").Key, missing.Key);
+
+        // A stored event doesn't say whether its template was sent as one: its key does.
+        Assert.Equal(missing, EventPatterns.Of(template, template, missing.Key));
+        Assert.Equal(EventPatterns.Of(template, template), EventPatterns.Of(template, template, EventPatterns.Of(template, template).Key));
+
+        // Plain text that reads the same is plain text, masked.
+        Assert.False(EventPatterns.Of(template, template).Templated);
+    }
+
+    [Fact]
+    public void A_missing_property_template_sent_alone_keeps_its_pattern_at_ingest()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var alone = JsonDocument.Parse("""{"@t":"2026-12-07T10:00:00Z","@mt":"User {UserId} signed in"}""");
+        using var rendered = JsonDocument.Parse("""{"@t":"2026-12-07T10:00:00Z","@mt":"User {UserId} signed in","UserId":42}""");
+        using var twice = JsonDocument.Parse("""{"@t":"2026-12-07T10:00:00Z","@mt":"got status {Code}","@m":"got status {Code}"}""");
+
+        var assigned = EventPatterns.Assign(
+            [EventNormalizer.NormalizeClef(alone.RootElement, now), EventNormalizer.NormalizeClef(rendered.RootElement, now),
+                EventNormalizer.NormalizeClef(twice.RootElement, now)]);
+        Assert.Equal(assigned[1].Pattern, assigned[0].Pattern);
+        Assert.Equal(EventPatterns.Of("got status {Code}", "got status {Code}").Key, assigned[2].Pattern);
     }
 
     [Theory]
@@ -332,10 +374,29 @@ public sealed class MessageMaskerTests
     [InlineData("{\"level\":\"info\",\"msg\":\"request done\"}")]
     [InlineData("Route /users/{user.id} hit")]
     [InlineData("Unclosed {X")]
+    [InlineData("got status {200} after 3 retries")]
+    [InlineData("handled request {Method:GET Path:/users/42} in 15 ms")]
     public void Plain_text_with_braces_but_no_property_is_masked(string message)
     {
         Assert.False(MessageTemplates.HasProperty(message));
         Assert.False(EventPatterns.Of(message, message).Templated);
+        Assert.False(EventPatterns.Of(message, message, explicitTemplate: true).Templated);
+    }
+
+    [Fact]
+    public void Plain_text_with_braces_groups_by_what_varies()
+    {
+        Assert.Equal(
+            EventPatterns.Of("handled request {Method:GET Path:/users/42} in 15 ms", "handled request {Method:GET Path:/users/42} in 15 ms"),
+            EventPatterns.Of("handled request {Method:GET Path:/users/43} in 17 ms", "handled request {Method:GET Path:/users/43} in 17 ms"));
+        Assert.Equal(
+            EventPatterns.Of("got status {200} after 3 retries", "got status {200} after 3 retries"),
+            EventPatterns.Of("got status {503} after 5 retries", "got status {503} after 5 retries"));
+
+        // Plain text with a {Name} in it is plain text too: its numbers vary.
+        Assert.Equal(
+            EventPatterns.Of("user {name} missing for 3 s", "user {name} missing for 3 s"),
+            EventPatterns.Of("user {name} missing for 9 s", "user {name} missing for 9 s"));
     }
 
     [Fact]
@@ -367,34 +428,34 @@ public sealed class MessageMaskerTests
         Assert.Equal(EventPatterns.Of("Hi {Name}", "Hi Grace").Key, assigned[1].Pattern);
     }
 
-    // Milliseconds a mask of message takes: the best of a few rounds, so a pause in one doesn't count.
-    private static double PerMask(string message)
+    // Milliseconds a mask of message and of yardstick takes: warmed up first (so both run the JIT's optimised code), then
+    // the best of rounds that time the two in turn, so a pause or a busy machine in one round doesn't count against one.
+    private static (double Message, double Yardstick) Compare(string message, string yardstick)
     {
-        MessageMasker.Mask(message);
-        var best = double.MaxValue;
-        for (var round = 0; round < 5; round++)
+        for (var i = 0; i < 100; i++)
+        {
+            MessageMasker.Mask(message);
+            MessageMasker.Mask(yardstick);
+        }
+
+        double best = double.MaxValue, bestYardstick = double.MaxValue;
+        for (var round = 0; round < 10; round++)
+        {
+            bestYardstick = Math.Min(bestYardstick, Time(yardstick));
+            best = Math.Min(best, Time(message));
+        }
+
+        return (best, bestYardstick);
+
+        static double Time(string text)
         {
             var watch = Stopwatch.StartNew();
             for (var i = 0; i < 20; i++)
             {
-                MessageMasker.Mask(message);
+                MessageMasker.Mask(text);
             }
 
-            best = Math.Min(best, watch.Elapsed.TotalMilliseconds / 20);
+            return watch.Elapsed.TotalMilliseconds / 20;
         }
-
-        return best;
-    }
-
-    private static double Time(string message)
-    {
-        MessageMasker.Mask(message);
-        var watch = Stopwatch.StartNew();
-        for (var i = 0; i < 200; i++)
-        {
-            MessageMasker.Mask(message);
-        }
-
-        return Math.Max(watch.Elapsed.TotalMilliseconds, 0.05);
     }
 }

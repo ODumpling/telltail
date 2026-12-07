@@ -106,8 +106,10 @@ public static class MessageTemplates
 
     /// <summary>
     /// Whether <paramref name="template"/> has a property token (<c>{Name}</c> as <see cref="Render"/> reads one) whose
-    /// name is letters, digits and <c>_</c>, so it renders differently with the property than without; JSON such as
-    /// <c>{"id":42}</c>, which Render would also leave as it is, isn't one. One pass, however the braces nest.
+    /// name is letters, digits and <c>_</c>, not starting with a digit, and whose format (if any) has no whitespace, so it
+    /// renders differently with the property than without. Braces that Render would also leave as they are but that
+    /// aren't a property read like one aren't: JSON such as <c>{"id":42}</c>, <c>{200}</c>, and printed structs such as
+    /// <c>{Method:GET Path:/users/42}</c>. One pass, however the braces nest.
     /// </summary>
     public static bool HasProperty(string template)
     {
@@ -119,8 +121,10 @@ public static class MessageTemplates
             if (c == '}' && open >= 0)
             {
                 // Render takes the first } after a { as its token's end (the token has no { in it: open is the last one).
-                if (TryParseToken(template.AsSpan(open + 1, i - open - 1), out var name, out _, out _)
-                    && name.All(n => char.IsLetterOrDigit(n) || n == '_'))
+                if (TryParseToken(template.AsSpan(open + 1, i - open - 1), out var name, out _, out var format)
+                    && (char.IsLetter(name[0]) || name[0] == '_')
+                    && name.All(n => char.IsLetterOrDigit(n) || n == '_')
+                    && (format is null || !format.Any(char.IsWhiteSpace)))
                 {
                     return true;
                 }

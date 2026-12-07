@@ -167,6 +167,34 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task Pattern_trends_without_to_stop_at_now_whatever_the_events_dates()
+    {
+        // An event dated a year ahead (ingest takes it) in a range without a to: the buckets stop at now, and the event
+        // counts in the last of them.
+        var data = Backend.New();
+        var now = DateTimeOffset.UtcNow;
+        string Event(DateTimeOffset at, int ms) =>
+            $$"""{ "timestamp": "{{at.ToString("O", CultureInfo.InvariantCulture)}}", "message": "Connection from 10.0.0.1 closed after {{ms}} ms" }""";
+        await Backend.SeedAsync(data, $"[{Event(now.AddMinutes(-10), 5)}, {Event(now.AddMinutes(-5), 6)}, {Event(now.AddYears(1), 7)}]");
+
+        foreach (var query in new[] { $"from={Uri.EscapeDataString(now.AddMinutes(-15).ToString("O", CultureInfo.InvariantCulture))}", "" })
+        {
+            using var response = await data.Client.GetAsync("/api/events/patterns?" + query, Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+
+            Assert.Equal(3, result.GetProperty("total").GetInt64());
+            var times = result.GetProperty("times").EnumerateArray().Select(t => t.GetDateTimeOffset()).ToList();
+            Assert.InRange(times.Count, 2, TellTail.Server.PatternEndpoints.MaxBuckets + 1);
+            Assert.True(times[^1] <= result.GetProperty("to").GetDateTimeOffset(), query);
+            var trend = result.GetProperty("patterns")[0].GetProperty("trend").EnumerateArray().Select(c => c.GetInt64()).ToList();
+            Assert.Equal(times.Count, trend.Count);
+            Assert.Equal(3, trend.Sum());
+            Assert.True(trend[^1] >= 1, query);
+        }
+    }
+
+    [Fact]
     public async Task Patterns_are_listed_without_trends_when_max_rows_cant_hold_them()
     {
         // Four patterns, and room for 8 rows: not two buckets each plus the edges.

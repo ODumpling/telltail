@@ -12,7 +12,8 @@ namespace TellTail.Ingest.Text;
 /// to <see cref="MessageMasker.MaxLength"/> characters, then <c>…</c>.
 /// </param>
 /// <param name="Templated">
-/// Whether the event has a message template: one other than its message, or with a property (<c>{Name}</c>) in it.
+/// Whether the event has a message template: one other than its message, or one sent apart from it with a property
+/// (<c>{Name}</c>) in it.
 /// </param>
 public sealed record EventPattern(string Key, string Text, bool Templated);
 
@@ -21,13 +22,15 @@ public sealed record EventPattern(string Key, string Text, bool Templated);
 /// (<see cref="LogEvent.Pattern"/>, <c>@Pattern</c>).
 /// </summary>
 /// <remarks>
-/// An event with a message template (one that differs from its message, as CLEF <c>@mt</c> gives, or one with a property
-/// token in it, whose properties may all be missing) takes the template's pattern: its events are the event type's
-/// (<c>@EventType</c>), unless the client set the type itself. So plain text with a <c>{Name}</c> in it is taken as its
-/// own template, unmasked. An event without one takes its message masked (<see cref="MessageMasker"/>), so <c>Disk 91% full on /dev/sda1</c> and
+/// An event with a message template (one that differs from its message, as CLEF <c>@mt</c> gives, or one the source sent
+/// apart from the message with a property token in it, <see cref="LogEvent.ExplicitTemplate"/>, whose properties may all
+/// be missing) takes the template's pattern: its events are the event type's (<c>@EventType</c>), unless the client set
+/// the type itself. Plain text with braces in it (<c>got status {200}</c>) is plain text. An event without a template
+/// takes its message masked (<see cref="MessageMasker"/>), so <c>Disk 91% full on /dev/sda1</c> and
 /// <c>Disk 97% full on /dev/sdb2</c> share <c>Disk &lt;n&gt;% full on &lt;path&gt;</c>. The key hashes the kind and
 /// the text (SHA-256, first 8 bytes), versioned so that a change to masking starts new patterns instead of reusing keys.
-/// Pure and deterministic, so the text is worked out again from any event of the pattern (<see cref="Of(string, string)"/>).
+/// Pure and deterministic, so the text is worked out again from any event of the pattern and its key
+/// (<see cref="Of(string, string, string)"/>).
 /// </remarks>
 public static class EventPatterns
 {
@@ -41,14 +44,18 @@ public static class EventPatterns
     public static bool IsKey(string? value) =>
         value is { Length: KeyLength } && value.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
 
-    /// <summary>The pattern of an event with <paramref name="messageTemplate"/> and <paramref name="message"/>.</summary>
-    public static EventPattern Of(string messageTemplate, string message)
+    /// <summary>
+    /// The pattern of an event with <paramref name="messageTemplate"/> and <paramref name="message"/>;
+    /// <paramref name="explicitTemplate"/> as <see cref="LogEvent.ExplicitTemplate"/>.
+    /// </summary>
+    public static EventPattern Of(string messageTemplate, string message, bool explicitTemplate = false)
     {
         ArgumentNullException.ThrowIfNull(messageTemplate);
         ArgumentNullException.ThrowIfNull(message);
-        // A template whose properties are all missing renders as itself: it is still a template (the same pattern as its
-        // events that have them).
-        if (!string.Equals(messageTemplate, message, StringComparison.Ordinal) || MessageTemplates.HasProperty(messageTemplate))
+        // A template whose properties are all missing renders as itself: when the source sent it as a template, it is
+        // still one (the same pattern as its events that have them).
+        if (!string.Equals(messageTemplate, message, StringComparison.Ordinal)
+            || (explicitTemplate && MessageTemplates.HasProperty(messageTemplate)))
         {
             return new EventPattern(Key('t', messageTemplate), Shorten(messageTemplate), Templated: true);
         }
@@ -61,7 +68,25 @@ public static class EventPatterns
     public static EventPattern Of(LogEvent e)
     {
         ArgumentNullException.ThrowIfNull(e);
-        return Of(e.MessageTemplate, e.Message);
+        return Of(e.MessageTemplate, e.Message, e.ExplicitTemplate);
+    }
+
+    /// <summary>
+    /// The pattern <paramref name="key"/> of a stored event with <paramref name="messageTemplate"/> and
+    /// <paramref name="message"/>: a stored event doesn't say whether its template was explicit
+    /// (<see cref="LogEvent.ExplicitTemplate"/>), so the reading whose key is <paramref name="key"/>; the plain reading
+    /// when neither is (the key is from another version, or a client's).
+    /// </summary>
+    public static EventPattern Of(string messageTemplate, string message, string? key)
+    {
+        var plain = Of(messageTemplate, message);
+        if (key is null || plain.Key == key || plain.Templated)
+        {
+            return plain;
+        }
+
+        var templated = Of(messageTemplate, message, explicitTemplate: true);
+        return templated.Key == key ? templated : plain;
     }
 
     /// <summary>

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace TellTail.Core.Events;
 
@@ -59,6 +60,15 @@ public sealed record LogEvent
     /// before patterns.
     /// </summary>
     public string? Pattern { get; init; }
+
+    /// <summary>
+    /// Whether the source gave <see cref="MessageTemplate"/> apart from the message (CLEF <c>@mt</c> without <c>@m</c>,
+    /// an OTLP template attribute, a pipeline setting <c>@MessageTemplate</c>): such a template is one even when it renders
+    /// as itself (its properties all missing), where plain text with braces in it isn't. Not stored or serialized: ingest
+    /// reads it to work out <see cref="Pattern"/>.
+    /// </summary>
+    [JsonIgnore]
+    public bool ExplicitTemplate { get; init; }
 
     private static readonly IReadOnlyDictionary<string, JsonElement> EmptyAttributes = new Dictionary<string, JsonElement>();
     private static readonly IReadOnlyDictionary<string, string> EmptyResource = new Dictionary<string, string>();

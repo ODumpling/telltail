@@ -29,6 +29,9 @@ public static class PatternEndpoints
     // Newest events read for the listed patterns' samples, per pattern listed (Samples).
     private const int SamplesPerPattern = 4;
 
+    // Searches run at once for the samples of patterns the newest events miss (Samples).
+    private const int SampleSearches = 4;
+
     // Trend bucket widths, narrowest first, as TQL time() widths.
     private static readonly (TimeSpan Width, string Tql)[] Steps =
     [
@@ -74,13 +77,13 @@ public static class PatternEndpoints
 
         var now = time.GetUtcNow();
         var take = limits.Value.CapRows(Math.Min(limit ?? DefaultLimit, MaxLimit));
-        Task<AggregateResult> RunAsync(string tql, Predicate? also, int rows) =>
+        Task<AggregateResult> RunAsync(string tql, Predicate? also, int rows, DateTimeOffset? until = null) =>
             query.AggregateAsync(
                 new EventAggregation
                 {
                     Query = TqlParser.ParseAggregate(tql) with { Where = And(where, also) },
                     From = from,
-                    To = to,
+                    To = until ?? to,
                     Now = now,
                     Limit = limits.Value.CapRows(rows),
                 },
@@ -90,17 +93,21 @@ public static class PatternEndpoints
         var groups = await RunAsync($"select count(*) group by {GroupKeys} order by count(*) desc", null, take + 1);
         var truncated = groups.Truncated || groups.Rows.Count > take;
         var listed = groups.Rows.Take(take).Select(r => new Group((string?)r[0], (string?)r[0] is null ? EventType(r[1]) : null, Long(r[2]))).ToList();
-        var samples = await SamplesAsync(query, listed, where, from, to, now, limits.Value, RunAsync, cancellationToken);
+        var samples = await SamplesAsync(query, listed, where, from, to, now, limits.Value, cancellationToken);
         var rows = listed.Select(g => Row(g, samples.GetValueOrDefault(g.Id, ("", "")))).ToList();
 
         long total;
         int distinct;
         if (truncated)
         {
+            // count(distinct) skips nulls: events with neither a pattern nor an event type are one more group.
             var counts = (await RunAsync(
-                $"select count(*), count(distinct @Pattern), count(distinct if @Pattern = null then @EventType else null)", null, 1)).Rows[0];
+                "select count(*), count(distinct @Pattern), count(distinct if @Pattern = null then @EventType else null), "
+                    + "count(if @Pattern = null and @EventType = null then 1 else null)",
+                null,
+                1)).Rows[0];
             total = Long(counts[0]);
-            distinct = (int)(Long(counts[1]) + Long(counts[2]));
+            distinct = (int)(Long(counts[1]) + Long(counts[2]) + (Long(counts[3]) > 0 ? 1 : 0));
         }
         else
         {
@@ -128,19 +135,33 @@ public static class PatternEndpoints
         {
             trendsOmitted = true;
             var (width, tql) = Steps.FirstOrDefault(s => Count(s.Width, first, end) <= buckets, Steps[^1]);
-            var trend = buckets < 2 ? null : await RunAsync($"select count(*) group by time({tql}), {GroupKeys}", Listed(listed), rows.Count * (buckets + 2));
+
+            // Up to end even without a to, so events dated in the future (ingest takes them) can't add buckets or rows.
+            var trend = buckets < 2
+                ? null
+                : await RunAsync($"select count(*) group by time({tql}), {GroupKeys}", Listed(listed), rows.Count * (buckets + 2), end);
             if (trend is { Truncated: false })
             {
                 trendsOmitted = false;
                 bucket = tql;
-                times = Times(width, first, end, trend.Rows.Select(r => (DateTimeOffset)r[0]!));
-                var index = times.Select((t, i) => (t, i)).ToDictionary(x => x.t, x => x.i);
+                times = Times(width, first, end);
                 var series = rows.ToDictionary(r => (r.Key, r.EventType), _ => new long[times.Count]);
                 foreach (var row in trend.Rows)
                 {
-                    if (series.TryGetValue(((string?)row[1], EventType(row[2])), out var counts))
+                    if (row[0] is DateTimeOffset at && series.TryGetValue(((string?)row[1], EventType(row[2])), out var counts))
                     {
-                        counts[index[(DateTimeOffset)row[0]!]] += Long(row[3]);
+                        counts[Bucket(width, times[0], times.Count, at)] += Long(row[3]);
+                    }
+                }
+
+                // Without a to, the counts take in events after end (dated in the future): they count in the last bucket,
+                // so a trend sums to its count.
+                if (to is null)
+                {
+                    foreach (var r in rows)
+                    {
+                        var counts = series[(r.Key, r.EventType)];
+                        counts[^1] += Math.Max(0, r.Count - counts.Sum());
                     }
                 }
 
@@ -158,10 +179,11 @@ public static class PatternEndpoints
     }
 
     // The latest event's template and message of each group: from the newest events of the listed groups, a few per group,
-    // so most groups never read a message; the groups not among them (no recent events) from last() over their own events.
+    // so most groups never read a message; each group not among them (one group's events crowd it out) from its own newest
+    // event, a few searches at a time.
     private static async Task<Dictionary<(string? Key, uint? EventType), (string Template, string Message)>> SamplesAsync(
         IEventQuery query, List<Group> listed, Predicate? where, DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset now,
-        QueryLimitOptions limits, Func<string, Predicate?, int, Task<AggregateResult>> runAsync, CancellationToken cancellationToken)
+        QueryLimitOptions limits, CancellationToken cancellationToken)
     {
         var samples = new Dictionary<(string? Key, uint? EventType), (string Template, string Message)>();
         if (listed.Count == 0)
@@ -190,14 +212,22 @@ public static class PatternEndpoints
         }
 
         var missing = listed.Where(g => !samples.ContainsKey(g.Id)).ToList();
-        if (missing.Count > 0)
-        {
-            var rest = await runAsync($"select last(@MessageTemplate), last(@Message) group by {GroupKeys}", Listed(missing), missing.Count + 1);
-            foreach (var row in rest.Rows)
+        var found = new System.Collections.Concurrent.ConcurrentDictionary<(string? Key, uint? EventType), (string Template, string Message)>();
+        await Parallel.ForEachAsync(
+            missing,
+            new ParallelOptions { MaxDegreeOfParallelism = SampleSearches, CancellationToken = cancellationToken },
+            async (group, token) =>
             {
-                var key = (string?)row[0];
-                samples.TryAdd((key, key is null ? EventType(row[1]) : null), ((string?)row[2] ?? "", (string?)row[3] ?? ""));
-            }
+                var latest = await query.SearchAsync(
+                    new EventSearch { Filter = And(where, Listed([group])), From = from, To = to, Now = now, Limit = 1 }, token);
+                if (latest.Count > 0)
+                {
+                    found[group.Id] = (latest[0].MessageTemplate, latest[0].Message);
+                }
+            });
+        foreach (var (id, sample) in found)
+        {
+            samples.TryAdd(id, sample);
         }
 
         return samples;
@@ -205,12 +235,17 @@ public static class PatternEndpoints
 
     private static PatternDto Row(Group group, (string Template, string Message) sample)
     {
-        var pattern = EventPatterns.Of(sample.Template, sample.Message);
+        var pattern = EventPatterns.Of(sample.Template, sample.Message, group.Key);
         var filter = group.Key is not null
-            ? $"@Pattern = '{group.Key}'"
-            : group.EventType is { } type ? $"@EventType = {type.ToString(CultureInfo.InvariantCulture)} and @Pattern = null" : "@Pattern = null";
+            ? $"@Pattern = {Literal(group.Key)}"
+            : group.EventType is { } type
+                ? $"@EventType = {type.ToString(CultureInfo.InvariantCulture)} and @Pattern = null"
+                : "@Pattern = null and @EventType = null";
         return new PatternDto(group.Key, group.EventType, pattern.Text, pattern.Templated, group.Count, Sample(sample.Message), filter, null);
     }
+
+    // A TQL string of text (whatever the store holds: a key that isn't one can't change the query).
+    private static string Literal(string text) => "'" + text.Replace("'", "''", StringComparison.Ordinal) + "'";
 
     private static string Sample(string message) =>
         message.Length <= MaxSampleLength
@@ -220,7 +255,7 @@ public static class PatternEndpoints
     // Only the listed groups' events: by key, or (stored before patterns) by event type without one.
     private static Predicate Listed(IEnumerable<Group> rows)
     {
-        var keys = rows.Where(r => r.Key is not null).Select(r => $"'{r.Key}'").ToList();
+        var keys = rows.Where(r => r.Key is not null).Select(r => Literal(r.Key!)).ToList();
         var types = rows.Where(r => r.Key is null && r.EventType is not null)
             .Select(r => r.EventType!.Value.ToString(CultureInfo.InvariantCulture)).ToList();
         var parts = new List<string>(2);
@@ -244,25 +279,22 @@ public static class PatternEndpoints
     private static long Count(TimeSpan width, DateTimeOffset start, DateTimeOffset end) =>
         (long)Math.Ceiling((end - DateTimeOffset.UnixEpoch) / width) - (long)Math.Floor((start - DateTimeOffset.UnixEpoch) / width);
 
-    // Every bucket start from start aligned down to end, widened to any bucket with events outside (no from, future events).
-    private static List<DateTimeOffset> Times(TimeSpan width, DateTimeOffset start, DateTimeOffset end, IEnumerable<DateTimeOffset> seen)
+    // Every bucket start from start aligned down (as time() aligns them) to end: at most Count(width, start, end).
+    private static List<DateTimeOffset> Times(TimeSpan width, DateTimeOffset start, DateTimeOffset end)
     {
-        var low = DateTimeOffset.UnixEpoch + (width * Math.Floor((start - DateTimeOffset.UnixEpoch) / width));
-        var high = end;
-        foreach (var t in seen)
-        {
-            low = t < low ? t : low;
-            high = t + width > high ? t + width : high;
-        }
-
         var times = new List<DateTimeOffset>();
-        for (var t = low; t < high; t += width)
+        for (var t = DateTimeOffset.UnixEpoch + (width * Math.Floor((start - DateTimeOffset.UnixEpoch) / width)); t < end; t += width)
         {
             times.Add(t);
         }
 
         return times;
     }
+
+    // The bucket of times (count of them from first, width apart) that holds a time() bucket starting at; one outside them
+    // (never: the trend query covers the same range) in the nearest.
+    private static int Bucket(TimeSpan width, DateTimeOffset first, int count, DateTimeOffset at) =>
+        (int)Math.Clamp(Math.Floor((at - first) / width), 0, count - 1);
 
     private static long Long(object? value) => value is null ? 0 : Convert.ToInt64(value, CultureInfo.InvariantCulture);
 
