@@ -22,6 +22,8 @@ public sealed class SamlTests : IAsyncDisposable
 {
     private const string Groups = "groups";
 
+    private const string Unspecified = "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified";
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private readonly FakeSamlIdp _idp = new();
@@ -510,6 +512,11 @@ public sealed class SamlTests : IAsyncDisposable
         await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Destination = "https://other-sp.test/acs" }), "wrong destination");
         await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Issuer = "https://other-idp.test", ResponseIssuer = FakeSamlIdp.EntityId }), "wrong issuer");
         await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Issuer = "https://other-idp.test" }), "wrong issuer");
+
+        // The reason never depends on what the response says (an issuer reading like another refusal).
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Issuer = "https://evil.test/Assertion has expired" }), "wrong issuer");
+        await AssertRefusedAsync(
+            server, id => _idp.Respond(Valid(id) with { Issuer = "https://evil.test/Assertion has expired", Sign = Saml2AuthnResponseSignTypes.SignResponse }), "wrong issuer");
     }
 
     [Fact]
@@ -554,6 +561,77 @@ public sealed class SamlTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Accepts_only_the_name_id_format_asked_for()
+    {
+        const string email = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { NameId = "a@corp.test", NameIdFormat = email }), "wrong NameID format");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { NameIdFormat = null }), "wrong NameID format");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { NameIdFormat = Unspecified }), "wrong NameID format");
+        Assert.Single(await Users(admin));
+
+        // With AllowUnspecifiedNameIdFormat: no format or the unspecified one too, never another.
+        var lenient = Server(("AutoProvision", "true"), ("AllowUnspecifiedNameIdFormat", "true"));
+        lenient.CreateAuthenticatedClient();
+        foreach (var format in new[] { null, Unspecified, FakeSamlIdp.Persistent })
+        {
+            var (_, ok) = await SignInAsync(lenient, id => Valid(id) with { NameId = $"n-{format}", NameIdFormat = format });
+            Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+        }
+
+        await AssertRefusedAsync(lenient, id => _idp.Respond(Valid(id) with { NameIdFormat = email }), "wrong NameID format");
+
+        // NameIdFormat empty: whichever the identity provider sends, but transient.
+        var any = Server(("AutoProvision", "true"), ("NameIdFormat", ""));
+        any.CreateAuthenticatedClient();
+        var (_, emailOk) = await SignInAsync(any, id => Valid(id) with { NameId = "a@corp.test", NameIdFormat = email });
+        Assert.Equal("/events", emailOk.Headers.Location!.OriginalString);
+        await AssertRefusedAsync(any, id => _idp.Respond(Valid(id) with { NameIdFormat = FakeSamlIdp.Transient }), "transient NameID");
+    }
+
+    [Fact]
+    public async Task A_signed_response_must_say_where_it_was_sent()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+
+        foreach (var sign in new[] { Saml2AuthnResponseSignTypes.SignResponse, Saml2AuthnResponseSignTypes.SignAssertionAndResponse })
+        {
+            await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Destination = null, Sign = sign }), "signed response without a destination");
+        }
+
+        // An unsigned response around a signed assertion may leave it out.
+        var (_, ok) = await SignInAsync(server, id => Valid(id) with { Destination = null });
+        Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+    }
+
+    [Fact]
+    public async Task A_long_redirect_keeps_the_state_cookie_small_and_goes_to_the_default_page()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+
+        // The SPA passes the page it was on, query and all.
+        var browser = Browser(server);
+        var start = await browser.GetAsync($"/api/auth/saml/login?redirect={Uri.EscapeDataString("/events?q=" + new string('x', 3000))}", Ct);
+        var state = Assert.Single(start.Headers.GetValues("Set-Cookie"));
+        Assert.True(state.Length < 1024, $"State cookie of {state.Length} bytes");
+        var acs = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(FakeSamlIdp.ReadRequest(start.Headers.Location!).Id))));
+        Assert.Equal("/events", (await browser.GetAsync(acs.Headers.Location, Ct)).Headers.Location!.OriginalString);
+
+        // Escaped as the cookie holds it: 200 characters that JSON escapes 6 times over are too long too.
+        var (_, escaped) = await SignInAsync(server, Valid, redirect: "/events?q=" + new string('<', 200));
+        Assert.Equal("/events", escaped.Headers.Location!.OriginalString);
+
+        // Up to the limit, kept.
+        var kept = "/events?q=" + new string('y', SamlAuthentication.MaxRedirectLength - 10);
+        var (_, ok) = await SignInAsync(server, Valid, redirect: kept);
+        Assert.Equal(kept, ok.Headers.Location!.OriginalString);
+    }
+
+    [Fact]
     public async Task Refuses_malformed_oversized_and_dtd_responses()
     {
         var server = Server(("AutoProvision", "true"));
@@ -595,6 +673,26 @@ public sealed class SamlTests : IAsyncDisposable
 
         // Encrypted for another key: can't be read.
         await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { EncryptFor = FakeSamlIdp.CreateCertificate("other.test") }), "invalid response");
+
+        // AES-GCM with RSA-OAEP (SHA-256) too; never RSA PKCS#1 v1.5 key transport, or content encryption other than AES.
+        var (_, gcm) = await SignInAsync(server, id => Valid(id) with
+        {
+            NameId = "gcm",
+            EncryptFor = publicOnly,
+            DataEncryption = "http://www.w3.org/2009/xmlenc11#aes256-gcm",
+            KeyEncryption = "http://www.w3.org/2009/xmlenc11#rsa-oaep",
+        });
+        Assert.Equal("/events", gcm.Headers.Location!.OriginalString);
+        const string refused = "encrypted with an algorithm TellTail doesn't accept";
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { EncryptFor = publicOnly, KeyEncryption = "http://www.w3.org/2001/04/xmlenc#rsa-1_5" }), refused);
+        await AssertRefusedAsync(
+            server,
+            id => FakeSamlIdp.Tamper(_idp.Respond(Valid(id) with { EncryptFor = publicOnly }), (xml, ns) =>
+            {
+                ns.AddNamespace("xenc", "http://www.w3.org/2001/04/xmlenc#");
+                ((XmlElement)xml.SelectSingleNode("//xenc:EncryptedData/xenc:EncryptionMethod", ns)!).SetAttribute("Algorithm", "http://www.w3.org/2001/04/xmlenc#tripledes-cbc");
+            }),
+            refused);
 
         // The request is signed (HTTP-Redirect binding) with TellTail's key.
         var start = await Browser(server).GetAsync("/api/auth/saml/login", Ct);
@@ -655,14 +753,7 @@ public sealed class SamlTests : IAsyncDisposable
     [Fact]
     public async Task Reads_the_identity_provider_from_its_metadata_once_per_refresh_interval()
     {
-        var server = Track(TellTailFactory.With(
-            new Dictionary<string, string>
-            {
-                ["Auth:Saml:IdpMetadataUrl"] = FakeSamlIdp.MetadataUrl,
-                ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
-                ["Auth:Saml:AutoProvision"] = "true",
-            },
-            services => services.AddHttpClient(SamlIdentityProvider.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => _idp)));
+        var server = MetadataServer();
         server.CreateAuthenticatedClient();
 
         for (var i = 0; i < 2; i++)
@@ -673,6 +764,110 @@ public sealed class SamlTests : IAsyncDisposable
 
         Assert.Equal(1, _idp.MetadataFetches);
         await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { SignWith = FakeSamlIdp.CreateCertificate("idp.test") }), "invalid or missing signature");
+    }
+
+    [Fact]
+    public async Task A_metadata_outage_is_retried_after_a_minute_not_at_every_sign_in()
+    {
+        var clock = new ShiftedClock();
+        _idp.MetadataDown = true;
+        var server = MetadataServer(services => services.AddSingleton<TimeProvider>(clock));
+        var admin = server.CreateAuthenticatedClient();
+
+        for (var i = 0; i < 5; i++)
+        {
+            var start = await Browser(server).GetAsync("/api/auth/saml/login", Ct);
+            Assert.Equal("/login?error=failed", start.Headers.Location!.OriginalString);
+        }
+
+        var acs = await PostAsync(Browser(server), FakeSamlIdp.Encode(_idp.Respond(Valid("_request"))));
+        Assert.Equal("/login?error=failed", acs.Headers.Location!.OriginalString);
+
+        // One request for all of them: no retries, and none until a minute has passed.
+        Assert.Equal(1, _idp.MetadataFetches);
+        Assert.Contains(("auth.login", "anonymous", null, "SAML refused: the identity provider's metadata can't be fetched"), await Audit(admin, "outcome=failure"));
+
+        _idp.MetadataDown = false;
+        clock.Offset = SamlIdentityProvider.RetryAfterFailure + TimeSpan.FromSeconds(1);
+        var (_, ok) = await SignInAsync(server, Valid);
+        Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+        Assert.Equal(2, _idp.MetadataFetches);
+    }
+
+    [Fact]
+    public async Task A_rotated_metadata_certificate_is_fetched_early_at_most_once_a_minute()
+    {
+        var server = MetadataServer();
+        server.CreateAuthenticatedClient();
+        Assert.Equal("/events", (await SignInAsync(server, Valid)).Response.Headers.Location!.OriginalString);
+
+        // The identity provider signs with a new certificate its metadata now publishes: fetched at once, not in an hour.
+        var next = FakeSamlIdp.CreateCertificate("idp-next.test");
+        _idp.PublishedCertificate = next;
+        var (_, rotated) = await SignInAsync(server, id => Valid(id) with { NameId = "r-1", SignWith = next });
+        Assert.Equal("/events", rotated.Headers.Location!.OriginalString);
+        Assert.Equal(2, _idp.MetadataFetches);
+
+        // Signatures of an unknown key don't fetch it again within the minute.
+        for (var i = 0; i < 2; i++)
+        {
+            await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { SignWith = FakeSamlIdp.CreateCertificate("idp.test") }), "invalid or missing signature");
+        }
+
+        Assert.Equal(2, _idp.MetadataFetches);
+
+        // Configured certificates are pinned: never fetched early.
+        var pinned = MetadataServer(saml: ("IdpCertificate", _idp.CertificatePem));
+        pinned.CreateAuthenticatedClient();
+        await AssertRefusedAsync(pinned, id => _idp.Respond(Valid(id) with { SignWith = next }), "invalid or missing signature");
+        Assert.Equal(3, _idp.MetadataFetches);
+    }
+
+    [Fact]
+    public async Task An_aggregate_of_metadata_needs_the_identity_providers_entity_id()
+    {
+        var other = new FakeSamlIdp();
+        var otherEntity = Root(other.Metadata().Replace(FakeSamlIdp.EntityId, "https://other-idp.test/saml", StringComparison.Ordinal)
+            .Replace(FakeSamlIdp.SsoUrl, "https://other-idp.test/sso", StringComparison.Ordinal));
+        _idp.ServeMetadata = own => $"<md:EntitiesDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\">{otherEntity}{Root(own)}</md:EntitiesDescriptor>";
+
+        // Without the entity ID: refused, rather than trusting whichever entity comes first.
+        var unpicked = MetadataServer();
+        unpicked.CreateAuthenticatedClient();
+        var start = await Browser(unpicked).GetAsync("/api/auth/saml/login", Ct);
+        Assert.Equal("/login?error=failed", start.Headers.Location!.OriginalString);
+
+        // With it: that entity's sign-on URL and certificate.
+        var server = MetadataServer(saml: ("IdpEntityId", FakeSamlIdp.EntityId));
+        server.CreateAuthenticatedClient();
+        var (_, ok) = await SignInAsync(server, Valid);
+        Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+        await AssertRefusedAsync(server, id => other.Respond(Valid(id)), "invalid or missing signature");
+
+        static string Root(string xml)
+        {
+            var document = new XmlDocument { XmlResolver = null };
+            document.LoadXml(xml);
+            return document.DocumentElement!.OuterXml;
+        }
+    }
+
+    [Fact]
+    public async Task Starting_assertion_consumer_and_completion_share_the_login_rate_limit()
+    {
+        var settings = Settings();
+        settings["Auth:LoginAttemptsPerMinute"] = "3";
+        var server = Track(TellTailFactory.With(settings));
+        var browser = Browser(server);
+
+        var (_, requestId) = await StartAsync(server, browser);
+        var acs = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(requestId))));
+        Assert.Equal(HttpStatusCode.SeeOther, acs.StatusCode);
+        Assert.Equal(HttpStatusCode.Redirect, (await browser.GetAsync(acs.Headers.Location, Ct)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await browser.GetAsync("/api/auth/saml/login", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await browser.GetAsync(acs.Headers.Location, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await PostAsync(browser, "x")).StatusCode);
     }
 
     [Fact]
@@ -747,7 +942,31 @@ public sealed class SamlTests : IAsyncDisposable
         Assert.Single(options.IdpCertificates);
     }
 
-    private TellTailFactory Server(params (string Key, string Value)[] saml)
+    private TellTailFactory Server(params (string Key, string Value)[] saml) => Track(TellTailFactory.With(Settings(saml)));
+
+    /// <summary>A server reading the identity provider from <see cref="FakeSamlIdp.MetadataUrl"/>, with auto-provisioning.</summary>
+    private TellTailFactory MetadataServer(Action<IServiceCollection>? services = null, params (string Key, string Value)[] saml)
+    {
+        var settings = new Dictionary<string, string>
+        {
+            ["Auth:Saml:IdpMetadataUrl"] = FakeSamlIdp.MetadataUrl,
+            ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
+            ["Auth:Saml:AutoProvision"] = "true",
+        };
+        foreach (var (key, value) in saml)
+        {
+            settings[$"Auth:Saml:{key}"] = value;
+        }
+
+        return Track(TellTailFactory.With(settings, s =>
+        {
+            s.AddHttpClient(SamlIdentityProvider.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => _idp);
+            services?.Invoke(s);
+        }));
+    }
+
+    /// <summary>Settings of a server trusting <see cref="FakeSamlIdp"/> without metadata, plus <paramref name="saml"/>.</summary>
+    private Dictionary<string, string> Settings(params (string Key, string Value)[] saml)
     {
         var settings = new Dictionary<string, string>
         {
@@ -761,7 +980,7 @@ public sealed class SamlTests : IAsyncDisposable
             settings[$"Auth:Saml:{key}"] = value;
         }
 
-        return Track(TellTailFactory.With(settings));
+        return settings;
     }
 
     private TellTailFactory Track(TellTailFactory server)
@@ -832,6 +1051,14 @@ public sealed class SamlTests : IAsyncDisposable
             .Select(e => (e.Action, e.Actor.Type, e.Actor.Name, e.Details))];
 
     private static async Task<List<UserRow>> Users(HttpClient admin) => (await admin.GetFromJsonAsync<List<UserRow>>("/api/users", Ct))!;
+
+    /// <summary>The system clock moved by <see cref="Offset"/>.</summary>
+    private sealed class ShiftedClock : TimeProvider
+    {
+        public TimeSpan Offset { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Offset;
+    }
 
     private sealed record AuthStateDto(bool Enabled, bool SetupRequired, UserDto? User, SamlDto? Saml);
 

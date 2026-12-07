@@ -15,6 +15,9 @@ public sealed class SamlOptions
     /// <summary>NameID format of a different identifier at every sign-in, which can't be linked to a user.</summary>
     internal const string TransientNameIdFormat = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient";
 
+    /// <summary>NameID format saying nothing of the identifier.</summary>
+    internal const string UnspecifiedNameIdFormat = "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified";
+
     /// <summary>
     /// HTTPS URL of the identity provider's SAML metadata: its entity ID, single sign-on URL and signing certificates,
     /// fetched at the first sign-in and again every <see cref="IdpMetadataRefreshInterval"/>.
@@ -24,7 +27,10 @@ public sealed class SamlOptions
     /// <summary>How long fetched metadata is used before it is fetched again (a failed fetch keeps the last one).</summary>
     public TimeSpan IdpMetadataRefreshInterval { get; set; } = TimeSpan.FromHours(1);
 
-    /// <summary>The identity provider's entity ID (its <c>Issuer</c>); required without metadata, checked against it with.</summary>
+    /// <summary>
+    /// The identity provider's entity ID (its <c>Issuer</c>); required without metadata, checked against it with, and
+    /// required to pick the identity provider's entry when the metadata is an <c>EntitiesDescriptor</c> aggregate.
+    /// </summary>
     public string? IdpEntityId { get; set; }
 
     /// <summary>Without metadata: the identity provider's single sign-on URL for the HTTP-Redirect binding.</summary>
@@ -48,8 +54,17 @@ public sealed class SamlOptions
     /// <summary>Shown on the login page as "Sign in with ...".</summary>
     public string DisplayName { get; set; } = "SAML single sign-on";
 
-    /// <summary>NameID format asked for. Empty: none (the identity provider's choice). Transient NameIDs are refused.</summary>
+    /// <summary>
+    /// NameID format asked for, and the only one accepted. Empty: none asked for, and any accepted (the identity
+    /// provider's choice). Transient NameIDs are always refused.
+    /// </summary>
     public string NameIdFormat { get; set; } = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
+
+    /// <summary>
+    /// Also accept a NameID with no format, or the unspecified one, when <see cref="NameIdFormat"/> is set: only for an
+    /// identity provider that sends its persistent identifier so.
+    /// </summary>
+    public bool AllowUnspecifiedNameIdFormat { get; set; }
 
     /// <summary>
     /// Attribute naming new users (unset: their email, else the NameID) and, with <see cref="LinkLocalUsers"/>, matched to

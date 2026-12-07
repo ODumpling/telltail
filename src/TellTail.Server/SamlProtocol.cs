@@ -29,8 +29,10 @@ internal sealed class SamlUnavailableException(string message, Exception? inner 
 /// <summary>
 /// The identity provider's settings: from <see cref="SamlOptions"/>, or fetched from <see cref="SamlOptions.IdpMetadataUrl"/>
 /// (HTTPS only, at most <see cref="MaxMetadataBytes"/>) and kept for <see cref="SamlOptions.IdpMetadataRefreshInterval"/>.
-/// A failed refresh keeps the metadata fetched before (retried after a minute); configured certificates, when set, are
-/// trusted instead of the metadata's.
+/// A failed fetch is retried after <see cref="RetryAfterFailure"/>, not sooner: until then the metadata fetched before
+/// is kept, or, with none, sign-in fails at once without another request. Configured certificates, when set, are
+/// trusted instead of the metadata's; without them, a signature no metadata certificate verifies fetches the metadata
+/// early (<see cref="RefreshEarlyAsync"/>) to pick up a rotated certificate.
 /// </summary>
 internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpClientFactory clients, TimeProvider time, ILogger<SamlIdentityProvider> logger)
 {
@@ -38,14 +40,27 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
 
     internal const int MaxMetadataBytes = 1024 * 1024;
 
+    /// <summary>The whole budget of a fetch: the metadata client has no retries.</summary>
     private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromMinutes(1);
+
+    /// <summary>Least time between fetches after a failed one, and between early refreshes.</summary>
+    internal static readonly TimeSpan RetryAfterFailure = TimeSpan.FromMinutes(1);
+
+    private const string MetadataNamespace = "urn:oasis:names:tc:SAML:2.0:metadata";
 
     private readonly SemaphoreSlim _refresh = new(1, 1);
     private SamlIdpDescriptor? _current;
-    private DateTimeOffset _refreshAt;
+
+    /// <summary>UTC ticks before which the metadata isn't fetched again (0: fetch now).</summary>
+    private long _refreshAt;
+
+    /// <summary>UTC ticks before which <see cref="RefreshEarlyAsync"/> doesn't fetch.</summary>
+    private long _earlyRefreshAt;
 
     private SamlOptions Options => options.Value;
+
+    /// <summary>Whether a signature no certificate verifies may mean a rotated certificate the metadata now has.</summary>
+    public bool CanRefreshCertificates => Options.IdpMetadataUri is not null && Options.IdpCertificates.Count == 0;
 
     public async Task<SamlIdpDescriptor> GetAsync(CancellationToken cancellationToken)
     {
@@ -54,7 +69,7 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
             return _current ??= new SamlIdpDescriptor(Options.IdpEntityId!, Options.IdpSsoUri!, Options.IdpCertificates);
         }
 
-        if (Volatile.Read(ref _current) is { } fresh && time.GetUtcNow() < _refreshAt)
+        if (Fresh() is { } fresh)
         {
             return fresh;
         }
@@ -62,37 +77,100 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
         await _refresh.WaitAsync(cancellationToken);
         try
         {
-            var current = _current;
-            if (current is not null && time.GetUtcNow() < _refreshAt)
+            if (Fresh() is { } current)
             {
                 return current;
             }
 
-            try
-            {
-                var fetched = await FetchAsync(url, cancellationToken);
-                _current = fetched;
-                _refreshAt = time.GetUtcNow() + Options.IdpMetadataRefreshInterval;
-                return fetched;
-            }
-            catch (Exception e) when (!cancellationToken.IsCancellationRequested)
-            {
-                if (current is null)
-                {
-                    logger.LogError(e, "Can't fetch the SAML identity provider's metadata from {Url}: SAML sign-in is unavailable", url);
-                    throw new SamlUnavailableException("The identity provider's metadata can't be fetched.", e);
-                }
-
-                logger.LogWarning(e, "Can't refresh the SAML identity provider's metadata from {Url}; keeping the metadata fetched before", url);
-                _refreshAt = time.GetUtcNow() + RetryAfterFailure;
-                return current;
-            }
+            return await RefreshAsync(url, Volatile.Read(ref _current), cancellationToken);
         }
         finally
         {
             _refresh.Release();
         }
     }
+
+    /// <summary>
+    /// Fetches the metadata again ahead of time, at most once per <see cref="RetryAfterFailure"/>, when a response's
+    /// signature matched none of <paramref name="used"/>'s certificates; the new descriptor when its certificates
+    /// differ, else null.
+    /// </summary>
+    public async Task<SamlIdpDescriptor?> RefreshEarlyAsync(SamlIdpDescriptor used, CancellationToken cancellationToken)
+    {
+        if (!CanRefreshCertificates || Options.IdpMetadataUri is not { } url)
+        {
+            return null;
+        }
+
+        var now = time.GetUtcNow().UtcTicks;
+        var allowedAt = Volatile.Read(ref _earlyRefreshAt);
+        if (now < allowedAt || Interlocked.CompareExchange(ref _earlyRefreshAt, now + RetryAfterFailure.Ticks, allowedAt) != allowedAt)
+        {
+            return null;
+        }
+
+        await _refresh.WaitAsync(cancellationToken);
+        try
+        {
+            var current = Volatile.Read(ref _current);
+            if (current is not null && current != used && !SameCertificates(current, used))
+            {
+                // Another request refreshed it meanwhile.
+                return current;
+            }
+
+            logger.LogInformation("A SAML response's signature matched no known certificate of the identity provider: fetching its metadata early");
+            var fetched = await RefreshAsync(url, current, cancellationToken);
+            return SameCertificates(fetched, used) ? null : fetched;
+        }
+        catch (SamlUnavailableException)
+        {
+            return null;
+        }
+        finally
+        {
+            _refresh.Release();
+        }
+    }
+
+    /// <summary>The metadata when it needn't be fetched yet; throws when the last fetch failed with nothing fetched before.</summary>
+    private SamlIdpDescriptor? Fresh()
+    {
+        var current = Volatile.Read(ref _current);
+        if (time.GetUtcNow().UtcTicks >= Volatile.Read(ref _refreshAt))
+        {
+            return null;
+        }
+
+        return current ?? throw new SamlUnavailableException("The identity provider's metadata can't be fetched (retried after a minute).");
+    }
+
+    /// <summary>Fetches the metadata (holding <see cref="_refresh"/>); on failure keeps <paramref name="current"/>, or throws without one.</summary>
+    private async Task<SamlIdpDescriptor> RefreshAsync(Uri url, SamlIdpDescriptor? current, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var fetched = await FetchAsync(url, cancellationToken);
+            Volatile.Write(ref _current, fetched);
+            Volatile.Write(ref _refreshAt, (time.GetUtcNow() + Options.IdpMetadataRefreshInterval).UtcTicks);
+            return fetched;
+        }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        {
+            Volatile.Write(ref _refreshAt, (time.GetUtcNow() + RetryAfterFailure).UtcTicks);
+            if (current is null)
+            {
+                logger.LogError(e, "Can't fetch the SAML identity provider's metadata from {Url}: SAML sign-in is unavailable (retried in {Retry})", url, RetryAfterFailure);
+                throw new SamlUnavailableException("The identity provider's metadata can't be fetched.", e);
+            }
+
+            logger.LogWarning(e, "Can't refresh the SAML identity provider's metadata from {Url}; keeping the metadata fetched before", url);
+            return current;
+        }
+    }
+
+    private static bool SameCertificates(SamlIdpDescriptor a, SamlIdpDescriptor b) =>
+        a.Certificates.Select(c => c.Thumbprint).Order(StringComparer.Ordinal).SequenceEqual(b.Certificates.Select(c => c.Thumbprint).Order(StringComparer.Ordinal), StringComparer.Ordinal);
 
     private async Task<SamlIdpDescriptor> FetchAsync(Uri url, CancellationToken cancellationToken)
     {
@@ -131,8 +209,8 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
         using var reader = new StreamReader(buffer, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         var xml = await reader.ReadToEndAsync(timeout.Token);
 
-        // The library reads it with DTDs prohibited and no resolver (no external entities).
-        var entity = new EntityDescriptor().ReadIdPSsoDescriptor(xml);
+        // The library reads it with DTDs prohibited and no resolver (no external entities), as SelectEntity does.
+        var entity = new EntityDescriptor().ReadIdPSsoDescriptor(SelectEntity(xml));
         if (entity.IdPSsoDescriptor is not { } idp)
         {
             throw new InvalidOperationException("The metadata has no IDPSSODescriptor.");
@@ -164,6 +242,41 @@ internal sealed class SamlIdentityProvider(IOptions<SamlOptions> options, IHttpC
         logger.LogInformation(
             "Fetched the SAML identity provider's metadata from {Url}: entity {EntityId}, {Certificates} signing certificate(s)", url, entity.EntityId, certificates.Count);
         return new SamlIdpDescriptor(entity.EntityId, sso, certificates);
+    }
+
+    /// <summary>
+    /// The metadata's <c>EntityDescriptor</c>: the document itself, or, in an <c>EntitiesDescriptor</c> aggregate, the
+    /// one whose entity ID is <see cref="SamlOptions.IdpEntityId"/> (the library would take the first one).
+    /// </summary>
+    private string SelectEntity(string xml)
+    {
+        var document = new XmlDocument { XmlResolver = null, PreserveWhitespace = true };
+        using (var reader = XmlReader.Create(new StringReader(xml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null }))
+        {
+            document.Load(reader);
+        }
+
+        var root = document.DocumentElement;
+        if (root is not { LocalName: "EntitiesDescriptor", NamespaceURI: MetadataNamespace })
+        {
+            return xml;
+        }
+
+        if (Options.IdpEntityId is not { } expected)
+        {
+            throw new InvalidOperationException(
+                $"The metadata is an EntitiesDescriptor aggregate: set {SamlOptions.SectionName}:IdpEntityId to the identity provider's entity ID to pick its EntityDescriptor.");
+        }
+
+        var matches = root.GetElementsByTagName("EntityDescriptor", MetadataNamespace).OfType<XmlElement>()
+            .Where(e => string.Equals(e.GetAttribute("entityID"), expected, StringComparison.Ordinal))
+            .ToList();
+        return matches switch
+        {
+            [var only] => only.OuterXml,
+            [] => throw new InvalidOperationException($"The metadata aggregate has no EntityDescriptor for {SamlOptions.SectionName}:IdpEntityId {expected}."),
+            _ => throw new InvalidOperationException($"The metadata aggregate has several EntityDescriptors for {SamlOptions.SectionName}:IdpEntityId {expected}."),
+        };
     }
 }
 
@@ -234,15 +347,30 @@ internal sealed class SamlServiceProvider(
     /// <summary>
     /// Validates a posted <c>SAMLResponse</c> (base64): the library checks the XML signatures against the identity
     /// provider's certificates (a signed assertion, or a signed response holding it; any signature present must be
-    /// valid), the issuer, the conditions (validity period with <see cref="SamlOptions.ClockSkew"/>, audience) and decrypts
-    /// an encrypted assertion; then the algorithms, destination, assertion issuer, bearer confirmation (recipient,
-    /// validity, <c>InResponseTo</c>) and NameID are checked here, on the library's validated assertion only.
+    /// valid), the conditions (validity period with <see cref="SamlOptions.ClockSkew"/>, audience) and decrypts an
+    /// encrypted assertion (RSA-OAEP and AES only); then the algorithms, issuers, destination, bearer confirmation
+    /// (recipient, validity, <c>InResponseTo</c>) and NameID are checked here, on the library's validated assertion only.
+    /// A signature no certificate verifies fetches the identity provider's metadata early, once, in case it rotated its
+    /// certificate (<see cref="SamlIdentityProvider.RefreshEarlyAsync"/>).
     /// </summary>
     public async Task<SamlValidation> ValidateAsync(string samlResponse, CancellationToken cancellationToken)
     {
         var provider = await idp.GetAsync(cancellationToken);
+        var validation = Validate(provider, samlResponse, out var unverifiedSignature);
+        if (unverifiedSignature && idp.CanRefreshCertificates && await idp.RefreshEarlyAsync(provider, cancellationToken) is { } refreshed)
+        {
+            logger.LogInformation("Validating the SAML response again with the identity provider's new certificates");
+            validation = Validate(refreshed, samlResponse, out _);
+        }
+
+        return validation;
+    }
+
+    private SamlValidation Validate(SamlIdpDescriptor provider, string samlResponse, out bool unverifiedSignature)
+    {
+        unverifiedSignature = false;
         var config = Configuration(provider);
-        var response = new AuthnResponse(config);
+        var response = new AuthnResponse(config, time, Options.ClockSkew);
         response.Saml2SecurityTokenHandler.TokenValidationParameters.ClockSkew = Options.ClockSkew;
         var request = new SamlHttpRequest { Method = "POST", Form = new NameValueCollection { ["SAMLResponse"] = samlResponse } };
         try
@@ -259,13 +387,15 @@ internal sealed class SamlServiceProvider(
             }
 
             logger.LogWarning("SAML response refused ({Type}): {Message}", e.GetType().Name, e.Message);
+            unverifiedSignature = e is InvalidSignatureException;
+
+            // By exception type only: the library's messages quote values from the response.
             return Refused(e switch
             {
+                Refusal refusal => refusal.Reason,
                 InvalidSignatureException or CryptographicException => "invalid or missing signature",
                 SecurityTokenInvalidAudienceException => "wrong audience",
                 SecurityTokenExpiredException or SecurityTokenNotYetValidException or SecurityTokenNoExpirationException => "expired or not yet valid",
-                Saml2RequestException when e.Message.Contains("expired", StringComparison.OrdinalIgnoreCase) => "expired or not yet valid",
-                Saml2RequestException when e.Message.Contains("Issuer", StringComparison.Ordinal) => "wrong issuer",
                 FormatException or XmlException => "malformed response",
                 _ => "invalid response",
             });
@@ -282,6 +412,13 @@ internal sealed class SamlServiceProvider(
             return Refused("signed with SHA-1");
         }
 
+        // Required: SAML profiles (4.1.4.2) leave it out only of an unsigned response around an unencrypted assertion.
+        if (!string.Equals(response.Issuer, provider.EntityId, StringComparison.Ordinal))
+        {
+            logger.LogWarning("SAML response refused: the response's issuer is {Issuer}, not {EntityId}", response.Issuer, provider.EntityId);
+            return Refused("wrong issuer");
+        }
+
         if (!string.Equals(assertion.Issuer?.Value, provider.EntityId, StringComparison.Ordinal))
         {
             logger.LogWarning("SAML response refused: the assertion's issuer is {Issuer}, not {EntityId}", assertion.Issuer?.Value, provider.EntityId);
@@ -292,6 +429,13 @@ internal sealed class SamlServiceProvider(
         {
             logger.LogWarning("SAML response refused: sent to {Destination}, not {AcsUrl}", destination.OriginalString, Options.AcsUrl);
             return Refused("wrong destination");
+        }
+
+        // A signed response must say where it was sent (SAML bindings 3.5.5.2), or it could be posted to another service provider.
+        if (response.Destination is null && HasSignature(response.XmlDocument.DocumentElement))
+        {
+            logger.LogWarning("SAML response refused: the response is signed but has no Destination");
+            return Refused("signed response without a destination");
         }
 
         if (response.InResponseTo?.Value is not { Length: > 0 } requestId)
@@ -322,10 +466,21 @@ internal sealed class SamlServiceProvider(
             return Refused("the assertion has no NameID");
         }
 
-        if (nameId.Format?.OriginalString == SamlOptions.TransientNameIdFormat)
+        var format = nameId.Format?.OriginalString;
+        if (format == SamlOptions.TransientNameIdFormat)
         {
             logger.LogWarning("SAML response refused: a transient NameID can't identify a user; have the identity provider send a persistent one");
             return Refused("transient NameID");
+        }
+
+        if (!IsAcceptedNameIdFormat(format))
+        {
+            logger.LogWarning(
+                "SAML response refused: its NameID format is {Format}, not {Expected} ({Setting})",
+                format ?? "(none)",
+                Options.NameIdFormat,
+                $"{SamlOptions.SectionName}:NameIdFormat");
+            return Refused("wrong NameID format");
         }
 
         var attributes = assertion.Statements.OfType<Saml2AttributeStatement>().SelectMany(s => s.Attributes).ToList();
@@ -340,11 +495,23 @@ internal sealed class SamlServiceProvider(
         var groups = Values(Options.RoleAttribute).Where(mapped.Contains).Distinct(StringComparer.Ordinal).ToArray();
 
         var expires = new[] { conditionsEnd, confirmation.SubjectConfirmationData.NotOnOrAfter ?? conditionsEnd }.Max();
-        var identity = new SamlIdentity(requestId, provider.EntityId, nameId.Value, nameId.Format?.OriginalString, userName, email, groups);
+        var identity = new SamlIdentity(requestId, provider.EntityId, nameId.Value, format, userName, email, groups);
         return new SamlValidation(identity, assertion.Id.Value, new DateTimeOffset(DateTime.SpecifyKind(expires, DateTimeKind.Utc)) + Options.ClockSkew, null);
 
-        SamlValidation Refused(string reason) => new(null, null, default, reason);
+        static SamlValidation Refused(string reason) => new(null, null, default, reason);
     }
+
+    /// <summary>
+    /// Whether a NameID of <paramref name="format"/> may sign in: any (but transient) when <see cref="SamlOptions.NameIdFormat"/>
+    /// is empty, else that format only, or none or unspecified with <see cref="SamlOptions.AllowUnspecifiedNameIdFormat"/>.
+    /// </summary>
+    private bool IsAcceptedNameIdFormat(string? format) =>
+        Options.NameIdFormat.Length == 0
+        || string.Equals(format, Options.NameIdFormat, StringComparison.Ordinal)
+        || (Options.AllowUnspecifiedNameIdFormat && (format is null || format == SamlOptions.UnspecifiedNameIdFormat));
+
+    private static bool HasSignature(XmlElement? element) =>
+        element?.ChildNodes.OfType<XmlElement>().Any(e => e.LocalName == "Signature" && e.NamespaceURI == SignedXml.XmlDsigNamespaceUrl) == true;
 
     /// <summary>
     /// A bearer confirmation for TellTail's assertion consumer URL, answering <paramref name="requestId"/> and valid at
@@ -485,7 +652,6 @@ internal sealed class SamlServiceProvider(
         {
             Issuer = Options.EntityId,
             SingleSignOnDestination = provider.SsoUrl,
-            AllowedIssuer = provider.EntityId,
             SignatureAlgorithm = Saml2SecurityAlgorithms.RsaSha256Signature,
             SignatureValidationAlgorithms = [.. StrongSignatures, .. Options.AllowSha1 ? new[] { Saml2SecurityAlgorithms.RsaSha1Signature } : []],
 
@@ -507,10 +673,71 @@ internal sealed class SamlServiceProvider(
 
     private sealed record State(string RequestId, string Redirect);
 
-    /// <summary>Exposes the assertion element the library validated, to check its signature's algorithms.</summary>
-    private sealed class AuthnResponse(Saml2Configuration config) : Saml2AuthnResponse(config)
+    /// <summary>Why the library's validation was stopped here: <see cref="Reason"/> is the audited refusal.</summary>
+    private sealed class Refusal(string reason) : Exception(reason)
     {
+        public string Reason { get; } = reason;
+    }
+
+    /// <summary>
+    /// The library's response, with TellTail's checks inside its validation: only RSA-OAEP key transport and AES content
+    /// encryption are decrypted, and the subject confirmation's expiry allows for the clock skew. It also exposes the
+    /// assertion element the library validated, to check its signature's algorithms.
+    /// </summary>
+    private sealed class AuthnResponse(Saml2Configuration config, TimeProvider time, TimeSpan clockSkew) : Saml2AuthnResponse(config)
+    {
+        private const string XmlEncryptionNamespace = "http://www.w3.org/2001/04/xmlenc#";
+
+        private const string AssertionNamespace = "urn:oasis:names:tc:SAML:2.0:assertion";
+
+        /// <summary>Content encryption decrypted: AES (CBC, still the default of most identity providers, or GCM).</summary>
+        private static readonly string[] DataEncryption =
+        [
+            "http://www.w3.org/2001/04/xmlenc#aes128-cbc", "http://www.w3.org/2001/04/xmlenc#aes192-cbc", "http://www.w3.org/2001/04/xmlenc#aes256-cbc",
+            "http://www.w3.org/2009/xmlenc11#aes128-gcm", "http://www.w3.org/2009/xmlenc11#aes192-gcm", "http://www.w3.org/2009/xmlenc11#aes256-gcm",
+        ];
+
+        /// <summary>Key transport decrypted: RSA-OAEP only (never RSA PKCS#1 v1.5, rsa-1_5, open to padding oracles).</summary>
+        private static readonly string[] KeyTransport = ["http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p", "http://www.w3.org/2009/xmlenc11#rsa-oaep"];
+
         public XmlElement? AssertionElement => Status == Saml2StatusCodes.Success ? GetAssertionElement() : null;
+
+        protected override void DecryptMessage()
+        {
+            // Before decrypting, and again for what decrypting revealed (an encrypted NameID inside the assertion).
+            CheckEncryptionAlgorithms();
+            base.DecryptMessage();
+            CheckEncryptionAlgorithms();
+        }
+
+        /// <summary>The library's expiry check of the first confirmation, allowing for the clock skew; <see cref="IsValidBearer"/> checks them fully later.</summary>
+        protected override void ValidateSubjectConfirmationExpiration(XmlElement subjectElement)
+        {
+            var data = subjectElement["SubjectConfirmation", AssertionNamespace]?["SubjectConfirmationData", AssertionNamespace];
+            if (data?.GetAttribute("NotOnOrAfter") is { Length: > 0 } value
+                && DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var notOnOrAfter)
+                && notOnOrAfter + clockSkew <= time.GetUtcNow())
+            {
+                throw new Refusal("expired or not yet valid");
+            }
+        }
+
+        private void CheckEncryptionAlgorithms()
+        {
+            foreach (var encrypted in XmlDocument.GetElementsByTagName("*", XmlEncryptionNamespace).OfType<XmlElement>().ToList())
+            {
+                var allowed = encrypted.LocalName switch
+                {
+                    "EncryptedData" => DataEncryption,
+                    "EncryptedKey" => KeyTransport,
+                    _ => null,
+                };
+                if (allowed is not null && !allowed.Contains(encrypted["EncryptionMethod", XmlEncryptionNamespace]?.GetAttribute("Algorithm"), StringComparer.Ordinal))
+                {
+                    throw new Refusal("encrypted with an algorithm TellTail doesn't accept");
+                }
+            }
+        }
     }
 }
 

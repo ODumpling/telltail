@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -48,6 +49,12 @@ public static class SamlAuthentication
     /// </summary>
     internal const int MaxPendingSignIns = 5;
 
+    /// <summary>
+    /// Longest page to go back to after sign-in, JSON-escaped as the state cookie holds it; a longer one goes to the
+    /// default page instead, so the cookie stays far below the 4 KB browsers keep.
+    /// </summary>
+    internal const int MaxRedirectLength = 1024;
+
     /// <summary>External login provider of users linked to the identity provider <paramref name="entityId"/>.</summary>
     public static string LoginProvider(string entityId) => $"saml:{entityId}";
 
@@ -61,7 +68,12 @@ public static class SamlAuthentication
         }
 
         SamlOptions.Validate(options, builder.Environment.ContentRootPath);
-        builder.Services.AddHttpClient(SamlIdentityProvider.HttpClientName);
+
+        // No retries (the service defaults add them to every client): the fetch timeout is the whole budget, and a
+        // failed fetch waits for SamlIdentityProvider.RetryAfterFailure rather than hammering the identity provider.
+#pragma warning disable EXTEXP0001 // Experimental, but the documented way to opt one client out of the defaults.
+        builder.Services.AddHttpClient(SamlIdentityProvider.HttpClientName).RemoveAllResilienceHandlers();
+#pragma warning restore EXTEXP0001
         builder.Services.AddSingleton<SamlIdentityProvider>();
         builder.Services.AddSingleton<SamlServiceProvider>();
         builder.Services.AddScoped<SamlReplayGuard>();
@@ -76,15 +88,16 @@ public static class SamlAuthentication
     /// </summary>
     internal static void MapSamlEndpoints(this RouteGroupBuilder auth)
     {
-        // Anonymous: the browser has no session yet.
-        auth.MapGet("/saml/login", Login).WithName("SamlLogin");
+        // Anonymous: the browser has no session yet. Like the assertion consumer and /complete, under the login rate
+        // limit: each start costs a request to the identity provider (and, while its metadata is due, a fetch).
+        auth.MapGet("/saml/login", Login).WithName("SamlLogin").RequireRateLimiting(UserAuthentication.LoginRateLimit);
 
         // Anonymous: the identity provider's page posts the response here from another site; the response's signature
         // and the browser's state cookie (checked at /complete) authenticate it.
         auth.MapPost("/saml/acs", AssertionConsumer).WithName("SamlAssertionConsumer").RequireRateLimiting(UserAuthentication.LoginRateLimit);
 
         // Anonymous: completes the sign-in for a validated response, with the browser's state cookie.
-        auth.MapGet("/saml/complete", Complete).WithName("SamlComplete");
+        auth.MapGet("/saml/complete", Complete).WithName("SamlComplete").RequireRateLimiting(UserAuthentication.LoginRateLimit);
 
         // Anonymous: identity provider admins (and the identity provider itself) read it to register TellTail; it holds
         // only public values (entity ID, assertion consumer URL, public certificate).
@@ -119,13 +132,20 @@ public static class SamlAuthentication
             var options = StateCookie(http);
             options.MaxAge = SamlServiceProvider.StateLifetime;
             http.Response.Cookies.Append(
-                SamlServiceProvider.StateCookiePrefix + requestId, saml.ProtectState(requestId, OidcAuthentication.SafeRedirect(redirect)), options);
+                SamlServiceProvider.StateCookiePrefix + requestId, saml.ProtectState(requestId, StateRedirect(redirect)), options);
             return TypedResults.Redirect(location.AbsoluteUri);
         }
         catch (SamlUnavailableException)
         {
             return TypedResults.Redirect("/login?error=failed");
         }
+    }
+
+    /// <summary>Where to go after sign-in: a same-app path (<see cref="OidcAuthentication.SafeRedirect"/>) of at most <see cref="MaxRedirectLength"/>.</summary>
+    internal static string StateRedirect(string? redirect)
+    {
+        var safe = OidcAuthentication.SafeRedirect(redirect);
+        return JsonEncodedText.Encode(safe).EncodedUtf8Bytes.Length <= MaxRedirectLength ? safe : OidcAuthentication.SafeRedirect(null);
     }
 
     /// <summary>

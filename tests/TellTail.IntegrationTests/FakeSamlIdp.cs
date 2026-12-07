@@ -39,8 +39,19 @@ public sealed class FakeSamlIdp : HttpMessageHandler
     /// <summary>The identity provider's signing certificate, with its private key.</summary>
     public X509Certificate2 Certificate { get; } = CreateCertificate("idp.test");
 
-    /// <summary>How many times the metadata was fetched.</summary>
-    public int MetadataFetches { get; private set; }
+    /// <summary>How many times the metadata was fetched (or tried while <see cref="MetadataDown"/>).</summary>
+    public int MetadataFetches => _metadataFetches;
+
+    /// <summary>The metadata endpoint answers 503.</summary>
+    public bool MetadataDown { get; set; }
+
+    /// <summary>The signing certificate the metadata publishes; default <see cref="Certificate"/>.</summary>
+    public X509Certificate2? PublishedCertificate { get; set; }
+
+    /// <summary>Changes the metadata as served (to wrap it in an aggregate, say).</summary>
+    public Func<string, string>? ServeMetadata { get; set; }
+
+    private int _metadataFetches;
 
     /// <summary><see cref="Certificate"/> as PEM (public only), for <c>Auth:Saml:IdpCertificate</c>.</summary>
     public string CertificatePem => Certificate.ExportCertificatePem();
@@ -76,6 +87,8 @@ public sealed class FakeSamlIdp : HttpMessageHandler
             SignatureAlgorithm = assertion.Sha1 ? Saml2SecurityAlgorithms.RsaSha1Signature : Saml2SecurityAlgorithms.RsaSha256Signature,
             EncryptionCertificate = assertion.EncryptFor,
         };
+        config.EncryptionAlgorithm = assertion.DataEncryption ?? config.EncryptionAlgorithm;
+        config.KeyEncryptionAlgorithm = assertion.KeyEncryption ?? config.KeyEncryptionAlgorithm;
         var response = new Saml2AuthnResponse(config)
         {
             InResponseTo = assertion.RequestId is null ? null : new Saml2Id(assertion.RequestId),
@@ -152,7 +165,7 @@ public sealed class FakeSamlIdp : HttpMessageHandler
         {
             IdPSsoDescriptor = new IdPSsoDescriptor
             {
-                SigningCertificates = [X509CertificateLoader.LoadCertificate(Certificate.Export(X509ContentType.Cert))],
+                SigningCertificates = [X509CertificateLoader.LoadCertificate((PublishedCertificate ?? Certificate).Export(X509ContentType.Cert))],
                 SingleSignOnServices = [new SingleSignOnService { Binding = ProtocolBindings.HttpRedirect, Location = new Uri(SsoUrl) }],
             },
         };
@@ -166,10 +179,15 @@ public sealed class FakeSamlIdp : HttpMessageHandler
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }
 
-        MetadataFetches++;
+        Interlocked.Increment(ref _metadataFetches);
+        if (MetadataDown)
+        {
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { RequestMessage = request });
+        }
+
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new StringContent(Metadata(), Encoding.UTF8, "application/samlmetadata+xml"),
+            Content = new StringContent(ServeMetadata is { } serve ? serve(Metadata()) : Metadata(), Encoding.UTF8, "application/samlmetadata+xml"),
             RequestMessage = request,
         });
     }
@@ -213,6 +231,12 @@ public sealed class FakeSamlIdp : HttpMessageHandler
         public bool Sha1 { get; init; }
 
         public X509Certificate2? EncryptFor { get; init; }
+
+        /// <summary>Content encryption algorithm (default: the library's, AES-256-CBC).</summary>
+        public string? DataEncryption { get; init; }
+
+        /// <summary>Key transport algorithm (default: the library's, RSA-OAEP).</summary>
+        public string? KeyEncryption { get; init; }
 
         public Saml2StatusCodes Status { get; init; } = Saml2StatusCodes.Success;
     }
