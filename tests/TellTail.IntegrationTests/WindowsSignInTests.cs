@@ -591,11 +591,15 @@ public sealed class WindowsSignInTests : IAsyncDisposable
             (await Audit(admin, "outcome=failure"))[0]);
     }
 
-    [Fact]
-    public async Task With_a_directory_whose_dns_dont_name_a_domain_a_kerberos_principal_is_refused()
+    [Theory]
+    [InlineData("uid=alice,ou=people,o=corp")]
+    [InlineData(@"uid=alice,ou=people,DC=corp\2Eexample,DC=com")]
+    [InlineData(@"uid=alice,ou=people,DC=corp\.example,DC=com")]
+    public async Task With_a_directory_whose_dns_dont_name_a_domain_a_kerberos_principal_is_refused(string dn)
     {
-        // A search base such as o=corp: nothing to tell the realm's alice from another's by, so nobody signs in.
-        _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: "uid=alice,ou=people,o=corp");
+        // A search base such as o=corp: nothing to tell the realm's alice from another's by, so nobody signs in. Nor
+        // when a DC= part holds a dot, which would spell corp.example.com from other parts than the realm's.
+        _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: dn);
         var server = Server(
             [("AutoProvision", "true"), ("LdapGroups", "true"), ("Roles:Admin:0", DirectoryAdmins), ("Realms:0", "CORP.EXAMPLE.COM")],
             ldap: true);
@@ -901,6 +905,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.True(response.StatusCode == HttpStatusCode.Redirect, what);
         Assert.Equal("/login?error=ntlm", response.Headers.Location?.OriginalString);
         Assert.Empty(response.Headers.WwwAuthenticate);
+        Assert.True(response.Headers.ConnectionClose, "a handshake the handler began on the connection ends with it");
         Assert.Equal(("auth.login", "anonymous", null, "Windows: NTLM isn't allowed (Auth:Windows:AllowNtlm)"), (await Audit(admin, "outcome=failure"))[0]);
     }
 
@@ -934,6 +939,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
 
         Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
         Assert.Empty(response.Headers.WwwAuthenticate);
+        Assert.True(response.Headers.ConnectionClose);
         Assert.Equal("Windows: the browser's token is malformed", (await Audit(admin, "outcome=failure"))[0].Item4);
     }
 
@@ -991,39 +997,134 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Theory]
-    [InlineData("203.0.113.7", "203.0.113.7")]
-    [InlineData("::ffff:203.0.113.7", "203.0.113.7")]
-    [InlineData("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64")]
-    [InlineData("2001:db8:1:2::1", "2001:db8:1:2::/64")]
-    [InlineData("2001:db8:1:3::1", "2001:db8:1:3::/64")]
-    [InlineData(null, "")]
-    public void Sign_in_rate_limits_count_an_ipv6_client_by_its_64(string? address, string partition)
+    [InlineData("203.0.113.7", "203.0.113.7", null)]
+    [InlineData("::ffff:203.0.113.7", "203.0.113.7", null)]
+    [InlineData("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64")]
+    [InlineData("2001:db8:1:2::1", "2001:db8:1:2::1", "2001:db8:1:2::/64")]
+    [InlineData("2001:db8:1:3::1", "2001:db8:1:3::1", "2001:db8:1:3::/64")]
+    [InlineData(null, "", null)]
+    public void Sign_in_rate_limits_count_a_client_by_its_address_and_an_ipv6_one_by_its_64_too(
+        string? address, string partition, string? network)
     {
-        Assert.Equal(partition, ExternalSignIn.ClientPartition(address is null ? null : IPAddress.Parse(address)));
+        var ip = address is null ? null : IPAddress.Parse(address);
+        Assert.Equal(partition, ExternalSignIn.ClientPartition(ip));
+        Assert.Equal(network, ExternalSignIn.ClientNetwork(ip));
 
-        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
-        http.Connection.RemoteIpAddress = address is null ? null : IPAddress.Parse(address);
-        Assert.Equal(partition, new ExternalSignIn.BrowserRateLimit(1).GetPartition(http).PartitionKey);
+        using var services = new ServiceCollection().AddSingleton<ExternalSignIn.NetworkLimits>().BuildServiceProvider();
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = services };
+        http.Connection.RemoteIpAddress = ip;
+        Assert.Equal(partition, new ExternalSignIn.BrowserRateLimit("Test", 1).GetPartition(http).PartitionKey);
     }
 
     [Fact]
-    public async Task Password_sign_in_counts_an_ipv6_client_by_its_64()
+    public void A_browser_sign_in_limit_has_a_64_tier_of_ten_clients()
     {
-        // Each attempt from another address of the same /64: still one client.
-        var server = Track(TellTailFactory.With(new Dictionary<string, string> { ["Auth:LoginAttemptsPerMinute"] = "2" }, services =>
+        using var services = new ServiceCollection().AddSingleton<ExternalSignIn.NetworkLimits>().BuildServiceProvider();
+        var policy = new ExternalSignIn.BrowserRateLimit("Test", 2);
+        var limiters = new Dictionary<string, System.Threading.RateLimiting.RateLimiter>();
+        bool Acquire(string address)
+        {
+            var http = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = services };
+            http.Connection.RemoteIpAddress = IPAddress.Parse(address);
+            var partition = policy.GetPartition(http);
+            if (!limiters.TryGetValue(partition.PartitionKey, out var limiter))
+            {
+                limiters[partition.PartitionKey] = limiter = partition.Factory(partition.PartitionKey);
+            }
+
+            using var lease = limiter.AttemptAcquire();
+            return lease.IsAcquired;
+        }
+
+        // Each address of the /64 has its own two; refusals take nothing from the /64's twenty.
+        Assert.Equal([true, true, false, false], [Acquire("2001:db8::1"), Acquire("2001:db8::1"), Acquire("2001:db8::1"), Acquire("2001:db8::1")]);
+        Assert.Equal([true, true, false], [Acquire("2001:db8::2"), Acquire("2001:db8::2"), Acquire("2001:db8::2")]);
+        for (var i = 3; i <= 10; i++)
+        {
+            Assert.True(Acquire($"2001:db8::{i}") && Acquire($"2001:db8::{i}"));
+        }
+
+        // Twenty taken: a fresh address of the /64 gets nothing, another /64 and IPv4 their own.
+        Assert.False(Acquire("2001:db8::11"));
+        Assert.True(Acquire("2001:db8:0:1::1"));
+        Assert.True(Acquire("203.0.113.7"));
+        foreach (var limiter in limiters.Values)
+        {
+            limiter.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Password_sign_in_counts_each_ipv6_address_with_a_64_cap_and_ipv4_by_address()
+    {
+        // One attempt a minute per address; ten per /64, shared by its addresses.
+        var server = Track(TellTailFactory.With(new Dictionary<string, string> { ["Auth:LoginAttemptsPerMinute"] = "1" }, services =>
             services.AddSingleton<IStartupFilter>(new RemoteAddresses())));
         server.CreateAuthenticatedClient();
 
-        var statuses = new List<HttpStatusCode>();
-        for (var i = 1; i <= 3; i++)
+        async Task<HttpStatusCode> LoginFromAsync(string address)
         {
             var client = server.CreateClient();
             client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
-            client.DefaultRequestHeaders.Add(RemoteAddresses.Header, $"2001:db8:1:2::{i}");
-            statuses.Add((await client.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = "wrong" }, Ct)).StatusCode);
+            client.DefaultRequestHeaders.Add(RemoteAddresses.Header, address);
+            return (await client.PostAsJsonAsync("/api/auth/login", new { userName = "nobody", password = "wrong" }, Ct)).StatusCode;
         }
 
-        Assert.Equal([HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.TooManyRequests], statuses);
+        // Two hosts of one LAN (SLAAC: one /64) each get their own attempt.
+        Assert.Equal(HttpStatusCode.Unauthorized, await LoginFromAsync("2001:db8:1:2::1"));
+        Assert.Equal(HttpStatusCode.TooManyRequests, await LoginFromAsync("2001:db8:1:2::1"));
+        Assert.Equal(HttpStatusCode.Unauthorized, await LoginFromAsync("2001:db8:1:2::2"));
+
+        // A host taking a fresh address per attempt: ten for the whole /64.
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 3; i <= 11; i++)
+        {
+            statuses.Add(await LoginFromAsync($"2001:db8:1:2::{i}"));
+        }
+
+        Assert.Equal([.. Enumerable.Repeat(HttpStatusCode.Unauthorized, 8), HttpStatusCode.TooManyRequests], statuses);
+        Assert.Equal(HttpStatusCode.Unauthorized, await LoginFromAsync("2001:db8:1:3::1"));
+
+        // IPv4, as before: per address.
+        Assert.Equal(HttpStatusCode.Unauthorized, await LoginFromAsync("203.0.113.7"));
+        Assert.Equal(HttpStatusCode.TooManyRequests, await LoginFromAsync("::ffff:203.0.113.7"));
+        Assert.Equal(HttpStatusCode.Unauthorized, await LoginFromAsync("203.0.113.8"));
+    }
+
+    [Fact]
+    public async Task Wrong_passwords_never_lock_a_user_without_a_password_out_of_windows_sign_in()
+    {
+        var server = Server([("AutoProvision", "true")], extra: [("Auth:LoginAttemptsPerMinute", "100")]);
+        var admin = server.CreateAuthenticatedClient();
+        var alice = new FakeWindowsAccount(@"CORP\alice", AliceSid);
+        await SignInAsync(server, alice);
+        await CreateUserAsync(admin, "carol", "Viewer");
+        var wrong = await PasswordAnswerAsync(server, "carol", "a wrong password");
+
+        // Anyone may send wrong passwords for alice, who has no TellTail password: answered as any wrong password (and
+        // an unknown user's), counted for nothing.
+        for (var i = 0; i < 6; i++)
+        {
+            Assert.Equal(wrong, await PasswordAnswerAsync(server, "alice", "a wrong password"));
+        }
+
+        Assert.Equal(wrong, await PasswordAnswerAsync(server, "nobody", "a wrong password"));
+        Assert.Equal(
+            ("auth.login", "user", "alice", "The user has no TellTail password"),
+            (await Audit(admin, "outcome=failure"))[1]);
+        var (response, _) = await SignInAsync(server, alice);
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+
+        // A user with a password is locked out at the fifth, as before, the right password too.
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(wrong, await PasswordAnswerAsync(server, "carol", "a wrong password"));
+        }
+
+        var lockedOut = await PasswordAnswerAsync(server, "carol", "a wrong password");
+        Assert.Equal(HttpStatusCode.Unauthorized, lockedOut.Status);
+        Assert.Contains("Too many failed sign-in attempts", lockedOut.Body, StringComparison.Ordinal);
+        Assert.Equal(lockedOut, await PasswordAnswerAsync(server, "carol", TellTailFactory.AdminPassword));
     }
 
     /// <summary>
@@ -1275,6 +1376,17 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         var client = server.CreateClient();
         client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
         return (await client.PostAsJsonAsync("/api/auth/login", new { userName, password }, Ct)).StatusCode;
+    }
+
+    /// <summary>A password sign-in's answer: its status and its body without the request's trace id.</summary>
+    private static async Task<(HttpStatusCode Status, string Body)> PasswordAnswerAsync(TellTailFactory server, string userName, string password)
+    {
+        var client = server.CreateClient();
+        client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        var response = await client.PostAsJsonAsync("/api/auth/login", new { userName, password }, Ct);
+        var body = System.Text.Json.Nodes.JsonNode.Parse(await response.Content.ReadAsStringAsync(Ct))!.AsObject();
+        body.Remove("traceId");
+        return (response.StatusCode, body.ToJsonString());
     }
 
     private static async Task<List<(string, string, string?, string?)>> Audit(HttpClient admin, string query) =>

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -118,9 +119,23 @@ public static class AuthEndpoints
         }
 
         var user = userName.Length == 0 ? null : await signIn.UserManager.FindByNameAsync(userName);
-        var result = user is null || string.IsNullOrEmpty(request.Password)
-            ? Microsoft.AspNetCore.Identity.SignInResult.Failed
-            : await signIn.PasswordSignInAsync(user, request.Password, isPersistent: false, lockoutOnFailure: true);
+        var hasPassword = user is not null && await signIn.UserManager.HasPasswordAsync(user);
+        var result = Microsoft.AspNetCore.Identity.SignInResult.Failed;
+        if (!string.IsNullOrEmpty(request.Password))
+        {
+            if (hasPassword)
+            {
+                result = await signIn.PasswordSignInAsync(user!, request.Password, isPersistent: false, lockoutOnFailure: true);
+            }
+            else
+            {
+                // An unknown user, or one without a TellTail password (Windows, single sign-on, directory): no password can
+                // be right, so nothing counts toward the lockout, which would also refuse their own sign-in (anyone could
+                // lock them out). Checked against a stand-in hash all the same, so the answer takes as long as a wrong one.
+                VerifyStandInHash(signIn.UserManager, request.Password);
+            }
+        }
+
         var actor = user is null ? new AuditActor(AuditActorType.Anonymous, null, userName.Length == 0 ? null : userName) : UserEndpoints.Actor(user);
         if (result.Succeeded && user is not null)
         {
@@ -131,6 +146,7 @@ public static class AuthEndpoints
 
         var reason = user is null ? "Unknown user name"
             : string.IsNullOrEmpty(request.Password) ? "No password"
+            : !hasPassword ? "The user has no TellTail password"
             : result.IsLockedOut ? "Locked out after too many failed attempts"
             : result.IsNotAllowed ? "The user is disabled"
             : "Wrong password";
@@ -143,6 +159,17 @@ public static class AuthEndpoints
         return TypedResults.Problem(
             statusCode: StatusCodes.Status401Unauthorized,
             title: result.IsLockedOut ? "Too many failed sign-in attempts. Try again in a few minutes." : "Invalid user name or password.");
+    }
+
+    /// <summary>A hash of a random password, made once by the server's password hasher.</summary>
+    private static string? standInHash;
+
+    /// <summary>Checks <paramref name="password"/> against <see cref="standInHash"/>: the work of a wrong password, for none.</summary>
+    private static void VerifyStandInHash(UserManager<TellTailUser> users, string password)
+    {
+        var user = new TellTailUser();
+        var hash = standInHash ??= users.PasswordHasher.HashPassword(user, Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)));
+        users.PasswordHasher.VerifyHashedPassword(user, hash, password);
     }
 
     private static async Task<IResult> Logout(HttpContext http, SignInManager<TellTailUser> signIn, IAuditLog audit, CancellationToken cancellationToken)

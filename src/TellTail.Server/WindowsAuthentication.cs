@@ -180,7 +180,7 @@ public static class WindowsAuthentication
     public const string LoginPath = $"{AuthEndpoints.Path}/windows/login";
 
     /// <summary>
-    /// Windows sign-in's own rate limit (per client IP; IPv6 per /64), apart from password login's: <c>3 × Auth:LoginAttemptsPerMinute</c>
+    /// Windows sign-in's own rate limit (<see cref="ExternalSignIn.ClientLimit"/>: per client address, and per IPv6 /64), apart from password login's: <c>3 × Auth:LoginAttemptsPerMinute</c>
     /// requests to <see cref="LoginPath"/> a minute (a sign-in takes two: the challenge and the answer; three with NTLM).
     /// Every step of the handshake counts, failed ones too: the endpoint, not the authentication middleware, runs it.
     /// </summary>
@@ -216,7 +216,7 @@ public static class WindowsAuthentication
 
         var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
         var perMinute = 3 * Math.Max(1, auth.LoginAttemptsPerMinute);
-        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new ExternalSignIn.BrowserRateLimit(perMinute)));
+        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new ExternalSignIn.BrowserRateLimit(RateLimit, perMinute)));
     }
 
     /// <summary>
@@ -393,6 +393,11 @@ public static class WindowsAuthentication
         if (!options.Value.AllowNtlm && NegotiateToken.Inspect(http.Request) is { } offered and not NegotiateTokenKind.Kerberos)
         {
             await signIn.RefuseTokenAsync(offered, cancellationToken);
+
+            // The handler may hold a handshake it began on this connection (it answers a Kerberos-first SPNEGO token that
+            // lists NTLM with a step of its own), which this step leaves unfinished: the connection's next request
+            // without Authorization would fail for it. Closing the connection ends it.
+            http.Response.Headers.Connection = "close";
             return TypedResults.Redirect(offered == NegotiateTokenKind.NotKerberos ? "/login?error=ntlm" : "/login?error=failed");
         }
 

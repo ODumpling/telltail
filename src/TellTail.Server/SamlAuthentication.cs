@@ -64,7 +64,7 @@ public static class SamlAuthentication
     internal const int MaxRedirectLength = 512;
 
     /// <summary>
-    /// SAML sign-in's own rate limit (per client IP), apart from password login's: starting sign-in and the assertion
+    /// SAML sign-in's own rate limit (<see cref="ExternalSignIn.ClientLimit"/>), apart from password login's: starting sign-in and the assertion
     /// consumer each take one of <c>3 × Auth:LoginAttemptsPerMinute</c> a minute.
     /// </summary>
     internal const string RateLimit = "Saml";
@@ -97,7 +97,7 @@ public static class SamlAuthentication
 
         var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
         var perMinute = 3 * Math.Max(1, auth.LoginAttemptsPerMinute);
-        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new ExternalSignIn.BrowserRateLimit(perMinute)));
+        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new ExternalSignIn.BrowserRateLimit(RateLimit, perMinute)));
     }
 
     /// <summary>

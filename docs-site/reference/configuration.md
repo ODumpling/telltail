@@ -123,7 +123,7 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Auth:Enabled` | `true` | `false` opens every API and skips setup and sign-in (local development only; ingest keys unaffected) |
-| `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client IP per minute (an IPv6 client counts by its /64). SAML and Windows sign-in have their own limits, three times this: starting SAML sign-in and its assertion consumer each take one, and so does each step of a Windows handshake |
+| `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client address per minute; an IPv6 /64 gets ten times this, shared by its addresses (see [rate limits](/operations/security#sign-in-rate-limits)). SAML and Windows sign-in have their own limits, three times this: starting SAML sign-in and its assertion consumer each take one, and so does each step of a Windows handshake |
 | `Auth:RequireHttps` | `false` | `true` takes UI and API requests over HTTPS only: plain HTTP is redirected (or refused with `403` when no HTTPS port is known), HTTPS responses send HSTS, and sign-in cookies are `Secure`. Ingest and `/health/*` stay on plain HTTP. See [HTTPS](/operations/security#https) |
 | `Auth:Oidc:Authority` | — | OIDC issuer URL. Setting it turns single sign-on on |
 | `Auth:Oidc:ClientId` | — | Client id at the provider |

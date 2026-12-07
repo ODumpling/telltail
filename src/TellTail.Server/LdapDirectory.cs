@@ -632,7 +632,8 @@ public static class LdapFilter
     public static string? DnsDomainOf(string dn)
     {
         var labels = RdnParts(dn).Where(p => p.Type.Equals("dc", StringComparison.OrdinalIgnoreCase)).Select(p => Decode(p.Value)).ToList();
-        return labels.Count == 0 || labels.Any(l => l.Length == 0) ? null : string.Join('.', labels);
+        // A label holding a dot once unescaped (DC=corp\2Eexample) would spell a domain its parts don't: none, failing closed.
+        return labels.Count == 0 || labels.Any(l => l.Length == 0 || l.Contains('.', StringComparison.Ordinal)) ? null : string.Join('.', labels);
     }
 
     /// <summary>The RDNs of <paramref name="dn"/> as (type, value), split on unescaped <c>,</c> and the first unescaped <c>=</c>.</summary>

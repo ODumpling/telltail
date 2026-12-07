@@ -149,14 +149,9 @@ public static class UserAuthentication
         builder.Services.AddRateLimiter(limiter =>
         {
             limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-            limiter.AddPolicy(LoginRateLimit, http => RateLimitPartition.GetFixedWindowLimiter(
-                ExternalSignIn.ClientPartition(http.Connection.RemoteIpAddress),
-                _ => new FixedWindowRateLimiterOptions
-                {
-                    PermitLimit = Math.Max(1, options.LoginAttemptsPerMinute),
-                    Window = TimeSpan.FromMinutes(1),
-                }));
+            limiter.AddPolicy(LoginRateLimit, http => ExternalSignIn.ClientLimit(http, LoginRateLimit, Math.Max(1, options.LoginAttemptsPerMinute)));
         });
+        builder.Services.AddSingleton<ExternalSignIn.NetworkLimits>();
 
         builder.Services.AddSingleton<UserGate>();
         return builder;
