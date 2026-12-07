@@ -63,6 +63,7 @@ Notable changes, newest first. Breaking changes are marked **Breaking**.
 
 ### Fixed
 
+- Scaled mode: a user change (setup, user management, a single sign-on sign-in that creates or updates a user, a metadata restore) waits as long as another node is making one, instead of failing with a 500 after 30 seconds (the metadata store's command timeout). Cancelling the request still stops the wait.
 - Wrong passwords for an OIDC user without a TellTail password no longer count toward the lockout: anyone could lock them out of their own single sign-on for 5 minutes, again and again. They are answered as any wrong password.
 - An unknown user name, or a disabled or locked-out user, could be told from a wrong password by how quickly the password form answered. Their password is now checked against a stand-in hash, so the answer takes about as long as a wrong password's.
 - The Windows service install and uninstall scripts (server and agent) wait up to 60 seconds for the stopped service's process to exit, as intended. Before, the wait could end at once and the script failed with "did not exit within 60 s" while the process was still exiting.

@@ -32,19 +32,7 @@ public static class LookupTableStore
         var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         try
         {
-            if (db.Database.IsNpgsql())
-            {
-                var timeout = db.Database.GetCommandTimeout();
-                db.Database.SetCommandTimeout(0);
-                try
-                {
-                    await db.Database.ExecuteSqlAsync($"SELECT pg_advisory_xact_lock({LockKey})", cancellationToken);
-                }
-                finally
-                {
-                    db.Database.SetCommandTimeout(timeout);
-                }
-            }
+            await db.Database.WaitForTransactionLockAsync(LockKey, cancellationToken);
 
             Holders.AddOrUpdate(db.Database.CurrentTransaction!, new());
             return new LookupTableLock(transaction);
