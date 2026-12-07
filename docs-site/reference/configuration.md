@@ -124,7 +124,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:S3:Buckets:<n>:Name` | — | Required: names the input in metrics, health and logs, and keys its saved progress (at most 100 letters, digits, `.`, `_` or `-`; unique, ignoring case) |
 | `Ingest:S3:Buckets:<n>:Bucket` | — | Required: the bucket to read |
 | `Ingest:S3:Buckets:<n>:Prefix` | — | Read only keys starting with this (`app/`). Inputs on one bucket must not overlap (one prefix starting with another) |
-| `Ingest:S3:Buckets:<n>:ServiceUrl` | — | An S3-compatible service's URL (`https://minio.internal:9000`). Unset: AWS S3 |
+| `Ingest:S3:Buckets:<n>:ServiceUrl` | — | An S3-compatible service's URL (`https://minio.internal:9000`), with no user name or password. Unset: AWS S3 |
 | `Ingest:S3:Buckets:<n>:Region` | — | Region. Unset: from the AWS environment for AWS, `us-east-1` with `ServiceUrl` |
 | `Ingest:S3:Buckets:<n>:ForcePathStyle` | `false` | Address the bucket in the path rather than the host name, as most self-hosted services need |
 | `Ingest:S3:Buckets:<n>:AccessKeyId` | — | Access key, with `SecretAccessKey`. Unset: AWS's usual credential sources (environment, profile, instance or pod role) |
@@ -135,7 +135,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:S3:Buckets:<n>:StartFrom` | `Now` | When the input first starts: `Now` skips objects last modified before then (the service's time, or the server's less 5 minutes), `Beginning` reads them all |
 | `Ingest:S3:Buckets:<n>:PollInterval` | `00:01:00` | How often the bucket is listed (1 second to 1 day) |
 | `Ingest:S3:Buckets:<n>:AfterRead` | `Keep` | What happens to a read object: `Keep`, `Delete` or `Move` (to `MoveToPrefix`) |
-| `Ingest:S3:Buckets:<n>:MoveToPrefix` | — | With `AfterRead=Move` (required): the prefix that replaces `Prefix` in a moved object's key; must not overlap `Prefix` or another input's prefix (neither starting with the other) |
+| `Ingest:S3:Buckets:<n>:MoveToPrefix` | — | With `AfterRead=Move` (required): the prefix that replaces `Prefix` in a moved object's key; must not overlap `Prefix`, another input's prefix or another input's `MoveToPrefix` (neither starting with the other) |
 | `Ingest:S3:Buckets:<n>:MaxLineBytes` | `1048576` | A longer line is cut (text) or skipped (JSON, CLEF) (1 to 16777216) |
 | `Ingest:S3:Buckets:<n>:MaxObjectBytes` | `10737418240` | An object is read up to this many bytes (decompressed), then given up as unreadable |
 | `Ingest:S3:Buckets:<n>:Properties:<Property>` | — | Added to every event as text, overriding a property of the same name |

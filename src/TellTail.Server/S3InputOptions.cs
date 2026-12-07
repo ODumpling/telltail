@@ -124,8 +124,16 @@ public sealed class S3BucketOptions
     /// <summary>The service URL normalised (<see cref="NormalizeEndpoint"/>): empty for AWS.</summary>
     internal string Endpoint => NormalizeEndpoint(ServiceUrl);
 
-    /// <summary>Where the bucket is, for telling two inputs on one bucket apart: the normalised service URL and the bucket.</summary>
-    internal (string Endpoint, string Bucket) Location => (Endpoint, Bucket?.Trim() ?? "");
+    /// <summary>
+    /// Where the bucket is, for telling two inputs on one bucket apart: the normalised service URL and the bucket. Any AWS
+    /// endpoint (a host under <c>amazonaws.com</c>, as <c>https://s3.eu-west-1.amazonaws.com</c>) is AWS, as unset is: a
+    /// bucket name is AWS-wide, whatever the region or endpoint it is reached by.
+    /// </summary>
+    internal (string Endpoint, string Bucket) Location => (IsAws(Endpoint) ? "" : Endpoint, Bucket?.Trim() ?? "");
+
+    private static bool IsAws(string endpoint) =>
+        Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
+        && (uri.Host.EndsWith(".amazonaws.com", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".amazonaws.com.cn", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// A service URL as saved and compared, so writing it another way (the scheme's or host's case, the default port, a
@@ -145,7 +153,9 @@ public sealed class S3BucketOptions
 /// Two inputs on one bucket with overlapping prefixes (one starts with the other) would both read the objects under the
 /// longer one, storing them twice, and one deleting or moving them would take them from the other: refused. So is an
 /// input whose <see cref="S3BucketOptions.MoveToPrefix"/> overlaps its own prefix or another's (either starting with the
-/// other), since it could move objects where they are read again.
+/// other), since it could move objects where they are read again, and two inputs whose <c>MoveToPrefix</c> overlap, since
+/// objects moved by both could get the same key. Inputs are on one bucket when their bucket and service URL match, any AWS
+/// endpoint counting as AWS (<see cref="S3BucketOptions.Location"/>).
 /// </remarks>
 internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
 {
@@ -181,6 +191,11 @@ internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
                     || input.Endpoint.Length > S3InputState.MaxEndpointLength))
             {
                 errors.Add($"{at}:ServiceUrl must be an http or https URL (at most {S3InputState.MaxEndpointLength} characters).");
+            }
+            else if (Uri.TryCreate(input.ServiceUrl?.Trim(), UriKind.Absolute, out var withUser) && withUser.UserInfo.Length > 0)
+            {
+                // It would be saved (and logged) with the URL: credentials go in AccessKeyId and SecretAccessKey.
+                errors.Add($"{at}:ServiceUrl must not hold a user name or password; set AccessKeyId and SecretAccessKey.");
             }
 
             if (string.IsNullOrEmpty(input.AccessKeyId) != string.IsNullOrEmpty(input.SecretAccessKey))
@@ -271,14 +286,23 @@ internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
                         + "on the same bucket: both would read (and store) the same objects.");
                 }
 
-                if (input.AfterRead == S3AfterRead.Move && !string.IsNullOrEmpty(input.MoveToPrefix) && Overlap(input.MoveToPrefix, other.PrefixOrEmpty))
+                if (Moves(input) && Overlap(input.MoveToPrefix!, other.PrefixOrEmpty))
                 {
                     errors.Add($"{input.Setting(i)}:MoveToPrefix '{input.MoveToPrefix}' overlaps the prefix '{other.PrefixOrEmpty}' of input '{other.Name}' "
                         + "(one starts with the other): it could read the moved objects again.");
                 }
+
+                if (j < i && Moves(input) && Moves(other) && Overlap(input.MoveToPrefix!, other.MoveToPrefix!))
+                {
+                    // a/x.log and b/x.log, both moved to archive/, would both be archive/x.log: the second move overwrites the first.
+                    errors.Add($"{input.Setting(i)}:MoveToPrefix '{input.MoveToPrefix}' overlaps the MoveToPrefix '{other.MoveToPrefix}' of input '{other.Name}' "
+                        + "on the same bucket (one starts with the other): objects moved by both could get the same key, one overwriting the other.");
+                }
             }
         }
     }
+
+    private static bool Moves(S3BucketOptions input) => input.AfterRead == S3AfterRead.Move && !string.IsNullOrEmpty(input.MoveToPrefix);
 
     /// <summary>One prefix starts with the other: some key can be under both.</summary>
     private static bool Overlap(string a, string b) => a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal);

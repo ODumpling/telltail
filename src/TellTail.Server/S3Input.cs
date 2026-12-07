@@ -159,7 +159,8 @@ internal interface IObjectStoreFactory
 /// again since it was listed is passed over quietly (the next poll lists what is there now). Only a failure to list the
 /// bucket, store events (the API key too) or save progress ends the poll; the next one tries again.</item>
 /// <item>Health (<see cref="InputStatus"/>) shows a failed poll until one succeeds; an object that failed, waits to be
-/// tried again or whose delete or move failed, for that poll; and an object given up, until another is read to its end.</item>
+/// tried again or whose delete or move failed, for that poll; and an object given up, for that poll and then until another is
+/// read to its end.</item>
 /// <item>Rows of objects no longer listed are deleted, so the store holds about one row per object under the prefix;
 /// listing every object each poll, its cost grows with them too: keep the prefix small (a lifecycle rule, or
 /// <see cref="S3BucketOptions.AfterRead"/>).</item>
@@ -362,7 +363,7 @@ internal sealed partial class S3BucketReader(
             if (await ReadLinesAsync(state, item, content, skip, cancellationToken, storeToken) is { } gaveUp)
             {
                 metrics.GaveUp(_name, gaveUp.Reason);
-                _gaveUp = $"{gaveUp.Error} Given up until it changes.";
+                GaveUp($"{gaveUp.Error} Given up until it changes.");
                 return;
             }
 
@@ -418,8 +419,8 @@ internal sealed partial class S3BucketReader(
         {
             var path = $"s3://{options.Bucket}/{item.Key}";
             var gzip = IsGzip(item.Key, content);
-            Stream stream = gzip ? new GZipStream(content.Stream, CompressionMode.Decompress, leaveOpen: true) : content.Stream;
-            await using var reader = new BoundedLineReader(stream, options.MaxLineBytes, Math.Max(0, options.MaxObjectBytes - content.Start));
+            await using var gunzip = gzip ? new GZipStream(content.Stream, CompressionMode.Decompress, leaveOpen: true) : null;
+            await using var reader = new BoundedLineReader(gunzip ?? content.Stream, options.MaxLineBytes, Math.Max(0, options.MaxObjectBytes - content.Start));
 
             // Resumed by a range: the lines before it aren't read at all, so are counted as read.
             long lines = content.Start > 0 ? skip : 0, bytes = 0;
@@ -555,14 +556,17 @@ internal sealed partial class S3BucketReader(
         batch.Clear();
 
         // Progress: the failures in a row (and the back-off) start over, so an object read a bit further on each try of a
-        // flaky connection is never given up.
+        // flaky connection is never given up. Lines never go down; nor does the offset, unless this save has none (read
+        // compressed, from its start), which clears it: a row resumed uncompressed, then read as gzip at the same ETag
+        // (Compression or the Content-Encoding changed), is saved (else read again every poll, never done), and a later
+        // uncompressed read starts at 0 skipping the lines stored, not at an offset that isn't where they end.
         var now = time.GetUtcNow();
         var error = completed ? gaveUp : null;
         await SaveAsync(
             state,
             item,
             rows => rows
-                .Where(o => o.Lines <= lines && o.Offset <= offset && !o.Completed)
+                .Where(o => o.Lines <= lines && (offset == 0 || o.Offset <= offset) && !o.Completed)
                 .ExecuteUpdateAsync(
                     s => s
                         .SetProperty(o => o.Lines, lines)
@@ -606,13 +610,23 @@ internal sealed partial class S3BucketReader(
         {
             metrics.GaveUp(_name, failure.Reason);
             LogGaveUp(failure, _name, item.Key, failures);
-            _gaveUp = $"{failure.Message} Given up until it changes.";
+            GaveUp($"{failure.Message} Given up until it changes.");
         }
         else
         {
             LogObjectFailed(failure, _name, item.Key, failures, retryAt!.Value);
             _objectError ??= $"{failure.Message} Trying it again from {retryAt:O}.";
         }
+    }
+
+    /// <summary>
+    /// For the health check: an object was given up. Its poll is degraded whatever is read after it in that poll
+    /// (<see cref="_objectError"/>), and the polls after it too until another object is read to its end (<see cref="_gaveUp"/>).
+    /// </summary>
+    private void GaveUp(string error)
+    {
+        _gaveUp = error;
+        _objectError ??= error;
     }
 
     /// <summary>The poll interval, doubling with each failure in a row, up to <see cref="MaxRetryDelay"/>.</summary>

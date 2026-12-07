@@ -186,6 +186,32 @@ jobs:
           curl -fsS -b cookies http://localhost:5341/api/events
           docker exec telltail test -f /data/hot.duckdb
 
+      # The arm64 image, build only: its web and SDK stages run natively, the runtime stage's steps under QEMU. Checks
+      # the image holds the arm64 builds of its native libraries (DuckDB, librdkafka, SQLite).
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Build arm64 image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: telltail:ci-arm64
+          cache-from: type=gha,scope=arm64
+          cache-to: type=gha,mode=max,scope=arm64
+
+      - name: Check arm64 native libraries
+        run: |
+          id=$(docker create --platform linux/arm64 telltail:ci-arm64)
+          docker cp "$id:/app" "$RUNNER_TEMP/arm64"
+          docker rm "$id"
+          for lib in libduckdb.so librdkafka.so libe_sqlite3.so; do
+            file -L "$RUNNER_TEMP/arm64/$lib" | tee /dev/stderr | grep -q 'ARM aarch64'
+          done
+          test "$(docker image inspect -f '{{.Architecture}}' telltail:ci-arm64)" = arm64
+
       - name: Build agent image
         uses: docker/build-push-action@v7
         with:

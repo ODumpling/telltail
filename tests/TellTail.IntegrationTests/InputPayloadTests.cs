@@ -215,6 +215,9 @@ public sealed class InputPayloadTests
 
                 // logs/app moving to logs/ would take logs/appapp.log to logs/app.log, under its own prefix.
                 new S3BucketOptions { Name = "own", Bucket = "own", Prefix = "logs/app", AfterRead = S3AfterRead.Move, MoveToPrefix = "logs/" },
+
+                // Credentials belong in AccessKeyId and SecretAccessKey, not the saved URL.
+                new S3BucketOptions { Name = "userinfo", Bucket = "logs", ServiceUrl = "https://user:secret@minio.internal:9000" },
             ],
         };
 
@@ -232,6 +235,7 @@ public sealed class InputPayloadTests
                 "Ingest:S3:Buckets:2:MoveToPrefix is only used with AfterRead Move.",
                 "Ingest:S3:Buckets:2:MaxObjectBytes must be positive.",
                 "Ingest:S3:Buckets:3:MoveToPrefix must not overlap Prefix ('logs/app'): neither may start with the other, or moved objects could be read again.",
+                "Ingest:S3:Buckets:4:ServiceUrl must not hold a user name or password; set AccessKeyId and SecretAccessKey.",
             ],
             result.Failures);
     }
@@ -257,6 +261,14 @@ public sealed class InputPayloadTests
                 // The same service written two ways.
                 new S3BucketOptions { Name = "norm-a", Bucket = "norm", Prefix = "x/", ServiceUrl = "https://s3.example.com" },
                 new S3BucketOptions { Name = "norm-b", Bucket = "norm", Prefix = "x/", ServiceUrl = "HTTPS://S3.Example.com:443/" },
+
+                // AWS unset and AWS by a regional endpoint: one bucket.
+                new S3BucketOptions { Name = "aws-a", Bucket = "shared", Prefix = "a/" },
+                new S3BucketOptions { Name = "aws-b", Bucket = "shared", Prefix = "a/", ServiceUrl = "https://s3.eu-west-1.amazonaws.com" },
+
+                // a/x.log and b/x.log would both be moved to archive/x.log.
+                new S3BucketOptions { Name = "move-a", Bucket = "arch", Prefix = "a/", AfterRead = S3AfterRead.Move, MoveToPrefix = "archive/" },
+                new S3BucketOptions { Name = "move-b", Bucket = "arch", Prefix = "b/", AfterRead = S3AfterRead.Move, MoveToPrefix = "archive/" },
             ],
         };
 
@@ -269,6 +281,8 @@ public sealed class InputPayloadTests
                 "Ingest:S3:Buckets:4:Prefix 'app' overlaps the prefix 'app/' of input 'elsewhere' on the same bucket: both would read (and store) the same objects.",
                 "Ingest:S3:Buckets:6:MoveToPrefix 'done' overlaps the prefix 'done/' of input 'done' (one starts with the other): it could read the moved objects again.",
                 "Ingest:S3:Buckets:9:Prefix 'x/' overlaps the prefix 'x/' of input 'norm-a' on the same bucket: both would read (and store) the same objects.",
+                "Ingest:S3:Buckets:11:Prefix 'a/' overlaps the prefix 'a/' of input 'aws-a' on the same bucket: both would read (and store) the same objects.",
+                "Ingest:S3:Buckets:13:MoveToPrefix 'archive/' overlaps the MoveToPrefix 'archive/' of input 'move-a' on the same bucket (one starts with the other): objects moved by both could get the same key, one overwriting the other.",
             ],
             result.Failures);
     }

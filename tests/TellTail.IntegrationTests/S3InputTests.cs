@@ -257,6 +257,65 @@ public sealed class S3InputTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task An_object_given_up_degrades_its_poll_though_another_is_read_after_it()
+    {
+        _bucket.Put("app/a.gz", Encoding.UTF8.GetBytes("not gzip at all"), lastModified: DateTimeOffset.UtcNow.AddMinutes(-1));
+        _bucket.Put("app/b.json", Lines("b"));
+        var server = Start(new Dictionary<string, string>());
+        var status = new InputStatus("s3", "archive");
+        var sink = new RecordingSink();
+
+        // One poll (the next is an hour away): a.gz given up, then b.json read to its end.
+        using var term = new CancellationTokenSource();
+        var run = Reader(server, ReaderOptions(pollInterval: TimeSpan.FromHours(1)), sink, status).RunAsync(term.Token);
+        await Until(() => status.LastError is not null || status.LastSuccessAt is not null);
+        await term.CancelAsync();
+        await run;
+
+        Assert.Equal([1], sink.Batches.Where(b => b > 0));
+        Assert.Null(status.LastSuccessAt);
+        Assert.Contains("app/a.gz: Not gzip, or corrupt. Given up until it changes.", status.LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_row_resumed_uncompressed_and_then_read_as_gzip_completes_once()
+    {
+        // Lines 1 to 3, the first stored before by an uncompressed read (to byte 5) at the same ETag.
+        _bucket.Put("app/c.json.gz", Gzip(Lines("one", "two", "three")));
+        var server = Start(new Dictionary<string, string>());
+        await SeedAsync(server, "app/c.json.gz", lines: 1, offset: 5);
+        var sink = new RecordingSink();
+        var reader = Reader(server, ReaderOptions(), sink);
+
+        await reader.PollAsync(_bucket, Ct, Ct);
+        var row = Assert.Single(await ObjectsAsync(server));
+        Assert.Equal((3L, 0L, true, false), (row.Lines, row.Offset, row.Completed, row.Unreadable));
+        Assert.Equal(2, sink.Batches.Sum());
+
+        // Done: not read (or stored) again.
+        await reader.PollAsync(_bucket, Ct, Ct);
+        Assert.Equal(2, sink.Batches.Sum());
+        Assert.Equal(2, _bucket.OpensOf("app/c.json.gz"));
+    }
+
+    [Fact]
+    public async Task A_row_resumed_uncompressed_and_then_read_as_gzip_that_isnt_is_given_up_once()
+    {
+        _bucket.Put("app/c.json", Lines("one", "two", "three"));
+        var server = Start(new Dictionary<string, string>());
+        await SeedAsync(server, "app/c.json", lines: 1, offset: 5);
+        var reader = Reader(server, ReaderOptions(compression: S3Compression.Gzip), new RecordingSink());
+
+        await reader.PollAsync(_bucket, Ct, Ct);
+        var row = Assert.Single(await ObjectsAsync(server));
+        Assert.Equal((1L, 0L, true, true), (row.Lines, row.Offset, row.Completed, row.Unreadable));
+        var opens = _bucket.OpensOf("app/c.json");
+
+        await reader.PollAsync(_bucket, Ct, Ct);
+        Assert.Equal(opens, _bucket.OpensOf("app/c.json"));
+    }
+
+    [Fact]
     public async Task An_object_gone_since_it_was_listed_is_passed_over_quietly()
     {
         // Part-way read (a broken download), then deleted though still listed (a listing lagging behind).
@@ -601,6 +660,33 @@ public sealed class S3InputTests : IAsyncDisposable
     }
 
     private void Services(IServiceCollection services) => services.AddSingleton<IObjectStoreFactory>(_bucket);
+
+    /// <summary>The input of <see cref="Settings"/>, for a reader driven by the test (<see cref="Reader"/>).</summary>
+    private static S3BucketOptions ReaderOptions(S3Compression compression = S3Compression.Auto, TimeSpan? pollInterval = null) => new()
+    {
+        Name = "archive",
+        Bucket = "logs",
+        Prefix = "app/",
+        StartFrom = S3StartFrom.Beginning,
+        Compression = compression,
+        PollInterval = pollInterval ?? TimeSpan.FromSeconds(1),
+    };
+
+    /// <summary>A reader of <paramref name="options"/> driven by the test, on a server with no input configured.</summary>
+    private S3BucketReader Reader(TellTailFactory server, S3BucketOptions options, IInputSink sink, InputStatus? status = null) => new(
+        options, _bucket, sink, server.Services.GetRequiredService<IServiceScopeFactory>(), server.Services.GetRequiredService<IngestMetrics>().S3,
+        status ?? new InputStatus("s3", options.Name!), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<S3BucketReader>.Instance);
+
+    /// <summary>Saves the input of <see cref="ReaderOptions"/> with <paramref name="key"/> part-way read at its current ETag.</summary>
+    private async Task SeedAsync(TellTailFactory server, string key, long lines, long offset)
+    {
+        var item = await _bucket.ListAsync("app/", Ct).SingleAsync(o => o.Key == key, Ct);
+        using var scope = server.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        db.S3Inputs.Add(new S3InputState { Name = "archive", Bucket = "logs", Prefix = "app/", CreatedAt = DateTimeOffset.UtcNow });
+        db.S3InputObjects.Add(new S3InputObject { Input = "archive", Key = key, ETag = item.ETag, Lines = lines, Offset = offset, UpdatedAt = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync(Ct);
+    }
 
     private TellTailFactory Start(Dictionary<string, string> settings, Action<IServiceCollection>? services = null)
     {
