@@ -181,6 +181,25 @@ describe('Login', () => {
     expect(screen.getByRole('form', { name: 'Sign in' })).toBeInTheDocument()
   })
 
+  it('offers SAML sign-in when configured, alone or beside OIDC, keeping the way back', async () => {
+    stubApi(() => ({ ...signedOut, saml: { displayName: 'Acme SAML' } }))
+
+    const { unmount } = renderApp('/events?filter=Level')
+
+    const link = await screen.findByRole('link', { name: 'Sign in with Acme SAML' })
+    expect(link).toHaveAttribute('href', `/api/auth/saml/login?redirect=${encodeURIComponent('/events?filter=Level')}`)
+    expect(screen.getByText('or use your TellTail password')).toBeInTheDocument()
+    expect(screen.getByLabelText('User name')).not.toHaveFocus()
+    unmount()
+
+    stubApi(() => ({ ...signedOut, oidc: { displayName: 'Acme SSO' }, saml: { displayName: 'Acme SAML' } }))
+    renderApp('/login')
+
+    const links = await screen.findAllByRole('link', { name: /^Sign in with/ })
+    expect(links.map((l) => l.textContent)).toEqual(['Sign in with Acme SSO', 'Sign in with Acme SAML'])
+    expect(screen.getAllByText('or use your TellTail password')).toHaveLength(1)
+  })
+
   it('has no single sign-on button when it is not configured', async () => {
     stubApi(() => signedOut)
 
@@ -207,6 +226,15 @@ describe('Login', () => {
 
     const form = await screen.findByRole('form', { name: 'Sign in' })
     expect(within(form).getByRole('alert')).toHaveTextContent('Your account can’t sign in to TellTail. Ask an admin for access.')
+  })
+
+  it('explains a rate-limited single sign-on', async () => {
+    stubApi(() => ({ ...signedOut, saml: { displayName: 'Acme SAML' } }))
+
+    renderApp('/login?error=busy')
+
+    const form = await screen.findByRole('form', { name: 'Sign in' })
+    expect(within(form).getByRole('alert')).toHaveTextContent('Too many sign-ins from your network. Try again in a minute.')
   })
 
   it('skips setup and login when sign-in is disabled', async () => {

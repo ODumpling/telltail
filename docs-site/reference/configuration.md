@@ -133,7 +133,7 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Auth:Enabled` | `true` | `false` opens every API and skips setup and sign-in (local development only; ingest keys unaffected) |
-| `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client IP per minute |
+| `Auth:LoginAttemptsPerMinute` | `10` | Setup and sign-in attempts allowed per client IP per minute. SAML sign-in has its own limit, three times this: starting sign-in and the assertion consumer each take one |
 | `Auth:RequireHttps` | `false` | `true` takes UI and API requests over HTTPS only: plain HTTP is redirected (or refused with `403` when no HTTPS port is known), HTTPS responses send HSTS, and sign-in cookies are `Secure`. Ingest and `/health/*` stay on plain HTTP. See [HTTPS](/operations/security#https) |
 | `Auth:Oidc:Authority` | — | OIDC issuer URL. Setting it turns single sign-on on |
 | `Auth:Oidc:ClientId` | — | Client id at the provider |
@@ -166,6 +166,29 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | `Auth:Ldap:LinkLocalUsers` | `false` | Link a local user whose user name equals the directory account's only `UserNameAttribute` value exactly (ignoring ASCII case) to that account the first time it signs in (their TellTail password is removed). Never links an Admin. Until linked, their sign-ins send the typed password to the directory first |
 | `Auth:Ldap:DefaultRole` | `Viewer` | Role for new users and for mapped users whose groups match nothing; `none` refuses them |
 | `Auth:Ldap:Roles:<Role>` | — | List of groups (DNs, recommended, or group names) granting `Admin`, `Editor` or `Viewer` (`Auth:Ldap:Roles:Admin:0=cn=telltail-admins,ou=groups,dc=example,dc=com`). A name matches a group of that name in any OU, so startup warns about it. When set, the directory owns the roles of its users |
+| `Auth:Saml:IdpMetadataUrl` | — | HTTPS URL of the identity provider's SAML metadata (entity ID, single sign-on URL, signing certificates). Setting it, or `IdpSsoUrl`, turns SAML sign-in on. See [SAML sign-in](/operations/security#single-sign-on-saml) |
+| `Auth:Saml:IdpMetadataRefreshInterval` | `01:00:00` | How long fetched metadata is used before it is fetched again; a failed fetch keeps the last good one (with none, sign-in fails at once) and is retried after a minute, not sooner. A signature no known certificate verifies fetches it early, at most once a minute, to pick up a rotated certificate |
+| `Auth:Saml:IdpEntityId` | — | The identity provider's entity ID (the `Issuer` of its responses). Required without metadata; with it, checked against the metadata's, and required when the metadata URL serves an `EntitiesDescriptor` aggregate (it picks the identity provider's entry) |
+| `Auth:Saml:IdpSsoUrl` | — | Without metadata: the identity provider's single sign-on URL (HTTP-Redirect binding) |
+| `Auth:Saml:IdpCertificate` | — | The identity provider's signing certificate(s): PEM (several for a rollover) or base64 DER. Required without metadata; with it, trusted instead of the metadata's certificates |
+| `Auth:Saml:IdpCertificateFile` | — | File holding `IdpCertificate` (PEM or DER), relative to the content root |
+| `Auth:Saml:BaseUrl` | — | TellTail's public URL as browsers reach it, such as `https://telltail.example.com` (required). The assertion consumer is `{BaseUrl}/api/auth/saml/acs` |
+| `Auth:Saml:EntityId` | — | TellTail's entity ID at the identity provider. Unset: `{BaseUrl}/api/auth/saml/metadata` |
+| `Auth:Saml:DisplayName` | `SAML single sign-on` | Sign-in button text: "Sign in with …" |
+| `Auth:Saml:NameIdFormat` | `urn:oasis:names:tc:SAML:2.0:nameid-format:persistent` | NameID format asked for, and the only one accepted; empty asks for none and accepts any (the identity provider's choice), and then the same NameID value in two formats maps to one user. Transient NameIDs are always refused |
+| `Auth:Saml:AllowUnspecifiedNameIdFormat` | `false` | Also accept a NameID with no format, or `urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified`, while `NameIdFormat` is set; only for an identity provider that sends its persistent identifier so |
+| `Auth:Saml:UserNameAttribute` | — | Attribute naming new users (unset: their email, else the NameID) and, with `LinkLocalUsers`, matched to local user names (unset: the NameID) |
+| `Auth:Saml:EmailAttribute` | `email` | Attribute giving a new user's email |
+| `Auth:Saml:RoleAttribute` | `groups` | Attribute holding the user's groups or roles, matched against `Roles` |
+| `Auth:Saml:Roles:<Role>` | — | List of `RoleAttribute` values granting `Admin`, `Editor` or `Viewer` (`Auth:Saml:Roles:Admin:0=telltail-admins`). When set, the identity provider owns the roles of its users |
+| `Auth:Saml:AutoProvision` | `false` | Create unknown users on their first sign-in |
+| `Auth:Saml:LinkLocalUsers` | `false` | Link a local user whose user name equals the assertion's user name exactly (ignoring ASCII case) to that identity the first time it signs in (their TellTail password is removed). Never links an Admin |
+| `Auth:Saml:DefaultRole` | `Viewer` | Role for new users and for mapped users whose attribute matches nothing; `none` refuses them (needs `Roles`) |
+| `Auth:Saml:ClockSkew` | `00:02:00` | Clock difference allowed with the identity provider when checking an assertion's validity period (at most 10 minutes) |
+| `Auth:Saml:AllowSha1` | `false` | Accept SHA-1 signatures and digests, which can be forged with enough effort; only for an identity provider that can't use SHA-256 |
+| `Auth:Saml:CertificateFile` | — | PFX file (relative to the content root) with TellTail's own certificate and RSA private key: decrypts encrypted assertions and, with `SignAuthnRequests`, signs sign-in requests. Published in TellTail's metadata |
+| `Auth:Saml:CertificatePassword` | — | Password of that PFX file |
+| `Auth:Saml:SignAuthnRequests` | `false` | Sign sign-in requests with `CertificateFile` |
 | `DataProtection:CertificatePath` | — | PFX file (relative to the content root) whose certificate encrypts new sign-in cookie keys; it must hold the private key |
 | `DataProtection:CertificatePassword` | — | Password of that PFX file |
 

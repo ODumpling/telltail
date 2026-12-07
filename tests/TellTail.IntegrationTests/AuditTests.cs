@@ -36,6 +36,12 @@ public sealed class AuditTests : IAsyncDisposable
         {
             ["HttpChecks:AllowedMethods"] = "GET, POST",
             ["Plugins:Path"] = Path.Combine(AppContext.BaseDirectory, "TestPlugins"),
+
+            // SAML on, so its assertion consumer (mapped only then) is among the endpoints checked.
+            ["Auth:Saml:IdpEntityId"] = FakeSamlIdp.EntityId,
+            ["Auth:Saml:IdpSsoUrl"] = FakeSamlIdp.SsoUrl,
+            ["Auth:Saml:IdpCertificate"] = FakeSamlIdp.CreateCertificate("idp.test").ExportCertificatePem(),
+            ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
         },
         services => services.AddSingleton<IStartupFilter>(new FixedClientIp()));
 
@@ -75,6 +81,9 @@ public sealed class AuditTests : IAsyncDisposable
         {
             ("Setup", AuditActions.Setup, () => admin.PostAsJsonAsync("/api/auth/setup", new { userName = "admin", password = Password }, Ct)),
             ("Login", AuditActions.Login, () => anonymous.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = Password }, Ct)),
+
+            // A refused SAML response (a successful one signs in at /complete, audited there too); lands on the login page.
+            ("SamlAssertionConsumer", AuditActions.Login, () => Browser().PostAsync("/api/auth/saml/acs", new FormUrlEncodedContent([new("SAMLResponse", "not a response")]), Ct)),
             ("CreateUser", AuditActions.UserCreate, async () =>
             {
                 var response = await admin.PostAsJsonAsync("/api/users", new { userName = "bob", password = Password, role = "Viewer" }, Ct);

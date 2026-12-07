@@ -78,6 +78,9 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
 
     public DbSet<UserAccessToken> UserAccessTokens => Set<UserAccessToken>();
 
+    /// <summary>SAML assertions and sign-in requests already used, until they expire (replay protection).</summary>
+    public DbSet<UsedSamlMessage> UsedSamlMessages => Set<UsedSamlMessage>();
+
     /// <summary>Cookie/CSRF signing keys shared by all nodes in scaled mode (one node keeps them in the data folder).</summary>
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
@@ -306,6 +309,10 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         accessToken.Property(t => t.TokenPrefix).HasMaxLength(16);
         accessToken.HasIndex(t => t.UserId);
         accessToken.HasOne<TellTailUser>().WithMany().HasForeignKey(t => t.UserId).OnDelete(DeleteBehavior.Cascade);
+
+        var usedSaml = modelBuilder.Entity<UsedSamlMessage>();
+        usedSaml.Property(m => m.Id).HasMaxLength(UsedSamlMessage.IdLength);
+        usedSaml.HasIndex(m => m.ExpiresAt);
 
         var audit = modelBuilder.Entity<AuditEntry>();
         audit.Property(e => e.ActorType).HasConversion<string>().HasMaxLength(16);

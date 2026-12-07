@@ -1179,6 +1179,22 @@ namespace TellTail.Data.Migrations.Postgres
                     b.ToTable("AspNetUsers", (string)null);
                 });
 
+            modelBuilder.Entity("TellTail.Data.Users.UsedSamlMessage", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.ToTable("UsedSamlMessages");
+                });
+
             modelBuilder.Entity("TellTail.Data.Users.UserAccessToken", b =>
                 {
                     b.Property<int>("Id")
