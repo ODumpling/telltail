@@ -1102,6 +1102,22 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.ToTable("AspNetUsers", (string)null);
                 });
 
+            modelBuilder.Entity("TellTail.Data.Users.UsedSamlMessage", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ExpiresAt")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.ToTable("UsedSamlMessages");
+                });
+
             modelBuilder.Entity("TellTail.Data.Users.UserAccessToken", b =>
                 {
                     b.Property<int>("Id")

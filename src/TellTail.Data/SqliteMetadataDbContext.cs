@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Design;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using TellTail.Data.Audit;
+using TellTail.Data.Users;
 
 namespace TellTail.Data;
 
@@ -21,6 +22,9 @@ public sealed class SqliteMetadataDbContext(DbContextOptions<SqliteMetadataDbCon
         // SQLite can't compare or order DateTimeOffset text; audit times are filtered by range, so store them as integers
         // (always UTC, so they sort correctly).
         modelBuilder.Entity<AuditEntry>().Property(e => e.Timestamp).HasConversion(new DateTimeOffsetToBinaryConverter());
+
+        // Expired SAML messages are deleted by time.
+        modelBuilder.Entity<UsedSamlMessage>().Property(m => m.ExpiresAt).HasConversion(new DateTimeOffsetToBinaryConverter());
     }
 }
 
