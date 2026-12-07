@@ -119,7 +119,25 @@ public static class ClickHouseSchema
 
         // Materializing a new TTL (on a retention change) only recalculates part expiries; merges remove the rows.
         yield return (3, "ALTER TABLE events MODIFY SETTING materialize_ttl_recalculate_only = 1");
+
+        // Error groups: the fingerprint ingest gives an event with an exception or a span with status Error (null for rows
+        // stored before). The bloom filters let a group's lookups (its events, a sample, alert queries) skip granules.
+        yield return (4,
+            """
+            ALTER TABLE events
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
+        yield return (5,
+            """
+            ALTER TABLE spans
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
     }
+
+    /// <summary>Every step's version, in order: a database migrated to the latest has these in <see cref="MigrationsTable"/>.</summary>
+    public static IReadOnlyList<int> Versions => [.. Steps().Select(s => s.Version)];
 
     private static string Identifier(string name) => "`" + name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("`", "\\`", StringComparison.Ordinal) + "`";
 }

@@ -13,7 +13,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     // Columns in the shared logical spans schema order.
     private const string SpanColumns =
         "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, " +
-        "attributes, events, links, service, environment, resource, ingested_at, api_key_id";
+        "attributes, events, links, service, environment, resource, ingested_at, api_key_id, error_group";
 
     // Which copy of a span stored more than once counts (the waterfall and the trace list agree): the first ingested;
     // the rest only breaks ties, and copies equal in all of these summarize the same.
@@ -39,8 +39,10 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             environment    VARCHAR,
             resource       MAP(VARCHAR, VARCHAR) NOT NULL,
             ingested_at    TIMESTAMPTZ NOT NULL,
-            api_key_id     UINTEGER
+            api_key_id     UINTEGER,
+            error_group    VARCHAR
         );
+        ALTER TABLE spans ADD COLUMN IF NOT EXISTS error_group VARCHAR;
         """;
 
     // Same staging trick as events: the appender can't write MAP values.
@@ -64,7 +66,8 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             resource_keys  VARCHAR[],
             resource_values VARCHAR[],
             ingested_at    TIMESTAMPTZ,
-            api_key_id     UINTEGER
+            api_key_id     UINTEGER,
+            error_group    VARCHAR
         );
         """;
 
@@ -72,7 +75,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         $"""
         INSERT INTO spans ({SpanColumns})
         SELECT trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message,
-               attributes, events, links, service, environment, map(resource_keys, resource_values), ingested_at, api_key_id
+               attributes, events, links, service, environment, map(resource_keys, resource_values), ingested_at, api_key_id, error_group
         FROM spans_staging;
         DROP TABLE spans_staging;
         """;
@@ -123,6 +126,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
                     .AppendValue(s.Resource.Values.ToList())
                     .AppendValue(s.IngestedAt)
                     .AppendValue(s.ApiKeyId)
+                    .AppendValue(s.ErrorGroup)
                     .EndRow();
             }
         }
@@ -147,21 +151,21 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
         // One snapshot for catalog + hot: a seal committing in between can't hide or double rows.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        var paths = new List<string>();
+        var files = new List<(string Path, int Format)>();
         await using (var list = connection.CreateCommand())
         {
-            list.CommandText = "SELECT path FROM span_segments";
+            list.CommandText = "SELECT path, format FROM span_segments";
             await using var reader = await list.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                paths.Add(Literal(FullPath(reader.GetString(0))));
+                files.Add((reader.GetString(0), reader.IsDBNull(1) ? 0 : reader.GetInt32(1)));
             }
         }
 
         var source = $"SELECT {SpanColumns} FROM spans WHERE trace_id = $trace_id";
-        if (paths.Count > 0)
+        if (files.Count > 0)
         {
-            source += $" UNION ALL SELECT {SpanColumns} FROM read_parquet([{string.Join(", ", paths)}]) WHERE trace_id = $trace_id";
+            source += $" UNION ALL SELECT {SpanColumns} FROM {SegmentRows(SpanSignal, files)} WHERE trace_id = $trace_id";
         }
 
         await using var command = connection.CreateCommand();
@@ -198,6 +202,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
                 Resource = rows.GetFieldValue<Dictionary<string, string>>(14),
                 IngestedAt = rows.GetFieldValue<DateTimeOffset>(15),
                 ApiKeyId = rows.IsDBNull(16) ? null : rows.GetFieldValue<uint>(16),
+                ErrorGroup = GetNullableString(rows, 17),
             });
         }
 
@@ -224,7 +229,7 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
             : await ListSegmentsToSearchAsync(connection, new EventSearch(), cancellationToken, SpanSignal.Catalog);
         string Source(string columns, List<SegmentFile> files) => files.Count == 0
             ? $"SELECT {columns} FROM spans"
-            : $"SELECT {columns} FROM spans UNION ALL SELECT {columns} FROM read_parquet([{string.Join(", ", files.Select(f => Literal(FullPath(f.Path))))}])";
+            : $"SELECT {columns} FROM spans UNION ALL SELECT {columns} FROM {SegmentRows(SpanSignal, files.Select(f => (f.Path, f.Format)))}";
 
         var conditions = new List<string>(3);
         if (search.From is not null)

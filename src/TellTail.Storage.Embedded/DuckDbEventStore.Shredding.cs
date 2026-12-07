@@ -133,22 +133,22 @@ public sealed partial class DuckDbEventStore
         public (string Sql, IReadOnlyList<DuckDBParameter> Parameters) Relation(
             DuckDbEventStore store, bool hot, IReadOnlyList<SegmentFile> segments)
         {
-            string Files(IEnumerable<SegmentFile> files) => $"read_parquet([{string.Join(", ", files.Select(f => Literal(store.FullPath(f.Path))))}])";
+            string Files(IEnumerable<SegmentFile> files) => store.SegmentRows(EventSignal, files.Select(f => (f.Path, f.Format)));
 
             if (IsEmpty)
             {
                 return (hot, segments.Count) switch
                 {
                     (true, 0) => ("events", []),
-                    (false, _) => (Files(segments), []),
+                    (false, _) => (Files(segments) + " AS e", []),
                     _ => ($"(SELECT {Columns} FROM events UNION ALL SELECT {Columns} FROM {Files(segments)}) AS e", []),
                 };
             }
 
             var json = false;
-            string Select(string from, IReadOnlyList<string?> shredded)
+            string Select(string from, string columns, IReadOnlyList<string?> shredded)
             {
-                var select = new StringBuilder("SELECT ").Append(Columns);
+                var select = new StringBuilder("SELECT ").Append(columns);
                 for (var i = 0; i < _columns.Count; i++)
                 {
                     json |= shredded[i] is null;
@@ -163,13 +163,14 @@ public sealed partial class DuckDbEventStore
             var branches = new List<string>();
             if (hot)
             {
-                branches.Add(Select("events", new string?[_columns.Count]));
+                branches.Add(Select("events", Columns, new string?[_columns.Count]));
             }
 
-            // Segments that keep the same columns read together.
-            foreach (var group in segments.GroupBy(s => string.Join('\0', _columns.Select(c => ColumnOf(s, c)))))
+            // Segments that keep the same columns, and are of the same format, read together.
+            foreach (var group in segments.GroupBy(s => (Format: Math.Min(s.Format, SegmentInfo.CurrentFormat), Columns: string.Join('\0', _columns.Select(c => ColumnOf(s, c))))))
             {
-                branches.Add(Select(Files(group), [.. _columns.Select(c => ColumnOf(group.First(), c))]));
+                var files = $"read_parquet([{string.Join(", ", group.Select(f => Literal(store.FullPath(f.Path))))}])";
+                branches.Add(Select(files, EventSignal.ReadColumns(group.Key.Format), [.. _columns.Select(c => ColumnOf(group.First(), c))]));
             }
 
             IReadOnlyList<DuckDBParameter> parameters = json

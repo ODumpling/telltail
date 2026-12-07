@@ -326,6 +326,12 @@ public enum BuiltIn
 
     /// <summary>Span duration in milliseconds, compared with a number (spans only).</summary>
     Duration,
+
+    /// <summary>
+    /// Error group: the fingerprint (16 lowercase hex digits) of an event's exception or a span's error, set at ingest (text, may
+    /// be missing).
+    /// </summary>
+    ErrorGroup,
 }
 
 /// <summary>What a filter runs against: each target has its own built-ins (see <see cref="BuiltInExtensions.AppliesTo"/>).</summary>
@@ -350,11 +356,11 @@ public static class BuiltInExtensions
 
     /// <summary>
     /// Whether a filter on <paramref name="target"/> can name the built-in. Both: <c>@Timestamp</c> (a span's start),
-    /// <c>@TraceId</c>, <c>@SpanId</c>, <c>@Service</c>, <c>@Environment</c>.
+    /// <c>@TraceId</c>, <c>@SpanId</c>, <c>@Service</c>, <c>@Environment</c>, <c>@ErrorGroup</c>.
     /// </summary>
     public static bool AppliesTo(this BuiltIn field, TqlTarget target) => field switch
     {
-        BuiltIn.Timestamp or BuiltIn.TraceId or BuiltIn.SpanId or BuiltIn.Service or BuiltIn.Environment => true,
+        BuiltIn.Timestamp or BuiltIn.TraceId or BuiltIn.SpanId or BuiltIn.Service or BuiltIn.Environment or BuiltIn.ErrorGroup => true,
         BuiltIn.Name or BuiltIn.Kind or BuiltIn.Status or BuiltIn.Duration => target == TqlTarget.Spans,
         _ => target == TqlTarget.Events,
     };

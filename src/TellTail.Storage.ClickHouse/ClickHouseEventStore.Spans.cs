@@ -14,7 +14,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
 {
     private const string SpanColumns =
         "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, " +
-        "attributes, events, links, service, environment, resource, ingested_at, api_key_id";
+        "attributes, events, links, service, environment, resource, ingested_at, api_key_id, error_group";
 
     private static readonly string[] SpanColumnNames = SpanColumns.Split(", ");
 
@@ -47,6 +47,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
             new Dictionary<string, string>(s.Resource),
             Microseconds(s.IngestedAt),
             s.ApiKeyId,
+            s.ErrorGroup,
         });
 
         await _client.InsertBinaryAsync("spans", SpanColumnNames, rows!, InsertOptionsFor(spans.Count), cancellationToken);
@@ -95,6 +96,7 @@ public sealed partial class ClickHouseEventStore : ISpanStore, ITraceQuery
                     Resource = (Dictionary<string, string>)reader.GetValue(14),
                     IngestedAt = Utc(reader.GetValue(15)),
                     ApiKeyId = reader.IsDBNull(16) ? null : Convert.ToUInt32(reader.GetValue(16), CultureInfo.InvariantCulture),
+                    ErrorGroup = NullableString(reader, 17),
                 });
             }
 

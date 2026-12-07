@@ -89,10 +89,11 @@ public sealed class ClickHouseMigration : IDisposable
             "timestamp",
             "id",
             "toString(id)",
-            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id",
+            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group",
             "timestamp DateTime64(6, 'UTC'), ingested_at DateTime64(6, 'UTC'), id FixedString(16), level String, message_template String, " +
             "message String, template_hash UInt32, exception Nullable(String), service Nullable(String), environment Nullable(String), " +
-            "trace_id Nullable(String), span_id Nullable(String), attributes String, resource Map(String, String), api_key_id Nullable(UInt32)",
+            "trace_id Nullable(String), span_id Nullable(String), attributes String, resource Map(String, String), api_key_id Nullable(UInt32), " +
+            "error_group Nullable(String)",
             // DuckDB writes a UUID as its 16 bytes (Parquet UUID type), which ClickHouse doesn't convert by itself.
             new Dictionary<string, string> { ["id"] = "toUUID(UUIDNumToString(id))" }),
         new(
@@ -102,10 +103,11 @@ public sealed class ClickHouseMigration : IDisposable
             // A span sent twice (client retry) is stored twice, ingested at different times; reads show it once.
             "(trace_id, span_id, ingested_at)",
             "concat(trace_id, '/', span_id, '/', toString(ingested_at))",
-            "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id",
+            "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id, error_group",
             "trace_id String, span_id String, parent_span_id Nullable(String), name String, kind String, start DateTime64(6, 'UTC'), " +
             "duration_ns Int64, status String, status_message Nullable(String), attributes String, events String, links String, " +
-            "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
+            "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32), " +
+            "error_group Nullable(String)",
             new Dictionary<string, string>()),
     ];
 
@@ -394,7 +396,12 @@ public sealed class ClickHouseMigration : IDisposable
         var insert = $"INSERT INTO {staging} ({signal.Columns}) SELECT {select} FROM input({Literal(signal.ParquetStructure)}) FORMAT Parquet";
         await using (var stream = File.OpenRead(file))
         {
-            using var response = await _client.PostStreamAsync(insert, stream, isCompressed: false, cancellationToken, new QueryOptions { QueryId = queryId + "load" });
+            using var response = await _client.PostStreamAsync(insert, stream, isCompressed: false, cancellationToken, new QueryOptions
+            {
+                QueryId = queryId + "load",
+                // Segments written before a column existed (SegmentInfo.Format) don't have it: it reads NULL.
+                CustomSettings = new Dictionary<string, object> { ["input_format_parquet_allow_missing_columns"] = 1 },
+            });
         }
 
         var fileDays = await CountParquetDaysAsync(signal, [file], cancellationToken);

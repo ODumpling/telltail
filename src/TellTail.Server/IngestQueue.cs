@@ -2,6 +2,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Traces;
+using TellTail.Ingest.Errors;
 
 namespace TellTail.Server;
 
@@ -49,14 +50,15 @@ public sealed class IngestQueue
 
     /// <summary>
     /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed.
-    /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed.
+    /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed. Every ingest path
+    /// comes through here, so this is where events get their error group (<see cref="ErrorFingerprints"/>).
     /// </summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<LogEvent> events, out Task committed) =>
-        TryEnqueue(new PendingEvents(events), out committed);
+        TryEnqueue(new PendingEvents(ErrorFingerprints.Assign(events)), out committed);
 
     /// <summary>Queues <paramref name="spans"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>.</summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<Span> spans, out Task committed) =>
-        TryEnqueue(new PendingSpans(spans), out committed);
+        TryEnqueue(new PendingSpans(ErrorFingerprints.Assign(spans)), out committed);
 
     private EnqueueResult TryEnqueue(PendingIngest pending, out Task committed)
     {
