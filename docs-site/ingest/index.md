@@ -71,6 +71,7 @@ Each key has:
 - **Minimum level** (optional): events below it are dropped on arrival. CLEF responses report it as `MinimumLevelAccepted` so clients that support it raise their own level. Doesn't apply to spans.
 - **Applied properties** (optional): name/value pairs added to every event and span sent with the key, overriding properties of the same name.
 - **Redaction rules** (optional): see [Redaction](/ingest/redaction).
+- **Parsing pipeline** (optional): processors that extract fields from the key's events, after the global pipeline; see [Parsing pipelines](/ingest/pipelines).
 - **Ingest filters** (optional): TQL filters that drop the key's events, after the global ones; see [Ingest filters](/ingest/filters).
 
 A missing, unknown or revoked key gets `401`; a key without ingest permission gets `403`. A key that is sent is always checked, even when `Ingest:RequireApiKey` is `false`.

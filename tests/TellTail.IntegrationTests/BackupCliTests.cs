@@ -94,7 +94,7 @@ public sealed class BackupCliTests : IDisposable
 
         var restored = await RunAsync(server, ["admin", "backup", "restore", path, "--yes", "--passphrase-file", "-"], stdin: BackupTests.Passphrase + "\r\n");
         Assert.Equal(0, restored.Code);
-        Assert.Matches(@"^Restored \d+ rows in 29 tables from a backup taken .+ \(schema \w+\)\.", restored.Out);
+        Assert.Matches(@"^Restored \d+ rows in 30 tables from a backup taken .+ \(schema \w+\)\.", restored.Out);
         Assert.Empty((await admin.GetFromJsonAsync<List<JsonElement>>("/api/signals", Ct))!);
 
         // A token that isn't an Admin's can't.

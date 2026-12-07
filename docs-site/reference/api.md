@@ -101,6 +101,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `DELETE` | `/api/apikeys/{id}` | Admin | Revoke |
 | `PUT` | `/api/apikeys/{id}/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop`, `keep` |
 | `PUT` | `/api/apikeys/{id}/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep`; see [Ingest filters](/ingest/filters) |
+| `PUT` | `/api/apikeys/{id}/pipeline` | Admin | `{ processors: [{ type, condition, ignoreFailure, ... }] }` → `{ processors, warnings }`; `409` for a revoked key or one without the ingest permission; see [Parsing pipelines](/ingest/pipelines) |
 
 ## Settings
 
@@ -110,6 +111,10 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `PUT` | `/api/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop` |
 | `GET` | `/api/ingest-filters` | Admin | `{ filters }`: the global ingest filters |
 | `PUT` | `/api/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep` |
+| `GET` | `/api/pipelines` | Admin | `{ processors }`: the global parsing pipeline |
+| `PUT` | `/api/pipelines` | Admin | `{ processors: [{ type, condition, ignoreFailure, ... }] }` → `{ processors, warnings }`; see [Parsing pipelines](/ingest/pipelines#api) |
+| `GET` | `/api/pipelines/patterns` | Admin | The named patterns: `[{ name, pattern, type, description }]` |
+| `POST` | `/api/pipelines/test` | Admin | `{ processors, line` or `event, scope, keyId? }` → `{ input, output, steps, warnings }`: runs a draft pipeline on a sample; nothing is saved |
 | `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays, lastRun }` |
 | `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays }` (null = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |

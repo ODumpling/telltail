@@ -20,7 +20,7 @@ The table shows each output's queue, the age of its oldest queued event, the las
 
 ## What is forwarded
 
-Forwarding sends **log events only**, never spans, exactly as they were stored: after the minimum level, applied properties, [ingest filters](/ingest/filters) and [redaction](/ingest/redaction). An event that ingest filters drop, or a property that redaction masks or drops, is never forwarded. Events from every ingest format are forwarded, the syslog and GELF listeners included. Events stored before an output was created aren't sent to it.
+Forwarding sends **log events only**, never spans, exactly as they were stored: after the minimum level, applied properties, [parsing pipelines](/ingest/pipelines), [ingest filters](/ingest/filters) and [redaction](/ingest/redaction). An event that ingest filters drop, or a property that redaction masks or drops, is never forwarded. Events from every ingest format are forwarded, the syslog and GELF listeners included. Events stored before an output was created aren't sent to it.
 
 An output's filter is tested on each event as it is queued, with the same semantics as a search on the Events page. If a saved filter stops compiling (after an upgrade, say), the output **forwards nothing** until it is fixed: sending events the filter was meant to keep out is worse than sending none. The output is marked in the table, the server logs a warning, and the events are counted as dropped (`filter_error`).
 
