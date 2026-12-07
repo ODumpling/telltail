@@ -4,10 +4,10 @@ import { isRawJson } from '@/lib/json'
 export type FilterBuiltIn = 'Level' | 'Service' | 'Environment' | 'TraceId' | 'SpanId' | 'EventType' | 'MessageTemplate'
 
 /**
- * What a click-to-filter clause compares: a built-in, an attribute by its key path (`['Customer', 'Tier']`), or a
- * resource attribute by its key (`'service.version'`).
+ * What a click-to-filter clause compares: a built-in, an attribute by its key path (`['Customer', 'Tier']`), a
+ * resource attribute by its key (`'service.version'`), or a computed field by its name (`'user'`, written `$user`).
  */
-export type FilterTarget = { builtIn: FilterBuiltIn } | { path: readonly string[] } | { resource: string }
+export type FilterTarget = { builtIn: FilterBuiltIn } | { path: readonly string[] } | { resource: string } | { computed: string }
 
 export type FilterMode = 'include' | 'exclude'
 
@@ -34,6 +34,7 @@ const unwritable = /[\0\n\r]/
 /** The TQL for a property, or null when TQL can't name it (an empty key, or one with NUL or a line break). */
 export function propertyName(target: FilterTarget): string | null {
   if ('builtIn' in target) return `@${target.builtIn}`
+  if ('computed' in target) return /^[A-Za-z_][A-Za-z0-9_]*$/.test(target.computed) ? `$${target.computed}` : null
   if ('resource' in target) {
     // Resource keys are flat: the text after `@Resource.` is the key, dots included.
     const { resource: key } = target

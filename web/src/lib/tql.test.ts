@@ -44,6 +44,8 @@ describe('tokenize', () => {
     ["x in['a'] and `in`[0] = in.y[?]", ['name:x', 'name:in', 'open:[', "string:'a'", 'close:]', 'keyword:and', 'name:`in`[0]', 'operator:=', 'name:in.y[?]']],
     ['Tags [?] Tags[x] Items.[0]', ['name:Tags', 'open:[', 'error:?', 'close:]', 'name:Tags', 'open:[', 'name:x', 'close:]', 'name:Items.', 'open:[', 'number:0', 'close:]']],
     ['length(Tags[?]) > 1', ['name:length', 'open:(', 'name:Tags[?]', 'close:)', 'operator:>', 'number:1']],
+    ["$user = 'a' and $KB_2>1", ['builtin:$user', 'operator:=', "string:'a'", 'keyword:and', 'builtin:$KB_2', 'operator:>', 'number:1']],
+    ['$ $1 $user.name', ['builtin:$', 'builtin:$', 'number:1', 'builtin:$user', 'error:.', 'name:name']],
   ])('%s', (text, expected) => {
     expect(tokenize(text).map((t) => `${t.type}:${t.text}`)).toEqual(expected)
   })
@@ -253,6 +255,27 @@ describe('tqlCompletions', () => {
   it('works before the catalog loads', () => {
     const result = tqlCompletions(() => undefined)(new CompletionContext(EditorState.create({ doc: '@L' }), 2, false))
     expect(result?.options.map((o) => o.label)).toContain('@Level')
+  })
+})
+
+describe('tqlCompletions with computed fields', () => {
+  const withFields = (text: string, explicit = false) => {
+    const pos = text.indexOf('|')
+    const doc = text.replace('|', '')
+    const result = tqlCompletions(() => catalog, undefined, () => ['user', 'kb'])(new CompletionContext(EditorState.create({ doc }), pos, explicit))
+    return result?.options.map((o) => o.label) ?? []
+  }
+
+  it('offers them where a property goes, and operators after one', () => {
+    expect(withFields('$|')).toEqual(expect.arrayContaining(['$user', '$kb']))
+    expect(withFields('a = 1 and |', true)).toEqual(expect.arrayContaining(['$user', '$kb', 'extract']))
+    expect(withFields('$user |', true)).toEqual(expect.arrayContaining(['like', 'in', 'and']))
+    expect(withFields('select sum(|', true)).toContain('$kb')
+  })
+
+  it('leaves them out where only attributes go, and without any', () => {
+    expect(withFields('typeof(|', true)).not.toContain('$user')
+    expect(labels('a = 1 and |', true).some((l) => l.startsWith('$'))).toBe(false)
   })
 })
 

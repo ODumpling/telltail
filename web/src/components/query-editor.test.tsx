@@ -21,7 +21,7 @@ function renderEditor({
   onSubmit = vi.fn<(text: string) => void>(),
   history = undefined as QueryHistory | undefined,
 } = {}) {
-  const fetchMock = vi.fn<typeof fetch>(async () => Response.json(catalog))
+  const fetchMock = vi.fn<typeof fetch>(async (input) => (String(input) === '/api/computed-fields' ? Response.json([]) : Response.json(catalog)))
   vi.stubGlobal('fetch', fetchMock)
   const onChange = vi.fn<(text: string) => void>()
   function Host() {
@@ -151,7 +151,7 @@ describe('QueryEditor', () => {
   })
 
   it('recalls line breaks as spaces and copes with the list shrinking meanwhile', async () => {
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json(catalog)))
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input) => (String(input) === '/api/computed-fields' ? Response.json([]) : Response.json(catalog))))
     let setQueries: (queries: string[]) => void = () => {}
     function Host() {
       const [queries, set] = useState<string[]>(["'a\r\nb'", 'c = 1'])
