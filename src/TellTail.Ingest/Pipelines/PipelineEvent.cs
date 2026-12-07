@@ -80,9 +80,10 @@ public sealed class PipelineEvent(LogEvent e)
         Event = builtIn switch
         {
             PipelineFields.Message when e.MessageTemplate == e.Message =>
-                e with { Message = text!, MessageTemplate = text!, TemplateHash = MessageTemplates.Hash(text!) },
+                e with { Message = text!, MessageTemplate = text!, TemplateHash = MessageTemplates.Hash(text!), ExplicitTemplate = false },
             PipelineFields.Message => e with { Message = text! },
-            PipelineFields.MessageTemplate => e with { MessageTemplate = text!, TemplateHash = MessageTemplates.Hash(text!) },
+            PipelineFields.MessageTemplate =>
+                e with { MessageTemplate = text!, TemplateHash = MessageTemplates.Hash(text!), ExplicitTemplate = true },
             PipelineFields.Level => e with { Level = LogLevels.Normalize(text) },
             PipelineFields.Exception => e with { Exception = text },
             PipelineFields.Service => e with { Service = text },

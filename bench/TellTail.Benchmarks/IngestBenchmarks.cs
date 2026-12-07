@@ -5,6 +5,7 @@ using OpenTelemetry.Proto.Collector.Trace.V1;
 using TellTail.Bench;
 using TellTail.Ingest;
 using TellTail.Ingest.Otlp;
+using TellTail.Ingest.Text;
 
 namespace TellTail.Benchmarks;
 
@@ -22,6 +23,8 @@ public class IngestBenchmarks
     private byte[] _otlpLogsJson = [];
     private byte[] _otlpTracesProtobuf = [];
     private Dictionary<string, JsonElement> _properties = [];
+    private TellTail.Core.Events.LogEvent[] _events = [];
+    private string[] _messages = [];
 
     [GlobalSetup]
     public void Setup()
@@ -35,6 +38,8 @@ public class IngestBenchmarks
         _otlpLogsProtobuf = OtlpPayload.Encode(logs, OtlpEncoding.Protobuf);
         _otlpLogsJson = OtlpPayload.Encode(logs, OtlpEncoding.Json);
         _otlpTracesProtobuf = OtlpPayload.Encode(SampleData.OtlpTraces(rng, Batch, Now), OtlpEncoding.Protobuf);
+        _events = [.. _clefEvents.Select(e => EventNormalizer.NormalizeClef(e, Now))];
+        _messages = [.. _events.Select(e => e.Message)];
         _properties = _clefEvents[0].EnumerateObject()
             .Where(p => !p.Name.StartsWith('@'))
             .ToDictionary(p => p.Name, p => p.Value);
@@ -50,6 +55,21 @@ public class IngestBenchmarks
         foreach (var e in _clefEvents)
         {
             last = EventNormalizer.NormalizeClef(e, Now);
+        }
+
+        return last;
+    }
+
+    [Benchmark(OperationsPerInvoke = Batch, Description = "Log patterns (CLEF events, templated)")]
+    public IReadOnlyList<TellTail.Core.Events.LogEvent> PatternsAssign() => EventPatterns.Assign(_events);
+
+    [Benchmark(OperationsPerInvoke = Batch, Description = "Log patterns (mask rendered messages)")]
+    public string? PatternsMask()
+    {
+        string? last = null;
+        foreach (var message in _messages)
+        {
+            last = MessageMasker.Mask(message);
         }
 
         return last;

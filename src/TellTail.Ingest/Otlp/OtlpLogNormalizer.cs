@@ -102,6 +102,7 @@ public static class OtlpLogNormalizer
         var bodyText = body is null || body.ValueCase == AnyValue.ValueOneofCase.None ? null
             : body.ValueCase == AnyValue.ValueOneofCase.StringValue ? body.StringValue
             : OtlpValues.ToJsonText(body);
+        var explicitTemplate = template is not null;
         template ??= bodyText ?? (record.EventName.Length > 0 ? record.EventName : "");
         var message = bodyText is not null && (bodyText != template || body!.ValueCase != AnyValue.ValueOneofCase.StringValue)
             ? bodyText
@@ -130,6 +131,7 @@ public static class OtlpLogNormalizer
             Level = OtlpValues.NoNul(Level(record), "severity_text"),
             MessageTemplate = OtlpValues.NoNul(template, "body"),
             Message = OtlpValues.NoNul(message, "body"),
+            ExplicitTemplate = explicitTemplate,
             TemplateHash = MessageTemplates.Hash(template),
             Exception = exception is null ? null : OtlpValues.NoNul(exception, "exception"),
             Service = service,

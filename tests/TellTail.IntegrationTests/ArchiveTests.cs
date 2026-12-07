@@ -326,6 +326,41 @@ public sealed class ArchiveStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Segments_of_every_format_are_archived_read_and_rewritten()
+    {
+        using var store = Open();
+        foreach (var format in Enumerable.Range(0, SegmentInfo.CurrentFormat + 1))
+        {
+            store.WriteFormat = format;
+            var at = Now.AddDays(-20).AddHours(format);
+            await store.AppendAsync(
+                [Event(at, $"v{format}", "kept") with { ErrorGroup = "g", Pattern = "p" }, Event(at.AddMinutes(1), $"v{format}", "chatty", LogLevels.Debug)],
+                Ct);
+            Assert.Equal(format, (await store.SealAsync(Ct))!.Format);
+        }
+
+        store.WriteFormat = SegmentInfo.CurrentFormat;
+        Assert.Equal(SegmentInfo.CurrentFormat + 1, (await store.ArchiveAsync(Before, RetentionPolicy.KeepForever, Now, Ct)).SegmentsArchived);
+
+        // Columns a format predates read NULL from its archived file too.
+        string Line(LogEvent e) => $"{e.Service}|{e.Message}|{e.ErrorGroup}|{e.Pattern}";
+        var expected = new[] { "v2|chatty||", "v2|kept|g|p", "v1|chatty||", "v1|kept|g|", "v0|chatty||", "v0|kept||" };
+        Assert.Equal(expected, (await SearchAll(store)).Select(Line));
+        Assert.Equal(
+            ["v2"],
+            (await store.SearchAsync(new EventSearch { Filter = TqlParser.Parse("@Pattern = 'p'"), Limit = 100 }, Ct)).Select(e => e.Service));
+
+        // Per-filter retention rewrites each archived file into a local one of the current format.
+        var policy = new RetentionPolicy(TimeSpan.FromDays(90), null)
+        {
+            EventRules = [new RetentionRule(TqlParser.Parse("@Level = 'Debug'"), TimeSpan.FromDays(10))],
+        };
+        Assert.Equal(SegmentInfo.CurrentFormat + 1, (await store.ApplyRetentionAsync(policy, Now, Ct)).SegmentsRewritten);
+        Assert.All(await store.ListSegmentsAsync(Ct), s => Assert.Equal((null, SegmentInfo.CurrentFormat), (s.ArchiveKey, s.Format)));
+        Assert.Equal(expected.Where(l => !l.Contains("chatty", StringComparison.Ordinal)), (await SearchAll(store)).Select(Line));
+    }
+
+    [Fact]
     public async Task After_a_restart_archived_segments_read_again_from_an_emptied_cache()
     {
         IReadOnlyList<string> expected;

@@ -139,6 +139,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         {
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events" + query, Ct));
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events/export?format=json&" + query.TrimStart('?'), Ct));
+            await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events/patterns" + query, Ct));
             await AssertRangeTooLargeAsync(await data.Client.PostAsJsonAsync("/api/query", new { query = "select count(*)", from = Param(query, "from"), to = Param(query, "to") }, Ct));
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
 
@@ -229,6 +230,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("events", () => new HttpRequestMessage(HttpMethod.Get, "/api/events?filter=" + Uri.EscapeDataString("@Message = 'a'"))),
         ("event", () => new HttpRequestMessage(HttpMethod.Get, $"/api/events/{eventId}")),
         ("export", () => new HttpRequestMessage(HttpMethod.Get, "/api/events/export?format=csv&filter=" + Uri.EscapeDataString("@Message = 'a'"))),
+        ("event patterns", () => new HttpRequestMessage(HttpMethod.Get, "/api/events/patterns?filter=" + Uri.EscapeDataString("@Message != 'z'"))),
         ("query", () => new HttpRequestMessage(HttpMethod.Post, "/api/query") { Content = JsonContent.Create(new { query = "select count(*) group by time(1h)" }) }),
         ("properties", () => new HttpRequestMessage(HttpMethod.Get, "/api/properties")),
         ("traces list", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces")),
