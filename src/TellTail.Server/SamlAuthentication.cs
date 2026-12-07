@@ -42,6 +42,12 @@ public static class SamlAuthentication
     /// <summary>Largest assertion consumer request body taken (form-encoded, so the response's base64 may grow).</summary>
     internal const long MaxFormBytes = 3L * SamlServiceProvider.MaxResponseLength;
 
+    /// <summary>
+    /// Most sign-ins a browser may have started and not finished (one state cookie each, for parallel tabs). Starting one
+    /// more drops them all, so repeated clicks can't grow the cookies past the request header limit.
+    /// </summary>
+    internal const int MaxPendingSignIns = 5;
+
     /// <summary>External login provider of users linked to the identity provider <paramref name="entityId"/>.</summary>
     public static string LoginProvider(string entityId) => $"saml:{entityId}";
 
@@ -101,21 +107,19 @@ public static class SamlAuthentication
         try
         {
             var (location, requestId) = await saml.CreateRequestAsync(cancellationToken);
-            var secure = HttpsRequirement.RequiresHttps(http.RequestServices.GetRequiredService<IConfiguration>()) || http.Request.IsHttps;
-            http.Response.Cookies.Append(
-                SamlServiceProvider.StateCookiePrefix + requestId,
-                saml.ProtectState(requestId, OidcAuthentication.SafeRedirect(redirect)),
-                new CookieOptions
+            var pending = http.Request.Cookies.Keys.Where(k => k.StartsWith(SamlServiceProvider.StateCookiePrefix, StringComparison.Ordinal)).ToList();
+            if (pending.Count >= MaxPendingSignIns)
+            {
+                foreach (var name in pending)
                 {
-                    Path = BasePath,
-                    HttpOnly = true,
-                    Secure = secure,
+                    http.Response.Cookies.Delete(name, StateCookie(http));
+                }
+            }
 
-                    // Sent on the top-level GET to /complete after the identity provider's cross-site POST (Strict wouldn't be).
-                    SameSite = SameSiteMode.Lax,
-                    MaxAge = SamlServiceProvider.StateLifetime,
-                    IsEssential = true,
-                });
+            var options = StateCookie(http);
+            options.MaxAge = SamlServiceProvider.StateLifetime;
+            http.Response.Cookies.Append(
+                SamlServiceProvider.StateCookiePrefix + requestId, saml.ProtectState(requestId, OidcAuthentication.SafeRedirect(redirect)), options);
             return TypedResults.Redirect(location.AbsoluteUri);
         }
         catch (SamlUnavailableException)
@@ -189,7 +193,7 @@ public static class SamlAuthentication
             return await RefuseAsync(audit, identity, "this browser didn't start the sign-in (no matching state cookie)", cancellationToken);
         }
 
-        http.Response.Cookies.Delete(cookie, new CookieOptions { Path = BasePath, Secure = http.Request.IsHttps, HttpOnly = true, SameSite = SameSiteMode.Lax });
+        http.Response.Cookies.Delete(cookie, StateCookie(http));
         if (!await replays.TryUseAsync("request", identity.Issuer, identity.RequestId, time.GetUtcNow() + SamlServiceProvider.StateLifetime, cancellationToken))
         {
             return await RefuseAsync(audit, identity, "the sign-in request was used before", cancellationToken);
@@ -251,6 +255,18 @@ public static class SamlAuthentication
     }
 
     private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
+
+    /// <summary>Options of a sign-in's state cookie, the same when it is set and deleted.</summary>
+    private static CookieOptions StateCookie(HttpContext http) => new()
+    {
+        Path = BasePath,
+        HttpOnly = true,
+        Secure = HttpsRequirement.RequiresHttps(http.RequestServices.GetRequiredService<IConfiguration>()) || http.Request.IsHttps,
+
+        // Sent on the top-level GET to /complete after the identity provider's cross-site POST (Strict wouldn't be).
+        SameSite = SameSiteMode.Lax,
+        IsEssential = true,
+    };
 
     /// <summary>303: the browser follows a POST's answer with a GET.</summary>
     private sealed class SeeOther(string location) : IResult

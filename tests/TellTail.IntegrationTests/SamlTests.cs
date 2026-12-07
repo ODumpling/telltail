@@ -306,6 +306,36 @@ public sealed class SamlTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_browser_holds_a_few_unfinished_sign_ins_at_most()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+        var browser = Browser(server);
+
+        async Task<HttpResponseMessage> CompleteAsync(string requestId)
+        {
+            var acs = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(requestId) with { NameId = $"n-{requestId}" })));
+            return await browser.GetAsync(acs.Headers.Location, Ct);
+        }
+
+        // Sign-ins started in parallel tabs each complete.
+        var started = new List<string>();
+        for (var i = 0; i < SamlAuthentication.MaxPendingSignIns; i++)
+        {
+            started.Add((await StartAsync(server, browser)).RequestId);
+        }
+
+        Assert.Equal("/events", (await CompleteAsync(started[0])).Headers.Location!.OriginalString);
+
+        // Starting more than that drops the unfinished ones.
+        (_, var another) = await StartAsync(server, browser);
+        (_, var last) = await StartAsync(server, browser);
+        Assert.Equal("/login?error=failed", (await CompleteAsync(another)).Headers.Location!.OriginalString);
+        Assert.Equal("/login?error=failed", (await CompleteAsync(started[1])).Headers.Location!.OriginalString);
+        Assert.Equal("/events", (await CompleteAsync(last)).Headers.Location!.OriginalString);
+    }
+
+    [Fact]
     public async Task The_assertion_consumer_needs_no_csrf_header_but_the_browser_that_started_the_sign_in()
     {
         var server = Server(("AutoProvision", "true"));
