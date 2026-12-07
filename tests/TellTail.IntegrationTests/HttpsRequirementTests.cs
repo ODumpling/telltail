@@ -69,7 +69,7 @@ public sealed class HttpsRequirementTests
         Assert.True((await client.PostAsync("/api/ingest/json", events, Ct)).IsSuccessStatusCode);
         var clef = new StringContent("""{"@t":"2026-01-01T00:00:00Z","@m":"over http"}""", Encoding.UTF8, "application/vnd.serilog.clef");
         Assert.True((await client.PostAsync("/ingest/clef", clef, Ct)).IsSuccessStatusCode);
-        foreach (var path in new[] { "/v1/logs", "/v1/traces" })
+        foreach (var path in new[] { "/v1/logs", "/v1/traces", "/v1/metrics" })
         {
             var otlp = new StringContent("{}", Encoding.UTF8, "application/json");
             Assert.True((await client.PostAsync(path, otlp, Ct)).IsSuccessStatusCode, path);

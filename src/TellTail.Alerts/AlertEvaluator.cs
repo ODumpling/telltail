@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Data.Alerts;
 using TellTail.Data.Signals;
 using TellTail.Query;
@@ -63,6 +64,7 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// </summary>
 public sealed partial class AlertEvaluator(
     IEventQuery events,
+    IMetricQuery metrics,
     AlertNotifications notifications,
     AlertDeliveryGate gate,
     IOptions<QueryLimitOptions> limits,
@@ -117,27 +119,53 @@ public sealed partial class AlertEvaluator(
     {
         var entries = new List<AlertHistoryEntry>();
         rule.LastEvaluatedAt = now;
-        AggregateQuery query;
+        IReadOnlyList<GroupKey> groupBy;
+        double? noData;
         double? value = null;
         AlertGroupResult? groups = null;
         try
         {
-            query = QueryOf(rule, computed);
-            if (query.GroupBy.Count > 0)
+            if (AlertQuery.IsMetric(rule.Query))
             {
-                groups = await QueryTimeout.RunAsync(
-                    limits.Value.AlertTimeout,
-                    ct => GroupsAsync(events, query, rule.Operator, options.Value.GroupCap, now - rule.Window, now, now, ct),
-                    cancellationToken);
+                var metric = MetricQueryOf(rule);
+                (groupBy, noData) = (metric.GroupBy, AlertQuery.NoDataValue(metric));
+                if (groupBy.Count > 0)
+                {
+                    groups = await QueryTimeout.RunAsync(
+                        limits.Value.AlertTimeout,
+                        ct => MetricGroupsAsync(metrics, metric, rule.Operator, options.Value.GroupCap, now - rule.Window, now, now, ct),
+                        cancellationToken);
+                }
+                else
+                {
+                    value = await QueryTimeout.RunAsync(
+                        limits.Value.AlertTimeout,
+                        ct => metrics.RunAsync(metric, now - rule.Window, now, now, 1, ct),
+                        cancellationToken) is { } result && result.Rows.Count > 0 && result.Rows[0][^1] is { } cell
+                        ? Convert.ToDouble(cell, CultureInfo.InvariantCulture)
+                        : noData;
+                }
             }
             else
             {
-                value = await QueryTimeout.RunAsync(
-                    limits.Value.AlertTimeout,
-                    ct => events.AggregateAsync(new EventAggregation { Query = query, From = now - rule.Window, To = now, Now = now, Limit = 1 }, ct),
-                    cancellationToken) is { } result && result.Rows.Count > 0 && result.Rows[0][^1] is { } cell
-                    ? Convert.ToDouble(cell, CultureInfo.InvariantCulture)
-                    : null;
+                var query = QueryOf(rule, computed);
+                (groupBy, noData) = (query.GroupBy, AlertQuery.NoEventsValue(query));
+                if (groupBy.Count > 0)
+                {
+                    groups = await QueryTimeout.RunAsync(
+                        limits.Value.AlertTimeout,
+                        ct => GroupsAsync(events, query, rule.Operator, options.Value.GroupCap, now - rule.Window, now, now, ct),
+                        cancellationToken);
+                }
+                else
+                {
+                    value = await QueryTimeout.RunAsync(
+                        limits.Value.AlertTimeout,
+                        ct => events.AggregateAsync(new EventAggregation { Query = query, From = now - rule.Window, To = now, Now = now, Limit = 1 }, ct),
+                        cancellationToken) is { } result && result.Rows.Count > 0 && result.Rows[0][^1] is { } cell
+                        ? Convert.ToDouble(cell, CultureInfo.InvariantCulture)
+                        : null;
+                }
             }
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -156,7 +184,7 @@ public sealed partial class AlertEvaluator(
         var evaluation = new Evaluation { Computed = computed };
         var delivered = groups is null
             ? await EvaluateRuleAsync(rule, value, now, evaluation, entries, cancellationToken)
-            : await EvaluateGroupsAsync(rule, query, groups, now, evaluation, entries, cancellationToken);
+            : await EvaluateGroupsAsync(rule, groupBy, noData, groups, now, evaluation, entries, cancellationToken);
         if (!delivered)
         {
             // Nothing got out: drop the evaluation rather than record deliveries the stop cut short.
@@ -275,6 +303,55 @@ public sealed partial class AlertEvaluator(
         return query;
     }
 
+    // Signals filter events: a metric rule saved with some (before its query became one) fails until they are removed.
+    private static MetricQuery MetricQueryOf(AlertRule rule) => rule.Signals.Count == 0
+        ? AlertQuery.ParseMetric(rule.Query)
+        : throw new InvalidOperationException(AlertQuery.MetricSignalsError);
+
+    /// <summary>
+    /// <see cref="GroupsAsync"/> for a grouped metric rule: every group's value in the window (up to
+    /// <see cref="MetricAggregation.MaxLimit"/>), then at most <paramref name="cap"/> of them, furthest past the threshold
+    /// first. Rows that are the same group are one: counts, sums, increases and rates added, the least of mins and the
+    /// most of maxes, and of any other value the one furthest past the threshold.
+    /// </summary>
+    public static async Task<AlertGroupResult> MetricGroupsAsync(
+        IMetricQuery metrics, MetricQuery query, AlertOperator op, int cap, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var result = await metrics.RunAsync(query, from, to, now, MetricAggregation.MaxLimit, cancellationToken);
+        var groups = new List<(AlertGroupKey Key, double? Value)>();
+        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var row in result.Rows)
+        {
+            var key = AlertGroupKey.From(result.Columns, row);
+            var value = row[^1] is { } cell ? Convert.ToDouble(cell, CultureInfo.InvariantCulture) : (double?)null;
+            if (index.TryGetValue(key.Id, out var i))
+            {
+                var function = query.Function switch
+                {
+                    // Rates over one range add up like the increases they divide.
+                    MetricFunction.Count or MetricFunction.Sum or MetricFunction.Increase or MetricFunction.Rate => AggregateFunction.Sum,
+                    MetricFunction.Min => AggregateFunction.Min,
+                    MetricFunction.Max => AggregateFunction.Max,
+                    _ => AggregateFunction.Avg,
+                };
+                groups[i] = (groups[i].Key, Combine(function, op, groups[i].Value, value));
+            }
+            else
+            {
+                index[key.Id] = groups.Count;
+                groups.Add((key, value));
+            }
+        }
+
+        // Stable: ties keep the store's order (by the group keys).
+        var descending = op is AlertOperator.GreaterThan or AlertOperator.GreaterThanOrEqual;
+        groups = descending
+            ? [.. groups.OrderBy(g => g.Value is null).ThenByDescending(g => g.Value)]
+            : [.. groups.OrderBy(g => g.Value is null).ThenBy(g => g.Value)];
+        return new AlertGroupResult([.. groups.Take(cap)], result.Truncated || groups.Count > cap);
+    }
+
     /// <summary>An ungrouped rule: one value, the rule's own state.</summary>
     private async Task<bool> EvaluateRuleAsync(
         AlertRule rule, double? value, DateTimeOffset now, Evaluation evaluation, List<AlertHistoryEntry> entries, CancellationToken cancellationToken)
@@ -308,7 +385,8 @@ public sealed partial class AlertEvaluator(
 
     /// <summary>A grouped rule: each group on its own, then the rule's state as their summary.</summary>
     private async Task<bool> EvaluateGroupsAsync(
-        AlertRule rule, AggregateQuery query, AlertGroupResult result, DateTimeOffset now, Evaluation evaluation, List<AlertHistoryEntry> entries,
+        AlertRule rule, IReadOnlyList<GroupKey> groupBy, double? noEvents, AlertGroupResult result, DateTimeOffset now, Evaluation evaluation,
+        List<AlertHistoryEntry> entries,
         CancellationToken cancellationToken)
     {
         var delivered = false;
@@ -335,8 +413,7 @@ public sealed partial class AlertEvaluator(
             }
         }
 
-        var noEvents = AlertQuery.NoEventsValue(query);
-        var columns = query.GroupBy.Select(k => k.ToString()!).Order(StringComparer.Ordinal).ToList();
+        var columns = groupBy.Select(k => k.ToString()!).Order(StringComparer.Ordinal).ToList();
         var returned = result.Groups.Select(g => g.Key.Id).ToHashSet(StringComparer.Ordinal);
         var expiry = GroupExpiry(rule.Interval);
         var stopped = false;

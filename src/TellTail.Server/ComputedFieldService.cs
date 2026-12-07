@@ -318,18 +318,30 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
         var rules = await db.AlertRules.AsNoTracking().Select(r => new { r.Title, r.Query }).ToListAsync(cancellationToken);
         foreach (var rule in rules.Where(r => Names(r.Query)).OrderBy(r => r.Title, StringComparer.CurrentCultureIgnoreCase))
         {
-            uses.Add(($"alert rule “{rule.Title}”", computed => AlertQuery.Parse(rule.Query, computed)));
+            uses.Add(($"alert rule “{rule.Title}”", computed => AlertQuery.Validate(rule.Query, computed)));
         }
 
         foreach (var dashboard in (await db.Dashboards.AsNoTracking().ToListAsync(cancellationToken)).OrderBy(d => d.Title, StringComparer.CurrentCultureIgnoreCase))
         {
             foreach (var panel in dashboard.Panels.Where(p => Names(p.Query)))
             {
-                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => TqlParser.ParseAggregate(panel.Query, computed)));
+                uses.Add(($"dashboard “{dashboard.Title}” panel “{panel.Title}”", computed => ParsePanel(panel.Query, computed)));
             }
         }
 
         return uses;
+    }
+
+    private static void ParsePanel(string query, TellTail.Query.ComputedFields computed)
+    {
+        if (TqlParser.IsMetric(query))
+        {
+            TqlParser.ParseMetric(query);
+        }
+        else
+        {
+            TqlParser.ParseAggregate(query, computed);
+        }
     }
 
     private static string Describe(IEnumerable<string> items)

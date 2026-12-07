@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
 
 namespace TellTail.Server;
@@ -22,7 +23,7 @@ public enum EnqueueResult
 
 /// <summary>
 /// Bounded hand-off from ingest requests to the <see cref="BatchWriter"/>, shared by every signal. The bound is in
-/// records (events + spans, not requests) and covers them until their batch is committed, so memory stays bounded
+/// records (events, spans and metric data points; not requests) and covers them until their batch is committed, so memory stays bounded
 /// however clients behave.
 /// </summary>
 public sealed class IngestQueue
@@ -58,6 +59,10 @@ public sealed class IngestQueue
     public EnqueueResult TryEnqueue(IReadOnlyList<Span> spans, out Task committed) =>
         TryEnqueue(new PendingSpans(spans), out committed);
 
+    /// <summary>Queues metric data <paramref name="points"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>.</summary>
+    public EnqueueResult TryEnqueue(IReadOnlyList<MetricPoint> points, out Task committed) =>
+        TryEnqueue(new PendingMetrics(points), out committed);
+
     private EnqueueResult TryEnqueue(PendingIngest pending, out Task committed)
     {
         var count = pending.Count;
@@ -91,7 +96,7 @@ public sealed class IngestQueue
     internal void Release(int events) => Interlocked.Add(ref _depth, -events);
 }
 
-/// <summary>One request's records (events or spans) and the completion its response awaits.</summary>
+/// <summary>One request's records (events, spans or metric data points) and the completion its response awaits.</summary>
 internal abstract class PendingIngest
 {
     private readonly TaskCompletionSource _committed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -117,4 +122,11 @@ internal sealed class PendingSpans(IReadOnlyList<Span> spans) : PendingIngest
     public IReadOnlyList<Span> Spans { get; } = spans;
 
     public override int Count => Spans.Count;
+}
+
+internal sealed class PendingMetrics(IReadOnlyList<MetricPoint> points) : PendingIngest
+{
+    public IReadOnlyList<MetricPoint> Points { get; } = points;
+
+    public override int Count => Points.Count;
 }

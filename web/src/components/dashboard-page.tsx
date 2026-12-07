@@ -19,6 +19,7 @@ import {
   deleteDashboard,
   InvalidFilterError,
   isAggregateQuery,
+  isMetricQuery,
   NotFoundError,
   panelColumns,
   panelMaxHeight,
@@ -216,10 +217,14 @@ function PanelView({
     refetchInterval: refreshMs ?? false,
   })
   const height = panel.height * rowHeight + (panel.height - 1) * rowGap - chartChrome
-  const events = {
-    to: '/events',
-    search: { filter: panel.query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
-  } as const
+  // A metric panel opens in the metrics explorer (signals don't apply to it), any other in Events.
+  const metric = isMetricQuery(panel.query)
+  const events = metric
+    ? ({ to: '/metrics', search: { query: panel.query, range: range.range, from: range.from, to: range.to } } as const)
+    : ({
+        to: '/events',
+        search: { filter: panel.query, signals: signalsParam, range: range.range, from: range.from, to: range.to },
+      } as const)
   const navigate = useNavigate()
   const router = useRouter()
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.
@@ -241,7 +246,7 @@ function PanelView({
           <Link
             {...events}
             className="group inline-flex max-w-full items-center gap-1 underline-offset-4 hover:underline"
-            title={`Open in Events: ${panel.query}`}
+            title={`Open in ${metric ? 'Metrics' : 'Events'}: ${panel.query}`}
           >
             <span className="truncate">{panel.title}</span>
             <ArrowUpRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" />
@@ -352,7 +357,8 @@ function validate(draft: Draft): Record<string, string> {
   if (!draft.title.trim()) errors.title = 'Enter a title.'
   draft.panels.forEach((panel, i) => {
     if (!panel.title.trim()) errors[`panels[${i}].title`] = 'Enter a title.'
-    if (!isAggregateQuery(panel.query)) errors[`panels[${i}].query`] = 'Enter an aggregate query: select count(*) …'
+    if (!isAggregateQuery(panel.query) && !isMetricQuery(panel.query))
+      errors[`panels[${i}].query`] = 'Enter an aggregate query (select count(*) …) or a metric query (metric rate(…) …).'
   })
   return errors
 }

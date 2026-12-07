@@ -66,6 +66,34 @@ public static partial class TqlParser
         new Parser(CheckLength(text), TqlTarget.Events, computed).ParseSelect();
 
     /// <summary>
+    /// Parses a metric query: <c>metric function(name[, percentile]) [where ...] [group by ...]</c>, its <c>where</c> a
+    /// filter on <see cref="TqlTarget.Metrics"/> (no computed fields).
+    /// </summary>
+    /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
+    public static MetricQuery ParseMetric(string text) =>
+        new Parser(CheckLength(text), TqlTarget.Metrics, null).ParseMetric();
+
+    /// <summary>
+    /// Whether the text is a metric query rather than a filter or a <c>select</c>: it starts with <c>metric</c>, a name and
+    /// <c>(</c> (so <c>metric = 1</c> is still a filter on an attribute called metric), the name not
+    /// <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>in</c> (so <c>metric like ('x')</c> is one too).
+    /// </summary>
+    public static bool IsMetric(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        try
+        {
+            var lexer = new TqlLexer(text);
+            return IsWord(lexer.Next(), "metric") && lexer.Next() is { Kind: TokenKind.Identifier } function && !IsOperatorWord(function)
+                && lexer.Next().Kind == TokenKind.LeftParen;
+        }
+        catch (TqlException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Parses a computed field's definition: a property (<c>Http.Request.Path</c>, <c>@Resource.host.name</c>), or a
     /// number or text expression of an event's properties (<c>Bytes / 1024</c>, <c>extract(@Message, 'user=(\w+)')</c>,
     /// <c>if StatusCode >= 500 then 'error' else 'ok'</c>), at most <see cref="ComputedFields.MaxDefinitionLength"/>
@@ -113,8 +141,7 @@ public static partial class TqlParser
         {
             var lexer = new TqlLexer(text);
             // select like 'x' / select ci_contains 'x' / select matches 'x' / select in [...] are filters on an attribute called select.
-            return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next
-                && !IsWord(next, "like") && !IsWord(next, "ci_contains") && !IsWord(next, "matches") && !IsWord(next, "in");
+            return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next && !IsOperatorWord(next);
         }
         catch (TqlException)
         {
@@ -123,6 +150,10 @@ public static partial class TqlParser
     }
 
     private static bool IsSelect(Token token) => IsWord(token, "select");
+
+    // Operators written as words: a name before one is a property in a filter, not the start of a query.
+    private static bool IsOperatorWord(Token token) =>
+        IsWord(token, "like") || IsWord(token, "ci_contains") || IsWord(token, "matches") || IsWord(token, "in");
 
     private static bool IsWord(Token token, string word) =>
         token.Kind == TokenKind.Identifier && token.Text.Equals(word, StringComparison.OrdinalIgnoreCase);
@@ -207,9 +238,9 @@ public static partial class TqlParser
                 throw new TqlException("A computed field can't use another one; write out what it computes instead.", token.Span);
             }
 
-            if (target == TqlTarget.Spans)
+            if (target != TqlTarget.Events)
             {
-                throw new TqlException("Computed fields are computed from events; span filters can't use them.", token.Span);
+                throw new TqlException($"Computed fields are computed from events; {(target == TqlTarget.Spans ? "span filters" : "metric queries")} can't use them.", token.Span);
             }
 
             if (computed is null)
@@ -235,13 +266,13 @@ public static partial class TqlParser
             if (_current.Kind == TokenKind.End)
             {
                 throw new TqlException(
-                    target == TqlTarget.Spans ? "Enter a condition, such as @Status = 'Error'." : "Enter a condition, such as @Level = 'Error'.",
+                    target == TqlTarget.Spans ? "Enter a condition, such as @Status = 'Error'." : target == TqlTarget.Metrics ? "Enter a condition, such as http.route = '/api'." : "Enter a condition, such as @Level = 'Error'.",
                     _current.Span);
             }
 
             if (IsAggregate(text))
             {
-                throw new TqlException($"select queries return aggregates, not {(target == TqlTarget.Spans ? "spans" : "events")}; run them as a query, not a filter.", _current.Span);
+                throw new TqlException($"select queries return aggregates, not {(target == TqlTarget.Spans ? "spans" : target == TqlTarget.Metrics ? "data points" : "events")}; run them as a query, not a filter.", _current.Span);
             }
 
             var filter = RequirePredicate(ParseExpression(0));
@@ -405,6 +436,124 @@ public static partial class TqlParser
                 Limit = limit,
                 LimitSpan = limitSpan,
             };
+        }
+
+        public MetricQuery ParseMetric()
+        {
+            Advance();
+            var keyword = Advance();
+            if (!IsWord(keyword, "metric"))
+            {
+                throw keyword.Kind == TokenKind.End
+                    ? new TqlException("Enter a metric query, such as metric rate(http.server.requests) group by time(1m).", keyword.Span)
+                    : Unexpected("Metric queries start with metric, such as metric avg(system.cpu.utilization).", keyword);
+            }
+
+            const string Functions = "avg, min, max, sum, count, last, rate, increase or percentile";
+            var name = Advance();
+            MetricFunction? function = name.Kind == TokenKind.Identifier && name.Path is [_] && name.Text[0] != '`'
+                && Enum.TryParse<MetricFunction>(name.Text, ignoreCase: true, out var parsed) && Enum.IsDefined(parsed)
+                ? parsed
+                : null;
+            if (function is null)
+            {
+                throw name.Kind == TokenKind.End
+                    ? new TqlException("Query ends too early; expected a metric function, such as rate(http.server.requests).", name.Span)
+                    : Unexpected($"Expected a metric function: {Functions}, such as rate(http.server.requests).", name);
+            }
+
+            var open = Expect(TokenKind.LeftParen, $"Expected '(' after {name.Text}.");
+            var metricToken = Advance();
+            var metric = metricToken switch
+            {
+                { Kind: TokenKind.String, Text.Length: > 0 } => metricToken.Text,
+                { Kind: TokenKind.Identifier, Elements: null, Path.Count: > 0 } => string.Join('.', metricToken.Path),
+                _ => throw new TqlException(
+                    "Name the metric, such as rate(http.server.requests), or quote it: rate('my-metric').", metricToken.Span),
+            };
+
+            double? percentile = null;
+            if (function == MetricFunction.Percentile)
+            {
+                Expect(TokenKind.Comma, "percentile() takes a metric and a percentile, such as percentile(http.server.request.duration, 95).");
+                var number = Advance();
+                if (number.Kind != TokenKind.Number || number.Number is < 0 or > 100)
+                {
+                    throw new TqlException(
+                        "The percentile is a number from 0 to 100, such as percentile(http.server.request.duration, 95).", number.Span);
+                }
+
+                percentile = number.Number;
+            }
+
+            if (_current.Kind != TokenKind.RightParen)
+            {
+                throw _current.Kind == TokenKind.End
+                    ? new TqlException("Missing ')' to close this '('.", open.Span)
+                    : Unexpected(_current.Kind == TokenKind.Comma
+                        ? $"{name.Text}() takes one metric; to combine metrics, run a query for each."
+                        : $"Expected ')' to close {name.Text}(.");
+            }
+
+            Advance();
+            Predicate? where = null;
+            if (IsWord(_current, "where"))
+            {
+                Advance();
+                if (_current.Kind == TokenKind.End)
+                {
+                    throw new TqlException("Query ends too early; expected a condition after where.", _current.Span);
+                }
+
+                where = RequirePredicate(ParseExpression(0));
+            }
+
+            var groupBy = new List<GroupKey>();
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            if (IsWord(_current, "group"))
+            {
+                Advance();
+                if (!IsWord(_current, "by"))
+                {
+                    throw Unexpected("Expected by after group.");
+                }
+
+                Advance();
+                do
+                {
+                    if (groupBy.Count == MaxGroupKeys)
+                    {
+                        throw new TqlException($"Too many group by keys (over {MaxGroupKeys}).", _current.Span);
+                    }
+
+                    var key = ParseGroupKey();
+                    if (key is TimeBucket && groupBy.OfType<TimeBucket>().Any())
+                    {
+                        throw new TqlException("Group by one time(...) only.", key.Span);
+                    }
+
+                    if (!names.Add(key.ToString()!))
+                    {
+                        throw new TqlException($"{key} is listed twice.", key.Span);
+                    }
+
+                    groupBy.Add(key);
+                }
+                while (TrySkip(TokenKind.Comma));
+            }
+
+            if (_current.Kind != TokenKind.End)
+            {
+                throw _current.Kind == TokenKind.RightParen
+                    ? new TqlException("Unmatched ')'.", _current.Span)
+                    : IsWord(_current, "having") || IsWord(_current, "order") || IsWord(_current, "limit")
+                        ? new TqlException("Metric queries end after group by; having, order by and limit aren't supported.", _current.Span)
+                        : Unexpected(groupBy.Count > 0 ? "Expected a comma or the end of the query."
+                            : where is not null ? "Expected and/or, group by or the end of the query."
+                            : "Expected where, group by or the end of the query.");
+            }
+
+            return new MetricQuery(function.Value, metric, percentile, where, groupBy, TextSpan.Between(keyword.Span, _current.Span));
         }
 
         // The clauses that may still follow.
@@ -1702,7 +1851,7 @@ public static partial class TqlParser
             if (!Enum.TryParse<BuiltIn>(token.Text, ignoreCase: true, out var field) || !Enum.IsDefined(field) || !field.AppliesTo(target))
             {
                 var names = Enum.GetValues<BuiltIn>().Where(f => f.AppliesTo(target)).Select(f => "@" + f);
-                var what = target == TqlTarget.Spans ? "span" : "built-in";
+                var what = target == TqlTarget.Spans ? "span" : target == TqlTarget.Metrics ? "metric" : "built-in";
                 throw new TqlException(
                     $"Unknown {what} property @{token.Text}; use one of {string.Join(", ", names)} or @Resource.<key>.", token.Span);
             }
@@ -1861,7 +2010,7 @@ public static partial class TqlParser
             // (RequireAggregates always throws for a property; the cast only satisfies the type.)
             Property when _clause is not null => RequireAggregates(node, _clause) as Predicate ?? throw new InvalidOperationException(),
             StringLiteral text => new TextMatch(
-                new BuiltInProperty(target == TqlTarget.Spans ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
+                new BuiltInProperty(target != TqlTarget.Events ? Query.BuiltIn.Name : Query.BuiltIn.Message, text.Span),
                 TextMatchOperator.CiContains, text, text.Span),
             _ => throw new TqlException(
                 node is Property p ? $"Expected a comparison for {p}, such as {p} = 'value'."

@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedInAs } from '@/test/render-app'
 import { setEditorText } from '@/test/editor'
-import type { AggregateResult, Dashboard, Role, Signal } from '@/lib/api'
+import type { AggregateResult, Dashboard, DashboardPanel, Role, Signal } from '@/lib/api'
 import { maxSelectedSignals } from '@/lib/signals'
 
 // uPlot draws on a canvas jsdom doesn't have; count the charts instead.
@@ -152,6 +152,25 @@ describe('Dashboard', () => {
 
     await waitFor(() => expect(router.state.location.pathname).toBe('/events'))
     expect(router.state.location.search).toMatchObject({ filter: 'select count(*) group by @Service', range: '24h' })
+  })
+
+  it('opens a metric panel in Metrics, without the signals, which don’t apply to it', async () => {
+    const actor = userEvent.setup()
+    const query = 'metric rate(http.server.requests) group by time(5m)'
+    const panels: DashboardPanel[] = [{ title: 'Request rate', query, visualization: 'chart', width: 12, height: 2 }]
+    const fetchMock = stubApi('Viewer', { 'GET /api/dashboards/7': () => Response.json(dashboard({ panels })) })
+
+    const { router } = renderApp('/dashboards/7?range=24h&signals=3')
+
+    const panel = await screen.findByRole('region', { name: 'Request rate' })
+    await within(panel).findByRole('img', { name: 'Chart: Request rate' })
+    expect(queryBodies(fetchMock)[0]).toMatchObject({ query })
+    expect(queryBodies(fetchMock)[0]?.signals).toBeUndefined()
+    expect(within(panel).getByRole('link', { name: 'Request rate' })).toHaveAttribute('title', `Open in Metrics: ${query}`)
+
+    await actor.click(within(panel).getByRole('link', { name: 'Request rate' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/metrics'))
+    expect(router.state.location.search).toEqual({ query, range: '24h' })
   })
 
   it.each([
@@ -439,7 +458,8 @@ describe('Dashboard editing', () => {
     expect(within(first).getByText(/Enter an aggregate query/)).toBeInTheDocument()
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
 
-    setEditorText('select count(*)', 'Panel 1 query')
+    // A metric query is a panel query too.
+    setEditorText('metric rate(http.server.requests) group by time(1m)', 'Panel 1 query')
     setEditorText('select nope(x)', 'Panel 2 query')
     await actor.click(within(form).getByRole('button', { name: 'Save' }))
     const second = within(form).getByRole('group', { name: 'Panel 2' })

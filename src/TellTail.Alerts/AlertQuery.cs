@@ -9,6 +9,8 @@ namespace TellTail.Alerts;
 /// (<c>@Level = 'Error'</c> is <c>select count(*) where @Level = 'Error'</c>; empty counts every event). A <c>select</c>
 /// may group by one or more properties (<c>select count(*) where @Level = 'Error' group by @Service</c>): then it is one
 /// number per group, and each group is evaluated on its own.
+/// A metric query (<c>metric rate(http.server.requests) where http.route = '/api'</c>; <see cref="ParseMetric"/>) is one
+/// number too, or one per group of attributes.
 /// </summary>
 public static class AlertQuery
 {
@@ -72,12 +74,56 @@ public static class AlertQuery
         return query;
     }
 
+    /// <summary>Why a metric rule can't have signals.</summary>
+    public const string MetricSignalsError = "Signals filter events; a metric query can't use them.";
+
+    /// <summary>Whether <paramref name="text"/> is a metric query (<c>metric rate(http.server.requests)</c>; see <see cref="ParseMetric"/>).</summary>
+    public static bool IsMetric(string text) => TqlParser.IsMetric(text);
+
+    /// <summary>
+    /// A metric query for a rule: one number (per group, when it groups by attributes). Like an event query's, its groups
+    /// are properties only (the rule's window is the time range).
+    /// </summary>
+    /// <exception cref="TqlException">The query is invalid or groups by time().</exception>
+    public static MetricQuery ParseMetric(string text)
+    {
+        var query = TqlParser.ParseMetric(text);
+        foreach (var key in query.GroupBy)
+        {
+            if (key is TimeBucket)
+            {
+                throw new TqlException("Alert queries can't group by time(); the rule's window is the time range.", key.Span);
+            }
+
+            if (key is not PropertyGroup)
+            {
+                throw new TqlException("Alert queries group by properties only (such as group by @Service).", key.Span);
+            }
+        }
+
+        return query;
+    }
+
+    /// <summary>Checks a rule's query, an event query (<see cref="Parse"/>) or a metric query (<see cref="ParseMetric"/>).</summary>
+    /// <exception cref="TqlException">The query is invalid.</exception>
+    public static void Validate(string text, ComputedFields? computed = null)
+    {
+        if (IsMetric(text))
+        {
+            ParseMetric(text);
+        }
+        else
+        {
+            Parse(text, computed);
+        }
+    }
+
     /// <summary>Whether a valid query groups (and so the rule is evaluated per group); false if it is invalid.</summary>
     public static bool IsGrouped(string text, ComputedFields? computed = null)
     {
         try
         {
-            return Parse(text, computed).GroupBy.Count > 0;
+            return (IsMetric(text) ? ParseMetric(text).GroupBy : Parse(text, computed).GroupBy).Count > 0;
         }
         catch (TqlException)
         {
@@ -102,4 +148,10 @@ public static class AlertQuery
     /// </summary>
     public static double? NoEventsValue(AggregateQuery query) =>
         query.Aggregates[0].Function is AggregateFunction.Count or AggregateFunction.CountDistinct ? 0 : null;
+
+    /// <summary>
+    /// The value of a metric query's group with no data points in the window: 0 for counts, else no value (a series that
+    /// stopped reporting has no rate, nor a latest value).
+    /// </summary>
+    public static double? NoDataValue(MetricQuery query) => query.Function == MetricFunction.Count ? 0 : null;
 }
