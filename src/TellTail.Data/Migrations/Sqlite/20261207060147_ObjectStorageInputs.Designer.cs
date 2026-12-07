@@ -11,8 +11,8 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261207061518_MetricsRetention")]
-    partial class MetricsRetention
+    [Migration("20261207060147_ObjectStorageInputs")]
+    partial class ObjectStorageInputs
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -867,6 +867,83 @@ namespace TellTail.Data.Migrations.Sqlite
                         });
                 });
 
+            modelBuilder.Entity("TellTail.Data.Inputs.S3InputObject", b =>
+                {
+                    b.Property<string>("Input")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Key")
+                        .HasMaxLength(1024)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("Completed")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ETag")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Error")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Failures")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("Lines")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("Offset")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset?>("RetryAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("Unreadable")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Input", "Key");
+
+                    b.ToTable("S3InputObjects");
+                });
+
+            modelBuilder.Entity("TellTail.Data.Inputs.S3InputState", b =>
+                {
+                    b.Property<string>("Name")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Bucket")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Endpoint")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Prefix")
+                        .IsRequired()
+                        .HasMaxLength(1024)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("Since")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Name");
+
+                    b.ToTable("S3Inputs", (string)null);
+                });
+
             modelBuilder.Entity("TellTail.Data.LookupTables.LookupTable", b =>
                 {
                     b.Property<int>("Id")
@@ -1082,9 +1159,6 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasDefaultValue("[]");
 
                     b.Property<int?>("EventsDays")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<int?>("MetricsDays")
                         .HasColumnType("INTEGER");
 
                     b.Property<int?>("SpansDays")
@@ -1487,6 +1561,15 @@ namespace TellTail.Data.Migrations.Sqlite
                         .WithMany()
                         .HasForeignKey("PluginInstanceId")
                         .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("TellTail.Data.Inputs.S3InputObject", b =>
+                {
+                    b.HasOne("TellTail.Data.Inputs.S3InputState", null)
+                        .WithMany()
+                        .HasForeignKey("Input")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("TellTail.Data.QueryHistory.QueryHistoryEntry", b =>

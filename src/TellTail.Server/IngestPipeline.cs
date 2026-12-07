@@ -40,6 +40,10 @@ public static class IngestPipeline
         builder.Services.AddSingleton(sp => new PipelineServices(
             sp.GetRequiredService<GeoIpDatabases>(), sp.GetRequiredService<UserAgents>(), sp.GetRequiredService<LookupTableCache>()));
         builder.Services.AddSingleton<ParsingPipelines>();
+        // The pull inputs (Kafka, object storage): where they store, and how they are doing.
+        builder.Services.AddSingleton<IInputSink, InputSink>();
+        builder.Services.AddSingleton<InputStatuses>();
+        builder.Services.AddHealthChecks().AddCheck<InputHealthCheck>("inputs");
         builder.Services.AddScoped<PipelineEnrichment>();
         builder.AddEventForwarding();
         builder.Services.AddHostedService<BatchWriter>();

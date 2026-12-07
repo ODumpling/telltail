@@ -21,7 +21,7 @@ jobs:
   dotnet:
     name: .NET build and test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -180,6 +180,37 @@ jobs:
           curl -fsS http://localhost:5341/api/version
           curl -fsS http://localhost:5341/ | grep -q '<title>TellTail</title>'
           test "$(docker exec telltail id -u)" != 0
+          # The event store (DuckDB, a native library) opens on first use: a search loads it.
+          curl -fsS -c cookies -H 'X-TellTail-Csrf: 1' -H 'Content-Type: application/json' \
+            -d '{"userName":"admin","password":"smoke-test-password"}' http://localhost:5341/api/auth/setup
+          curl -fsS -b cookies http://localhost:5341/api/events
+          docker exec telltail test -f /data/hot.duckdb
+
+      # The arm64 image, build only: its web and SDK stages run natively, the runtime stage's steps under QEMU. Checks
+      # the image holds the arm64 builds of its native libraries (DuckDB, librdkafka, SQLite).
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Build arm64 image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: telltail:ci-arm64
+          cache-from: type=gha,scope=arm64
+          cache-to: type=gha,mode=min,scope=arm64
+
+      - name: Check arm64 native libraries
+        run: |
+          id=$(docker create --platform linux/arm64 telltail:ci-arm64)
+          docker cp "$id:/app" "$RUNNER_TEMP/arm64"
+          docker rm "$id"
+          for lib in libduckdb.so librdkafka.so libe_sqlite3.so; do
+            file -L "$RUNNER_TEMP/arm64/$lib" | tee /dev/stderr | grep -q 'ARM aarch64'
+          done
+          test "$(docker image inspect -f '{{.Architecture}}' telltail:ci-arm64)" = arm64
 
       - name: Build agent image
         uses: docker/build-push-action@v7
@@ -228,6 +259,21 @@ jobs:
           docker logs telltail-ldap 2>&1 | tail -5
           docker rm -f telltail-ldap
           test "$code" = 503
+
+      # A Kafka consumer with a passed-through setting makes startup build a client (librdkafka, a native library the
+      # image must hold for its architecture): a missing library fails startup. No broker is reachable; that's fine.
+      - name: Kafka client library
+        run: |
+          docker run -d --name telltail-kafka -p 5343:80 -e Ingest__Kafka__Consumers__0__Name=smoke \
+            -e Ingest__Kafka__Consumers__0__BootstrapServers=127.0.0.1:1 -e Ingest__Kafka__Consumers__0__Topics=smoke \
+            -e 'Ingest__Kafka__Consumers__0__Settings__socket.keepalive.enable=true' telltail:ci
+          for _ in $(seq 1 30); do curl -fs http://localhost:5343/health/ready && break; sleep 1; done
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5343/health/ready)
+          docker logs telltail-kafka 2>&1 | tail -5
+          running=$(docker inspect -f '{{.State.Running}}' telltail-kafka)
+          docker rm -f telltail-kafka
+          test "$running" = true
+          test "$code" = 200
 
       - name: Container logs
         if: failure()

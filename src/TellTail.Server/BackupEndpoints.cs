@@ -195,7 +195,7 @@ public static partial class BackupEndpoints
         {
             await audit.RecordAsync(action, Target, details, AuditOutcome.Failure, cancellationToken: cancellationToken);
         }
-        catch (Exception auditError) when (MetadataBackup.IsBusy(auditError) || IsTimeout(auditError))
+        catch (Exception auditError) when (MetadataBackup.IsBusy(auditError))
         {
             db.ChangeTracker.Clear();
             LogRefusalNotAudited(loggers.CreateLogger(typeof(BackupEndpoints)), action, auditError);
@@ -206,23 +206,6 @@ public static partial class BackupEndpoints
         }
 
         return Problem(ex);
-    }
-
-    /// <summary>
-    /// The capped wait ran out without a busy error (PostgreSQL's command timeout: a provider exception around a
-    /// <see cref="TimeoutException"/>).
-    /// </summary>
-    private static bool IsTimeout(Exception? ex)
-    {
-        for (; ex is not null; ex = ex.InnerException)
-        {
-            if (ex is TimeoutException)
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     [LoggerMessage(LogLevel.Warning, "Couldn't audit a {Action} refused as busy: the metadata store is still busy")]

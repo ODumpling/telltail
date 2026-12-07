@@ -36,6 +36,8 @@ public sealed class IngestMetrics
         _commitDuration = _meter.CreateHistogram<double>("telltail.ingest.commit.duration", "s", "Time to store one batch.");
         Syslog = new ListenerMetrics(_meter, "syslog", "Syslog", truncates: true);
         Gelf = new ListenerMetrics(_meter, "gelf", "GELF", truncates: false);
+        Kafka = new KafkaInputMetrics(_meter);
+        S3 = new S3InputMetrics(_meter);
         _gelfChunksDropped = _meter.CreateCounter<long>(
             "telltail.ingest.gelf.chunks.dropped", "{chunk}", "Chunks of chunked GELF UDP messages ignored while reassembling.");
         _filtered = _meter.CreateCounter<long>(
@@ -122,6 +124,23 @@ public sealed class IngestMetrics
     /// <summary><c>telltail.ingest.gelf.*</c>.</summary>
     internal ListenerMetrics Gelf { get; }
 
+    /// <summary><c>telltail.ingest.kafka.*</c>.</summary>
+    internal KafkaInputMetrics Kafka { get; }
+
+    /// <summary><c>telltail.ingest.s3.*</c>.</summary>
+    internal S3InputMetrics S3 { get; }
+
+    /// <summary><c>telltail.ingest.kafka.lag</c> and <c>telltail.ingest.s3.objects.pending</c>, per input (tag <c>input</c>).</summary>
+    internal void ObserveInputBacklogs(InputStatuses statuses)
+    {
+        _meter.CreateObservableGauge(
+            "telltail.ingest.kafka.lag", () => statuses.Backlogs("kafka"), "{message}",
+            "Messages not yet read on the partitions this node reads, per Kafka consumer (from the high watermarks last fetched).");
+        _meter.CreateObservableGauge(
+            "telltail.ingest.s3.objects.pending", () => statuses.Backlogs("s3"), "{object}",
+            "Objects the last poll found to read and not yet read, per object storage input (on the leader).");
+    }
+
     /// <param name="reason"><c>duplicate</c>, <c>invalid</c> or <c>full</c> (no room even with every other message dropped), recorded as the <c>reason</c> tag.</param>
     internal void GelfChunkDropped(string reason) => _gelfChunksDropped.Add(1, new KeyValuePair<string, object?>("reason", reason));
 
@@ -190,4 +209,103 @@ internal sealed class ListenerMetrics
     public void Connection(string protocol, int delta) => _connections.Add(delta, new KeyValuePair<string, object?>("protocol", protocol));
 
     public void Refused(string protocol) => _refused.Add(1, new KeyValuePair<string, object?>("protocol", protocol));
+}
+
+/// <summary>
+/// The metrics of the Kafka consumers (<see cref="KafkaInputs"/>), each tagged <c>input</c> (the consumer's name):
+/// <c>telltail.ingest.kafka.messages.consumed</c>, <c>.bytes</c>, <c>.records.malformed</c>, <c>.events</c> and
+/// <c>.failures</c>; <c>.lag</c> is observed from <see cref="InputStatuses"/>.
+/// </summary>
+internal sealed class KafkaInputMetrics(Meter meter)
+{
+    private readonly Counter<long> _consumed = meter.CreateCounter<long>(
+        "telltail.ingest.kafka.messages.consumed", "{message}", "Kafka messages read (stored or skipped as malformed).");
+
+    private readonly Counter<long> _bytes = meter.CreateCounter<long>("telltail.ingest.kafka.bytes", "By", "Bytes of the Kafka messages read (their values).");
+
+    private readonly Counter<long> _malformed = meter.CreateCounter<long>(
+        "telltail.ingest.kafka.records.malformed", "{record}", "Kafka messages, lines of messages or OTLP log records that couldn't be read, skipped.");
+
+    private readonly Counter<long> _events = meter.CreateCounter<long>(
+        "telltail.ingest.kafka.events", "{event}", "Events read from Kafka messages (before ingest filters), counted once stored.");
+
+    private readonly Counter<long> _failures = meter.CreateCounter<long>(
+        "telltail.ingest.kafka.failures", "{failure}", "Kafka consumer failures: a batch not stored (read again), an offset commit, or the client.");
+
+    public void Consumed(string input, int messages, long bytes)
+    {
+        var tag = new KeyValuePair<string, object?>("input", input);
+        _consumed.Add(messages, tag);
+        _bytes.Add(bytes, tag);
+    }
+
+    /// <param name="reason"><c>invalid</c> or <c>too_large</c>, recorded as the <c>reason</c> tag.</param>
+    public void Malformed(string input, int records, string reason)
+    {
+        if (records > 0)
+        {
+            _malformed.Add(records, new KeyValuePair<string, object?>("input", input), new KeyValuePair<string, object?>("reason", reason));
+        }
+    }
+
+    public void Stored(string input, int events) => _events.Add(events, new KeyValuePair<string, object?>("input", input));
+
+    /// <param name="operation"><c>store</c>, <c>commit</c> or <c>client</c>, recorded as the <c>operation</c> tag.</param>
+    public void Failed(string input, string operation) =>
+        _failures.Add(1, new KeyValuePair<string, object?>("input", input), new KeyValuePair<string, object?>("operation", operation));
+}
+
+/// <summary>
+/// The metrics of the object storage inputs (<see cref="S3Inputs"/>), each tagged <c>input</c> (the input's name):
+/// <c>telltail.ingest.s3.objects.read</c>, <c>.objects.failed</c>, <c>.bytes</c>, <c>.records.malformed</c>, <c>.events</c>
+/// and <c>.failures</c>; <c>.objects.pending</c> is observed from <see cref="InputStatuses"/>.
+/// </summary>
+internal sealed class S3InputMetrics(Meter meter)
+{
+    private readonly Counter<long> _read = meter.CreateCounter<long>("telltail.ingest.s3.objects.read", "{object}", "Objects read to their end.");
+
+    private readonly Counter<long> _failed = meter.CreateCounter<long>(
+        "telltail.ingest.s3.objects.failed", "{object}",
+        "Objects given up as unreadable (not gzip or corrupt, too large, refused, or failing too often): not read again until they change.");
+
+    private readonly Counter<long> _bytes = meter.CreateCounter<long>("telltail.ingest.s3.bytes", "By", "Bytes of objects read, as stored (compressed when they are).");
+
+    private readonly Counter<long> _malformed = meter.CreateCounter<long>(
+        "telltail.ingest.s3.records.malformed", "{line}", "Lines of objects that couldn't be read, skipped.");
+
+    private readonly Counter<long> _events = meter.CreateCounter<long>(
+        "telltail.ingest.s3.events", "{event}", "Events read from objects (before ingest filters), counted once stored.");
+
+    private readonly Counter<long> _failures = meter.CreateCounter<long>(
+        "telltail.ingest.s3.failures", "{failure}",
+        "Object storage input failures: listing the bucket, downloading or reading an object (or deleting or moving it), or storing its events.");
+
+    public void Read(string input, long bytes)
+    {
+        var tag = new KeyValuePair<string, object?>("input", input);
+        _read.Add(1, tag);
+        _bytes.Add(bytes, tag);
+    }
+
+    /// <param name="reason">
+    /// <c>corrupt</c> (not gzip, or corrupt), <c>too_large</c> (over <c>MaxObjectBytes</c>), <c>refused</c> (access denied,
+    /// archived) or <c>failures</c> (failing too often), recorded as the <c>reason</c> tag.
+    /// </param>
+    public void GaveUp(string input, string reason) =>
+        _failed.Add(1, new KeyValuePair<string, object?>("input", input), new KeyValuePair<string, object?>("reason", reason));
+
+    /// <param name="reason"><c>invalid</c> or <c>too_long</c>, recorded as the <c>reason</c> tag.</param>
+    public void Malformed(string input, int lines, string reason)
+    {
+        if (lines > 0)
+        {
+            _malformed.Add(lines, new KeyValuePair<string, object?>("input", input), new KeyValuePair<string, object?>("reason", reason));
+        }
+    }
+
+    public void Stored(string input, int events) => _events.Add(events, new KeyValuePair<string, object?>("input", input));
+
+    /// <param name="operation"><c>list</c>, <c>read</c> or <c>store</c>, recorded as the <c>operation</c> tag.</param>
+    public void Failed(string input, string operation) =>
+        _failures.Add(1, new KeyValuePair<string, object?>("input", input), new KeyValuePair<string, object?>("operation", operation));
 }
