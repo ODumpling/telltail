@@ -29,7 +29,8 @@ namespace TellTail.Core.Traces;
 /// <see cref="ServiceMapNodeKinds.Service"/>), <c>db.system.name</c> or <c>db.system</c> (a
 /// <see cref="ServiceMapNodeKinds.Database"/>), <c>messaging.system</c> (<see cref="ServiceMapNodeKinds.Messaging"/>),
 /// then <c>server.address</c> or <c>net.peer.name</c> (<see cref="ServiceMapNodeKinds.External"/>); one named only
-/// by an address whose parent is a client or producer span naming <c>peer.service</c> is a call to that service. Those
+/// by an address whose parent is a client or producer span naming <c>peer.service</c> is a call to that service, and one
+/// without a service is a call from its parent's service. Those
 /// calls are measured by the client span, and are the target node's own numbers when it sends no spans.
 /// </para>
 /// <para>

@@ -237,6 +237,39 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task The_service_map_counts_a_call_without_a_service_as_a_call_from_the_service_around_it()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                // A client span naming cache around a database client span without a service: a call from s1 to memcached.
+                Span(TraceC, "0000000000000001", T0.AddSeconds(10), 100, service: "s1", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceC, "0000000000000002", T0.AddSeconds(10), 50, parent: "0000000000000001", service: "s1", kind: SpanKinds.Client), ("peer.service", "cache")),
+                WithAttributes(Span(TraceC, "0000000000000003", T0.AddSeconds(10), 15, parent: "0000000000000002", service: null, kind: SpanKinds.Client), ("db.system", "memcached")),
+            },
+            new[]
+            {
+                // One naming only its address, without a service, inside one naming geo: a call from s2 to geo.
+                Span(TraceD, "0000000000000004", T0.AddSeconds(11), 100, service: "s2", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceD, "0000000000000005", T0.AddSeconds(11), 40, parent: "0000000000000004", service: "s2", kind: SpanKinds.Client), ("peer.service", "geo")),
+                WithAttributes(Span(TraceD, "0000000000000006", T0.AddSeconds(11), 12, parent: "0000000000000005", service: null, kind: SpanKinds.Client), ("server.address", "geo.internal")),
+                // Under a span without a service, a call without one is still unknown's.
+                Span(TraceE, "0000000000000007", T0.AddSeconds(12), 30, service: null, kind: SpanKinds.Server),
+                WithAttributes(Span(TraceE, "0000000000000008", T0.AddSeconds(12), 8, parent: "0000000000000007", service: null, kind: SpanKinds.Client), ("db.system", "redis")),
+            });
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.Equal(
+            ["s1 -> database:memcached 1 15", "(none) -> database:redis 1 8", "s2 -> service:geo 1 12"],
+            map.Edges.Select(e => $"{e.Source ?? "(none)"} -> {e.TargetKind}:{e.Target} {e.Stats.Requests} {e.Stats.P50Ns / 1e6}"));
+        Assert.Equal(
+            ["database:memcached 1", "database:redis 1", "service:(none) 1", "service:geo 1", "service:s1 1", "service:s2 1"],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name ?? "(none)"} {n.Stats?.Requests}"));
+    }
+
+    [Fact]
     public async Task The_service_map_defaults_to_the_maximum_range_when_shorter_than_an_hour()
     {
         var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRange"] = "00:30:00" });

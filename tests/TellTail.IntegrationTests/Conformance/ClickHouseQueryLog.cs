@@ -96,11 +96,12 @@ internal static class ClickHouseQueryLog
         + "'CompileExpressionsMicroseconds', 'FilteringMarksWithPrimaryKeyMicroseconds', 'SelectedParts', 'SelectedMarks', "
         + "'SelectedRows', 'ExternalSortWritePart', 'ExternalAggregationWritePart']";
 
-    // The queries reported: finished, or failed (a timeout's kill), in the test's database since since.
+    // The queries reported: finished, or failed (a timeout's kill, while running or before it started), in the test's
+    // database since since.
     private const string Matching =
         """
         FROM system.query_log
-        WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing') AND current_database = currentDatabase()
+        WHERE type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing') AND current_database = currentDatabase()
           AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
           AND query LIKE {like:String} AND query NOT LIKE '%system.query_log%' AND query NOT LIKE '%processors_profile_log%'
         """;

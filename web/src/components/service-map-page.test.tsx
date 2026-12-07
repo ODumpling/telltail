@@ -299,6 +299,36 @@ describe('Service map page', () => {
     expect(within(details).getByRole('button', { name: 'Close details' })).toHaveFocus()
   })
 
+  it('keeps the map when Refresh fails, and shows it again when Refresh succeeds', async () => {
+    let fail = false
+    const fetchMock = stubApi(() =>
+      fail
+        ? Response.json(
+            { code: 'query_timeout', detail: 'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.' },
+            { status: 503 },
+          )
+        : Response.json(map),
+    )
+    const user = userEvent.setup()
+    renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+    await user.click(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ }))
+
+    fail = true
+    const before = mapUrls(fetchMock).length
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Showing the map loaded before.')
+    expect(mapUrls(fetchMock)).toHaveLength(before + 1)
+    expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toBeInTheDocument()
+    expect(within(screen.getByRole('complementary', { name: 'Details' })).getByRole('heading', { name: 'checkout' })).toBeInTheDocument()
+
+    fail = false
+    await user.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toBeInTheDocument()
+  })
+
   it('closes the details when a refetch drops what they show, returning focus to the map', async () => {
     let body = map
     stubApi(() => Response.json(body))

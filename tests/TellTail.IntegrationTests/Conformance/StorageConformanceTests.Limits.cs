@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
 using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
@@ -41,11 +43,15 @@ public abstract partial class StorageConformanceTests<TBackend>
         // A slow runner can take longer than the 200 ms on a cold query, so one that times out is retried.
         stalled.Stalled = false;
         var clickHouse = data.Server.Services.GetService<ClickHouseEventStore>() is not null;
+        var limits = data.Server.Services.GetRequiredService<IOptions<QueryLimitOptions>>().Value;
         foreach (var (name, request) in reads)
         {
-            // On ClickHouse the service map's server time (each attempt's) is reported: 130–195 ms over no spans on CI, so
-            // the 503 retry is load-bearing.
-            var since = clickHouse && name == "service map" ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+            // On ClickHouse the service map's query takes 130-230 ms on CI over no spans, nearly all of it analysis and
+            // planning (its pipeline ran in 1-7 ms): it answers under a 2 s timeout here, on the same server, while the
+            // 200 ms one stopped it above. Each attempt's server time is reported.
+            var serviceMap = clickHouse && name == "service map";
+            limits.Timeout = serviceMap ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
+            var since = serviceMap ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
             HttpStatusCode status;
             var attempts = 0;
             do

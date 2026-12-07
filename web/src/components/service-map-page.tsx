@@ -51,7 +51,8 @@ export function ServiceMapPage() {
   // Traces links cover the range mapped: the server's own when it picked it.
   const linkRange = useMemo<TimeRange>(() => (isDefault && data ? { from: data.from, to: data.to } : range), [isDefault, data, range])
 
-  const reload = () => void queryClient.resetQueries({ queryKey: query.queryKey, exact: true })
+  // A refresh that fails keeps the map shown (with the error above it), as a refetch on focus does.
+  const reload = () => void queryClient.refetchQueries({ queryKey: query.queryKey, exact: true })
   const applyRange = (next: TimeRange) => {
     setSelected(null)
     void navigate({ search: { range: next.range, from: next.from, to: next.to } })
@@ -378,14 +379,17 @@ function DetailsPanel({
   }, [shown])
   // However they close (Escape, Close details, a new range, a refetch dropping what they show), focus in them moves to
   // the map's tab stop rather than to the page as they go: a layout effect's cleanup runs while they are on the page
-  // still, and focuses the tab stop once the map has updated too (a refetch may drop the node that was it).
+  // still, and focuses the tab stop once the map has updated too (a refetch may drop the node that was it), if they have
+  // left the page by then (StrictMode's replay of the effect in development keeps them on it).
   const panel = useRef<HTMLElement>(null)
   useLayoutEffect(() => {
     const aside = panel.current
     return () => {
       if (!aside?.contains(document.activeElement)) return
       const around = aside.parentElement
-      queueMicrotask(() => around?.querySelector<SVGGElement>('svg [tabindex="0"]')?.focus())
+      queueMicrotask(() => {
+        if (!aside.isConnected) around?.querySelector<SVGGElement>('svg [tabindex="0"]')?.focus()
+      })
     }
   }, [])
 
