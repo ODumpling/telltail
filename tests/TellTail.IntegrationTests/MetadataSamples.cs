@@ -77,6 +77,9 @@ internal static class MetadataSamples
         var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
         Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
         var signalId = (await signal.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        Assert.Equal(
+            HttpStatusCode.Created,
+            (await admin.PostAsJsonAsync("/api/computed-fields", new { name = "user", kind = "regex", source = "@Message", pattern = @"user=(\w+)", description = "Who" }, Ct)).StatusCode);
         var narrowed = await admin.PutAsJsonAsync(
             $"/api/alerts/{alertId}",
             new { channelIds = new[] { channelId }, signalIds = new[] { signalId }, title = "Errors", query = "@Level = 'Error'", @operator = ">", threshold = 3, window = "1m", interval = "10s", suppressFor = "5m" },

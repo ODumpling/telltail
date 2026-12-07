@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
+using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
 using TellTail.Query;
 
@@ -35,7 +36,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     {
         var now = time.GetUtcNow();
         var dashboard = new Dashboard { Title = "", CreatedAt = now };
-        if (Apply(input, dashboard) is { } errors)
+        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken)) is { } errors)
         {
             return (null, errors);
         }
@@ -77,7 +78,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             UpdatedAt = dashboard.UpdatedAt,
             Version = dashboard.Version,
         };
-        if (Apply(input, dashboard) is { } errors)
+        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken)) is { } errors)
         {
             return (null, null, errors, false);
         }
@@ -103,7 +104,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         await db.Dashboards.Where(d => d.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
 
     /// <summary>Copies valid input onto <paramref name="dashboard"/>; returns the errors instead if any field is invalid.</summary>
-    private static Dictionary<string, string[]>? Apply(DashboardInput input, Dashboard dashboard)
+    private static Dictionary<string, string[]>? Apply(DashboardInput input, Dashboard dashboard, ComputedFields computed)
     {
         var errors = new Dictionary<string, string[]>();
 
@@ -134,7 +135,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         var panels = new List<DashboardPanel>();
         for (var i = 0; i < inputs.Count && i < Dashboard.MaxPanels; i++)
         {
-            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors) is { } panel)
+            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed) is { } panel)
             {
                 panels.Add(panel);
             }
@@ -152,7 +153,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         return null;
     }
 
-    private static DashboardPanel? Panel(PanelInput? input, string key, Dictionary<string, string[]> errors)
+    private static DashboardPanel? Panel(PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed)
     {
         var count = errors.Count;
         input ??= new PanelInput(null, null, null, null, null);
@@ -172,7 +173,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                TqlParser.ParseAggregate(query);
+                TqlParser.ParseAggregate(query, computed);
             }
             catch (TqlException ex)
             {

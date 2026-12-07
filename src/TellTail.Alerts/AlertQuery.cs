@@ -12,17 +12,19 @@ namespace TellTail.Alerts;
 /// </summary>
 public static class AlertQuery
 {
+    /// <param name="text">The rule's query.</param>
+    /// <param name="computed">The computed fields it may use (none if null).</param>
     /// <exception cref="TqlException">The query is invalid or returns more than one number (per group).</exception>
-    public static AggregateQuery Parse(string text)
+    public static AggregateQuery Parse(string text, ComputedFields? computed = null)
     {
         if (!TqlParser.IsAggregate(text))
         {
             var span = new TextSpan(0, text.Length);
-            Predicate? filter = string.IsNullOrWhiteSpace(text) ? null : TqlParser.Parse(text);
+            Predicate? filter = string.IsNullOrWhiteSpace(text) ? null : TqlParser.Parse(text, computed: computed ?? ComputedFields.Empty);
             return new AggregateQuery([new Aggregate(AggregateFunction.Count, null, null, span)], filter, [], span);
         }
 
-        var query = TqlParser.ParseAggregate(text);
+        var query = TqlParser.ParseAggregate(text, computed ?? ComputedFields.Empty);
         foreach (var key in query.GroupBy)
         {
             if (key is TimeBucket)
@@ -71,11 +73,11 @@ public static class AlertQuery
     }
 
     /// <summary>Whether a valid query groups (and so the rule is evaluated per group); false if it is invalid.</summary>
-    public static bool IsGrouped(string text)
+    public static bool IsGrouped(string text, ComputedFields? computed = null)
     {
         try
         {
-            return Parse(text).GroupBy.Count > 0;
+            return Parse(text, computed).GroupBy.Count > 0;
         }
         catch (TqlException)
         {

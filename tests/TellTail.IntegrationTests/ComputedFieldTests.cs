@@ -1,0 +1,275 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Alerts;
+using TellTail.Data.Users;
+using TellTail.Server;
+using static TellTail.Server.ComputedFieldEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Computed fields: Editors manage them, every query path (search, aggregates, signals, live tail, alerts) reads them,
+/// event details show their values, and one in use can't be deleted, renamed or redefined so that what uses it breaks.
+/// (Query results on each store: <c>StorageConformanceTests.ComputedFields</c>.)
+/// </summary>
+public sealed class ComputedFieldTests : IAsyncDisposable
+{
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly TellTailFactory _server = TellTailFactory.With(new Dictionary<string, string> { ["Alerts:Enabled"] = "false" });
+
+    public async ValueTask DisposeAsync()
+    {
+        await _server.DisposeAsync();
+        SqliteConnection.ClearAllPools();
+    }
+
+    internal static async Task<ComputedFieldDto> CreateAsync(HttpClient client, object field)
+    {
+        var response = await client.PostAsJsonAsync("/api/computed-fields", field, Ct);
+        Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Ct));
+        return (await response.Content.ReadFromJsonAsync<ComputedFieldDto>(Ct))!;
+    }
+
+    private static object User => new { name = "user", kind = "regex", source = "@Message", pattern = @"user=(\w+)", description = "Who did it" };
+
+    [Fact]
+    public async Task Editors_create_list_update_and_delete_fields_that_every_user_sees()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+
+        var user = await CreateAsync(editor, User);
+        Assert.Equal(("user", "regex", "@Message", @"user=(\w+)", "Who did it"), (user.Name, user.Kind, user.Source, user.Pattern, user.Description));
+        Assert.Equal(@"extract(@Message, 'user=(\w+)')", user.Definition);
+        Assert.Equal(("text", (string?)null), (user.Type, user.Error));
+
+        var kb = await CreateAsync(editor, new { name = " $kb ", kind = "Expression", expression = " Bytes / 1024 " });
+        Assert.Equal(("kb", "Bytes / 1024", "number", (string?)null, (string?)null), (kb.Name, kb.Definition, kb.Type, kb.Source, kb.Description));
+        var route = await CreateAsync(editor, new { name = "Route", kind = "expression", expression = "Http.Route" });
+        Assert.Equal("property", route.Type);
+
+        Assert.Equal(["kb", "Route", "user"], (await viewer.GetFromJsonAsync<List<ComputedFieldDto>>("/api/computed-fields", Ct))!.Select(f => f.Name));
+        Assert.Equal("user", (await viewer.GetFromJsonAsync<ComputedFieldDto>($"/api/computed-fields/{user.Id}", Ct))!.Name);
+
+        var updated = await editor.PutAsJsonAsync($"/api/computed-fields/{kb.Id}", new { name = "kib", kind = "expression", expression = "Bytes / 1000" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        Assert.Equal(("kib", "Bytes / 1000"), ((await updated.Content.ReadFromJsonAsync<ComputedFieldDto>(Ct))!.Name, (await viewer.GetFromJsonAsync<ComputedFieldDto>($"/api/computed-fields/{kb.Id}", Ct))!.Definition));
+
+        // Viewers read only; writes with the cookie need the CSRF header.
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/computed-fields", User, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.DeleteAsync($"/api/computed-fields/{user.Id}", Ct)).StatusCode);
+        editor.DefaultRequestHeaders.Remove(UserAuthentication.CsrfHeader);
+        Assert.Equal(HttpStatusCode.BadRequest, (await editor.DeleteAsync($"/api/computed-fields/{user.Id}", Ct)).StatusCode);
+        editor.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await _server.CreateClient().GetAsync("/api/computed-fields", Ct)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/computed-fields/{kb.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/computed-fields/{kb.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.DeleteAsync($"/api/computed-fields/{kb.Id}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await editor.PutAsJsonAsync($"/api/computed-fields/{kb.Id}", User, Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Invalid_fields_are_rejected_input_by_input()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        await CreateAsync(editor, User);
+
+        foreach (var (field, input, message, span) in new (object Field, string Input, string Message, (int, int)? Span)[]
+        {
+            (new { name = "1st", kind = "expression", expression = "a" }, "name", "letters, digits and _", null),
+            (new { name = "a-b", kind = "expression", expression = "a" }, "name", "letters, digits and _", null),
+            (new { name = new string('a', 65), kind = "expression", expression = "a" }, "name", "1–64", null),
+            (new { name = "USER", kind = "expression", expression = "a" }, "name", "already a computed field called $USER", null),
+            (new { name = "x", kind = "lookup" }, "kind", "regex or expression", null),
+            (new { name = "x", kind = "regex", source = "@Message", pattern = "" }, "pattern", "Enter a pattern", null),
+            (new { name = "x", kind = "regex", source = "@Message", pattern = "a(b" }, "pattern", "", (1, 1)),
+            (new { name = "x", kind = "regex", source = "", pattern = "a" }, "source", "Enter the text property", null),
+            (new { name = "x", kind = "regex", source = "Bytes + 1", pattern = "a" }, "source", "", null),
+            (new { name = "x", kind = "expression", expression = "" }, "expression", "Enter an expression", null),
+            (new { name = "x", kind = "expression", expression = "@Level = 'Error'" }, "expression", "not a condition", null),
+            (new { name = "x", kind = "expression", expression = "'fixed'" }, "expression", "computed from each event", null),
+            (new { name = "x", kind = "expression", expression = "$user" }, "expression", "can't use another one", (0, 5)),
+            (new { name = "x", kind = "expression", expression = "Bytes +" }, "expression", "", (7, 0)),
+            (new { name = "x", kind = "expression", expression = "a", description = new string('d', 501) }, "description", "500", null),
+        })
+        {
+            var response = await editor.PostAsJsonAsync("/api/computed-fields", field, Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+            Assert.Contains(message, body.GetProperty("errors").GetProperty(input)[0].GetString(), StringComparison.Ordinal);
+            if (span is var (position, _))
+            {
+                Assert.Equal(position, body.GetProperty("spans").GetProperty(input).GetProperty("position").GetInt32());
+            }
+        }
+
+        Assert.Single((await editor.GetFromJsonAsync<List<ComputedFieldDto>>("/api/computed-fields", Ct))!);
+    }
+
+    [Fact]
+    public async Task There_are_at_most_a_hundred()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        for (var i = 0; i < Query.ComputedFields.MaxCount; i++)
+        {
+            await CreateAsync(editor, new { name = $"f{i}", kind = "expression", expression = $"Bytes + {i}" });
+        }
+
+        var refused = await editor.PostAsJsonAsync("/api/computed-fields", new { name = "one_more", kind = "expression", expression = "a" }, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Contains("already 100 computed fields", await refused.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_field_in_use_cannot_be_deleted_renamed_or_redefined_to_break_what_uses_it()
+    {
+        var editor = _server.CreateAuthenticatedClient(Role.Editor);
+        var user = await CreateAsync(editor, User);
+        var signal = await SignalTests.CreateAsync(editor, "Alice", "$USER = 'alice'");
+        var rule = await editor.PostAsJsonAsync(
+            "/api/alerts", new { title = "Per user", query = "select count(*) group by $user", @operator = ">", threshold = 5, window = "5m", interval = "1m", suppressFor = "5m", channelIds = Array.Empty<int>() }, Ct);
+        Assert.Equal(HttpStatusCode.Created, rule.StatusCode);
+        var dashboard = await editor.PostAsJsonAsync(
+            "/api/dashboards", new { title = "Users", panels = new[] { new { title = "By user", query = "select count(*) group by $user", visualization = "table", width = 12, height = 2 } } }, Ct);
+        Assert.Equal(HttpStatusCode.Created, dashboard.StatusCode);
+
+        async Task<string> Refused(Task<HttpResponseMessage> request)
+        {
+            var response = await request;
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString()!;
+        }
+
+        var delete = await Refused(editor.DeleteAsync($"/api/computed-fields/{user.Id}", Ct));
+        Assert.Equal("$user is in use, so it can't be deleted: signal “Alice”; alert rule “Per user”; dashboard “Users” panel “By user”. Change them first.", delete);
+        Assert.StartsWith("$user is in use, so it can't be renamed: signal “Alice”", await Refused(editor.PutAsJsonAsync($"/api/computed-fields/{user.Id}", new { name = "who", kind = "regex", source = "@Message", pattern = "u=(.*)" }, Ct)), StringComparison.Ordinal);
+
+        // A number where the signal compares with text.
+        var redefined = await Refused(editor.PutAsJsonAsync($"/api/computed-fields/{user.Id}", new { name = "user", kind = "expression", expression = "Bytes / 1" }, Ct));
+        Assert.StartsWith("With this definition, what uses $user would no longer work: signal “Alice” (", redefined, StringComparison.Ordinal);
+        Assert.DoesNotContain("alert rule", redefined, StringComparison.Ordinal);
+
+        // Another pattern, or only the name's case: fine.
+        var changed = await editor.PutAsJsonAsync($"/api/computed-fields/{user.Id}", new { name = "User", kind = "regex", source = "@Message", pattern = "user: (\\S+)" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, changed.StatusCode);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/signals/{signal.Id}", Ct)).StatusCode);
+        var ruleId = (await rule.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/alerts/{ruleId}", Ct)).StatusCode);
+        var dashboardId = (await dashboard.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/dashboards/{dashboardId}", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await editor.DeleteAsync($"/api/computed-fields/{user.Id}", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Queries_naming_a_field_that_does_not_exist_or_where_fields_do_not_apply_say_so()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+
+        async Task<string> Error(HttpResponseMessage response, string key)
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty(key)[0].GetString()!;
+        }
+
+        Assert.Equal(
+            "Unknown computed field $user; there are none yet (Settings › Computed fields).",
+            await Error(await admin.GetAsync("/api/events?filter=" + Uri.EscapeDataString("$user = 'a'"), Ct), "filter"));
+        await CreateAsync(admin, User);
+        Assert.Equal(
+            "Unknown computed field $usr; use one of $user.",
+            await Error(await admin.PostAsJsonAsync("/api/query", new { query = "select count(*) group by $usr" }, Ct), "query"));
+        Assert.Contains(
+            "span filters can't use them",
+            await Error(await admin.GetAsync("/api/traces?filter=" + Uri.EscapeDataString("$user = 'a'"), Ct), "filter"),
+            StringComparison.Ordinal);
+        var retention = await admin.PutAsJsonAsync("/api/retention", new { eventRules = new[] { new { filter = "$user = 'a'", days = 1 } } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, retention.StatusCode);
+        Assert.Contains("can't be used here", await retention.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Event_details_show_each_fields_value_for_the_event()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
+        Assert.Equal(HttpStatusCode.OK, (await Ingest("""[{"message":"login user=alice","Bytes":2048,"Http":{"Route":"/login"}},{"message":"nobody"}]""")).StatusCode);
+        var events = (await admin.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events;
+        var alice = events.Single(e => e.Message == "login user=alice").Id;
+        var nobody = events.Single(e => e.Message == "nobody").Id;
+
+        Assert.Equal("[]", await viewer.GetStringAsync($"/api/events/{alice}/computed", Ct));
+
+        await CreateAsync(admin, User);
+        await CreateAsync(admin, new { name = "kb", kind = "expression", expression = "Bytes / 1024" });
+        await CreateAsync(admin, new { name = "route", kind = "expression", expression = "Http.Route" });
+        await CreateAsync(admin, new { name = "shout", kind = "expression", expression = "upper(extract(@Message, 'user=(\\w+)'))" });
+
+        Assert.Equal(
+            """[{"name":"kb","value":2,"error":null},{"name":"route","value":"/login","error":null},{"name":"shout","value":"ALICE","error":null},{"name":"user","value":"alice","error":null}]""",
+            await viewer.GetStringAsync($"/api/events/{alice}/computed", Ct));
+        Assert.Equal(
+            """[{"name":"kb","value":null,"error":null},{"name":"route","value":null,"error":null},{"name":"shout","value":null,"error":null},{"name":"user","value":null,"error":null}]""",
+            await viewer.GetStringAsync($"/api/events/{nobody}/computed", Ct));
+        Assert.Equal(HttpStatusCode.NotFound, (await viewer.GetAsync($"/api/events/{Guid.NewGuid()}/computed", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await viewer.GetAsync("/api/events/nope/computed", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Alert_rules_evaluate_and_group_by_computed_fields()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        await CreateAsync(admin, User);
+        Assert.Equal(HttpStatusCode.OK, (await Ingest("""[{"message":"user=alice a"},{"message":"user=alice b"},{"message":"user=bob c"},{"message":"none"}]""")).StatusCode);
+
+        async Task<AlertEndpoints.AlertRuleDto> Evaluate(string query)
+        {
+            var created = await admin.PostAsJsonAsync(
+                "/api/alerts", new { title = query, query, @operator = ">", threshold = 1, window = "1h", interval = "1m", suppressFor = "5m", channelIds = Array.Empty<int>() }, Ct);
+            Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Ct));
+            var id = (await created.Content.ReadFromJsonAsync<AlertEndpoints.AlertRuleDto>(Ct))!.Id;
+            Assert.True(await _server.Services.GetRequiredService<AlertRunner>().EvaluateAsync(id, DateTimeOffset.UtcNow.AddSeconds(5), Ct));
+            return (await admin.GetFromJsonAsync<AlertEndpoints.AlertRuleDto>($"/api/alerts/{id}", Ct))!;
+        }
+
+        var alice = await Evaluate("$user = 'alice'");
+        Assert.Equal(("firing", 2.0, (string?)null), (alice.State.Status, alice.State.LastValue, alice.State.LastError));
+
+        var grouped = await Evaluate("select count(*) group by $user");
+        Assert.Null(grouped.State.LastError);
+        Assert.Equal((3, 1), (grouped.State.Groups!.Count, grouped.State.Groups.Firing));
+    }
+
+    [Fact]
+    public async Task Live_tail_filters_on_computed_fields()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        await CreateAsync(admin, User);
+        await using var hub = LiveTailTests.Hub(_server, await _server.SignInCookieAsync(Role.Viewer));
+        await hub.StartAsync(Ct);
+        var batches = await LiveTailTests.TailAsync(hub, Ct, "$user in ['alice', 'carol']");
+
+        Assert.Equal(HttpStatusCode.OK, (await Ingest("""[{"message":"user=alice in"},{"message":"user=bob out"},{"message":"nobody"},{"message":"user=carol in"}]""")).StatusCode);
+        var batch = await batches.ReadAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        Assert.Equal(["user=alice in", "user=carol in"], batch.Events.Select(e => e.Message));
+
+        // An unknown one fails the subscription with the parser's message.
+        await using var other = LiveTailTests.Hub(_server, await _server.SignInCookieAsync(Role.Viewer, "viewer2"));
+        await other.StartAsync(Ct);
+        var failing = await other.StreamAsChannelAsync<LiveTailBatch>("Tail", "$nope = 1", null, Ct);
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(() => failing.ReadAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(30), Ct));
+        Assert.Contains("Unknown computed field $nope", Assert.IsType<HubException>(closed.InnerException).Message, StringComparison.Ordinal);
+    }
+
+    private Task<HttpResponseMessage> Ingest(string json) =>
+        _server.CreateClient().PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
+}

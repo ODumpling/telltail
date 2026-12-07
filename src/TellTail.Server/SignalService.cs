@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
+using TellTail.Data.Computed;
 using TellTail.Data.Signals;
 using TellTail.Query;
 
@@ -149,13 +150,17 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         (await db.AlertRules.Where(r => r.Signals.Any(s => s.Id == id)).Select(r => r.Title).ToListAsync(cancellationToken))
             .Order(StringComparer.OrdinalIgnoreCase).ToList();
 
+    /// <summary>The computed fields queries (and signal filters) may use, as they are now.</summary>
+    public Task<ComputedFields> ComputedFieldsAsync(CancellationToken cancellationToken = default) => db.LoadComputedFieldsAsync(cancellationToken);
+
     /// <summary>
     /// The selected signals combined (<see cref="SignalFilter.Combine"/>: OR within a group, AND across groups), then
     /// <paramref name="filter"/> (the user's own) ANDed on the end. Ids with no signal (deleted meanwhile) are skipped.
-    /// Error = a stored filter no longer parses.
+    /// Error = a stored filter no longer parses. <paramref name="computed"/>: the computed fields the filters may use, as
+    /// the user's own was parsed with.
     /// </summary>
     public async Task<(Predicate? Filter, string? Error)> CombineAsync(
-        IReadOnlyCollection<int> ids, Predicate? filter, CancellationToken cancellationToken = default)
+        IReadOnlyCollection<int> ids, Predicate? filter, ComputedFields computed, CancellationToken cancellationToken = default)
     {
         if (ids.Count == 0)
         {
@@ -163,7 +168,7 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         }
 
         var signals = await db.Signals.AsNoTracking().Where(s => ids.Contains(s.Id)).ToListAsync(cancellationToken);
-        return SignalFilter.Combine(signals, filter);
+        return SignalFilter.Combine(signals, filter, computed);
     }
 
     /// <summary>
@@ -224,7 +229,7 @@ public sealed class SignalService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                TqlParser.Parse(filter);
+                TqlParser.Parse(filter, computed: await db.LoadComputedFieldsAsync(cancellationToken));
             }
             catch (TqlException ex)
             {

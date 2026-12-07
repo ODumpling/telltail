@@ -186,6 +186,15 @@ public sealed class ComputedFieldTests
         Assert.Empty(TqlParser.ComputedFieldReferences("select count(*) group by @Service"));
     }
 
+    [Fact]
+    public void Counts_what_references_add()
+    {
+        // Each reference counts its definition, unknown names nothing.
+        Assert.Equal("Bytes / 1024".Length * 2, Fields.Expansion("$kb > 1 and $KB < 9"));
+        Assert.Equal("Bytes / 1024".Length, Fields.Expansion("$kb > 1 and $nope = 1"));
+        Assert.Equal(0, Fields.Expansion("@Level = 'Error'"));
+    }
+
     [Theory]
     [InlineData("extract(@Message, 'user=(\\w+)') = 'bob'", "(extract(@Message, 'user=(\\w+)') = 'bob')")]
     [InlineData("extract(a, '\\d+') = '1'", "(extract(a, '\\d+') = '1')")]

@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
 using TellTail.Data.Alerts;
+using TellTail.Data.Computed;
 using TellTail.Data.Signals;
 using TellTail.Query;
 
@@ -259,7 +260,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         var query = input.Query?.Trim() ?? "";
         try
         {
-            AlertQuery.Parse(query);
+            AlertQuery.Parse(query, await db.LoadComputedFieldsAsync(cancellationToken));
         }
         catch (TqlException ex)
         {

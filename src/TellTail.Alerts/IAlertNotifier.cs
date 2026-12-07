@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using TellTail.Data.Alerts;
+using TellTail.Query;
 
 namespace TellTail.Alerts;
 
@@ -35,6 +36,9 @@ public sealed record AlertNotification(
     /// of the group (kept across a re-fire within their suppression), or whose resolve of one is still due.
     /// </summary>
     public IReadOnlyDictionary<int, DateTimeOffset>? ChannelFiringSince { get; init; }
+
+    /// <summary>The computed fields the rule's query and signals may use, for the message's value name and link (none if null).</summary>
+    public ComputedFields? Computed { get; init; }
 
     /// <summary>The attempts to make for <paramref name="channel"/>: <paramref name="configured"/>, or 1 (<see cref="SingleAttempt"/>).</summary>
     public int AttemptsFor(NotificationChannel channel, int configured) => SingleAttempt?.Contains(channel.Id) == true ? 1 : configured;

@@ -11,6 +11,7 @@ using TellTail.Core.Redaction;
 using TellTail.Data.Alerts;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
+using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
 using TellTail.Data.Forwarding;
 using TellTail.Data.HttpChecks;
@@ -62,6 +63,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<Signal> Signals => Set<Signal>();
 
     public DbSet<PinnedEvent> PinnedEvents => Set<PinnedEvent>();
+
+    public DbSet<ComputedField> ComputedFields => Set<ComputedField>();
 
     public DbSet<QueryHistoryEntry> QueryHistory => Set<QueryHistoryEntry>();
 
@@ -230,6 +233,17 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         signal.Property(s => s.Title).HasMaxLength(Signal.MaxTitleLength);
         signal.Property(s => s.Filter).HasMaxLength(Signal.MaxFilterLength);
         signal.Property(s => s.Group).HasMaxLength(Signal.MaxGroupLength);
+
+        var computed = modelBuilder.Entity<ComputedField>();
+        computed.Property(c => c.Name).HasMaxLength(TellTail.Query.ComputedFields.MaxNameLength);
+        computed.Property(c => c.NormalizedName).HasMaxLength(TellTail.Query.ComputedFields.MaxNameLength);
+        computed.HasIndex(c => c.NormalizedName).IsUnique();
+        computed.Property(c => c.Kind).HasConversion<string>().HasMaxLength(16);
+        computed.Property(c => c.Source).HasMaxLength(TellTail.Query.ComputedFields.MaxDefinitionLength);
+        computed.Property(c => c.Pattern).HasMaxLength(TellTail.Query.ComputedFields.MaxDefinitionLength);
+        computed.Property(c => c.Expression).HasMaxLength(TellTail.Query.ComputedFields.MaxDefinitionLength);
+        computed.Property(c => c.Description).HasMaxLength(ComputedField.MaxDescriptionLength);
+        computed.Ignore(c => c.Definition);
 
         var pin = modelBuilder.Entity<PinnedEvent>();
         pin.HasKey(p => p.EventId);

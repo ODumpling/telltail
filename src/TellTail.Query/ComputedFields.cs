@@ -63,6 +63,13 @@ public sealed partial class ComputedFields
     /// <exception cref="TqlException">The stored definition no longer parses (its span is in the definition).</exception>
     public Operand? Definition(string name) => _fields.TryGetValue(name, out var field) ? field.Value : null;
 
+    /// <summary>
+    /// How many characters of definitions <paramref name="query"/>'s references to these fields add (each reference
+    /// counts its definition's length; unknown names count nothing): what the query is longer by once they are written out.
+    /// </summary>
+    public int Expansion(string query) =>
+        TqlParser.ComputedFieldReferences(query).Sum(name => _fields.TryGetValue(name, out var field) ? field.Text.Length : 0);
+
     /// <summary>The field <paramref name="name"/> names, for a reference at <paramref name="span"/> of a query.</summary>
     /// <exception cref="TqlException">No such field, or its definition no longer parses.</exception>
     internal (string Name, string Definition, Operand Value) Resolve(string name, TextSpan span)
