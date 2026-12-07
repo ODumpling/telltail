@@ -5,6 +5,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { Pause, Play, Radio, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AggregateResults } from '@/components/aggregate-results'
+import { AskButton, AskPanel, ExplainQueryError } from '@/components/assistant'
 import { PatternsView } from '@/components/patterns-view'
 import { EventDetails } from '@/components/event-details'
 import { ExportMenu } from '@/components/export-menu'
@@ -447,33 +448,72 @@ export function FilterForm({
   target?: 'events' | 'spans'
 }) {
   const [draft, setDraft] = useState(filter)
+  // What the editor starts with; a query taken from the assistant remounts it (`n`) with that text.
+  const [seed, setSeed] = useState({ text: filter, n: 0 })
+  const [asking, setAsking] = useState(false)
   const errorId = useId()
+  const askId = useId()
+  const formRef = useRef<HTMLFormElement>(null)
   const history = useQueryHistory(target === 'spans' ? traceHistoryKinds : eventHistoryKinds)
+  // The error is about the applied filter: hidden once a query from the assistant replaces it in the box, until the
+  // next Apply (which may apply the same filter again) or a new error.
+  const [hiddenError, setHiddenError] = useState<InvalidFilterError | null>(null)
+  const shownError = error !== hiddenError ? error : null
+  const apply = (query: string) => {
+    setHiddenError(null)
+    onApply(query)
+  }
+
+  useEffect(() => {
+    if (seed.n > 0) formRef.current?.querySelector<HTMLElement>('.cm-content')?.focus()
+  }, [seed.n])
 
   return (
     <form
+      ref={formRef}
       role="search"
       className="flex flex-col gap-2"
       onSubmit={(e) => {
         e.preventDefault()
-        onApply(draft)
+        apply(draft)
       }}
     >
       <div className="flex gap-2">
         <QueryEditor
+          key={seed.n}
           label="Filter"
           placeholder={placeholder}
           target={target}
-          value={filter}
+          value={seed.text}
           onChange={setDraft}
-          onSubmit={onApply}
-          error={error}
-          describedBy={error ? errorId : undefined}
+          onSubmit={apply}
+          error={shownError}
+          describedBy={shownError ? errorId : undefined}
           history={history}
         />
+        <AskButton open={asking} controls={askId} onToggle={() => setAsking((open) => !open)} />
         <Button type="submit">Apply</Button>
       </div>
-      {error && <FilterErrorMessage id={errorId} filter={filter} error={error} />}
+      {shownError && (
+        <>
+          <FilterErrorMessage id={errorId} filter={filter} error={shownError} />
+          <ExplainQueryError query={filter} target={target ?? 'events'} />
+        </>
+      )}
+      {asking && (
+        <AskPanel
+          id={askId}
+          target={target ?? 'events'}
+          current={draft}
+          onClose={() => setAsking(false)}
+          onUse={(query) => {
+            setAsking(false)
+            setHiddenError(error)
+            setDraft(query)
+            setSeed((s) => ({ text: query, n: s.n + 1 }))
+          }}
+        />
+      )}
       {history.clearFailed && (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t clear your recent queries. Try again.

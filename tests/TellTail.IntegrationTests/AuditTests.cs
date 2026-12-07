@@ -25,8 +25,9 @@ public sealed class AuditTests : IAsyncDisposable
     private const string ClientIp = "203.0.113.7";
     private const string UserAgent = "audit-test/1.0";
 
-    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries, a pipeline test run (nothing saved or sent) and recording a run query in the caller's own history.</summary>
-    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "OtlpMetrics", "OtlpProfiles", "IngestPprof", "RunQuery", "RecordQuery", "TestPipeline"];
+    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries, a pipeline test run (nothing saved or sent), recording a run query in the caller's own history, and asking the assistant for a query or about a query error (only the question or query is sent; explaining stored data is audited).</summary>
+    private static readonly HashSet<string> Exempt =
+        ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "OtlpMetrics", "OtlpProfiles", "IngestPprof", "RunQuery", "RecordQuery", "TestPipeline", "AskAssistant", "ExplainQueryError"];
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -36,6 +37,7 @@ public sealed class AuditTests : IAsyncDisposable
         {
             ["HttpChecks:AllowedMethods"] = "GET, POST",
             ["Plugins:Path"] = Path.Combine(AppContext.BaseDirectory, "TestPlugins"),
+            ["Assistant:AllowLoopback"] = "true",
 
             // SAML on, so its assertion consumer (mapped only then) is among the endpoints checked.
             ["Auth:Saml:IdpEntityId"] = FakeSamlIdp.EntityId,
@@ -54,6 +56,7 @@ public sealed class AuditTests : IAsyncDisposable
     [Fact]
     public async Task Every_state_changing_endpoint_writes_an_entry_without_secrets()
     {
+        await using var llm = await FakeLlmServer.StartAsync();
         var anonymous = Browser();
         var admin = Browser();
         var userId = "";
@@ -232,6 +235,9 @@ public sealed class AuditTests : IAsyncDisposable
                 return await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "evidence" }, Ct);
             }),
             ("UnpinEvent", AuditActions.EventUnpin, () => admin.DeleteAsync($"/api/pins/{eventId}", Ct)),
+            ("SaveAssistantSettings", AuditActions.AssistantUpdate, () => admin.PutAsJsonAsync(
+                "/api/assistant/settings", new { enabled = true, baseUrl = llm.Url + "/v1", model = "local", apiKey = "assistant-api-key-secret", dataSharing = true }, Ct)),
+            ("ExplainWithAssistant", AuditActions.AssistantExplain, () => admin.PostAsJsonAsync("/api/assistant/explain", new { eventId = eventId.ToString() }, Ct)),
             ("SetErrorGroupStatus", AuditActions.ErrorGroupStatus, async () =>
             {
                 // Ingest acknowledges before the tracker sees the event: wait until it has (not only until it is idle).
@@ -379,8 +385,10 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.PipelineUpdate, TargetName: "Parsing pipeline", Details: "2 processors (kv, extract); was 0 processors" });
         Assert.Contains(entries, e => e is { Action: AuditActions.LookupTableCreate, TargetType: AuditTargets.LookupTable, TargetName: "teams", Details: "2 columns, 1 row, 1 KiB" });
         Assert.Contains(entries, e => e is { Action: AuditActions.LookupTableDelete, TargetName: "teams", Details: "2 columns, 1 row, 1 KiB" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AssistantUpdate, TargetName: "Assistant", Details: "Turned on; URL: 127.0.0.1; Model: local; API key set; Data sharing on" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.AssistantExplain, TargetType: AuditTargets.Event } && e.Details!.StartsWith("Sent ", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, publicToken, publicKey.TokenHash, publicKey.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, publicToken, publicKey.TokenHash, publicKey.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", "assistant-api-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {
