@@ -380,6 +380,11 @@ function UserRow({
             SSO
           </Badge>
         )}
+        {user.windows && (
+          <Badge variant="secondary" className="ml-2" title="Signs in with Windows integrated sign-in">
+            Windows
+          </Badge>
+        )}
         {user.ldap && (
           <Badge variant="secondary" className="ml-2" title="Signs in with a directory account (LDAP)">
             LDAP

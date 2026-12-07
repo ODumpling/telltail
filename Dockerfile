@@ -43,8 +43,9 @@ WORKDIR /app
 # tini as PID 1: a process crash (runtime abort) cannot end PID 1 itself, so it would hang instead of exiting.
 # libldap: OpenLDAP's client library, which LDAP sign-in (System.DirectoryServices.Protocols) loads; libldap2 on
 # Ubuntu 24.04 and Debian 13, libldap-2.5-0 on Debian 12. libldap-common sets the system CAs for its TLS.
+# libgssapi-krb5-2: the Kerberos library (GSSAPI) that Windows integrated sign-in (Negotiate) uses off Windows.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tini libldap-common \
+    && apt-get install -y --no-install-recommends tini libldap-common libgssapi-krb5-2 \
     && (apt-get install -y --no-install-recommends libldap2 || apt-get install -y --no-install-recommends libldap-2.5-0) \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=server /app ./

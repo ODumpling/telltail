@@ -104,6 +104,18 @@
     "envFrom": {
       "type": "array"
     },
+    "extraVolumes": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "extraVolumeMounts": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
     "service": {
       "type": "object",
       "additionalProperties": false,

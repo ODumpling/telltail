@@ -27,10 +27,11 @@ docker run -d --name telltail --restart unless-stopped \
 - Configure it with environment variables (`-e Name=value`); see [Configuration](/reference/configuration).
 - A startup failure (for example an unreachable PostgreSQL), or a failure to shut down cleanly, exits the container with code 1 instead of hanging.
 - The image includes OpenLDAP's client library, which [LDAP sign-in](/operations/security#directory-sign-in-ldap) uses. For a directory whose certificate a private CA issued, mount the CA certificate and set `LDAPTLS_CACERT` to its path.
+- The image includes the Kerberos library (GSSAPI) that [Windows integrated sign-in](/operations/security#windows-integrated-sign-in) uses: mount the service's keytab and set `KRB5_KTNAME` to its path.
 
 ## Linux service (systemd)
 
-Self-contained packages need no .NET runtime: glibc, systemd and ICU (`libicu`) are enough. [LDAP sign-in](/operations/security#directory-sign-in-ldap) also needs OpenLDAP's client library (`libldap2` on Ubuntu 24.04 and Debian 13, `libldap-2.5-0` on Debian 12, `openldap` on RHEL). Release packages will be attached to GitHub releases; until then build one (needs the .NET SDK and Node with pnpm):
+Self-contained packages need no .NET runtime: glibc, systemd and ICU (`libicu`) are enough. [LDAP sign-in](/operations/security#directory-sign-in-ldap) also needs OpenLDAP's client library (`libldap2` on Ubuntu 24.04 and Debian 13, `libldap-2.5-0` on Debian 12, `openldap` on RHEL). [Windows integrated sign-in](/operations/security#windows-integrated-sign-in) needs the Kerberos library (`libgssapi-krb5-2` on Debian and Ubuntu, `krb5-libs` on RHEL) and a keytab. Release packages will be attached to GitHub releases; until then build one (needs the .NET SDK and Node with pnpm):
 
 ```sh
 packaging/publish.sh linux-x64        # or linux-arm64
