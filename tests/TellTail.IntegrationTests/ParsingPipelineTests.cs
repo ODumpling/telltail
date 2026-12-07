@@ -342,8 +342,12 @@ public sealed class ParsingPipelineTests
             .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
         var keyId = created.ApiKey.Id;
 
-        // Saved by a newer server (a rolling upgrade, or after a rollback): a type this one doesn't know.
-        const string GlobalJson = """[{"type":"future","x":1.50},{"type":"set","field":"g","value":"global"}]""";
+        // Saved by a newer server (a rolling upgrade, or after a rollback): a type this one doesn't know (with a duplicate
+        // property and an integer past 2^53, which must survive the round trip as written), and a type it knows with a
+        // setting it doesn't (whose processor must not run without it, nor lose it when saved here).
+        const string Future = """{"type":"future","x":1.50,"x":12345678901234567890}""";
+        const string NewSetting = """{"type":"set","field":"n","value":1,"since":"v9"}""";
+        const string GlobalJson = $$"""[{{Future}},{"type":"set","field":"g","value":"global"},{{NewSetting}}]""";
         const string KeyJson = """[{"type":"set","field":"k","value":"key"},{"type":"future"}]""";
         await using (var scope = factory.Services.CreateAsyncScope())
         {
@@ -368,39 +372,88 @@ public sealed class ParsingPipelineTests
         {
             Assert.Equal("global", e.Attributes["g"].GetString());
             Assert.Equal("key", e.Attributes["k"].GetString());
+            Assert.False(e.Attributes.ContainsKey("n"));
             Assert.False(e.Attributes.ContainsKey(Pipeline.ErrorAttribute));
         });
-        var warnings = logs.Messages.Where(m => m.Level == LogLevel.Warning && m.Text.Contains("future", StringComparison.Ordinal)).Select(m => m.Text).ToList();
-        Assert.Equal(2, warnings.Count);
+        var warnings = logs.Messages.Where(m => m.Level == LogLevel.Warning && m.Text.Contains("Parsing pipeline", StringComparison.Ordinal)).Select(m => m.Text).ToList();
+        Assert.Equal(3, warnings.Count);
         Assert.Contains(warnings, w => w.Contains("processors[0] (global, future)", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w.Contains("processors[2] (global, set)", StringComparison.Ordinal));
         Assert.Contains(warnings, w => w.Contains($"processors[1] (API key {keyId}, future)", StringComparison.Ordinal));
 
-        // Listed as stored; saved back unchanged (with a warning), but not edited.
+        // Listed as stored (raw: the JSON text, exactly); saved back unchanged (with a warning), but not edited.
         var listed = Assert.Single((await admin.GetFromJsonAsync<List<ApiKeyEndpoints.ApiKeyDto>>("/api/apikeys", Ct))!);
         Assert.Equal("future", listed.Pipeline[1].Type);
-        Assert.Equal(JsonValueKind.Object, listed.Pipeline[1].Raw?.ValueKind);
+        Assert.Equal("""{"type":"future"}""", listed.Pipeline[1].Raw);
         var global = (await admin.GetFromJsonAsync<PipelineEndpoints.PipelineDto>("/api/pipelines", Ct))!;
         Assert.Equal("future", global.Processors[0].Type);
+        Assert.Equal(Future, global.Processors[0].Raw);
+        Assert.Equal("set", global.Processors[2].Type);
+        Assert.Equal(NewSetting, global.Processors[2].Raw);
         Assert.Null(global.Warnings);
 
         var saved = await admin.PutAsJsonAsync("/api/pipelines", new { processors = global.Processors }, Ct);
         Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
         var dto = (await saved.Content.ReadFromJsonAsync<PipelineEndpoints.PipelineDto>(Ct))!;
         Assert.Contains("doesn't know the processor type future", Assert.Single(dto.Warnings!["processors[0].type"]), StringComparison.Ordinal);
+        Assert.Contains("can't read the settings of this set processor", Assert.Single(dto.Warnings!["processors[2].type"]), StringComparison.Ordinal);
+        Assert.Contains("is kept as it is", dto.Warnings!["processors[0].type"][0], StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync($"/api/apikeys/{keyId}/pipeline", new { processors = listed.Pipeline }, Ct)).StatusCode);
         await using (var scope = factory.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var stored = await db.Database.SqlQueryRaw<string>("""SELECT "Processors" AS "Value" FROM "PipelineSettings" """).SingleAsync(Ct);
-            Assert.StartsWith("""[{"type":"future","x":1.50},""", stored, StringComparison.Ordinal);
+            Assert.StartsWith($"[{Future},", stored, StringComparison.Ordinal);
+            Assert.EndsWith($",{NewSetting}]", stored, StringComparison.Ordinal);
             var key = await db.Database.SqlQueryRaw<string>("""SELECT "Pipeline" AS "Value" FROM "ApiKeys" """).SingleAsync(Ct);
             Assert.EndsWith(""",{"type":"future"}]""", key, StringComparison.Ordinal);
         }
 
-        var edited = await admin.PutAsJsonAsync(
-            "/api/pipelines", new { processors = new object[] { new { type = "future", raw = new { type = "future", x = 2 } } } }, Ct);
-        Assert.Equal(HttpStatusCode.BadRequest, edited.StatusCode);
-        Assert.Contains("processors[0].type", (await edited.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors.Keys);
+        // Warned about again once saved: the global pipeline on any save here, a key's once it changed (this save didn't).
+        async Task SendAgain()
+        {
+            var again = $$"""[{"message":"m","Run":"{{Run()}}"}]""";
+            Assert.Equal(HttpStatusCode.OK, (await withKey.PostAsync("/api/ingest/json", new StringContent(again, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+        }
+
+        int Logged(string what) => logs.Messages.Count(m => m.Text.Contains(what, StringComparison.Ordinal));
+        await SendAgain();
+        Assert.Equal(2, Logged("processors[0] (global, future)"));
+        Assert.Equal(1, Logged($"processors[1] (API key {keyId}, future)"));
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            $"/api/apikeys/{keyId}/pipeline", new { processors = new object[] { new { type = "set", field = "k", value = "changed" }, listed.Pipeline[1] } }, Ct)).StatusCode);
+        await SendAgain();
+        Assert.Equal(2, Logged($"processors[1] (API key {keyId}, future)"));
+
+        async Task<ValidationProblem> Refused(object processor)
+        {
+            var response = await admin.PutAsJsonAsync("/api/pipelines", new { processors = new[] { processor } }, Ct);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            return (await response.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!;
+        }
+
+        // Edited, or not JSON: refused.
+        Assert.Contains("processors[0].type", (await Refused(new { type = "future", raw = """{"type":"future","x":2}""" })).Errors.Keys);
+        Assert.Contains("JSON text", (await Refused(new { type = "future", raw = "{not json" })).Errors["processors[0].type"][0], StringComparison.Ordinal);
+
+        // Each saved one is kept once: sent twice, the second is refused.
+        var twice = await admin.PutAsJsonAsync("/api/pipelines", new { processors = new[] { global.Processors[0], global.Processors[0] } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, twice.StatusCode);
+        Assert.Equal(["processors[1].type"], (await twice.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors.Keys);
+
+        // The test takes any (not too long), skips it, and says so.
+        var tested = await admin.PostAsJsonAsync(
+            "/api/pipelines/test", new { processors = new object[] { new { type = "future", raw = """{"type":"future","y":1}""" } }, line = "x" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, tested.StatusCode);
+        var skipped = Assert.Single((await tested.Content.ReadFromJsonAsync<TestResult>(Ct))!.Warnings["processors[0].type"]);
+        Assert.Contains("the test skips it", skipped, StringComparison.Ordinal);
+        Assert.DoesNotContain("kept", skipped, StringComparison.Ordinal);
+        var tooLong = await admin.PostAsJsonAsync(
+            "/api/pipelines/test",
+            new { processors = new object[] { new { type = "future", raw = $$"""{"type":"future","y":"{{new string('a', 70_000)}}"}""" } }, line = "x" },
+            Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, tooLong.StatusCode);
+        Assert.Contains("at most 65536 characters", (await tooLong.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors["processors[0].type"][0], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -422,6 +475,10 @@ public sealed class ParsingPipelineTests
         Assert.Contains("no rule matches pw", warnings["processors[0].to"][0], StringComparison.Ordinal);
         Assert.Contains("built-ins such as @Message are never redacted", warnings["processors[1].field"][0], StringComparison.Ordinal);
 
+        // A copy leaves its source, whose value redaction scrubs from the copy too: the warning says it holds only while
+        // the source is kept.
+        Assert.Contains("the copy is only redacted while api_token is kept", warnings["processors[1].field"][0], StringComparison.Ordinal);
+
         var tested = await admin.PostAsJsonAsync("/api/pipelines/test", new { processors, line = "x" }, Ct);
         Assert.Equal(HttpStatusCode.OK, tested.StatusCode);
         Assert.Equal(warnings.Keys.Order(StringComparer.Ordinal), (await tested.Content.ReadFromJsonAsync<TestResult>(Ct))!.Warnings.Keys.Order(StringComparer.Ordinal));
@@ -436,6 +493,57 @@ public sealed class ParsingPipelineTests
         var ownTest = await admin.PostAsJsonAsync(
             "/api/pipelines/test", new { processors = new[] { processors[3] }, line = "x", scope = "key", keyId = created.ApiKey.Id }, Ct);
         Assert.Equal(["processors[0].to"], (await ownTest.Content.ReadFromJsonAsync<TestResult>(Ct))!.Warnings.Keys);
+    }
+
+    [Fact]
+    public async Task Copying_a_redacted_field_warns_that_the_copy_is_unredacted_only_when_a_later_processor_takes_the_source_away()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        async Task<string?> CopyWarning(string url, params object[] processors)
+        {
+            var response = await admin.PutAsJsonAsync(url, new { processors }, Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var warnings = (await response.Content.ReadFromJsonAsync<PipelineEndpoints.PipelineDto>(Ct))!.Warnings;
+            return warnings is not null && warnings.TryGetValue("processors[0].field", out var w) ? Assert.Single(w) : null;
+        }
+
+        object copy = new { type = "set", field = "pw", copyFrom = "password" };
+
+        // Kept: the copy is redacted with it.
+        var kept = await CopyWarning("/api/pipelines", copy);
+        Assert.Contains("the copy is only redacted while password is kept", kept, StringComparison.Ordinal);
+        Assert.Contains("3 or more characters", kept, StringComparison.Ordinal);
+        var run = Run();
+        var json = $$"""[{"message":"login","password":"hunter2","Run":"{{run}}"}]""";
+        Assert.Equal(HttpStatusCode.OK, (await factory.CreateClient().PostAsync(
+            "/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+        var stored = Assert.Single(await EventsOfRun(factory, run));
+        Assert.Equal("[REDACTED]", stored.Attributes["pw"].GetString());
+
+        // Removed, renamed or overwritten later in the same pipeline: the copy is stored unredacted.
+        Assert.Contains(
+            "processors[1] removes password later: copying it there stores its value unredacted",
+            await CopyWarning("/api/pipelines", copy, new { type = "remove", fields = new[] { "password" } }),
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "processors[2] renames password later",
+            await CopyWarning("/api/pipelines", copy, new { type = "set", field = "x", value = 1 }, new { type = "rename", field = "password", to = "old_password" }),
+            StringComparison.Ordinal);
+
+        // For the global pipeline, a key's pipeline (which runs after it) counts too.
+        var created = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "app" }, Ct))
+            .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        var keyUrl = $"/api/apikeys/{created.ApiKey.Id}/pipeline";
+        Assert.Null(await CopyWarning(keyUrl, new { type = "remove", fields = new[] { "password" } }));
+        Assert.Contains(
+            "API key app's pipeline (processors[0]) removes password",
+            await CopyWarning("/api/pipelines", copy),
+            StringComparison.Ordinal);
+
+        // A key's own copy only looks at the key's later processors.
+        Assert.Contains("the copy is only redacted while password is kept", await CopyWarning(keyUrl, copy), StringComparison.Ordinal);
+        Assert.Contains("processors[1] overwrites password later", await CopyWarning(keyUrl, copy, new { type = "set", field = "password", value = "x" }), StringComparison.Ordinal);
     }
 
     [Fact]

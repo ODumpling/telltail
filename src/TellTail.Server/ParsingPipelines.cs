@@ -21,7 +21,8 @@ namespace TellTail.Server;
 /// every <see cref="RefreshInterval"/> (other nodes' changes) or at once after a change here; each key's is cached by key
 /// id and compared with the JSON the key's pipeline was read from (<see cref="StoredPipeline.Json"/>) on use. A stored
 /// processor that no longer compiles (or whose condition doesn't), or that this server can't read
-/// (<see cref="UnknownProcessor"/>), is logged once, by position, and left out. Spans are not processed.
+/// (<see cref="UnknownProcessor"/>), is logged once, by position (again after that pipeline changes), and left out. Spans
+/// are not processed.
 /// </remarks>
 public sealed partial class ParsingPipelines(
     IServiceScopeFactory scopes, IngestFilters filters, IngestMetrics metrics, TimeProvider time, ILogger<ParsingPipelines> logger)
@@ -124,20 +125,27 @@ public sealed partial class ParsingPipelines(
         }
 
         var global = asKey ? await GetGlobalAsync(cancellationToken) : CompiledPipeline.Empty;
+        var pipeline = new CompiledPipeline(asKey ? KeyName : GlobalName, processors);
         var deadline = Stopwatch.GetTimestamp() + BudgetTicks;
         if (global.Run(state, trace: steps, deadline: deadline))
         {
-            new CompiledPipeline(asKey ? KeyName : GlobalName, processors).Run(state, trace: steps, deadline: deadline);
+            pipeline.Run(state, trace: steps, deadline: deadline);
+        }
+        else
+        {
+            // The global pipeline used up the time: none of the draft's processors ran.
+            pipeline.TraceOutOfTime(steps);
         }
 
         return (state.Event, steps);
     }
 
-    /// <summary>Forgets the cached global pipeline, so the next batch reads it again.</summary>
+    /// <summary>Forgets the cached global pipeline (and which of its processors were warned about), so the next batch reads it again.</summary>
     public void Invalidate()
     {
         Interlocked.Increment(ref _generation);
         _global = null;
+        ForgetWarnings(GlobalName);
     }
 
     /// <summary>
@@ -204,9 +212,9 @@ public sealed partial class ParsingPipelines(
         }
 
         var compiled = await CompileAsync(key.Pipeline, KeyName, time.GetUtcNow(), key.Id, cached, cancellationToken);
-        if (_keys.Count >= MaxCachedKeys)
+        if (cached is null && _keys.Count >= MaxCachedKeys)
         {
-            _keys.Clear();
+            EvictOne(_keys);
         }
 
         _keys[key.Id] = compiled;
@@ -219,6 +227,12 @@ public sealed partial class ParsingPipelines(
     {
         var scope = keyId is { } id ? KeyScope(id) : GlobalName;
         var json = JsonOf(processors);
+        if (previous?.Json != json)
+        {
+            // Changed (or read anew): a processor edited in place, such as its condition, is warned about again.
+            ForgetWarnings(scope);
+        }
+
         PipelineProcessor[] copy = [.. processors];
         var reuse = previous is not null && previous.Json == json && previous.Steps.Length == copy.Length ? previous.Steps : null;
         var steps = new ProcessorStep?[copy.Length];
@@ -247,7 +261,7 @@ public sealed partial class ParsingPipelines(
             {
                 // Logged by position and setting, never by text: patterns and conditions hold values.
                 var setting = ex is PipelineConfigException config ? config.Field : "condition";
-                Warn($"invalid\0{scope}\0{i}\0{Pipeline.Serialize([processor])}", () => LogInvalid(scope, i, processor.Type, setting));
+                Warn(scope, $"invalid\0{i}\0{Pipeline.Serialize([processor])}", () => LogInvalid(scope, i, processor.Type, setting));
                 continue;
             }
 
@@ -259,14 +273,51 @@ public sealed partial class ParsingPipelines(
 
     private void ConditionFailed(string scope, CompiledProcessor processor, Exception exception) =>
         Warn(
-            $"condition\0{scope}\0{processor.Index}\0{processor.Type}",
+            scope,
+            $"condition\0{processor.Index}\0{processor.Type}",
             () => LogConditionFailed(processor.Index, scope, processor.Type, exception.GetType().Name));
 
-    private void Warn(string what, Action log)
+    /// <summary>Logs once per <paramref name="scope"/> and <paramref name="what"/> (again once that pipeline changes, or once its entry is evicted, at random, to stay within <see cref="MaxWarned"/>).</summary>
+    private void Warn(string scope, string what, Action log)
     {
-        if (!_warned.ContainsKey(what) && _warned.Count < MaxWarned && _warned.TryAdd(what, 0))
+        var key = $"{scope}\0{what}";
+        if (_warned.ContainsKey(key))
+        {
+            return;
+        }
+
+        if (_warned.Count >= MaxWarned)
+        {
+            EvictOne(_warned);
+        }
+
+        if (_warned.TryAdd(key, 0))
         {
             log();
+        }
+    }
+
+    /// <summary>Forgets the warnings about one pipeline, so they are logged again.</summary>
+    private void ForgetWarnings(string scope)
+    {
+        var prefix = scope + "\0";
+        foreach (var (key, _) in _warned)
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                _warned.TryRemove(key, out _);
+            }
+        }
+    }
+
+    /// <summary>Removes one entry, picked at random, to keep a cache within its bound.</summary>
+    private static void EvictOne<TKey, TValue>(ConcurrentDictionary<TKey, TValue> cache)
+        where TKey : notnull
+    {
+        var keys = cache.Keys;
+        if (keys.Count > 0)
+        {
+            cache.TryRemove(keys.ElementAt(Random.Shared.Next(keys.Count)), out _);
         }
     }
 

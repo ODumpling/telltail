@@ -236,7 +236,8 @@ describe('Settings > Pipelines', () => {
 
   it('keeps a processor this server can’t read, and shows the warnings a save returns', async () => {
     const user = userEvent.setup()
-    const raw = { type: 'future', x: 1 }
+    // Its stored text goes back as it came: an integer past 2^53 and a repeated name intact.
+    const raw = '{"type":"future","x":12345678901234567890,"x":1}'
     const fetchMock = stub([{ type: 'future' as PipelineProcessor['type'], raw }, { type: 'rename', field: 'password', to: 'pw' }], {
       'PUT /api/pipelines': (body) =>
         Response.json({
@@ -252,6 +253,7 @@ describe('Settings > Pipelines', () => {
 
     expect(await screen.findByText(/This server can’t read this processor/)).toBeInTheDocument()
     expect(screen.queryByLabelText('Type 1')).not.toBeInTheDocument()
+    expect(screen.getByText(/"type": "future"/)).toBeInTheDocument()
     expect(screen.getByLabelText('Type 2')).toHaveValue('rename')
     await user.click(screen.getByRole('button', { name: 'Save' }))
 

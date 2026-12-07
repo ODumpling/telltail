@@ -357,6 +357,16 @@ public sealed class PipelineTests
         Assert.Equal(Json, Pipeline.Serialize(processors));
         Assert.Equal("type", Assert.Throws<PipelineConfigException>(() => PipelineCompiler.Compile(future)).Field);
 
+        // A type this server knows, with a setting it doesn't (a newer version's): not read without it, and kept whole.
+        const string NewSetting = """[{"type":"set","field":"x","value":1,"since":"v9"},{"type":"set","field":"y","value":2,"ignoreFailure":false}]""";
+        var withSetting = Pipeline.Deserialize(NewSetting);
+        var unread = Assert.IsType<UnknownProcessor>(withSetting[0]);
+        Assert.Equal("set", unread.Type);
+        Assert.Contains("can't read the settings of this set processor", unread.Reason, StringComparison.Ordinal);
+        Assert.Contains("doesn't know the processor type future", future.Reason, StringComparison.Ordinal);
+        Assert.IsType<SetProcessor>(withSetting[1]);
+        Assert.Equal(NewSetting, Pipeline.Serialize(withSetting));
+
         // Not an array, or not JSON at all: still read, and kept.
         Assert.Equal("""[{"type":"future"}]""", Pipeline.Serialize(Pipeline.Deserialize("""{"type":"future"}""")));
         Assert.IsType<UnknownProcessor>(Assert.Single(Pipeline.Deserialize("not json")));
@@ -388,6 +398,47 @@ public sealed class PipelineTests
         Assert.True(PipelineCompiler.IsYearLess("MMM d 'year' HH:mm"));
         Assert.False(PipelineCompiler.IsYearLess("yyyy-MM-dd"));
         Assert.False(PipelineCompiler.IsYearLess("HH:mm:ss"));
+
+        // On December 31st, a line dated January 1st (a clock a little ahead) is next year's; one dated a few days into
+        // January is still this year's (next year's would be days ahead).
+        var newYearsEve = new FixedTime(new DateTimeOffset(2026, 12, 31, 23, 30, 0, TimeSpan.Zero));
+        Assert.Equal(new DateTimeOffset(2027, 1, 1, 0, 10, 0, TimeSpan.Zero), ReadAt(newYearsEve, "MMM dd HH:mm:ss", "Jan 01 00:10:00"));
+        Assert.Equal(new DateTimeOffset(2026, 1, 5, 10, 0, 0, TimeSpan.Zero), ReadAt(newYearsEve, "MMM dd HH:mm:ss", "Jan 05 10:00:00"));
+    }
+
+    [Fact]
+    public void Times_without_a_date_take_the_clocks_date_in_the_time_zone_or_the_nearer_day()
+    {
+        // Years away from the system clock: the date is the TimeProvider's.
+        var clock = new FixedTime(new DateTimeOffset(2031, 3, 10, 0, 30, 0, TimeSpan.Zero));
+
+        Assert.Equal(new DateTimeOffset(2031, 3, 10, 0, 10, 0, TimeSpan.Zero), ReadAt(clock, "HH:mm:ss", "00:10:00"));
+        Assert.Equal(new DateTimeOffset(2031, 3, 10, 9, 0, 0, TimeSpan.Zero), ReadAt(clock, "HH:mm:ss", "09:00:00"));
+
+        // Just before midnight, read just after it: yesterday's.
+        Assert.Equal(new DateTimeOffset(2031, 3, 9, 23, 50, 0, TimeSpan.Zero), ReadAt(clock, "HH:mm:ss", "23:50:00"));
+
+        // The date is the time zone's: in Tokyo it is already 09:30 on the 10th; in Los Angeles still the 9th (17:30).
+        Assert.Equal(new DateTimeOffset(2031, 3, 10, 9, 0, 0, TimeSpan.FromHours(9)), ReadAt(clock, "HH:mm:ss", "09:00:00", "Asia/Tokyo"));
+        Assert.Equal(new DateTimeOffset(2031, 3, 9, 17, 0, 0, TimeSpan.FromHours(-7)), ReadAt(clock, "HH:mm:ss", "17:00:00", "America/Los_Angeles"));
+
+        // Just after midnight, read just before it (a clock a little ahead): tomorrow's.
+        var late = new FixedTime(new DateTimeOffset(2031, 3, 10, 23, 55, 0, TimeSpan.Zero));
+        Assert.Equal(new DateTimeOffset(2031, 3, 11, 0, 2, 0, TimeSpan.Zero), ReadAt(late, "HH:mm:ss", "00:02:00"));
+
+        Assert.True(PipelineCompiler.IsTimeOnly("HH:mm:ss"));
+        Assert.True(PipelineCompiler.IsTimeOnly("HH:mm:ss.fff 'day'"));
+        Assert.False(PipelineCompiler.IsTimeOnly("dd HH:mm"));
+        Assert.False(PipelineCompiler.IsTimeOnly("MMM d HH:mm"));
+    }
+
+    private static DateTimeOffset ReadAt(TimeProvider clock, string format, string text, string? zone = null)
+    {
+        var state = new PipelineEvent(Plain("m", ("ts", text)));
+        var processor = new TimestampProcessor { Field = "ts", Formats = [format], TimeZone = zone };
+        new CompiledPipeline("global", [new CompiledProcessor(0, processor.Type, PipelineCompiler.Compile(processor, clock), null, false)]).Run(state);
+        Assert.False(state.Event.Attributes.ContainsKey(Pipeline.ErrorAttribute));
+        return state.Event.Timestamp;
     }
 
     [Theory]
@@ -455,6 +506,12 @@ public sealed class PipelineTests
         Assert.Equal(2, trace.Count);
 
         Assert.True(pipeline.Run(new PipelineEvent(Plain("k=v")), deadline: long.MaxValue));
+
+        // A pipeline after one that ran out of time (a key's after the global) is traced as skipped, for the same reason.
+        var after = new List<StepTrace>();
+        new CompiledPipeline("key", [.. pipeline.Processors]).TraceOutOfTime(after);
+        Assert.Equal([("key", 0, StepOutcome.Skipped, CompiledPipeline.OutOfTimeError), ("key", 1, StepOutcome.Skipped, CompiledPipeline.OutOfTimeError)],
+            after.Select(s => (s.Pipeline, s.Index, s.Outcome, s.Error)));
     }
 
     [Fact]

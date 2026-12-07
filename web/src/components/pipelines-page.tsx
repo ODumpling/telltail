@@ -99,8 +99,11 @@ type Draft = {
   formats: string
   timeZone: string
   mapping: string
-  /** A saved processor this server can't read (`type` is the type it was saved with): kept and sent back as it is. */
-  raw?: unknown
+  /**
+   * A saved processor this server can't read (`type` is the type it was saved with): its stored JSON text, kept and sent
+   * back untouched.
+   */
+  raw?: string
 }
 
 /** Errors by setting (`type`, `condition`, a setting, or `row` for the processor as a whole). */
@@ -132,6 +135,15 @@ function newDraft(id: number, type: ProcessorType): Draft {
     formats: 'iso8601',
     timeZone: '',
     mapping: '',
+  }
+}
+
+/** Stored JSON text, indented to read (only shown: what is sent back is the text as it came). */
+function pretty(json: string): string {
+  try {
+    return JSON.stringify(JSON.parse(json), null, 2)
+  } catch {
+    return json
   }
 }
 
@@ -639,11 +651,11 @@ function ProcessorCard({
       {unread ? (
         <>
           <p className="text-sm text-muted-foreground">
-            This server can’t read this processor: a newer version may have added its type. It is kept as it is and
+            This server can’t read this processor: a newer version may have added its type or a setting. It is kept as it is and
             saved back unchanged, but doesn’t run here. Move or remove it, or edit it on a server that knows its type.
           </p>
           <FieldError id={errorId('type')} error={errors.type ?? errors.row} />
-          <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">{JSON.stringify(row.raw, null, 2)}</pre>
+          <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">{pretty(row.raw ?? '')}</pre>
         </>
       ) : (
         <ProcessorSettings row={row} n={n} help={help} errors={errors} errorId={errorId} index={index} setting={setting} onChange={onChange} />

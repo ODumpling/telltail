@@ -697,10 +697,11 @@ export type PipelineProcessor = {
   /** A processor type; for one this server can't read (`raw` set), the type it was saved with. */
   type: ProcessorType
   /**
-   * Set on a saved processor this server can't read (a type a newer version added): the processor as stored. Send it
-   * back unchanged to keep it; it doesn't run on this server.
+   * Set on a saved processor this server can't read (a type or setting a newer version added): the processor as stored,
+   * as JSON text (a string, so large numbers and repeated names go back exactly). Send it back unchanged to keep it; it
+   * doesn't run on this server.
    */
-  raw?: unknown
+  raw?: string
   /** A TQL filter: the processor runs only on events that match it. */
   condition?: string
   /** When true a failure is only counted, not tagged on the event. */

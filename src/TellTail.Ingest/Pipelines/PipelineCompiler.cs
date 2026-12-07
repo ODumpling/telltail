@@ -31,7 +31,21 @@ public static class PipelineCompiler
     /// <summary>Whether a custom format names a month (<c>M</c>) but no year (<c>y</c>), outside quoted or escaped text.</summary>
     public static bool IsYearLess(string format)
     {
-        bool month = false, year = false;
+        var letters = DateLetters(format);
+        return letters.Contains('M') && !letters.Contains('y');
+    }
+
+    /// <summary>Whether a custom format has no date at all (no year <c>y</c>, month <c>M</c> or day <c>d</c>): a time of day, such as <c>HH:mm:ss</c>.</summary>
+    public static bool IsTimeOnly(string format)
+    {
+        var letters = DateLetters(format);
+        return !letters.Contains('y') && !letters.Contains('M') && !letters.Contains('d');
+    }
+
+    /// <summary>The date letters (<c>y M d</c>) a custom format uses outside quoted or escaped text.</summary>
+    private static HashSet<char> DateLetters(string format)
+    {
+        var letters = new HashSet<char>();
         for (var i = 0; i < format.Length; i++)
         {
             var c = format[i];
@@ -44,14 +58,13 @@ public static class PipelineCompiler
             {
                 i++;
             }
-            else
+            else if (c is 'y' or 'M' or 'd')
             {
-                month |= c == 'M';
-                year |= c == 'y';
+                letters.Add(c);
             }
         }
 
-        return month && !year;
+        return letters;
     }
 
     /// <summary>Timestamp formats that aren't .NET custom formats.</summary>
@@ -74,7 +87,7 @@ public static class PipelineCompiler
         TimestampProcessor p => CompileTimestamp(p, time ?? TimeProvider.System),
         LevelProcessor p => CompileLevel(p),
         UnknownProcessor p => throw new PipelineConfigException(
-            "type", $"This server doesn't know the processor type {p.Type} (a newer version may have added it), so it doesn't run here."),
+            "type", $"This server {p.Reason}, so it doesn't run here."),
         _ => throw new PipelineConfigException("type", $"Unknown processor type {processor.Type}."),
     };
 
@@ -749,8 +762,11 @@ internal sealed class TimestampStep(string field, string[] formats, TimeZoneInfo
 {
     private const DateTimeStyles Styles = DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.RoundtripKind;
 
-    /// <summary>Custom formats with a month but no year: read in the current year, or the one before (see <see cref="YearLess"/>).</summary>
+    /// <summary>Custom formats with a month but no year: read in the current year, or the one before or after (see <see cref="YearLess"/>).</summary>
     private readonly HashSet<string> _yearLess = [.. formats.Where(f => !PipelineCompiler.TimestampKeywords.Contains(f) && PipelineCompiler.IsYearLess(f))];
+
+    /// <summary>Custom formats with no date: read on today's date, or the day before or after (see <see cref="TimeOnly"/>).</summary>
+    private readonly HashSet<string> _timeOnly = [.. formats.Where(f => !PipelineCompiler.TimestampKeywords.Contains(f) && PipelineCompiler.IsTimeOnly(f))];
 
     public override string? Apply(PipelineEvent e, out bool applied)
     {
@@ -795,25 +811,59 @@ internal sealed class TimestampStep(string field, string[] formats, TimeZoneInfo
             case "iso8601":
                 return EventNormalizer.TryParseIsoDateTime(text, out _) ? Local(text, null) : null;
             default:
-                return _yearLess.Contains(format) ? YearLess(text, format) : Local(text, format);
+                return _yearLess.Contains(format) ? YearLess(text, format)
+                    : _timeOnly.Contains(format) ? TimeOnly(text, format)
+                    : Local(text, format);
         }
     }
 
     /// <summary>
     /// A time whose format has no year (<c>MMM dd HH:mm:ss</c>, as syslog writes): read in the current year of <c>time</c>
-    /// (in <see cref="zone"/>), or in the year before when that puts it more than a day ahead of now (December's lines
-    /// read in January).
+    /// (in <see cref="zone"/>); in the year before when that puts it more than a day ahead of now (December's lines read in
+    /// January), or the year after when that puts it more than 300 days ago and the next year's isn't more than a day ahead
+    /// (January's lines read on December 31st, from a clock a little ahead).
     /// </summary>
     private DateTimeOffset? YearLess(string text, string format)
     {
         var now = time.GetUtcNow();
         var year = (zone is null ? now : TimeZoneInfo.ConvertTime(now, zone)).Year;
         var withYear = format + "'|'yyyy";
-        var at = Local(text + "|" + year.ToString("D4", CultureInfo.InvariantCulture), withYear);
+        DateTimeOffset? In(int y) => Local(text + "|" + y.ToString("D4", CultureInfo.InvariantCulture), withYear);
+
+        var at = In(year);
         if (at is null || at > now.AddDays(1))
         {
             // Also a February 29th that the current year doesn't have.
-            at = Local(text + "|" + (year - 1).ToString("D4", CultureInfo.InvariantCulture), withYear) ?? at;
+            at = In(year - 1) ?? at;
+        }
+        else if (at < now.AddDays(-300) && In(year + 1) is { } next && next <= now.AddDays(1))
+        {
+            at = next;
+        }
+
+        return at;
+    }
+
+    /// <summary>
+    /// A time whose format has no date (<c>HH:mm:ss</c>): read on today's date in <see cref="zone"/> (from <c>time</c>, not
+    /// the system clock), or on the day before or after when that is nearer now (a line from just before midnight read
+    /// just after it).
+    /// </summary>
+    private DateTimeOffset? TimeOnly(string text, string format)
+    {
+        var now = time.GetUtcNow();
+        var today = DateOnly.FromDateTime((zone is null ? now : TimeZoneInfo.ConvertTime(now, zone)).DateTime);
+        var withDate = format + "'|'yyyy'-'MM'-'dd";
+        DateTimeOffset? On(DateOnly day) => Local(text + "|" + day.ToString("yyyy'-'MM'-'dd", CultureInfo.InvariantCulture), withDate);
+
+        var at = On(today);
+        if (at > now.AddHours(12))
+        {
+            at = On(today.AddDays(-1)) ?? at;
+        }
+        else if (at < now.AddHours(-12))
+        {
+            at = On(today.AddDays(1)) ?? at;
         }
 
         return at;

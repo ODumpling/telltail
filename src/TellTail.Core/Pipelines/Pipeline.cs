@@ -47,12 +47,17 @@ public static class Pipeline
     /// </summary>
     public const string ErrorAttribute = "PipelineError";
 
-    /// <summary>How pipelines are stored (one JSON text column) and compared.</summary>
+    /// <summary>
+    /// How pipelines are stored (one JSON text column) and compared. A stored processor with a setting its type doesn't
+    /// have here (one a newer version added) doesn't read: it becomes an <see cref="UnknownProcessor"/>, so saving the
+    /// pipeline on this server never drops that setting.
+    /// </summary>
     public static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         AllowOutOfOrderMetadataProperties = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     };
 
     /// <summary>The stored form: a JSON array, <see cref="UnknownProcessor"/>s written back exactly as they were read.</summary>
@@ -86,8 +91,8 @@ public static class Pipeline
     }
 
     /// <summary>
-    /// Reads a stored pipeline element by element: one this server can't read (a type added by a newer version, or settings
-    /// of the wrong shape) becomes an <see cref="UnknownProcessor"/> holding its JSON, so the rest still load and run and
+    /// Reads a stored pipeline element by element: one this server can't read (a type or a setting added by a newer version,
+    /// or settings of the wrong shape) becomes an <see cref="UnknownProcessor"/> holding its JSON, so the rest still load and run and
     /// saving writes it back unchanged. Never throws.
     /// </summary>
     public static StoredPipeline Deserialize(string json)
@@ -99,7 +104,8 @@ public static class Pipeline
         }
         catch (JsonException)
         {
-            // Not JSON at all: kept, as a JSON string, rather than lost.
+            // Not JSON at all: kept rather than lost, as one processor holding the text as a JSON string. Saving writes back
+            // that string (a valid pipeline, the text quoted), not the invalid text as it was.
             return new StoredPipeline(json) { new UnknownProcessor(JsonSerializer.Serialize(json)) };
         }
 

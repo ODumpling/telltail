@@ -48,6 +48,9 @@ public sealed record StepTrace(string Pipeline, int Index, string Type, StepOutc
 /// <param name="Name"><c>global</c> or <c>key</c>, used in failure tags.</param>
 public sealed class CompiledPipeline(string name, IReadOnlyList<CompiledProcessor> processors)
 {
+    /// <summary>The <see cref="StepTrace.Error"/> of a processor that didn't run because the time budget ran out.</summary>
+    public const string OutOfTimeError = "time budget exceeded";
+
     public static readonly CompiledPipeline Empty = new("global", []);
 
     public string Name { get; } = name;
@@ -119,16 +122,27 @@ public sealed class CompiledPipeline(string name, IReadOnlyList<CompiledProcesso
     /// <summary>The time budget ran out before processor <paramref name="from"/>: it and the ones after it don't run.</summary>
     private void OutOfTime(PipelineEvent e, int from, PipelineCounters? counters, List<StepTrace>? trace)
     {
-        const string Error = "time budget exceeded";
-        e.AddError($"{Name}[{Processors[from].Index}]: {Error}, it and later processors didn't run");
+        e.AddError($"{Name}[{Processors[from].Index}]: {OutOfTimeError}, it and later processors didn't run");
         if (counters is not null)
         {
             counters.OutOfTime++;
         }
 
-        for (var i = from; trace is not null && i < Processors.Count; i++)
+        if (trace is not null)
         {
-            trace.Add(new StepTrace(Name, Processors[i].Index, Processors[i].Type, StepOutcome.Skipped, Error, []));
+            TraceOutOfTime(trace, from);
+        }
+    }
+
+    /// <summary>
+    /// Adds a skipped step (<see cref="OutOfTimeError"/>) to <paramref name="trace"/> for each processor from
+    /// <paramref name="from"/> on: they didn't run because the time budget ran out (here, or in a pipeline before this one).
+    /// </summary>
+    public void TraceOutOfTime(List<StepTrace> trace, int from = 0)
+    {
+        for (var i = from; i < Processors.Count; i++)
+        {
+            trace.Add(new StepTrace(Name, Processors[i].Index, Processors[i].Type, StepOutcome.Skipped, OutOfTimeError, []));
         }
     }
 

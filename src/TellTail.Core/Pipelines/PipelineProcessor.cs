@@ -196,7 +196,8 @@ public sealed record LevelProcessor : PipelineProcessor
 
 /// <summary>
 /// A stored processor this server can't read: a type it doesn't know (added by a newer version, read during a rolling
-/// upgrade or after a rollback) or settings of the wrong shape. It is never run (the pipeline skips it and logs a warning
+/// upgrade or after a rollback), a setting its type doesn't have here (also a newer version's), or settings of the wrong
+/// shape. It is never run (the pipeline skips it and logs a warning
 /// once), and is written back exactly as stored (<see cref="RawJson"/>), so saving the pipeline here doesn't lose it.
 /// Not a JSON derived type: only <see cref="Pipeline.Serialize"/> and <see cref="Pipeline.Deserialize"/> handle it.
 /// </summary>
@@ -220,6 +221,22 @@ public sealed record UnknownProcessor : PipelineProcessor
     /// <summary>The processor as stored: one JSON value.</summary>
     [JsonIgnore]
     public string RawJson { get; }
+
+    /// <summary>
+    /// Why this server can't read it, to follow "This server": it doesn't know the type, or (a type it knows) can't read
+    /// the settings.
+    /// </summary>
+    [JsonIgnore]
+    public string Reason => KnownTypes.Contains(Type)
+        ? $"can't read the settings of this {Type} processor (a newer version may have added a setting, or one has the wrong shape)"
+        : $"doesn't know the processor type {Type} (a newer version may have added it)";
+
+    private static readonly HashSet<string> KnownTypes =
+    [
+        .. typeof(PipelineProcessor).GetCustomAttributes(typeof(JsonDerivedTypeAttribute), false)
+            .Cast<JsonDerivedTypeAttribute>()
+            .Select(a => (string)a.TypeDiscriminator!),
+    ];
 
     private static string TypeNameOf(string rawJson)
     {

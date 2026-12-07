@@ -64,7 +64,7 @@ public static class PipelineEndpoints
             return TypedResults.ValidationProblem(errors);
         }
 
-        SecretWarnings(processors, await redaction.GetAsync(null, cancellationToken), warnings);
+        SecretWarnings(processors, await redaction.GetAsync(null, cancellationToken), warnings, await service.GetKeysWithPipelinesAsync(cancellationToken));
         var before = await service.SaveGlobalAsync(processors, cancellationToken);
         pipelines.Invalidate();
         await audit.RecordAsync(AuditActions.PipelineUpdate, PipelineTarget, Changes(before, processors), cancellationToken: cancellationToken);
@@ -188,7 +188,8 @@ public static class PipelineEndpoints
             return TypedResults.ValidationProblem(errors);
         }
 
-        SecretWarnings(processors, await redaction.GetAsync(key, cancellationToken), warnings);
+        SecretWarnings(
+            processors, await redaction.GetAsync(key, cancellationToken), warnings, asKey == true ? null : await service.GetKeysWithPipelinesAsync(cancellationToken));
         var (output, steps) = await pipelines.TestAsync(input, processors, asKey == true, cancellationToken);
         return TypedResults.Ok(new PipelineTestResult(
             input,
@@ -209,7 +210,8 @@ public static class PipelineEndpoints
     /// <summary>
     /// Validates the processors; returns the field errors (keyed <c>processors</c> or <c>processors[i].setting</c>), or null.
     /// A processor sent with <c>raw</c> (one this server can't read, as <c>GET</c> returns it) is kept as it is when it is
-    /// one of <paramref name="saved"/>'s (or, with <paramref name="saved"/> null for a test, any one), with a warning.
+    /// one of <paramref name="saved"/>'s, each saved one matching once (or, with <paramref name="saved"/> null for a test,
+    /// any one, which the test skips), with a warning.
     /// </summary>
     private static Dictionary<string, string[]>? Parse(
         IReadOnlyList<ProcessorDto?>? input,
@@ -227,16 +229,26 @@ public static class PipelineEndpoints
             return errors;
         }
 
+        var unmatched = saved?.OfType<UnknownProcessor>().ToList();
         for (var i = 0; i < input.Count; i++)
         {
             var key = $"processors[{i}]";
             if (input[i] is { Raw: { } raw })
             {
-                if (Kept(raw, saved) is { } kept)
+                if (Raw(raw) is not { } sent)
+                {
+                    errors[$"{key}.type"] = [$"Send raw as GET returns it: the processor as stored, as JSON text of at most {MaxRawLength} characters."];
+                }
+                else if (unmatched is null)
+                {
+                    var draft = new UnknownProcessor(raw);
+                    processors.Add(draft);
+                    warnings[$"{key}.type"] = [$"This server {draft.Reason}: the test skips it."];
+                }
+                else if (Kept(raw, sent, unmatched) is { } kept)
                 {
                     processors.Add(kept);
-                    warnings[$"{key}.type"] =
-                        [$"This server doesn't know the processor type {kept.Type} (a newer version may have added it): it is kept as it is, but doesn't run here."];
+                    warnings[$"{key}.type"] = [$"This server {kept.Reason}: it is kept as it is, but doesn't run here."];
                 }
                 else
                 {
@@ -282,44 +294,73 @@ public static class PipelineEndpoints
         return errors.Count > 0 ? errors : null;
     }
 
-    /// <summary>The unreadable processor <paramref name="raw"/> stands for: the saved one it equals, or (a test) a new one.</summary>
-    private static UnknownProcessor? Kept(JsonElement raw, IReadOnlyList<PipelineProcessor>? saved)
+    /// <summary><paramref name="raw"/> read as JSON, or null when it is too long or isn't JSON.</summary>
+    private static JsonElement? Raw(string raw)
     {
-        if (saved is null)
+        if (raw.Length > MaxRawLength)
         {
-            var text = raw.GetRawText();
-            return text.Length <= MaxRawLength ? new UnknownProcessor(text) : null;
+            return null;
         }
 
-        foreach (var processor in saved)
+        try
         {
-            if (processor is UnknownProcessor unknown)
+            using var document = JsonDocument.Parse(raw);
+            return document.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The saved unreadable processor <paramref name="raw"/> stands for (its text, or failing that the same JSON), taken out
+    /// of <paramref name="unmatched"/> so each saved one is kept once.
+    /// </summary>
+    private static UnknownProcessor? Kept(string raw, JsonElement sent, List<UnknownProcessor> unmatched)
+    {
+        var index = unmatched.FindIndex(u => u.RawJson == raw);
+        if (index < 0)
+        {
+            index = unmatched.FindIndex(u =>
             {
-                using var stored = JsonDocument.Parse(unknown.RawJson);
-                if (JsonElement.DeepEquals(stored.RootElement, raw))
-                {
-                    return unknown;
-                }
-            }
+                using var stored = JsonDocument.Parse(u.RawJson);
+                return JsonElement.DeepEquals(stored.RootElement, sent);
+            });
         }
 
-        return null;
+        if (index < 0)
+        {
+            return null;
+        }
+
+        var kept = unmatched[index];
+        unmatched.RemoveAt(index);
+        return kept;
     }
 
     /// <summary>
     /// Warns (keyed <c>processors[i].to</c> or <c>processors[i].field</c>) of a <c>rename</c> or a <c>set</c> copying from a
     /// field that <paramref name="redactor"/> masks or drops into one it doesn't (an attribute no rule matches, or a built-in:
-    /// built-ins are never redacted by name), which would store the value unredacted.
+    /// built-ins are never redacted by name).
     /// </summary>
-    private static void SecretWarnings(IReadOnlyList<PipelineProcessor> processors, Redactor redactor, Dictionary<string, string[]> warnings)
+    /// <remarks>
+    /// A rename stores the value unredacted. A copy leaves its source in place, and redaction scrubs the values it masks or
+    /// drops out of every text attribute and the message, so the copy is caught while the source is still there (text of
+    /// <see cref="Redactor.MinScrubLength"/> or more characters only): the warning says so, unless a later processor renames,
+    /// removes or overwrites the source, in this pipeline or (<paramref name="later"/>, for the global pipeline) in a key's,
+    /// which leaves the copy unredacted.
+    /// </remarks>
+    private static void SecretWarnings(
+        IReadOnlyList<PipelineProcessor> processors, Redactor redactor, Dictionary<string, string[]> warnings, IReadOnlyList<ApiKey>? later = null)
     {
         for (var i = 0; i < processors.Count; i++)
         {
-            var (from, to, setting, verb) = processors[i] switch
+            var (from, to, setting, copy) = processors[i] switch
             {
-                RenameProcessor p => (p.Field.Trim(), p.To.Trim(), "to", "renaming"),
-                SetProcessor { CopyFrom: { } copyFrom } p => (copyFrom.Trim(), p.Field.Trim(), "field", "copying"),
-                _ => ("", "", "", ""),
+                RenameProcessor p => (p.Field.Trim(), p.To.Trim(), "to", false),
+                SetProcessor { CopyFrom: { } copyFrom } p => (copyFrom.Trim(), p.Field.Trim(), "field", true),
+                _ => ("", "", "", false),
             };
             if (from.Length == 0 || PipelineFields.BuiltIn(from) is not null || redactor.ActionFor(from) is not { } action)
             {
@@ -333,13 +374,55 @@ public static class PipelineEndpoints
             }
 
             var redacts = action == RedactionAction.Drop ? "drops" : "masks";
-            warnings[$"processors[{i}].{setting}"] =
-            [
-                builtIn is not null
-                    ? $"Redaction {redacts} {from}, but built-ins such as {builtIn} are never redacted by name: {verb} it there stores its value unredacted."
-                    : $"Redaction {redacts} {from}, but no rule matches {to}: {verb} it there stores its value unredacted.",
-            ];
+            var unmatched = builtIn is not null
+                ? $"Redaction {redacts} {from}, but built-ins such as {builtIn} are never redacted by name"
+                : $"Redaction {redacts} {from}, but no rule matches {to}";
+            string message;
+            if (!copy)
+            {
+                message = $"{unmatched}: renaming it there stores its value unredacted.";
+            }
+            else if (TakenAway(processors.Skip(i + 1), i + 1, from) is { } here)
+            {
+                message = $"{unmatched}, and processors[{here.Index}] {here.Verb} {from} later: copying it there stores its value unredacted.";
+            }
+            else if (later?.Select(k => (Key: k, Found: TakenAway(k.Pipeline, 0, from))).FirstOrDefault(k => k.Found is not null) is { Found: { } there } found)
+            {
+                message = $"{unmatched}, and API key {found.Key.Title}'s pipeline (processors[{there.Index}]) {there.Verb} {from}: "
+                    + "copying it there stores its value unredacted on that key's events.";
+            }
+            else
+            {
+                message = $"{unmatched}: the copy is only redacted while {from} is kept (a later rename or remove leaves it unredacted), "
+                    + $"and only as text of {Redactor.MinScrubLength} or more characters (shorter values and numbers aren't).";
+            }
+
+            warnings[$"processors[{i}].{setting}"] = [message];
         }
+    }
+
+    /// <summary>The first of <paramref name="processors"/> (numbered from <paramref name="first"/>) that renames, removes or overwrites <paramref name="field"/>.</summary>
+    private static (int Index, string Verb)? TakenAway(IEnumerable<PipelineProcessor> processors, int first, string field)
+    {
+        var index = first;
+        foreach (var processor in processors)
+        {
+            var verb = processor switch
+            {
+                RenameProcessor p when p.Field.Trim() == field => "renames",
+                RemoveProcessor p when p.Fields.Any(f => f?.Trim() == field) => "removes",
+                SetProcessor p when p.Field.Trim() == field => "overwrites",
+                _ => null,
+            };
+            if (verb is not null)
+            {
+                return (index, verb);
+            }
+
+            index++;
+        }
+
+        return null;
     }
 
     private static PipelineProcessor? FromDto(ProcessorDto dto)
@@ -390,7 +473,7 @@ public static class PipelineEndpoints
         var dto = new ProcessorDto { Type = processor.Type, Condition = processor.Condition, IgnoreFailure = processor.IgnoreFailure };
         return processor switch
         {
-            UnknownProcessor p => dto with { Raw = Raw(p.RawJson) },
+            UnknownProcessor p => dto with { Raw = p.RawJson },
             ExtractProcessor p => dto with { Field = p.Field, Pattern = p.Pattern },
             SplitProcessor p => dto with { Field = p.Field, Delimiter = p.Delimiter, Columns = [.. p.Columns], Trim = p.Trim },
             JsonParseProcessor p => dto with { Field = p.Field, Target = p.Target },
@@ -402,12 +485,6 @@ public static class PipelineEndpoints
             LevelProcessor p => dto with { Field = p.Field, Mapping = p.Mapping.ToDictionary(m => m.Key, m => (string?)m.Value, StringComparer.Ordinal) },
             _ => dto,
         };
-    }
-
-    private static JsonElement Raw(string json)
-    {
-        using var document = JsonDocument.Parse(json);
-        return document.RootElement.Clone();
     }
 
     // Types and counts only: patterns, values and conditions hold data that doesn't belong in the audit log.
@@ -427,14 +504,15 @@ public static class PipelineEndpoints
     /// <summary>
     /// One processor: <c>type</c> picks which of the other settings apply (see the docs); unused ones are left out of
     /// responses and ignored in requests. A stored processor this server can't read (<see cref="UnknownProcessor"/>) comes
-    /// with <c>raw</c>, the processor as stored; sent back unchanged with <c>raw</c>, it is kept.
+    /// with <c>raw</c>, the processor as stored (its JSON text, as a string, so it goes back exactly as it was); sent back
+    /// unchanged with <c>raw</c>, it is kept.
     /// </summary>
     public sealed record ProcessorDto
     {
         public string? Type { get; init; }
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        public JsonElement? Raw { get; init; }
+        public string? Raw { get; init; }
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Condition { get; init; }

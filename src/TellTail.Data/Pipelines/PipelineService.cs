@@ -20,6 +20,11 @@ public sealed class PipelineService(MetadataDbContext db)
         return before;
     }
 
+    /// <summary>The keys whose pipeline runs (not revoked, with the ingest permission, a pipeline set), not tracked.</summary>
+    public async Task<IReadOnlyList<ApiKey>> GetKeysWithPipelinesAsync(CancellationToken cancellationToken = default) =>
+        [.. (await db.ApiKeys.AsNoTracking().Where(k => k.RevokedAt == null).ToListAsync(cancellationToken))
+            .Where(k => k.Permissions.HasFlag(ApiKeyPermissions.Ingest) && k.Pipeline.Count > 0)];
+
     /// <summary>The key (not tracked), or null if there is no such key.</summary>
     public Task<ApiKey?> FindKeyAsync(int keyId, CancellationToken cancellationToken = default) =>
         db.ApiKeys.AsNoTracking().SingleOrDefaultAsync(k => k.Id == keyId, cancellationToken);
