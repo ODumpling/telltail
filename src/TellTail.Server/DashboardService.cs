@@ -18,10 +18,11 @@ public sealed record PanelInput(string? Title, string? Query, string? Visualizat
 
 /// <summary>A panel's drawing options as submitted; every one is optional (see <see cref="PanelOptions"/>).</summary>
 /// <param name="Orientation"><c>horizontal</c> or <c>vertical</c>.</param>
+/// <param name="Limit">A whole number, taken as any number so a fractional or huge one is a field error rather than an unreadable body.</param>
 public sealed record PanelOptionsInput(
     bool? Donut = null,
     string? Orientation = null,
-    int? Limit = null,
+    double? Limit = null,
     double? Min = null,
     double? Max = null,
     string? Unit = null,
@@ -268,7 +269,8 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             return null;
         }
 
-        var options = new PanelOptions { Donut = input.Donut, Min = input.Min, Max = input.Max, Limit = input.Limit };
+        // A full pie (donut false) is the default, so it's saved as unset.
+        var options = new PanelOptions { Donut = input.Donut == true ? true : null, Min = input.Min, Max = input.Max };
 
         var orientation = input.Orientation?.Trim().ToLowerInvariant();
         if (!string.IsNullOrEmpty(orientation))
@@ -280,9 +282,16 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             }
         }
 
-        if (input.Limit is { } limit && limit is < 1 or > PanelOptions.MaxLimit)
+        if (input.Limit is { } limit)
         {
-            errors[$"{key}.limit"] = [$"Show 1–{PanelOptions.MaxLimit} categories."];
+            if (limit is >= 1 and <= PanelOptions.MaxLimit && Math.Floor(limit) == limit)
+            {
+                options.Limit = (int)limit;
+            }
+            else
+            {
+                errors[$"{key}.limit"] = [$"Enter a whole number from 1 to {PanelOptions.MaxLimit}."];
+            }
         }
 
         if (input.Min is { } min && !double.IsFinite(min))
@@ -305,10 +314,11 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             errors[$"{key}.unit"] = [$"Use at most {PanelOptions.MaxUnitLength} characters."];
         }
-        // Control characters, and invisible formatting ones (bidirectional overrides) that would reorder the text around it.
-        else if (unit?.Any(c => char.IsControl(c) || char.GetUnicodeCategory(c) == UnicodeCategory.Format) == true)
+        // Control characters, and the bidirectional ones that would reorder the text around it. Other invisible
+        // formatting characters are allowed: joiners make emoji sequences and some scripts' words.
+        else if (unit?.Any(c => char.IsControl(c) || IsBidiControl(c)) == true)
         {
-            errors[$"{key}.unit"] = ["Use visible characters only: no control or formatting characters."];
+            errors[$"{key}.unit"] = ["Use visible characters only: no control or text direction characters."];
         }
 
         options.Unit = string.IsNullOrEmpty(unit) ? null : unit;
@@ -340,6 +350,8 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         }
         else
         {
+            // The last finite value, kept when its colour is wrong too, so the order is checked (and reported) as well.
+            double? previous = null;
             for (var i = 0; i < thresholds.Count; i++)
             {
                 var at = $"{key}.thresholds[{i.ToString(CultureInfo.InvariantCulture)}]";
@@ -348,9 +360,14 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
                 {
                     errors[$"{at}.value"] = ["Enter a number."];
                 }
-                else if (options.Thresholds.Count > 0 && value <= options.Thresholds[^1].Value)
+                else
                 {
-                    errors[$"{at}.value"] = ["Enter thresholds from lowest to highest, each larger than the one before."];
+                    if (previous is { } before && value <= before)
+                    {
+                        errors[$"{at}.value"] = ["Enter thresholds from lowest to highest, each larger than the one before."];
+                    }
+
+                    previous = value;
                 }
 
                 var color = PanelColors.Normalize(threshold?.Color);
@@ -371,6 +388,10 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             ? null
             : options;
     }
+
+    /// <summary>Marks and embeddings that change the direction text is laid out in: LRM, RLM, ALM, LRE–RLO, LRI–PDI.</summary>
+    private static bool IsBidiControl(char c) =>
+        c is '\u200E' or '\u200F' or '\u061C' or (>= '\u202A' and <= '\u202E') or (>= '\u2066' and <= '\u2069');
 
     private static readonly string ColorError = $"Choose one of {string.Join(", ", PanelColors.Names)}, or #rrggbb.";
 

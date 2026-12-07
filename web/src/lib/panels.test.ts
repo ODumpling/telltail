@@ -205,6 +205,16 @@ describe('colours and thresholds', () => {
     expect(seriesColor({ colors: ['green'] }, 1)).toBe('var(--series-2)')
   })
 
+  it("doesn't repeat a chosen colour in the series after the chosen ones", () => {
+    const colors = (chosen: string[]) => Array.from({ length: 8 }, (_, i) => seriesColor({ colors: chosen }, i))
+    // Green is series 6's own colour: it takes blue, the one series 1 left free.
+    expect(colors(['green'])).toEqual([6, 2, 3, 4, 5, 1, 7, 8].map((n) => `var(--series-${n})`))
+    expect(colors(['red', 'blue'])).toEqual([8, 1, 3, 4, 5, 6, 7, 2].map((n) => `var(--series-${n})`))
+    expect(colors(['teal', 'yellow', 'pink'])).toEqual([3, 4, 5, 1, 2, 6, 7, 8].map((n) => `var(--series-${n})`))
+    expect(new Set(colors(['#123456', 'orange'])).size).toBe(8)
+    expect(seriesColor({ colors: ['#123456', 'orange'] }, 1)).toBe('var(--series-2)')
+  })
+
   it('picks the highest step at or below the value', () => {
     const steps = [
       { value: 0, color: 'green' },
@@ -234,8 +244,18 @@ describe('colours and thresholds', () => {
     expect(checkNumbers('gauge', { min: 0, max: null, thresholds: [{ value: 5, color: 'red' }] }).errors).toEqual({})
   })
 
+  it('refuses a number of categories that is not a whole number from 1 to 50 where it is shown', () => {
+    const error = { limit: 'Enter a whole number from 1 to 50.' }
+    for (const limit of [2.5, 1e20, 0, -3, 51]) expect(checkNumbers('pie', { limit }).errors).toEqual(error)
+    for (const limit of [1, 50]) expect(checkNumbers('bar', { limit }).errors).toEqual({})
+    // Not shown on a gauge: dropped rather than refused where it can't be fixed.
+    expect(checkNumbers('gauge', { limit: 2.5, min: 1 })).toEqual({ errors: {}, options: { limit: null, min: 1 } })
+  })
+
   it('drops unset options, and all of them to none', () => {
     expect(compactOptions({ donut: null, colors: [], thresholds: [], unit: '' })).toBeNull()
-    expect(compactOptions({ donut: false, limit: 3, colors: ['red'] })).toEqual({ donut: false, limit: 3, colors: ['red'] })
+    expect(compactOptions({ donut: true, limit: 3, colors: ['red'] })).toEqual({ donut: true, limit: 3, colors: ['red'] })
+    // A full pie is the default: not set, as the server saves it.
+    expect(compactOptions({ donut: false })).toBeNull()
   })
 })

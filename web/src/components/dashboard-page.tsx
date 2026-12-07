@@ -418,7 +418,14 @@ function PanelResult({
   summaryId: string
 }) {
   const shaped = useMemo(() => shape(panel, result), [panel, result])
-  const colors = useMemo(() => panel.options?.colors?.map((_, i) => seriesColor(panel.options, i)), [panel.options])
+  // Every series' colour when some are chosen, so the others skip the chosen ones.
+  const colors = useMemo(
+    () =>
+      panel.options?.colors?.length && shaped?.kind === 'chart'
+        ? shaped.series.series.map((_, i) => seriesColor(panel.options, i))
+        : undefined,
+    [panel.options, shaped],
+  )
   const label = `${visualizationLabels[panel.visualization]}: ${panel.title}`
 
   if (panel.visualization === 'value' || panel.visualization === 'gauge') {

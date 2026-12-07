@@ -33,9 +33,24 @@ export function cssColor(color: string | null | undefined, fallback = 'var(--ser
   return namedColors[lower] ?? (/^#[0-9a-f]{6}$/.test(lower) ? lower : fallback)
 }
 
-/** The CSS colour of series `index`: the panel's chosen colour, else the palette's (in its fixed order). */
-export const seriesColor = (options: PanelOptions | null | undefined, index: number) =>
-  cssColor(options?.colors?.[index], `var(--series-${(index % 8) + 1})`)
+/** The palette, in its fixed order: series n's colour when none is chosen. */
+const palette = Array.from({ length: 8 }, (_, i) => `var(--series-${i + 1})`)
+
+/**
+ * The CSS colour of series `index`: the panel's chosen colour, else the palette's (in its fixed order). A series whose
+ * palette colour is one chosen for another series takes instead one the chosen series left free (the first one with
+ * the first repeat, and so on), so no two of the first 8 share a colour.
+ */
+export function seriesColor(options: PanelOptions | null | undefined, index: number): string {
+  const chosen = options?.colors ?? []
+  const own = palette[index % palette.length]
+  if (index < chosen.length) return cssColor(chosen[index], own)
+  const taken = chosen.map((c) => cssColor(c, ''))
+  if (!taken.includes(own)) return own
+  const free = palette.slice(0, chosen.length).filter((c) => !taken.includes(c))
+  const repeats = palette.filter((c, i) => i >= chosen.length && taken.includes(c))
+  return free[repeats.indexOf(own)] ?? own
+}
 
 /** A CSS colour resolved to a value a canvas can draw with (`var(--x)` looked up on `style`). */
 export function resolveColor(css: string, style: CSSStyleDeclaration, fallback: string): string {
@@ -75,6 +90,9 @@ export type Categories = { items: Category[]; aggregate: string; hidden: number 
 
 /** Default number of categories pies and bars show. */
 export const defaultLimit = { pie: 6, bar: 10 } as const
+
+/** The most categories a pie or bar may show (the server's limit). */
+export const maxLimit = 50
 
 /**
  * One category per group of a result without `time()`: its group keys as the label and its first number aggregate.
@@ -233,8 +251,9 @@ export const panelSettings: Record<PanelVisualization, readonly string[]> = {
 
 /**
  * The editor holds NaN where a number is half typed (`-`, `1e`) or a required one (a threshold's value) is empty.
- * Errors for those the visualization shows, keyed like the server's below `options.`; the others are dropped
- * (`options`, cleaned), as they can't be fixed where they aren't shown.
+ * Errors for those, and for a number of categories that isn't a whole number from 1 to 50, the visualization shows,
+ * keyed like the server's below `options.`; the others are dropped (`options`, cleaned), as they can't be fixed where
+ * they aren't shown.
  */
 export function checkNumbers(
   visualization: PanelVisualization,
@@ -250,6 +269,12 @@ export function checkNumbers(
     if (uses.includes(field)) errors[field] = 'Enter a number.'
     else cleaned[field] = null
   }
+  // The server takes a whole number of categories: a fractional or huge one is refused where it's shown, dropped where not.
+  const limit = cleaned.limit
+  if (limit != null && !(Number.isInteger(limit) && limit >= 1 && limit <= maxLimit)) {
+    if (uses.includes('limit')) errors.limit ??= `Enter a whole number from 1 to ${maxLimit}.`
+    else cleaned.limit = null
+  }
   if (options.thresholds?.some((t) => !Number.isFinite(t.value))) {
     if (uses.includes('thresholds'))
       options.thresholds.forEach((t, i) => {
@@ -264,7 +289,7 @@ export function checkNumbers(
 export function compactOptions(options: PanelOptions | null | undefined): PanelOptions | null {
   if (!options) return null
   const result: PanelOptions = {}
-  if (options.donut != null) result.donut = options.donut
+  if (options.donut) result.donut = true
   if (options.orientation) result.orientation = options.orientation
   if (options.limit != null) result.limit = options.limit
   if (options.min != null) result.min = options.min

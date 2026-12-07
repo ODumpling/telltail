@@ -446,6 +446,26 @@ describe('Panel options editor', () => {
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
   })
 
+  it('won’t save a number of categories that isn’t a whole number from 1 to 50', async () => {
+    const actor = userEvent.setup()
+    const initial = board([panel('Services', 'select count(*) group by @Service', 'pie')])
+    const fetchMock = stubApi('Editor', { 'GET /api/dashboards/7': () => Response.json(initial) })
+
+    renderApp('/dashboards/7')
+    await actor.click(await screen.findByRole('button', { name: 'Edit' }))
+    const options = within(screen.getByRole('group', { name: 'Panel 1' })).getByRole('group', { name: 'Options' })
+    const categories = within(options).getByLabelText('Categories')
+
+    for (const typed of ['2.5', '1e20']) {
+      await actor.clear(categories)
+      await actor.type(categories, typed)
+      await actor.click(screen.getByRole('button', { name: 'Save' }))
+      expect(await within(options).findByText('Enter a whole number from 1 to 50.')).toBeInTheDocument()
+      expect(categories).toHaveAttribute('aria-invalid', 'true')
+    }
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
+  })
+
   it('offers Default for a single colour only, so the series colours never shift', async () => {
     const actor = userEvent.setup()
     const initial = board([panel('Bars', 'select count(*) group by @Service', 'bar', { colors: ['red', 'green'] })])

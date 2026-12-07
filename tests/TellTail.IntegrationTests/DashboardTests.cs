@@ -252,7 +252,8 @@ public sealed class DashboardTests : IAsyncDisposable
 
     /// <summary>
     /// A gauge's maximum alone is checked against the minimum it draws from (0), and a unit may hold neither control
-    /// characters nor invisible formatting ones (a bidirectional override), each with its own message.
+    /// characters nor the bidirectional ones (an override, a direction mark), each with its own message. Other invisible
+    /// formatting characters are fine: the joiners in an emoji sequence or a word.
     /// </summary>
     [Fact]
     public async Task A_maximum_without_a_minimum_and_invisible_unit_characters_are_refused()
@@ -261,7 +262,7 @@ public sealed class DashboardTests : IAsyncDisposable
         object Gauge(object options) => new { title = "Gauge", query = "select count(*)", visualization = "gauge", width = 3, height = 1, options };
         var response = await editor.PostAsJsonAsync(
             "/api/dashboards",
-            Board(panels: [Gauge(new { max = -5.0 }), Gauge(new { max = 0.0 }), Gauge(new { unit = "m\u0007s" }), Gauge(new { unit = "‮ms" }), Gauge(new { unit = new string('u', 17) })]),
+            Board(panels: [Gauge(new { max = -5.0 }), Gauge(new { max = 0.0 }), Gauge(new { unit = "m\u0007s" }), Gauge(new { unit = "\u202Ems" }), Gauge(new { unit = new string('u', 17) }), Gauge(new { unit = "m\u200Fs" }), Gauge(new { unit = "\u2067ms" })]),
             Ct);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
@@ -269,14 +270,63 @@ public sealed class DashboardTests : IAsyncDisposable
         string Error(string key) => errors.GetProperty(key)[0].GetString()!;
         Assert.Equal("Make the maximum larger than the minimum (0 when not set).", Error("panels[0].options.max"));
         Assert.Equal("Make the maximum larger than the minimum (0 when not set).", Error("panels[1].options.max"));
-        Assert.Equal("Use visible characters only: no control or formatting characters.", Error("panels[2].options.unit"));
-        Assert.Equal("Use visible characters only: no control or formatting characters.", Error("panels[3].options.unit"));
+        Assert.Equal("Use visible characters only: no control or text direction characters.", Error("panels[2].options.unit"));
+        Assert.Equal("Use visible characters only: no control or text direction characters.", Error("panels[3].options.unit"));
         Assert.Equal("Use at most 16 characters.", Error("panels[4].options.unit"));
-        Assert.Equal(5, errors.EnumerateObject().Count());
+        Assert.Equal("Use visible characters only: no control or text direction characters.", Error("panels[5].options.unit"));
+        Assert.Equal("Use visible characters only: no control or text direction characters.", Error("panels[6].options.unit"));
+        Assert.Equal(7, errors.EnumerateObject().Count());
 
         // A negative scale is fine with its minimum set, and a maximum alone above 0.
-        var ok = await editor.PostAsJsonAsync("/api/dashboards", Board(panels: [Gauge(new { min = -10.0, max = -5.0 }), Gauge(new { max = 0.5, unit = "°C" })]), Ct);
+        // Zero-width joiners (an emoji sequence) and non-joiners (Persian text) are kept as typed.
+        var ok = await editor.PostAsJsonAsync(
+            "/api/dashboards",
+            Board(panels: [Gauge(new { min = -10.0, max = -5.0 }), Gauge(new { max = 0.5, unit = "°C" }), Gauge(new { unit = "\U0001F469\u200D\U0001F4BB" }), Gauge(new { unit = "\u0645\u06CC\u200C\u0644\u06CC" })]),
+            Ct);
         Assert.Equal(HttpStatusCode.Created, ok.StatusCode);
+        var saved = (await ok.Content.ReadFromJsonAsync<DashboardDto>(Ct))!;
+        Assert.Equal(["\U0001F469\u200D\U0001F4BB", "\u0645\u06CC\u200C\u0644\u06CC"], saved.Panels.Skip(2).Select(p => p.Options!.Unit));
+    }
+
+    /// <summary>
+    /// A category count that isn't a whole number from 1 to 50 is a field error, not an unreadable body; a threshold out of
+    /// order is reported even after one with a wrong colour (both errors at once); and a full pie (donut false) is saved as unset.
+    /// </summary>
+    [Fact]
+    public async Task Fractional_limits_and_thresholds_after_a_wrong_colour_are_reported_and_donut_false_is_unset()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        object Pie(object options) => new { title = "Pie", query = "select count(*) group by @Service", visualization = "pie", width = 3, height = 2, options };
+        object Gauge(object options) => new { title = "Gauge", query = "select count(*)", visualization = "gauge", width = 3, height = 1, options };
+        var response = await editor.PostAsJsonAsync(
+            "/api/dashboards",
+            Board(panels:
+            [
+                Pie(new { limit = 2.5 }),
+                Pie(new { limit = 1e20 }),
+                Gauge(new { thresholds = new[] { new { value = 10.0, color = "nope" }, new { value = 5.0, color = "red" } } }),
+                Gauge(new { thresholds = new[] { new { value = 10.0, color = "red" }, new { value = 5.0, color = "nope" } } }),
+            ]),
+            Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        string Error(string key) => errors.GetProperty(key)[0].GetString()!;
+        Assert.Equal("Enter a whole number from 1 to 50.", Error("panels[0].options.limit"));
+        Assert.Equal("Enter a whole number from 1 to 50.", Error("panels[1].options.limit"));
+        const string Order = "Enter thresholds from lowest to highest, each larger than the one before.";
+        Assert.StartsWith("Choose one of", Error("panels[2].options.thresholds[0].color"), StringComparison.Ordinal);
+        Assert.Equal(Order, Error("panels[2].options.thresholds[1].value"));
+        Assert.Equal(Order, Error("panels[3].options.thresholds[1].value"));
+        Assert.StartsWith("Choose one of", Error("panels[3].options.thresholds[1].color"), StringComparison.Ordinal);
+        Assert.Equal(6, errors.EnumerateObject().Count());
+
+        var ok = await editor.PostAsJsonAsync("/api/dashboards", Board(panels: [Pie(new { donut = false }), Pie(new { donut = false, limit = 3.0 })]), Ct);
+        Assert.Equal(HttpStatusCode.Created, ok.StatusCode);
+        var saved = (await ok.Content.ReadFromJsonAsync<DashboardDto>(Ct))!;
+        Assert.Null(saved.Panels[0].Options);
+        Assert.Null(saved.Panels[1].Options!.Donut);
+        Assert.Equal(3, saved.Panels[1].Options!.Limit);
     }
 
     /// <summary>Panels saved before panel options (and new types) existed read back unchanged, without options.</summary>
