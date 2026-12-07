@@ -30,9 +30,9 @@ namespace TellTail.Alerts;
 /// An error-group rule's firing: the groups found, each with its page (null without <c>Alerts:PublicUrl</c>); null otherwise.
 /// </param>
 /// <param name="Reason">
-/// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it by:
-/// <c>Resolved without a baseline to judge it by: learning it failed …</c>); null otherwise. The summary then says
-/// <c>no baseline to judge it by</c>.
+/// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it by,
+/// <c>No baseline to judge it by: learning it failed …</c>, or whose baseline learned a level shift as normal); null
+/// otherwise. The summary then says its lead, the text before its first colon (<c>no baseline to judge it by</c>).
 /// </param>
 public sealed record AlertMessage(
     AlertNotification Notification,
@@ -85,7 +85,7 @@ public sealed record AlertMessage(
         {
             AlertNotificationKind.Firing => (n.Reminder ? "Still firing" : "Firing",
                 $"[FIRING] {title}: {measured}{(n.Reminder ? ", still firing" : "")}"),
-            AlertNotificationKind.Resolved => ("Resolved", reason is null ? $"[RESOLVED] {title}: {measured}" : $"[RESOLVED] {title}: no baseline to judge it by ({measured})"),
+            AlertNotificationKind.Resolved => ("Resolved", reason is null ? $"[RESOLVED] {title}: {measured}" : $"[RESOLVED] {title}: {Lead(reason)} ({measured})"),
             _ => ("Test", $"[TEST] {rule.Title}: test notification from TellTail"),
         };
         return new AlertMessage(
@@ -140,6 +140,13 @@ public sealed record AlertMessage(
 
     /// <summary><c>2026-12-03 12:00:00 UTC</c>.</summary>
     public static string Time(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
+
+    // A resolve reason's lead, for the summary: the text before its first colon, starting lower-case.
+    private static string Lead(string reason)
+    {
+        var lead = reason.IndexOf(':', StringComparison.Ordinal) is > 0 and var colon ? reason[..colon] : reason.TrimEnd('.');
+        return char.ToLowerInvariant(lead[0]) + lead[1..];
+    }
 
     /// <summary>
     /// <c>{publicUrl}/events?filter=…&amp;signals=…&amp;from=…&amp;to=…</c>: the events the rule counts (a

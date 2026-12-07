@@ -6,7 +6,10 @@ namespace TellTail.Alerts.Anomaly;
 /// The expected value of a series at one time, from its baseline: <see cref="Lower"/> and <see cref="Upper"/> are
 /// <see cref="Expected"/> ∓ N × <see cref="Spread"/> for the rule's sensitivity N.
 /// </summary>
-/// <param name="Source"><c>w</c>: learned from the same hour of the week; <c>d</c>: from the same hour of any day.</param>
+/// <param name="Source">
+/// <c>w</c>: learned from the same hour of the week; <c>d</c>: from the same hour of other days; <c>a</c>: from all hours
+/// since a level shift.
+/// </param>
 public sealed record AnomalyBand(double Expected, double Spread, double Lower, double Upper, char Source);
 
 /// <summary>
@@ -43,9 +46,13 @@ public sealed record AnomalyBand(double Expected, double Spread, double Lower, d
 /// value and of the series' typical size (the median of its absolute values over all hours) and, for counts,
 /// √expected (at least 1: the noise of events arriving at random). A value deviates when it is more than N spreads from
 /// the expected value in the rule's direction, and by at least the rule's least deviation.
-/// A lasting change of level (most of the last <see cref="ShiftDays"/> days outside the band learned from before them,
-/// on one side) is learned from where it started (<see cref="ShiftedAt"/>), so it fires for a few days and then becomes
-/// the new normal, rather than firing until the weeks' medians catch up and then flapping.
+/// Before that, what isn't the series' normal is left out: a count's outages (<see cref="WithoutOutages"/>: traffic that
+/// stops keeps firing and isn't learned as normal) and past multi-day incidents (<see cref="WithoutIncidents"/>: days off
+/// from their hours' usual and from the same day of other weeks, so they don't widen their hours' bands).
+/// A lasting change of level (a third or more of the last 21, 14 or 7 days outside the bands learned from before them,
+/// on one side, and still so in the last day) is learned from where it started (<see cref="ShiftedAt"/>; hours it has
+/// too little of take the other daily profile, or all its values), so it fires for two or three days and then becomes
+/// the new normal, until it fills the lookback, rather than firing until the weeks' medians catch up and then flapping.
 /// </summary>
 public static class AnomalyModel
 {
@@ -96,11 +103,36 @@ public static class AnomalyModel
     /// <summary>A weekly slot with values from this many weeks or fewer counts its daily profile as one more week.</summary>
     public const int MaxReferenceWeeks = 3;
 
-    /// <summary>The days of history a level shift is looked for in (see <see cref="Learn"/>).</summary>
-    public const int ShiftDays = 7;
+    /// <summary>The spans of recent history a level shift is looked for in, the longest first (see <see cref="ShiftedAt"/>).</summary>
+    public static readonly TimeSpan[] ShiftSpans = [TimeSpan.FromDays(21), TimeSpan.FromDays(14), TimeSpan.FromDays(7)];
+
+    /// <summary>
+    /// A level shift puts more than this share of a span's values outside the bands learned from before it, on one side
+    /// (see <see cref="ShiftedAt"/>): normal values are about 0.3% of the time, a shift of 1.5× with its noise 1.5× too
+    /// about 70%.
+    /// </summary>
+    public const double ShiftShare = 1.0 / 3;
 
     /// <summary>A level shift is looked for only in at least this many values.</summary>
     public const int MinShiftValues = 24;
+
+    /// <summary>A count at most this share of what its hour usually has is part of an outage (see <see cref="WithoutOutages"/>).</summary>
+    public const double OutageShare = 0.01;
+
+    /// <summary>An outage is looked for only in hours that usually have at least this many (per window).</summary>
+    public const double OutageLevel = 5;
+
+    /// <summary>The shortest outage (see <see cref="WithoutOutages"/>).</summary>
+    public static readonly TimeSpan MinOutage = TimeSpan.FromHours(1);
+
+    /// <summary>An outage is at least this many windows long.</summary>
+    public const int MinOutageWindows = 3;
+
+    /// <summary>A day is an incident's this many times as far off as days usually are (see <see cref="WithoutIncidents"/>).</summary>
+    public const double IncidentSpreads = 5;
+
+    /// <summary>Incident days are left out only while they are at most this share of the days.</summary>
+    public const double MaxIncidentShare = 0.45;
 
     /// <summary>The smallest spread at all, so a series of zeros doesn't divide by zero.</summary>
     public const double MinSpread = 1e-9;
@@ -108,6 +140,9 @@ public static class AnomalyModel
     private const int DailyGroups = 48;
 
     private static readonly DateTimeOffset Epoch = DateTimeOffset.UnixEpoch;
+
+    // Each slot's Nearest, made once.
+    private static readonly List<int[]>[] NearestHours = [.. Enumerable.Range(0, BaselineSlots.Count).Select(Nearest)];
 
     /// <summary>The hour of the week (UTC) <paramref name="at"/> falls in: 0 is Sunday 00:00–01:00.</summary>
     public static int Slot(DateTimeOffset at) => ((int)at.UtcDateTime.DayOfWeek * 24) + at.UtcDateTime.Hour;
@@ -118,66 +153,278 @@ public static class AnomalyModel
     /// <summary>
     /// Learns a series' slots from its values: one per window-wide bucket (by the bucket's start), already filled with
     /// 0 for buckets without events where the query counts. <paramref name="counts"/>: the query counts (its spread is
-    /// at least √expected). A series whose level has shifted (<see cref="ShiftedAt"/>) learns only from since it did.
+    /// at least √expected). Outages (of a count) and past incidents are left out (<see cref="WithoutOutages"/>,
+    /// <see cref="WithoutIncidents"/>), and a series whose level has shifted (<see cref="ShiftedAt"/>) learns only from
+    /// since it did (<see cref="BaselineSlots.ShiftedAt"/>).
     /// </summary>
     public static BaselineSlots Learn(IEnumerable<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts)
     {
         var list = values.Where(v => double.IsFinite(v.Value)).OrderBy(v => v.Start).ToList();
-        var slots = LearnAll(list, window, counts);
-        return ShiftedAt(list, slots, window, counts) is { } from ? LearnAll([.. list.Where(v => v.Start >= from)], window, counts) : slots;
+        if (counts)
+        {
+            list = WithoutOutages(list, window);
+        }
+
+        list = WithoutIncidents(list, window);
+
+        if (ShiftedAt(list, window, counts) is not { } from)
+        {
+            return LearnAll(list, window, counts);
+        }
+
+        var since = list.FindIndex(v => v.Start >= from);
+        return LearnAll(list[since..], window, counts, fill: true) with { ShiftedAt = from };
     }
 
     /// <summary>
-    /// Where the level of a series (<paramref name="values"/>, oldest first; <paramref name="slots"/> learned from them
-    /// all) shifted, if it did in its last <see cref="ShiftDays"/> days: when more than half of those days' values are
-    /// outside (on the same side) the bands (N = 3) learned from the history before them, the start of the stretch of
-    /// them with the most values outside on that side, net of the others. Null if not, or with too little history to
-    /// tell (it must be over <see cref="ShiftDays"/> + 1 days).
+    /// Where the level of a series (<paramref name="values"/>, oldest first) shifted, if it did in one of its last
+    /// <see cref="ShiftSpans"/> (the longest first): when more than <see cref="ShiftShare"/> of a span's values are outside
+    /// (on the same side) the bands (N = 3) learned from the history before the span, and its last day at least half as
+    /// often, the start of the stretch of them most often outside on that side (each value outside counting 1 −
+    /// <see cref="ShiftShare"/>, each other one −<see cref="ShiftShare"/>). Null if in none, or with too little history to
+    /// tell (a span is looked at only with over a day before it). Each span is judged by the history before it, so a shift
+    /// is found while that history is all (the longest span over it) or mostly (a shorter one) of the old level, until the
+    /// new level fills the lookback. A stretch that has ended (its last day back inside) isn't one.
     /// </summary>
-    public static DateTimeOffset? ShiftedAt(List<(DateTimeOffset Start, double Value)> values, BaselineSlots slots, TimeSpan window, bool counts)
+    public static DateTimeOffset? ShiftedAt(List<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts)
     {
         if (values.Count == 0)
         {
             return null;
         }
 
-        var recent = values[^1].Start + window - TimeSpan.FromDays(ShiftDays);
-        var first = values.FindIndex(v => v.Start >= recent);
-        if (values[0].Start >= recent - TimeSpan.FromDays(1))
+        var end = values[^1].Start + window;
+        var lastDay = values.FindIndex(v => v.Start >= end - TimeSpan.FromDays(1));
+        foreach (var span in ShiftSpans)
         {
-            return null;
-        }
-
-        // Cheap first: a shift puts many of them outside the bands learned from all of it too.
-        var (above, below, judged) = Outside(values, first, slots, window, counts, null);
-        if (judged < MinShiftValues || Math.Max(above, below) * 10 < judged)
-        {
-            return null;
-        }
-
-        var before = LearnAll(values[..first], window, counts);
-        var sides = new int?[values.Count - first];
-        (above, below, judged) = Outside(values, first, before, window, counts, sides);
-        if (judged < MinShiftValues || Math.Max(above, below) * 2 <= judged)
-        {
-            return null;
-        }
-
-        var side = above > below ? 1 : -1;
-        var (score, best, at) = (0, int.MinValue, first);
-        for (var i = sides.Length - 1; i >= 0; i--)
-        {
-            if (sides[i] is { } s)
+            var recent = end - span;
+            if (values[0].Start >= recent - TimeSpan.FromDays(1))
             {
-                score += s == side ? 1 : -1;
-                if (score > best)
+                continue;
+            }
+
+            var first = values.FindIndex(v => v.Start >= recent);
+            var before = LearnAll(values[..first], window, counts);
+            var sides = new int?[values.Count - first];
+            var (above, below, judged) = Outside(values, first, before, window, counts, sides);
+            var outside = Math.Max(above, below);
+            if (judged < MinShiftValues || outside <= judged * ShiftShare)
+            {
+                continue;
+            }
+
+            // Still shifted: its last day at least half as often outside on that side as the whole span.
+            var side = above > below ? 1 : -1;
+            var last = sides[(lastDay - first)..].Where(s => s is not null).ToList();
+            if (last.Count == 0 || (double)last.Count(s => s == side) / last.Count < (double)outside / judged / 2)
+            {
+                continue;
+            }
+
+            var (score, best, at) = (0.0, double.MinValue, first);
+            for (var i = sides.Length - 1; i >= 0; i--)
+            {
+                if (sides[i] is { } s)
                 {
-                    (best, at) = (score, first + i);
+                    score += s == side ? 1 - ShiftShare : -ShiftShare;
+                    if (score > best)
+                    {
+                        (best, at) = (score, first + i);
+                    }
                 }
+            }
+
+            return values[at].Start;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// A count series' values without its outages: stretches of at least <see cref="MinOutage"/> (and
+    /// <see cref="MinOutageWindows"/> windows) in a row at most <see cref="OutageShare"/> of what that hour of the day
+    /// (on weekdays, or on weekends) usually has, where that is at least <see cref="OutageLevel"/>. So traffic that stops
+    /// is never learned as the new normal while its hours usually have some (it keeps firing until it has been stopped
+    /// for most of their days in the lookback), and coming back isn't then an anomaly.
+    /// </summary>
+    public static List<(DateTimeOffset Start, double Value)> WithoutOutages(List<(DateTimeOffset Start, double Value)> values, TimeSpan window)
+    {
+        var daily = new List<double>[DailyGroups];
+        foreach (var (start, value) in values)
+        {
+            (daily[Daily(Slot(start + (window / 2)))] ??= []).Add(value);
+        }
+
+        var levels = daily.Select(d => d is null ? 0 : Median(d)).ToArray();
+        bool Out((DateTimeOffset Start, double Value) v) =>
+            levels[Daily(Slot(v.Start + (window / 2)))] is var level && level >= OutageLevel && v.Value <= OutageShare * level;
+
+        List<(DateTimeOffset Start, double Value)>? kept = null;
+        for (var i = 0; i < values.Count;)
+        {
+            if (!Out(values[i]))
+            {
+                kept?.Add(values[i]);
+                i++;
+                continue;
+            }
+
+            var j = i;
+            while (j + 1 < values.Count && values[j + 1].Start == values[j].Start + window && Out(values[j + 1]))
+            {
+                j++;
+            }
+
+            if (j - i + 1 < MinOutageWindows || window * (j - i + 1) < MinOutage)
+            {
+                kept?.AddRange(values[i..(j + 1)]);
+            }
+            else
+            {
+                kept ??= values[..i];
+            }
+
+            i = j + 1;
+        }
+
+        return kept ?? values;
+    }
+
+    /// <summary>
+    /// A series' values without its past incidents: the days (24 hours back from its end, then the 24 before, …) whose
+    /// level (the median of their values' differences from their hour of the day's median on weekdays, or on weekends) is
+    /// more than <see cref="IncidentSpreads"/> times as far from the days' typical level as one day's level usually is
+    /// from the next's (and at least one value's typical deviation within a day), when a week or more of them are in a row,
+    /// or each is as far from the same day in other weeks too: a day off only from its own weekday's usual is a weekly
+    /// pattern, not an incident. A stretch of such days that reaches the end is left in (a level shift,
+    /// see <see cref="ShiftedAt"/>), and nothing is left out when they would be over <see cref="MaxIncidentShare"/> of the days
+    /// (a series that varies that much from day to day). So a past multi-day incident doesn't set or widen its hours.
+    /// </summary>
+    public static List<(DateTimeOffset Start, double Value)> WithoutIncidents(List<(DateTimeOffset Start, double Value)> values, TimeSpan window)
+    {
+        if (values.Count == 0)
+        {
+            return values;
+        }
+
+        var end = values[^1].Start + window;
+        int Day((DateTimeOffset Start, double Value) v) => (int)((end - (v.Start + (window / 2))).Ticks / TimeSpan.TicksPerDay);
+
+        // Then again with each hour's usual level from the days outside the first pass's week-long stretches only: days at
+        // another level (the old side of a shift, a long incident) moved it, and made days at the new one look off too. (Not
+        // without its shorter ones: those may be all of an hour's days of the new level, a weekend's.)
+        if (IncidentDays(values, window, Day, null) is not { } first || IncidentDays(values, window, Day, Stretches(first, 7)) is not { } sides)
+        {
+            return values;
+        }
+
+        var left = sides.Count(s => s != 0);
+        return left == 0 || left > sides.Length * MaxIncidentShare ? values : [.. values.Where(v => sides[Day(v)] == 0)];
+    }
+
+    // The sides of `sides` in stretches of at least `least` days in a row on the same side; 0 elsewhere.
+    private static int[] Stretches(int[] sides, int least)
+    {
+        var kept = new int[sides.Length];
+        for (var from = 0; from < sides.Length;)
+        {
+            var to = from;
+            while (to < sides.Length && sides[to] == sides[from])
+            {
+                to++;
+            }
+
+            if (sides[from] != 0 && to - from >= least)
+            {
+                Array.Fill(kept, sides[from], from, to - from);
+            }
+
+            from = to;
+        }
+
+        return kept;
+    }
+
+    // WithoutIncidents' days (by Day, from the end): each one's side (+1, -1) if it is an incident's, else 0; null with too
+    // few days to tell, or none. Each hour's usual level is taken from the days not in `excluded` (if it has any).
+    private static int[]? IncidentDays(
+        List<(DateTimeOffset Start, double Value)> values, TimeSpan window, Func<(DateTimeOffset Start, double Value), int> day, int[]? excluded)
+    {
+        var daily = new List<double>[DailyGroups];
+        var others = new List<double>[DailyGroups];
+        foreach (var v in values)
+        {
+            var group = Daily(Slot(v.Start + (window / 2)));
+            (daily[group] ??= []).Add(v.Value);
+            if (excluded is null || excluded[day(v)] == 0)
+            {
+                (others[group] ??= []).Add(v.Value);
             }
         }
 
-        return values[at].Start;
+        var medians = daily.Select((d, g) => others[g] is { } o ? Median(o) : d is null ? 0 : Median(d)).ToArray();
+        var days = day(values[0]) + 1;
+        var differences = new List<double>?[days];
+        foreach (var v in values)
+        {
+            (differences[day(v)] ??= []).Add(v.Value - medians[Daily(Slot(v.Start + (window / 2)))]);
+        }
+
+        var levels = differences.Select(d => d is { Count: >= 3 } ? Median(d) : (double?)null).ToArray();
+        var known = levels.OfType<double>().ToList();
+
+        // How much days' levels usually differ: from consecutive days' (a stretch of incident days moves only its two ends).
+        var steps = Enumerable.Range(0, days - 1).Where(d => levels[d] is not null && levels[d + 1] is not null)
+            .Select(d => Math.Abs(levels[d]!.Value - levels[d + 1]!.Value)).ToList();
+        if (known.Count < 7 || steps.Count == 0)
+        {
+            return null;
+        }
+
+        // At least a value's typical deviation: within each day, around its own level (not moved by days at another level).
+        var noise = differences.Select((d, i) => d is { Count: >= 3 } && levels[i] is { } level ? MadScale * Median([.. d.Select(v => Math.Abs(v - level))]) : double.NaN)
+            .Where(double.IsFinite).ToList();
+        var threshold = Math.Max(IncidentSpreads * MadScale * Median(steps) / Math.Sqrt(2), Median(noise));
+        var center = Median([.. known]);
+
+        // Each day's side, when off; then kept where it is a week or more in a row (no weekly pattern) or off from the same
+        // day of other weeks too.
+        var off = levels.Select(l => l is { } level && Math.Abs(level - center) > threshold ? Math.Sign(level - center) : 0).ToArray();
+        var sides = new int[days];
+        for (var d = 0; d < days; d++)
+        {
+            if (off[d] == 0)
+            {
+                continue;
+            }
+
+            var (from, to) = (d, d);
+            while (from > 0 && off[from - 1] == off[d])
+            {
+                from--;
+            }
+
+            while (to < days - 1 && off[to + 1] == off[d])
+            {
+                to++;
+            }
+
+            var peers = Enumerable.Range(1, days / 7).SelectMany(w => new[] { d - (7 * w), d + (7 * w) })
+                .Where(p => p >= 0 && p < days && levels[p] is not null).Select(p => levels[p]!.Value).ToList();
+            if (to - from + 1 >= 7 || (peers.Count > 0 && off[d] * (levels[d]!.Value - Median(peers)) > threshold))
+            {
+                sides[d] = off[d];
+            }
+        }
+
+        // A stretch up to the end is a level shift's, not an incident.
+        var current = sides[0];
+        for (var d = 0; d < days && current != 0 && sides[d] == current; d++)
+        {
+            sides[d] = 0;
+        }
+
+        return sides.Any(s => s != 0) ? sides : null;
     }
 
     // How many of values[from..] are above and below their bands, of how many judged; with each one's side (+1, -1, 0; null
@@ -202,10 +449,13 @@ public static class AnomalyModel
         return (above, below, judged);
     }
 
-    private static BaselineSlots LearnAll(List<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts)
+    // fill: a slot with too little history of its own (and of its daily group) takes the other daily group (weekdays for
+    // a weekend slot, and the other way round), or all the values (source a): for learning from a level shift, a day old.
+    private static BaselineSlots LearnAll(List<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts, bool fill = false)
     {
         var weekly = new List<(double Value, long Week)>[BaselineSlots.Count];
         var daily = new List<(double Value, long Day)>[DailyGroups];
+        var dated = new List<(double Value, long Day)>(values.Count);
         var all = new List<double>();
         foreach (var (start, value) in values)
         {
@@ -214,6 +464,7 @@ public static class AnomalyModel
             var days = (long)Math.Floor((middle - Epoch).TotalDays);
             (weekly[slot] ??= []).Add((value, (long)Math.Floor(days / 7.0)));
             (daily[Daily(slot)] ??= []).Add((value, days));
+            dated.Add((value, days));
             all.Add(Math.Abs(value));
         }
 
@@ -221,7 +472,7 @@ public static class AnomalyModel
 
         // Each slot's values: its hour of the week's (a group of its own) or its hour of the day's on weekdays or weekends
         // (a group shared by that hour on those days).
-        var groups = new Group?[BaselineSlots.Count + DailyGroups];
+        var groups = new Group?[BaselineSlots.Count + DailyGroups + 1];
         var dailyGroups = new Group?[DailyGroups];
         for (var d = 0; d < DailyGroups; d++)
         {
@@ -245,6 +496,16 @@ public static class AnomalyModel
             {
                 (groupOf[slot], sources[slot]) = (BaselineSlots.Count + Daily(slot), 'd');
                 groups[groupOf[slot]] = day;
+            }
+            else if (fill && dailyGroups[Other(Daily(slot))] is { } other)
+            {
+                (groupOf[slot], sources[slot]) = (BaselineSlots.Count + Other(Daily(slot)), 'd');
+                groups[groupOf[slot]] = other;
+            }
+            else if (fill && dated.Count > 0)
+            {
+                (groupOf[slot], sources[slot]) = (BaselineSlots.Count + DailyGroups, 'a');
+                groups[groupOf[slot]] ??= new Group(dated, counts, scale);
             }
         }
 
@@ -356,6 +617,9 @@ public static class AnomalyModel
     // A slot's daily group: its hour of the day on weekdays (0–23) or on weekends (24–47).
     private static int Daily(int slot) => (slot % 24) + (slot / 24 is 0 or 6 ? 24 : 0);
 
+    // The same hour of the day's other daily group: on weekends for a weekday one, and the other way round.
+    private static int Other(int daily) => daily < 24 ? daily + 24 : daily - 24;
+
     // Whether two levels are within SimilarLevels of each other.
     private static bool Similar(double a, double b) => Math.Max(a, b) <= SimilarLevels * Math.Min(a, b);
 
@@ -370,9 +634,9 @@ public static class AnomalyModel
         return kept.Count == 0 ? double.NaN : Math.Sqrt(kept.Average(d => d * d));
     }
 
-    // The slots a slot pools with, nearest first: hours of the day by distance from its own (its own first), each hour's
-    // slots by how many days away they are (its own first).
-    private static List<int[]> Hours(int slot)
+    // The slots a slot pools with, nearest first (NearestHours): hours of the day by distance from its own (its own
+    // first), each hour's slots by how many days away they are (its own first).
+    private static List<int[]> Nearest(int slot)
     {
         var (hour, day) = (slot % 24, slot / 24);
         var days = Enumerable.Range(0, 7).OrderBy(d => Math.Min(Math.Abs(d - day), 7 - Math.Abs(d - day))).ThenBy(d => d < day).ToArray();
@@ -388,6 +652,20 @@ public static class AnomalyModel
         return hours;
     }
 
+    // Whether candidates already have the group `id`.
+    private static bool Contains(List<(int Id, Group Group, double Factor)> candidates, int id)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (candidate.Id == id)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // A slot's pooled spread: the deviations of its own group, then of the same hour on other days, then of the nearest
     // hours of the day, at a similar level; then (if still under MinPoolValues values) of the others, rescaled to its level.
     // An hour of the day whose noise (that of its slots that pool, Noise, as the median of it and its two neighbouring
@@ -401,7 +679,7 @@ public static class AnomalyModel
         var levels = new List<double>();
         var seen = new HashSet<int>();
         var pooled = 0;
-        var hours = Hours(slot);
+        var hours = NearestHours[slot];
         var reference = double.NaN;
         for (var pass = 0; pass < 2 && pooled < (pass == 0 ? PoolValues : MinPoolValues); pass++)
         {
@@ -414,7 +692,7 @@ public static class AnomalyModel
                 foreach (var near in hour)
                 {
                     if (groupOf[near] >= 0 && groups[groupOf[near]] is { } other && Similar(other.Level, group.Level) == (pass == 0)
-                        && these.All(c => c.Id != groupOf[near]))
+                        && !Contains(these, groupOf[near]))
                     {
                         these.Add((groupOf[near], other, pass == 0 ? 1 : counts ? Math.Sqrt(group.Level / other.Level) : group.Level / other.Level));
                     }

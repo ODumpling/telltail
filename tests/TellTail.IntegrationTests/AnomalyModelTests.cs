@@ -535,6 +535,118 @@ public sealed class AnomalyModelTests
         }
     }
 
+    [Theory]
+    [InlineData(1, 1.5)]
+    [InlineData(1, 10)]
+    [InlineData(1, 0)]
+    [InlineData(10, 1.5)]
+    [InlineData(10, 10)]
+    [InlineData(10, 0)]
+    [InlineData(60, 1.5)]
+    [InlineData(60, 10)]
+    [InlineData(60, 0)]
+    public void A_level_shift_stays_learned_until_it_fills_the_lookback(int windowMinutes, double factor)
+    {
+        // N(200, 20) for four weeks, then `factor` times that (its noise too; 0: exactly 0) for four more, learned again
+        // every 8 hours to 2 days from the last 28 days. Once about half a slot's weeks were at the new level, the weeks' medians
+        // sat between the two with a wide spread: it fired again two to three weeks after the change (up to every window
+        // of a day) and caught nothing in between, as the shift was looked for only against the last 7 days. Each span of
+        // the last 21, 14 and 7 days is now judged against the history before it.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + (int)(factor * 10));
+        var step = Sunday.AddDays(28).AddHours(13);
+        var (fired, caught, judged) = Rolling(
+            window, step, 28, TimeSpan.FromHours(windowMinutes == 1 ? 48 : windowMinutes == 10 ? 12 : 8), counts: false,
+            at => at < step ? Normal(random, 200, 20) : factor == 0 ? 0 : Normal(random, 200 * factor, 20 * factor),
+            at => factor == 0 ? 100 : 100 * factor);
+
+        // Every window has a band, even the day after the change (when the new level's weekdays or weekend had too few
+        // days of their own, hours had nothing expected for up to a day).
+        Assert.All(judged, j => Assert.Equal(1, j));
+        var days = Days(fired, caught, from: 6);
+        Assert.True(fired.Skip(6).All(f => f <= 0.1), $"fired by day: {days}");
+        Assert.True(caught.Skip(6).All(c => c > 0.5), $"+5σ caught by day: {days}");
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(60)]
+    public void An_outage_keeps_firing_and_coming_back_doesnt(int windowMinutes)
+    {
+        // 50 events a minute, none for 8 days, then back: it once learned the outage as the new normal after 3–4 days
+        // (stopped firing) and then fired on the recovery.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes);
+        var stop = Sunday.AddDays(28).AddHours(13);
+        var (fired, _, _) = Rolling(
+            window, stop, 22, TimeSpan.FromHours(windowMinutes == 10 ? 12 : 8), counts: true,
+            at => at >= stop && at < stop.AddDays(8) ? 0 : Poisson(random, 50 * windowMinutes), _ => 0);
+        var days = Days(fired, fired, from: 0);
+        Assert.True(fired.Take(8).All(f => f >= 0.95), $"fired by day: {days}");
+        Assert.True(fired.Skip(8).All(f => f <= 0.05), $"fired by day: {days}");
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(60)]
+    public void A_past_multi_day_incident_leaves_its_hours_catching(int windowMinutes)
+    {
+        // N(200, 20) with a 10-day incident at 1.5×: once it was over, its days widened their hours' bands for the rest of
+        // the lookback (+5σ caught 0–17% for over two weeks). Its days are now left out of what is learned.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes);
+        var start = Sunday.AddDays(28).AddHours(13);
+        var end = start.AddDays(10);
+        var (fired, caught, _) = Rolling(
+            window, end, 18, TimeSpan.FromHours(windowMinutes == 10 ? 12 : 8), counts: false,
+            at => at >= start && at < end ? Normal(random, 300, 20) : Normal(random, 200, 20), _ => 100);
+        var days = Days(fired, caught, from: 1);
+        Assert.True(fired.Skip(1).All(f => f <= 0.1), $"fired by day: {days}");
+        Assert.True(caught.Skip(1).All(c => c > 0.5), $"+5σ caught by day: {days}");
+    }
+
+    // A series of `value` from four weeks before `from` to `days` after it, learned again every `every` from its last 28
+    // days and judged (N = 3, both directions) until the next: by day from `from`, the share of windows that fired, that
+    // caught the value plus `delta`, and that had a band.
+    private static (double[] Fired, double[] Caught, double[] Judged) Rolling(
+        TimeSpan window, DateTimeOffset from, int days, TimeSpan every, bool counts, Func<DateTimeOffset, double> value, Func<DateTimeOffset, double> delta)
+    {
+        var start = from.AddDays(-28);
+        var all = new List<(DateTimeOffset Start, double Value)>();
+        for (var at = start; at < from.AddDays(days); at += window)
+        {
+            all.Add((at, value(at)));
+        }
+
+        var (fired, caught, judged, total) = (new int[days], new int[days], new int[days], new int[days]);
+        for (var learned = from; learned < from.AddDays(days); learned += every)
+        {
+            var first = (int)((learned.AddDays(-28) - start) / window);
+            var last = (int)((learned - start) / window);
+            var slots = AnomalyModel.Learn(all[first..last], window, counts);
+            for (var i = last; i < Math.Min(all.Count, last + (int)(every / window)); i++)
+            {
+                var (at, v) = all[i];
+                var day = (int)((at - from).Ticks / TimeSpan.TicksPerDay);
+                total[day]++;
+                if (AnomalyModel.Band(slots, at + window, window, 3, counts) is { } band)
+                {
+                    judged[day]++;
+                    fired[day] += AnomalyModel.Deviates(band, v, AnomalyDirection.Both, 0) ? 1 : 0;
+                    caught[day] += AnomalyModel.Deviates(band, v + delta(at), AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+            }
+        }
+
+        return (
+            [.. fired.Select((f, d) => (double)f / Math.Max(1, judged[d]))],
+            [.. caught.Select((c, d) => (double)c / Math.Max(1, judged[d]))],
+            [.. judged.Select((j, d) => (double)j / Math.Max(1, total[d]))]);
+    }
+
+    private static string Days(double[] fired, double[] caught, int from) =>
+        string.Join(", ", Enumerable.Range(from, fired.Length - from).Select(d => string.Create(CultureInfo.InvariantCulture, $"{d}: {fired[d]:P0}/{caught[d]:P0}")));
+
     // Learns `days` of `value` in `window`-wide buckets from `start`, then judges the week after (N = 3, both directions):
     // how many deviated of how many judged, and of those where `counted`.
     private static (int Deviated, int Judged, int CountedDeviated, int Counted) Judge(

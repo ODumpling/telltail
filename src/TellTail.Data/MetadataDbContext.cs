@@ -251,7 +251,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
             v => JsonSerializer.Deserialize<List<AlertGroupChannel>>(v, (JsonSerializerOptions?)null) ?? new(),
             new ValueComparer<List<AlertGroupChannel>>(
-                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, c) => HashCode.Combine(hash, c)), v => v.Select(c => new AlertGroupChannel { ChannelId = c.ChannelId, Revision = c.Revision, FiringNotified = c.FiringNotified, LastNotifiedAt = c.LastNotifiedAt, FiringSince = c.FiringSince, ResolveDueSince = c.ResolveDueSince }).ToList()));
+                (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, c) => HashCode.Combine(hash, c)), v => v.Select(c => new AlertGroupChannel { ChannelId = c.ChannelId, Revision = c.Revision, FiringNotified = c.FiringNotified, LastNotifiedAt = c.LastNotifiedAt, FiringSince = c.FiringSince, ResolveDueSince = c.ResolveDueSince, ResolveReason = c.ResolveReason }).ToList()));
 
         // An anomaly rule's baselines (one per series): deleting the rule drops them.
         var baseline = modelBuilder.Entity<AlertBaseline>();
@@ -268,7 +268,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             new ValueComparer<BaselineSlots>(
                 (a, b) => JsonSerializer.Serialize(a, (JsonSerializerOptions?)null) == JsonSerializer.Serialize(b, (JsonSerializerOptions?)null),
                 v => v.Sources.GetHashCode(StringComparison.Ordinal),
-                v => new BaselineSlots(v.Expected.ToArray(), v.Spread.ToArray(), v.Sources)));
+                v => new BaselineSlots(v.Expected.ToArray(), v.Spread.ToArray(), v.Sources, v.ShiftedAt)));
 
         var history = modelBuilder.Entity<AlertHistoryEntry>();
         history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);

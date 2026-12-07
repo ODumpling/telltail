@@ -273,7 +273,7 @@ public sealed class ChannelTests : IAsyncLifetime
             // Resolved with no baseline to judge it by: not a recovery, and it says why.
             "anomaly-resolved-without-baseline" => new AlertNotification(AlertNotificationKind.Resolved, rule, 90, T0.AddDays(1), T0)
             {
-                Reason = "Resolved after 1d without a baseline to judge it by (the rule changed and is being learned again, or the series is no longer learned).",
+                Reason = "No baseline to judge it by for 1d: the rule changed and is being learned again, or the series is no longer learned.",
             },
             "error-groups-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 3, T0, T0)
             {

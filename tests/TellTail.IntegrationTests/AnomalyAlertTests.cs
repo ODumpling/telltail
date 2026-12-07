@@ -208,10 +208,10 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         Assert.Equal(["firing -", "resolved -"], Deliveries());
         var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
             .First(h => h.GetProperty("kind").GetString() == "resolved");
-        Assert.Contains("1d without a baseline", resolved.GetProperty("detail").GetString());
+        Assert.Contains("No baseline to judge it by for 1d", resolved.GetProperty("detail").GetString());
 
         // Not a recovery: the resolve says so (webhook reason; the summary and other channels too, see ChannelTests).
-        Assert.Contains("1d without a baseline", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+        Assert.Contains("No baseline to judge it by for 1d", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
         Assert.Equal(JsonValueKind.Null, _receiver.Deliveries.First().Json.GetProperty("reason").ValueKind);
     }
 
@@ -244,6 +244,74 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
             .First(h => h.GetProperty("kind").GetString() == "resolved");
         Assert.Contains("learning it failed", resolved.GetProperty("detail").GetString());
         Assert.Contains("learning it failed", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task A_resolve_because_the_baseline_learned_the_level_it_fired_on_says_so()
+    {
+        await Seasonal();
+        var id = await Create(Rule());
+        await Learn(id, Day);
+        await Spike("api", 50, Day.AddHours(3).AddMinutes(10));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        Assert.Equal(["firing -"], Deliveries());
+
+        // The level stays up, and a refresh after the firing started learned it as the series' new normal (as a level
+        // shift held long enough does): the next evaluation resolves, but not as a recovery.
+        await Spike("api", 50, Day.AddHours(4).AddMinutes(10));
+        using (var scope = _server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var baseline = await db.AlertBaselines.SingleAsync(b => b.RuleId == id, Ct);
+            baseline.Slots = baseline.Slots with
+            {
+                Expected = [.. baseline.Slots.Expected.Select(_ => (double?)54)],
+                Spread = [.. baseline.Slots.Spread.Select(_ => (double?)3)],
+                ShiftedAt = Day.AddHours(3),
+            };
+            baseline.ComputedAt = Day.AddHours(4).AddMinutes(30);
+            await db.SaveChangesAsync(Ct);
+        }
+
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        Assert.Equal(["firing -", "resolved -"], Deliveries());
+        var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
+            .First(h => h.GetProperty("kind").GetString() == "resolved");
+        Assert.Contains("The baseline learned the new level as normal", resolved.GetProperty("detail").GetString());
+        Assert.Contains("The baseline learned the new level as normal", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task A_resolve_sent_again_after_a_failed_delivery_still_says_why()
+    {
+        await Seasonal();
+        var id = await Create(Rule(query: "select count(*) group by @Service"));
+        await Learn(id, Day);
+        await Spike("web", 50, Day.AddHours(3).AddMinutes(10));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        Assert.Equal(["firing @Service = web"], Deliveries());
+
+        // The group resolves with no baseline (learning the edited rule failed), but the channel is down: the resolve stays
+        // due, and when it is sent again on the next evaluation it gives the same reason (it was decided only once).
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(query: "select count(*) group by @Service", window: "30m"), Ct)).EnsureSuccessStatusCode();
+        using (var scope = _server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var rule = await db.AlertRules.Include(r => r.Signals).SingleAsync(r => r.Id == id, Ct);
+            var basis = AnomalyBaselines.Basis(rule, await db.LoadComputedFieldsAsync(Ct));
+            await db.AlertRules.Where(r => r.Id == id).ExecuteUpdateAsync(
+                set => set.SetProperty(r => r.BaselineError, "The query timed out.").SetProperty(r => r.BaselineBasis, basis).SetProperty(r => r.BaselineRefreshedAt, Day.AddHours(4)),
+                Ct);
+        }
+
+        var down = true;
+        _receiver.OnDelivery = _ => Task.FromResult<HttpStatusCode?>(down ? HttpStatusCode.ServiceUnavailable : null);
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        down = false;
+        await Runner.EvaluateAsync(id, Day.AddHours(5).AddMinutes(1), Ct);
+        var resolves = _receiver.Deliveries.Where(d => d.Json.GetProperty("status").GetString() == "resolved").ToList();
+        Assert.NotEmpty(resolves);
+        Assert.Contains("learning it failed", resolves.Last().Json.GetProperty("reason").GetString());
     }
 
     [Fact]
@@ -409,6 +477,52 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         Assert.False(await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertBaselines.AnyAsync(b => b.RuleId == id, Ct));
         Assert.Equal(JsonValueKind.Null, (await Get(id)).GetProperty("anomaly").ValueKind);
         Assert.Equal(0, await job.RefreshDueAsync(Ct));
+    }
+
+    [Fact]
+    public async Task A_refresh_that_times_out_keeps_its_baselines_and_the_next_rule_still_learns()
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:Anomaly:RefreshTimeout"] = "00:00:01" }, StalledQueries.Register);
+        var stalls = server.Services.GetRequiredService<StalledQueries>();
+        stalls.Stalled = false;
+        var events = Enumerable.Range(0, 7 * 24).SelectMany(h => Events("api", 4, Day.AddDays(-7).AddHours(h))).ToList();
+        (await server.CreateClient().PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
+        var client = server.CreateAuthenticatedClient();
+        var ids = new List<int>();
+        foreach (var query in new[] { "@Service = 'api'", "@Service = 'api' or @Service = 'web'" })
+        {
+            var response = await client.PostAsJsonAsync("/api/alerts", new { title = "Unusual traffic", query, window = "1h", interval = "1m", suppressFor = "0s", channelIds = Array.Empty<int>(), anomaly = new { sensitivity = 3, direction = "both", minHistory = "7d", minDeviation = 0 } }, Ct);
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            ids.Add((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32());
+        }
+
+        async Task<bool> Refresh(int id, DateTimeOffset at)
+        {
+            using var scope = server.Services.CreateScope();
+            return await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().RefreshAsync(id, at, Ct);
+        }
+
+        Assert.True(await Refresh(ids[0], Day));
+
+        // The first rule's read stalls past the deadline: the refresh fails with that said, keeps what it learned before
+        // and is done (refreshed now, so not picked again at once); the next rule then learns as usual.
+        stalls.StallNext(1);
+        Assert.True(await Refresh(ids[0], Day.AddHours(1)));
+        Assert.True(await Refresh(ids[1], Day.AddHours(1)));
+        Assert.Equal(1, stalls.Cancelled);
+
+        using var check = server.Services.CreateScope();
+        var db = check.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var rules = await db.AlertRules.AsNoTracking().Where(r => ids.Contains(r.Id)).OrderBy(r => r.Id).ToListAsync(Ct);
+        Assert.Equal(
+            "Learning took longer than Alerts:Anomaly:RefreshTimeout (1s): the baselines learned before are kept.",
+            rules[0].BaselineError);
+        Assert.Equal([Day.AddHours(1), Day.AddHours(1)], rules.Select(r => r.BaselineRefreshedAt));
+        Assert.Null(rules[1].BaselineError);
+        var baselines = await db.AlertBaselines.AsNoTracking().Where(b => ids.Contains(b.RuleId)).ToListAsync(Ct);
+        Assert.Equal(Day, Assert.Single(baselines, b => b.RuleId == ids[0]).ComputedAt);
+        Assert.Equal(Day.AddHours(1), Assert.Single(baselines, b => b.RuleId == ids[1]).ComputedAt);
     }
 
     [Fact]

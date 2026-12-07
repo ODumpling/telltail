@@ -178,7 +178,7 @@ public sealed class SeriesHistory(AlertGroupKey? key, DateTimeOffset origin, Tim
 /// <param name="Shortened">The row limit was reached: older history was left out.</param>
 /// <param name="Capped">
 /// More groups than one bucket's query could return (the rest of that bucket's groups are missing), or than are kept
-/// (twice <c>seriesCap</c>: rows of groups first seen after that many are left out).
+/// (twice <c>seriesCap</c>: the largest groups of the latest range read, then those first seen while there is room).
 /// </param>
 public sealed record HistoryRead(IReadOnlyList<SeriesHistory> Series, DateTimeOffset From, DateTimeOffset To, bool Shortened, bool Capped);
 
@@ -196,8 +196,9 @@ public sealed record AnomalyPoints(
 /// whole bucket back, a range at a time, each query at most <c>Query:MaxRows</c> rows under <c>Query:Timeout</c> (a range
 /// whose rows are cut short is read again in halves), no more than <see cref="AnomalyOptions.MaxRows"/> rows per
 /// series seen so far (up to <c>seriesCap</c> of them) and no more than <c>totalRows</c> in all (older history is then
-/// left out), keeping twice <c>seriesCap</c> series at most (the first seen, so the latest). Buckets start at multiples of
-/// the window since the Unix epoch, as <c>time()</c> does on every store, so ranges cut at those never split one.
+/// left out), keeping twice <c>seriesCap</c> series at most (those with the largest values in the latest range read, then
+/// those first seen while there is room). Buckets start at multiples of the window since the Unix epoch, as <c>time()</c>
+/// does on every store, so ranges cut at those never split one.
 /// </summary>
 public static class AnomalyHistory
 {
@@ -362,26 +363,42 @@ public static class AnomalyHistory
         return metrics.RunAsync(metric with { GroupBy = [new TimeBucket(window, metric.Span), .. metric.GroupBy] }, from, to, now, limit, cancellationToken);
     }
 
-    // Adds a query's rows to their series; a group first seen once `keep` series are kept is left out. False if any was.
+    // Adds a query's rows to their series, keeping at most `keep`: from the first range read (none kept yet), the groups
+    // with the largest values in all (the sum of their absolute values), so big groups get baselines whatever order the
+    // store returns them in; after that, a group first seen once `keep` are kept is left out. False if any was.
     private static bool Add(
         Dictionary<string, SeriesHistory> series, AggregateResult result, AggregateFunction function, DateTimeOffset origin, TimeSpan window, int keep)
     {
         // The time column first, then the group keys, then the value.
         var keys = result.Columns.Skip(1).ToList();
         var grouped = keys.Any(c => c.Kind == ColumnKind.Group);
+        var rows = result.Rows
+            .Select(row => (Start: Time(row[0]), Key: grouped ? AlertGroupKey.From(keys, row[1..]) : null, Value: row[^1] is { } cell ? Convert.ToDouble(cell, CultureInfo.InvariantCulture) : (double?)null))
+            .Where(r => r.Start is not null)
+            .ToList();
         var all = true;
-        foreach (var row in result.Rows)
+        HashSet<string>? admitted = null;
+        if (series.Count == 0 && grouped)
         {
-            if (Time(row[0]) is not { } start)
+            var sizes = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var (_, key, value) in rows)
             {
-                continue;
+                sizes[key!.Id] = sizes.GetValueOrDefault(key.Id) + (value is { } v && !double.IsNaN(v) ? Math.Abs(v) : 0);
             }
 
-            var key = grouped ? AlertGroupKey.From(keys, row[1..]) : null;
+            if (sizes.Count > keep)
+            {
+                admitted = [.. sizes.OrderByDescending(s => s.Value).ThenBy(s => s.Key, StringComparer.Ordinal).Take(keep).Select(s => s.Key)];
+                all = false;
+            }
+        }
+
+        foreach (var (start, key, value) in rows)
+        {
             var id = key?.Id ?? "";
             if (!series.TryGetValue(id, out var history))
             {
-                if (series.Count >= keep)
+                if (series.Count >= keep || admitted?.Contains(id) == false)
                 {
                     all = false;
                     continue;
@@ -390,7 +407,7 @@ public static class AnomalyHistory
                 series[id] = history = new SeriesHistory(key, origin, window);
             }
 
-            history.Add(start, row[^1] is { } cell ? Convert.ToDouble(cell, CultureInfo.InvariantCulture) : null, function);
+            history.Add(start!.Value, value, function);
         }
 
         return all;

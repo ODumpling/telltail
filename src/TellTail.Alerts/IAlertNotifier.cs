@@ -48,7 +48,7 @@ public sealed record AlertNotification(
 
     /// <summary>
     /// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it
-    /// by), as its history entry says. Null otherwise.
+    /// by, or whose baseline learned the level it fired on as normal), as its history entry says. Null otherwise.
     /// </summary>
     public string? Reason { get; init; }
 

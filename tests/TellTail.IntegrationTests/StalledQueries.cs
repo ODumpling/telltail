@@ -16,6 +16,7 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
 {
     private int _cancelled;
     private int _started;
+    private int _stallsLeft;
 
     public bool Stalled { get; set; } = true;
 
@@ -75,10 +76,28 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
     public Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.GetServiceMapAsync(query, ct), cancellationToken);
 
+    /// <summary>Stalls the next <paramref name="count"/> reads (as if <see cref="Stalled"/>), then none.</summary>
+    public void StallNext(int count) => Volatile.Write(ref _stallsLeft, count);
+
+    private bool TakeStall()
+    {
+        int left;
+        do
+        {
+            left = Volatile.Read(ref _stallsLeft);
+            if (left <= 0)
+            {
+                return false;
+            }
+        }
+        while (Interlocked.CompareExchange(ref _stallsLeft, left - 1, left) != left);
+        return true;
+    }
+
     private async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> query, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _started);
-        if (Stalled)
+        if (Stalled || TakeStall())
         {
             try
             {

@@ -743,7 +743,15 @@ public sealed partial class AlertEvaluator(
         if (anomaly.Band(seriesId) is not null)
         {
             state.BandlessSince = null;
-            return anomaly.Met(seriesId, value, firing: false);
+            var met = anomaly.Met(seriesId, value, firing: false);
+            if (!met && state.Status == AlertStatus.Firing && anomaly.LearnedShift(seriesId, state.FiringSince) is { } shifted)
+            {
+                // Not a recovery: the level it fired on is now the series' normal.
+                reason = evaluation.Reasons[seriesId] =
+                    $"The baseline learned the new level as normal: it changed at {AlertMessage.Time(shifted)} and has held since (going back to the old level now fires).";
+            }
+
+            return met;
         }
 
         state.BandlessSince ??= now;
@@ -754,14 +762,14 @@ public sealed partial class AlertEvaluator(
 
         if (anomaly.RefreshFailed && !anomaly.Learned(seriesId))
         {
-            reason = evaluation.Reasons[seriesId] = "Resolved without a baseline to judge it by: learning it failed (see the rule's baseline).";
+            reason = evaluation.Reasons[seriesId] = "No baseline to judge it by: learning it failed (see the rule's baseline).";
             return false;
         }
 
         var expiry = GroupExpiry(rule.Interval);
         if (now - state.BandlessSince >= expiry)
         {
-            reason = evaluation.Reasons[seriesId] = $"Resolved after {AlertDuration.Format(expiry)} without a baseline to judge it by (the rule changed and is being learned again, or the series is no longer learned).";
+            reason = evaluation.Reasons[seriesId] = $"No baseline to judge it by for {AlertDuration.Format(expiry)}: the rule changed and is being learned again, or the series is no longer learned.";
             return false;
         }
 
@@ -814,6 +822,7 @@ public sealed partial class AlertEvaluator(
             {
                 channel.FiringSince = null;
                 channel.ResolveDueSince = null;
+                channel.ResolveReason = null;
             }
         }
 
@@ -879,6 +888,7 @@ public sealed partial class AlertEvaluator(
                 {
                     // Firing, no resolve is due (one that shows the earlier firing gets it, due afresh, when this clears).
                     channel.ResolveDueSince = null;
+                    channel.ResolveReason = null;
                     if (!showing)
                     {
                         channel.FiringSince = null;
@@ -938,6 +948,7 @@ public sealed partial class AlertEvaluator(
                 {
                     channel.FiringSince = null;
                     channel.ResolveDueSince = null;
+                    channel.ResolveReason = null;
                 }
             }
 
@@ -1054,7 +1065,8 @@ public sealed partial class AlertEvaluator(
             ChannelFiringSince = shown,
             Computed = evaluation.Computed,
             Band = evaluation.Anomaly?.Band(series.Group?.Id ?? ""),
-            Reason = resolve ? evaluation.Reasons.GetValueOrDefault(series.Group?.Id ?? "") : null,
+            Reason = !resolve ? null
+                : evaluation.Reasons.GetValueOrDefault(series.Group?.Id ?? "") ?? (resent ? deliveries.OfType<AlertGroupChannel>().Select(c => c.ResolveReason).FirstOrDefault(r => r is not null) : null),
         };
 
         // A group's resolve stays due on a channel that failed (or was skipped): see Unresolved.
@@ -1090,6 +1102,7 @@ public sealed partial class AlertEvaluator(
                         // Now shows the group's current firing.
                         current.FiringSince = null;
                         current.ResolveDueSince = null;
+                        current.ResolveReason = null;
                     }
                 }
                 else if (resolve)
@@ -1169,6 +1182,7 @@ public sealed partial class AlertEvaluator(
                     : shown is not null && shown.TryGetValue(channel.ChannelId, out var since) ? since
                     : notification.FiringSince;
                 channel.ResolveDueSince = due ? channel.ResolveDueSince ?? now : null;
+                channel.ResolveReason = due ? notification.Reason : null;
             }
         }
     }
@@ -1235,7 +1249,10 @@ public sealed partial class AlertEvaluator(
         /// <summary>The computed fields the rule's query and signals may use.</summary>
         public ComputedFields? Computed { get; init; }
 
-        /// <summary>Why series (by id) resolved without a baseline to judge them by, for their resolve notifications.</summary>
+        /// <summary>
+        /// Why series (by id) resolved without a recovery (no baseline to judge them by, or a level shift learned as
+        /// normal), for their resolve notifications.
+        /// </summary>
         public Dictionary<string, string> Reasons { get; } = new(StringComparer.Ordinal);
 
         /// <summary>An anomaly rule's baselines, as they judge this evaluation; null for a threshold rule.</summary>
@@ -1250,6 +1267,9 @@ public sealed partial class AlertEvaluator(
     private sealed class AnomalyJudge(
         AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, ComputedFields computed, TimeSpan lookback, DateTimeOffset now, bool counts)
     {
+        /// <summary>How far from a firing's start a level shift its baseline learned may be, to be what it fired on.</summary>
+        public static readonly TimeSpan ShiftFiring = TimeSpan.FromDays(1);
+
         private readonly string _basis = AnomalyBaselines.Basis(rule, computed);
         private readonly Dictionary<string, AlertBaseline> _baselines = Usable(rule, baselines, computed);
         private readonly TimeSpan _minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
@@ -1268,6 +1288,17 @@ public sealed partial class AlertEvaluator(
 
         /// <summary>Whether the series has a baseline of the rule's current basis (ready or not).</summary>
         public bool Learned(string seriesId) => _baselines.ContainsKey(seriesId);
+
+        /// <summary>
+        /// Where the series' baseline found the level shift it learned as normal (<see cref="BaselineSlots.ShiftedAt"/>),
+        /// when that is what a firing since <paramref name="firingSince"/> fired on: learned after the firing started, and
+        /// the shift within <see cref="ShiftFiring"/> of its start. Null otherwise.
+        /// </summary>
+        public DateTimeOffset? LearnedShift(string seriesId, DateTimeOffset? firingSince) =>
+            firingSince is { } since && _baselines.TryGetValue(seriesId, out var baseline) && baseline.Slots.ShiftedAt is { } at
+                && baseline.ComputedAt > since && (at - since).Duration() <= ShiftFiring
+                ? at
+                : null;
 
         /// <summary>Whether the series deviates; with no band, <paramref name="firing"/> (it stays as it is).</summary>
         public bool Met(string seriesId, double? value, bool firing) =>

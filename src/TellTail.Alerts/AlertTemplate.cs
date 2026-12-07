@@ -28,7 +28,7 @@ public static partial class AlertTemplate
         ("threshold", "The rule's threshold"),
         ("expected", "An anomaly rule: the value its baseline expected (120); empty otherwise"),
         ("band", "An anomaly rule: the usual range around the expected value (95 to 145); empty otherwise"),
-        ("reason", "A resolve that isn't a recovery: why it resolved (an anomaly series without a baseline to judge it by); empty otherwise"),
+        ("reason", "A resolve that isn't a recovery: why it resolved (an anomaly series without a baseline to judge it by, or whose baseline learned the level it fired on as normal); empty otherwise"),
         ("condition", "The condition in words (count(*) > 3 in 1m)"),
         ("window", "The rule's window (1m)"),
         ("firingSince", "When the firing started (2026-12-03 12:00:00 UTC); empty for a test"),

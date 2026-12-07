@@ -196,10 +196,12 @@ public sealed partial class AnomalyBaselines(
         deadline.CancelAfter(timeout);
         var started = Stopwatch.GetTimestamp();
         string? error = null;
+        var kept = false;
         try
         {
             var query = AnomalyQuery.Resolve(rule.Query, rule.Signals, computed);
             var hint = await db.AlertBaselines.CountAsync(b => b.RuleId == ruleId, deadline.Token);
+            kept = await db.AlertBaselines.AnyAsync(b => b.RuleId == ruleId && b.Basis == basis, deadline.Token);
             var learned = await LearnAsync(query, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);
             rows = [.. learned.Series.Select(s => new AlertBaseline
             {
@@ -220,7 +222,10 @@ public sealed partial class AnomalyBaselines(
         {
             error = Truncate(
                 ex is Query.TqlException ? $"Invalid query: {ex.Message}"
-                : deadline.IsCancellationRequested ? $"Learning took longer than Alerts:Anomaly:RefreshTimeout ({AlertDuration.Format(timeout)}): the baselines learned before are kept."
+                : deadline.IsCancellationRequested
+                    ? $"Learning took longer than Alerts:Anomaly:RefreshTimeout ({AlertDuration.Format(timeout)}): " + (kept
+                        ? "the baselines learned before are kept."
+                        : "it has no baselines for the rule as it is now yet (never learned, or not since it changed), so its series aren't judged until a refresh finishes.")
                 : ex.Message);
             LogRefreshFailed(ex, ruleId);
         }

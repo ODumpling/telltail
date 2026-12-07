@@ -12,7 +12,7 @@ namespace TellTail.IntegrationTests;
 /// How anomaly baselines read history under the limits: a range with more rows than one query returns is read again in
 /// halves, history past <c>Alerts:Anomaly:MaxRows</c> per series is left out (and what is left out is never learned as 0;
 /// a series counts as reaching back the lookback only if at least two weeks were read), a rule's chart reads only its
-/// chosen group, and a <c>Query:MaxRange</c> too short to learn from refuses anomaly rules.
+/// chosen group, a capped read keeps the largest groups, and a <c>Query:MaxRange</c> too short to learn from refuses anomaly rules.
 /// </summary>
 public sealed class AnomalyHistoryTests
 {
@@ -225,5 +225,22 @@ public sealed class AnomalyHistoryTests
 
         // About 1000 rows (100 buckets of 10) read: from under a day back, not the two days the store has.
         Assert.InRange(learned.Read.To - learned.Read.From, TimeSpan.FromHours(12), TimeSpan.FromHours(24));
+    }
+
+    [Fact]
+    public async Task A_capped_read_keeps_the_largest_groups_whatever_order_they_come_in()
+    {
+        // Twenty quiet services (an event an hour, but thirty in the first and last) and two busy ones (twenty an hour) over
+        // two days, two series kept (twice Alerts:MaxGroupsPerRule): the busy ones, not the first two the store returns.
+        await using var server = Server(("Alerts:MaxGroupsPerRule", "1"));
+        await Ingest(server, Enumerable.Range(0, 48).SelectMany(h =>
+            Enumerable.Range(0, 20).SelectMany(i => Events($"a{i:00}", h is 0 or 47 ? 30 : 1, End.AddHours(h - 48)))
+                .Concat(Events("z1", 20, End.AddHours(h - 48))).Concat(Events("z2", 20, End.AddHours(h - 48)))));
+
+        using var scope = server.Services.CreateScope();
+        var query = AnomalyQuery.Resolve("select count(*) group by @Service", [], Query.ComputedFields.Empty);
+        var learned = await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().LearnAsync(query, TimeSpan.FromHours(1), End, 1, 1, Ct);
+        Assert.True(learned.Read.Capped);
+        Assert.Equal(["@Service = z1", "@Service = z2"], learned.Read.Series.Select(s => s.Key!.Name).Order());
     }
 }

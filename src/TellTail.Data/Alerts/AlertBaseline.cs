@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace TellTail.Data.Alerts;
 
 /// <summary>
@@ -57,9 +59,14 @@ public sealed class AlertBaseline
 /// A baseline's hour-of-week slots (<see cref="Count"/>: hour 0 is Sunday 00:00–01:00 UTC): each one's expected value
 /// (median) and usual spread (scaled median absolute deviation, at least its floor), null where too little history was
 /// seen, and where they were learned from (<see cref="Sources"/>: <c>w</c> the same hour of the week, <c>d</c> the same hour of
-/// any day, <c>-</c> neither).
+/// other days, <c>a</c> all hours, <c>-</c> none). <see cref="ShiftedAt"/>: where the series' level shifted, when they were
+/// learned only from there (the new level is normal).
 /// </summary>
-public sealed record BaselineSlots(double?[] Expected, double?[] Spread, string Sources)
+public sealed record BaselineSlots(
+    double?[] Expected,
+    double?[] Spread,
+    string Sources,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? ShiftedAt = null)
 {
     public const int Count = 168;
 }
