@@ -150,6 +150,27 @@ the load generator still on `FF00` (sharing CPUs with the server), with no other
 A filter read from the JSON scans ~6.8M of these generator events per second on 4 cores (1.5 s per 10M), ~13.5M on
 16 threads.
 
+### Histogram percentiles, DuckDB (`MetricBenchmarks`)
+
+Recorded 2026-12-07 on the metrics branch (#165), before (`9d56a69`) and after numbering bucket layouts in
+`DuckDbDialect.SumArrays`, back to back, BenchmarkDotNet `--job short`, Release. **Machine:** AMD Ryzen 7 9800X3D (8
+cores, 16 threads), 32 GB RAM, Windows 11, .NET 10. Hot table only: 20 cumulative series exported every 10 s, all with
+the same bounds; "points × buckets" is the data points read and the bucket counts per point.
+
+| Query | Points × buckets | Before | After |
+|---|---|--:|--:|
+| `metric percentile(latency, 99)` | 20k × 160 | 882 ms | **223 ms** |
+| `metric percentile(latency, 99) group by time(1m), host` | 20k × 160 | 1,398 ms | **292 ms** |
+| `metric percentile(latency, 99)` | 100k × 160 | 4,070 ms | **1,270 ms** |
+| `metric percentile(latency, 99) group by time(1m), host` | 100k × 160 | 9,075 ms | **1,671 ms** |
+| `metric percentile(latency, 99)` | 20k × 1024 | not run (a review measured 187 s) | **1,647 ms** |
+| `metric percentile(latency, 99) group by time(1m), host` | 20k × 1024 | not run | **2,795 ms** |
+| `metric count(latency)` (control: no bucket arrays) | 100k × 160 | 168 ms | 160 ms |
+
+Before, every unnested bucket carried its point's whole bounds list as a group key (hashed and compared per bucket);
+after, each group's layouts are numbered (`dense_rank`) and only the number is unnested, the bounds joined back per
+group. What is left is unnesting and summing each bucket (100k × 160 = 16M), about 1 s over the plain read.
+
 ### Against the plan's targets
 
 - Ingest ≥ 30k events/s on 4 cores: **met**, 74,000 events/s on 4 cores of a desktop CPU (affinity-limited, not a
@@ -167,6 +188,8 @@ A filter read from the JSON scans ~6.8M of these generator events per second on 
 ```sh
 # Hot paths (all, or e.g. --filter '*Redaction*'); also the manual "Benchmarks" workflow (bench.yml)
 dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*' --job short
+# Histogram percentiles on the embedded store only
+dotnet run -c Release --project bench/TellTail.Benchmarks -- --filter '*Metric*' --job short
 
 # Server (Release, fresh data dir, gRPC listener off)
 dotnet build src/TellTail.Server -c Release

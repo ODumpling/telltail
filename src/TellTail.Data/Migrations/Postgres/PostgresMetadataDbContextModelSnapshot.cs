@@ -1208,6 +1208,9 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<int?>("EventsDays")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("MetricsDays")
+                        .HasColumnType("integer");
+
                     b.Property<int?>("SpansDays")
                         .HasColumnType("integer");
 

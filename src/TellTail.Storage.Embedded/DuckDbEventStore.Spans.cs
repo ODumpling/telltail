@@ -85,7 +85,8 @@ public sealed partial class DuckDbEventStore : ISpanStore, ITraceQuery
     /// <summary>Approximate number of spans in the hot table (not yet sealed).</summary>
     public long SpanHotRowCount => Interlocked.Read(ref _hotSpanRows);
 
-    private ref long HotRows(Signal signal) => ref signal == SpanSignal ? ref _hotSpanRows : ref _hotRows;
+    private ref long HotRows(Signal signal) =>
+        ref signal == SpanSignal ? ref _hotSpanRows : ref signal == MetricSignal ? ref _hotMetricRows : ref _hotRows;
 
     public async Task AppendAsync(IReadOnlyList<Span> spans, CancellationToken cancellationToken = default)
     {

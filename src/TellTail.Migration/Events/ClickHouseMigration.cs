@@ -61,7 +61,7 @@ public sealed class VerificationFailedException(IReadOnlyList<DayCount> days)
 }
 
 /// <summary>
-/// Moves the embedded store's events and spans into ClickHouse:
+/// Moves the embedded store's events, spans and metric data points into ClickHouse:
 /// <list type="number">
 /// <item><see cref="OpenAsync"/>: creates the ClickHouse schema and, on first run, records the segment files that
 /// exist (the snapshot) in <see cref="EventMigrationState"/>. From then on a running embedded server dual-writes:
@@ -106,6 +106,21 @@ public sealed class ClickHouseMigration : IDisposable
             "trace_id String, span_id String, parent_span_id Nullable(String), name String, kind String, start DateTime64(6, 'UTC'), " +
             "duration_ns Int64, status String, status_message Nullable(String), attributes String, events String, links String, " +
             "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
+            new Dictionary<string, string>()),
+        new(
+            "metric_points",
+            DuckDbEventStore.MetricSegmentsFolder,
+            "timestamp",
+            // Like spans: a point sent twice is stored twice, ingested at different times.
+            "(series_id, timestamp, ingested_at)",
+            "concat(toString(series_id), '/', toString(timestamp), '/', toString(ingested_at))",
+            "timestamp, start_time, name, description, unit, type, temporality, monotonic, series_id, value, hist_count, hist_sum, hist_min, hist_max, " +
+            "bounds, bucket_counts, service, environment, attributes, resource, scope_name, scope_version, ingested_at, api_key_id",
+            "timestamp DateTime64(6, 'UTC'), start_time DateTime64(6, 'UTC'), name String, description Nullable(String), unit Nullable(String), " +
+            "type String, temporality String, monotonic Bool, series_id UInt64, value Nullable(Float64), hist_count Nullable(Int64), " +
+            "hist_sum Nullable(Float64), hist_min Nullable(Float64), hist_max Nullable(Float64), bounds Array(Float64), bucket_counts Array(Int64), " +
+            "service Nullable(String), environment Nullable(String), attributes String, resource Map(String, String), scope_name Nullable(String), " +
+            "scope_version Nullable(String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
             new Dictionary<string, string>()),
     ];
 
@@ -277,10 +292,12 @@ public sealed class ClickHouseMigration : IDisposable
     {
         await store.SealAsync(cancellationToken);
         await store.SealSpansAsync(cancellationToken);
+        await store.SealMetricsAsync(cancellationToken);
         var catalog = new Dictionary<string, IReadOnlyList<SegmentInfo>>
         {
             ["events"] = await store.ListSegmentsAsync(cancellationToken),
             ["spans"] = await store.ListSpanSegmentsAsync(cancellationToken),
+            ["metric_points"] = await store.ListMetricSegmentsAsync(cancellationToken),
         };
 
         var pending = catalog.Values.SelectMany(c => c).OrderBy(s => s.MinTimestamp).Select(s => s.Path).Where(p => !_state.Copied.ContainsKey(p));

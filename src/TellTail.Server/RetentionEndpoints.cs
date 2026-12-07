@@ -34,6 +34,7 @@ public static class RetentionEndpoints
         var errors = new Dictionary<string, string[]>();
         Validate(request.EventsDays, "eventsDays", errors);
         Validate(request.SpansDays, "spansDays", errors);
+        Validate(request.MetricsDays, "metricsDays", errors);
         Validate(request.AuditDays, "auditDays", errors);
         ValidateRules(request.EventRules, embedded is not null, errors);
         if (errors.Count > 0)
@@ -43,8 +44,10 @@ public static class RetentionEndpoints
 
         var rules = request.EventRules?.Select(r => new EventRetentionRule(r.Filter.Trim(), r.Days)).ToList();
         var before = await settings.GetAsync(cancellationToken);
-        var saved = await settings.SaveAsync(request.EventsDays, request.SpansDays, request.AuditDays, rules, cancellationToken);
-        var changes = Changes(("Events", before.EventsDays, saved.EventsDays), ("Spans", before.SpansDays, saved.SpansDays), ("Audit log", before.AuditDays, saved.AuditDays));
+        var saved = await settings.SaveAsync(request.EventsDays, request.SpansDays, request.MetricsDays, request.AuditDays, rules, cancellationToken);
+        var changes = Changes(
+            ("Events", before.EventsDays, saved.EventsDays), ("Spans", before.SpansDays, saved.SpansDays),
+            ("Metrics", before.MetricsDays, saved.MetricsDays), ("Audit log", before.AuditDays, saved.AuditDays));
         if (!before.EventRules.SequenceEqual(saved.EventRules))
         {
             var ruleChange = $"Event rules: {Rules(before.EventRules)} → {Rules(saved.EventRules)}";
@@ -143,6 +146,7 @@ public static class RetentionEndpoints
     private static RetentionDto ToDto(RetentionSettings settings, RetentionRun? lastRun, bool rulesSupported) =>
         new(settings.EventsDays, settings.SpansDays, settings.AuditDays, lastRun)
         {
+            MetricsDays = settings.MetricsDays,
             EventRules = [.. settings.EventRules.Select(r => new EventRuleDto(r.Filter, r.Days))],
             EventRulesSupported = rulesSupported,
         };
@@ -151,7 +155,8 @@ public static class RetentionEndpoints
     /// Days to keep each signal and the audit log; <c>null</c> (or omitted) keeps it forever. <paramref name="EventRules"/>
     /// replace the saved ones (first match wins); omitted keeps them.
     /// </summary>
-    public sealed record RetentionRequest(int? EventsDays, int? SpansDays, int? AuditDays, IReadOnlyList<EventRuleDto>? EventRules = null);
+    public sealed record RetentionRequest(
+        int? EventsDays, int? SpansDays, int? AuditDays, IReadOnlyList<EventRuleDto>? EventRules = null, int? MetricsDays = null);
 
     /// <summary>Events matching <paramref name="Filter"/> (TQL) are kept <paramref name="Days"/> days.</summary>
     public sealed record EventRuleDto(string Filter, int Days);
@@ -159,6 +164,8 @@ public static class RetentionEndpoints
     /// <param name="EventRulesSupported"><c>false</c> on ClickHouse, where only the per-signal limits apply.</param>
     public sealed record RetentionDto(int? EventsDays, int? SpansDays, int? AuditDays, RetentionRun? LastRun)
     {
+        public int? MetricsDays { get; init; }
+
         public IReadOnlyList<EventRuleDto> EventRules { get; init; } = [];
 
         public bool EventRulesSupported { get; init; }

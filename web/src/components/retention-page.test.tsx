@@ -57,11 +57,12 @@ describe('Settings > Retention', () => {
     await user.clear(events)
     await user.type(events, '7')
     await user.type(spans, '14')
+    await user.type(screen.getByLabelText('Metrics'), '2')
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     expect(await screen.findByRole('status')).toHaveTextContent('Saved.')
     const [put] = calls(fetchMock, 'PUT', '/api/retention')
-    expect(JSON.parse(String(put[1]?.body))).toEqual({ eventsDays: 7, spansDays: 14, auditDays: 365 })
+    expect(JSON.parse(String(put[1]?.body))).toEqual({ eventsDays: 7, spansDays: 14, metricsDays: 2, auditDays: 365 })
     expect(put[1]?.headers).toMatchObject({ 'X-TellTail-Csrf': '1' })
 
     await user.clear(screen.getByLabelText('Events'))
@@ -70,6 +71,7 @@ describe('Settings > Retention', () => {
     expect(JSON.parse(String(calls(fetchMock, 'PUT', '/api/retention')[1][1]?.body))).toEqual({
       eventsDays: null,
       spansDays: 14,
+      metricsDays: 2,
       auditDays: 365,
     })
   })
@@ -166,6 +168,7 @@ describe('Settings > Retention', () => {
     expect(JSON.parse(String(calls(fetchMock, 'PUT', '/api/retention')[0][1]?.body))).toEqual({
       eventsDays: 30,
       spansDays: null,
+      metricsDays: null,
       auditDays: 365,
       eventRules: [
         { filter: "@Level = 'Debug'", days: 3 },

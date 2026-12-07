@@ -1,0 +1,179 @@
+using System.Globalization;
+using System.Text.Json;
+using ClickHouse.Driver;
+using ClickHouse.Driver.ADO.Parameters;
+using ClickHouse.Driver.Utility;
+using TellTail.Core.Events;
+using TellTail.Core.Metrics;
+using TellTail.Query;
+using TellTail.Query.Sql;
+
+namespace TellTail.Storage.ClickHouse;
+
+// Metrics: the `metric_points` table (daily partitions, sorted by name, series, time; see ClickHouseSchema).
+public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
+{
+    private const string MetricColumns =
+        "timestamp, start_time, name, description, unit, type, temporality, monotonic, series_id, value, " +
+        "hist_count, hist_sum, hist_min, hist_max, bounds, bucket_counts, service, environment, attributes, resource, " +
+        "scope_name, scope_version, ingested_at, api_key_id";
+
+    private static readonly string[] MetricColumnNames = MetricColumns.Split(", ");
+
+    public async Task AppendAsync(IReadOnlyList<MetricPoint> points, CancellationToken cancellationToken = default)
+    {
+        if (points.Count == 0)
+        {
+            return;
+        }
+
+        var rows = points.Select(p => new object?[]
+        {
+            Microseconds(p.Timestamp),
+            Microseconds(p.StartTime),
+            p.Name,
+            p.Description,
+            p.Unit,
+            p.Type.ToString(),
+            p.Temporality,
+            p.Monotonic,
+            p.SeriesId,
+            p.Value,
+            p.Count,
+            p.Sum,
+            p.Min,
+            p.Max,
+            p.Bounds.ToArray(),
+            p.BucketCounts.ToArray(),
+            p.Service,
+            p.Environment,
+            AttributesJson(p.Attributes),
+            new Dictionary<string, string>(p.Resource),
+            p.ScopeName,
+            p.ScopeVersion,
+            Microseconds(p.IngestedAt),
+            p.ApiKeyId,
+        });
+
+        await _client.InsertBinaryAsync("metric_points", MetricColumnNames, rows!, InsertOptionsFor(points.Count), cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<MetricInfo>> ListMetricsAsync(MetricListQuery query, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        var conditions = TimeConditions(query.From, query.To, parameters, "timestamp");
+        if (query.Name is not null)
+        {
+            conditions.Add("name = {name:String}");
+            parameters.AddParameter("name", query.Name);
+        }
+
+        parameters.AddParameter("limit", query.Limit);
+        // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
+        var sql =
+            "SELECT name, type, max(unit) AS m_unit, max(description) AS m_description, argMax(temporality, timestamp) AS m_temporality, "
+            + "argMax(monotonic, timestamp) AS m_monotonic, count() AS m_points, max(timestamp) AS m_last FROM metric_points"
+            + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
+            + " GROUP BY name, type ORDER BY name, type LIMIT {limit:UInt32}";
+
+        return await ReadAsync(sql, parameters, async reader =>
+        {
+            var metrics = new List<MetricInfo>();
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                metrics.Add(new MetricInfo(
+                    reader.GetString(0),
+                    Enum.Parse<MetricType>(reader.GetString(1)),
+                    NullableString(reader, 2),
+                    NullableString(reader, 3),
+                    reader.GetString(4),
+                    Convert.ToBoolean(reader.GetValue(5), CultureInfo.InvariantCulture),
+                    Convert.ToInt64(reader.GetValue(6), CultureInfo.InvariantCulture),
+                    Utc(reader.GetValue(7))));
+            }
+
+            return metrics;
+        }, cancellationToken);
+    }
+
+    public async Task<MetricAttributes> ListMetricAttributesAsync(
+        string name, DateTimeOffset? from, DateTimeOffset? to, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        var conditions = TimeConditions(from, to, parameters, "timestamp");
+        conditions.Add("name = {name:String}");
+        parameters.AddParameter("name", name);
+        parameters.AddParameter("limit", MetricAttributes.SampleSize);
+        var sql = $"SELECT attributes, mapKeys(resource) FROM metric_points WHERE {string.Join(" AND ", conditions)} ORDER BY timestamp DESC LIMIT {{limit:UInt32}}";
+
+        return await ReadAsync(sql, parameters, async reader =>
+        {
+            var attributes = new List<IEnumerable<string>>();
+            var resource = new List<IEnumerable<string>>();
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                attributes.Add(JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(reader.GetString(0))!.Keys);
+                resource.Add(((System.Collections.IEnumerable)reader.GetValue(1)).Cast<object>().Select(k => k.ToString()!).ToList());
+            }
+
+            return MetricAttributes.From(attributes, resource);
+        }, cancellationToken);
+    }
+
+    public async Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)
+    {
+        var parameters = new ClickHouseParameterCollection();
+        var conditions = TimeConditions(null, aggregation.To, parameters, "timestamp");
+        // A query of increases also reads from ReadFrom (cumulative series' baselines); both bounds prune partitions.
+        MetricRangeStart? start = null;
+        if (aggregation.From is { } from)
+        {
+            parameters.AddParameter("from", Microseconds(from));
+            string? baseline = null;
+            if (aggregation.ReadFrom is { } readFrom && readFrom != from)
+            {
+                baseline = $"timestamp >= {ClickHouseDialect.Bound("{baseline:DateTime64(9, 'UTC')}", readFrom)}";
+                parameters.AddParameter("baseline", Microseconds(readFrom));
+            }
+
+            start = new MetricRangeStart($"timestamp >= {ClickHouseDialect.Bound("{from:DateTime64(9, 'UTC')}", from)}", baseline, aggregation.ReadFrom ?? from);
+        }
+
+        var statement = SqlTranslator.TranslateMetric(
+            aggregation.Query, aggregation.Type, ClickHouseDialect.Instance, "metric_points", conditions, "{limit:UInt32}", now: aggregation.Now, start: start);
+        AddParameters(parameters, statement.Parameters);
+        parameters.AddParameter("limit", aggregation.RowsToRead);
+
+        var groups = aggregation.Query.GroupBy;
+        var raw = await ReadAsync(statement.Sql, parameters, async reader =>
+        {
+            var rows = new List<MetricRawRow>();
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var keys = new object?[groups.Count];
+                for (var i = 0; i < keys.Length; i++)
+                {
+                    keys[i] = reader.IsDBNull(i) ? null : groups[i].Type switch
+                    {
+                        ColumnType.Time => Utc(reader.GetValue(i)),
+                        ColumnType.String => reader.GetString(i),
+                        ColumnType.Number => Finite(Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture)),
+                        _ => AggregateResult.JsonValue(reader.GetString(i)),
+                    };
+                }
+
+                object? Raw(int offset) => keys.Length + offset < reader.FieldCount && !reader.IsDBNull(keys.Length + offset)
+                    ? reader.GetValue(keys.Length + offset)
+                    : null;
+                rows.Add(new MetricRawRow(keys, Raw(0), Raw(1), Raw(2), Raw(3)));
+            }
+
+            return rows;
+        }, cancellationToken);
+
+        return MetricResults.Build(aggregation, statement.Shape, raw);
+    }
+
+    /// <summary>Rows and bytes on disk of the metric points table (active parts).</summary>
+    public Task<(long Rows, long Bytes)> GetMetricUsageAsync(CancellationToken cancellationToken = default) => GetUsageAsync("metric_points", cancellationToken);
+}

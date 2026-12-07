@@ -11,8 +11,8 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Sqlite
 {
     [DbContext(typeof(SqliteMetadataDbContext))]
-    [Migration("20261207105604_PublicApiKeys")]
-    partial class PublicApiKeys
+    [Migration("20261207095000_MetricsRetention")]
+    partial class MetricsRetention
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -487,18 +487,9 @@ namespace TellTail.Data.Migrations.Sqlite
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
 
-                    b.Property<string>("AllowedOrigins")
-                        .IsRequired()
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("TEXT")
-                        .HasDefaultValue("[]");
-
                     b.Property<string>("AppliedProperties")
                         .IsRequired()
                         .HasColumnType("TEXT");
-
-                    b.Property<int?>("ClientRequestsPerMinute")
-                        .HasColumnType("INTEGER");
 
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("TEXT");
@@ -508,9 +499,6 @@ namespace TellTail.Data.Migrations.Sqlite
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT")
                         .HasDefaultValue("[]");
-
-                    b.Property<bool>("IsPublic")
-                        .HasColumnType("INTEGER");
 
                     b.Property<string>("MinimumLevel")
                         .HasMaxLength(16)
@@ -530,9 +518,6 @@ namespace TellTail.Data.Migrations.Sqlite
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT")
                         .HasDefaultValue("[]");
-
-                    b.Property<int?>("RequestsPerMinute")
-                        .HasColumnType("INTEGER");
 
                     b.Property<DateTimeOffset?>("RevokedAt")
                         .HasColumnType("TEXT");
@@ -1174,6 +1159,9 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasDefaultValue("[]");
 
                     b.Property<int?>("EventsDays")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("MetricsDays")
                         .HasColumnType("INTEGER");
 
                     b.Property<int?>("SpansDays")

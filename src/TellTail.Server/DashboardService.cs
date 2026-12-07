@@ -189,7 +189,14 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                TqlParser.ParseAggregate(query, computed);
+                if (TqlParser.IsMetric(query))
+                {
+                    TqlParser.ParseMetric(query);
+                }
+                else
+                {
+                    TqlParser.ParseAggregate(query, computed);
+                }
             }
             catch (TqlException ex)
             {

@@ -16,7 +16,7 @@ using TellTail.Query.Sql;
 namespace TellTail.Storage.ClickHouse;
 
 /// <summary>
-/// Event and span store on ClickHouse: <c>events</c> and <c>spans</c> tables (MergeTree, daily partitions; see
+/// Event, span and metric store on ClickHouse: <c>events</c>, <c>spans</c> and <c>metric_points</c> tables (MergeTree, daily partitions; see
 /// <see cref="ClickHouseSchema"/>). Each batch is one bulk RowBinary insert per table; searches are newest-first keyset
 /// queries; retention sets each table's TTL and drops whole expired days.
 /// A search, aggregate or trace query that is cancelled, or fails on the client (e.g. the connection string's own
@@ -191,8 +191,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     /// <summary>
     /// Drops every daily partition that ends at or before its cutoff (whole days only, so no newer row goes), so a
-    /// shorter limit takes effect at once, then maps the policy to each table's TTL (<c>events</c> by timestamp,
-    /// <c>spans</c> by start; none when kept forever), so ClickHouse also removes expired rows on merges.
+    /// shorter limit takes effect at once, then maps the policy to each table's TTL (<c>events</c> and
+    /// <c>metric_points</c> by timestamp, <c>spans</c> by start; none when kept forever), so ClickHouse also removes expired rows on merges.
     /// </summary>
     /// <remarks>
     /// Each pass ends by making sure TTL merges run on a table the policy gives a TTL (after its own TTL change, so they
@@ -203,22 +203,26 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
         // Each table on its own: one whose drop or TTL change keeps failing doesn't hold off the other's restart.
-        (int Partitions, long Rows, long Bytes) events = default, spans = default;
+        (int Partitions, long Rows, long Bytes) events = default, spans = default, metrics = default;
         ExceptionDispatchInfo? failure = null;
-        foreach (var (table, column, age) in new[] { ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans) })
+        foreach (var (table, column, age) in new[] { ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans), ("metric_points", "timestamp", policy.Metrics) })
         {
             try
             {
                 try
                 {
                     var dropped = await DropExpiredPartitionsAsync(table, now - age, cancellationToken);
-                    if (table == "events")
+                    switch (table)
                     {
-                        events = dropped;
-                    }
-                    else
-                    {
-                        spans = dropped;
+                        case "events":
+                            events = dropped;
+                            break;
+                        case "spans":
+                            spans = dropped;
+                            break;
+                        default:
+                            metrics = dropped;
+                            break;
                     }
                 }
                 catch (Exception e) when (!cancellationToken.IsCancellationRequested)
@@ -242,9 +246,12 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
         failure?.Throw();
         return new RetentionResult(
-            now - policy.Events, events.Partitions + spans.Partitions, events.Rows + spans.Rows, events.Bytes + spans.Bytes, now - policy.Spans)
+            now - policy.Events, events.Partitions + spans.Partitions + metrics.Partitions, events.Rows + spans.Rows + metrics.Rows,
+            events.Bytes + spans.Bytes + metrics.Bytes, now - policy.Spans)
         {
             SpansDeleted = spans.Rows,
+            MetricPointsDeleted = metrics.Rows,
+            MetricsCutoff = now - policy.Metrics,
         };
     }
 

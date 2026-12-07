@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Storage;
 using TellTail.Server;
 using TellTail.Storage.Embedded;
@@ -332,6 +333,38 @@ public sealed class RetentionApiTests : IDisposable
         var page = await client.GetFromJsonAsync<EventPageDto>("/api/events", Ct);
         Assert.All(page!.Events, e => Assert.Equal("recent", e.Message));
         Assert.Equal(recent.Rows, page.Events.Count);
+    }
+
+    [Fact]
+    public async Task Metric_points_have_their_own_age_saved_audited_and_applied_by_a_run()
+    {
+        await using var server = TellTailFactory.WithDataPath(_dataPath);
+        var client = server.CreateAuthenticatedClient();
+        var store = server.Services.GetRequiredService<DuckDbEventStore>();
+        var now = DateTimeOffset.UtcNow;
+        MetricPoint Point(string name, DateTimeOffset at) =>
+            new() { Name = name, Type = TellTail.Query.MetricType.Gauge, Timestamp = at, Value = 1, IngestedAt = now };
+
+        await store.AppendAsync([Point("old", now.AddDays(-10)), Point("old", now.AddDays(-9))], Ct);
+        var old = (await store.SealMetricsAsync(Ct))!;
+        await store.AppendAsync([Point("recent", now.AddDays(-1))], Ct);
+        var recent = (await store.SealMetricsAsync(Ct))!;
+
+        var invalid = await client.PutAsJsonAsync("/api/retention", new { metricsDays = 0 }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        Assert.Contains("metricsDays", await invalid.Content.ReadAsStringAsync(Ct));
+        var saved = await client.PutAsJsonAsync("/api/retention", new { spansDays = 30, metricsDays = 7 }, Ct);
+        Assert.Equal(7, (await saved.Content.ReadFromJsonAsync<RetentionDto>(Ct))!.MetricsDays);
+        Assert.Contains("Metrics: forever → 7 days", await client.GetStringAsync("/api/audit?action=retention.update", Ct));
+
+        var run = (await (await client.PostAsync("/api/retention/run", null, Ct)).Content.ReadFromJsonAsync<RetentionRun>(Ct))!;
+
+        Assert.Null(run.Error);
+        Assert.Equal((1, 2L, 2L), (run.SegmentsDeleted, run.RowsDeleted, run.MetricPointsDeleted));
+        Assert.False(File.Exists(Path.Combine(_dataPath, old.Path)));
+        Assert.True(File.Exists(Path.Combine(_dataPath, recent.Path)));
+        Assert.Equal(["recent"], (await store.ListMetricsAsync(new MetricListQuery(), Ct)).Select(m => m.Name));
+        Assert.Equal(7, (await client.GetFromJsonAsync<RetentionDto>("/api/retention", Ct))!.MetricsDays);
     }
 
     [Fact]

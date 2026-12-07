@@ -12,7 +12,7 @@ using TellTail.Data;
 namespace TellTail.Data.Migrations.Postgres
 {
     [DbContext(typeof(PostgresMetadataDbContext))]
-    [Migration("20261207105607_PublicApiKeys")]
+    [Migration("20261207115351_PublicApiKeys")]
     partial class PublicApiKeys
     {
         /// <inheritdoc />
@@ -1209,6 +1209,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasDefaultValue("[]");
 
                     b.Property<int?>("EventsDays")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MetricsDays")
                         .HasColumnType("integer");
 
                     b.Property<int?>("SpansDays")
