@@ -43,6 +43,7 @@ import {
   type Signal,
 } from '@/lib/api'
 import { hasRole } from '@/lib/auth'
+import { formatSpan } from '@/lib/format'
 import { describeSignals } from '@/lib/signals'
 
 const durationPattern = /^\d{1,6}\s*[smhd]$/i
@@ -77,13 +78,18 @@ const baselineLabels: Record<Exclude<AnomalyBaselineStatus, 'ready'>, string> = 
 function baselineText(rule: AlertRule): string | undefined {
   const baseline = rule.anomaly?.baseline
   if (!baseline) return undefined
+  // Where a series' oldest history was left out: how much it was learned from.
+  const span = formatSpan(baseline.learnedFrom, baseline.refreshedAt)
+  const shortened = baseline.shortened && span ? ` (history longer than one refresh reads: learned from the last ${span})` : ''
   switch (baseline.status) {
     case 'ready':
-      return `Learned ${formatTime(baseline.refreshedAt)}: ${
+      return `Learned ${formatTime(baseline.refreshedAt)}${shortened}: ${
         baseline.series === 1 ? 'ready' : `${baseline.ready} of ${baseline.series} groups ready`
       }`
     case 'learning':
-      return `Learning: too little history to fire yet${baseline.readyAt ? `; ready from ${formatTime(baseline.readyAt)} if the series keeps reporting` : ''}`
+      return baseline.shortened && span
+        ? `Learning: only the last ${span} of history fit in what one refresh reads (Alerts:Anomaly:MaxRows), short of what it needs to fire`
+        : `Learning: too little history to fire yet${baseline.readyAt ? `; ready from ${formatTime(baseline.readyAt)} if the series keeps reporting` : ''}`
     case 'pending':
       return 'Not learned yet (or not since the query changed): the server learns it within a minute or so'
     case 'none':
@@ -779,7 +785,7 @@ const toForm = (rule: AlertRule | null): FormState => ({
   condition: rule?.anomaly ? 'anomaly' : 'threshold',
   sensitivity: String(rule?.anomaly?.sensitivity ?? 3),
   direction: rule?.anomaly?.direction ?? 'both',
-  minHistory: rule?.anomaly?.minHistory ?? '7d',
+  minHistory: rule?.anomaly?.minHistory ?? '14d',
   minDeviation: String(rule?.anomaly?.minDeviation ?? 0),
   title: rule?.title ?? '',
   kind: rule?.kind ?? 'query',
@@ -818,7 +824,7 @@ function validateAnomaly(form: FormState): Record<string, string> {
   if (form.sensitivity.trim() === '' || !Number.isFinite(sensitivity) || sensitivity < 0.5 || sensitivity > 50) {
     errors.sensitivity = 'Enter a number from 0.5 to 50.'
   }
-  if (!durationPattern.test(form.minHistory.trim())) errors.minHistory = 'Enter a duration such as 7d.'
+  if (!durationPattern.test(form.minHistory.trim())) errors.minHistory = 'Enter a duration such as 14d.'
   const minDeviation = Number(form.minDeviation)
   if (form.minDeviation.trim() !== '' && (!Number.isFinite(minDeviation) || minDeviation < 0)) errors.minDeviation = 'Enter 0 or more.'
   return errors

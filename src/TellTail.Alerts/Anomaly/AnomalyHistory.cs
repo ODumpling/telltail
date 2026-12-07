@@ -104,15 +104,16 @@ public sealed record AnomalyPoints(
 /// <summary>
 /// Reads a query's history in window-wide buckets (<c>group by time(window), …</c>), bounded: from the end of the last
 /// whole bucket back, a range at a time, each query at most <c>Query:MaxRows</c> rows under <c>Query:Timeout</c> (a range
-/// whose rows are cut short is read again in halves), and no more than <see cref="AnomalyOptions.MaxRows"/> rows in
-/// all (older history is then left out). Buckets start at multiples of the window since the Unix epoch, as
-/// <c>time()</c> does on every store, so ranges cut at those never split one.
+/// whose rows are cut short is read again in halves), and no more than <see cref="AnomalyOptions.MaxRows"/> rows per
+/// series seen so far (up to <c>seriesCap</c> of them; older history is then left out). Buckets start at multiples of
+/// the window since the Unix epoch, as <c>time()</c> does on every store, so ranges cut at those never split one.
 /// </summary>
 public static class AnomalyHistory
 {
     /// <summary>
     /// The history of <paramref name="query"/> from <paramref name="from"/> to <paramref name="to"/> (both rounded down
     /// to a bucket). <paramref name="groupsHint"/>: how many groups it had last time, to size the first range.
+    /// <paramref name="maxRows"/>: most rows per series, for up to <paramref name="seriesCap"/> series.
     /// </summary>
     public static async Task<HistoryRead> ReadAsync(
         IEventQuery events,
@@ -124,6 +125,7 @@ public static class AnomalyHistory
         DateTimeOffset now,
         int queryRows,
         int maxRows,
+        int seriesCap,
         TimeSpan timeout,
         int groupsHint,
         CancellationToken cancellationToken)
@@ -135,7 +137,7 @@ public static class AnomalyHistory
         var read = 0;
         var capped = false;
         var cursor = end;
-        while (cursor > start && read < maxRows)
+        while (cursor > start && read < (long)maxRows * Math.Clamp(series.Count, 1, Math.Max(1, seriesCap)))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var span = TimeSpan.FromTicks(window.Ticks * Math.Min(bucketsPerQuery, (cursor - start).Ticks / window.Ticks));

@@ -309,8 +309,12 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             Assert.Equal("Ops", (await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{dashboardId}", Ct)).GetProperty("title").GetString());
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
             var migratedAlerts = (await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray().ToList();
-            Assert.Equal(2, migratedAlerts.Count);
+            Assert.Equal(3, migratedAlerts.Count);
             var migratedAlert = Assert.Single(migratedAlerts, a => a.GetProperty("title").GetString() == "Errors");
+            var anomalyRule = Assert.Single(migratedAlerts, a => a.GetProperty("title").GetString() == "Unusual errors").GetProperty("anomaly");
+            Assert.Equal(
+                (4.0, "above", "3d", 2.0),
+                (anomalyRule.GetProperty("sensitivity").GetDouble(), anomalyRule.GetProperty("direction").GetString(), anomalyRule.GetProperty("minHistory").GetString(), anomalyRule.GetProperty("minDeviation").GetDouble()));
             var errorGroupRule = Assert.Single(migratedAlerts, a => a.GetProperty("title").GetString() == "New errors");
             Assert.Equal(
                 ("errorGroups", "billing", "prod"),
@@ -327,6 +331,20 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
                 var errorGroupsRule = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AsNoTracking()
                     .SingleAsync(r => r.Title == "New errors", Ct);
                 Assert.NotNull(errorGroupsRule.ErrorGroupsCheckedUntil);
+
+                // The anomaly rule's condition and its learned baseline (whose basis isn't the rule's: the API calls it pending).
+                var anomalyStored = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AsNoTracking()
+                    .SingleAsync(r => r.Title == "Unusual errors", Ct);
+                Assert.Equal(
+                    (AlertConditionKind.Anomaly, AnomalyDirection.Above, TimeSpan.FromDays(3)),
+                    (anomalyStored.Condition, anomalyStored.AnomalyDirection, anomalyStored.AnomalyMinHistory));
+                var baseline = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertBaselines.AsNoTracking()
+                    .SingleAsync(b => b.RuleId == anomalyStored.Id, Ct);
+                Assert.Equal((672, true, "wd"), (baseline.Samples, baseline.Shortened, baseline.Slots.Sources[..2]));
+                AssertSameTime(new DateTimeOffset(2026, 11, 10, 9, 0, 0, TimeSpan.Zero), baseline.LearnedFrom);
+                Assert.Equal(
+                    ((double?)4.5, (double?)1.25, (double?)0, (double?)1, (double?)null),
+                    (baseline.Slots.Expected[0], baseline.Slots.Spread[0], baseline.Slots.Expected[1], baseline.Slots.Spread[1], baseline.Slots.Expected[2]));
             }
 
             Assert.Equal("Errors", (await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct))[0].GetProperty("title").GetString());

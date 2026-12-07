@@ -28,8 +28,24 @@ public sealed class AlertBaseline
     /// <summary>The end of the history it was learned from.</summary>
     public DateTimeOffset ComputedAt { get; set; }
 
-    /// <summary>The start of the series' history (its first value, or the store's first event for an ungrouped count).</summary>
+    /// <summary>
+    /// The start of the series' history, as readiness counts it: its first value, or the store's first event for an
+    /// ungrouped count. Where older history was left out (<see cref="Shortened"/>) and the series reaches back to the
+    /// start of what was read, the lookback's start if at least two weeks were read (every hour of the week learned from
+    /// two), else the start of what was read.
+    /// </summary>
     public DateTimeOffset HistoryFrom { get; set; }
+
+    /// <summary>
+    /// The start of what it was learned from: <see cref="HistoryFrom"/>, or later where the refresh read less history
+    /// (<see cref="Shortened"/>).
+    /// </summary>
+    public DateTimeOffset LearnedFrom { get; set; }
+
+    /// <summary>
+    /// The refresh left out older history (<c>Alerts:Anomaly:MaxRows</c>): learned only from <see cref="LearnedFrom"/>.
+    /// </summary>
+    public bool Shortened { get; set; }
 
     /// <summary>Values (one per window-wide bucket) it was learned from.</summary>
     public int Samples { get; set; }

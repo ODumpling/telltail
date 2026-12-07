@@ -46,15 +46,24 @@ public sealed class AnomalyModelTests
     }
 
     [Fact]
-    public void With_one_week_each_hour_comes_from_the_same_hour_of_other_days()
+    public void With_one_week_each_hour_comes_from_the_same_hour_of_other_weekdays_or_weekend_days()
     {
-        // Six days: too few weeks for any hour of the week, enough days for every hour of the day.
-        var values = Hours(Sunday, 6 * 24, at => at.Hour is >= 9 and < 17 ? 50 : 5);
+        // A week: too few weeks for any hour of the week, enough days for every hour of the day. Weekdays are busy from
+        // 9:00 to 17:00 (50), weekends quiet (5): a weekend hour learns from weekend days, not from the busy weekdays.
+        var values = Hours(Sunday, 7 * 24, at => at.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday) && at.Hour is >= 9 and < 17 ? 50 : 5);
         var slots = AnomalyModel.Learn(values, Hour, counts: true);
 
         Assert.All(slots.Sources, c => Assert.Equal('d', c));
-        var saturdayNoon = AnomalyModel.Band(slots, Sunday.AddDays(6).AddHours(13), Hour, 3)!;
-        Assert.Equal(('d', 50.0), (saturdayNoon.Source, saturdayNoon.Expected));
+        var saturdayNoon = AnomalyModel.Band(slots, Sunday.AddDays(13).AddHours(13), Hour, 3)!;
+        Assert.Equal(('d', 5.0), (saturdayNoon.Source, saturdayNoon.Expected));
+        var mondayNoon = AnomalyModel.Band(slots, Sunday.AddDays(8).AddHours(13), Hour, 3)!;
+        Assert.Equal(('d', 50.0), (mondayNoon.Source, mondayNoon.Expected));
+        Assert.False(AnomalyModel.Deviates(saturdayNoon, 5, AnomalyDirection.Both, 0));
+
+        // Sunday to Friday: one weekend day seen, so nothing is expected on Saturday yet (rather than a weekday's level).
+        var sixDays = AnomalyModel.Learn(Hours(Sunday, 6 * 24, at => at.Hour is >= 9 and < 17 ? 50 : 5), Hour, counts: true);
+        Assert.Null(AnomalyModel.Band(sixDays, Sunday.AddDays(6).AddHours(13), Hour, 3));
+        Assert.Equal('d', AnomalyModel.Band(sixDays, Sunday.AddDays(8).AddHours(13), Hour, 3)!.Source);
 
         // One day: nothing to expect yet.
         var oneDay = AnomalyModel.Learn(Hours(Sunday, 24, _ => 5), Hour, counts: true);
@@ -65,30 +74,34 @@ public sealed class AnomalyModelTests
     [Fact]
     public void Flat_series_have_a_floor_under_their_spread()
     {
-        // Always 4 errors an hour: no deviation at all, but a count's spread is at least √4 = 2, so only more than 4 + 3 × 2 = 10 deviates.
+        // Always 4 errors an hour: no deviation at all, but a count's spread is at least √4 = 2, widened (as any spread) for
+        // an expected value that is a median of two weeks' values (× √1.5): only more than 4 + 3 × 2.45 = 11.3 deviates.
+        var widened = Math.Sqrt(1.5);
         var counts = AnomalyModel.Learn(Hours(Sunday, 14 * 24, _ => 4), Hour, counts: true);
         var band = AnomalyModel.Band(counts, Sunday.AddDays(15), Hour, 3)!;
-        Assert.Equal((4.0, 2.0), (band.Expected, band.Spread));
-        Assert.False(AnomalyModel.Deviates(band, 10, AnomalyDirection.Both, 0));
-        Assert.True(AnomalyModel.Deviates(band, 10.5, AnomalyDirection.Both, 0));
+        Assert.Equal((4.0, 2 * widened), (band.Expected, band.Spread));
+        Assert.False(AnomalyModel.Deviates(band, 11, AnomalyDirection.Both, 0));
+        Assert.True(AnomalyModel.Deviates(band, 12, AnomalyDirection.Both, 0));
 
-        // A count's band starts at 0: 4 − 3 × 2 is "usual range 0 to 10".
-        Assert.Equal((-2.0, 0.0), (band.Lower, AnomalyModel.Band(counts, Sunday.AddDays(15), Hour, 3, counts: true)!.Lower));
+        // A count's band starts at 0.
+        Assert.True(band.Lower < 0);
+        Assert.Equal(0.0, AnomalyModel.Band(counts, Sunday.AddDays(15), Hour, 3, counts: true)!.Lower);
 
         // Zeros: a count's spread is at least 1, so 3 or fewer errors where none are expected don't fire.
         var zeros = AnomalyModel.Band(AnomalyModel.Learn(Hours(Sunday, 14 * 24, _ => 0), Hour, counts: true), Sunday.AddDays(15), Hour, 3)!;
-        Assert.Equal(1.0, zeros.Spread);
+        Assert.Equal(widened, zeros.Spread);
         Assert.False(AnomalyModel.Deviates(zeros, 3, AnomalyDirection.Above, 0));
         Assert.True(AnomalyModel.Deviates(zeros, 4, AnomalyDirection.Above, 0));
 
-        // Not a count: 5% of the value (a latency of 200 ms: a spread of 10 ms).
+        // Not a count: 5% of the value (a latency of 200 ms: a spread of 10 ms, widened).
         var latency = AnomalyModel.Band(AnomalyModel.Learn(Hours(Sunday, 14 * 24, _ => 200), Hour, counts: false), Sunday.AddDays(15), Hour, 3)!;
-        Assert.Equal(10.0, latency.Spread, 9);
-        Assert.Equal((170.0, 230.0), (Math.Round(latency.Lower, 9), Math.Round(latency.Upper, 9)));
+        Assert.Equal(10 * widened, latency.Spread, 9);
+        Assert.False(AnomalyModel.Deviates(latency, 236, AnomalyDirection.Both, 0));
+        Assert.True(AnomalyModel.Deviates(latency, 237, AnomalyDirection.Both, 0));
 
         // Or 5% of the series' typical size, where the hour expects 0 of a series that is usually 100.
         var mostly = AnomalyModel.Learn(Hours(Sunday, 14 * 24, at => at.Hour == 3 ? 0 : 100), Hour, counts: false);
-        Assert.Equal(5.0, AnomalyModel.Band(mostly, Sunday.AddDays(15).AddHours(4), Hour, 3)!.Spread, 9);
+        Assert.Equal(5 * widened, AnomalyModel.Band(mostly, Sunday.AddDays(15).AddHours(4), Hour, 3)!.Spread, 9);
     }
 
     [Fact]
@@ -182,9 +195,9 @@ public sealed class AnomalyModelTests
         var band = AnomalyModel.Band(AnomalyModel.Learn(values, Hour, counts: false), Sunday.AddDays(15).AddHours(10), Hour, 3)!;
         Assert.Equal(('w', 100.0), (band.Source, band.Expected));
 
-        // The neighbours' pairs differ by 20: deviations of 20 / √2, scaled as a median absolute deviation (× 1.4826) and
-        // widened for a median of two (× √(1 + π / 4)): about 28.
-        Assert.InRange(band.Spread, 27, 29);
+        // The neighbours' values are 10 from their median: deviations of 10 × √2 (for a median of two), scaled as a median
+        // absolute deviation (× 1.4826) and widened for a median of two (× √1.5): about 25.7.
+        Assert.InRange(band.Spread, 25, 26.5);
         Assert.False(AnomalyModel.Deviates(band, 150, AnomalyDirection.Both, 0));
         Assert.True(AnomalyModel.Deviates(band, 190, AnomalyDirection.Both, 0));
     }
@@ -237,6 +250,257 @@ public sealed class AnomalyModelTests
         Assert.Equal(basis, AnomalyBaselines.Basis(rule, new ComputedFields([("kb", "Bytes / 1024"), ("other", "Size")])));
         Assert.NotEqual(basis, AnomalyBaselines.Basis(rule, new ComputedFields([("kb", "Bytes / 1000")])));
         Assert.NotEqual(basis, AnomalyBaselines.Basis(rule, ComputedFields.Empty));
+    }
+
+    [Fact]
+    public void A_rule_edited_while_others_are_learned_goes_next()
+    {
+        var now = Sunday.AddDays(30);
+        var rules = new[] { 1, 2, 3 }.Select(id =>
+        {
+            var rule = new AlertRule { Id = id, Title = "t", Query = $"q{id}", Window = Hour, BaselineRefreshedAt = now.AddHours(-2 - id) };
+            rule.BaselineBasis = AnomalyBaselines.Basis(rule, ComputedFields.Empty);
+            return rule;
+        }).ToList();
+
+        // All three due by interval, the longest since learned first.
+        var done = new HashSet<int>();
+        Assert.Equal(3, AnomalyBaselineJob.Next(rules, ComputedFields.Empty, now, Hour, done));
+        done.Add(3);
+
+        // While 3 was learned, 1 was edited: it goes before 2, which is merely due.
+        rules[0].Query = "edited";
+        Assert.Equal(1, AnomalyBaselineJob.Next(rules, ComputedFields.Empty, now, Hour, done));
+        done.Add(1);
+        Assert.Equal(2, AnomalyBaselineJob.Next(rules, ComputedFields.Empty, now, Hour, done));
+        done.Add(2);
+        Assert.Null(AnomalyBaselineJob.Next(rules, ComputedFields.Empty, now, Hour, done));
+    }
+
+    [Theory]
+    [InlineData(0, 7)]
+    [InlineData(0, 10)]
+    [InlineData(0, 13)]
+    [InlineData(0, 14)]
+    [InlineData(0, 28)]
+    [InlineData(10, 7)]
+    [InlineData(10, 14)]
+    [InlineData(-5, 14)]
+    public void Business_hours_rarely_fire_on_weekends_or_weekdays(int utcOffset, int days)
+    {
+        // Requests an hour (random arrivals): weekdays 1000 from 9:00 to 17:00 and 200 at night, weekends 100, in a time
+        // zone `utcOffset` hours from UTC; 1h windows, both directions. With under two weeks each hour of the week learns
+        // from the same hour of other weekdays (or weekend days), widened by how much those days differ: once the weekdays'
+        // level was expected on weekends, and fired on 34–45% of weekend hours.
+        var (all, weekend) = ((0, 0), (0, 0));
+        for (var seed = 0; seed < 7; seed++)
+        {
+            var random = new Random((seed * 131) + days + utcOffset);
+            var start = Sunday.AddDays(seed);
+            var (o, j, wo, wj) = Judge(days, Hour, counts: true, start, (at, judged) => Poisson(random, Business(at, utcOffset)), at => Weekend(at, utcOffset));
+            all = (all.Item1 + o, all.Item2 + j);
+            weekend = (weekend.Item1 + wo, weekend.Item2 + wj);
+        }
+
+        Assert.True(all.Item2 > 1000, $"{all.Item2} judged");
+        Assert.True(all.Item1 < all.Item2 / 100.0, $"{all.Item1} of {all.Item2} hours fired");
+        Assert.True(weekend.Item1 < Math.Max(2, weekend.Item2 / 100.0), $"{weekend.Item1} of {weekend.Item2} weekend hours fired");
+    }
+
+    [Theory]
+    [InlineData(14)]
+    [InlineData(28)]
+    public void Busy_hours_noise_doesnt_hide_anomalies_in_quiet_hours(int days)
+    {
+        // A latency, 1000 ± 100 in weekday business hours and 100 ± 5 otherwise, 1h windows: each hour's spread pools the
+        // nearest hours at a similar level, so busy hours don't fire on their wider noise and quiet ones next to them
+        // still catch 5 of their own spreads (pooled with busy hours, they fired 7% and caught it a quarter of the time).
+        var (fired, judged, caught, edges) = (0, 0, 0, 0);
+        for (var seed = 0; seed < 10; seed++)
+        {
+            var random = new Random((seed * 17) + days);
+            var start = Sunday.AddDays(seed % 7);
+            var values = Enumerable.Range(0, days * 24).Select(h => start.AddHours(h)).Select(at => (at, Latency(random, at))).ToList();
+            var slots = AnomalyModel.Learn(values, Hour, counts: false);
+            for (var at = start.AddDays(days); at < start.AddDays(days + 7); at = at.AddHours(1))
+            {
+                var band = AnomalyModel.Band(slots, at + Hour, Hour, 3)!;
+                judged++;
+                fired += AnomalyModel.Deviates(band, Latency(random, at), AnomalyDirection.Both, 0) ? 1 : 0;
+                if (at.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday) && at.Hour is 8 or 17)
+                {
+                    edges++;
+                    caught += AnomalyModel.Deviates(band, Latency(random, at) + 25, AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+            }
+        }
+
+        Assert.True(fired < judged / 100.0, $"{fired} of {judged} hours fired");
+        Assert.True(caught >= edges * 0.7, $"{caught} of {edges} quiet hours next to busy ones caught +5σ");
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(14)]
+    [InlineData(28)]
+    public void More_history_catches_as_much(int days)
+    {
+        // N(200, 20) in 1h windows, 5 spreads (+100) above it the week after: caught at least as often with more history
+        // (a slot's own spread of two values once widened it: 84% at 7 days, 63% at 14).
+        var (caught, judged) = (0, 0);
+        for (var seed = 0; seed < 10; seed++)
+        {
+            var random = new Random((seed * 101) + days);
+            var (o, j, _, _) = Judge(days, Hour, counts: false, Sunday.AddDays(seed % 7), (_, after) => Normal(random, 200, 20) + (after ? 100 : 0), _ => false);
+            (caught, judged) = (caught + o, judged + j);
+        }
+
+        Assert.True(caught >= judged * 0.75, $"{caught} of {judged} caught");
+    }
+
+    [Theory]
+    [InlineData(14)]
+    [InlineData(28)]
+    public void A_past_incident_barely_dulls_its_hours(int days)
+    {
+        // N(200, 20) in 1h windows, with one 6-hour incident at 10× (Tuesday 10:00–16:00 of the last week learned): those
+        // hours still catch 5 spreads the week after nearly as well as without it (one of two values once set an hour's
+        // expected value and spread halfway to the incident: caught 0–6% of the time).
+        double Caught(bool incident)
+        {
+            var (caught, judged) = (0, 0);
+            for (var seed = 0; seed < 20; seed++)
+            {
+                var random = new Random((seed * 7) + days);
+                var from = Sunday.AddDays(days - 5).AddHours(10);
+                var values = Enumerable.Range(0, days * 24).Select(h => Sunday.AddHours(h))
+                    .Select(at => (at, incident && at >= from && at < from.AddHours(6) ? 2000 : Normal(random, 200, 20))).ToList();
+                var slots = AnomalyModel.Learn(values, Hour, counts: false);
+                for (var at = Sunday.AddDays(days + 2).AddHours(10); at < Sunday.AddDays(days + 2).AddHours(16); at = at.AddHours(1))
+                {
+                    judged++;
+                    caught += AnomalyModel.Deviates(AnomalyModel.Band(slots, at + Hour, Hour, 3)!, Normal(random, 300, 20), AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+            }
+
+            return (double)caught / judged;
+        }
+
+        var (with, without) = (Caught(true), Caught(false));
+        Assert.True(with >= 0.6 && with >= without - 0.2, $"caught {with:P0} after the incident, {without:P0} without one");
+    }
+
+    [Theory]
+    [InlineData(14)]
+    [InlineData(28)]
+    public void A_weekly_peak_is_normal_on_its_day_and_an_anomaly_on_another(int days)
+    {
+        // N(200, 20), but 1000 on Mondays 9:00–12:00.
+        static bool Monday(DateTimeOffset at) => at.DayOfWeek == DayOfWeek.Monday && at.Hour is >= 9 and < 12;
+        var (peakFired, peaks, otherFired, others) = (0, 0, 0, 0);
+        for (var seed = 0; seed < 10; seed++)
+        {
+            var random = new Random((seed * 3) + days);
+            var start = Sunday.AddDays(seed % 7);
+            var values = Enumerable.Range(0, days * 24).Select(h => start.AddHours(h)).Select(at => (at, Normal(random, Monday(at) ? 1000 : 200, 20))).ToList();
+            var slots = AnomalyModel.Learn(values, Hour, counts: false);
+            for (var at = start.AddDays(days); at < start.AddDays(days + 7); at = at.AddHours(1))
+            {
+                var band = AnomalyModel.Band(slots, at + Hour, Hour, 3)!;
+                if (Monday(at))
+                {
+                    peaks++;
+                    peakFired += AnomalyModel.Deviates(band, Normal(random, 1000, 20), AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+                else if (at.DayOfWeek == DayOfWeek.Tuesday && at.Hour is >= 9 and < 12)
+                {
+                    others++;
+                    otherFired += AnomalyModel.Deviates(band, Normal(random, 1000, 20), AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+            }
+        }
+
+        Assert.Equal((0, others), (peakFired, otherFired));
+        Assert.Equal(30, peaks);
+    }
+
+    [Theory]
+    [InlineData(1, 14)]
+    [InlineData(10, 14)]
+    [InlineData(60, 7)]
+    [InlineData(60, 14)]
+    [InlineData(60, 28)]
+    public void Random_counts_rarely_deviate(int windowMinutes, int days)
+    {
+        // Events arriving at random, 5 a minute and (sparse) 3 an hour: a median of few counts is often below their rate,
+        // so a count's floor is also √ of the level of the hours it pools with.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        foreach (var rate in new[] { 5.0, 0.05 })
+        {
+            var (fired, judged) = (0, 0);
+            for (var seed = 0; seed < (windowMinutes == 1 ? 2 : 10); seed++)
+            {
+                var random = new Random((seed * 31) + days + windowMinutes);
+                var (o, j, _, _) = Judge(days, window, counts: true, Sunday.AddDays(seed % 7), (_, _) => Poisson(random, rate * windowMinutes), _ => false);
+                (fired, judged) = (fired + o, judged + j);
+            }
+
+            Assert.True(fired < judged / 100.0, $"{fired} of {judged} windows fired at {rate} a minute");
+        }
+    }
+
+    // Learns `days` of `value` in `window`-wide buckets from `start`, then judges the week after (N = 3, both directions):
+    // how many deviated of how many judged, and of those where `counted`.
+    private static (int Deviated, int Judged, int CountedDeviated, int Counted) Judge(
+        int days, TimeSpan window, bool counts, DateTimeOffset start, Func<DateTimeOffset, bool, double> value, Func<DateTimeOffset, bool> counted)
+    {
+        var buckets = (int)(TimeSpan.FromDays(days) / window);
+        var values = Enumerable.Range(0, buckets).Select(i => start + (window * i)).Select(at => (at, value(at, false))).ToList();
+        var slots = AnomalyModel.Learn(values, window, counts);
+        var (deviated, judged, countedDeviated, total) = (0, 0, 0, 0);
+        for (var i = buckets; i < buckets + (int)(TimeSpan.FromDays(7) / window); i++)
+        {
+            var at = start + (window * i);
+            if (AnomalyModel.Band(slots, at + window, window, 3, counts) is not { } band)
+            {
+                continue;
+            }
+
+            var fires = AnomalyModel.Deviates(band, value(at, true), AnomalyDirection.Both, 0);
+            (deviated, judged) = (deviated + (fires ? 1 : 0), judged + 1);
+            if (counted(at))
+            {
+                (countedDeviated, total) = (countedDeviated + (fires ? 1 : 0), total + 1);
+            }
+        }
+
+        return (deviated, judged, countedDeviated, total);
+    }
+
+    private static bool Weekend(DateTimeOffset at, int utcOffset) => at.AddHours(utcOffset).DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
+
+    private static double Business(DateTimeOffset at, int utcOffset) =>
+        Weekend(at, utcOffset) ? 100 : at.AddHours(utcOffset).Hour is >= 9 and < 17 ? 1000 : 200;
+
+    private static double Latency(Random random, DateTimeOffset at) =>
+        at.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday) && at.Hour is >= 9 and < 17 ? Normal(random, 1000, 100) : Normal(random, 100, 5);
+
+    // Random arrivals at `rate`: Poisson (normal, rounded, past 50).
+    private static double Poisson(Random random, double rate)
+    {
+        if (rate > 50)
+        {
+            return Math.Max(0, Math.Round(Normal(random, rate, Math.Sqrt(rate))));
+        }
+
+        var (limit, k, p) = (Math.Exp(-rate), 0, 1.0);
+        do
+        {
+            k++;
+            p *= random.NextDouble();
+        }
+        while (p > limit);
+        return k - 1;
     }
 
     private static List<(DateTimeOffset, double)> Hours(DateTimeOffset from, int hours, Func<DateTimeOffset, double> value) =>

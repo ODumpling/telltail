@@ -163,6 +163,7 @@ internal static class MetadataSamples
             Shortened = ["@Service"],
             Status = AlertStatus.Firing,
             LastValue = 5,
+            BandlessSince = new DateTimeOffset(2026, 12, 1, 11, 30, 0, TimeSpan.Zero),
             LastSeenAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.FromHours(2)),
             FiringSince = new DateTimeOffset(2026, 12, 1, 11, 59, 0, TimeSpan.FromHours(2)),
             FiringNotified = true,
@@ -183,6 +184,8 @@ internal static class MetadataSamples
             Basis = new string('b', AlertBaseline.BasisLength),
             ComputedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero),
             HistoryFrom = new DateTimeOffset(2026, 11, 3, 9, 0, 0, TimeSpan.Zero),
+            LearnedFrom = new DateTimeOffset(2026, 11, 10, 9, 0, 0, TimeSpan.Zero),
+            Shortened = true,
             Samples = 672,
             Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2)),
         });

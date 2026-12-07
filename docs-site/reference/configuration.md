@@ -299,7 +299,7 @@ See [Dashboards and alerts](/features/dashboards-alerts).
 | `Alerts:MaxGroupsPerRule` | `100` | Most groups a [grouped rule](/features/dashboards-alerts#grouped-rules) evaluates (taken as 1 to 1000); with more, only the ones furthest past the threshold are. A rule keeps at most twice this many groups between evaluations |
 | `Alerts:Anomaly:Lookback` | `28.00:00:00` | How much history an [anomaly rule](/features/dashboards-alerts#anomaly-rules)'s baseline learns from (taken as 2 to 56 days; at most `Query:MaxRange`, and anomaly rules are refused when that is under 2 days) |
 | `Alerts:Anomaly:RefreshInterval` | `01:00:00` | How often the leader learns each anomaly rule's baselines again (at least a minute); a rule whose query, window or signals change is learned again within a minute |
-| `Alerts:Anomaly:MaxRows` | `100000` | Most history rows one refresh of a rule reads (at least 1000); past that its oldest history is left out |
+| `Alerts:Anomaly:MaxRows` | `50000` | Most history rows one refresh (or preview) of a rule reads per series, for up to `Alerts:MaxGroupsPerRule` series (at least 1000; the default covers 28 days of a 1m window); past that a series' oldest history is left out. A grouped rule's refresh may hold this many rows for each group it learns |
 | `Alerts:PublicUrl` | — | The address users reach TellTail at (`https://logs.example.com`); notifications then link to the matching events |
 | `Alerts:Webhook:Timeout` | `00:00:10` | Per attempt, for webhook, Slack, Teams, PagerDuty, Opsgenie, GitHub and Jira channels (they all follow the `Alerts:Webhook:*` settings) |
 | `Alerts:Webhook:MaxAttempts` | `3` | Attempts per notification (network errors, timeouts, `5xx` and `429` are retried) |

@@ -48,25 +48,33 @@ public sealed partial class AnomalyBaselineJob(
     /// <summary>
     /// Learns the baselines of every anomaly rule that is due: never learned, learned for another query, window or
     /// signals than it has now (<see cref="AnomalyBaselines.Basis"/>), or last learned <c>Alerts:Anomaly:RefreshInterval</c>
-    /// ago. Returns how many it refreshed.
+    /// ago. Which is next is decided again after each one (<see cref="Next"/>), so a rule edited while others are learned
+    /// goes before those merely due by interval rather than waiting for the next pass. Returns how many it refreshed.
     /// </summary>
     public async Task<int> RefreshDueAsync(CancellationToken cancellationToken = default)
     {
         var now = time.GetUtcNow();
         var refresh = options.Value.Anomaly.Refresh;
-        List<int> due;
-        using (var scope = scopes.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-            var rules = await db.AlertRules.AsNoTracking().Include(r => r.Signals)
-                .Where(r => r.Condition == AlertConditionKind.Anomaly).ToListAsync(cancellationToken);
-            due = Due(rules, await db.LoadComputedFieldsAsync(cancellationToken), now, refresh);
-        }
-
+        var done = new HashSet<int>();
         var refreshed = 0;
-        foreach (var id in due)
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            int? next;
+            using (var scope = scopes.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+                var rules = await db.AlertRules.AsNoTracking().Include(r => r.Signals)
+                    .Where(r => r.Condition == AlertConditionKind.Anomaly).ToListAsync(cancellationToken);
+                next = Next(rules, await db.LoadComputedFieldsAsync(cancellationToken), now, refresh, done);
+            }
+
+            if (next is not { } id)
+            {
+                break;
+            }
+
+            done.Add(id);
             try
             {
                 using var scope = scopes.CreateScope();
@@ -83,6 +91,13 @@ public sealed partial class AnomalyBaselineJob(
 
         return refreshed;
     }
+
+    /// <summary>
+    /// The rule <see cref="RefreshDueAsync"/> learns next: the first of <see cref="Due"/> not <paramref name="done"/>
+    /// in this pass (whose interval counts from the pass's start, <paramref name="now"/>); null if none.
+    /// </summary>
+    public static int? Next(IEnumerable<AlertRule> rules, ComputedFields computed, DateTimeOffset now, TimeSpan refresh, IReadOnlySet<int> done) =>
+        Due(rules, computed, now, refresh).Where(id => !done.Contains(id)).Select(id => (int?)id).FirstOrDefault();
 
     /// <summary>
     /// Which of <paramref name="rules"/> (anomaly rules, with their signals) are due, in the order they are learned: those

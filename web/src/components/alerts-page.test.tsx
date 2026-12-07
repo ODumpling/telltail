@@ -764,6 +764,7 @@ describe('Alerts', () => {
     historyFrom: '2026-11-12T00:00:00Z',
     readyAt: '2026-11-19T00:00:00Z',
     learnedAt: '2026-12-03T12:00:00Z',
+    learnedFrom: '2026-11-12T00:00:00Z',
     groups: [{ id: '', name: null }],
     group: '',
     points: {
@@ -784,7 +785,17 @@ describe('Alerts', () => {
     direction: 'both',
     minHistory: '7d',
     minDeviation: 0,
-    baseline: { status: 'ready', refreshedAt: '2026-12-03T12:00:00Z', error: null, series: 1, ready: 1, readyAt: null, ...overrides },
+    baseline: {
+      status: 'ready',
+      refreshedAt: '2026-12-03T12:00:00Z',
+      error: null,
+      series: 1,
+      ready: 1,
+      readyAt: null,
+      learnedFrom: '2026-11-12T00:00:00Z',
+      shortened: false,
+      ...overrides,
+    },
   })
 
   it('creates an anomaly rule, previewing its baseline first', async () => {
@@ -830,7 +841,7 @@ describe('Alerts', () => {
     expect(body(fetchMock, 'POST', '/api/alerts/preview')).toEqual({
       query: "@Level = 'Error'",
       window: '1h',
-      anomaly: { sensitivity: 4, direction: 'above', minHistory: '7d', minDeviation: 0 },
+      anomaly: { sensitivity: 4, direction: 'above', minHistory: '14d', minDeviation: 0 },
       signalIds: [],
       group: null,
       days: 3,
@@ -852,7 +863,7 @@ describe('Alerts', () => {
     expect(body(fetchMock, 'POST', '/api/alerts')).toMatchObject({
       title: 'Unusual errors',
       window: '1h',
-      anomaly: { sensitivity: 4, direction: 'above', minHistory: '7d', minDeviation: 0 },
+      anomaly: { sensitivity: 4, direction: 'above', minHistory: '14d', minDeviation: 0 },
     })
     const row = screen.getByRole('button', { name: 'Unusual errors' }).closest('tr')!
     expect(within(row).getByText('deviates > 4× spread (above) in 1h')).toBeInTheDocument()
@@ -909,9 +920,37 @@ describe('Alerts', () => {
     const drawn = plots.length
     document.documentElement.classList.add('theme-test')
     await waitFor(() => expect(plots.length).toBeGreaterThan(drawn))
+    const themed = plots.length
     document.documentElement.classList.remove('theme-test')
+    await waitFor(() => expect(plots.length).toBeGreaterThan(themed))
+
+    // Other changes to the root element (an inline style, say) don't.
+    const settled = plots.length
+    document.documentElement.style.setProperty('overflow', 'hidden')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(plots.length).toBe(settled)
+    document.documentElement.style.removeProperty('overflow')
 
     await actor.selectOptions(within(section).getByRole('combobox', { name: 'Days shown' }), '7')
     await waitFor(() => expect(fetchMock.mock.calls.some(([u]) => String(u) === '/api/alerts/1/anomaly?days=7')).toBe(true))
+  })
+
+  it('says when a series’ history was cut short, and how much it learned from', async () => {
+    const actor = userEvent.setup()
+    const shortened = rule({
+      window: '10m',
+      anomaly: anomaly({ status: 'learning', ready: 0, readyAt: '2026-12-04T12:00:00Z', learnedFrom: '2026-11-27T12:00:00Z', shortened: true }),
+    })
+    stubApi('Viewer', {
+      'GET /api/alerts': () => Response.json([shortened]),
+      'GET /api/alerts/1/history': () => Response.json(history),
+      'GET /api/alerts/1/anomaly?days=3': () => Response.json(chart({ status: 'learning', learnedFrom: '2026-11-27T12:00:00Z', shortened: true })),
+    })
+
+    renderApp('/alerts')
+    await actor.click(await screen.findByRole('button', { name: 'Error spike' }))
+    expect(await screen.findByText(/^Learning: only the last 6 days of history fit in what one refresh reads/)).toBeInTheDocument()
+    const section = await screen.findByRole('region', { name: 'Value and baseline' })
+    expect(within(section).getByText(/learned from the last 6 days only\./)).toBeInTheDocument()
   })
 })

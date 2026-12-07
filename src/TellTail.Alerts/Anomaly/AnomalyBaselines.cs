@@ -13,8 +13,11 @@ using TellTail.Query;
 
 namespace TellTail.Alerts.Anomaly;
 
-/// <summary>One series a baseline was learned for: its history, slots and how many values they came from.</summary>
-public sealed record LearnedSeries(SeriesHistory History, BaselineSlots Slots, int Samples);
+/// <summary>
+/// One series a baseline was learned for: its history, slots, how many values they came from and from when
+/// (<see cref="LearnedFrom"/>: later than its history's start where older history was left out, <see cref="Shortened"/>).
+/// </summary>
+public sealed record LearnedSeries(SeriesHistory History, BaselineSlots Slots, int Samples, DateTimeOffset LearnedFrom, bool Shortened);
 
 /// <summary>What <see cref="AnomalyBaselines.LearnAsync"/> learned, and from what (<see cref="Read"/>).</summary>
 /// <param name="Capped">More groups had history than a rule keeps baselines for (<c>Alerts:MaxGroupsPerRule</c>).</param>
@@ -88,12 +91,21 @@ public sealed partial class AnomalyBaselines(
     public static TimeSpan MinHistory(TimeSpan minHistory, TimeSpan lookback) =>
         MaxMinHistory(lookback) is var max && minHistory > max ? (max > TimeSpan.Zero ? max : TimeSpan.Zero) : minHistory;
 
-    /// <summary><see cref="AnomalyHistory.ReadAsync"/> under this server's limits.</summary>
+    /// <summary>
+    /// History a series needs to count as reaching back the whole lookback when older history was left out: two weeks,
+    /// so every hour of the week is learned from two (see <see cref="LearnAsync"/>).
+    /// </summary>
+    public static readonly TimeSpan FullHistory = TimeSpan.FromDays(14);
+
+    /// <summary>
+    /// <see cref="AnomalyHistory.ReadAsync"/> under this server's limits: <c>Alerts:Anomaly:MaxRows</c> per series, for up
+    /// to <c>Alerts:MaxGroupsPerRule</c> series.
+    /// </summary>
     public Task<HistoryRead> ReadAsync(
         AnomalyQuery query, TimeSpan window, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now, int groupsHint, CancellationToken cancellationToken) =>
         AnomalyHistory.ReadAsync(
             events, metrics, query, window, from, to, now, Math.Clamp(limits.Value.MaxRows, 1, EventAggregation.MaxLimit), options.Value.Anomaly.RowLimit,
-            limits.Value.Timeout, groupsHint, cancellationToken);
+            options.Value.GroupCap, limits.Value.Timeout, groupsHint, cancellationToken);
 
     /// <summary>
     /// Learns <paramref name="query"/>'s baselines from its history up to <paramref name="now"/>: one per series, for
@@ -130,14 +142,17 @@ public sealed partial class AnomalyBaselines(
             // Learned only from what was read (a count is 0 in its buckets without a row from its start, but no earlier
             // than the read's).
             var samples = AnomalyHistory.Samples(series, window, read.From, read.To, query.Counts).ToList();
-            if (read.Shortened && series.HistoryFrom < read.From + window)
+            var learnedFrom = series.HistoryFrom > read.From ? series.HistoryFrom : read.From;
+            var shortened = read.Shortened && series.HistoryFrom < read.From + window;
+            if (shortened)
             {
                 // Present from the start of what was read, with older history left out: for being ready, it goes back the
-                // lookback (its values before the read's start are still not learned from).
-                series.HistoryFrom = AnomalyHistory.Floor(now - lookback, window);
+                // lookback if at least two weeks were read (every hour of the week learned from two; its values before
+                // the read's start are still not learned from), else only as far as was read.
+                series.HistoryFrom = read.To - read.From >= FullHistory ? AnomalyHistory.Floor(now - lookback, window) : read.From;
             }
 
-            learned.Add(new LearnedSeries(series, AnomalyModel.Learn(samples, window, query.Counts), samples.Count));
+            learned.Add(new LearnedSeries(series, AnomalyModel.Learn(samples, window, query.Counts), samples.Count, learnedFrom, shortened));
         }
 
         return new Learned(learned, read, ranked.Count > groupCap);
@@ -175,6 +190,8 @@ public sealed partial class AnomalyBaselines(
                 Basis = basis,
                 ComputedAt = learned.Read.To,
                 HistoryFrom = s.History.HistoryFrom == DateTimeOffset.MaxValue ? learned.Read.To : s.History.HistoryFrom,
+                LearnedFrom = s.LearnedFrom == DateTimeOffset.MaxValue ? learned.Read.To : s.LearnedFrom,
+                Shortened = s.Shortened,
                 Samples = s.Samples,
                 Slots = s.Slots,
             })];

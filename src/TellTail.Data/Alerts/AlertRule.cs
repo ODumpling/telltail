@@ -185,6 +185,9 @@ public sealed class AlertRule : IAlertSeriesState
     /// <summary>An ungrouped anomaly rule: the value its baseline expected at the last evaluation; null while learning.</summary>
     public double? LastExpected { get; set; }
 
+    /// <inheritdoc/>
+    public DateTimeOffset? BandlessSince { get; set; }
+
     /// <summary>Why the last evaluation failed; null if it succeeded.</summary>
     public string? LastError { get; set; }
 

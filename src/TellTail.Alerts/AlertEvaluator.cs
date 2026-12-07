@@ -492,8 +492,11 @@ public sealed partial class AlertEvaluator(
 
         rule.LastValue = value;
         rule.LastExpected = evaluation.Anomaly?.Band("")?.Expected;
-        var met = Met(evaluation, rule, "", value, rule.Status == AlertStatus.Firing);
-        return await StepAsync(rule, Series.Of(rule, evaluation), value, met, now, entries, cancellationToken) | delivered;
+        var met = Met(evaluation, rule, rule, "", value, now, out var reason);
+        var at = entries.Count;
+        delivered |= await StepAsync(rule, Series.Of(rule, evaluation), value, met, now, entries, cancellationToken);
+        Explain(entries, at, null, reason);
+        return delivered;
     }
 
     /// <summary>A grouped rule: each group on its own, then the rule's state as their summary.</summary>
@@ -555,8 +558,11 @@ public sealed partial class AlertEvaluator(
                     group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
                 }
 
-                var (sent, cutShort) = await StepGroupAsync(
-                    rule, group, sameKeys ? missingValue : null, sameKeys && Met(evaluation, rule, group.Id, missingValue, group.Status == AlertStatus.Firing), now, evaluation, entries, cancellationToken);
+                string? reason = null;
+                var met = sameKeys && Met(evaluation, rule, group, group.Id, missingValue, now, out reason);
+                var at = entries.Count;
+                var (sent, cutShort) = await StepGroupAsync(rule, group, sameKeys ? missingValue : null, met, now, evaluation, entries, cancellationToken);
+                Explain(entries, at, group.Id, reason);
                 delivered |= sent;
                 if (cutShort)
                 {
@@ -653,7 +659,10 @@ public sealed partial class AlertEvaluator(
             group.LastSeenAt = now;
             group.LastValue = value;
             group.LastExpected = evaluation.Anomaly?.Band(group.Id)?.Expected;
-            var (sent, cutShort) = await StepGroupAsync(rule, group, value, Met(evaluation, rule, group.Id, value, group.Status == AlertStatus.Firing), now, evaluation, entries, cancellationToken);
+            var met = Met(evaluation, rule, group, group.Id, value, now, out var reason);
+            var at = entries.Count;
+            var (sent, cutShort) = await StepGroupAsync(rule, group, value, met, now, evaluation, entries, cancellationToken);
+            Explain(entries, at, group.Id, reason);
             delivered |= sent;
             if (cutShort)
             {
@@ -717,6 +726,61 @@ public sealed partial class AlertEvaluator(
     private static bool Met(Evaluation evaluation, AlertRule rule, string seriesId, double? value, bool firing = false) => evaluation.Anomaly is { } anomaly
         ? anomaly.Met(seriesId, value, firing)
         : value is { } v && AlertCondition.IsMet(rule.Operator, v, rule.Threshold);
+
+    // Met for a series being stepped, keeping its BandlessSince: an anomaly series with no band stays as it is, but a
+    // firing one only until it has had none for GroupExpiry, or at once when the last refresh failed and it has no
+    // baseline of the rule's current basis at all (one that may never come): then it resolves, and `reason` says why.
+    private static bool Met(
+        Evaluation evaluation, AlertRule rule, IAlertSeriesState state, string seriesId, double? value, DateTimeOffset now, out string? reason)
+    {
+        reason = null;
+        if (evaluation.Anomaly is not { } anomaly)
+        {
+            state.BandlessSince = null;
+            return Met(evaluation, rule, seriesId, value);
+        }
+
+        if (anomaly.Band(seriesId) is not null)
+        {
+            state.BandlessSince = null;
+            return anomaly.Met(seriesId, value, firing: false);
+        }
+
+        state.BandlessSince ??= now;
+        if (state.Status != AlertStatus.Firing)
+        {
+            return false;
+        }
+
+        if (rule.BaselineError is not null && !anomaly.Learned(seriesId))
+        {
+            reason = "Resolved without a baseline: learning it failed (see the rule's baseline).";
+            return false;
+        }
+
+        var expiry = GroupExpiry(rule.Interval);
+        if (now - state.BandlessSince >= expiry)
+        {
+            reason = $"Resolved after {AlertDuration.Format(expiry)} without a baseline to judge it by (the rule changed and is being learned again, or the series is no longer learned).";
+            return false;
+        }
+
+        return true;
+    }
+
+    // Puts why a series resolved (reason, if any) on the resolve entries added for it since `at`.
+    private static void Explain(List<AlertHistoryEntry> entries, int at, string? groupId, string? reason)
+    {
+        if (reason is null)
+        {
+            return;
+        }
+
+        foreach (var entry in entries.Skip(at).Where(e => e.Kind == AlertHistoryKind.Resolved && e.GroupId == groupId))
+        {
+            entry.Detail = Truncate(entry.Detail is null ? reason : $"{reason} {entry.Detail}");
+        }
+    }
 
     // Whether an OK group still has a resolve due to a channel of the rule (it failed, or was skipped, when the group resolved).
     private static bool Unresolved(AlertRule rule, AlertGroupState group) => Owed(rule, group).Any();
@@ -1190,6 +1254,9 @@ public sealed partial class AlertEvaluator(
             _baselines.TryGetValue(seriesId, out var baseline) && AnomalyModel.Ready(baseline, _minHistory)
                 ? AnomalyModel.Band(baseline.Slots, now, rule.Window, rule.AnomalySensitivity, counts)
                 : null;
+
+        /// <summary>Whether the series has a baseline of the rule's current basis (ready or not).</summary>
+        public bool Learned(string seriesId) => _baselines.ContainsKey(seriesId);
 
         /// <summary>Whether the series deviates; with no band, <paramref name="firing"/> (it stays as it is).</summary>
         public bool Met(string seriesId, double? value, bool firing) =>

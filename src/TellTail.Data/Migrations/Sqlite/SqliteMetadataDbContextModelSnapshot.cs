@@ -220,11 +220,17 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<DateTimeOffset>("HistoryFrom")
                         .HasColumnType("TEXT");
 
+                    b.Property<DateTimeOffset>("LearnedFrom")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("Name")
                         .HasMaxLength(1000)
                         .HasColumnType("TEXT");
 
                     b.Property<int>("Samples")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("Shortened")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("Slots")
@@ -247,6 +253,9 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<string>("Id")
                         .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("BandlessSince")
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Channels")
@@ -360,6 +369,9 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.Property<double>("AnomalySensitivity")
                         .HasColumnType("REAL");
+
+                    b.Property<DateTimeOffset?>("BandlessSince")
+                        .HasColumnType("TEXT");
 
                     b.Property<string>("BaselineBasis")
                         .HasMaxLength(32)

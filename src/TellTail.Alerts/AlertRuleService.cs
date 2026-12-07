@@ -39,7 +39,7 @@ public sealed record AlertRuleInput(
 /// An anomaly condition: fire when the value is more than <c>Sensitivity</c> (N, default 3) times the usual spread from
 /// what the rule's baseline expects, in <c>Direction</c> (<c>both</c>, the default, <c>above</c> or <c>below</c>), and
 /// by at least <c>MinDeviation</c> (default 0); learning (never firing) until the baseline has <c>MinHistory</c>
-/// (default 7d, or the lookback if shorter).
+/// (default 14d, or a day less than the lookback if shorter).
 /// </summary>
 public sealed record AlertAnomalyInput(double? Sensitivity = null, string? Direction = null, string? MinHistory = null, double? MinDeviation = null);
 
@@ -70,8 +70,12 @@ public sealed class AlertRuleService(
     /// <summary>Least <see cref="AlertRule.AnomalyMinHistory"/>; at most <see cref="AnomalyBaselines.MaxMinHistory"/>.</summary>
     public static readonly TimeSpan MinAnomalyHistory = TimeSpan.FromDays(1);
 
-    /// <summary>The default <see cref="AlertRule.AnomalyMinHistory"/>: a week (or <see cref="AnomalyBaselines.MaxMinHistory"/> if less).</summary>
-    public static readonly TimeSpan DefaultAnomalyHistory = TimeSpan.FromDays(7);
+    /// <summary>
+    /// The default <see cref="AlertRule.AnomalyMinHistory"/>: two weeks (or <see cref="AnomalyBaselines.MaxMinHistory"/> if
+    /// less), so every hour of the week is learned from two weeks before the rule fires (with less, an hour learns from
+    /// the same hour of other days, which can't tell a weekly pattern from an anomaly).
+    /// </summary>
+    public static readonly TimeSpan DefaultAnomalyHistory = TimeSpan.FromDays(14);
 
     /// <summary><see cref="DefaultAnomalyHistory"/> with this lookback.</summary>
     public static TimeSpan DefaultMinHistory(TimeSpan lookback) => AnomalyBaselines.MinHistory(DefaultAnomalyHistory, lookback);
@@ -112,16 +116,16 @@ public sealed class AlertRuleService(
         .ToDictionary(g => g.RuleId, g => (g.Count, g.Firing));
 
     /// <summary>
-    /// Each anomaly rule's stored baselines in brief (no slots), by rule: what they were learned for, when, and from when
-    /// their history starts.
+    /// Each anomaly rule's stored baselines in brief (no slots), by rule: what they were learned for, when, from when
+    /// their history starts (for being ready) and from when they were learned (later where older history was left out).
     /// </summary>
-    public async Task<IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)>>> BaselinesAsync(
+    public async Task<IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)>>> BaselinesAsync(
         int? id = null, CancellationToken cancellationToken = default) =>
         (await db.AlertBaselines.AsNoTracking().Where(b => id == null || b.RuleId == id)
-            .Select(b => new { b.RuleId, b.Basis, b.ComputedAt, b.HistoryFrom })
+            .Select(b => new { b.RuleId, b.Basis, b.ComputedAt, b.HistoryFrom, b.LearnedFrom, b.Shortened })
             .ToListAsync(cancellationToken))
         .GroupBy(b => b.RuleId)
-        .ToDictionary(g => g.Key, g => g.Select(b => (b.Basis, b.ComputedAt, b.HistoryFrom)).ToList());
+        .ToDictionary(g => g.Key, g => g.Select(b => (b.Basis, b.ComputedAt, b.HistoryFrom, b.LearnedFrom, b.Shortened)).ToList());
 
     /// <summary>Mutes or unmutes one group of a rule; null if the rule or group doesn't exist.</summary>
     public async Task<AlertGroupState?> SetGroupMutedAsync(int id, string groupId, bool muted, CancellationToken cancellationToken = default)

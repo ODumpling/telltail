@@ -403,7 +403,7 @@ public static class AlertEndpoints
         bool editor,
         IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts,
         ComputedFields computed,
-        IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)>> baselines,
+        IReadOnlyDictionary<int, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)>> baselines,
         TimeSpan lookback)
     {
         var groups = AlertQuery.IsGrouped(rule.Query, computed)
@@ -443,7 +443,7 @@ public static class AlertEndpoints
 
     /// <summary>An anomaly rule's settings and how far its baselines have got.</summary>
     private static AlertAnomalyDto AnomalyDto(
-        AlertRule rule, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom)> stored, ComputedFields computed, TimeSpan lookback)
+        AlertRule rule, List<(string Basis, DateTimeOffset ComputedAt, DateTimeOffset HistoryFrom, DateTimeOffset LearnedFrom, bool Shortened)> stored, ComputedFields computed, TimeSpan lookback)
     {
         var basis = AnomalyBaselines.Basis(rule, computed);
         var minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
@@ -463,7 +463,9 @@ public static class AlertEndpoints
                 rule.BaselineError,
                 usable.Count,
                 ready,
-                ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + minHistory : null));
+                ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + minHistory : null,
+                usable.Count > 0 ? usable.Max(b => b.LearnedFrom) : null,
+                usable.Any(b => b.Shortened)));
     }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
@@ -537,7 +539,7 @@ public static class AlertEndpoints
         AlertAnomalyDto? Anomaly = null);
 
     /// <param name="Direction"><c>both</c>, <c>above</c> or <c>below</c>.</param>
-    /// <param name="MinHistory">How much history its baseline needs before it fires (<c>7d</c>).</param>
+    /// <param name="MinHistory">How much history its baseline needs before it fires (<c>14d</c>).</param>
     public sealed record AlertAnomalyDto(double Sensitivity, string Direction, string MinHistory, double MinDeviation, AnomalyBaselineDto Baseline);
 
     /// <param name="Status">
@@ -550,7 +552,15 @@ public static class AlertEndpoints
     /// <param name="Series">Baselines learned: one, or one per group (at most <c>Alerts:MaxGroupsPerRule</c>).</param>
     /// <param name="Ready">Of those, how many have enough history to fire.</param>
     /// <param name="ReadyAt">While learning: when the first will have enough history.</param>
-    public sealed record AnomalyBaselineDto(string Status, DateTimeOffset? RefreshedAt, string? Error, int Series, int Ready, DateTimeOffset? ReadyAt);
+    /// <param name="LearnedFrom">
+    /// The latest start of what the baselines were learned from (the least history any was learned from); null if none.
+    /// </param>
+    /// <param name="Shortened">
+    /// A series had more history than <c>Alerts:Anomaly:MaxRows</c> rows: its oldest was left out (it is ready only if at
+    /// least two weeks, or the least history, were read).
+    /// </param>
+    public sealed record AnomalyBaselineDto(
+        string Status, DateTimeOffset? RefreshedAt, string? Error, int Series, int Ready, DateTimeOffset? ReadyAt, DateTimeOffset? LearnedFrom, bool Shortened);
 
     /// <param name="Status"><c>ok</c> or <c>firing</c> (a grouped rule: firing while any group is).</param>
     /// <param name="LastValue">A grouped rule: the value of the group furthest past the threshold.</param>

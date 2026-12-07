@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
 using TellTail.Alerts.Anomaly;
 using TellTail.Data;
+using TellTail.Data.Computed;
 using TellTail.Data.Users;
 
 namespace TellTail.IntegrationTests;
@@ -185,6 +186,59 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         await Learn(id, Day.AddHours(5));
         await Runner.EvaluateAsync(id, Day.AddHours(6), Ct);
         Assert.Equal(["firing -", "resolved -"], Deliveries());
+    }
+
+    [Fact]
+    public async Task A_firing_rule_resolves_after_a_day_without_a_baseline()
+    {
+        await Seasonal();
+        var id = await Create(Rule());
+        await Learn(id, Day);
+        await Spike("api", 50, Day.AddHours(3).AddMinutes(10));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        Assert.Equal(["firing -"], Deliveries());
+
+        // Its query changed and was never learned again (say every refresh timed out without saying so): it stays firing
+        // only until it has had no baseline for a day (Alerts' group expiry), not for ever.
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(query: "@Service = 'api' or @Service = 'none'"), Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        await Runner.EvaluateAsync(id, Day.AddDays(1).AddHours(4), Ct);
+        Assert.Equal(["firing -"], Deliveries());
+        await Runner.EvaluateAsync(id, Day.AddDays(1).AddHours(5), Ct);
+        Assert.Equal(["firing -", "resolved -"], Deliveries());
+        var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
+            .First(h => h.GetProperty("kind").GetString() == "resolved");
+        Assert.Contains("1d without a baseline", resolved.GetProperty("detail").GetString());
+    }
+
+    [Fact]
+    public async Task A_firing_group_resolves_when_learning_its_changed_rule_fails()
+    {
+        await Seasonal();
+        var id = await Create(Rule(query: "select count(*) group by @Service"));
+        await Learn(id, Day);
+        await Spike("web", 50, Day.AddHours(3).AddMinutes(10));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        Assert.Equal(["firing @Service = web"], Deliveries());
+
+        // The window changed, and learning it failed (the baselines it has are for the old window): with no baseline that
+        // may ever come, the group resolves now, saying why.
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(query: "select count(*) group by @Service", window: "30m"), Ct)).EnsureSuccessStatusCode();
+        using (var scope = _server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var rule = await db.AlertRules.Include(r => r.Signals).SingleAsync(r => r.Id == id, Ct);
+            var basis = AnomalyBaselines.Basis(rule, await db.LoadComputedFieldsAsync(Ct));
+            await db.AlertRules.Where(r => r.Id == id).ExecuteUpdateAsync(
+                set => set.SetProperty(r => r.BaselineError, "The query timed out.").SetProperty(r => r.BaselineBasis, basis).SetProperty(r => r.BaselineRefreshedAt, Day.AddHours(4)),
+                Ct);
+        }
+
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        Assert.Equal(["firing @Service = web", "resolved @Service = web"], Deliveries());
+        var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
+            .First(h => h.GetProperty("kind").GetString() == "resolved");
+        Assert.Contains("learning it failed", resolved.GetProperty("detail").GetString());
     }
 
     [Fact]

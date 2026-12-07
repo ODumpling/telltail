@@ -10,8 +10,9 @@ namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// How anomaly baselines read history under the limits: a range with more rows than one query returns is read again in
-/// halves, history past <c>Alerts:Anomaly:MaxRows</c> is left out (and what is left out is never learned as 0), a rule's
-/// chart reads only its chosen group, and a <c>Query:MaxRange</c> too short to learn from refuses anomaly rules.
+/// halves, history past <c>Alerts:Anomaly:MaxRows</c> per series is left out (and what is left out is never learned as 0;
+/// a series counts as reaching back the lookback only if at least two weeks were read), a rule's chart reads only its
+/// chosen group, and a <c>Query:MaxRange</c> too short to learn from refuses anomaly rules.
 /// </summary>
 public sealed class AnomalyHistoryTests
 {
@@ -42,7 +43,7 @@ public sealed class AnomalyHistoryTests
     private static IEnumerable<object> Events(string service, int count, DateTimeOffset at) =>
         Enumerable.Range(0, count).Select(i => (object)new { timestamp = at.AddSeconds(i * 5), message = $"request {i}", service });
 
-    private static async Task<int> Create(HttpClient client, string query, string window)
+    private static async Task<int> Create(HttpClient client, string query, string window, string minHistory = "7d")
     {
         var response = await client.PostAsJsonAsync("/api/alerts", new
         {
@@ -51,7 +52,7 @@ public sealed class AnomalyHistoryTests
             window,
             interval = "1m",
             suppressFor = "0s",
-            anomaly = new { sensitivity = 3, direction = "both", minHistory = "7d" },
+            anomaly = new { sensitivity = 3, direction = "both", minHistory },
         }, Ct);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
@@ -73,11 +74,12 @@ public sealed class AnomalyHistoryTests
     [Fact]
     public async Task History_cut_short_is_learned_from_what_was_read_and_the_chart_reads_one_group()
     {
-        // Ten days of 2 requests per 10 minutes for three services; each refresh reads at most 1000 rows, 300 per query.
+        // 24 days of 2 requests per 10 minutes for three services; each refresh reads at most 1000 rows per series,
+        // 300 per query.
         await using var server = Server(("Alerts:Anomaly:MaxRows", "1000"), ("Query:MaxRows", "300"));
         var client = server.CreateAuthenticatedClient();
         var events = new List<object>();
-        for (var at = End.AddDays(-10); at < End; at = at.AddMinutes(10))
+        for (var at = End.AddDays(-24); at < End; at = at.AddMinutes(10))
         {
             foreach (var service in new[] { "api", "db", "web" })
             {
@@ -86,38 +88,59 @@ public sealed class AnomalyHistoryTests
         }
 
         await Ingest(server, events);
-        var ungrouped = await Create(client, "@Service = 'api'", "10m");
-        var grouped = await Create(client, "select count(*) group by @Service", "10m");
-        await Learn(server, ungrouped, End);
-        await Learn(server, grouped, End);
+        var ungrouped = await Create(client, "@Service = 'api'", "10m", "10d");
+        var grouped = await Create(client, "select count(*) group by @Service", "10m", "10d");
+        var wide = await Create(client, "@Service = 'api'", "25m", "10d");
+        foreach (var id in new[] { ungrouped, grouped, wide })
+        {
+            await Learn(server, id, End);
+        }
 
-        // The older history was left out: learned only from the last 1200 (one series) or 400 (three) windows, not as
-        // windows without events back to the lookback, so 2 is expected everywhere. Ready: the series reach back
-        // past what was read.
+        // The older history was left out: each series is learned only from about its last 1000 windows (a grouped rule
+        // reads 1000 rows for each of its groups), not as windows without events back to the lookback, so 2 is expected
+        // wherever anything is. 1000 10m windows (and the rest of the last range read) are under 9 days: that is all a series
+        // has, short of the rule's least history (10d), so it is learning, and stays so however long it waits.
         var single = Assert.Single(await Baselines(server, ungrouped));
-        Assert.InRange(single.Samples, 1000, 1300);
         var groups = await Baselines(server, grouped);
         Assert.Equal(3, groups.Count);
         foreach (var baseline in groups.Append(single))
         {
-            Assert.InRange(baseline.Samples, 300, 1300);
+            Assert.InRange(baseline.Samples, 900, 1300);
             Assert.All(baseline.Slots.Expected.Where(e => e is not null), e => Assert.Equal(2.0, e));
-            Assert.Equal(AnomalyHistory.Floor(End.AddDays(-28), TimeSpan.FromMinutes(10)), baseline.HistoryFrom);
+            Assert.True(baseline.Shortened);
+            Assert.InRange(baseline.ComputedAt - baseline.LearnedFrom, TimeSpan.FromDays(6), TimeSpan.FromDays(9));
+            Assert.Equal(baseline.LearnedFrom, baseline.HistoryFrom);
         }
 
         foreach (var id in new[] { ungrouped, grouped })
         {
-            var rule = await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct);
-            Assert.Equal("ready", rule.GetProperty("anomaly").GetProperty("baseline").GetProperty("status").GetString());
+            var learning = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}", Ct)).GetProperty("anomaly").GetProperty("baseline");
+            Assert.Equal("learning", learning.GetProperty("status").GetString());
+            Assert.True(learning.GetProperty("shortened").GetBoolean());
+            Assert.True(learning.GetProperty("learnedFrom").GetDateTimeOffset() > End.AddDays(-9));
         }
 
-        // The chart of one group over 7 days: 1008 windows, read for that group alone (all three would be past 1000 rows).
+        // 1000 25m windows (with the rest of the last range, 1200) are over 17 days, more than two weeks: every hour of the
+        // week learned from two, so the series counts as reaching back the whole lookback, and is ready.
+        var wideBaseline = Assert.Single(await Baselines(server, wide));
+        Assert.True(wideBaseline.Shortened);
+        Assert.Equal(AnomalyHistory.Floor(End.AddDays(-28), TimeSpan.FromMinutes(25)), wideBaseline.HistoryFrom);
+        Assert.InRange(wideBaseline.ComputedAt - wideBaseline.LearnedFrom, TimeSpan.FromDays(14), TimeSpan.FromDays(22));
+        var ready = (await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{wide}", Ct)).GetProperty("anomaly").GetProperty("baseline");
+        Assert.Equal("ready", ready.GetProperty("status").GetString());
+
+        // The chart of one group over 7 days: 1008 windows, read for that group alone (all three would be past its 1000
+        // rows). It says the series' history was cut short, and why it is learning.
         var chart = await client.GetFromJsonAsync<JsonElement>($"/api/alerts/{grouped}/anomaly?days=7", Ct);
         Assert.Equal("@Service = api", chart.GetProperty("groups")[0].GetProperty("name").GetString());
-        Assert.False(chart.GetProperty("shortened").GetBoolean());
+        Assert.Equal("learning", chart.GetProperty("status").GetString());
+        Assert.True(chart.GetProperty("shortened").GetBoolean());
+        Assert.Contains("Alerts:Anomaly:MaxRows", chart.GetProperty("message").GetString());
+        Assert.Equal(groups[0].LearnedFrom, chart.GetProperty("learnedFrom").GetDateTimeOffset());
         var points = chart.GetProperty("points");
+        Assert.Equal(1008, points.GetProperty("values").GetArrayLength());
         Assert.Equal(2, points.GetProperty("values")[0].GetDouble());
-        Assert.Equal(2, points.GetProperty("expected")[0].GetDouble());
+        Assert.All(points.GetProperty("expected").EnumerateArray().Where(e => e.ValueKind != JsonValueKind.Null), e => Assert.Equal(2, e.GetDouble()));
         Assert.DoesNotContain(points.GetProperty("anomalies").EnumerateArray(), a => a.GetBoolean());
     }
 
@@ -148,7 +171,10 @@ public sealed class AnomalyHistoryTests
         {
             Assert.Equal(72, baseline.Samples);
             var expected = counts[baseline.Name!["@Service = ".Length..]];
-            Assert.All(baseline.Slots.Expected, e => Assert.Equal(expected, e));
+
+            // Three days: an hour has values from two weekdays or two weekend days for some hours of the week only.
+            Assert.Contains(baseline.Slots.Expected, e => e is not null);
+            Assert.All(baseline.Slots.Expected.Where(e => e is not null), e => Assert.Equal(expected, e));
         }
     }
 

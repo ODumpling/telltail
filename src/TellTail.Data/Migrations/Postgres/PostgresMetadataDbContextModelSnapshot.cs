@@ -231,12 +231,18 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<DateTimeOffset>("HistoryFrom")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTimeOffset>("LearnedFrom")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Name")
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
 
                     b.Property<int>("Samples")
                         .HasColumnType("integer");
+
+                    b.Property<bool>("Shortened")
+                        .HasColumnType("boolean");
 
                     b.Property<string>("Slots")
                         .IsRequired()
@@ -259,6 +265,9 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<string>("Id")
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
+
+                    b.Property<DateTimeOffset?>("BandlessSince")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Channels")
                         .IsRequired()
@@ -375,6 +384,9 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.Property<double>("AnomalySensitivity")
                         .HasColumnType("double precision");
+
+                    b.Property<DateTimeOffset?>("BandlessSince")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("BaselineBasis")
                         .HasMaxLength(32)

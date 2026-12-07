@@ -82,10 +82,11 @@ public sealed class AnomalyOptions
     public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromHours(1);
 
     /// <summary>
-    /// Most rows (one per window-wide bucket and group) one refresh or preview reads: past it, the oldest history is
-    /// left out (at least 1000).
+    /// Most rows (one per window-wide bucket) one refresh or preview reads per series: a grouped rule's read may hold
+    /// this many for each group it learns (up to <see cref="AlertOptions.MaxGroupsPerRule"/>). Past it, the oldest history
+    /// is left out (at least 1000). The default covers 28 days of a 1m window.
     /// </summary>
-    public int MaxRows { get; set; } = 100_000;
+    public int MaxRows { get; set; } = 50_000;
 
     public static readonly TimeSpan MinLookback = TimeSpan.FromDays(2);
     public static readonly TimeSpan MaxLookback = TimeSpan.FromDays(56);

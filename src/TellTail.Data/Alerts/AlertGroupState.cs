@@ -19,6 +19,12 @@ public interface IAlertSeriesState
 
     /// <summary>When a firing notification was last delivered to any channel.</summary>
     DateTimeOffset? LastNotifiedAt { get; set; }
+
+    /// <summary>
+    /// An anomaly rule: since when the series has had no band to judge it by (no ready baseline of the rule's current
+    /// basis, or nothing expected in its hour), while it has none; null while it has one.
+    /// </summary>
+    DateTimeOffset? BandlessSince { get; set; }
 }
 
 /// <summary>What one channel got of a series' current firing (<see cref="AlertRuleChannel"/>, <see cref="AlertGroupChannel"/>).</summary>
@@ -78,6 +84,9 @@ public sealed class AlertGroupState : IAlertSeriesState
 
     /// <summary>An anomaly rule: the value the group's baseline expected at the last evaluation; null while learning.</summary>
     public double? LastExpected { get; set; }
+
+    /// <inheritdoc/>
+    public DateTimeOffset? BandlessSince { get; set; }
 
     /// <summary>The last evaluation that returned this group.</summary>
     public DateTimeOffset LastSeenAt { get; set; }

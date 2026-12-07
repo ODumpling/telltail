@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
-namespace TellTail.Data.Migrations.Sqlite
+namespace TellTail.Data.Migrations.Postgres
 {
     /// <inheritdoc />
     public partial class AnomalyDetection : Migration
@@ -14,7 +14,7 @@ namespace TellTail.Data.Migrations.Sqlite
             migrationBuilder.AddColumn<string>(
                 name: "AnomalyDirection",
                 table: "AlertRules",
-                type: "TEXT",
+                type: "character varying(16)",
                 maxLength: 16,
                 nullable: false,
                 defaultValue: "Both");
@@ -22,48 +22,54 @@ namespace TellTail.Data.Migrations.Sqlite
             migrationBuilder.AddColumn<double>(
                 name: "AnomalyMinDeviation",
                 table: "AlertRules",
-                type: "REAL",
+                type: "double precision",
                 nullable: false,
                 defaultValue: 0.0);
 
             migrationBuilder.AddColumn<TimeSpan>(
                 name: "AnomalyMinHistory",
                 table: "AlertRules",
-                type: "TEXT",
+                type: "interval",
                 nullable: false,
                 defaultValue: new TimeSpan(0, 0, 0, 0, 0));
 
             migrationBuilder.AddColumn<double>(
                 name: "AnomalySensitivity",
                 table: "AlertRules",
-                type: "REAL",
+                type: "double precision",
                 nullable: false,
                 defaultValue: 0.0);
+
+            migrationBuilder.AddColumn<DateTimeOffset>(
+                name: "BandlessSince",
+                table: "AlertRules",
+                type: "timestamp with time zone",
+                nullable: true);
 
             migrationBuilder.AddColumn<string>(
                 name: "BaselineBasis",
                 table: "AlertRules",
-                type: "TEXT",
+                type: "character varying(32)",
                 maxLength: 32,
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
                 name: "BaselineError",
                 table: "AlertRules",
-                type: "TEXT",
+                type: "character varying(1000)",
                 maxLength: 1000,
                 nullable: true);
 
             migrationBuilder.AddColumn<DateTimeOffset>(
                 name: "BaselineRefreshedAt",
                 table: "AlertRules",
-                type: "TEXT",
+                type: "timestamp with time zone",
                 nullable: true);
 
             migrationBuilder.AddColumn<string>(
                 name: "Condition",
                 table: "AlertRules",
-                type: "TEXT",
+                type: "character varying(16)",
                 maxLength: 16,
                 nullable: false,
                 defaultValue: "Threshold");
@@ -71,28 +77,36 @@ namespace TellTail.Data.Migrations.Sqlite
             migrationBuilder.AddColumn<double>(
                 name: "LastExpected",
                 table: "AlertRules",
-                type: "REAL",
+                type: "double precision",
+                nullable: true);
+
+            migrationBuilder.AddColumn<DateTimeOffset>(
+                name: "BandlessSince",
+                table: "AlertGroups",
+                type: "timestamp with time zone",
                 nullable: true);
 
             migrationBuilder.AddColumn<double>(
                 name: "LastExpected",
                 table: "AlertGroups",
-                type: "REAL",
+                type: "double precision",
                 nullable: true);
 
             migrationBuilder.CreateTable(
                 name: "AlertBaselines",
                 columns: table => new
                 {
-                    RuleId = table.Column<int>(type: "INTEGER", nullable: false),
-                    SeriesId = table.Column<string>(type: "TEXT", maxLength: 32, nullable: false),
-                    Name = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: true),
-                    Values = table.Column<string>(type: "TEXT", maxLength: 4000, nullable: true),
-                    Basis = table.Column<string>(type: "TEXT", maxLength: 32, nullable: false),
-                    ComputedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
-                    HistoryFrom = table.Column<DateTimeOffset>(type: "TEXT", nullable: false),
-                    Samples = table.Column<int>(type: "INTEGER", nullable: false),
-                    Slots = table.Column<string>(type: "TEXT", nullable: false)
+                    RuleId = table.Column<int>(type: "integer", nullable: false),
+                    SeriesId = table.Column<string>(type: "character varying(32)", maxLength: 32, nullable: false),
+                    Name = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: true),
+                    Values = table.Column<string>(type: "character varying(4000)", maxLength: 4000, nullable: true),
+                    Basis = table.Column<string>(type: "character varying(32)", maxLength: 32, nullable: false),
+                    ComputedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    HistoryFrom = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    LearnedFrom = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false),
+                    Shortened = table.Column<bool>(type: "boolean", nullable: false),
+                    Samples = table.Column<int>(type: "integer", nullable: false),
+                    Slots = table.Column<string>(type: "text", nullable: false)
                 },
                 constraints: table =>
                 {
@@ -129,6 +143,10 @@ namespace TellTail.Data.Migrations.Sqlite
                 table: "AlertRules");
 
             migrationBuilder.DropColumn(
+                name: "BandlessSince",
+                table: "AlertRules");
+
+            migrationBuilder.DropColumn(
                 name: "BaselineBasis",
                 table: "AlertRules");
 
@@ -147,6 +165,10 @@ namespace TellTail.Data.Migrations.Sqlite
             migrationBuilder.DropColumn(
                 name: "LastExpected",
                 table: "AlertRules");
+
+            migrationBuilder.DropColumn(
+                name: "BandlessSince",
+                table: "AlertGroups");
 
             migrationBuilder.DropColumn(
                 name: "LastExpected",

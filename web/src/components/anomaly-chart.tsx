@@ -3,6 +3,7 @@ import type uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { selectClass } from '@/components/alert-channels'
 import type { AnomalyChart } from '@/lib/api'
+import { formatSpan } from '@/lib/format'
 
 const height = 180
 
@@ -10,7 +11,7 @@ const height = 180
 const bandFill = 'rgba(128, 128, 128, 0.22)'
 
 /**
- * Counts changes of the page's theme (the root element's class or style), so a chart that reads its colours from CSS
+ * Counts changes of the page's theme (the root element's `class` or `data-theme`), so a chart that reads its colours from CSS
  * draws again in the new ones.
  */
 function useThemeVersion(): number {
@@ -18,13 +19,19 @@ function useThemeVersion(): number {
   useEffect(() => {
     if (typeof MutationObserver === 'undefined') return
     const observer = new MutationObserver(() => setVersion((v) => v + 1))
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] })
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] })
     return () => observer.disconnect()
   }, [])
   return version
 }
 
 const formatNumber = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 3 })
+
+/** What a series whose oldest history was left out was learned from, in words. */
+function shortenedTo(chart: AnomalyChart): string {
+  const span = formatSpan(chart.learnedFrom, chart.learnedAt)
+  return span ? `learned from the last ${span} only` : 'the oldest was left out'
+}
 
 /** The chart's days to choose from. */
 const anomalyDays = [1, 3, 7] as const
@@ -146,7 +153,7 @@ export function AnomalyChartView({
       )}
       {(chart.shortened || chart.capped) && (
         <p className="text-sm text-muted-foreground">
-          {chart.shortened && 'The history was longer than one refresh reads: the oldest was left out. '}
+          {chart.shortened && `The series’ history was longer than one refresh reads: ${shortenedTo(chart)}. `}
           {chart.capped && 'The query has more groups than are learned: only those with the most history are.'}
         </p>
       )}

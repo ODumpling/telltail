@@ -30,7 +30,11 @@ public sealed record AnomalyChartPoints(long[] Times, double?[] Values, double?[
 /// </param>
 /// <param name="Groups">The series to choose from (a grouped query's groups with a baseline); one with an empty id if ungrouped.</param>
 /// <param name="Group">The series shown (<see cref="AnomalySeriesOption.Id"/>); null if none.</param>
-/// <param name="Shortened">The history was longer than <c>Alerts:Anomaly:MaxRows</c> rows: the oldest was left out.</param>
+/// <param name="LearnedFrom">
+/// Where the series' baseline was learned from: its history's start, or later where older history was left out
+/// (<see cref="Shortened"/>).
+/// </param>
+/// <param name="Shortened">The series' history was longer than <c>Alerts:Anomaly:MaxRows</c> rows: the oldest was left out.</param>
 /// <param name="Capped">More groups than <c>Alerts:MaxGroupsPerRule</c>: only those with the most history are learned.</param>
 public sealed record AnomalyChart(
     string Window,
@@ -45,6 +49,7 @@ public sealed record AnomalyChart(
     IReadOnlyList<AnomalySeriesOption> Groups,
     string? Group,
     AnomalyChartPoints? Points,
+    DateTimeOffset? LearnedFrom = null,
     bool Shortened = false,
     bool Capped = false);
 
@@ -80,9 +85,9 @@ public static class AnomalyCharts
         var points = Points(chosen.History, chosen.Slots, window, learned.Read.To, learned.Read.From, days, query.Counts, settings, ready);
         return new AnomalyChart(
             AlertDuration.Format(window), settings.Sensitivity, AlertCondition.Name(settings.Direction), settings.MinDeviation,
-            ready ? "ready" : "learning", ready ? null : Learning(historyFrom + minHistory), historyFrom,
+            ready ? "ready" : "learning", ready ? null : Learning(historyFrom + minHistory, chosen.Shortened, learned.Read.To - chosen.LearnedFrom, minHistory), historyFrom,
             historyFrom + minHistory, learned.Read.To,
-            [.. options.OrderBy(o => o.Name, StringComparer.Ordinal)], chosen.History.Id, points, learned.Read.Shortened, learned.Capped);
+            [.. options.OrderBy(o => o.Name, StringComparer.Ordinal)], chosen.History.Id, points, chosen.LearnedFrom, chosen.Shortened, learned.Capped);
     }
 
     /// <summary>
@@ -114,11 +119,11 @@ public static class AnomalyCharts
         var end = AnomalyHistory.Floor(now, rule.Window);
         var from = end - TimeSpan.FromDays(Days(days));
 
-        // Only the chosen group's rows, where its key can be written as a filter. If that finds none of them (no rows in
-        // the range, or a key the filter doesn't match the way grouping does), all groups' rows.
+        // Only the chosen group's rows, where its key can be written as a filter. If that finds other groups' rows but none
+        // of its own (a key the filter doesn't match the way grouping does), all groups' rows; none at all is a quiet group.
         var narrowed = query.Grouped && chosen.Values is { } values ? query.Narrow(Key(chosen, values), computed) : null;
         var read = await baselines.ReadAsync(narrowed ?? query, rule.Window, from, end, now, narrowed is null ? stored.Count : 1, cancellationToken);
-        if (narrowed is not null && read.Series.All(s => s.Id != chosen.SeriesId))
+        if (narrowed is not null && read.Series.Count > 0 && read.Series.All(s => s.Id != chosen.SeriesId))
         {
             read = await baselines.ReadAsync(query, rule.Window, from, end, now, stored.Count, cancellationToken);
         }
@@ -140,16 +145,26 @@ public static class AnomalyCharts
         var points = Points(series, chosen.Slots, rule.Window, end, read.From, days, query.Counts, settings, ready);
         return new AnomalyChart(
             AlertDuration.Format(rule.Window), settings.Sensitivity, AlertCondition.Name(settings.Direction), settings.MinDeviation,
-            ready ? "ready" : "learning", rule.BaselineError ?? (ready ? null : Learning(readyAt)), chosen.HistoryFrom, readyAt, chosen.ComputedAt,
-            [.. stored.Select(b => new AnomalySeriesOption(b.SeriesId, b.Name))], chosen.SeriesId, points, read.Shortened);
+            ready ? "ready" : "learning", rule.BaselineError ?? (ready ? null : Learning(readyAt, chosen.Shortened, chosen.ComputedAt - chosen.LearnedFrom, minHistory)),
+            chosen.HistoryFrom, readyAt, chosen.ComputedAt,
+            [.. stored.Select(b => new AnomalySeriesOption(b.SeriesId, b.Name))], chosen.SeriesId, points, chosen.LearnedFrom, chosen.Shortened || read.Shortened);
     }
 
-    private static string Learning(DateTimeOffset readyAt) =>
-        $"Learning: the baseline needs more history, and alerts from {AlertMessage.Time(readyAt)} if the series keeps reporting.";
+    // Why a series is learning: too little history yet, or (shortened) more rows than a refresh reads for the least
+    // history, so it won't get there by waiting.
+    private static string Learning(DateTimeOffset readyAt, bool shortened, TimeSpan learned, TimeSpan minHistory) => shortened
+        ? $"Learning: only the last {AlertDuration.Format(WholeDays(learned))} of the series' history fit in Alerts:Anomaly:MaxRows rows, short of the "
+            + $"{AlertDuration.Format(minHistory)} it needs. Raise Alerts:Anomaly:MaxRows, widen the window or lower the least history."
+        : $"Learning: the baseline needs more history, and alerts from {AlertMessage.Time(readyAt)} if the series keeps reporting.";
+
+    // A span rounded down to whole days (at least a day), or to hours under a day.
+    private static TimeSpan WholeDays(TimeSpan span) => span >= TimeSpan.FromDays(1)
+        ? TimeSpan.FromDays(Math.Floor(span.TotalDays))
+        : TimeSpan.FromHours(Math.Max(1, Math.Floor(span.TotalHours)));
 
     private static AnomalyChart Empty(TimeSpan window, AnomalySettings settings, string status, string message, bool shortened = false, bool capped = false) =>
         new(AlertDuration.Format(window), settings.Sensitivity, AlertCondition.Name(settings.Direction), settings.MinDeviation,
-            status, message, null, null, null, [], null, null, shortened, capped);
+            status, message, null, null, null, [], null, null, Shortened: shortened, Capped: capped);
 
     private static int Days(int days) => Math.Clamp(days, 1, MaxDays);
 

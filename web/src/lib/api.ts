@@ -1743,7 +1743,7 @@ export type AlertAnomalyInput = {
   sensitivity?: number
   /** Default `both`. */
   direction?: AnomalyDirection
-  /** History a series needs before it can fire: a duration, at least `1d` (default `7d`). */
+  /** History a series needs before it can fire: a duration, at least `1d` (default `14d`). */
   minHistory?: string
   /** Least deviation from the expected value that fires (default 0). */
   minDeviation?: number
@@ -1766,6 +1766,10 @@ export type AlertAnomaly = Required<AlertAnomalyInput> & {
     ready: number
     /** While learning: when the first will have enough history. */
     readyAt: string | null
+    /** The latest start of what the baselines were learned from (the least history any was learned from). */
+    learnedFrom: string | null
+    /** A series had more history than one refresh reads: its oldest was left out. */
+    shortened: boolean
   }
 }
 
@@ -1863,6 +1867,8 @@ export type AnomalyChart = {
   historyFrom: string | null
   readyAt: string | null
   learnedAt: string | null
+  /** Where the series' baseline was learned from: later than `historyFrom` where its oldest history was left out. */
+  learnedFrom: string | null
   /** The series to choose from: a grouped query's groups (an ungrouped one has one, with an empty id). */
   groups: { id: string; name: string | null }[]
   group: string | null
@@ -1874,7 +1880,7 @@ export type AnomalyChart = {
     upper: (number | null)[]
     anomalies: boolean[]
   } | null
-  /** The history was longer than the server reads: the oldest was left out. */
+  /** The series' history was longer than the server reads: the oldest was left out (see `learnedFrom`). */
   shortened: boolean
   /** More groups than are learned: only those with the most history were. */
   capped: boolean
