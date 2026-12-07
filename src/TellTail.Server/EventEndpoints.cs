@@ -23,9 +23,39 @@ public static class EventEndpoints
         return api;
     }
 
-    /// <summary>Accepts a JSON array of events; all or none are stored (minus those below the key's minimum level).</summary>
-    private static async Task<IResult> IngestJson(JsonElement body, HttpContext http, CancellationToken cancellationToken)
+    /// <summary>
+    /// Accepts a JSON array of events; all or none are stored (minus those below the key's minimum level). 415 for a body
+    /// that isn't JSON, 400 for an empty or malformed one, 413 over the request body limit (a public key's cap, or the
+    /// server's).
+    /// </summary>
+    private static async Task<IResult> IngestJson(HttpContext http, CancellationToken cancellationToken)
     {
+        // Read here rather than bound, so its errors (400, 413) are answered by this endpoint, keeping a page's CORS
+        // headers, in every environment: bound, a malformed body is thrown past the endpoint in Development.
+        if (!http.Request.HasJsonContentType())
+        {
+            return TypedResults.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+        }
+
+        JsonElement body;
+        try
+        {
+            body = await http.Request.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        }
+        catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: "Request body is too large.");
+        }
+        catch (BadHttpRequestException ex)
+        {
+            // As a bound body answers: a malformed request (a bad chunk, ...) with its status.
+            return TypedResults.StatusCode(ex.StatusCode);
+        }
+        catch (JsonException)
+        {
+            return TypedResults.BadRequest();
+        }
+
         if (body.ValueKind != JsonValueKind.Array)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["body"] = ["Expected a JSON array of events."] });

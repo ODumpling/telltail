@@ -122,6 +122,24 @@ public sealed class EventIngestTests(TellTailFactory factory) : IClassFixture<Te
         Assert.Equal(HttpStatusCode.Unauthorized, (await _client.SendAsync(request, Ct)).StatusCode);
     }
 
+    // The endpoint reads its own body (for the 413's CORS headers): as a bound body did, a body that isn't JSON is 415, an
+    // empty or malformed one 400, and one that isn't an array a validation problem.
+    [Theory]
+    [InlineData("""[{"message":"ok"}]""", "text/plain", HttpStatusCode.UnsupportedMediaType)]
+    [InlineData("", "application/json", HttpStatusCode.BadRequest)]
+    [InlineData("""[{"message":""", "application/json", HttpStatusCode.BadRequest)]
+    [InlineData("""{"message":"not an array"}""", "application/json", HttpStatusCode.BadRequest)]
+    [InlineData("""[{"message":"charset"}]""", "application/json; charset=utf-8", HttpStatusCode.OK)]
+    public async Task Json_ingest_checks_the_body_as_before(string body, string contentType, HttpStatusCode expected)
+    {
+        var content = new StringContent(body, Encoding.UTF8);
+        content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
+
+        var response = await _client.PostAsync("/api/ingest/json", content, Ct);
+
+        Assert.Equal(expected, response.StatusCode);
+    }
+
     private Task<HttpResponseMessage> PostJson(string json) =>
         _client.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct);
 

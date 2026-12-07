@@ -48,9 +48,28 @@ public sealed class ApiKey
 
     public ApiKeyPermissions Permissions { get; set; } = ApiKeyPermissions.Ingest;
 
+    /// <summary>
+    /// A public (browser) key: meant to be embedded in web pages, so anyone can see it. Set at creation, never changed.
+    /// It only ingests (never <see cref="ApiKeyPermissions.Read"/>), only over HTTP from a browser page on one of
+    /// <see cref="AllowedOrigins"/> (with CORS), and is rate limited.
+    /// </summary>
+    public bool IsPublic { get; set; }
+
+    /// <summary>A public key's allowed browser origins, normalized (<see cref="ApiKeys.AllowedOrigins"/>); empty for other keys.</summary>
+    public List<string> AllowedOrigins { get; set; } = [];
+
+    /// <summary>A public key's request limit per minute across all clients; null takes the server default.</summary>
+    public int? RequestsPerMinute { get; set; }
+
+    /// <summary>A public key's request limit per minute per client address (IPv6: per /64); null takes the server default.</summary>
+    public int? ClientRequestsPerMinute { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset? RevokedAt { get; set; }
 
     public bool IsRevoked => RevokedAt is not null;
+
+    /// <summary>Whether the key may read events: it has the read permission and isn't public (a public key never reads).</summary>
+    public bool CanRead => Permissions.HasFlag(ApiKeyPermissions.Read) && !IsPublic;
 }

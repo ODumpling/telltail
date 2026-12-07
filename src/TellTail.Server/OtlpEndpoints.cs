@@ -1,6 +1,5 @@
 using System.IO.Compression;
 using Google.Protobuf;
-using Microsoft.AspNetCore.Http.Features;
 using OpenTelemetry.Proto.Collector.Logs.V1;
 using OpenTelemetry.Proto.Collector.Metrics.V1;
 using OpenTelemetry.Proto.Collector.Trace.V1;
@@ -29,7 +28,8 @@ public static class OtlpEndpoints
     {
         app.MapPost($"{Prefix}/logs", IngestLogs).WithName("OtlpLogs").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         app.MapPost($"{Prefix}/traces", IngestTraces).WithName("OtlpTraces").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
-        app.MapPost($"{Prefix}/metrics", IngestMetrics).WithName("OtlpMetrics").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        app.MapPost($"{Prefix}/metrics", IngestMetrics).WithName("OtlpMetrics").RequireAuthorization(ApiKeyAuthentication.IngestPolicy)
+            .RefusePublicKeys(); // browsers send logs and traces
         return app;
     }
 
@@ -154,10 +154,13 @@ public static class OtlpEndpoints
         return await store(request, encoding);
     }
 
-    /// <summary>The (decompressed) body, or null when it exceeds the request body limit.</summary>
+    /// <summary>
+    /// The (decompressed) body, or null when it exceeds the request body limit (a public key's cap when lower,
+    /// <see cref="BrowserIngest.BodyLimit"/>).
+    /// </summary>
     private static async Task<ReadOnlyMemory<byte>?> ReadBodyAsync(HttpContext http, OtlpEncoding encoding, CancellationToken cancellationToken)
     {
-        var limit = http.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize ?? DefaultMaxBodyBytes;
+        var limit = BrowserIngest.BodyLimit(http) ?? DefaultMaxBodyBytes;
         var contentEncoding = http.Request.Headers.ContentEncoding.ToString().Trim();
         await using var body = contentEncoding.ToLowerInvariant() switch
         {
