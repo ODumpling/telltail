@@ -14,6 +14,7 @@ import { Route as AlertsRouteImport } from './routes/alerts'
 import { Route as ChecksRouteImport } from './routes/checks'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as MetricsRouteImport } from './routes/metrics'
+import { Route as ProfilesRouteImport } from './routes/profiles'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as SignalsRouteImport } from './routes/signals'
@@ -68,6 +69,11 @@ const LoginRoute = LoginRouteImport.update({
 const MetricsRoute = MetricsRouteImport.update({
   id: '/metrics',
   path: '/metrics',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProfilesRoute = ProfilesRouteImport.update({
+  id: '/profiles',
+  path: '/profiles',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -227,6 +233,7 @@ export interface FileRoutesByFullPath {
   '/checks': typeof ChecksRoute
   '/login': typeof LoginRoute
   '/metrics': typeof MetricsRoute
+  '/profiles': typeof ProfilesRoute
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
@@ -264,6 +271,7 @@ export interface FileRoutesByTo {
   '/checks': typeof ChecksRoute
   '/login': typeof LoginRoute
   '/metrics': typeof MetricsRoute
+  '/profiles': typeof ProfilesRoute
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/workspaces': typeof WorkspacesRoute
@@ -301,6 +309,7 @@ export interface FileRoutesById {
   '/checks': typeof ChecksRoute
   '/login': typeof LoginRoute
   '/metrics': typeof MetricsRoute
+  '/profiles': typeof ProfilesRoute
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
@@ -340,6 +349,7 @@ export interface FileRouteTypes {
     | '/checks'
     | '/login'
     | '/metrics'
+    | '/profiles'
     | '/settings'
     | '/setup'
     | '/signals'
@@ -377,6 +387,7 @@ export interface FileRouteTypes {
     | '/checks'
     | '/login'
     | '/metrics'
+    | '/profiles'
     | '/setup'
     | '/signals'
     | '/workspaces'
@@ -413,6 +424,7 @@ export interface FileRouteTypes {
     | '/checks'
     | '/login'
     | '/metrics'
+    | '/profiles'
     | '/settings'
     | '/setup'
     | '/signals'
@@ -451,6 +463,7 @@ export interface RootRouteChildren {
   ChecksRoute: typeof ChecksRoute
   LoginRoute: typeof LoginRoute
   MetricsRoute: typeof MetricsRoute
+  ProfilesRoute: typeof ProfilesRoute
   SettingsRoute: typeof SettingsRouteWithChildren
   SetupRoute: typeof SetupRoute
   SignalsRoute: typeof SignalsRoute
@@ -501,6 +514,13 @@ declare module '@tanstack/react-router' {
       path: '/metrics'
       fullPath: '/metrics'
       preLoaderRoute: typeof MetricsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/profiles': {
+      id: '/profiles'
+      path: '/profiles'
+      fullPath: '/profiles'
+      preLoaderRoute: typeof ProfilesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -766,6 +786,7 @@ const rootRouteChildren: RootRouteChildren = {
   ChecksRoute: ChecksRoute,
   LoginRoute: LoginRoute,
   MetricsRoute: MetricsRoute,
+  ProfilesRoute: ProfilesRoute,
   SettingsRoute: SettingsRouteWithChildren,
   SetupRoute: SetupRoute,
   SignalsRoute: SignalsRoute,
