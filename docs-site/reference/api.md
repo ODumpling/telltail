@@ -204,6 +204,16 @@ Shared workspaces are seen by everyone and managed by Editors; personal ones onl
 | `DELETE` | `/api/workspaces/{id}` | Owner (shared: Editor) | Delete |
 | `PUT` | `/api/workspaces/default` | Viewer | `{ workspaceId }`: the caller's default workspace (null for none); needs sign-in |
 
+## Error groups
+
+See [Error groups](/features/error-groups). Times are ISO 8601; with neither `from` nor `to` the range is the last 24 hours (`to` alone: the 24 hours before it).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/errors` | Read | Groups with occurrences in `from`..`to`: `status` (`unresolved`, the default, includes regressed groups and ignores that ran out; `resolved`; `ignored`; `all`), `q` (text in the title, type, culprit or fingerprint), `service`, `environment`, `sort` (`lastSeen`, the default; `firstSeen`; `count`), `limit` (1-200, default 50) → `{ groups, from, to, bucketSeconds, total, counts, truncated }`. Each group: `{ fingerprint, title, type, culprit, source (event\|span), status, regressed, count, events, spans, firstSeen, lastSeen, services, sampleEventId, sampleTraceId, sampleSpanId, trend, resolvedAt, ignoredUntil, regressedAt, statusChangedAt, statusChangedBy }`, `trend` 24 counts over the range; `counts` the groups by status; `truncated` when more than 1000 groups occurred in the range (the most recently seen are read) |
+| `GET` | `/api/errors/{fingerprint}` | Read | One group over `from`..`to` → `{ group, from, to, bucketSeconds, sampleEvent, sampleSpan }`: `trend` of 60 counts, the latest event (with its exception) and, for span errors, the latest span; `404` for a group never recorded with no occurrence in the range |
+| `PUT` | `/api/errors/{fingerprint}/status` | Editor | `{ status, ignoredUntil? }`: `resolved` (an occurrence after now regresses it), `ignored` (for good, or until `ignoredUntil`, in the future) or `unresolved` → `{ fingerprint, status, regressed, resolvedAt, ignoredUntil, regressedAt, statusChangedAt, statusChangedBy }`; `404` for a group not yet recorded. Audited |
+
 ## Pinned events
 
 See [Pinned events](/features/pinned-events).

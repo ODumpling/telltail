@@ -129,7 +129,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         var committed = Enumerable.Range(0, 5).Select(i =>
@@ -158,7 +158,7 @@ public sealed class IngestPipelineTests
         var queue = new IngestQueue(options, metrics);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));

@@ -14,6 +14,7 @@ using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
+using TellTail.Data.Errors;
 using TellTail.Data.Forwarding;
 using TellTail.Data.HttpChecks;
 using TellTail.Data.IngestFilters;
@@ -70,6 +71,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
     public DbSet<Signal> Signals => Set<Signal>();
 
     public DbSet<PinnedEvent> PinnedEvents => Set<PinnedEvent>();
+
+    public DbSet<ErrorGroup> ErrorGroups => Set<ErrorGroup>();
 
     public DbSet<ComputedField> ComputedFields => Set<ComputedField>();
 
@@ -278,6 +281,17 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         pin.Property(p => p.Note).HasMaxLength(PinnedEvent.MaxNoteLength);
         pin.Property(p => p.PinnedById).HasMaxLength(PinnedEvent.MaxNameLength);
         pin.Property(p => p.PinnedByName).HasMaxLength(PinnedEvent.MaxNameLength);
+
+        var errorGroup = modelBuilder.Entity<ErrorGroup>();
+        errorGroup.HasKey(g => g.Fingerprint);
+        errorGroup.Property(g => g.Fingerprint).HasMaxLength(ErrorGroup.FingerprintLength).ValueGeneratedNever();
+        errorGroup.Property(g => g.Source).HasConversion<string>().HasMaxLength(16);
+        errorGroup.Property(g => g.Status).HasConversion<string>().HasMaxLength(16);
+        errorGroup.Property(g => g.Title).HasMaxLength(ErrorGroup.MaxTitleLength);
+        errorGroup.Property(g => g.Type).HasMaxLength(ErrorGroup.MaxTypeLength);
+        errorGroup.Property(g => g.Culprit).HasMaxLength(ErrorGroup.MaxCulpritLength);
+        errorGroup.Property(g => g.StatusChangedBy).HasMaxLength(ErrorGroup.MaxNameLength);
+        errorGroup.HasIndex(g => g.Status);
 
         // Deleting a user deletes their query history.
         var queryHistory = modelBuilder.Entity<QueryHistoryEntry>();

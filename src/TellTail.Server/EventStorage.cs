@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Cluster;
+using TellTail.Core.Errors;
 using TellTail.Core.Events;
 using TellTail.Core.Storage;
 using TellTail.Core.Traces;
@@ -13,8 +14,8 @@ namespace TellTail.Server;
 public static class EventStorage
 {
     /// <summary>
-    /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/> and <see cref="IEventQuery"/>
-    /// and <see cref="ISpanStore"/> / <see cref="ITraceQuery"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>
+    /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/> and <see cref="IEventQuery"/>,
+    /// <see cref="ISpanStore"/> / <see cref="ITraceQuery"/> and <see cref="IErrorGroupQuery"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>
     /// and the retention job). Embedded (default): DuckDB, with the background jobs that seal hot events and spans into
     /// Parquet segments and compact them; its writes go through <see cref="DualWriteStore"/>. ClickHouse: one database, no sealing. Without a
     /// configured provider, a cut-over event migration (<see cref="EventMigrationState"/>) selects ClickHouse.
@@ -42,6 +43,7 @@ public static class EventStorage
             builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
+            builder.Services.AddSingleton<IErrorGroupQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddHostedService<SegmentSealer>();
             builder.Services.AddSingleton<SegmentCompactor>();
             builder.Services.AddHostedService(sp => sp.GetRequiredService<SegmentCompactor>());
@@ -115,6 +117,7 @@ public static class EventStorage
         builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
+        builder.Services.AddSingleton<IErrorGroupQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
     }
 
     internal static void AddStorageOptions(this IHostApplicationBuilder builder) =>

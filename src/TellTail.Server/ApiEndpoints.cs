@@ -42,6 +42,7 @@ public static class ApiEndpoints
         api.MapTemplateEndpoints();
         api.MapWorkspaceEndpoints();
         api.MapPinEndpoints();
+        api.MapErrorEndpoints();
         api.MapQueryHistoryEndpoints();
         api.MapAuditEndpoints();
         app.MapClefIngest();

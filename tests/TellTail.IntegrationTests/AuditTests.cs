@@ -219,6 +219,13 @@ public sealed class AuditTests : IAsyncDisposable
                 return await admin.PostAsJsonAsync("/api/pins", new { eventId = eventId.ToString(), note = "evidence" }, Ct);
             }),
             ("UnpinEvent", AuditActions.EventUnpin, () => admin.DeleteAsync($"/api/pins/{eventId}", Ct)),
+            ("SetErrorGroupStatus", AuditActions.ErrorGroupStatus, async () =>
+            {
+                (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { message = "failed", exception = "System.Exception: secret-ish error text" } }, Ct)).EnsureSuccessStatusCode();
+                await _server.Services.GetRequiredService<ErrorGroupTracker>().WhenIdleAsync();
+                var group = (await admin.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events[0].ErrorGroup;
+                return await admin.PutAsJsonAsync($"/api/errors/{group}/status", new { status = "resolved" }, Ct);
+            }),
             ("ClearQueryHistory", AuditActions.QueryHistoryClear, async () =>
             {
                 (await admin.PostAsJsonAsync("/api/query-history", new { kind = "events", query = "'secret-ish search'" }, Ct)).EnsureSuccessStatusCode();

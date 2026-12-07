@@ -11,6 +11,7 @@ Every table of the metadata store, so a restored server is the one you backed up
 - API keys (hashes), with their applied properties, redaction rules, ingest filters and parsing pipelines
 - lookup tables (with their contents)
 - signals, dashboards, workspaces, saved queries and default workspaces, pinned events and query history
+- error groups (their titles and statuses; the occurrences are events and spans, in event storage)
 - alert rules with their state, groups and history, notification channels (with their secrets and tokens)
 - HTTP checks (with their headers and bodies), plugin instances (with their settings), forwarding outputs (with their API keys)
 - the default redaction rules, global ingest filters, global parsing pipeline and retention policy
