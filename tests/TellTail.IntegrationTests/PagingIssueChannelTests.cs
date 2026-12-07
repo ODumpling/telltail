@@ -369,8 +369,9 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
     [Fact]
     public async Task An_issue_channel_retries_a_connection_that_never_opened()
     {
-        // TLS that never completes: the connect timeout, a little shorter than the attempt's, says nothing was sent.
-        await using var server = TellTailFactory.With(new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:Webhook:Timeout"] = "00:00:00.500" });
+        // TLS that never completes: the connect timeout, a little shorter than the attempt's, says nothing was sent. The
+        // attempt is long enough that the connect timeout (300 ms sooner) fires first even on a busy machine.
+        await using var server = TellTailFactory.With(new Dictionary<string, string>(AlertTests.Settings()) { ["Alerts:Webhook:Timeout"] = "00:00:03" });
         using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var accepted = 0;
@@ -398,6 +399,13 @@ public sealed class PagingIssueChannelTests : IAsyncLifetime
             var channel = (await created.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
             var result = await (await client.PostAsync($"/api/alerts/channels/{channel}/test", null, Ct)).Content.ReadFromJsonAsync<JsonElement>(Ct);
             Assert.False(result.GetProperty("delivered").GetBoolean());
+            // Each connection is counted when the accept loop takes it from the backlog, which on a busy machine can lag
+            // behind the attempts the channel already gave up on.
+            for (var deadline = DateTime.UtcNow.AddSeconds(10); Volatile.Read(ref accepted) < 3 && DateTime.UtcNow < deadline;)
+            {
+                await Task.Delay(50, Ct);
+            }
+
             Assert.Equal(3, Volatile.Read(ref accepted));
         }
         finally
