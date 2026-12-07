@@ -9,6 +9,7 @@ export const tql: LanguageRegistration = {
     { name: 'string.quoted.double.tql', begin: '"', end: '"(?!")' },
     { name: 'variable.other.quoted.tql', begin: '`', end: '`(?!`)' },
     { name: 'support.variable.builtin.tql', match: '@[A-Za-z_][A-Za-z0-9_]*' },
+    { name: 'variable.other.computed.tql', match: '\\$[A-Za-z_][A-Za-z0-9_]*' },
     {
       name: 'keyword.control.tql',
       match: '(?i)\\b(and|or|not|like|ci_contains|matches|in|has|if|then|else|select|where|group|by|distinct)\\b',

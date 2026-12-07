@@ -3,12 +3,12 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
 
-/** Signed in; `/api/version` answers with a copy of `response`, events, signals, workspaces and query history are empty. */
+/** Signed in; `/api/version` answers with a copy of `response`, events, signals, computed fields, workspaces and query history are empty. */
 function stubFetch(response: Response) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
-    if (url === '/api/signals' || url === '/api/workspaces' || url.startsWith('/api/query-history')) return Response.json([])
+    if (url === '/api/signals' || url === '/api/computed-fields' || url === '/api/workspaces' || url.startsWith('/api/query-history')) return Response.json([])
     return url === '/api/version' ? response.clone() : Response.json({ events: [] })
   })
   vi.stubGlobal('fetch', fetchMock)

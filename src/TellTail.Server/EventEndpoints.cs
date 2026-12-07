@@ -2,8 +2,10 @@ using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
-using TellTail.Ingest;
+using TellTail.Data;
+using TellTail.Data.Computed;
 using TellTail.Data.Signals;
+using TellTail.Ingest;
 using TellTail.Query;
 
 namespace TellTail.Server;
@@ -16,6 +18,7 @@ public static class EventEndpoints
         api.MapGet("/events", Search).WithName("SearchEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         api.MapGet("/events/export", Export).WithName("ExportEvents").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         api.MapGet("/events/{id}", Get).WithName("GetEvent").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/events/{id}/computed", Computed).WithName("GetEventComputedFields").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         api.MapGet("/events/{id}/context", Context).WithName("GetEventContext").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         return api;
     }
@@ -174,6 +177,7 @@ public static class EventEndpoints
         string? filter, string? signals, DateTimeOffset? from, DateTimeOffset? to, SignalService signalService,
         QueryLimitOptions limits, TimeProvider time, CancellationToken cancellationToken)
     {
+        var computed = await signalService.ComputedFieldsAsync(cancellationToken);
         if (!SignalService.TryParseIds(signals, out var signalIds))
         {
             return (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] }));
@@ -184,7 +188,7 @@ public static class EventEndpoints
         {
             try
             {
-                predicate = TqlParser.Parse(filter);
+                predicate = TqlParser.Parse(filter, computed: computed);
             }
             catch (TqlException ex)
             {
@@ -200,7 +204,7 @@ public static class EventEndpoints
             return (null, tooWide);
         }
 
-        var (combined, signalError) = await signalService.CombineAsync(signalIds, predicate, cancellationToken);
+        var (combined, signalError) = await signalService.CombineAsync(signalIds, predicate, computed, cancellationToken);
         return signalError is null
             ? (combined, null)
             : (null, TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] }));
@@ -222,6 +226,64 @@ public static class EventEndpoints
         var found = await pins.GetEventAsync(guid, cancellationToken) ?? await FindAsync(query, guid, cancellationToken);
         return found is null ? TypedResults.NotFound() : TypedResults.Ok(found);
     }
+
+    /// <summary>
+    /// Every computed field's value for one event (found like <see cref="Get"/>), by name: computed here, as live tail
+    /// computes them, from the event as stored. A value is the property's JSON value, a number or text, or null when it
+    /// has none (a pattern that doesn't match, a missing property); <c>error</c> instead when the field's definition no
+    /// longer parses. Empty when there are no computed fields.
+    /// </summary>
+    private static async Task<IResult> Computed(
+        string id, IEventQuery query, PinService pins, MetadataDbContext db, TimeProvider time, CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(id, out var guid))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["id"] = ["An event id is a UUID."] });
+        }
+
+        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
+        if (computed.Names.Count == 0)
+        {
+            return TypedResults.Ok(Array.Empty<ComputedValueDto>());
+        }
+
+        var found = await pins.GetEventAsync(guid, cancellationToken) ?? await FindAsync(query, guid, cancellationToken);
+        if (found is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        CaseMapping? caseMapping = null;
+        var values = new List<ComputedValueDto>();
+        foreach (var name in computed.Names.Order(StringComparer.OrdinalIgnoreCase))
+        {
+            Operand definition;
+            try
+            {
+                definition = computed.Definition(name)!;
+            }
+            catch (TqlException ex)
+            {
+                values.Add(new ComputedValueDto(name, null, $"The definition doesn't parse: {ex.Message}"));
+                continue;
+            }
+
+            // lower() and upper() change case as the store does.
+            if (caseMapping is null && EventPredicate.ChangesCase(definition))
+            {
+                caseMapping = await query.CaseMappingAsync(cancellationToken);
+            }
+
+            values.Add(new ComputedValueDto(name, EventPredicate.CompileValue(definition, caseMapping, time)(found), null));
+        }
+
+        return TypedResults.Ok(values);
+    }
+
+    /// <param name="Name">The field's name, without the <c>$</c>.</param>
+    /// <param name="Value">The property's JSON value, a number or text; null when it has none.</param>
+    /// <param name="Error">Why there's no value: the definition no longer parses.</param>
+    public sealed record ComputedValueDto(string Name, object? Value, string? Error);
 
     /// <summary>Events per side <see cref="Context"/> returns by default.</summary>
     public const int DefaultContextLimit = 25;

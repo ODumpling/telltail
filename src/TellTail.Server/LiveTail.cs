@@ -397,6 +397,11 @@ public sealed class TailHub(
     // Compiled once per subscription; it then runs on every committed event, so it must be cheap.
     private async Task<Func<LogEvent, bool>?> CompileFilterAsync(string? filter, int[] signals, CancellationToken cancellationToken)
     {
+        // Read now, from the shared store, as the search endpoints read them: computed fields (as they are when the
+        // subscription starts) and the signals' filters.
+        await using var scope = scopes.CreateAsyncScope();
+        var signalService = scope.ServiceProvider.GetRequiredService<SignalService>();
+        var computed = await signalService.ComputedFieldsAsync(cancellationToken);
         Predicate? predicate = null;
         if (!string.IsNullOrWhiteSpace(filter))
         {
@@ -407,7 +412,7 @@ public sealed class TailHub(
 
             try
             {
-                predicate = TqlParser.Parse(filter);
+                predicate = TqlParser.Parse(filter, computed: computed);
             }
             catch (TqlException ex)
             {
@@ -423,9 +428,7 @@ public sealed class TailHub(
 
         if (ids.Length > 0)
         {
-            // Read now, from the shared store: the same filter the search endpoints combine.
-            await using var scope = scopes.CreateAsyncScope();
-            var (combined, error) = await scope.ServiceProvider.GetRequiredService<SignalService>().CombineAsync(ids, predicate, cancellationToken);
+            var (combined, error) = await signalService.CombineAsync(ids, predicate, computed, cancellationToken);
             predicate = error is null ? combined : throw new HubException(error);
         }
 

@@ -137,6 +137,14 @@ Each object is saved as the API would save it, with the same checks, and recorde
 create or update (`Imported from a template; changed filter, group`); the import itself is one `template.import` entry
 with the counts.
 
+### Computed fields
+
+Templates don't hold [computed fields](/features/computed-fields). A signal, dashboard panel or alert rule whose query
+uses one (`$user = 'alice'`) imports only into a server that has a field of that name: elsewhere its query doesn't
+parse (`Unknown computed field $user`), so the import is refused, like any invalid query. Create the fields on the
+target server first (**Settings › Computed fields** or the [API](/reference/api#computed-fields)), with definitions that
+fit the queries.
+
 ### Dry run
 
 A dry run works out and checks the whole import, then saves nothing. Its plan lists every object with what the import
@@ -154,7 +162,8 @@ exists spelled another way takes the server's spelling, since renaming the group
 
 Signals and dashboards belong to the server, not to a user: everyone sees them, and Editors change them, whoever
 created them. An import doesn't change that; it doesn't add them to any [workspace](/features/workspaces), which aren't
-part of templates (nor are HTTP checks, saved queries, pinned events or settings). Notification channels and alert
+part of templates (nor are HTTP checks, [computed fields](/features/computed-fields), saved queries, pinned events or
+settings). Notification channels and alert
 rules are seen by everyone too, but only Editors see a channel's URL and settings, which is why exporting needs the
 Editor role.
 

@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
 using TellTail.Data.Alerts;
+using TellTail.Data.Computed;
 using TellTail.Data.Signals;
 using TellTail.Query;
 
@@ -123,6 +124,8 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     /// <summary>The new rule, or why the input is invalid.</summary>
     public async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> CreateAsync(AlertRuleInput input, CancellationToken cancellationToken = default)
     {
+        // One that uses computed fields is checked and saved holding their lock, so none it uses goes meanwhile.
+        await using var locked = ComputedFieldStore.UseComputedFields(input.Query) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var now = time.GetUtcNow();
         var rule = new AlertRule { Title = "", Query = "", CreatedAt = now };
         if (await ApplyAsync(input, rule, cancellationToken) is { } errors)
@@ -132,7 +135,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
 
         rule.UpdatedAt = now;
         db.AlertRules.Add(rule);
-        return await SaveAsync(rule, cancellationToken);
+        return await SaveAsync(rule, locked, cancellationToken);
     }
 
     /// <summary>
@@ -142,6 +145,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     public async Task<(AlertRule? Before, AlertRule? Rule, AlertRuleErrors? Errors)> UpdateAsync(
         int id, AlertRuleInput input, CancellationToken cancellationToken = default)
     {
+        await using var locked = ComputedFieldStore.UseComputedFields(input.Query) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var rule = await db.AlertRules.Include(r => r.Channels).Include(r => r.ChannelStates).Include(r => r.Signals).AsSplitQuery()
             .SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
         if (rule is null)
@@ -173,7 +177,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         // that channel. The others keep their state.
         rule.UpdatedAt = time.GetUtcNow();
         rule.LastEvaluatedAt = null;
-        var (saved, saveErrors) = await SaveAsync(rule, cancellationToken);
+        var (saved, saveErrors) = await SaveAsync(rule, locked, cancellationToken);
         return saveErrors is null ? (before, saved, null) : (null, null, saveErrors);
     }
 
@@ -181,7 +185,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
     /// Saves a created or updated rule; a conflict if a chosen channel or signal was deleted after it was checked, or
     /// the rule or its channels changed meanwhile.
     /// </summary>
-    private async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> SaveAsync(AlertRule rule, CancellationToken cancellationToken)
+    private async Task<(AlertRule? Rule, AlertRuleErrors? Errors)> SaveAsync(AlertRule rule, ComputedFieldLock? locked, CancellationToken cancellationToken)
     {
         var channelIds = rule.Channels.Select(c => c.Id).ToArray();
         var signalIds = rule.Signals.Select(s => s.Id).ToArray();
@@ -196,6 +200,11 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         try
         {
             await db.SaveChangesAsync(cancellationToken);
+            if (locked is not null)
+            {
+                await locked.CommitAsync(cancellationToken);
+            }
+
             return (rule, null);
         }
         catch (DbUpdateException ex)
@@ -259,7 +268,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         var query = input.Query?.Trim() ?? "";
         try
         {
-            AlertQuery.Parse(query);
+            AlertQuery.Parse(query, await db.LoadComputedFieldsAsync(cancellationToken));
         }
         catch (TqlException ex)
         {

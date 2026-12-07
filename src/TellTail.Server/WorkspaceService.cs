@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using TellTail.Data;
+using TellTail.Data.Computed;
 using TellTail.Data.QueryHistory;
 using TellTail.Data.Workspaces;
 using TellTail.Query;
@@ -313,9 +314,11 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
         }
         else
         {
+            // New queries parse with the computed fields as they are now (read once, only if there are any).
+            var computed = inputs.Length > firstNewQuery ? await db.LoadComputedFieldsAsync(cancellationToken) : null;
             for (var i = 0; i < inputs.Length; i++)
             {
-                if (ValidateQuery(inputs[i], $"queries[{i}]", errors, check: i >= firstNewQuery) is { } query)
+                if (ValidateQuery(inputs[i], $"queries[{i}]", errors, i >= firstNewQuery ? computed : null) is { } query)
                 {
                     queries.Add(query);
                 }
@@ -334,7 +337,7 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
         return null;
     }
 
-    private static SavedQuery? ValidateQuery(SavedQueryInput? input, string key, Dictionary<string, string[]> errors, bool check)
+    private static SavedQuery? ValidateQuery(SavedQueryInput? input, string key, Dictionary<string, string[]> errors, ComputedFields? computed)
     {
         var before = errors.Count;
         var title = input?.Title?.Trim() ?? "";
@@ -364,15 +367,15 @@ public sealed partial class WorkspaceService(MetadataDbContext db, TimeProvider 
         {
             errors[$"{key}.query"] = [$"Use at most {QueryHistoryEntry.MaxQueryLength} characters."];
         }
-        else if (check && kind is { } k)
+        else if (computed is not null && kind is { } k)
         {
             try
             {
                 _ = k switch
                 {
-                    QueryKind.Aggregates => (object)TqlParser.ParseAggregate(text),
+                    QueryKind.Aggregates => (object)TqlParser.ParseAggregate(text, computed),
                     QueryKind.Traces => TqlParser.Parse(text, TqlTarget.Spans),
-                    _ => TqlParser.Parse(text),
+                    _ => TqlParser.Parse(text, computed: computed),
                 };
             }
             catch (TqlException ex)

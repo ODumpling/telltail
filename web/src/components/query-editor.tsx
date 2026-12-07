@@ -15,7 +15,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { propertiesQuery } from '@/lib/api'
+import { computedFieldsQuery, propertiesQuery } from '@/lib/api'
 import { builtIns, spanBuiltIns, tqlCompletions, tqlHighlightStyle, tqlLanguage } from '@/lib/tql'
 
 /** Where a parse error is, in UTF-16 offsets (the server's `position`/`length`). */
@@ -124,10 +124,14 @@ export function QueryEditor({
   const view = useRef<EditorView | null>(null)
   const { data: eventCatalog } = useQuery({ ...propertiesQuery, enabled: target === 'events' })
   const catalog = target === 'events' ? eventCatalog : undefined
+  // Span filters can't use computed fields.
+  const { data: computedFields } = useQuery({ ...computedFieldsQuery, enabled: target === 'events' })
+  // A field that stands for an attribute (not a built-in, @...) is one typeof() takes.
+  const computed = target === 'events' ? computedFields?.map((f) => ({ name: f.name, attribute: f.type === 'property' && !f.definition.startsWith('@') })) : undefined
   // Read by the long-lived editor extensions, so they always see the latest values.
-  const latest = useRef({ catalog, onChange, onSubmit, history })
+  const latest = useRef({ catalog, computed, onChange, onSubmit, history })
   useEffect(() => {
-    latest.current = { catalog, onChange, onSubmit, history }
+    latest.current = { catalog, computed, onChange, onSubmit, history }
   })
   // Which recent query ↑/↓ shows (-1: the typed text, kept in `draft`). Any edit starts over from the typed text.
   const recall = useRef({ index: -1, draft: '' })
@@ -193,7 +197,7 @@ export function QueryEditor({
           syntaxHighlighting(tqlHighlightStyle),
           // Nothing is preselected, so Enter runs the text as typed; after arrowing to a suggestion, Enter accepts it
           // (the completion keymap takes precedence over Enter-to-run below).
-          autocompletion({ override: [tqlCompletions(() => latest.current.catalog, target === 'spans' ? spanBuiltIns : builtIns)], icons: false, selectOnOpen: false }),
+          autocompletion({ override: [tqlCompletions(() => latest.current.catalog, target === 'spans' ? spanBuiltIns : builtIns, () => latest.current.computed)], icons: false, selectOnOpen: false }),
           keymap.of([
             ...closeBracketsKeymap,
             {

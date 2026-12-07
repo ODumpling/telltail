@@ -61,6 +61,7 @@ function stubApi(role: Role, { pinned = null as Pin | null, event = true, routes
       return new Response(null, { status: 204 })
     }
     if (url === `/api/pins/${id}`) return current ? Response.json(current) : new Response(null, { status: 404 })
+    if (url === `/api/events/${id}/computed`) return Response.json([])
     if (url === `/api/events/${id}`) return event || current ? Response.json(stored) : new Response(null, { status: 404 })
     if (url.startsWith('/api/events')) return Response.json({ events: event ? [stored] : [] })
     return new Response(null, { status: 404 })

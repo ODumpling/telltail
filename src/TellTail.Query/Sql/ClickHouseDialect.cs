@@ -88,6 +88,11 @@ public sealed class ClickHouseDialect : ISqlDialect
 
     public string Matches(string expression, string pattern) => $"match({expression}, {pattern})";
 
+    // extract takes the first capturing group, or the whole match without one (RegexPattern adds no group); it gives ''
+    // when nothing matches, so whether it matches is tested first.
+    public string Extract(string expression, string pattern, int groups) =>
+        $"if(match({expression}, {pattern}), extract({expression}, {pattern}), NULL)";
+
     // JSONExtractRaw re-serializes compactly, so equal values give equal text, and a double that is a whole number
     // becomes an integer (1.0 → 1, -0.0 → -0, written as 0 here); other numbers are keyed like the embedded store's.
     // An object or array holding a whole double of 2^64 to 1e21 has it with a fraction (see Repair).
