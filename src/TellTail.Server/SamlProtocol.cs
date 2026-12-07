@@ -261,7 +261,7 @@ internal sealed class SamlServiceProvider(
             logger.LogWarning("SAML response refused ({Type}): {Message}", e.GetType().Name, e.Message);
             return Refused(e switch
             {
-                InvalidSignatureException => "invalid or missing signature",
+                InvalidSignatureException or CryptographicException => "invalid or missing signature",
                 SecurityTokenInvalidAudienceException => "wrong audience",
                 SecurityTokenExpiredException or SecurityTokenNotYetValidException or SecurityTokenNoExpirationException => "expired or not yet valid",
                 Saml2RequestException when e.Message.Contains("expired", StringComparison.OrdinalIgnoreCase) => "expired or not yet valid",

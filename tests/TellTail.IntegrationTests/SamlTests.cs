@@ -1,0 +1,813 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography.X509Certificates;
+using System.Xml;
+using ITfoxtec.Identity.Saml2;
+using ITfoxtec.Identity.Saml2.Schemas;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// SAML sign-in against <see cref="FakeSamlIdp"/>: provisioning, linking, role mapping, and every response that must be
+/// refused (unsigned, tampered, wrapped, wrong audience or recipient, expired, replayed, for another request or browser).
+/// </summary>
+public sealed class SamlTests : IAsyncDisposable
+{
+    private const string Groups = "groups";
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly FakeSamlIdp _idp = new();
+    private readonly List<TellTailFactory> _servers = [];
+    private readonly List<string> _files = [];
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var server in _servers)
+        {
+            await server.DisposeAsync();
+        }
+
+        foreach (var file in _files)
+        {
+            File.Delete(file);
+        }
+
+        SqliteConnection.ClearAllPools();
+    }
+
+    [Fact]
+    public async Task Without_configuration_there_is_no_saml_sign_in()
+    {
+        var server = Track(new TellTailFactory());
+        var client = server.CreateClient();
+
+        Assert.Null((await client.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.Saml);
+        foreach (var path in new[] { "/api/auth/saml/login", "/api/auth/saml/metadata", "/api/auth/saml/complete" })
+        {
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(path, Ct)).StatusCode);
+        }
+
+        // Not exempt from the CSRF header either while SAML is off.
+        var acs = await client.PostAsync("/api/auth/saml/acs", Form("x"), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, acs.StatusCode);
+    }
+
+    [Fact]
+    public async Task Auto_provisions_a_new_user_with_the_default_role_and_reuses_it_next_time()
+    {
+        var server = Server(("AutoProvision", "true"), ("DisplayName", "Acme SAML"));
+        var admin = server.CreateAuthenticatedClient();
+        Assert.Equal("Acme SAML", (await admin.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.Saml!.DisplayName);
+
+        var attributes = new Dictionary<string, string[]> { ["email"] = ["dana@corp.test"] };
+        var (browser, response) = await SignInAsync(server, id => Valid(id) with { NameId = "dana-id", Attributes = attributes }, redirect: "/traces?x=1");
+
+        Assert.Equal("/traces?x=1", response.Headers.Location!.OriginalString);
+        var cookie = Assert.Single(response.Headers.GetValues("Set-Cookie"), c => c.StartsWith(UserAuthentication.CookieName + "=", StringComparison.Ordinal));
+        Assert.Contains("samesite=strict", cookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(new UserDto("dana@corp.test", "Viewer"), (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+        Assert.Equal(HttpStatusCode.OK, (await browser.GetAsync("/api/events", Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await browser.GetAsync("/api/users", Ct)).StatusCode);
+
+        // The same NameID is the same user, whatever the attributes say now.
+        await SignInAsync(server, id => Valid(id) with { NameId = "dana-id", Attributes = new() { ["email"] = ["other@corp.test"] } });
+        var users = await Users(admin);
+        var dana = Assert.Single(users, u => u.UserName == "dana@corp.test");
+        Assert.True(dana.Sso);
+        Assert.False(dana.Ldap);
+        Assert.Equal(2, users.Count);
+        Assert.Equal(
+            [
+                ("auth.login", "user", "dana@corp.test", "SAML"),
+                ("auth.login", "user", "dana@corp.test", "SAML"),
+                ("user.create", "system", "SAML", "Role: Viewer; auto-provisioned"),
+            ],
+            (await Audit(admin, "")).Take(3));
+
+        await using var scope = server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        var login = await db.UserLogins.SingleAsync(l => l.UserId == dana.Id, Ct);
+        Assert.Equal(($"saml:{FakeSamlIdp.EntityId}", "dana-id"), (login.LoginProvider, login.ProviderKey));
+    }
+
+    [Fact]
+    public async Task Names_new_users_from_the_user_name_attribute_or_the_name_id()
+    {
+        var server = Server(("AutoProvision", "true"), ("UserNameAttribute", "uid"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await SignInAsync(server, id => Valid(id) with { NameId = "n-1", Attributes = new() { ["uid"] = ["erin"], ["email"] = ["e@corp.test"] } });
+
+        // Several values of the user name attribute: none is the name; the email is.
+        await SignInAsync(server, id => Valid(id) with { NameId = "n-2", Attributes = new() { ["uid"] = ["a", "b"], ["email"] = ["f@corp.test"] } });
+
+        // Nothing else: the NameID.
+        await SignInAsync(server, id => Valid(id) with { NameId = "frank@corp.test" });
+
+        Assert.Equal(["admin", "erin", "f@corp.test", "frank@corp.test"], (await Users(admin)).Select(u => u.UserName).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task Without_auto_provisioning_unknown_users_are_refused_even_with_a_mapped_role()
+    {
+        var server = Server(("Roles:Admin:0", "telltail-admins"));
+        var admin = server.CreateAuthenticatedClient();
+
+        var (_, refused) = await SignInAsync(server, id => Valid(id) with { NameId = "a@corp.test", Attributes = new() { [Groups] = ["telltail-admins"] } });
+
+        Assert.Equal("/login?error=denied", refused.Headers.Location!.OriginalString);
+        Assert.False(refused.Headers.TryGetValues("Set-Cookie", out var cookies) && cookies.Any(c => c.StartsWith(UserAuthentication.CookieName + "=", StringComparison.Ordinal)));
+        Assert.Single(await Users(admin));
+        Assert.Equal(
+            [("auth.login", "anonymous", "a@corp.test", "SAML refused: unknown user and auto-provisioning is off")],
+            await Audit(admin, "outcome=failure"));
+    }
+
+    [Fact]
+    public async Task Role_mapping_is_applied_again_at_every_sign_in()
+    {
+        var server = Server(("AutoProvision", "true"), ("RoleAttribute", "role"), ("Roles:Editor:0", "editors"), ("Roles:Admin:0", "admins"));
+        var admin = server.CreateAuthenticatedClient();
+
+        var (browser, _) = await SignInAsync(server, id => Valid(id) with { NameId = "c", Attributes = new() { ["role"] = ["editors", "unmapped"] } });
+        Assert.Equal("Editor", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+
+        (browser, _) = await SignInAsync(server, id => Valid(id) with { NameId = "c", Attributes = new() { ["role"] = ["editors", "admins"] } });
+        Assert.Equal("Admin", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+
+        // Value gone: back to the default role.
+        await SignInAsync(server, id => Valid(id) with { NameId = "c" });
+        Assert.Equal("Viewer", (await Users(admin)).Single(u => u.UserName == "c").Role);
+        Assert.Contains(("user.role_change", "system", "SAML", "Role: Admin → Viewer (role mapping)"), await Audit(admin, ""));
+    }
+
+    [Fact]
+    public async Task Default_role_none_refuses_users_no_value_maps()
+    {
+        var server = Server(("AutoProvision", "true"), ("DefaultRole", "none"), ("Roles:Editor:0", "editors"));
+        var admin = server.CreateAuthenticatedClient();
+
+        var (_, refused) = await SignInAsync(server, id => Valid(id) with { NameId = "n" });
+        Assert.Equal("/login?error=denied", refused.Headers.Location!.OriginalString);
+
+        await SignInAsync(server, id => Valid(id) with { NameId = "n", Attributes = new() { [Groups] = ["editors"] } });
+        Assert.Equal("Editor", (await Users(admin)).Single(u => u.UserName == "n").Role);
+
+        // Removed from the group: refused, and keeps the role it had.
+        (_, refused) = await SignInAsync(server, id => Valid(id) with { NameId = "n" });
+        Assert.Equal("/login?error=denied", refused.Headers.Location!.OriginalString);
+        Assert.Contains(("auth.login", "user", "n", "SAML refused: no attribute value grants a role"), await Audit(admin, "outcome=failure"));
+    }
+
+    [Fact]
+    public async Task Role_mapping_never_demotes_the_last_enabled_admin()
+    {
+        var server = Server(("AutoProvision", "true"), ("Roles:Admin:0", "admins"));
+        var local = server.CreateAuthenticatedClient();
+        var (sso, _) = await SignInAsync(server, id => Valid(id) with { NameId = "g", Attributes = new() { [Groups] = ["admins"] } });
+        var localId = (await Users(local)).Single(u => u.UserName == TellTailFactory.AdminUserName).Id;
+        sso.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        (await sso.PatchAsJsonAsync($"/api/users/{localId}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+
+        var (again, _) = await SignInAsync(server, id => Valid(id) with { NameId = "g" });
+
+        Assert.Equal("Admin", (await again.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+    }
+
+    [Fact]
+    public async Task Local_users_are_linked_only_when_allowed_by_exact_name_and_never_an_admin()
+    {
+        var server = Server(("AutoProvision", "true"), ("UserNameAttribute", "uid"));
+        var admin = server.CreateAuthenticatedClient();
+        await CreateUserAsync(admin, "bob", "Editor");
+
+        // LinkLocalUsers off: a new user, never the local bob.
+        var (other, _) = await SignInAsync(server, id => Valid(id) with { NameId = "bob-id", Attributes = new() { ["uid"] = ["bob"] } });
+        Assert.Equal(new UserDto("bob-2", "Viewer"), (await other.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+
+        var linking = Server(("AutoProvision", "true"), ("UserNameAttribute", "uid"), ("LinkLocalUsers", "true"));
+        admin = linking.CreateAuthenticatedClient();
+        await CreateUserAsync(admin, "carol", "Editor");
+        await CreateUserAsync(admin, "dave", "Editor");
+
+        // Only the exact name (ASCII case aside): not with spaces, other letters that look alike, or several values.
+        foreach (var (nameId, uid) in new[] { ("c-1", new[] { " carol" }), ("c-2", ["cаrol"]), ("c-3", ["carol", "dave"]) })
+        {
+            var (browser, _) = await SignInAsync(linking, id => Valid(id) with { NameId = nameId, Attributes = new() { ["uid"] = uid } });
+            Assert.NotEqual("carol", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+        }
+
+        var (carol, _) = await SignInAsync(linking, id => Valid(id) with { NameId = "carol-id", Attributes = new() { ["uid"] = ["CAROL"] } });
+        Assert.Equal(new UserDto("carol", "Editor"), (await carol.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+        Assert.Contains(("user.link", "system", "SAML", "Linked to a SAML identity by user name; password removed"), await Audit(admin, ""));
+        Assert.True((await Users(admin)).Single(u => u.UserName == "carol").Sso);
+
+        // Linking removed carol's TellTail password: the identity provider is the only way in now.
+        var password = linking.CreateClient();
+        password.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        var passwordLogin = await password.PostAsJsonAsync("/api/auth/login", new { userName = "carol", password = TellTailFactory.AdminPassword }, Ct);
+        Assert.Equal(HttpStatusCode.Unauthorized, passwordLogin.StatusCode);
+
+        // A linked user isn't linked again to another identity of the same name, and an Admin never is.
+        var (again, _) = await SignInAsync(linking, id => Valid(id) with { NameId = "carol-2", Attributes = new() { ["uid"] = ["carol"] } });
+        Assert.StartsWith("carol-", (await again.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+        var (notAdmin, _) = await SignInAsync(linking, id => Valid(id) with { NameId = "admin-id", Attributes = new() { ["uid"] = ["admin"] } });
+        Assert.Equal(new UserDto("admin-2", "Viewer"), (await notAdmin.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+    }
+
+    [Fact]
+    public async Task A_comment_in_the_name_id_neither_breaks_the_signature_nor_cuts_the_name_short()
+    {
+        var server = Server(("AutoProvision", "true"), ("LinkLocalUsers", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        await CreateUserAsync(admin, "alice@corp.test", "Editor");
+
+        var (browser, _) = await SignInAsync(server, id => FakeSamlIdp.Tamper(_idp.Respond(Valid(id) with { NameId = "alice@corp.test.evil.test" }), (xml, ns) =>
+        {
+            var nameId = (XmlElement)xml.SelectSingleNode("//saml:Assertion/saml:Subject/saml:NameID", ns)!;
+            nameId.InnerXml = "alice@corp.test<!---->.evil.test";
+        }));
+
+        Assert.Equal(new UserDto("alice@corp.test.evil.test", "Viewer"), (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+    }
+
+    [Fact]
+    public async Task Disabled_users_cannot_sign_in_and_their_sessions_end()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        var (browser, _) = await SignInAsync(server, id => Valid(id) with { NameId = "d" });
+        var id = (await Users(admin)).Single(u => u.UserName == "d").Id;
+
+        (await admin.PatchAsJsonAsync($"/api/users/{id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await browser.GetAsync("/api/events", Ct)).StatusCode);
+        var (_, refused) = await SignInAsync(server, requestId => Valid(requestId) with { NameId = "d" });
+        Assert.Equal("/login?error=denied", refused.Headers.Location!.OriginalString);
+        Assert.Contains(("auth.login", "user", "d", "SAML refused: the user is disabled or locked out"), await Audit(admin, "outcome=failure"));
+    }
+
+    [Fact]
+    public async Task Refused_until_setup_is_done()
+    {
+        var server = Server(("AutoProvision", "true"), ("Roles:Admin:0", "admins"));
+
+        var (_, refused) = await SignInAsync(server, id => Valid(id) with { NameId = "e", Attributes = new() { [Groups] = ["admins"] } });
+
+        Assert.Equal("/login?error=denied", refused.Headers.Location!.OriginalString);
+        Assert.True((await server.CreateClient().GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.SetupRequired);
+    }
+
+    [Fact]
+    public async Task Sends_a_request_for_a_persistent_name_id_with_the_assertion_consumer_and_never_redirects_off_site()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+        var browser = Browser(server);
+
+        var start = await browser.GetAsync("/api/auth/saml/login?redirect=//evil.test/x", Ct);
+
+        Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
+        var (request, requestId, query) = FakeSamlIdp.ReadRequest(start.Headers.Location!);
+        Assert.Null(query["Signature"]);
+        var root = request.DocumentElement!;
+        Assert.Equal(("AuthnRequest", FakeSamlIdp.AcsUrl, FakeSamlIdp.SsoUrl), (root.LocalName, root.GetAttribute("AssertionConsumerServiceURL"), root.GetAttribute("Destination")));
+        Assert.Equal("urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST", root.GetAttribute("ProtocolBinding"));
+        Assert.Equal(FakeSamlIdp.SpEntityId, root["Issuer", "urn:oasis:names:tc:SAML:2.0:assertion"]!.InnerText);
+        Assert.Equal(FakeSamlIdp.Persistent, root["NameIDPolicy", "urn:oasis:names:tc:SAML:2.0:protocol"]!.GetAttribute("Format"));
+
+        // The state cookie: per request, only for the SAML endpoints, Lax (sent on the redirect after the cross-site POST).
+        var state = Assert.Single(start.Headers.GetValues("Set-Cookie"));
+        Assert.StartsWith($"TellTail.Saml.{requestId}=", state, StringComparison.Ordinal);
+        Assert.Contains("path=/api/auth/saml", state, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("samesite=lax", state, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("httponly", state, StringComparison.OrdinalIgnoreCase);
+
+        var acs = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(requestId))));
+        Assert.Equal(HttpStatusCode.SeeOther, acs.StatusCode);
+        var complete = await browser.GetAsync(acs.Headers.Location, Ct);
+        Assert.Equal("/events", complete.Headers.Location!.OriginalString);
+
+        // The state cookie is gone.
+        Assert.Contains(complete.Headers.GetValues("Set-Cookie"), c => c.StartsWith($"TellTail.Saml.{requestId}=;", StringComparison.Ordinal));
+        foreach (var offSite in new[] { "/\t/evil.test/x", "/\\evil.test", "https://evil.test", "/api/auth/logout" })
+        {
+            var (_, ok) = await SignInAsync(server, Valid, redirect: offSite);
+            Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+        }
+    }
+
+    [Fact]
+    public async Task The_assertion_consumer_needs_no_csrf_header_but_the_browser_that_started_the_sign_in()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        // The attacker signs in at the identity provider for a request they started, then makes the victim's browser
+        // post their response (login CSRF): it is validated, but the victim's browser has no state for that request.
+        var (attacker, requestId) = await StartAsync(server);
+        var response = FakeSamlIdp.Encode(_idp.Respond(Valid(requestId) with { NameId = "mallory" }));
+        var victim = Browser(server);
+        var acs = await PostAsync(victim, response);
+        Assert.Equal(HttpStatusCode.SeeOther, acs.StatusCode);
+        var refused = await victim.GetAsync(acs.Headers.Location, Ct);
+        Assert.Equal("/login?error=failed", refused.Headers.Location!.OriginalString);
+        Assert.Null((await victim.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+
+        // The victim's own unrelated sign-in in progress doesn't help: the state is per request.
+        await StartAsync(server, victim);
+        refused = await victim.GetAsync(acs.Headers.Location, Ct);
+        Assert.Equal("/login?error=failed", refused.Headers.Location!.OriginalString);
+        Assert.Equal(
+            [("auth.login", "anonymous", "mallory", "SAML refused: this browser didn't start the sign-in (no matching state cookie)")],
+            (await Audit(admin, "outcome=failure")).Take(1));
+
+        // A forged or changed ticket is refused.
+        foreach (var ticket in new[] { "forged", acs.Headers.Location!.OriginalString.Split("ticket=")[1][..^4] })
+        {
+            var forged = await attacker.GetAsync($"/api/auth/saml/complete?ticket={ticket}", Ct);
+            Assert.Equal("/login?error=failed", forged.Headers.Location!.OriginalString);
+        }
+
+        // Other auth POSTs still need the header.
+        var login = await Browser(server).PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = TellTailFactory.AdminPassword }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, login.StatusCode);
+    }
+
+    [Fact]
+    public async Task A_response_or_its_sign_in_is_used_once()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        var (browser, requestId) = await StartAsync(server);
+        var response = FakeSamlIdp.Encode(_idp.Respond(Valid(requestId)));
+
+        var first = await PostAsync(browser, response);
+        Assert.Equal(HttpStatusCode.SeeOther, first.StatusCode);
+
+        // Replayed, in this browser or another: refused at once.
+        foreach (var replay in new[] { browser, Browser(server) })
+        {
+            var again = await PostAsync(replay, response);
+            Assert.Equal("/login?error=failed", again.Headers.Location!.OriginalString);
+        }
+
+        Assert.Equal("/events", (await browser.GetAsync(first.Headers.Location, Ct)).Headers.Location!.OriginalString);
+
+        // The ticket again (even with the state cookie put back): refused.
+        await StartAsync(server, browser);
+        Assert.Equal("/login?error=failed", (await browser.GetAsync(first.Headers.Location, Ct)).Headers.Location!.OriginalString);
+
+        Assert.Contains(("auth.login", "anonymous", "u-1", "SAML refused: the assertion was used before (replayed)"), await Audit(admin, "outcome=failure"));
+    }
+
+    [Fact]
+    public async Task Refuses_responses_that_are_unsigned_tampered_or_signed_by_another_key()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Unsigned = true }), "invalid or missing signature");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { SignWith = FakeSamlIdp.CreateCertificate("idp.test") }), "invalid or missing signature");
+        await AssertRefusedAsync(
+            server,
+            id => FakeSamlIdp.Tamper(_idp.Respond(Valid(id) with { NameId = "mallory" }), (xml, ns) => xml.SelectSingleNode("//saml:Assertion/saml:Subject/saml:NameID", ns)!.InnerText = "admin"),
+            "invalid or missing signature");
+
+        // A signed response whose (unsigned) assertion was changed.
+        await AssertRefusedAsync(
+            server,
+            id => FakeSamlIdp.Tamper(
+                _idp.Respond(Valid(id) with { Sign = Saml2AuthnResponseSignTypes.SignResponse }),
+                (xml, ns) => xml.SelectSingleNode("//saml:Assertion/saml:Subject/saml:NameID", ns)!.InnerText = "admin"),
+            "invalid or missing signature");
+
+        // An unsigned response around a signed assertion whose signature was removed.
+        await AssertRefusedAsync(
+            server,
+            id => FakeSamlIdp.Tamper(_idp.Respond(Valid(id)), (xml, ns) =>
+            {
+                var signature = xml.SelectSingleNode("//saml:Assertion/ds:Signature", ns)!;
+                signature.ParentNode!.RemoveChild(signature);
+            }),
+            "invalid or missing signature");
+
+        Assert.Single(await Users(admin));
+    }
+
+    [Fact]
+    public async Task Accepts_a_signed_response_a_signed_assertion_or_both()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+
+        foreach (var sign in new[] { Saml2AuthnResponseSignTypes.SignResponse, Saml2AuthnResponseSignTypes.SignAssertion, Saml2AuthnResponseSignTypes.SignAssertionAndResponse })
+        {
+            var (browser, response) = await SignInAsync(server, id => Valid(id) with { NameId = $"n-{sign}", Sign = sign });
+            Assert.Equal("/events", response.Headers.Location!.OriginalString);
+            Assert.Equal($"n-{sign}", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+        }
+    }
+
+    [Fact]
+    public async Task Refuses_signature_wrapping()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        // An attacker's own signed assertion, rewrapped so that an unsigned one naming someone else is the one read.
+        string Wrap(string requestId, Action<XmlDocument, XmlNamespaceManager, XmlElement, XmlElement> arrange) =>
+            FakeSamlIdp.Tamper(_idp.Respond(Valid(requestId) with { NameId = "mallory" }), (xml, ns) =>
+            {
+                var original = (XmlElement)xml.SelectSingleNode("/samlp:Response/saml:Assertion", ns)!;
+                var evil = (XmlElement)original.CloneNode(deep: true);
+                evil.SelectSingleNode("saml:Subject/saml:NameID", ns)!.InnerText = "victim";
+                arrange(xml, ns, original, evil);
+            });
+
+        // The evil assertion (new ID, the original's signature) in the original's place, which moves inside it.
+        await AssertRefusedAsync(server, id => Wrap(id, (xml, ns, original, evil) =>
+        {
+            evil.SetAttribute("ID", "_evil");
+            original.ParentNode!.ReplaceChild(evil, original);
+            evil.SelectSingleNode("ds:Signature", ns)!.AppendChild(original);
+        }), "invalid or missing signature");
+
+        // The same with the original's ID: two elements with one ID.
+        await AssertRefusedAsync(server, id => Wrap(id, (xml, ns, original, evil) =>
+        {
+            original.ParentNode!.ReplaceChild(evil, original);
+            evil.SelectSingleNode("ds:Signature", ns)!.AppendChild(original);
+        }), "invalid or missing signature");
+
+        // Both assertions in the response.
+        await AssertRefusedAsync(server, id => Wrap(id, (xml, ns, original, evil) =>
+        {
+            evil.SetAttribute("ID", "_evil");
+            original.ParentNode!.InsertBefore(evil, original);
+        }), "invalid response");
+
+        // The original moved into the response's Extensions, the evil one (unsigned) in its place.
+        await AssertRefusedAsync(server, id => Wrap(id, (xml, ns, original, evil) =>
+        {
+            evil.SetAttribute("ID", "_evil");
+            evil.RemoveChild(evil.SelectSingleNode("ds:Signature", ns)!);
+            var extensions = xml.CreateElement("samlp", "Extensions", "urn:oasis:names:tc:SAML:2.0:protocol");
+            original.ParentNode!.ReplaceChild(evil, original);
+            xml.DocumentElement!.InsertAfter(extensions, xml.DocumentElement.SelectSingleNode("saml:Issuer", ns));
+            extensions.AppendChild(original);
+        }), "invalid or missing signature");
+
+        Assert.Single(await Users(admin));
+    }
+
+    [Fact]
+    public async Task Refuses_a_wrong_audience_recipient_destination_or_issuer()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Audience = "https://other-sp.test" }), "wrong audience");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Recipient = "https://other-sp.test/acs" }), "no valid subject confirmation (wrong recipient, request or time)");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Destination = "https://other-sp.test/acs" }), "wrong destination");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Issuer = "https://other-idp.test", ResponseIssuer = FakeSamlIdp.EntityId }), "wrong issuer");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Issuer = "https://other-idp.test" }), "wrong issuer");
+    }
+
+    [Fact]
+    public async Task Refuses_expired_not_yet_valid_unsolicited_and_mismatched_responses()
+    {
+        var server = Server(("AutoProvision", "true"), ("ClockSkew", "00:01:00"));
+        server.CreateAuthenticatedClient();
+
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { ValidFrom = TimeSpan.FromMinutes(-10), ValidFor = TimeSpan.FromMinutes(5) }), "expired or not yet valid");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { ValidFrom = TimeSpan.FromMinutes(5) }), "expired or not yet valid");
+
+        // Within the clock skew: accepted.
+        var (_, ok) = await SignInAsync(server, id => Valid(id) with { ValidFrom = TimeSpan.FromSeconds(30) });
+        Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+
+        await AssertRefusedAsync(server, _ => _idp.Respond(Valid(null)), "unsolicited response (IdP-initiated sign-in isn't supported)");
+        await AssertRefusedAsync(
+            server, id => _idp.Respond(Valid(id) with { ConfirmationInResponseTo = "_another-request" }), "no valid subject confirmation (wrong recipient, request or time)");
+
+        // A response to another request than the one this browser started: validated, then refused at the sign-in.
+        var (browser, _) = await StartAsync(server);
+        var (_, otherRequest) = await StartAsync(server);
+        var acs = await PostAsync(browser, FakeSamlIdp.Encode(_idp.Respond(Valid(otherRequest))));
+        Assert.Equal("/login?error=failed", (await browser.GetAsync(acs.Headers.Location, Ct)).Headers.Location!.OriginalString);
+    }
+
+    [Fact]
+    public async Task Refuses_sha1_unless_allowed_transient_name_ids_and_error_statuses()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Sha1 = true }), "invalid or missing signature");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { NameIdFormat = FakeSamlIdp.Transient }), "transient NameID");
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { Status = Saml2StatusCodes.Responder }), "the identity provider answered Responder");
+
+        var sha1 = Server(("AutoProvision", "true"), ("AllowSha1", "true"));
+        sha1.CreateAuthenticatedClient();
+        var (_, ok) = await SignInAsync(sha1, id => Valid(id) with { Sha1 = true });
+        Assert.Equal("/events", ok.Headers.Location!.OriginalString);
+        Assert.Single(await Users(admin));
+    }
+
+    [Fact]
+    public async Task Refuses_malformed_oversized_and_dtd_responses()
+    {
+        var server = Server(("AutoProvision", "true"));
+        server.CreateAuthenticatedClient();
+
+        await AssertRefusedAsync(server, _ => "<not-saml/>", "invalid response");
+        await AssertRefusedAsync(
+            server,
+            id => "<!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]>" + _idp.Respond(Valid(id)).Replace("u-1", "&x;", StringComparison.Ordinal),
+            "malformed response");
+
+        var browser = Browser(server);
+        var notBase64 = await PostAsync(browser, "%%%");
+        Assert.Equal("/login?error=failed", notBase64.Headers.Location!.OriginalString);
+        var oversized = await PostAsync(browser, new string('A', SamlServiceProvider.MaxResponseLength + 4));
+        Assert.Equal("/login?error=failed", oversized.Headers.Location!.OriginalString);
+        var empty = await browser.PostAsync("/api/auth/saml/acs", new FormUrlEncodedContent([new("RelayState", "x")]), Ct);
+        Assert.Equal("/login?error=failed", empty.Headers.Location!.OriginalString);
+
+        var admin = server.CreateAuthenticatedClient();
+        Assert.Contains(("auth.login", "anonymous", null, "SAML refused: no SAMLResponse, or too large"), await Audit(admin, "outcome=failure"));
+        Assert.Contains(("auth.login", "anonymous", null, "SAML refused: malformed response"), await Audit(admin, "outcome=failure"));
+    }
+
+    [Fact]
+    public async Task Decrypts_encrypted_assertions_and_signs_requests_with_its_own_certificate()
+    {
+        var certificate = FakeSamlIdp.CreateCertificate("telltail.test");
+        var pfx = Path.GetTempFileName();
+        _files.Add(pfx);
+        await File.WriteAllBytesAsync(pfx, certificate.Export(X509ContentType.Pkcs12, "pfx-password"), Ct);
+        var server = Server(("AutoProvision", "true"), ("CertificateFile", pfx), ("CertificatePassword", "pfx-password"), ("SignAuthnRequests", "true"));
+        server.CreateAuthenticatedClient();
+        var publicOnly = X509CertificateLoader.LoadCertificate(certificate.Export(X509ContentType.Cert));
+
+        var (browser, response) = await SignInAsync(server, id => Valid(id) with { NameId = "secret", EncryptFor = publicOnly });
+        Assert.Equal("/events", response.Headers.Location!.OriginalString);
+        Assert.Equal("secret", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+
+        // Encrypted for another key: can't be read.
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { EncryptFor = FakeSamlIdp.CreateCertificate("other.test") }), "invalid response");
+
+        // The request is signed (HTTP-Redirect binding) with TellTail's key.
+        var start = await Browser(server).GetAsync("/api/auth/saml/login", Ct);
+        var (_, _, query) = FakeSamlIdp.ReadRequest(start.Headers.Location!);
+        Assert.Equal("http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", query["SigAlg"]);
+        var config = new Saml2Configuration
+        {
+            SignAuthnRequest = true,
+            CertificateValidationMode = System.ServiceModel.Security.X509CertificateValidationMode.None,
+            RevocationMode = X509RevocationMode.NoCheck,
+        };
+        config.SignatureValidationCertificates.Add(publicOnly);
+        var request = new ITfoxtec.Identity.Saml2.Http.HttpRequest
+        {
+            Method = "GET",
+            QueryString = start.Headers.Location!.Query,
+            Query = query,
+        };
+        new Saml2RedirectBinding().Unbind(request, new Saml2AuthnRequest(config));
+
+        // Its metadata publishes the certificate (public part only) and the assertion consumer.
+        var metadata = await Browser(server).GetAsync("/api/auth/saml/metadata", Ct);
+        Assert.Equal("application/samlmetadata+xml", metadata.Content.Headers.ContentType!.MediaType);
+        var xml = new XmlDocument { XmlResolver = null };
+        xml.LoadXml(await metadata.Content.ReadAsStringAsync(Ct));
+        var ns = new XmlNamespaceManager(xml.NameTable);
+        ns.AddNamespace("md", "urn:oasis:names:tc:SAML:2.0:metadata");
+        ns.AddNamespace("ds", "http://www.w3.org/2000/09/xmldsig#");
+        Assert.Equal(FakeSamlIdp.SpEntityId, xml.DocumentElement!.GetAttribute("entityID"));
+        var sp = (XmlElement)xml.SelectSingleNode("/md:EntityDescriptor/md:SPSSODescriptor", ns)!;
+        Assert.Equal(("true", "true"), (sp.GetAttribute("AuthnRequestsSigned"), sp.GetAttribute("WantAssertionsSigned")));
+        var acs = (XmlElement)sp.SelectSingleNode("md:AssertionConsumerService", ns)!;
+        Assert.Equal(("urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST", FakeSamlIdp.AcsUrl), (acs.GetAttribute("Binding"), acs.GetAttribute("Location")));
+        Assert.Equal(["signing", "encryption"], sp.SelectNodes("md:KeyDescriptor", ns)!.Cast<XmlElement>().Select(k => k.GetAttribute("use")).Order().Reverse());
+        foreach (XmlNode published in sp.SelectNodes("md:KeyDescriptor/ds:KeyInfo/ds:X509Data/ds:X509Certificate", ns)!)
+        {
+            var parsed = X509CertificateLoader.LoadCertificate(Convert.FromBase64String(published.InnerText));
+            Assert.Equal(certificate.Thumbprint, parsed.Thumbprint);
+            Assert.False(parsed.HasPrivateKey);
+        }
+
+        Assert.DoesNotContain("PRIVATE", await metadata.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Metadata_without_a_certificate_asks_for_signed_assertions_only()
+    {
+        var server = Server();
+
+        var metadata = await server.CreateClient().GetStringAsync("/api/auth/saml/metadata", Ct);
+
+        Assert.Contains("WantAssertionsSigned=\"true\"", metadata, StringComparison.Ordinal);
+        Assert.Contains("AuthnRequestsSigned=\"false\"", metadata, StringComparison.Ordinal);
+        Assert.DoesNotContain("KeyDescriptor", metadata, StringComparison.Ordinal);
+        Assert.Contains($"Location=\"{FakeSamlIdp.AcsUrl}\"", metadata, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Reads_the_identity_provider_from_its_metadata_once_per_refresh_interval()
+    {
+        var server = Track(TellTailFactory.With(
+            new Dictionary<string, string>
+            {
+                ["Auth:Saml:IdpMetadataUrl"] = FakeSamlIdp.MetadataUrl,
+                ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
+                ["Auth:Saml:AutoProvision"] = "true",
+            },
+            services => services.AddHttpClient(SamlIdentityProvider.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => _idp)));
+        server.CreateAuthenticatedClient();
+
+        for (var i = 0; i < 2; i++)
+        {
+            var (browser, response) = await SignInAsync(server, id => Valid(id) with { NameId = $"m-{i}" });
+            Assert.Equal("/events", response.Headers.Location!.OriginalString);
+        }
+
+        Assert.Equal(1, _idp.MetadataFetches);
+        await AssertRefusedAsync(server, id => _idp.Respond(Valid(id) with { SignWith = FakeSamlIdp.CreateCertificate("idp.test") }), "invalid or missing signature");
+    }
+
+    [Fact]
+    public async Task Trusts_any_of_several_configured_certificates()
+    {
+        var next = FakeSamlIdp.CreateCertificate("idp-next.test");
+        var server = Server(("AutoProvision", "true"), ("IdpCertificate", _idp.CertificatePem + "\n" + next.ExportCertificatePem()));
+        server.CreateAuthenticatedClient();
+
+        var (_, response) = await SignInAsync(server, id => Valid(id) with { SignWith = next });
+
+        Assert.Equal("/events", response.Headers.Location!.OriginalString);
+    }
+
+    [Theory]
+    [InlineData("BaseUrl", "", "BaseUrl is required")]
+    [InlineData("BaseUrl", "telltail.example.com", "BaseUrl is required")]
+    [InlineData("IdpMetadataUrl", "http://idp.test/metadata", "must be an https:// URL")]
+    [InlineData("IdpEntityId", "", "IdpEntityId is required")]
+    [InlineData("IdpCertificate", "", "IdpCertificateFile is required")]
+    [InlineData("IdpCertificate", "not a certificate", "isn't a certificate")]
+    [InlineData("IdpCertificateFile", "no-such-file", "doesn't exist")]
+    [InlineData("NameIdFormat", FakeSamlIdp.Transient, "can't be transient")]
+    [InlineData("SignAuthnRequests", "true", "needs Auth:Saml:CertificateFile")]
+    [InlineData("CertificateFile", "no-such-file", "doesn't exist")]
+    [InlineData("DefaultRole", "none", "set Auth:Saml:Roles too")]
+    [InlineData("DefaultRole", "Owner", "must be one of")]
+    [InlineData("Roles:Owner:0", "owners", "is not a role")]
+    [InlineData("ClockSkew", "00:30:00", "between 0 and 10 minutes")]
+    public void Startup_refuses_unsafe_or_incomplete_settings(string key, string value, string message)
+    {
+        var settings = new Dictionary<string, string?>
+        {
+            ["IdpSsoUrl"] = FakeSamlIdp.SsoUrl,
+            ["IdpEntityId"] = FakeSamlIdp.EntityId,
+            ["IdpCertificate"] = _idp.CertificatePem,
+            ["BaseUrl"] = FakeSamlIdp.BaseUrl,
+        };
+        if (key == "IdpMetadataUrl")
+        {
+            settings.Remove("IdpSsoUrl");
+        }
+
+        if (key == "IdpCertificateFile")
+        {
+            settings.Remove("IdpCertificate");
+        }
+
+        settings[key] = value;
+        var options = new ConfigurationBuilder().AddInMemoryCollection(settings).Build().Get<SamlOptions>()!;
+
+        var error = Assert.Throws<InvalidOperationException>(() => SamlOptions.Validate(options, Path.GetTempPath()));
+
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Startup_fills_in_the_service_provider_urls()
+    {
+        var options = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["IdpSsoUrl"] = FakeSamlIdp.SsoUrl,
+            ["IdpEntityId"] = FakeSamlIdp.EntityId,
+            ["IdpCertificate"] = Convert.ToBase64String(_idp.Certificate.Export(X509ContentType.Cert)),
+            ["BaseUrl"] = "https://logs.example.com/telltail/",
+        }).Build().Get<SamlOptions>()!;
+
+        SamlOptions.Validate(options, Path.GetTempPath());
+
+        Assert.Equal("https://logs.example.com/telltail/api/auth/saml/acs", options.AcsUrl);
+        Assert.Equal("https://logs.example.com/telltail/api/auth/saml/metadata", options.EntityId);
+        Assert.Single(options.IdpCertificates);
+    }
+
+    private TellTailFactory Server(params (string Key, string Value)[] saml)
+    {
+        var settings = new Dictionary<string, string>
+        {
+            ["Auth:Saml:IdpSsoUrl"] = FakeSamlIdp.SsoUrl,
+            ["Auth:Saml:IdpEntityId"] = FakeSamlIdp.EntityId,
+            ["Auth:Saml:IdpCertificate"] = _idp.CertificatePem,
+            ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
+        };
+        foreach (var (key, value) in saml)
+        {
+            settings[$"Auth:Saml:{key}"] = value;
+        }
+
+        return Track(TellTailFactory.With(settings));
+    }
+
+    private TellTailFactory Track(TellTailFactory server)
+    {
+        _servers.Add(server);
+        return server;
+    }
+
+    private static FakeSamlIdp.Assertion Valid(string? requestId) => new() { RequestId = requestId };
+
+    /// <summary>A browser: keeps cookies, follows no redirect, and sends no CSRF header (the identity provider's form post can't).</summary>
+    private static HttpClient Browser(TellTailFactory server) =>
+        server.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+    private static FormUrlEncodedContent Form(string samlResponse) => new([new("SAMLResponse", samlResponse), new("RelayState", "ignored")]);
+
+    private static Task<HttpResponseMessage> PostAsync(HttpClient browser, string samlResponse) => browser.PostAsync("/api/auth/saml/acs", Form(samlResponse), Ct);
+
+    /// <summary>Starts a sign-in in <paramref name="browser"/> (a new one by default); returns it and the request's ID.</summary>
+    private static async Task<(HttpClient Browser, string RequestId)> StartAsync(TellTailFactory server, HttpClient? browser = null, string redirect = "/events")
+    {
+        browser ??= Browser(server);
+        var start = await browser.GetAsync($"/api/auth/saml/login?redirect={Uri.EscapeDataString(redirect)}", Ct);
+        Assert.Equal(HttpStatusCode.Redirect, start.StatusCode);
+        return (browser, FakeSamlIdp.ReadRequest(start.Headers.Location!).Id);
+    }
+
+    /// <summary>Runs the browser side of a sign-in with <paramref name="respond"/>'s answer; returns the browser and the last response.</summary>
+    private Task<(HttpClient Browser, HttpResponseMessage Response)> SignInAsync(
+        TellTailFactory server, Func<string, FakeSamlIdp.Assertion> respond, string redirect = "/events") =>
+        SignInAsync(server, id => _idp.Respond(respond(id)), redirect);
+
+    private static async Task<(HttpClient Browser, HttpResponseMessage Response)> SignInAsync(TellTailFactory server, Func<string, string> respond, string redirect = "/events")
+    {
+        var (browser, requestId) = await StartAsync(server, redirect: redirect);
+        var acs = await PostAsync(browser, FakeSamlIdp.Encode(respond(requestId)));
+        if (acs.StatusCode != HttpStatusCode.SeeOther)
+        {
+            return (browser, acs);
+        }
+
+        Assert.StartsWith("/api/auth/saml/complete?ticket=", acs.Headers.Location!.OriginalString, StringComparison.Ordinal);
+        var complete = await browser.GetAsync(acs.Headers.Location, Ct);
+        Assert.Equal(HttpStatusCode.Redirect, complete.StatusCode);
+        return (browser, complete);
+    }
+
+    /// <summary>The response is refused at the assertion consumer, audited with <paramref name="reason"/>, and nobody is signed in.</summary>
+    private static async Task AssertRefusedAsync(TellTailFactory server, Func<string, string> respond, string reason)
+    {
+        var (browser, requestId) = await StartAsync(server);
+        var acs = await PostAsync(browser, FakeSamlIdp.Encode(respond(requestId)));
+        Assert.Equal(HttpStatusCode.Redirect, acs.StatusCode);
+        Assert.Equal("/login?error=failed", acs.Headers.Location!.OriginalString);
+        Assert.Null((await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+
+        var admin = server.CreateAuthenticatedClient();
+        var (_, _, _, details) = (await Audit(admin, "outcome=failure")).First();
+        Assert.Equal($"SAML refused: {reason}", details);
+    }
+
+    private static async Task CreateUserAsync(HttpClient admin, string userName, string role) =>
+        (await admin.PostAsJsonAsync("/api/users", new { userName, password = TellTailFactory.AdminPassword, role }, Ct)).EnsureSuccessStatusCode();
+
+    /// <summary>Audit entries, newest first, as (action, actor type, actor name, details).</summary>
+    private static async Task<List<(string, string, string?, string?)>> Audit(HttpClient admin, string query) =>
+        [.. (await admin.GetFromJsonAsync<AuditEndpoints.AuditPage>($"/api/audit?{query}", Ct))!.Entries
+            .Select(e => (e.Action, e.Actor.Type, e.Actor.Name, e.Details))];
+
+    private static async Task<List<UserRow>> Users(HttpClient admin) => (await admin.GetFromJsonAsync<List<UserRow>>("/api/users", Ct))!;
+
+    private sealed record AuthStateDto(bool Enabled, bool SetupRequired, UserDto? User, SamlDto? Saml);
+
+    private sealed record SamlDto(string DisplayName);
+
+    private sealed record UserDto(string UserName, string? Role);
+
+    private sealed record UserRow(string Id, string UserName, string? Role, bool Disabled, bool Sso, bool Ldap);
+}

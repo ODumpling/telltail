@@ -417,23 +417,26 @@ public static class SamlAuthentication
             return user;
         }
 
-        /// <summary>Links a local user to the identity; they keep their TellTail password.</summary>
+        /// <summary>Links a local user to the identity and removes their TellTail password (as LDAP does): the identity provider is then their only way in.</summary>
         private async Task<bool> LinkAsync(TellTailUser user, UserLoginInfo login, CancellationToken cancellationToken)
         {
-            if (!ExternalSignIn.Succeeded(logger, "SAML", await users.AddLoginAsync(user, login), "link"))
+            if (!ExternalSignIn.Succeeded(logger, "SAML", await users.AddLoginAsync(user, login), "link")
+                || (await users.HasPasswordAsync(user) && !ExternalSignIn.Succeeded(logger, "SAML", await users.RemovePasswordAsync(user), "link")))
             {
                 return false;
             }
 
             logger.LogInformation("Linked SAML identity {NameId} to user {UserName} by user name", login.ProviderKey, user.UserName);
             await audit.RecordAsync(
-                AuditActions.UserLink, UserEndpoints.Target(user), "Linked to a SAML identity by user name", actor: Mapping, cancellationToken: cancellationToken);
+                AuditActions.UserLink, UserEndpoints.Target(user), "Linked to a SAML identity by user name; password removed", actor: Mapping, cancellationToken: cancellationToken);
             return true;
         }
 
         private async Task<TellTailUser?> CreateAsync(SamlIdentity identity, UserLoginInfo login, string role)
         {
-            var baseName = ExternalSignIn.UserNameFrom(users, identity.UserName ?? identity.Email ?? identity.NameId);
+            // Named by the user name attribute when there is one, else the email (NameIDs are often opaque), else the NameID.
+            var attributeName = string.IsNullOrEmpty(Options.UserNameAttribute) ? null : identity.UserName;
+            var baseName = ExternalSignIn.UserNameFrom(users, attributeName ?? identity.Email ?? identity.NameId);
             var userName = baseName;
             for (var suffix = 2; await users.FindByNameAsync(userName) is not null; suffix++)
             {

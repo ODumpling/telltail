@@ -51,7 +51,10 @@ public sealed class SamlOptions
     /// <summary>NameID format asked for. Empty: none (the identity provider's choice). Transient NameIDs are refused.</summary>
     public string NameIdFormat { get; set; } = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
 
-    /// <summary>Attribute naming new users (and, with <see cref="LinkLocalUsers"/>, matched to local user names). Unset: the NameID.</summary>
+    /// <summary>
+    /// Attribute naming new users (unset: their email, else the NameID) and, with <see cref="LinkLocalUsers"/>, matched to
+    /// local user names (unset: the NameID).
+    /// </summary>
     public string? UserNameAttribute { get; set; }
 
     /// <summary>Attribute giving a new user's email.</summary>
