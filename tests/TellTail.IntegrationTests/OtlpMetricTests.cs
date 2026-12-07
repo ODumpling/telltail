@@ -49,7 +49,8 @@ public sealed class OtlpMetricTests(TellTailFactory factory) : IClassFixture<Tel
         Assert.Equal(["host"], attributes.GetProperty("attributes").EnumerateArray().Select(a => a.GetString()));
         Assert.Contains("service.name", attributes.GetProperty("resource").EnumerateArray().Select(a => a.GetString()));
 
-        // Cumulative: 10 → 40 → 100, then a reset (new start time) to 5. The first point is the baseline.
+        // Cumulative: 10 → 40 → 100, then a reset (new start time) to 5. The first point is the baseline (the series
+        // started before the range).
         Assert.Equal(95.0, await ValueAsync($"metric increase(test.{run}.requests)"));
         Assert.Equal(4.0, await ValueAsync($"metric count(test.{run}.requests)"));
         Assert.Equal(5.0, await ValueAsync($"metric last(test.{run}.requests)"));
@@ -181,7 +182,8 @@ public sealed class OtlpMetricTests(TellTailFactory factory) : IClassFixture<Tel
     /// </summary>
     internal static ExportMetricsServiceRequest Request(string run)
     {
-        var start = Nanos(T0.AddMinutes(-1));
+        // Started before the ranges queried, so a series' first point is its baseline (not growth in the range).
+        var start = Nanos(T0.AddHours(-2));
         NumberDataPoint Number(DateTimeOffset at, double value, ulong startTime = 0, params KeyValue[] attributes)
         {
             var point = new NumberDataPoint { TimeUnixNano = Nanos(at), StartTimeUnixNano = startTime, AsDouble = value };

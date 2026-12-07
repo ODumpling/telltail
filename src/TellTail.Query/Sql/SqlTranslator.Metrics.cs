@@ -32,9 +32,12 @@ public sealed record MetricStatement(string Sql, IReadOnlyList<SqlParameter> Par
 /// keeps the points at or after the start (e.g. <c>timestamp &gt;= $from</c>). <paramref name="Baseline"/>, a condition
 /// that starts earlier (e.g. <c>timestamp &gt;= $baseline</c>), keeps the points a query of increases reads too: a
 /// cumulative series' last point before the start is the baseline of its first increase in the range, and isn't
-/// counted otherwise. Null reads none (a series' first point in the range is then its baseline).
+/// counted otherwise. Null reads none (a series' first point in the range is then its baseline). <paramref name="From"/>
+/// is the range's start: a cumulative series with no point before it whose start time is at or after it (and known:
+/// after the epoch) started inside the range, so its first point counts in full. Null treats every series as started
+/// before the range.
 /// </summary>
-public sealed record MetricRangeStart(string Condition, string? Baseline = null);
+public sealed record MetricRangeStart(string Condition, string? Baseline = null, DateTimeOffset? From = null);
 
 public static partial class SqlTranslator
 {
@@ -52,7 +55,8 @@ public static partial class SqlTranslator
     /// cumulative one is the difference from the series' previous point, or its whole value after a reset (another start
     /// time, a smaller count, other bucket bounds, or a monotonic sum that went down). A series' first point in the range
     /// takes the difference from its last point before it, when <paramref name="start"/> reads one
-    /// (<see cref="MetricRangeStart.Baseline"/>); otherwise it only sets the baseline.
+    /// (<see cref="MetricRangeStart.Baseline"/>); without one, it counts in full when the series started inside the range
+    /// (<see cref="MetricRangeStart.From"/>), else it only sets the baseline.
     /// </remarks>
     /// <param name="conditions">Extra SQL conditions (e.g. the range's end); their parameters are the caller's.</param>
     /// <param name="limit">Placeholder (or number) for the row limit.</param>
@@ -74,6 +78,10 @@ public static partial class SqlTranslator
         var increases = query.UsesIncreases(type);
         // A query of increases reads from the baseline's start, and counts only the points from the range's start.
         var inRange = increases && start is { Baseline: not null } ? start.Condition : null;
+        // A series whose (known) start time is in the range started there: all of its first point is growth in the range.
+        var started = increases && start is { From: { } from }
+            ? $"m_st >= {context.BindValue(from, SqlType.Timestamp)} AND m_st > {context.BindValue(DateTimeOffset.UnixEpoch, SqlType.Timestamp)}"
+            : null;
         var where = new List<string>(conditions);
         if (start is not null)
         {
@@ -92,7 +100,7 @@ public static partial class SqlTranslator
         var groups = Enumerable.Range(0, keys.Count).Select(i => $"g{i}").ToList();
         var (sql, shape) = (query.Function, type) switch
         {
-            _ when increases => Windowed(dialect, query.Function, type, source, keys, groups, where, inRange),
+            _ when increases => Windowed(dialect, query.Function, type, source, keys, groups, where, inRange, started),
             (MetricFunction.Last, _) => (Last(dialect, source, keys, groups, where), MetricRawShape.Value),
             (MetricFunction.Min or MetricFunction.Max, MetricType.Histogram) =>
                 (Plain(source, keys, groups, where, $"{query.Function.ToString().ToLowerInvariant()}(hist_{query.Function.ToString().ToLowerInvariant()}) AS r0"), MetricRawShape.Value),
@@ -137,10 +145,11 @@ public static partial class SqlTranslator
 
     // Increases from each series' consecutive points: the inner query reads each point with the series' previous one
     // (aliases m_*, which no column of the source has), the outer one adds up what the function needs. With inRange,
-    // the inner query also reads the points before the range (baselines), which the outer one leaves out.
+    // the inner query also reads the points before the range (baselines), which the outer one leaves out. A series'
+    // first point read counts in full when started (a condition) says the series started in the range.
     private static (string Sql, MetricRawShape Shape) Windowed(
         ISqlDialect dialect, MetricFunction function, MetricType type, string source, IReadOnlyList<string> keys, IReadOnlyList<string> groups,
-        IReadOnlyList<string> where, string? inRange)
+        IReadOnlyList<string> where, string? inRange, string? started)
     {
         const string Partition = "series_id";
         const string Order = "timestamp, ingested_at";
@@ -158,9 +167,11 @@ public static partial class SqlTranslator
         }
 
         // A delta point is its own increase; a cumulative one is the difference from the previous point, or its value
-        // after a reset; the first point read has none.
+        // after a reset; the first point read has none, unless the series started in the range.
         string Delta(string current, string previous, string reset, string first = "NULL") =>
-            $"CASE WHEN m_temp <> 'Cumulative' THEN {current} WHEN m_rn = 1 THEN {first} WHEN {reset} THEN {current} ELSE {previous} END";
+            $"CASE WHEN m_temp <> 'Cumulative' THEN {current} "
+            + (started is null ? "" : $"WHEN m_rn = 1 AND {started} THEN {current} ")
+            + $"WHEN m_rn = 1 THEN {first} WHEN {reset} THEN {current} ELSE {previous} END";
 
         string Points() => inRange is null
             ? $"(SELECT {string.Join(", ", columns)} FROM {source}{Where(where)})"
@@ -187,11 +198,12 @@ public static partial class SqlTranslator
             // every backend.
             columns.AddRange(["bucket_counts AS m_bc", $"{Previous("bucket_counts")} AS m_pbc", "hist_min AS m_min", "hist_max AS m_max"]);
             var buckets = Delta("m_bc", dialect.SubtractArrays("m_bc", "m_pbc"), Reset, first: dialect.SubtractArrays("m_bc", "m_bc"));
-            var summed = dialect.SumArrays(Points(), [.. groups, "m_b"], buckets, "m_min", "m_max");
+            var summed = dialect.SumArrays(Points(), groups, "m_b", buckets, "m_min", "m_max");
             return ($"SELECT {Select(groups, "tql_sum AS r0, m_b AS r1, tql_min AS r2, tql_max AS r3")} FROM ({summed})", MetricRawShape.Buckets);
         }
 
-        var count = $"sum({Delta("m_c", "m_c - m_pc", Reset)})";
+        // Counts are added up as doubles: a 64-bit sum (ClickHouse's sum of Int64) would wrap.
+        var count = $"sum({dialect.Double(Delta("m_c", "m_c - m_pc", Reset))})";
         var sum = $"sum({Delta("m_s", "m_s - m_ps", Reset)})";
         var (aggregates, shape) = function switch
         {

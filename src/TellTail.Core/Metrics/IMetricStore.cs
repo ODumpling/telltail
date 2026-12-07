@@ -106,7 +106,13 @@ public sealed record MetricAggregation
     /// </summary>
     public static readonly TimeSpan BaselineLookback = TimeSpan.FromMinutes(10);
 
-    /// <summary>Where a store starts reading: <see cref="BaselineLookback"/> before <see cref="From"/> for a query of increases, else <see cref="From"/>.</summary>
+    /// <summary>
+    /// Where a store starts reading: <see cref="BaselineLookback"/> before <see cref="From"/> for a query of increases,
+    /// else <see cref="From"/>. Every point read before <see cref="From"/> is only a baseline: the translator takes each
+    /// point's previous one, then keeps only the points in the range (<c>m_in</c>, from
+    /// <see cref="TellTail.Query.Sql.MetricRangeStart.Condition"/>), so the lookback's delta points (and any other
+    /// non-cumulative point, such as a gauge's) are read but filtered out, never counted.
+    /// </summary>
     public DateTimeOffset? ReadFrom =>
         From is { } from && Query.UsesIncreases(Type) && from - DateTimeOffset.MinValue > BaselineLookback ? from - BaselineLookback : From;
 

@@ -136,7 +136,7 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
                 parameters.AddParameter("baseline", Microseconds(readFrom));
             }
 
-            start = new MetricRangeStart($"timestamp >= {ClickHouseDialect.Bound("{from:DateTime64(9, 'UTC')}", from)}", baseline);
+            start = new MetricRangeStart($"timestamp >= {ClickHouseDialect.Bound("{from:DateTime64(9, 'UTC')}", from)}", baseline, from);
         }
 
         var statement = SqlTranslator.TranslateMetric(

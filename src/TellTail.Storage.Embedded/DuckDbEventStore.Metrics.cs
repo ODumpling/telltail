@@ -233,7 +233,9 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
         var readFrom = aggregation.ReadFrom;
         var source = await MetricSourceAsync(connection, MetricColumns, readFrom, aggregation.To, cancellationToken);
 
-        var start = aggregation.From is null ? null : new MetricRangeStart("timestamp >= $from", readFrom != aggregation.From ? "timestamp >= $baseline" : null);
+        var start = aggregation.From is null
+            ? null
+            : new MetricRangeStart("timestamp >= $from", readFrom != aggregation.From ? "timestamp >= $baseline" : null, aggregation.From);
         var statement = SqlTranslator.TranslateMetric(
             aggregation.Query, aggregation.Type, DuckDbDialect.Instance, $"({source})", TimeConditions(null, aggregation.To), "$limit",
             now: aggregation.Now ?? DateTimeOffset.UtcNow, start: start);

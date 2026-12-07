@@ -222,11 +222,13 @@ public static class OtlpMetricNormalizer
 
     // Bucket i of scale s holds (base^i, base^(i+1)] with base = 2^(2^-s); negative buckets mirror that below zero, and
     // the zero bucket holds [-zero_threshold, zero_threshold]. As explicit buckets, in ascending order: an empty one up to
-    // the lowest negative bucket's lower edge; the negative buckets; an empty one up to -zero_threshold; the zero bucket
+    // the lowest negative bucket's lower edge; the negative buckets; an empty one up to -zero_threshold (up to 0 without
+    // negative buckets, so the zero bucket's values, all taken as 0 or more, don't interpolate below 0); the zero bucket
     // (up to zero_threshold; with a threshold of 0, one bucket up to 0 takes the place of both); an empty one up to the
     // first positive bucket's lower edge; the positive buckets; an empty one past the last one's upper edge. Every edge is
     // a bound, so values interpolate within their own bucket. An outermost edge past the largest number is left out (the
-    // bucket beyond it is unbounded); a bucket whose bound isn't above the previous one joins it.
+    // bucket beyond it is unbounded); a bucket whose lower edge is past it is refused; a bucket whose bound isn't above the
+    // previous one joins it.
     private static MetricPoint? Exponential(ExponentialHistogramDataPoint point, MetricPoint template)
     {
         if ((point.Flags & NoRecordedValue) != 0)
@@ -264,11 +266,12 @@ public static class OtlpMetricNormalizer
         var step = Math.ScaleB(1, -point.Scale);
         double Bound(long index) => Math.Pow(2, index * step);
         var buckets = new List<(double Upper, long Count)>();
-        void Bucket(double upper, long count)
+        // starts: the bucket whose edge nearest zero is upper, named for the message when that edge is past the largest number.
+        void Bucket(double upper, long count, string starts = "")
         {
             if (!double.IsFinite(upper))
             {
-                throw new InvalidEventException("An exponential histogram's buckets reach past the largest number.");
+                throw new InvalidEventException($"An exponential histogram's {starts} starts past the largest number.");
             }
 
             upper = upper == 0 ? 0 : upper; // -0 (a bound too close to zero) is 0
@@ -295,20 +298,20 @@ public static class OtlpMetricNormalizer
 
                 for (var i = negative.Count - 1; i >= 0; i--)
                 {
-                    Bucket(-Bound(offset + i), (long)negative[i]);
+                    Bucket(-Bound(offset + i), (long)negative[i], $"negative bucket {offset + i}");
                 }
             }
 
             if (point.ZeroThreshold > 0)
             {
-                Bucket(-point.ZeroThreshold, 0);
+                Bucket(negative.Count > 0 ? -point.ZeroThreshold : 0, 0);
             }
 
             Bucket(point.ZeroThreshold, zero);
             if (positive.Count > 0)
             {
                 var offset = (long)point.Positive!.Offset;
-                Bucket(Bound(offset), 0);
+                Bucket(Bound(offset), 0, $"positive bucket {offset}");
                 for (var i = 0; i < positive.Count; i++)
                 {
                     var upper = Bound(offset + i + 1);
@@ -320,7 +323,7 @@ public static class OtlpMetricNormalizer
                     }
                     else
                     {
-                        Bucket(upper, (long)positive[i]);
+                        Bucket(upper, (long)positive[i], $"positive bucket {offset + i + 1}");
                     }
                 }
             }

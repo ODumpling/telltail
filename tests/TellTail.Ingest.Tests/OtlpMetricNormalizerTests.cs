@@ -162,6 +162,57 @@ public sealed class OtlpMetricNormalizerTests
         Assert.Equal([1L, 0L, 0L, 2L], point.BucketCounts);
     }
 
+    [Theory]
+    [InlineData(1L, 0L, "positive bucket 1")]
+    [InlineData(0L, 1L, "negative bucket 1")]
+    public void A_bucket_starting_past_the_largest_number_is_rejected_by_name(long positiveOffset, long negativeOffset, string bucket)
+    {
+        // Scale -11: base 2^2048, so bucket 1 starts at 2^2048 (or -2^2048), past the largest double.
+        var exponential = new ExponentialHistogram();
+        var point = new ExponentialHistogramDataPoint { Scale = -11, Count = 1 };
+        if (positiveOffset > 0)
+        {
+            point.Positive = new ExponentialHistogramDataPoint.Types.Buckets { Offset = (int)positiveOffset, BucketCounts = { 1 } };
+        }
+        else
+        {
+            point.Negative = new ExponentialHistogramDataPoint.Types.Buckets { Offset = (int)negativeOffset, BucketCounts = { 1 } };
+        }
+
+        exponential.DataPoints.Add(point);
+
+        var batch = OtlpMetricNormalizer.Normalize(Request(new Metric { Name = "x", ExponentialHistogram = exponential }), IngestedAt);
+
+        Assert.Equal(1, batch.Rejected);
+        Assert.Equal($"An exponential histogram's {bucket} starts past the largest number.", batch.Error);
+    }
+
+    [Fact]
+    public void Without_negative_buckets_the_zero_bucket_starts_at_zero()
+    {
+        // Scale 0, zero_threshold 0.5: 4 in the zero bucket, 4 in positive bucket 0, (1, 2]. Nothing is below zero, so
+        // no percentile is.
+        var exponential = new ExponentialHistogram { AggregationTemporality = AggregationTemporality.Delta };
+        exponential.DataPoints.Add(new ExponentialHistogramDataPoint
+        {
+            TimeUnixNano = T,
+            Scale = 0,
+            Count = 8,
+            ZeroCount = 4,
+            ZeroThreshold = 0.5,
+            Positive = new ExponentialHistogramDataPoint.Types.Buckets { Offset = 0, BucketCounts = { 4 } },
+        });
+
+        var point = Assert.Single(OtlpMetricNormalizer.Normalize(Request(new Metric { Name = "x", ExponentialHistogram = exponential }), IngestedAt).Points);
+
+        Assert.Equal([0.0, 0.5, 1.0, 2.0], point.Bounds);
+        Assert.Equal([0L, 4L, 0L, 4L, 0L], point.BucketCounts);
+        var histogram = new MetricResults.Histogram(point.Bounds, [.. point.BucketCounts.Select(c => (double)c)], null, null);
+        Assert.InRange(MetricResults.Percentile(1, histogram)!.Value, 0, 0.5);
+        Assert.InRange(MetricResults.Percentile(40, histogram)!.Value, 0, 0.5);
+        Assert.InRange(MetricResults.Percentile(75, histogram)!.Value, 1, 2);
+    }
+
     [Fact]
     public void Histograms_whose_counts_overflow_or_dont_add_up_are_rejected()
     {

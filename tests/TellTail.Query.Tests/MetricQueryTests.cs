@@ -124,13 +124,39 @@ public sealed class MetricQueryTests
         var result = SqlTranslator.TranslateMetric(
             TqlParser.ParseMetric("metric percentile(latency, 95)"), MetricType.Histogram, DuckDbDialect.Instance, "metric_points", [], "$limit");
 
-        // Unnested with positions and summed per group, bounds and position: memory bounded by groups × buckets, not points.
+        // Unnested with positions and summed per group, bounds and position: memory bounded by groups × buckets, not
+        // points. The bounds are numbered per group (tql_id), not unnested, and joined back.
         Assert.StartsWith(
-            "SELECT tql_sum AS r0, m_b AS r1, tql_min AS r2, tql_max AS r3 FROM (SELECT m_b, list(coalesce(tql_s, 0) ORDER BY tql_i) FILTER (WHERE tql_i > 0) AS tql_sum, "
-            + "min(tql_lo) AS tql_min, max(tql_hi) AS tql_max FROM (SELECT m_b, tql_i, CAST(sum(tql_v) AS DOUBLE) AS tql_s, min(m_min) AS tql_lo, max(m_max) AS tql_hi "
-            + "FROM (SELECT m_b, m_min, m_max, unnest(range(len(tql_a) + 1)) AS tql_i, unnest(list_prepend(NULL, tql_a)) AS tql_v FROM (SELECT *, CASE ",
+            "SELECT tql_sum AS r0, m_b AS r1, tql_min AS r2, tql_max AS r3 FROM (WITH tql_p AS MATERIALIZED (SELECT m_b, m_min AS tql_lo, m_max AS tql_hi, CASE ",
             result.Sql);
-        Assert.EndsWith(" GROUP BY m_b, tql_i) GROUP BY m_b) ORDER BY r1 ASC LIMIT $limit", result.Sql);
+        Assert.Contains(
+            " AS tql_a, dense_rank() OVER (ORDER BY m_b) AS tql_id FROM (SELECT ",
+            result.Sql,
+            StringComparison.Ordinal);
+        Assert.EndsWith(
+            "SELECT tql_l.m_b, tql_g.tql_sum, tql_l.tql_min, tql_l.tql_max FROM (SELECT tql_id, list(coalesce(tql_s, 0) ORDER BY tql_i) FILTER (WHERE tql_i > 0) AS tql_sum "
+            + "FROM (SELECT tql_id, tql_i, CAST(sum(tql_v) AS DOUBLE) AS tql_s FROM (SELECT tql_id, unnest(range(len(tql_a) + 1)) AS tql_i, "
+            + "unnest(list_prepend(NULL, tql_a)) AS tql_v FROM tql_p) GROUP BY tql_id, tql_i) GROUP BY tql_id) AS tql_g "
+            + "JOIN (SELECT tql_id, any_value(m_b) AS m_b, min(tql_lo) AS tql_min, max(tql_hi) AS tql_max FROM tql_p GROUP BY tql_id) AS tql_l "
+            + "ON tql_g.tql_id = tql_l.tql_id) ORDER BY r1 ASC LIMIT $limit",
+            result.Sql);
+    }
+
+    [Fact]
+    public void Grouped_percentiles_number_bounds_per_group_on_duckdb()
+    {
+        var result = SqlTranslator.TranslateMetric(
+            TqlParser.ParseMetric("metric percentile(latency, 95) group by host"), MetricType.Histogram, DuckDbDialect.Instance, "metric_points", [], "$limit");
+
+        Assert.Contains(" dense_rank() OVER (PARTITION BY g0 ORDER BY m_b) AS tql_id ", result.Sql, StringComparison.Ordinal);
+        Assert.Contains(
+            "SELECT tql_g.g0, tql_l.m_b, tql_g.tql_sum, tql_l.tql_min, tql_l.tql_max FROM (SELECT g0, tql_id, list(",
+            result.Sql,
+            StringComparison.Ordinal);
+        // A NULL group key (no host) joins its own row.
+        Assert.EndsWith(
+            "FROM tql_p GROUP BY g0, tql_id) AS tql_l ON tql_g.tql_id = tql_l.tql_id AND tql_g.g0 IS NOT DISTINCT FROM tql_l.g0) ORDER BY g0 ASC NULLS LAST, r1 ASC LIMIT $limit",
+            result.Sql);
     }
 
     [Theory]
@@ -181,7 +207,35 @@ public sealed class MetricQueryTests
             TqlParser.ParseMetric("metric avg(latency)"), MetricType.Histogram, DuckDbDialect.Instance, "metric_points", [], "$limit");
 
         Assert.StartsWith("SELECT sum(CASE WHEN m_temp <> 'Cumulative' THEN m_s ", result.Sql);
-        Assert.Contains(" ELSE m_c - m_pc END) AS r1 FROM (", result.Sql, StringComparison.Ordinal);
+        Assert.Contains(" ELSE m_c - m_pc END AS DOUBLE)) AS r1 FROM (", result.Sql, StringComparison.Ordinal);
         Assert.Equal(MetricRawShape.Ratio, result.Shape);
+    }
+
+    [Fact]
+    public void Histogram_counts_are_added_up_as_doubles_on_clickhouse()
+    {
+        // ClickHouse's sum of Int64 is Int64, which wraps.
+        var result = SqlTranslator.TranslateMetric(
+            TqlParser.ParseMetric("metric count(latency)"), MetricType.Histogram, ClickHouseDialect.Instance, "metric_points", [], "{limit:UInt32}");
+
+        Assert.StartsWith("SELECT sum(toFloat64(CASE WHEN m_temp <> 'Cumulative' THEN m_c ", result.Sql);
+        Assert.Contains(" ELSE m_c - m_pc END)) AS r0 FROM (", result.Sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_series_started_in_the_range_counts_its_first_point_in_full()
+    {
+        var from = new DateTimeOffset(2026, 12, 3, 12, 0, 0, TimeSpan.Zero);
+
+        var result = SqlTranslator.TranslateMetric(
+            TqlParser.ParseMetric("metric increase(requests)"), MetricType.Sum, DuckDbDialect.Instance, "metric_points", [], "$limit",
+            start: new MetricRangeStart("timestamp >= $from", "timestamp >= $baseline", from));
+
+        // Its start time (known: after the epoch) is in the range, and it has no point before the range.
+        Assert.Contains(
+            "CASE WHEN m_temp <> 'Cumulative' THEN m_v WHEN m_rn = 1 AND m_st >= $tql0 AND m_st > $tql1 THEN m_v WHEN m_rn = 1 THEN NULL ",
+            result.Sql,
+            StringComparison.Ordinal);
+        Assert.Equal([from, DateTimeOffset.UnixEpoch], result.Parameters.Take(2).Select(p => p.Value));
     }
 }

@@ -133,11 +133,11 @@ public sealed class ClickHouseDialect : ISqlDialect
         $"arrayMap(tql_i -> {left}[tql_i] - {right}[tql_i], arrayEnumerate({left}))";
 
     // sumForEach keeps one running array per group; Int64 sums would wrap, so the elements are summed as Float64.
-    public string SumArrays(string source, IReadOnlyList<string> keys, string array, string min, string max)
+    public string SumArrays(string source, IReadOnlyList<string> keys, string layout, string array, string min, string max)
     {
-        var k = string.Join(", ", keys);
-        return $"SELECT {k}, sumForEach(arrayMap(tql_x -> toFloat64(tql_x), {array})) AS tql_sum, min({min}) AS tql_min, max({max}) AS tql_max "
-            + $"FROM {source} GROUP BY {k}";
+        var k = string.Concat(keys.Select(key => key + ", "));
+        return $"SELECT {k}{layout}, sumForEach(arrayMap(tql_x -> toFloat64(tql_x), {array})) AS tql_sum, min({min}) AS tql_min, max({max}) AS tql_max "
+            + $"FROM {source} GROUP BY {k}{layout}";
     }
 
     public string JsonTextNumber(string text) => $"toFloat64OrNull({text})";
