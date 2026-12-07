@@ -71,17 +71,17 @@ internal sealed class FakeNegotiateHandler(IOptionsMonitor<NegotiateOptions> opt
     }
 }
 
-/// <summary>Group SID → <c>DOMAIN\Group</c> names, as a domain controller would translate them.</summary>
-internal sealed class FakeWindowsGroupNames : IWindowsGroupNames
+/// <summary><c>DOMAIN\Group</c> name → SID, as a domain controller would look them up (any case).</summary>
+internal sealed class FakeWindowsGroupLookup : IWindowsGroupLookup
 {
-    public ConcurrentDictionary<string, string> Names { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public ConcurrentDictionary<string, string> Sids { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Every lookup fails, as one with no domain controller to ask would.</summary>
     public bool Fail { get; set; }
 
     public int Calls;
 
-    public IReadOnlyCollection<string> Translate(IReadOnlyCollection<string> sids)
+    public string? FindSid(string name)
     {
         Interlocked.Increment(ref Calls);
         if (Fail)
@@ -89,6 +89,6 @@ internal sealed class FakeWindowsGroupNames : IWindowsGroupNames
             throw new SystemException("The trust relationship between this workstation and the primary domain failed.");
         }
 
-        return [.. sids.Where(Names.ContainsKey).Select(s => Names[s])];
+        return Sids.TryGetValue(name, out var sid) ? sid : null;
     }
 }

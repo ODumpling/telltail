@@ -69,6 +69,12 @@ public sealed class LdapOptions
     /// <summary>Shown on the login page: "Use your TellTail or ... account".</summary>
     public string DisplayName { get; set; } = "directory";
 
+    /// <summary>
+    /// Directory accounts sign in with their password on the login form. Off: the directory only serves Windows sign-in's
+    /// lookups (<see cref="WindowsSignInOptions.LdapGroups"/>), and the form takes TellTail passwords alone.
+    /// </summary>
+    public bool PasswordSignIn { get; set; } = true;
+
     /// <summary>Create unknown users on their first sign-in. Off: only users already linked (or linkable) sign in.</summary>
     public bool AutoProvision { get; set; }
 
@@ -139,7 +145,11 @@ public static class LdapAuthentication
         Validate(options, builder.Environment.ContentRootPath);
         ProbeClientLibrary(options);
         builder.Services.TryAddSingleton<ILdapDirectory, LdapDirectory>();
-        builder.Services.AddScoped<LdapSignIn>();
+        if (options.PasswordSignIn)
+        {
+            builder.Services.AddScoped<LdapSignIn>();
+        }
+
         builder.Services.AddHostedService<SettingsWarnings>();
     }
 
@@ -153,10 +163,19 @@ public static class LdapAuthentication
             .Any(m => m.Value.Any(group => !string.IsNullOrWhiteSpace(group) && !LdapFilter.IsDn(group))))];
 
     /// <summary>At startup, sets libldap's timeouts (Linux) and logs the settings that work but are risky.</summary>
-    private sealed class SettingsWarnings(IOptions<LdapOptions> options, ILogger<SettingsWarnings> logger) : IHostedService
+    private sealed class SettingsWarnings(IOptions<LdapOptions> options, IOptions<WindowsSignInOptions> windows, ILogger<SettingsWarnings> logger) : IHostedService
     {
         public Task StartAsync(CancellationToken cancellationToken)
         {
+            if (!options.Value.PasswordSignIn && !(windows.Value.Enabled && windows.Value.LdapGroups))
+            {
+                logger.LogWarning(
+                    "{Setting}=false and Windows sign-in doesn't read the directory ({Windows}=true): the directory at {Server} is used for nothing",
+                    $"{LdapOptions.SectionName}:PasswordSignIn",
+                    $"{WindowsSignInOptions.SectionName}:LdapGroups",
+                    options.Value.Server.Authority);
+            }
+
             if (LdapClientTimeouts.Apply(options.Value.Timeout) is { } problem)
             {
                 logger.LogWarning(

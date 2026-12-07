@@ -22,10 +22,13 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     private const string AdminsGroup = $"{Domain}-2101";
     private const string EditorsGroup = $"{Domain}-2102";
     private const string LoginPath = "/api/auth/windows/login";
+    private const string AliceDn = "CN=alice,OU=Staff,DC=corp,DC=example,DC=com";
+    private const string BobDn = "CN=bob,OU=Staff,DC=corp,DC=example,DC=com";
+    private const string DirectoryAdmins = "CN=TellTail Admins,OU=Groups,DC=corp,DC=example,DC=com";
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private readonly FakeWindowsGroupNames _groupNames = new();
+    private readonly FakeWindowsGroupLookup _groupLookup = new();
     private readonly FakeLdapDirectory _directory = new();
     private readonly List<TellTailFactory> _servers = [];
 
@@ -194,12 +197,14 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [InlineData(@"CORP\Guest", $"{Domain}-501", "a guest account")]
     [InlineData(@"CORP\WS01$", $"{Domain}-1107", "a computer or managed service account")]
     [InlineData(@"CORP\", $"{Domain}-1108", "the account has no name")]
-    public async Task Anonymous_guest_and_computer_accounts_never_sign_in(string name, string sid, string reason)
+    [InlineData(@"CORP\visitor", $"{Domain}-1120", "a guest account", "S-1-5-32-546")]
+    [InlineData("HTTP/web.corp.example.com@CORP.EXAMPLE.COM", null, "a service principal")]
+    public async Task Anonymous_guest_computer_and_service_accounts_never_sign_in(string name, string? sid, string reason, string? group = null)
     {
         var server = Server(("AutoProvision", "true"), ("AllowNtlm", "true"));
         var admin = server.CreateAuthenticatedClient();
 
-        var (response, _) = await SignInAsync(server, new FakeWindowsAccount(name, sid, Protocol: "NTLM"));
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount(name, sid, group is null ? null : [group], Protocol: "NTLM"));
 
         Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
         Assert.Single(await Users(admin));
@@ -222,7 +227,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [Fact]
     public async Task Maps_roles_from_group_sids_and_names_on_every_sign_in()
     {
-        _groupNames.Names[EditorsGroup] = @"CORP\TellTail Editors";
+        _groupLookup.Sids[@"CORP\TellTail Editors"] = EditorsGroup;
         var server = Server(
             ("AutoProvision", "true"),
             ("Roles:Admin:0", AdminsGroup.ToLowerInvariant()),
@@ -255,19 +260,42 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         var bySid = Server(("AutoProvision", "true"), ("Roles:Admin:0", AdminsGroup));
         bySid.CreateAuthenticatedClient();
         await SignInAsync(bySid, new FakeWindowsAccount(@"CORP\alice", AliceSid, [EditorsGroup]));
-        Assert.Equal(0, _groupNames.Calls);
+        Assert.Equal(0, _groupLookup.Calls);
 
-        var byName = Server(("AutoProvision", "true"), ("Roles:Admin:0", @"CORP\TellTail Admins"));
+        var byName = Server(("AutoProvision", "true"), ("Roles:Admin:0", @"CORP\TellTail Admins"), ("Roles:Editor:0", AdminsGroup));
         var admin = byName.CreateAuthenticatedClient();
-        _groupNames.Fail = true;
 
+        // A name nothing has (a typo, a deleted group, a domain controller that can't be asked): refused, not demoted.
         var (response, _) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
-
         Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+
+        // The lookup itself failing: the same.
+        _groupLookup.Fail = true;
+        (response, _) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+
         Assert.Single(await Users(admin));
         Assert.Equal(
-            ("auth.login", "anonymous", @"CORP\alice", "Windows: couldn't look up the names of the account's groups"),
-            (await Audit(admin, "outcome=failure"))[0]);
+            [
+                ("auth.login", "anonymous", @"CORP\alice", @"Windows: couldn't look up group CORP\TellTail Admins"),
+                ("auth.login", "anonymous", @"CORP\alice", @"Windows: couldn't look up group CORP\TellTail Admins"),
+            ],
+            await Audit(admin, "outcome=failure"));
+
+        // Found: matched by SID against the token, and kept for later sign-ins (the lookup may ask a domain controller).
+        _groupLookup.Fail = false;
+        _groupLookup.Sids[@"corp\telltail admins"] = AdminsGroup;
+        var calls = _groupLookup.Calls;
+        var (_, browser) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("Admin", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+        _groupLookup.Fail = true;
+        (_, browser) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("Admin", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+        Assert.Equal(calls + 1, _groupLookup.Calls);
+
+        // A Kerberos principal (a server off Windows) has no token to match names against: nothing is looked up.
+        await SignInAsync(byName, new FakeWindowsAccount("bob@CORP.EXAMPLE.COM"));
+        Assert.Equal(calls + 1, _groupLookup.Calls);
     }
 
     [Fact]
@@ -371,8 +399,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [Fact]
     public async Task Maps_roles_from_directory_groups_for_a_kerberos_principal()
     {
-        const string admins = "CN=TellTail Admins,OU=Groups,DC=corp,DC=example,DC=com";
-        _directory.Add("alice", "unused", groups: [admins]);
+        _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: AliceDn);
         var server = Server(
             [("AutoProvision", "true"), ("LdapGroups", "true"), ("Roles:Admin:0", "cn=telltail admins, ou=groups,dc=corp,dc=example,dc=com")],
             ldap: true);
@@ -399,6 +426,159 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Only_accounts_of_the_accepted_realms_sign_in()
+    {
+        // Realms: CORP and CORP.EXAMPLE.COM.
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        foreach (var (name, rid) in new[] { (@"PARTNER\alice", 1201), ("alice@PARTNER.EXAMPLE.NET", 1202), ("alice", 1203) })
+        {
+            var (response, _) = await SignInAsync(server, new FakeWindowsAccount(name, $"{Domain}-{rid}"));
+            Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        }
+
+        Assert.Equal(
+            [
+                ("auth.login", "anonymous", "alice", "Windows: the account has no realm"),
+                ("auth.login", "anonymous", "alice@PARTNER.EXAMPLE.NET", "Windows: realm PARTNER.EXAMPLE.NET isn't accepted"),
+                ("auth.login", "anonymous", @"PARTNER\alice", "Windows: realm PARTNER isn't accepted"),
+            ],
+            await Audit(admin, "outcome=failure"));
+
+        // Ignoring case.
+        var (_, browser) = await SignInAsync(server, new FakeWindowsAccount(@"corp\alice", AliceSid));
+        Assert.Equal("alice", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+    }
+
+    [Fact]
+    public async Task With_a_directory_another_realms_namesake_never_gets_the_directory_users_groups()
+    {
+        // The default with LdapGroups: the realm of Auth:Ldap:SearchBase (DC=corp,DC=example,DC=com).
+        _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: AliceDn);
+        var server = Server(
+            [("AutoProvision", "true"), ("LdapGroups", "true"), ("UserNameFormat", "Qualified"), ("Roles:Admin:0", DirectoryAdmins)],
+            ldap: true,
+            defaultRealms: false);
+        var admin = server.CreateAuthenticatedClient();
+
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount("alice@PARTNER.EXAMPLE.NET"));
+
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Empty(_directory.Lookups);
+        Assert.Equal(
+            ("auth.login", "anonymous", "alice@PARTNER.EXAMPLE.NET", "Windows: realm PARTNER.EXAMPLE.NET isn't accepted"),
+            (await Audit(admin, "outcome=failure"))[0]);
+
+        // The directory's own realm (any case) signs in.
+        (response, var browser) = await SignInAsync(server, new FakeWindowsAccount("alice@corp.example.com"));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal(new UserDto("alice@corp.example.com", "Admin"), (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+
+        // A realm accepted too, but the entry the name finds is in the other domain: refused.
+        var trusting = Server(
+            [("AutoProvision", "true"), ("LdapGroups", "true"), ("Realms:0", "CORP.EXAMPLE.COM"), ("Realms:1", "PARTNER.EXAMPLE.NET")],
+            ldap: true,
+            defaultRealms: false);
+        admin = trusting.CreateAuthenticatedClient();
+        (response, _) = await SignInAsync(trusting, new FakeWindowsAccount("alice@PARTNER.EXAMPLE.NET"));
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Equal(
+            ("auth.login", "anonymous", "alice@PARTNER.EXAMPLE.NET", "Windows: the directory entry found is in another domain"),
+            (await Audit(admin, "outcome=failure"))[0]);
+    }
+
+    [Fact]
+    public async Task With_a_directory_windows_and_ldap_sign_in_share_the_entrys_user()
+    {
+        _directory.Add("alice", "alice-secret", dn: AliceDn);
+        _directory.Add("bob", "bob-secret", dn: BobDn);
+        var server = Server([("AutoProvision", "true"), ("LdapGroups", "true")], ldap: true, extra: [("Auth:Ldap:AutoProvision", "true")]);
+        var admin = server.CreateAuthenticatedClient();
+
+        // Alice signs in with her directory password first, then with Windows: one user.
+        Assert.Equal(HttpStatusCode.OK, await PasswordLoginAsync(server, "alice", "alice-secret"));
+        var (response, browser) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal("alice", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+
+        // Bob the other way round.
+        (response, _) = await SignInAsync(server, new FakeWindowsAccount("bob@CORP.EXAMPLE.COM"));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal(HttpStatusCode.OK, await PasswordLoginAsync(server, "bob", "bob-secret"));
+
+        var users = await Users(admin);
+        Assert.Equal(["admin", "alice", "bob"], users.Select(u => u.UserName));
+        Assert.All(users.Skip(1), u => Assert.True(u.Ldap));
+    }
+
+    [Fact]
+    public async Task Turning_on_directory_groups_keeps_the_users_who_signed_in_before()
+    {
+        _directory.Add("alice", "unused", dn: AliceDn);
+        var server = Server([("LdapGroups", "true")], ldap: true);
+        var admin = server.CreateAuthenticatedClient();
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            // Signed in with Windows before LdapGroups: linked by principal name.
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+            var alice = new TellTailUser("alice");
+            (await users.CreateAsync(alice)).AssertSucceeded();
+            (await users.AddToRoleAsync(alice, "Viewer")).AssertSucceeded();
+            (await users.AddLoginAsync(alice, new UserLoginInfo("windows", "name:alice@corp.example.com", "Windows"))).AssertSucceeded();
+        }
+
+        var (response, browser) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal("alice", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+        var summary = Assert.Single(await Users(admin), u => u.UserName == "alice");
+        Assert.True(summary.Ldap);
+        Assert.True(summary.Windows);
+        Assert.Contains(
+            ("user.link", "system", "Windows sign-in", $"Linked to directory account {AliceDn}, found for their Windows account"),
+            await Audit(admin, ""));
+    }
+
+    [Fact]
+    public async Task With_a_directory_a_recreated_account_of_the_same_name_isnt_the_old_ones_user()
+    {
+        _directory.Add("alice", "unused", id: "objectGUID:old", dn: AliceDn);
+        var server = Server([("AutoProvision", "true"), ("LdapGroups", "true")], ldap: true);
+        var admin = server.CreateAuthenticatedClient();
+        await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+
+        // Deleted and created again in the domain: a new entry (a new objectGUID) with the old name.
+        _directory.Add("alice", "unused", id: "objectGUID:new", dn: AliceDn);
+        var (response, browser) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Null((await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+        Assert.Equal(
+            ("auth.login", "user", "alice", "Windows: a user with that name exists and isn't linked to this Windows account"),
+            (await Audit(admin, "outcome=failure"))[0]);
+    }
+
+    [Fact]
+    public async Task The_directory_can_serve_windows_sign_in_without_password_sign_in()
+    {
+        _directory.Add("alice", "alice-secret", dn: AliceDn);
+        var server = Server(
+            [("AutoProvision", "true"), ("LdapGroups", "true")],
+            ldap: true,
+            extra: [("Auth:Ldap:PasswordSignIn", "false"), ("Auth:Ldap:AutoProvision", "true")]);
+        server.CreateAuthenticatedClient();
+
+        Assert.Null((await server.CreateClient().GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.Ldap);
+        Assert.Equal(HttpStatusCode.Unauthorized, await PasswordLoginAsync(server, "alice", "alice-secret"));
+        Assert.Equal(0, _directory.Calls);
+
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal(1, _directory.Calls);
+    }
+
+    [Fact]
     public async Task Has_its_own_rate_limit_that_sends_the_browser_back_to_the_login_page()
     {
         var server = Server([("AutoProvision", "true")], extra: [("Auth:LoginAttemptsPerMinute", "1")]);
@@ -417,9 +597,9 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [Fact]
     public async Task The_real_negotiate_handler_reads_only_the_login_path()
     {
-        // No fake: the Negotiate handler itself. The in-memory test server has no connections to hold a handshake, so on
-        // the login path a Negotiate token fails, and goes back to the login page; elsewhere it isn't even read.
-        var server = Track(TellTailFactory.With(new Dictionary<string, string> { ["Auth:Windows:Enabled"] = "true" }));
+        // No fake: the Negotiate handler itself. On the login path a token that isn't one fails, and goes back to the login
+        // page; elsewhere it isn't even read.
+        var server = RealHandlerServer();
         var admin = server.CreateAuthenticatedClient();
         var browser = Browser(server);
         browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Negotiate YWJj");
@@ -434,6 +614,65 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.StartsWith("Windows: the handshake failed", (await Audit(admin, "outcome=failure"))[0].Item4, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Every_step_of_the_real_handlers_handshake_counts_against_the_rate_limit()
+    {
+        var server = RealHandlerServer(("Auth:LoginAttemptsPerMinute", "1"));
+        var admin = server.CreateAuthenticatedClient();
+        var browser = Browser(server);
+        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Negotiate YWJj");
+
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal("/login?error=failed", (await browser.GetAsync(LoginPath, Ct)).Headers.Location?.OriginalString);
+        }
+
+        for (var i = 0; i < 5; i++)
+        {
+            var response = await browser.GetAsync(LoginPath, Ct);
+            Assert.Equal(HttpStatusCode.SeeOther, response.StatusCode);
+            Assert.Equal("/login?error=busy", response.Headers.Location?.OriginalString);
+        }
+
+        // One audit entry (and log line) per allowed attempt, no more.
+        Assert.Equal(3, (await Audit(admin, "outcome=failure")).Count(e => e.Item4?.StartsWith("Windows: the handshake failed", StringComparison.Ordinal) == true));
+    }
+
+    [Fact]
+    public async Task Bare_ntlm_is_refused_before_the_real_handler_answers_it()
+    {
+        var server = RealHandlerServer();
+        var admin = server.CreateAuthenticatedClient();
+        var browser = Browser(server);
+        byte[] negotiateMessage = [.. "NTLMSSP\0"u8, 1, 0, 0, 0, 0x07, 0x82, 0x08, 0xa2, .. new byte[16]];
+        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", $"Negotiate {Convert.ToBase64String(negotiateMessage)}");
+
+        var response = await browser.GetAsync(LoginPath, Ct);
+
+        // No challenge, which would name the server's host, domains and OS to anyone who asks.
+        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.Equal("/login?error=ntlm", response.Headers.Location?.OriginalString);
+        Assert.Empty(response.Headers.WwwAuthenticate);
+        Assert.Equal(("auth.login", "anonymous", null, "Windows: NTLM isn't allowed (Auth:Windows:AllowNtlm)"), (await Audit(admin, "outcome=failure"))[0]);
+    }
+
+    [Theory]
+    [InlineData("Negotiate TlRMTVNTUAABAAAAB4IIog==", true)]
+    [InlineData("NTLM TlRMTVNTUAABAAAAB4IIog==", true)]
+    [InlineData("negotiate  TlRMTVNTUAADAAAA", true)]
+    [InlineData("Negotiate YIIBhwYGKwYBBQUCoIIBezCCAXegDTALBgkqhkiG9xIBAgI=", false)]
+    [InlineData("Negotiate TlRMTVNT", false)]
+    [InlineData("Negotiate YWJj", false)]
+    [InlineData("Basic TlRMTVNTUAABAAAAB4IIog==", false)]
+    [InlineData("", false)]
+    public void Recognizes_bare_ntlm_messages(string header, bool ntlm)
+    {
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        http.Request.Headers.Authorization = header;
+
+        Assert.Equal(ntlm, WindowsAuthentication.IsRawNtlm(http.Request));
+    }
+
     [Theory]
     [InlineData("Roles:Admin:0", "Domain Admins", "is a directory group")]
     [InlineData("Roles:Admin:0", "CN=Admins,DC=corp,DC=example,DC=com", "is a directory group")]
@@ -443,6 +682,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [InlineData("DefaultRole", "none", "set Auth:Windows:Roles too")]
     [InlineData("DefaultRole", "Owner", "must be one of")]
     [InlineData("LdapGroups", "true", "set Auth:Ldap:Url too")]
+    [InlineData("Realms:0", @"CORP\x", "is neither a Kerberos realm")]
     public void Startup_refuses_settings_it_cant_apply(string key, string value, string message)
     {
         var error = Assert.Throws<InvalidOperationException>(() => Validate(ldapEnabled: false, (key, value)));
@@ -476,21 +716,80 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(WindowsUserNameFormat.Account, options.UserNameFormat);
     }
 
-    private static WindowsSignInOptions Validate(bool ldapEnabled, params (string Key, string Value)[] settings)
+    [Fact]
+    public void Realms_default_to_the_directorys_and_the_servers_domain()
+    {
+        var off = new MachineIdentity(null, null);
+        var joined = new MachineIdentity("CORP", "SRV01");
+
+        // With a directory: its realm (from Auth:Ldap:SearchBase) and the server's domain, never its local accounts.
+        Assert.Equal(["CORP.EXAMPLE.COM"], ValidateOn(off, ldapEnabled: true, ("LdapGroups", "true")).AcceptedRealms);
+        Assert.Equal(["CORP.EXAMPLE.COM", "CORP"], ValidateOn(joined, ldapEnabled: true, ("LdapGroups", "true")).AcceptedRealms);
+
+        // Without: a server on Windows accepts its domain's accounts and its own.
+        Assert.Equal(["CORP", "SRV01"], ValidateOn(joined, ldapEnabled: false).AcceptedRealms);
+        Assert.Equal(["SRV01"], ValidateOn(new MachineIdentity(null, "SRV01"), ldapEnabled: false).AcceptedRealms);
+
+        // Set: only those.
+        Assert.Equal(["EU.CORP.EXAMPLE.COM"], ValidateOn(joined, ldapEnabled: true, ("LdapGroups", "true"), ("Realms:0", " EU.CORP.EXAMPLE.COM ")).AcceptedRealms);
+
+        // Nothing to go by (Linux without a directory): startup asks for them.
+        var error = Assert.Throws<InvalidOperationException>(() => ValidateOn(off, ldapEnabled: false));
+        Assert.Contains("Auth:Windows:Realms must be set", error.Message, StringComparison.Ordinal);
+        // Nor does a search base without DC= parts.
+        Assert.Contains("Auth:Windows:Realms must be set", ValidateFails(off, searchBase: "o=example"), StringComparison.Ordinal);
+    }
+
+    private static WindowsSignInOptions Validate(bool ldapEnabled, params (string Key, string Value)[] settings) =>
+        ValidateOn(new MachineIdentity(null, "SRV01"), ldapEnabled, settings);
+
+    private static WindowsSignInOptions ValidateOn(
+        MachineIdentity machine, bool ldapEnabled, params (string Key, string Value)[] settings) =>
+        ValidateOn(machine, ldapEnabled ? "DC=corp,DC=example,DC=com" : null, settings);
+
+    private static WindowsSignInOptions ValidateOn(MachineIdentity machine, string? searchBase, params (string Key, string Value)[] settings)
     {
         var options = new ConfigurationBuilder()
             .AddInMemoryCollection(settings.Select(s => KeyValuePair.Create(s.Key, (string?)s.Value)))
             .Build()
             .Get<WindowsSignInOptions>() ?? new WindowsSignInOptions();
-        WindowsAuthentication.Validate(options, ldapEnabled);
+        var ldap = searchBase is null ? new LdapOptions() : new LdapOptions { Url = "ldaps://ldap.example.org", SearchBase = searchBase };
+        WindowsAuthentication.Validate(options, ldap, machine);
         return options;
+    }
+
+    private static string ValidateFails(MachineIdentity machine, string searchBase) =>
+        Assert.Throws<InvalidOperationException>(() => ValidateOn(machine, searchBase, ("LdapGroups", "true"))).Message;
+
+    /// <summary>The real Negotiate handler (no fake), accepting the CORP realm.</summary>
+    private TellTailFactory RealHandlerServer(params (string Key, string Value)[] extra)
+    {
+        var settings = new Dictionary<string, string> { ["Auth:Windows:Enabled"] = "true", ["Auth:Windows:Realms:0"] = "CORP" };
+        foreach (var (key, value) in extra)
+        {
+            settings[key] = value;
+        }
+
+        return Track(TellTailFactory.With(settings));
     }
 
     private TellTailFactory Server(params (string Key, string Value)[] windows) => Server(windows, ldap: false);
 
-    private TellTailFactory Server((string Key, string Value)[] windows, bool ldap = false, (string Key, string Value)[]? extra = null)
+    /// <summary>
+    /// Windows sign-in with the fake handshake. Realms CORP and CORP.EXAMPLE.COM, unless <paramref name="defaultRealms"/>
+    /// is false (the default from the settings then), or the test sets them; with <paramref name="ldap"/>, a directory
+    /// whose search base is DC=corp,DC=example,DC=com.
+    /// </summary>
+    private TellTailFactory Server(
+        (string Key, string Value)[] windows, bool ldap = false, (string Key, string Value)[]? extra = null, bool defaultRealms = true)
     {
         var settings = new Dictionary<string, string> { ["Auth:Windows:Enabled"] = "true" };
+        if (defaultRealms && !windows.Any(s => s.Key.StartsWith("Realms", StringComparison.Ordinal)))
+        {
+            settings["Auth:Windows:Realms:0"] = "CORP";
+            settings["Auth:Windows:Realms:1"] = "CORP.EXAMPLE.COM";
+        }
+
         foreach (var (key, value) in windows)
         {
             settings[$"Auth:Windows:{key}"] = value;
@@ -510,7 +809,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         return Track(TellTailFactory.With(settings, services =>
         {
             FakeNegotiateHandler.Use(services);
-            services.AddSingleton<IWindowsGroupNames>(_groupNames);
+            services.AddSingleton<IWindowsGroupLookup>(_groupLookup);
             services.AddSingleton<ILdapDirectory>(_directory);
         }));
     }
@@ -540,11 +839,11 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     private static async Task CreateUserAsync(HttpClient admin, string userName, string role) =>
         (await admin.PostAsJsonAsync("/api/users", new { userName, password = TellTailFactory.AdminPassword, role }, Ct)).EnsureSuccessStatusCode();
 
-    private static async Task<HttpStatusCode> PasswordLoginAsync(TellTailFactory server, string userName)
+    private static async Task<HttpStatusCode> PasswordLoginAsync(TellTailFactory server, string userName, string password = TellTailFactory.AdminPassword)
     {
         var client = server.CreateClient();
         client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
-        return (await client.PostAsJsonAsync("/api/auth/login", new { userName, password = TellTailFactory.AdminPassword }, Ct)).StatusCode;
+        return (await client.PostAsJsonAsync("/api/auth/login", new { userName, password }, Ct)).StatusCode;
     }
 
     private static async Task<List<(string, string, string?, string?)>> Audit(HttpClient admin, string query) =>
@@ -554,7 +853,9 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     private static async Task<List<UserEndpoints.UserSummary>> Users(HttpClient admin) =>
         (await admin.GetFromJsonAsync<List<UserEndpoints.UserSummary>>("/api/users", Ct))!;
 
-    private sealed record AuthStateDto(bool Enabled, bool SetupRequired, UserDto? User, WindowsDto? Windows);
+    private sealed record AuthStateDto(bool Enabled, bool SetupRequired, UserDto? User, LdapDto? Ldap, WindowsDto? Windows);
+
+    private sealed record LdapDto(string DisplayName);
 
     private sealed record WindowsDto(string DisplayName, bool AutoSignIn);
 

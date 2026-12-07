@@ -59,7 +59,7 @@ public static class AuthEndpoints
         var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name, http.User.GetRole()) : null;
         var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
         var provider = oidc.Value.Enabled ? new OidcProvider(oidc.Value.DisplayName) : null;
-        var directory = ldap.Value.Enabled ? new LdapProvider(ldap.Value.DisplayName) : null;
+        var directory = ldap.Value.Enabled && ldap.Value.PasswordSignIn ? new LdapProvider(ldap.Value.DisplayName) : null;
         var samlProvider = saml.Value.Enabled ? new SamlProvider(saml.Value.DisplayName) : null;
         var windowsProvider = windows.Value.Enabled ? new WindowsProvider(windows.Value.DisplayName, windows.Value.AutoSignIn) : null;
         return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider, directory, samlProvider, windowsProvider));
@@ -104,8 +104,8 @@ public static class AuthEndpoints
     }
 
     /// <summary>
-    /// Password sign-in: with the directory (<see cref="LdapAuthentication"/>) when LDAP is on and the user name is a
-    /// directory user's, else with the TellTail password.
+    /// Password sign-in: with the directory (<see cref="LdapAuthentication"/>) when LDAP password sign-in is on and the
+    /// user name is a directory user's, else with the TellTail password.
     /// </summary>
     private static async Task<IResult> Login(
         Credentials request, HttpContext http, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit, CancellationToken cancellationToken)

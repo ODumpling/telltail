@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Claims;
 using System.Security.Principal;
 using System.Text;
@@ -22,6 +23,9 @@ internal sealed record WindowsAccount(string Name, string Protocol, string? Sid,
     /// <summary>The well-known SID of anonymous logons (an NTLM null session).</summary>
     private const string AnonymousSid = "S-1-5-7";
 
+    /// <summary>The well-known SID of the built-in Guests group (<c>BUILTIN\Guests</c>).</summary>
+    private const string GuestsSid = "S-1-5-32-546";
+
     /// <summary>The account name: <c>alice</c>.</summary>
     public string AccountName => Split().Account;
 
@@ -34,12 +38,17 @@ internal sealed record WindowsAccount(string Name, string Protocol, string? Sid,
     /// </summary>
     public string Key => Sid is { Length: > 0 } sid ? $"sid:{sid.ToUpperInvariant()}" : $"name:{Name.ToLowerInvariant()}";
 
-    /// <summary>Why the account may never sign in, whatever the settings: anonymous, a guest, or a computer or service account.</summary>
+    /// <summary>
+    /// Why the account may never sign in, whatever the settings: anonymous, a guest (or a member of <c>BUILTIN\Guests</c>),
+    /// a computer or managed service account, or a service principal (<c>HTTP/host@REALM</c>).
+    /// </summary>
     public string? Unusable =>
         AccountName.Length == 0 ? "the account has no name"
         : string.Equals(Sid, AnonymousSid, StringComparison.OrdinalIgnoreCase) ? "anonymous logon"
         : Sid is { } sid && sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) && sid.EndsWith("-501", StringComparison.Ordinal) ? "a guest account"
+        : GroupSids.Contains(GuestsSid, StringComparer.OrdinalIgnoreCase) ? "a guest account"
         : AccountName.EndsWith('$') ? "a computer or managed service account"
+        : AccountName.Contains('/', StringComparison.Ordinal) ? "a service principal"
         : null;
 
     /// <summary>The name per <paramref name="format"/>, before characters user names can't hold are dropped.</summary>
@@ -82,7 +91,7 @@ internal enum WindowsGroupKind
     /// <summary><c>S-1-5-21-...</c>: from the Windows token.</summary>
     Sid,
 
-    /// <summary><c>DOMAIN\Group</c>: from the Windows token, its SIDs translated to names.</summary>
+    /// <summary><c>DOMAIN\Group</c>: translated to its SID, matched against the Windows token.</summary>
     AccountName,
 
     /// <summary>A DN: from the directory (<see cref="WindowsSignInOptions.LdapGroups"/>).</summary>
@@ -92,8 +101,11 @@ internal enum WindowsGroupKind
     DirectoryName,
 }
 
-/// <summary>The groups a Windows sign-in maps roles from: token SIDs and their names (Windows), and directory group DNs.</summary>
-internal sealed partial record WindowsGroups(IReadOnlyCollection<string> Sids, IReadOnlyCollection<string> Names, IReadOnlyList<string> Dns)
+/// <summary>
+/// The groups a Windows sign-in maps roles from: token SIDs (Windows), the SIDs of the <c>DOMAIN\Group</c> names that
+/// <see cref="WindowsSignInOptions.Roles"/> maps (<see cref="NameSids"/>), and directory group DNs.
+/// </summary>
+internal sealed partial record WindowsGroups(IReadOnlyCollection<string> Sids, IReadOnlyDictionary<string, string> NameSids, IReadOnlyList<string> Dns)
 {
     public static WindowsGroupKind KindOf(string configured)
     {
@@ -126,7 +138,7 @@ internal sealed partial record WindowsGroups(IReadOnlyCollection<string> Sids, I
         return KindOf(value) switch
         {
             WindowsGroupKind.Sid => Sids.Contains(value, StringComparer.OrdinalIgnoreCase),
-            WindowsGroupKind.AccountName => Names.Contains(value, StringComparer.OrdinalIgnoreCase),
+            WindowsGroupKind.AccountName => NameSids.TryGetValue(value, out var sid) && Sids.Contains(sid, StringComparer.OrdinalIgnoreCase),
             WindowsGroupKind.DirectoryDn or WindowsGroupKind.DirectoryName => Dns.Any(dn => LdapFilter.GroupMatches(value, dn)),
             _ => false,
         };
@@ -136,42 +148,67 @@ internal sealed partial record WindowsGroups(IReadOnlyCollection<string> Sids, I
     private static partial Regex SidPattern();
 }
 
-/// <summary>Translates group SIDs to <c>DOMAIN\Group</c> names (Windows; a fake in tests).</summary>
-public interface IWindowsGroupNames
+/// <summary>Looks up the SID of a <c>DOMAIN\Group</c> name (Windows; a fake in tests).</summary>
+public interface IWindowsGroupLookup
 {
-    /// <summary>The names of the SIDs that have one; throws when the lookup itself fails (no domain controller, ...).</summary>
-    IReadOnlyCollection<string> Translate(IReadOnlyCollection<string> sids);
+    /// <summary>
+    /// The SID of the group (or account) named <paramref name="name"/>, or null when nothing has that name; throws when
+    /// the lookup itself fails (no domain controller, ...).
+    /// </summary>
+    string? FindSid(string name);
 }
 
 /// <summary>
-/// <see cref="IWindowsGroupNames"/> through the local security authority (which asks a domain controller, and caches).
-/// Off Windows there is no token and nothing to translate.
+/// <see cref="IWindowsGroupLookup"/> through the local security authority (which may ask a domain controller). Off
+/// Windows there is no token to match a SID against, and nothing is looked up.
 /// </summary>
-internal sealed class WindowsGroupNames : IWindowsGroupNames
+internal sealed class WindowsGroupLookup : IWindowsGroupLookup
 {
-    public IReadOnlyCollection<string> Translate(IReadOnlyCollection<string> sids)
+    public string? FindSid(string name)
     {
-        return OperatingSystem.IsWindows() && sids.Count > 0 ? TranslateOnWindows(sids) : [];
-    }
-
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static List<string> TranslateOnWindows(IReadOnlyCollection<string> sids)
-    {
-        var references = new IdentityReferenceCollection(sids.Count);
-        foreach (var sid in sids)
+        if (!OperatingSystem.IsWindows())
         {
-            try
-            {
-                references.Add(new SecurityIdentifier(sid));
-            }
-            catch (ArgumentException)
-            {
-                // Not a SID: nothing to translate.
-            }
+            throw new PlatformNotSupportedException("DOMAIN\\Group names are looked up only on Windows.");
         }
 
-        // forceSuccess: false keeps the SIDs with no name (a deleted group, a logon SID) as they are, skipped below.
-        return [.. references.Translate(typeof(NTAccount), forceSuccess: false).OfType<NTAccount>().Select(n => n.Value)];
+        try
+        {
+            return new NTAccount(name).Translate(typeof(SecurityIdentifier)).Value;
+        }
+        catch (IdentityNotMappedException)
+        {
+            return null;
+        }
+    }
+}
+
+/// <summary>
+/// The SIDs of the <c>DOMAIN\Group</c> names <see cref="WindowsSignInOptions.Roles"/> maps, each looked up once per
+/// <see cref="Lifetime"/> (a blocking call that may ask a domain controller) rather than at every sign-in. A name that
+/// can't be looked up (unknown, or the lookup failed) isn't cached, and fails the sign-in.
+/// </summary>
+internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider time)
+{
+    public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);
+
+    private readonly ConcurrentDictionary<string, (string Sid, DateTimeOffset Until)> _sids = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The group's SID, or null when no group has that name; throws when the lookup failed.</summary>
+    public string? Find(string name)
+    {
+        var now = time.GetUtcNow();
+        if (_sids.TryGetValue(name, out var cached) && cached.Until > now)
+        {
+            return cached.Sid;
+        }
+
+        var sid = lookup.FindSid(name);
+        if (sid is not null)
+        {
+            _sids[name] = (sid, now + Lifetime);
+        }
+
+        return sid;
     }
 }
 
@@ -187,7 +224,7 @@ internal sealed class WindowsSignIn(
     MetadataDbContext db,
     UserAuthentication.UserGate gate,
     IAuditLog audit,
-    IWindowsGroupNames groupNames,
+    WindowsGroupSids groupSids,
     IServiceProvider services,
     IOptions<WindowsSignInOptions> options,
     ILogger<WindowsSignIn> logger)
@@ -214,12 +251,42 @@ internal sealed class WindowsSignIn(
         return refusal.Outcome;
     }
 
+    /// <summary>
+    /// Records a sign-in refused before its handshake because the browser offered bare NTLM, which
+    /// <see cref="WindowsSignInOptions.AllowNtlm"/> doesn't allow (the account isn't known yet).
+    /// </summary>
+    public async Task RefuseNtlmAsync(CancellationToken cancellationToken)
+    {
+        logger.LogInformation(
+            "Windows sign-in refused: the browser offered NTLM, which {Setting} doesn't allow (Kerberos needs an SPN for TellTail's host name)",
+            $"{WindowsSignInOptions.SectionName}:AllowNtlm");
+        await audit.RecordAsync(
+            AuditActions.Login,
+            details: $"Windows: {NtlmRefused}",
+            outcome: AuditOutcome.Failure,
+            actor: new AuditActor(AuditActorType.Anonymous, null, null),
+            cancellationToken: cancellationToken);
+    }
+
+    private const string NtlmRefused = $"NTLM isn't allowed ({WindowsSignInOptions.SectionName}:AllowNtlm)";
+
     private async Task<(TellTailUser? User, Refusal? Refusal)> SignInCoreAsync(WindowsAccount account, CancellationToken cancellationToken)
     {
         if (account.Unusable is { } unusable)
         {
             logger.LogInformation("Windows sign-in refused for {Name}: {Reason}", account.Name, unusable);
             return (null, Denied(unusable));
+        }
+
+        // Only the configured realms: a trusted realm's alice is not this one's (nor its directory entry's).
+        if (!Options.AcceptsRealm(account.Domain))
+        {
+            logger.LogWarning(
+                "Windows sign-in refused for {Name}: its realm isn't one of {Setting} ({Realms})",
+                account.Name,
+                $"{WindowsSignInOptions.SectionName}:Realms",
+                string.Join(", ", Options.AcceptedRealms));
+            return (null, Denied(account.Domain is null ? "the account has no realm" : $"realm {account.Domain} isn't accepted"));
         }
 
         // Only an allowlist of protocols: whatever else Negotiate may come up with is refused too.
@@ -231,7 +298,7 @@ internal sealed class WindowsSignIn(
                 "Windows sign-in refused for {Name}: the browser used NTLM, which {Setting} doesn't allow (Kerberos needs an SPN for TellTail's host name)",
                 account.Name,
                 $"{WindowsSignInOptions.SectionName}:AllowNtlm");
-            return (null, new Refusal($"NTLM isn't allowed ({WindowsSignInOptions.SectionName}:AllowNtlm)", WindowsOutcome.Ntlm));
+            return (null, new Refusal(NtlmRefused, WindowsOutcome.Ntlm));
         }
 
         if (!kerberos && !ntlm)
@@ -241,7 +308,7 @@ internal sealed class WindowsSignIn(
         }
 
         // Group lookups go to a domain controller or directory: before taking the gate, which serializes user changes.
-        var (groups, groupsRefusal) = await GroupsAsync(account, cancellationToken);
+        var (groups, entry, groupsRefusal) = await GroupsAsync(account, cancellationToken);
         if (groupsRefusal is not null)
         {
             return (null, groupsRefusal);
@@ -257,8 +324,22 @@ internal sealed class WindowsSignIn(
             return (null, Denied("setup isn't complete"));
         }
 
-        var login = new UserLoginInfo(WindowsAuthentication.LoginProvider, account.Key, "Windows");
+        // With a directory entry, the account is that entry's, as LDAP sign-in keys it (by its objectGUID or entryUUID):
+        // one user for both sign-ins, and a recreated account (a new entry) is never the old one's user.
+        var login = entry is not null
+            ? new UserLoginInfo(LdapAuthentication.LoginProvider, entry.Id, "LDAP")
+            : new UserLoginInfo(WindowsAuthentication.LoginProvider, account.Key, "Windows");
         var user = await users.FindByLoginAsync(login.LoginProvider, login.ProviderKey);
+        if (user is null && entry is not null)
+        {
+            // Signed in with Windows before LdapGroups was on (linked by SID or principal name): now the entry's user too.
+            user = await users.FindByLoginAsync(WindowsAuthentication.LoginProvider, account.Key);
+            if (user is not null && !await LinkEntryAsync(user, login, entry, cancellationToken))
+            {
+                return (user, Denied("couldn't link the user"));
+            }
+        }
+
         if (user is null)
         {
             // Sanitized for a new user's name only: linking compares the account's own name as is.
@@ -341,49 +422,81 @@ internal sealed class WindowsSignIn(
     }
 
     /// <summary>
-    /// The account's groups that <see cref="WindowsSignInOptions.Roles"/> can name: token SIDs, their names (only when a
-    /// role is mapped by name: each lookup may ask a domain controller) and directory groups (with
-    /// <see cref="WindowsSignInOptions.LdapGroups"/>); or why they couldn't be read.
+    /// The account's groups that <see cref="WindowsSignInOptions.Roles"/> can name: token SIDs, the SIDs of the
+    /// <c>DOMAIN\Group</c> names it maps (for a Windows token only) and, with <see cref="WindowsSignInOptions.LdapGroups"/>,
+    /// the account's directory entry and its groups; or why they couldn't be read.
     /// </summary>
-    private async Task<(WindowsGroups? Groups, Refusal? Refusal)> GroupsAsync(WindowsAccount account, CancellationToken cancellationToken)
+    private async Task<(WindowsGroups? Groups, LdapEntry? Entry, Refusal? Refusal)> GroupsAsync(WindowsAccount account, CancellationToken cancellationToken)
     {
-        IReadOnlyCollection<string> names = [];
-        if (Options.Roles.Values.Any(groups => groups.Any(g => WindowsGroups.KindOf(g) == WindowsGroupKind.AccountName)))
+        var nameSids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (account.Sid is not null)
         {
-            try
+            var names = Options.Roles.Values.SelectMany(groups => groups)
+                .Select(g => g.Trim())
+                .Where(g => WindowsGroups.KindOf(g) == WindowsGroupKind.AccountName)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var name in names)
             {
-                names = groupNames.Translate(account.GroupSids);
-            }
-            catch (SystemException e)
-            {
-                // Mapping without the names could demote the user (or refuse them): nothing is decided instead.
-                logger.LogError(e, "Windows sign-in unavailable for {Name}: couldn't look up the names of the account's groups", account.Name);
-                return (null, new Refusal("couldn't look up the names of the account's groups", WindowsOutcome.Unavailable));
+                // A name that can't be looked up could demote the user (or refuse them) if skipped: nothing is decided instead.
+                string? sid;
+                try
+                {
+                    sid = groupSids.Find(name);
+                }
+                catch (SystemException e)
+                {
+                    logger.LogError(e, "Windows sign-in unavailable for {Name}: couldn't look up the SID of group {Group}", account.Name, name);
+                    return (null, null, new Refusal($"couldn't look up group {name}", WindowsOutcome.Unavailable));
+                }
+
+                if (sid is null)
+                {
+                    logger.LogError(
+                        "Windows sign-in unavailable for {Name}: no group is named {Group} ({Setting}), or a domain controller couldn't be asked",
+                        account.Name,
+                        name,
+                        $"{WindowsSignInOptions.SectionName}:Roles");
+                    return (null, null, new Refusal($"couldn't look up group {name}", WindowsOutcome.Unavailable));
+                }
+
+                nameSids[name] = sid;
             }
         }
 
-        IReadOnlyList<string> dns = [];
-        if (Options.LdapGroups)
+        if (!Options.LdapGroups)
         {
-            var directory = services.GetRequiredService<ILdapDirectory>();
-            var result = await directory.FindAsync(Options.LdapUserFilter, [account.AccountName, account.Name], cancellationToken);
-            switch (result.Outcome)
-            {
-                case LdapOutcome.Success:
-                    dns = result.Entry!.Groups;
-                    break;
-                case LdapOutcome.UnknownUser:
-                    logger.LogWarning("Windows sign-in refused for {Name}: no directory entry matches {Setting}", account.Name, $"{WindowsSignInOptions.SectionName}:LdapUserFilter");
-                    return (null, Denied("no directory entry matches the account"));
-                case LdapOutcome.Ambiguous:
-                    logger.LogWarning("Windows sign-in refused for {Name}: several directory entries match {Setting}", account.Name, $"{WindowsSignInOptions.SectionName}:LdapUserFilter");
-                    return (null, Denied("several directory entries match the account"));
-                default:
-                    return (null, new Refusal("the directory is unavailable", WindowsOutcome.Unavailable));
-            }
+            return (new WindowsGroups(account.GroupSids, nameSids, []), null, null);
         }
 
-        return (new WindowsGroups(account.GroupSids, names, dns), null);
+        var directory = services.GetRequiredService<ILdapDirectory>();
+        var result = await directory.FindAsync(Options.LdapUserFilter, [account.AccountName, account.Name], cancellationToken);
+        switch (result.Outcome)
+        {
+            case LdapOutcome.Success:
+                break;
+            case LdapOutcome.UnknownUser:
+                logger.LogWarning("Windows sign-in refused for {Name}: no directory entry matches {Setting}", account.Name, $"{WindowsSignInOptions.SectionName}:LdapUserFilter");
+                return (null, null, Denied("no directory entry matches the account"));
+            case LdapOutcome.Ambiguous:
+                logger.LogWarning("Windows sign-in refused for {Name}: several directory entries match {Setting}", account.Name, $"{WindowsSignInOptions.SectionName}:LdapUserFilter");
+                return (null, null, Denied("several directory entries match the account"));
+            default:
+                return (null, null, new Refusal("the directory is unavailable", WindowsOutcome.Unavailable));
+        }
+
+        // The filter finds the entry by name alone: a Kerberos realm (CORP.EXAMPLE.COM) must be the domain the entry is in.
+        var entry = result.Entry!;
+        if (account.Domain is { } realm
+            && realm.Contains('.', StringComparison.Ordinal)
+            && LdapFilter.DnsDomainOf(entry.DistinguishedName) is { } entryDomain
+            && !string.Equals(entryDomain, realm, StringComparison.OrdinalIgnoreCase))
+        {
+            logger.LogWarning(
+                "Windows sign-in refused for {Name}: the directory entry found, {Dn}, is in another domain ({Domain})", account.Name, entry.DistinguishedName, entryDomain);
+            return (null, null, Denied("the directory entry found is in another domain"));
+        }
+
+        return (new WindowsGroups(account.GroupSids, nameSids, entry.Groups), entry, null);
     }
 
     /// <summary>
@@ -415,6 +528,34 @@ internal sealed class WindowsSignIn(
             AuditActions.UserLink,
             UserEndpoints.Target(user),
             $"Linked to Windows account {account.Name} by user name; password removed",
+            actor: Mapping,
+            cancellationToken: cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// Links a user who signed in with Windows before <see cref="WindowsSignInOptions.LdapGroups"/> was on to the
+    /// account's directory entry; refused when the user is already another entry's.
+    /// </summary>
+    private async Task<bool> LinkEntryAsync(TellTailUser user, UserLoginInfo login, LdapEntry entry, CancellationToken cancellationToken)
+    {
+        if ((await users.GetLoginsAsync(user)).Any(l => l.LoginProvider == LdapAuthentication.LoginProvider))
+        {
+            logger.LogWarning(
+                "Windows sign-in refused for {UserName}: the user is linked to another directory account than {Dn}", user.UserName, entry.DistinguishedName);
+            return false;
+        }
+
+        if (!Succeeded(await users.AddLoginAsync(user, login), "link"))
+        {
+            return false;
+        }
+
+        logger.LogInformation("Linked user {UserName} to directory account {Dn}, found for their Windows account", user.UserName, entry.DistinguishedName);
+        await audit.RecordAsync(
+            AuditActions.UserLink,
+            UserEndpoints.Target(user),
+            $"Linked to directory account {entry.DistinguishedName}, found for their Windows account",
             actor: Mapping,
             cancellationToken: cancellationToken);
         return true;

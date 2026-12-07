@@ -38,7 +38,14 @@ existingSecret: ""
 env: []
 envFrom: []
 # Extra volumes for the server pod and where to mount them in its container (e.g. a Secret holding the Kerberos
-# keytab for Windows integrated sign-in, with `KRB5_KTNAME` in `env`).
+# keytab for Windows integrated sign-in, with `KRB5_KTNAME` in `env`):
+#   extraVolumes:
+#     - name: keytab
+#       secret: { secretName: telltail-keytab, defaultMode: 0400 }
+#   extraVolumeMounts:
+#     - name: keytab
+#       mountPath: /etc/telltail/kerberos
+#       readOnly: true
 extraVolumes: []
 extraVolumeMounts: []
 

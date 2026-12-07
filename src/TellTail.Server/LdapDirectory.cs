@@ -618,6 +618,16 @@ public static class LdapFilter
     public static string NormalizeDn(string dn) =>
         string.Join(',', RdnParts(dn).Select(p => $"{p.Type}={EscapeDnValue(Decode(p.Value))}")).ToLowerInvariant();
 
+    /// <summary>
+    /// The DNS domain a DN's <c>DC=</c> parts spell (<c>CN=alice,OU=Staff,DC=corp,DC=example,DC=com</c> →
+    /// <c>corp.example.com</c>, as written), or null when it has none.
+    /// </summary>
+    public static string? DnsDomainOf(string dn)
+    {
+        var labels = RdnParts(dn).Where(p => p.Type.Equals("dc", StringComparison.OrdinalIgnoreCase)).Select(p => Decode(p.Value)).ToList();
+        return labels.Count == 0 || labels.Any(l => l.Length == 0) ? null : string.Join('.', labels);
+    }
+
     /// <summary>The RDNs of <paramref name="dn"/> as (type, value), split on unescaped <c>,</c> and the first unescaped <c>=</c>.</summary>
     private static List<(string Type, string Value)> RdnParts(string dn)
     {

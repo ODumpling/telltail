@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Security;
+using System.Runtime.InteropServices;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Negotiate;
@@ -83,21 +84,78 @@ public sealed class WindowsSignInOptions
 
     /// <summary>
     /// Finds the user's directory entry for <see cref="LdapGroups"/>: <c>{0}</c> is the account name (<c>alice</c>),
-    /// <c>{1}</c> the name as signed in (<c>CORP\alice</c> or <c>alice@CORP.EXAMPLE.COM</c>), both escaped.
+    /// <c>{1}</c> the name as signed in (<c>CORP\alice</c> or <c>alice@CORP.EXAMPLE.COM</c>), both escaped. Not
+    /// <c>Auth:Ldap:UserFilter</c>: restrictions there (a group, an OU) apply to password sign-in only.
     /// </summary>
     public string LdapUserFilter { get; set; } = "(&(objectCategory=person)(objectClass=user)(sAMAccountName={0}))";
+
+    /// <summary>
+    /// The Kerberos realms (<c>CORP.EXAMPLE.COM</c>) and NetBIOS domains (<c>CORP</c>, how a server on Windows names
+    /// accounts) whose accounts may sign in, ignoring case; any other's (a trusted domain's or forest's) are refused.
+    /// Unset: <see cref="WindowsAuthentication.DefaultRealms"/>, or startup asks for it.
+    /// </summary>
+    public string[]? Realms { get; set; }
+
+    /// <summary><see cref="Realms"/>, trimmed, or the default; set at startup.</summary>
+    internal IReadOnlyList<string> AcceptedRealms { get; set; } = [];
+
+    /// <summary>Whether <paramref name="realm"/> (an account's domain or realm) is one of <see cref="AcceptedRealms"/>.</summary>
+    internal bool AcceptsRealm(string? realm) =>
+        realm is { Length: > 0 } && AcceptedRealms.Contains(realm, StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>The server's own Windows domain (NetBIOS name, when joined to one) and computer name: none off Windows.</summary>
+internal sealed record MachineIdentity(string? Domain, string? ComputerName)
+{
+    public static MachineIdentity Current { get; } = OperatingSystem.IsWindows() ? new(JoinedDomain(), Environment.MachineName) : new(null, null);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static string? JoinedDomain()
+    {
+        try
+        {
+            if (NetGetJoinInformation(null, out var buffer, out var status) != 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                // 3: NetSetupDomainName. A workgroup's name (2) is no authority over its accounts.
+                return status == 3 ? Marshal.PtrToStringUni(buffer) : null;
+            }
+            finally
+            {
+                _ = NetApiBufferFree(buffer);
+            }
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+    }
+
+#pragma warning disable SYSLIB1054 // Blittable arguments: DllImport needs no generated marshalling (or unsafe code).
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetGetJoinInformation(string? server, out IntPtr name, out int status);
+
+    [DllImport("netapi32.dll")]
+    private static extern int NetApiBufferFree(IntPtr buffer);
+#pragma warning restore SYSLIB1054
 }
 
 /// <summary>
 /// Windows integrated sign-in: <see cref="LoginPath"/> answers a browser without credentials with
 /// <c>401 WWW-Authenticate: Negotiate</c>; the browser retries with a Kerberos ticket (or NTLM, when allowed) for the
 /// signed-in Windows user, and the matched, linked or created TellTail user gets the usual sign-in cookie. Each Windows
-/// account maps onto an Identity user through an external login (provider <see cref="LoginProvider"/>), keyed by its SID,
-/// or on a server without one (Linux) by its Kerberos principal name, so roles, disabling and sessions work as for local
-/// users.
+/// account maps onto an Identity user through an external login: with <see cref="WindowsSignInOptions.LdapGroups"/> its
+/// directory entry's (LDAP sign-in's, so both sign-ins share the user), else provider <see cref="LoginProvider"/> keyed by
+/// its SID, or on a server without one (Linux) by its Kerberos principal name, so roles, disabling and sessions work as
+/// for local users. Only accounts of <see cref="WindowsSignInOptions.Realms"/> sign in.
 /// <para>
-/// Negotiate never becomes a default scheme and only <see cref="LoginPath"/> challenges or reads <c>Authorization:
-/// Negotiate</c> (<see cref="LoginPathNegotiateHandler"/>): API clients and other sign-ins never see it. Nothing is cached
+/// Negotiate never becomes a default scheme and only the <see cref="LoginPath"/> endpoint, behind its rate limit,
+/// challenges or reads <c>Authorization: Negotiate</c> (<see cref="LoginPathNegotiateHandler"/>): API clients and other
+/// sign-ins never see it. Nothing is cached
 /// on the connection (<c>Persist*Credentials</c> off), so a proxy that reuses one connection for several users can't
 /// sign one in as another; each sign-in authenticates afresh.
 /// </para>
@@ -114,10 +172,10 @@ public static class WindowsAuthentication
 
     /// <summary>
     /// Windows sign-in's own rate limit (per client IP), apart from password login's: <c>3 × Auth:LoginAttemptsPerMinute</c>
-    /// requests to <see cref="LoginPath"/> a minute (a sign-in takes two: the challenge and the answer).
+    /// requests to <see cref="LoginPath"/> a minute (a sign-in takes two: the challenge and the answer; three with NTLM).
+    /// Every step of the handshake counts, failed ones too: the endpoint, not the authentication middleware, runs it.
     /// </summary>
     internal const string RateLimit = "Windows";
-
 
     public static void AddWindows(this AuthenticationBuilder authentication, IHostApplicationBuilder builder)
     {
@@ -129,10 +187,11 @@ public static class WindowsAuthentication
         }
 
         var ldap = builder.Configuration.GetSection(LdapOptions.SectionName).Get<LdapOptions>() ?? new LdapOptions();
-        Validate(options, ldap.Enabled);
+        Validate(options, ldap, MachineIdentity.Current);
         ProbeGssApi();
 
-        builder.Services.TryAddSingleton<IWindowsGroupNames, WindowsGroupNames>();
+        builder.Services.TryAddSingleton<IWindowsGroupLookup, WindowsGroupLookup>();
+        builder.Services.AddSingleton<WindowsGroupSids>();
         builder.Services.AddScoped<WindowsSignIn>();
         builder.Services.AddHostedService<SettingsWarnings>();
 
@@ -151,9 +210,13 @@ public static class WindowsAuthentication
         builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new ExternalSignIn.BrowserRateLimit(perMinute)));
     }
 
-    /// <summary>Checks the settings, failing startup with what to fix; normalizes <see cref="WindowsSignInOptions.DefaultRole"/>.</summary>
-    internal static void Validate(WindowsSignInOptions options, bool ldapEnabled)
+    /// <summary>
+    /// Checks the settings, failing startup with what to fix; normalizes <see cref="WindowsSignInOptions.DefaultRole"/>
+    /// and sets <see cref="WindowsSignInOptions.AcceptedRealms"/>.
+    /// </summary>
+    internal static void Validate(WindowsSignInOptions options, LdapOptions ldap, MachineIdentity machine)
     {
+        var ldapEnabled = ldap.Enabled;
         const string section = WindowsSignInOptions.SectionName;
         ExternalSignIn.ValidateRoles(section, options.Roles);
         foreach (var (role, groups) in options.Roles)
@@ -214,6 +277,52 @@ public static class WindowsAuthentication
         {
             throw new InvalidOperationException($"{section}:DisplayName can't be empty.");
         }
+
+        var realms = (options.Realms ?? []).Select(r => r?.Trim() ?? "").ToList();
+        if (realms.FirstOrDefault(r => r.Length == 0 || r.IndexOfAny(['\\', '@', '/', '*', ' ']) >= 0) is { } badRealm)
+        {
+            throw new InvalidOperationException($"{section}:Realms value '{badRealm}' is neither a Kerberos realm (CORP.EXAMPLE.COM) nor a NetBIOS domain (CORP).");
+        }
+
+        options.AcceptedRealms = realms.Count > 0 ? realms : DefaultRealms(options, ldap, machine);
+        if (options.AcceptedRealms.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"{section}:Realms must be set: list the Kerberos realms whose accounts may sign in ({section}:Realms:0=CORP.EXAMPLE.COM). "
+                + $"Only with {section}:LdapGroups (the realm of {LdapOptions.SectionName}:SearchBase's DC= parts) or on a server on Windows "
+                + "is there a default.");
+        }
+    }
+
+    /// <summary>
+    /// The realms accepted when <see cref="WindowsSignInOptions.Realms"/> isn't set. With
+    /// <see cref="WindowsSignInOptions.LdapGroups"/>: the realm of <see cref="LdapOptions.SearchBase"/> (its <c>DC=</c>
+    /// parts, upper-cased: <c>DC=corp,DC=example,DC=com</c> → <c>CORP.EXAMPLE.COM</c>), and the domain a server on
+    /// Windows is joined to, whose users the directory is presumed to hold; never local accounts, whose names would find
+    /// a domain user's entry. Without: on Windows the joined domain and the server's own (local) accounts, which their
+    /// SIDs key. Otherwise none.
+    /// </summary>
+    internal static List<string> DefaultRealms(WindowsSignInOptions options, LdapOptions ldap, MachineIdentity machine)
+    {
+        var realms = new List<string>();
+        if (options.LdapGroups)
+        {
+            if (ldap.SearchBase is { } searchBase && LdapFilter.DnsDomainOf(searchBase) is { } realm)
+            {
+                realms.Add(realm.ToUpperInvariant());
+            }
+
+            if (machine.Domain is { } domain)
+            {
+                realms.Add(domain);
+            }
+        }
+        else
+        {
+            realms.AddRange(new[] { machine.Domain, machine.ComputerName }.OfType<string>());
+        }
+
+        return [.. realms.Distinct(StringComparer.OrdinalIgnoreCase)];
     }
 
     /// <summary>Fails startup, not the first sign-in, where the Kerberos library (GSSAPI) is missing (Linux, macOS).</summary>
@@ -250,10 +359,29 @@ public static class WindowsAuthentication
     /// Signs the browser in with its Windows account and redirects to <paramref name="redirect"/> (a same-app path), or
     /// back to the login page with an error; without credentials yet, challenges.
     /// </summary>
-    private static async Task<IResult> Login(string? redirect, HttpContext http, WindowsSignIn signIn, CancellationToken cancellationToken)
+    private static async Task<IResult> Login(
+        string? redirect,
+        HttpContext http,
+        WindowsSignIn signIn,
+        IAuthenticationHandlerProvider handlers,
+        IOptions<WindowsSignInOptions> options,
+        CancellationToken cancellationToken)
     {
         NoStore(http);
         if (RequireHttp11(http))
+        {
+            return Results.Empty;
+        }
+
+        // Refused before any handshake: answering it would tell anyone who asks the server's host and domain names and OS.
+        if (!options.Value.AllowNtlm && IsRawNtlm(http.Request))
+        {
+            await signIn.RefuseNtlmAsync(cancellationToken);
+            return TypedResults.Redirect("/login?error=ntlm");
+        }
+
+        // The handshake runs here, behind the rate limit, rather than in the authentication middleware: every step counts.
+        if (await handlers.GetHandlerAsync(http, Scheme) is LoginPathNegotiateHandler negotiate && await negotiate.HandshakeAsync())
         {
             return Results.Empty;
         }
@@ -279,6 +407,34 @@ public static class WindowsAuthentication
             WindowsOutcome.Unavailable => "/login?error=failed",
             _ => "/login?error=denied",
         });
+    }
+
+    /// <summary>
+    /// Whether the request carries a bare NTLM message (<c>NTLMSSP\0</c>, not wrapped in SPNEGO), which a browser sends
+    /// when it can't get a Kerberos ticket. SPNEGO-wrapped NTLM is only known once the handshake is done: refused then.
+    /// </summary>
+    internal static bool IsRawNtlm(HttpRequest request)
+    {
+        var header = request.Headers.Authorization.ToString().Trim();
+        var space = header.IndexOf(' ', StringComparison.Ordinal);
+        if (space < 0)
+        {
+            return false;
+        }
+
+        var scheme = header[..space];
+        if (!scheme.Equals("Negotiate", StringComparison.OrdinalIgnoreCase) && !scheme.Equals("NTLM", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // 12 base64 characters are 9 bytes: enough for the 8-byte signature.
+        var token = header[(space + 1)..].TrimStart();
+        Span<byte> start = stackalloc byte[9];
+        return token.Length >= 12
+            && Convert.TryFromBase64String(token[..12], start, out var written)
+            && written == 9
+            && start[..8].SequenceEqual("NTLMSSP\0"u8);
     }
 
     /// <summary>
@@ -353,17 +509,30 @@ public static class WindowsAuthentication
     private static void NoStore(HttpContext http) => http.Response.Headers.CacheControl = "no-store";
 
     /// <summary>
-    /// The Negotiate handler, but reading <c>Authorization: Negotiate</c> (and answering a handshake's middle step) only
-    /// on <c>GET</c> <see cref="LoginPath"/>: every other request goes on as if it weren't registered.
+    /// The Negotiate handler, but never run by the authentication middleware (which comes before the rate limiter): the
+    /// <see cref="LoginPath"/> endpoint runs the handshake (<see cref="HandshakeAsync"/>), so every other request goes
+    /// on as if it weren't registered, and every step of a handshake, failed ones included, counts against the rate limit.
     /// </summary>
     internal sealed class LoginPathNegotiateHandler(IOptionsMonitor<NegotiateOptions> options, ILoggerFactory logger, UrlEncoder encoder)
         : NegotiateHandler(options, logger, encoder), IAuthenticationRequestHandler
     {
-        Task<bool> IAuthenticationRequestHandler.HandleRequestAsync() =>
-            IsLoginRequest(Context.Request) ? HandleRequestAsync() : Task.FromResult(false);
+        private bool _handshaken;
 
-        internal static bool IsLoginRequest(HttpRequest request) =>
-            HttpMethods.IsGet(request.Method) && request.Path.Value?.TrimEnd('/') is { } path && path.Equals(LoginPath, StringComparison.OrdinalIgnoreCase);
+        Task<bool> IAuthenticationRequestHandler.HandleRequestAsync() => Task.FromResult(false);
+
+        /// <summary>
+        /// Reads <c>Authorization: Negotiate</c> and runs this request's step of the handshake. True when that wrote the
+        /// response (a challenge for the next step, or a failure sent back to the login page): the endpoint is done.
+        /// </summary>
+        internal Task<bool> HandshakeAsync()
+        {
+            _handshaken = true;
+            return HandleRequestAsync();
+        }
+
+        /// <summary>No result unless the endpoint ran the handshake first (the Negotiate handler would throw).</summary>
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync() =>
+            _handshaken ? base.HandleAuthenticateAsync() : Task.FromResult(AuthenticateResult.NoResult());
     }
 
     /// <summary>At startup, logs the settings that work but are risky or can't do what they say on this platform.</summary>
@@ -373,6 +542,10 @@ public static class WindowsAuthentication
         {
             var o = options.Value;
             const string section = WindowsSignInOptions.SectionName;
+            logger.LogInformation(
+                "Windows sign-in accepts accounts of {Realms} only{Default}",
+                string.Join(", ", o.AcceptedRealms),
+                o.Realms is not { Length: > 0 } ? $" (the default: set {section}:Realms to change it)" : "");
             if (o.AllowNtlm)
             {
                 logger.LogWarning(
@@ -429,6 +602,6 @@ internal enum WindowsOutcome
     /// <summary>The browser and server negotiated NTLM, which <see cref="WindowsSignInOptions.AllowNtlm"/> doesn't allow.</summary>
     Ntlm,
 
-    /// <summary>Nothing was decided: the directory or the group name lookup failed.</summary>
+    /// <summary>Nothing was decided: the directory or a group name's lookup failed.</summary>
     Unavailable,
 }

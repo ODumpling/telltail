@@ -105,10 +105,16 @@
       "type": "array"
     },
     "extraVolumes": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
     },
     "extraVolumeMounts": {
-      "type": "array"
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
     },
     "service": {
       "type": "object",

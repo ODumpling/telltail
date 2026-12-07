@@ -37,6 +37,7 @@ public sealed partial class DocsTests : IAsyncDisposable
         ["Auth:Saml:IdpCertificate"] = FakeSamlIdp.CreateCertificate("idp.test").ExportCertificatePem(),
         ["Auth:Saml:BaseUrl"] = FakeSamlIdp.BaseUrl,
         ["Auth:Windows:Enabled"] = "true",
+        ["Auth:Windows:Realms:0"] = "CORP.EXAMPLE.COM",
     });
 
     public ValueTask DisposeAsync() => _server.DisposeAsync();

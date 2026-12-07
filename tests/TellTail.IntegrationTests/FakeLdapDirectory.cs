@@ -32,12 +32,20 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
     /// <summary>
     /// Adds (or replaces) an account found by <paramref name="userName"/> and, if given, <paramref name="alias"/> (as a
     /// user filter matching uid or mail would). <paramref name="userNames"/>: the entry's user name attribute holds these
-    /// values rather than only <paramref name="userName"/>.
+    /// values rather than only <paramref name="userName"/>. <paramref name="dn"/>: the entry's DN, by default under
+    /// <c>ou=people,dc=example,dc=org</c>.
     /// </summary>
     public LdapEntry Add(
-        string userName, string password, string[]? groups = null, string? id = null, string? alias = null, string? email = null, string[]? userNames = null)
+        string userName,
+        string password,
+        string[]? groups = null,
+        string? id = null,
+        string? alias = null,
+        string? email = null,
+        string[]? userNames = null,
+        string? dn = null)
     {
-        var entry = new LdapEntry($"uid={userName},ou=people,dc=example,dc=org", id ?? $"entryUUID:{Guid.NewGuid()}", userName, email, groups ?? []);
+        var entry = new LdapEntry(dn ?? $"uid={userName},ou=people,dc=example,dc=org", id ?? $"entryUUID:{Guid.NewGuid()}", userName, email, groups ?? []);
         if (userNames is not null)
         {
             entry = entry with { UserNameValues = userNames };
