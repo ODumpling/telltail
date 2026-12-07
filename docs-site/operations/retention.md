@@ -23,7 +23,7 @@ The first rule an event matches decides how long it is kept; events matching no 
 
 ## When data is deleted
 
-A retention pass runs at startup and then every `Storage:Retention:Interval` (default 1 hour). **Run now** on Settings › Retention (or `POST /api/retention/run`) runs one immediately. The last run's time and what it deleted (events and spans counted apart) show on **Settings › Storage**, next to storage usage. While a [cutover to ClickHouse](/operations/migration) runs, embedded retention skips its passes (the last run says so); the next pass after it catches up.
+A retention pass runs at startup and then every `Storage:Retention:Interval` (default 1 hour). **Run now** on Settings › Retention (or `POST /api/retention/run`) runs one immediately. The last run's time and what it deleted (events and spans counted apart) show on **Settings › Storage**, next to [storage usage](/operations/storage-usage). While a [cutover to ClickHouse](/operations/migration) runs, embedded retention skips its passes (the last run says so); the next pass after it catches up.
 
 Deletion is coarse, so data can outlive its cutoff for a while:
 

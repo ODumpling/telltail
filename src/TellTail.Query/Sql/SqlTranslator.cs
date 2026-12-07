@@ -26,7 +26,7 @@ public delegate string? AttributeColumns(string key, SqlType type);
 /// query text never reaches the SQL.
 /// </summary>
 /// <remarks>The result is never NULL for a row, so <c>not</c> is plain boolean negation (see <see cref="Comparison"/>).</remarks>
-public static class SqlTranslator
+public static partial class SqlTranslator
 {
     public const string AttributesColumn = "attributes";
     public const string ResourceColumn = "resource";
