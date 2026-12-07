@@ -80,7 +80,7 @@ public static class PprofParser
 
     /// <summary>Parses an uncompressed profile (see <see cref="Decompress"/>) on its own budget (<see cref="ProfileBudget.MaxExpandedChars"/>).</summary>
     /// <exception cref="InvalidEventException">The profile is malformed.</exception>
-    /// <exception cref="ProfileTooLargeException">Its stacks and labels expand past <see cref="ProfileBudget.MaxExpandedChars"/>.</exception>
+    /// <exception cref="ProfileTooLargeException">Its rows (stacks, labels, resource) expand past <see cref="ProfileBudget.MaxExpandedChars"/>.</exception>
     public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt) =>
         Parse(profileBytes, options, ingestedAt, new ProfileBudget(0));
 
@@ -109,9 +109,24 @@ public static class PprofParser
             throw new InvalidEventException("The profile's string table must start with an empty string.");
         }
 
-        string Str(long index, string field) => index >= 0 && index < strings.Count
-            ? Otlp.OtlpValues.NoNul(strings[(int)index], field)
-            : throw new InvalidEventException($"'{field}' refers to string {index}, past the string table.");
+        // Each string is checked for NUL once, however many labels and lines refer to it.
+        var checkedStrings = new bool[strings.Count];
+        string Str(long index, string field)
+        {
+            if (index < 0 || index >= strings.Count)
+            {
+                throw new InvalidEventException($"'{field}' refers to string {index}, past the string table.");
+            }
+
+            var text = strings[(int)index];
+            if (!checkedStrings[index])
+            {
+                Otlp.OtlpValues.NoNul(text, field);
+                checkedStrings[index] = true;
+            }
+
+            return text;
+        }
 
         if (profile.SampleType.Count == 0)
         {
@@ -123,6 +138,13 @@ public static class PprofParser
         {
             throw new InvalidEventException("Every sample type must have a name.");
         }
+
+        foreach (var (type, unit) in types)
+        {
+            ProfileSampleBuilder.CheckType(type, unit);
+        }
+
+        var profileLabels = ProfileSampleBuilder.TrimProfileLabels(options.Labels);
 
         var functions = new Dictionary<ulong, Function>();
         foreach (var function in profile.Function)
@@ -203,11 +225,25 @@ public static class PprofParser
                 }
             }
 
-            var stack = ProfileStack.FromLeafFirst(sample.LocationId, id => locations[id], budget);
-            var labels = new Dictionary<string, string>(options.Labels, StringComparer.Ordinal);
+            // A sample of only zero values adds nothing: its references are checked, its stack and labels never built.
+            var allZero = sample.Value.All(v => v == 0);
             foreach (var label in sample.Label)
             {
-                labels[Str(label.Key, "label.key")] = label.Str != 0
+                Str(label.Key, "label.key");
+                Str(label.Str, "label.str");
+            }
+
+            if (allZero)
+            {
+                continue;
+            }
+
+            var stack = ProfileStack.FromLeafFirst(sample.LocationId, id => locations[id], budget);
+            var labels = new Dictionary<string, string>(profileLabels, StringComparer.Ordinal);
+            foreach (var label in sample.Label)
+            {
+                // A string label, else a numeric one (as decimal text); with neither set, the empty string (index 0).
+                labels[Str(label.Key, "label.key")] = label.Str != 0 || (label.Num == 0 && label.NumUnit == 0)
                     ? Str(label.Str, "label.str")
                     : label.Num.ToString(CultureInfo.InvariantCulture);
             }

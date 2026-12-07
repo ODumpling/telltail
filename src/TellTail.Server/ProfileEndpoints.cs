@@ -38,7 +38,8 @@ public static class ProfileEndpoints
 
     public static IEndpointRouteBuilder MapPprofIngest(this IEndpointRouteBuilder app)
     {
-        app.MapPost("/ingest/pprof", IngestPprof).WithName("IngestPprof").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        app.MapPost("/ingest/pprof", IngestPprof).WithName("IngestPprof").RequireAuthorization(ApiKeyAuthentication.IngestPolicy)
+            .RefusePublicKeys(); // browsers send logs and traces
         return app;
     }
 
@@ -83,7 +84,7 @@ public static class ProfileEndpoints
             return tooWide;
         }
 
-        var stacks = await profiles.ReadStacksAsync(filter, limits.Value.CapRows(FlameGraph.MaxStacks), cancellationToken);
+        var stacks = await profiles.ReadStacksAsync(filter, limits.Value.CapRows(FlameGraph.MaxStacks), FlameGraph.MaxFrames, cancellationToken);
         return TypedResults.Ok(FlameGraph.Build(stacks, maxNodes ?? FlameGraph.DefaultMaxNodes));
     }
 
@@ -186,8 +187,9 @@ public static class ProfileEndpoints
     /// gzip-compressed or not (also <c>Content-Encoding: gzip</c>). Query parameters say what the profile can't:
     /// <c>service</c>, <c>environment</c>, <c>time</c> (RFC 3339 or Unix seconds) and <c>duration</c> (seconds) override
     /// its own; each <c>label.&lt;key&gt;</c> is added to every sample. 200 with the rows stored and the samples dropped
-    /// (a value negative or past 2^53); 400 malformed (a NUL in a parameter too), 413 too large (also once its stacks
-    /// and labels are written out: <see cref="ProfileBudget.MaxExpandedChars"/>), 415 another Content-Encoding; 429 and
+    /// (a value negative or past 2^53); 400 malformed (a NUL in a parameter or a sample type past 256 characters too),
+    /// 413 too large (also once its rows
+    /// are written out: <see cref="ProfileBudget.MaxExpandedChars"/>), 415 another Content-Encoding, 403 a public key; 429 and
     /// 503 as for all ingest.
     /// </summary>
     private static async Task<IResult> IngestPprof(HttpContext http, CancellationToken cancellationToken)

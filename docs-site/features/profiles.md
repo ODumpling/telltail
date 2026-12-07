@@ -7,7 +7,7 @@ Profiles arrive two ways:
 - **pprof** (`profile.proto`, gzipped or not) posted to `POST /ingest/pprof`: what Go's `runtime/pprof` and `net/http/pprof` write, and what many profilers for other languages can export. See [Sending pprof](#sending-pprof).
 - **OpenTelemetry profiles** over OTLP: `POST /v1development/profiles` over HTTP, or the profiles `Export` method on the [gRPC port](/ingest/otlp#otlp-grpc). See [From an OpenTelemetry Collector](#from-an-opentelemetry-collector) and [how OTLP maps to profiles](/ingest/otlp#how-otlp-maps-to-profiles).
 
-Both use an [API key](/ingest/#api-keys) with ingest permission, like every ingest endpoint, and share the ingest queue, request limits and [redaction](/ingest/redaction) with logs and spans.
+Both use an [API key](/ingest/#api-keys) with ingest permission, like every ingest endpoint, and share the ingest queue, request limits and [redaction](/ingest/redaction) with logs and spans. A [public (browser) key](/ingest/browser) is refused: send profiles with a secret key.
 
 ## Sending pprof
 
@@ -21,7 +21,7 @@ Both use an [API key](/ingest/#api-keys) with ingest permission, like every inge
 | `duration` | How long it ran, in seconds. Default: the profile's own `duration_nanos` |
 | `label.<name>` | A label added to every sample, e.g. `label.host=web-1` (a sample's own label of that name wins) |
 
-The response is `200 { "ingested": n, "dropped": d }` (rows stored, and samples dropped for a value that is negative or past 2^53; see [How samples are stored](#how-samples-are-stored)), `400` when the body isn't a valid profile (or a parameter holds a NUL character, or a stack's values add up past 2^53), `413` when it is larger than the request body limit (30 MB by default; also once unzipped) or [expands past what a request may store](#limits), and `415` for another `Content-Encoding`.
+The response is `200 { "ingested": n, "dropped": d }` (rows stored, and samples dropped for a value that is negative or past 2^53; see [How samples are stored](#how-samples-are-stored)), `400` when the body isn't a valid profile (or a parameter holds a NUL character, a sample type or unit is longer than 256 characters, or a stack's values add up past 2^53), `413` when it is larger than the request body limit (30 MB by default; also once unzipped) or [expands past what a request may store](#limits), and `415` for another `Content-Encoding`.
 
 ### Go, with curl
 
@@ -126,17 +126,19 @@ For gRPC use the `otlp` exporter with `endpoint: telltail:4317`. TellTail speaks
 A profile has one or more sample types, each a type and a unit: `cpu` `nanoseconds`, `samples` `count`, `alloc_space` `bytes` and so on. TellTail stores each sample type apart and adds up the values of a profile's samples with the same stack (and labels, and linked span), so a profile is one row per distinct stack and type.
 
 - **Frames** are function names, root first. A location without a function name is its binary's file name and address (`app.so 0x4f2a10`, the file name taken after the last `/` or `\`); inlined functions are frames of their own. Stacks keep their 1024 frames nearest the root, and names their first 512 characters.
-- **Labels** (string and numeric, numbers as text) are kept with each sample, and redacted like resource attributes (a service taken from a `service.name` label is redacted with it). An API key's applied properties are set as labels too; samples whose labels then match (or match once redacted) are added up into one row. `trace_id` and `span_id` labels holding hex ids are the sample's link to a span instead. A sample keeps at most 64 labels (the first by name), label names of up to 256 characters (a longer one is dropped) and values of up to 1024 characters.
+- **Labels** (string and numeric, numbers as text) are kept with each sample, and redacted like resource attributes (a service taken from a `service.name` label is redacted with it). An API key's applied properties are set as labels too; samples whose labels then match (or match once redacted) are added up into one row. `trace_id` and `span_id` labels holding hex ids are the sample's link to a span instead. A sample keeps at most 64 labels (the first by name), label names of up to 256 characters (a longer one is dropped) and values of up to 1024 characters. A pprof label with neither a string nor a number is the empty string.
 - **Values** are whole numbers from 0 to 2^53 (9,007,199,254,740,992, the largest a browser reads exactly). A sample with a negative value or one past 2^53 is dropped and counted (`dropped` for pprof, the OTLP response's `partial_success` message); a stack whose samples add up past 2^53 refuses the profile. Sums that reads add up past 2^53 show as 2^53.
 - **Service and environment**: the `service`/`environment` parameters for pprof, the resource's `service.name` and `deployment.environment.name` for OTLP. A sample with neither is listed with no service.
 - **Time**: when the profile started and how long it ran. A flame graph reads every profile that overlaps its range (that started up to 5 minutes before it); the series counts a profile at its start.
+- **Sample types and units** are at most 256 characters each; a longer one refuses the profile (`400` for pprof, a rejected OTLP profile).
+- **Profile id**: an OTLP profile's `profile_id` when it is 16 bytes (and not all zero), else one made up at ingest, as for every pprof profile.
 - Samples with a value of 0 aren't stored.
 
 For in-use memory types (`inuse_space`, `inuse_objects`) each profile is a snapshot, so a range covering several snapshots adds them up: narrow the range to one profile to see what was in use then. The same goes for cumulative allocation types: Go's `/debug/pprof/heap` reports `alloc_space` and `alloc_objects` since the process started, so several of its profiles add up the same allocations again. Send `/debug/pprof/allocs?seconds=N` (a delta over those seconds) for allocations over time.
 
 ### Limits
 
-A small request can describe a great deal: a stack can refer to the same locations over and over, and every distinct stack and label set is a row of its own. So that a request can't expand far past what it sent, each one may store at most 64 Mi characters of frames and labels across all its rows (each frame and label counting 16 more for its overhead): a pprof profile past it is refused with `413`, an OTLP profile past it is rejected (`rejected_profiles`) while the request's other profiles are kept. OTLP profiles carrying their original pprof payload share one budget for unzipping those payloads: the request body limit (30 MB by default) for the whole request. A profile with that many distinct stacks is far larger than profilers send; send fewer, shorter profiles if you reach it.
+A small request can describe a great deal: a stack can refer to the same locations over and over, and every distinct stack and label set is a row of its own. So that a request can't expand far past what it sent, each one may store at most 64 Mi characters across all its rows. Every row counts its frames and labels, and also its own copy of the profile's resource attributes, sample type, unit, profile id, service and environment (each frame, label and resource attribute counting 16 more for its overhead), so a large resource sent with many distinct stacks reaches it quickly: a pprof profile past it is refused with `413`, an OTLP profile past it is rejected (`rejected_profiles`) while the request's other profiles are kept. OTLP profiles carrying their original pprof payload share one budget for unzipping those payloads: the request body limit (30 MB by default) for the whole request. A profile with that many distinct stacks is far larger than profilers send; send fewer, shorter profiles if you reach it.
 
 ## Profiles page
 
@@ -149,7 +151,7 @@ A small request can describe a great deal: a stack can refer to the same locatio
 - **Top functions** lists the functions with the most self value (time spent in the function itself), with their total value (counted once per stack, so recursion isn't counted twice). Click one to highlight that function exactly (`main.parse`, not `main.parseX`); typing in **Highlight functions** matches any name containing the text.
 - With the keyboard, Tab reaches the flame graph; the arrow keys move between frames (left and right to the neighbouring frame, up to the caller, down to the first callee) and Enter or Space zooms into the frame.
 
-To keep the page fast, a flame graph has at most 2048 frames: smaller call paths are left out, and the page says so. A left-out call still counts in its caller's total but not in its self, so it shows as unlabelled space under its caller, next to the caller's self; hovering the caller shows how much was left out. Merging reads at most 50,000 distinct stacks (or `Query:MaxRows` when lower), the largest first; the rest count in the root's self.
+To keep the page fast, a flame graph has at most 2048 frames: smaller call paths are left out, and the page says so. A left-out call still counts in its caller's total but not in its self, so it shows as unlabelled space under its caller, next to the caller's self; hovering the caller shows how much was left out. Merging reads at most 50,000 distinct stacks (or `Query:MaxRows` when lower), the largest first, and stops before the stack that would take it past 2,000,000 frames in all; the rest count in the root's self.
 
 The service, type and range are kept in the page's URL, so a link opens the same view. Anyone who can sign in can see profiles; a [read API key](/ingest/#api-keys) can call the profile API.
 

@@ -35,7 +35,15 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
 
     public const string SpanIdLabel = "span_id";
 
+    /// <summary>Longest sample type or unit; a longer one rejects the profile.</summary>
+    public const int MaxTypeLength = 256;
+
     private readonly Dictionary<RowKey, ProfileSample> _samples = [];
+
+    // What every row of the profile stores again (its resource, profile id, service and environment), charged with each.
+    private readonly long _rowCost =
+        profile.Resource.Sum(r => (long)ProfileBudget.ItemOverhead + r.Key.Length + r.Value.Length)
+        + ProfileBudget.ItemOverhead * 3 + profile.ProfileId.Length + (profile.Service?.Length ?? 0) + (profile.Environment?.Length ?? 0);
 
     /// <summary>What every sample of a profile shares.</summary>
     public sealed record Profile(
@@ -43,6 +51,48 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
         string ProfileId, DateTimeOffset IngestedAt);
 
     public int Count => _samples.Count;
+
+    /// <summary>Rejects a sample type or unit longer than <see cref="MaxTypeLength"/>: every row stores them.</summary>
+    /// <exception cref="InvalidEventException">One is too long.</exception>
+    public static void CheckType(string type, string unit)
+    {
+        if (type.Length > MaxTypeLength || unit.Length > MaxTypeLength)
+        {
+            throw new InvalidEventException($"A sample type and its unit must be at most {MaxTypeLength} characters each.");
+        }
+    }
+
+    /// <summary>
+    /// The labels of a whole profile (added to each of its samples) that can be among a sample's kept labels: those with a
+    /// key of at most <see cref="MaxLabelKeyLength"/>, and of the rest the <see cref="TraceIdLabel"/> and
+    /// <see cref="SpanIdLabel"/> ones and the first <see cref="MaxLabels"/> by key. A sample's own labels only add keys or
+    /// replace values, and only those two keys are ever taken out (as the link), so a label past that rank always has
+    /// <see cref="MaxLabels"/> kept keys before it and is never kept: trimmed once per profile, not once per sample.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string> TrimProfileLabels(IReadOnlyDictionary<string, string> labels)
+    {
+        if (labels.Count <= MaxLabels && labels.Keys.All(k => k.Length <= MaxLabelKeyLength))
+        {
+            return labels;
+        }
+
+        var trimmed = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (key, value) in labels)
+        {
+            if (key is TraceIdLabel or SpanIdLabel)
+            {
+                trimmed[key] = value;
+            }
+        }
+
+        foreach (var (key, value) in labels.Where(l => l.Key.Length <= MaxLabelKeyLength && l.Key is not (TraceIdLabel or SpanIdLabel))
+            .OrderBy(l => l.Key, StringComparer.Ordinal).Take(MaxLabels))
+        {
+            trimmed[key] = value;
+        }
+
+        return trimmed;
+    }
 
     /// <summary>Samples dropped for a value that is negative or past <see cref="ProfileSample.MaxValue"/>.</summary>
     public int Dropped { get; private set; }
@@ -101,7 +151,8 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
         }
 
         var row = new Dictionary<string, string>(stored, StringComparer.Ordinal);
-        budget.Charge(stack.Cost + row.Sum(l => (long)ProfileBudget.ItemOverhead + l.Key.Length + l.Value.Length));
+        budget.Charge(stack.Cost + row.Sum(l => (long)ProfileBudget.ItemOverhead + l.Key.Length + l.Value.Length)
+            + _rowCost + type.Length + unit.Length + (traceId?.Length ?? 0) + (spanId?.Length ?? 0));
         _samples[identity] = new ProfileSample
         {
             Timestamp = profile.Timestamp,
@@ -178,7 +229,7 @@ internal sealed class ProfileStack
 }
 
 /// <summary>
-/// What one ingest request may expand to, shared by all its profiles: the characters of the stacks and labels of the
+/// What one ingest request may expand to, shared by all its profiles: the characters of the stacks, labels and the rest of the
 /// rows it stores (<see cref="MaxExpandedChars"/>), and the bytes of original pprof payloads it decompresses (the request
 /// body limit). Past either, the profile is refused (<see cref="ProfileTooLargeException"/>), so a small request can't
 /// expand into far more than it sent. It also remembers the hashes and cut copies of long strings the request repeats.
@@ -187,12 +238,13 @@ internal sealed class ProfileStack
 public sealed class ProfileBudget(long maxDecompressedBytes)
 {
     /// <summary>
-    /// Characters of stack frames and labels one request may store across all its rows: 64 Mi, each frame and label
-    /// counting <see cref="ItemOverhead"/> more than its text.
+    /// Characters one request may store across all its rows: 64 Mi. A row costs its frames and labels, and also its own copy of
+    /// its profile's resource attributes, sample type, unit, profile id, service and environment; each frame, label and
+    /// resource attribute counts <see cref="ItemOverhead"/> more than its text.
     /// </summary>
     public const long MaxExpandedChars = 64L * 1024 * 1024;
 
-    /// <summary>What a frame or label costs on top of its characters (its reference and separators).</summary>
+    /// <summary>What a frame, label or resource attribute costs on top of its characters (its reference and separators).</summary>
     public const int ItemOverhead = 16;
 
     // Strings at least this long have their hash and cut copy remembered (by reference: a request's frames and label
@@ -216,7 +268,7 @@ public sealed class ProfileBudget(long maxDecompressedBytes)
         if (_chars > MaxExpandedChars)
         {
             throw new ProfileTooLargeException(
-                $"The profiles expand past {MaxExpandedChars / (1024 * 1024)} Mi characters of stacks and labels; send fewer distinct stacks or labels per request.");
+                $"The profiles expand past {MaxExpandedChars / (1024 * 1024)} Mi characters of stacks, labels and resource attributes (every row stores its own copy); send fewer distinct stacks, labels or resource attributes per request.");
         }
     }
 

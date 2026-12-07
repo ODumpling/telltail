@@ -160,7 +160,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
     /// Hot samples plus the profile segments overlapping the range from <see cref="ProfileFilter.ReadFrom"/> (profiles
     /// still running at its start), in one snapshot: the stacks and the total can't disagree.
     /// </remarks>
-    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, CancellationToken cancellationToken = default)
+    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, int maxFrames, CancellationToken cancellationToken = default)
     {
         using var lease = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -178,7 +178,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
                 FROM (SELECT stack_id, sum(value) AS p_sum FROM ({source}) WHERE {where} GROUP BY stack_id)
                 ORDER BY p_sum DESC, stack_id LIMIT $limit
             )
-            SELECT {ClampedSum("top.p_sum")}, {ClampedSum("top.p_all")}, top.p_stacks, frames.p_stack
+            SELECT {ClampedSum("top.p_sum")}, {ClampedSum("top.p_all")}, top.p_stacks, frames.p_stack, len(frames.p_stack)
             FROM top JOIN (
                 SELECT stack_id, any_value(stack) AS p_stack FROM ({source})
                 WHERE {where} AND stack_id IN (SELECT stack_id FROM top) GROUP BY stack_id
@@ -188,13 +188,19 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         AddProfileParameters(command, filter, overlapping: true);
         command.Parameters.Add(new DuckDBParameter("limit", Math.Max(1, maxStacks)));
 
-        long total = 0, count = 0;
+        long total = 0, count = 0, frames = 0;
         var stacks = new List<StackValue>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             total = reader.GetInt64(1);
             count = reader.GetInt64(2);
+            frames += reader.GetInt64(4);
+            if (frames > maxFrames)
+            {
+                break; // the rest count in the root's self; ClickHouse stops at the same stack
+            }
+
             stacks.Add(new StackValue(reader.GetFieldValue<List<string>>(3), reader.GetInt64(0)));
         }
 

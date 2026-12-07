@@ -75,7 +75,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         }, cancellationToken);
     }
 
-    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, CancellationToken cancellationToken = default)
+    public async Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, int maxFrames, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
         var where = ProfileConditions(filter, overlapping: true, parameters);
@@ -83,16 +83,19 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         parameters.AddParameter("limit", Math.Max(1, maxStacks));
         // One aggregation of (stack_id, value) gives the top stacks, the total and the stack count; only those stacks'
         // frames are read (the same top again, light columns only, picks their rows). Ties break on stack_id, as in DuckDB.
+        // The top is aggregated twice: rows inserted in between can change it, so a stack of p_top may find no frames.
+        // The LEFT JOIN keeps it (p_found 0, or null with join_use_nulls): it is left out, its value counts in the root's
+        // self and, as fewer stacks come back than matched, the flame graph says it was truncated.
         var top = $"SELECT stack_id FROM profile_samples WHERE {where} GROUP BY stack_id ORDER BY sum(toInt128(value)) DESC, stack_id LIMIT {{limit:UInt32}}";
         var sql =
             $$"""
-            SELECT {{ClampedSum("p_sum")}} AS p_value, {{ClampedSum("p_all")}} AS p_total, p_stacks, p_stack
+            SELECT {{ClampedSum("p_sum")}} AS p_value, {{ClampedSum("p_all")}} AS p_total, p_stacks, p_stack, length(p_stack), p_found
             FROM (
                 SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, sum(p_sum) OVER () AS p_all, count() OVER () AS p_stacks
                 FROM profile_samples WHERE {{where}} GROUP BY stack_id ORDER BY p_sum DESC, stack_id LIMIT {limit:UInt32}
             ) AS p_top
-            INNER JOIN (
-                SELECT stack_id AS p_frames_id, any(stack) AS p_stack FROM profile_samples
+            LEFT JOIN (
+                SELECT stack_id AS p_frames_id, any(stack) AS p_stack, toUInt8(1) AS p_found FROM profile_samples
                 WHERE {{where}} AND stack_id IN ({{top}}) GROUP BY stack_id
             ) AS p_frames ON p_top.p_id = p_frames.p_frames_id
             ORDER BY p_sum DESC, p_id
@@ -100,13 +103,24 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         var (stacks, total, count) = await ReadAsync(sql, parameters, async reader =>
         {
             var result = new List<StackValue>();
-            long all = 0, distinct = 0;
+            long all = 0, distinct = 0, read = 0;
             while (await reader.ReadAsync(cancellationToken))
             {
-                var frames = ((System.Collections.IEnumerable)reader.GetValue(3)).Cast<object>().Select(f => f.ToString()!).ToList();
-                result.Add(new StackValue(frames, Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture)));
                 all = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
                 distinct = Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture);
+                if (reader.GetValue(5) is DBNull || Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture) == 0)
+                {
+                    continue;
+                }
+
+                read += Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture);
+                if (read > maxFrames)
+                {
+                    break; // the rest count in the root's self; DuckDB stops at the same stack
+                }
+
+                var frames = ((System.Collections.IEnumerable)reader.GetValue(3)).Cast<object>().Select(f => f.ToString()!).ToList();
+                result.Add(new StackValue(frames, Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture)));
             }
 
             return (result, all, distinct);

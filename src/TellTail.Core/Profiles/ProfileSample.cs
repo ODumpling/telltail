@@ -125,17 +125,17 @@ public sealed record ProfileSample
     }
 
     /// <summary>
-    /// Sums the samples that are the same row (profile, type, unit, service, environment, trace link, stack and labels),
+    /// Sums the samples that are the same row (profile and its start, type, unit, service, environment, trace link, stack and labels),
     /// keeping the first's order: what a profile's rows become when applied properties or redaction make two label sets
     /// equal, so no two stored rows of a profile differ only in their value. Sums clamp at <see cref="MaxValue"/>.
     /// </summary>
     public static IReadOnlyList<ProfileSample> Merge(IReadOnlyList<ProfileSample> samples)
     {
-        var rows = new Dictionary<(string, string, string, string?, string?, string?, string?, ulong, UInt128), int>();
+        var rows = new Dictionary<(string, DateTimeOffset, string, string, string?, string?, string?, string?, ulong, UInt128), int>();
         var merged = new List<ProfileSample>(samples.Count);
         foreach (var sample in samples)
         {
-            var key = (sample.ProfileId, sample.Type, sample.Unit, sample.Service, sample.Environment, sample.TraceId, sample.SpanId, sample.StackId, HashLabels(sample.Labels, HashText));
+            var key = (sample.ProfileId, sample.Timestamp, sample.Type, sample.Unit, sample.Service, sample.Environment, sample.TraceId, sample.SpanId, sample.StackId, HashLabels(sample.Labels, HashText));
             if (rows.TryGetValue(key, out var at))
             {
                 merged[at] = merged[at] with { Value = Math.Min(MaxValue, merged[at].Value + Math.Min(sample.Value, MaxValue)) };

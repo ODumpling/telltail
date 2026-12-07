@@ -21,7 +21,9 @@ namespace TellTail.Ingest.Otlp;
 /// functions innermost first (each stack built once per request, from the root, keeping
 /// <see cref="ProfileSampleBuilder.MaxFrames"/> frames); its labels are the profile's attributes then its own; its link
 /// sets the trace and span ids. Resource attributes → resource, with <c>service.name</c> → service and
-/// <c>deployment.environment(.name)</c> → environment. A profile without samples that carries its original pprof payload
+/// <c>deployment.environment(.name)</c> → environment. A <c>profile_id</c> that isn't 16 bytes (or is all zero) is replaced by
+/// a new one; a sample type or unit past <see cref="ProfileSampleBuilder.MaxTypeLength"/> rejects the profile. A profile
+/// without samples that carries its original pprof payload
 /// (<c>original_payload_format</c> <c>pprof</c>) is read from that payload; the request's payloads are decompressed
 /// under one budget of <c>maxDecompressedBytes</c> in all. The signal is still in development: a request built from
 /// another version of the proto may be rejected or misread, so pprof is the stable way in.
@@ -30,6 +32,8 @@ public static class OtlpProfileNormalizer
 {
     /// <summary>Kestrel's default request body limit: what <see cref="Normalize"/> decompresses at most when not told.</summary>
     public const long DefaultMaxDecompressedBytes = 30_000_000;
+
+    private const int ProfileIdBytes = 16;
 
     /// <param name="maxDecompressedBytes">Most bytes of original pprof payloads decompressed for the whole request: the request body limit.</param>
     public static ProfileBatch Normalize(ExportProfilesServiceRequest request, DateTimeOffset ingestedAt, long maxDecompressedBytes = DefaultMaxDecompressedBytes)
@@ -109,22 +113,20 @@ public static class OtlpProfileNormalizer
             throw new InvalidEventException("A profile must have a sample type.");
         }
 
+        ProfileSampleBuilder.CheckType(type, unit);
         var start = profile.TimeUnixNano == 0 ? ingestedAt : OtlpValues.RecordTime(profile.TimeUnixNano, "time_unix_nano");
         var end = start.AddTicks((long)Math.Min(profile.DurationNano / 100, (ulong)(EventNormalizer.MaxTimestamp - start).Ticks));
-        var id = profile.ProfileId.IsEmpty || profile.ProfileId.Span.IndexOfAnyExcept((byte)0) < 0
+
+        // A profile id is 16 bytes (all zero: none); any other length is made up anew, as a missing one is.
+        var id = profile.ProfileId.Length != ProfileIdBytes || profile.ProfileId.Span.IndexOfAnyExcept((byte)0) < 0
             ? ProfileSampleBuilder.NewProfileId()
             : Convert.ToHexStringLower(profile.ProfileId.Span);
         var builder = new ProfileSampleBuilder(new ProfileSampleBuilder.Profile(start, end, service, environment, resource, id, ingestedAt), budget);
+        var profileLabels = ProfileSampleBuilder.TrimProfileLabels(labels);
 
         foreach (var sample in profile.Samples)
         {
             var stack = tables.Stack(sample.StackIndex);
-            var sampleLabels = new Dictionary<string, string>(labels, StringComparer.Ordinal);
-            foreach (var (key, text) in tables.Attributes(sample.AttributeIndices))
-            {
-                sampleLabels[key] = text;
-            }
-
             string? traceId = null, spanId = null;
             if (sample.LinkIndex != 0)
             {
@@ -133,7 +135,20 @@ public static class OtlpProfileNormalizer
                 spanId = OtlpValues.Id(link.SpanId, OtlpValues.SpanIdBytes, "span_id");
             }
 
-            builder.Add(type, unit, stack, Value(sample), sampleLabels, traceId, spanId);
+            var sampleAttributes = tables.Attributes(sample.AttributeIndices);
+            var value = Value(sample);
+            if (value == 0)
+            {
+                continue; // adds nothing: its references are checked, its labels never built
+            }
+
+            var sampleLabels = new Dictionary<string, string>(profileLabels, StringComparer.Ordinal);
+            foreach (var (key, text) in sampleAttributes)
+            {
+                sampleLabels[key] = text;
+            }
+
+            builder.Add(type, unit, stack, value, sampleLabels, traceId, spanId);
         }
 
         return new ProfileBatch([.. builder.Samples], 1, Dropped: builder.Dropped);
@@ -185,12 +200,32 @@ public static class OtlpProfileNormalizer
         private readonly Dictionary<int, ProfileStack> _stacks = [];
         private readonly Dictionary<int, (string Key, string Value)?> _attributes = [];
 
+        // Each string is checked for NUL once, however many profiles and references use it.
+        private readonly bool[] _checked = new bool[dictionary.StringTable.Count];
+
         public ProfilesDictionary Dictionary => dictionary;
 
-        public string Str(int index, string field) =>
-            index == 0 && dictionary.StringTable.Count == 0 ? ""
-            : index >= 0 && index < dictionary.StringTable.Count ? OtlpValues.NoNul(dictionary.StringTable[index], field)
-            : throw new InvalidEventException($"'{field}' {index} is past the string table.");
+        public string Str(int index, string field)
+        {
+            if (index == 0 && dictionary.StringTable.Count == 0)
+            {
+                return "";
+            }
+
+            if (index < 0 || index >= dictionary.StringTable.Count)
+            {
+                throw new InvalidEventException($"'{field}' {index} is past the string table.");
+            }
+
+            var text = dictionary.StringTable[index];
+            if (!_checked[index])
+            {
+                OtlpValues.NoNul(text, field);
+                _checked[index] = true;
+            }
+
+            return text;
+        }
 
         public ProfileStack Stack(int index)
         {

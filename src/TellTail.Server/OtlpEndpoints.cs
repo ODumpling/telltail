@@ -37,7 +37,8 @@ public static class OtlpEndpoints
         app.MapPost($"{Prefix}/traces", IngestTraces).WithName("OtlpTraces").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
         app.MapPost($"{Prefix}/metrics", IngestMetrics).WithName("OtlpMetrics").RequireAuthorization(ApiKeyAuthentication.IngestPolicy)
             .RefusePublicKeys(); // browsers send logs and traces
-        app.MapPost($"{ProfilesPrefix}/profiles", IngestProfiles).WithName("OtlpProfiles").RequireAuthorization(ApiKeyAuthentication.IngestPolicy);
+        app.MapPost($"{ProfilesPrefix}/profiles", IngestProfiles).WithName("OtlpProfiles").RequireAuthorization(ApiKeyAuthentication.IngestPolicy)
+            .RefusePublicKeys();
         return app;
     }
 

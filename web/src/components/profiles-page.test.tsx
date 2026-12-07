@@ -182,6 +182,12 @@ describe('Profiles page', () => {
     await user.keyboard('{ArrowUp}{ArrowUp}[Space]')
     expect(frame('total')).toHaveAttribute('aria-current', 'true')
     expect(screen.queryByRole('button', { name: 'Reset zoom' })).not.toBeInTheDocument()
+
+    // Enter on the frame already zoomed into changes nothing, so a later click doesn't pull focus back to a frame.
+    await user.keyboard('{ArrowDown}{ArrowRight}{ArrowDown}{Enter}{Enter}')
+    expect(frame('parse')).toHaveAttribute('aria-current', 'true')
+    await user.click(screen.getByRole('button', { name: 'Reset zoom' }))
+    expect(frame('total')).not.toHaveFocus()
   })
 
   it('highlights exactly the function picked in the table, and names containing what is typed', async () => {

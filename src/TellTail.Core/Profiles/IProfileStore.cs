@@ -18,9 +18,10 @@ public interface IProfileQuery
 
     /// <summary>
     /// The filter's samples summed by stack, largest first: at most <paramref name="maxStacks"/> stacks, with the total
-    /// of every matching sample and how many distinct stacks matched.
+    /// of every matching sample and how many distinct stacks matched. Reading stops before the first stack that would
+    /// take the frames read past <paramref name="maxFrames"/>, so a flame graph of many deep stacks stays bounded.
     /// </summary>
-    Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, CancellationToken cancellationToken = default);
+    Task<ProfileStacks> ReadStacksAsync(ProfileFilter filter, int maxStacks, int maxFrames, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// The filter's samples summed per time bucket of <paramref name="step"/> (aligned to whole multiples in UTC) by the

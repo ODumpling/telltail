@@ -49,7 +49,7 @@ public sealed class ClickHouseStalledReadTests
             "services" => store.GetServicesAsync(new ServicePerformanceQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
             "service map" => store.GetServiceMapAsync(new ServiceMapQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
             "profile types" => store.ListProfileTypesAsync(new ProfileTypeQuery(), cancel),
-            "flame graph" => store.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, FlameGraph.MaxStacks, cancel),
+            "flame graph" => store.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, FlameGraph.MaxStacks, FlameGraph.MaxFrames, cancel),
             "profile series" => store.ReadSeriesAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, TimeSpan.FromMinutes(1), cancel),
             _ => store.ListTracesAsync(new TraceSearch { Limit = 10 }, cancel),
         });

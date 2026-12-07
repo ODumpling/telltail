@@ -117,11 +117,11 @@ Profiles use the request's shared dictionary (strings, functions, locations, sta
 | Sample `link_index` | The sample's trace and span ids (for [View profile](/features/profiles#from-a-trace)) |
 | Profile and sample attributes | Labels (a sample's win); `trace_id`/`span_id` attributes link like a link |
 | `time_unix_nano`, `duration_nano` | When the profile started and how long it ran; no time: the time received |
-| `profile_id` | Kept to count profiles; generated when empty |
+| `profile_id` | Kept to count profiles when it is 16 bytes; generated when empty, all zero or another length |
 | `original_payload` with `original_payload_format` `pprof` | Read as pprof when the profile has no samples of its own |
 | Resource attributes | `service.name` → service, `deployment.environment.name` (or `deployment.environment`) → environment, the rest kept with each sample |
 
-A profile with a reference past the end of a dictionary table, a malformed `original_payload`, a stack whose values add up past 2^53, or one that [expands past what the request may store](/features/profiles#limits), is rejected whole and counted in `partial_success` (`rejected_profiles`); the request's other profiles are kept. The request's `original_payload`s are unzipped under one budget, the request body limit (30 MB by default): a payload past what is left is rejected. OTLP/JSON requests follow the same rules as for logs and traces (ids in hex).
+A profile with a reference past the end of a dictionary table, a malformed `original_payload`, a sample type or unit longer than 256 characters, a stack whose values add up past 2^53, or one that [expands past what the request may store](/features/profiles#limits), is rejected whole and counted in `partial_success` (`rejected_profiles`); the request's other profiles are kept. The request's `original_payload`s are unzipped under one budget, the request body limit (30 MB by default): a payload past what is left is rejected. OTLP/JSON requests follow the same rules as for logs and traces (ids in hex).
 
 ### Protocol versions
 

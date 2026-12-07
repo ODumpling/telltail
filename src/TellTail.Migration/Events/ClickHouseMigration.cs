@@ -134,8 +134,9 @@ public sealed class ClickHouseMigration : IDisposable
             "timestamp",
             // One distinct stack, label set and trace link of one profile per row; a profile sent twice is stored twice, ingested at
             // different times. Labels are as stored: ingest merges rows that applied properties or redaction make the same
-            // (ProfileSample.Merge), so no two rows of a profile share this key.
-            "(profile_id, profile_type, unit, stack_id, coalesce(trace_id, ''), coalesce(span_id, ''), labels, ingested_at)",
+            // (ProfileSample.Merge), so no two rows of a profile share this key. Its start is in it too: two OTLP profiles may be sent
+            // with the same profile_id.
+            "(profile_id, timestamp, profile_type, unit, stack_id, coalesce(trace_id, ''), coalesce(span_id, ''), labels, ingested_at)",
             "concat(profile_id, '/', profile_type, '/', unit, '/', toString(stack_id), '/', toString(ingested_at))",
             "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels, resource, profile_id, ingested_at, api_key_id",
             "timestamp DateTime64(6, 'UTC'), end_time DateTime64(6, 'UTC'), service Nullable(String), environment Nullable(String), " +

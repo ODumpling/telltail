@@ -274,14 +274,16 @@ function FlameGraphChart({ graph, unit, search }: { graph: FlameGraph; unit: str
   const onKeyDown = (e: KeyboardEvent<SVGSVGElement>) => {
     const node = eventNode(e.target)
     if (node === undefined) return
+    // Focus follows only a change the effect sees: one that changes nothing mustn't leave `moved` set for a later click.
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
-      moved.current = true
+      moved.current = node !== focus || node !== current
       zoom(node)
     } else if (e.key.startsWith('Arrow')) {
       e.preventDefault()
-      moved.current = true
-      setActive(moveInFlameGraph(graph, drawn, node, e.key))
+      const next = moveInFlameGraph(graph, drawn, node, e.key)
+      moved.current = next !== current
+      setActive(next)
     }
   }
   const onMouseMove = (e: MouseEvent<SVGSVGElement>) => {
@@ -294,7 +296,10 @@ function FlameGraphChart({ graph, unit, search }: { graph: FlameGraph; unit: str
   return (
     <div ref={ref} className="relative w-full overflow-x-hidden" onMouseLeave={() => setHover(null)}>
       {focus !== 0 && (
-        <Button variant="outline" size="sm" className="mb-2" onClick={() => zoom(0)}>
+        <Button variant="outline" size="sm" className="mb-2" onClick={() => {
+            moved.current = false
+            zoom(0)
+          }}>
           Reset zoom
         </Button>
       )}
@@ -306,6 +311,7 @@ function FlameGraphChart({ graph, unit, search }: { graph: FlameGraph; unit: str
         role="group"
         aria-label="Call tree"
         onClick={(e) => {
+          moved.current = false
           const node = eventNode(e.target)
           if (node !== undefined) zoom(node)
         }}

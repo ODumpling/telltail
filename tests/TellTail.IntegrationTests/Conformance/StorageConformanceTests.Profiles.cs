@@ -87,13 +87,32 @@ public abstract partial class StorageConformanceTests<TBackend>
         var data = await ProfilesAsync();
         var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", Service = "checkout", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
 
-        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 2, Ct);
+        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 2, FlameGraph.MaxFrames, Ct);
 
         Assert.Equal((127L, 4L), (stacks.Total, stacks.StackCount));
         Assert.Equal(["main;handle;parse 65", "main;handle;render 37"], stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
         var graph = FlameGraph.Build(stacks);
         Assert.True(graph.Truncated);
         Assert.Equal((127L, 25L), (graph.Nodes[0].Total, graph.Nodes[0].Self));
+    }
+
+    [Theory]
+    // The largest stacks first (3, 3, 2 and 2 frames): reading stops before the stack that would pass the frame limit.
+    [InlineData(7, new[] { "main;handle;parse 65", "main;handle;render 37" })]
+    [InlineData(8, new[] { "main;handle;parse 65", "main;handle;render 37", "main;idle 15" })]
+    [InlineData(2, new string[0])]
+    public async Task Stacks_past_the_frame_limit_are_left_out_of_the_flame_graph_but_counted_in_its_total(int maxFrames, string[] expected)
+    {
+        var data = await ProfilesAsync();
+        var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", Service = "checkout", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+
+        var stacks = await data.Profiles.ReadStacksAsync(filter, maxStacks: 10, maxFrames, Ct);
+
+        Assert.Equal((127L, 4L), (stacks.Total, stacks.StackCount));
+        Assert.Equal(expected, stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+        var graph = FlameGraph.Build(stacks);
+        Assert.True(graph.Truncated);
+        Assert.Equal(127L - stacks.Stacks.Sum(s => s.Value), graph.Nodes[0].Self);
     }
 
     [Fact]
@@ -233,7 +252,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var types = await data.Client.GetFromJsonAsync<JsonElement>($"/api/profiles/types?{range}", Ct);
         var graph = await FlameGraphAsync(data, $"type=cpu:nanoseconds&{range}");
         var series = await data.Client.GetFromJsonAsync<JsonElement>($"/api/profiles/series?type=cpu:nanoseconds&{range}&step=3600", Ct);
-        var stacks = await data.Profiles.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) }, 10, Ct);
+        var stacks = await data.Profiles.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) }, 10, FlameGraph.MaxFrames, Ct);
 
         Assert.Equal(max, Assert.Single(types.GetProperty("types").EnumerateArray()).GetProperty("total").GetInt64());
         Assert.Equal($"total {max}/0; -main {max}/0; --big {max}/{max}; --other {max}/{max}; --small 5/5", Render(graph));

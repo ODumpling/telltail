@@ -9,8 +9,8 @@ namespace TellTail.Core.Profiles;
 /// <param name="Names">Function names the nodes and functions index into.</param>
 /// <param name="Truncated">
 /// Nodes or stacks were left out: the smallest subtrees past the node limit (their value stays in their parent's total,
-/// not its self: the total less the self and the kept children's totals), or stacks past the stack limit (their samples
-/// count in the root's self).
+/// not its self: the total less the self and the kept children's totals), or stacks past the stack or frame limit (their
+/// samples count in the root's self).
 /// </param>
 /// <param name="Functions">The functions with the most self value (then total), each counted once per stack it is in.</param>
 public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<FlameNode> Nodes, long Total, bool Truncated, IReadOnlyList<FunctionValue> Functions)
@@ -22,6 +22,9 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
 
     /// <summary>Most distinct stacks read for one flame graph (<c>Query:MaxRows</c> may lower it); smaller ones beyond count in the root only.</summary>
     public const int MaxStacks = 50_000;
+
+    /// <summary>Most frames read for one flame graph, over all its stacks: the largest stacks are read until the next would pass it.</summary>
+    public const int MaxFrames = 2_000_000;
 
     /// <summary>Functions listed.</summary>
     public const int MaxFunctions = 200;
@@ -60,13 +63,13 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
         }
 
         root.Total = stacks.Total;
-        root.Self = Math.Max(0, stacks.Total - root.Children.Values.Aggregate(0L, (sum, c) => Add(sum, c.Total)));
+        root.Self = Math.Max(0, stacks.Total - root.Children.Aggregate(0L, (sum, c) => Add(sum, c.Total)));
 
         // Keep the largest nodes whose parent is kept: a max-heap over the kept nodes' children.
         var kept = new HashSet<Node> { root };
         var frontier = new PriorityQueue<Node, (long, string)>(Comparer<(long Total, string Name)>.Create(
             (a, b) => b.Total.CompareTo(a.Total) is var c && c != 0 ? c : string.CompareOrdinal(a.Name, b.Name)));
-        foreach (var child in root.Children.Values)
+        foreach (var child in root.Children)
         {
             frontier.Enqueue(child, (child.Total, child.Name));
         }
@@ -74,7 +77,7 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
         while (kept.Count < maxNodes && frontier.TryDequeue(out var next, out _))
         {
             kept.Add(next);
-            foreach (var child in next.Children.Values)
+            foreach (var child in next.Children)
             {
                 frontier.Enqueue(child, (child.Total, child.Name));
             }
@@ -102,7 +105,7 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
             var index = nodes.Count;
             nodes.Add(new FlameNode(Name(item.Node.Name), item.Parent, item.Node.Total, item.Node.Self));
             // Pushed in reverse so they pop (and are numbered) by name.
-            foreach (var child in item.Node.Children.Values.Where(kept.Contains).OrderByDescending(c => c.Name, StringComparer.Ordinal))
+            foreach (var child in item.Node.Children.Where(kept.Contains).OrderByDescending(c => c.Name, StringComparer.Ordinal))
             {
                 pending.Push((child, index));
             }
@@ -122,20 +125,26 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
 
     private sealed class Node(string name)
     {
+        private static readonly Dictionary<string, Node> None = [];
+
+        // Made on the first child: most nodes of a deep tree are leaves.
+        private Dictionary<string, Node>? _children;
+
         public string Name { get; } = name;
 
         public long Total { get; set; }
 
         public long Self { get; set; }
 
-        public Dictionary<string, Node> Children { get; } = new(StringComparer.Ordinal);
+        public IReadOnlyCollection<Node> Children => (_children ?? None).Values;
 
         public Node Child(string name)
         {
-            if (!Children.TryGetValue(name, out var child))
+            _children ??= new(StringComparer.Ordinal);
+            if (!_children.TryGetValue(name, out var child))
             {
                 child = new Node(name);
-                Children[name] = child;
+                _children[name] = child;
             }
 
             return child;

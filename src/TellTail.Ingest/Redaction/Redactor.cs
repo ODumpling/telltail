@@ -163,27 +163,63 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         return result ?? points;
     }
 
-    public IReadOnlyList<TellTail.Core.Profiles.ProfileSample> Apply(IReadOnlyList<TellTail.Core.Profiles.ProfileSample> samples) =>
-        IsEmpty ? samples : [.. samples.Select(Redact)];
+    /// <summary>
+    /// <see cref="Redact(TellTail.Core.Profiles.ProfileSample)"/> for each sample. A profile's rows share one resource
+    /// dictionary: it is matched (and, with only its own secrets, scrubbed) once per dictionary, not once per row.
+    /// </summary>
+    public IReadOnlyList<TellTail.Core.Profiles.ProfileSample> Apply(IReadOnlyList<TellTail.Core.Profiles.ProfileSample> samples)
+    {
+        if (IsEmpty)
+        {
+            return samples;
+        }
+
+        var resources = new Dictionary<IReadOnlyDictionary<string, string>, RedactedResource>(ReferenceEqualityComparer.Instance);
+        return [.. samples.Select(s => Redact(s, resources))];
+    }
 
     /// <summary>
     /// A profile sample's labels and resource attributes, both matched like resource attributes (frames are code, never
     /// redacted). The service follows the key it was taken from: the resource's <c>service.name</c>, else the label's.
     /// </summary>
-    public TellTail.Core.Profiles.ProfileSample Redact(TellTail.Core.Profiles.ProfileSample sample)
+    public TellTail.Core.Profiles.ProfileSample Redact(TellTail.Core.Profiles.ProfileSample sample) => Redact(sample, null);
+
+    private TellTail.Core.Profiles.ProfileSample Redact(
+        TellTail.Core.Profiles.ProfileSample sample, Dictionary<IReadOnlyDictionary<string, string>, RedactedResource>? resources)
     {
         List<string>? secrets = null;
         var labels = RedactResource(sample.Labels, ref secrets);
-        var resource = RedactResource(sample.Resource, ref secrets);
+        RedactedResource own;
+        if (resources is null || !resources.TryGetValue(sample.Resource, out own!))
+        {
+            List<string>? found = null;
+            var redacted = RedactResource(sample.Resource, ref found);
+            own = new RedactedResource(
+                redacted,
+                found,
+                found is null ? redacted : Scrub(redacted ?? new Dictionary<string, string>(sample.Resource, StringComparer.Ordinal), [.. found]));
+            resources?.Add(sample.Resource, own);
+        }
+
+        var resource = own.Redacted;
         if (labels is null && resource is null)
         {
             return sample;
         }
 
+        if (own.Secrets is not null)
+        {
+            (secrets ??= []).AddRange(own.Secrets);
+        }
+
         if (secrets is not null)
         {
             labels = Scrub(labels ?? new Dictionary<string, string>(sample.Labels, StringComparer.Ordinal), secrets);
-            resource = Scrub(resource ?? new Dictionary<string, string>(sample.Resource, StringComparer.Ordinal), secrets);
+
+            // With no secrets of the labels', the resource scrubbed alone (shared by the profile's rows) is the same.
+            resource = secrets.Count == (own.Secrets?.Count ?? 0)
+                ? own.Scrubbed
+                : Scrub(resource is null ? new Dictionary<string, string>(sample.Resource, StringComparer.Ordinal) : new Dictionary<string, string>(resource, StringComparer.Ordinal), secrets);
         }
 
         return sample with
@@ -586,4 +622,9 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
 
         return result;
     }
+
+    // A resource redacted on its own: the copy with matched keys masked or dropped (null when none matched), the
+    // secrets it gave (null when none) and the copy scrubbed of them alone.
+    private sealed record RedactedResource(
+        Dictionary<string, string>? Redacted, List<string>? Secrets, Dictionary<string, string>? Scrubbed);
 }
