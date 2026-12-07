@@ -90,18 +90,27 @@ public sealed class WindowsSignInOptions
     public string LdapUserFilter { get; set; } = "(&(objectCategory=person)(objectClass=user)(sAMAccountName={0}))";
 
     /// <summary>
-    /// The Kerberos realms (<c>CORP.EXAMPLE.COM</c>) and NetBIOS domains (<c>CORP</c>, how a server on Windows names
-    /// accounts) whose accounts may sign in, ignoring case; any other's (a trusted domain's or forest's) are refused.
-    /// Unset: <see cref="WindowsAuthentication.DefaultRealms"/>, or startup asks for it.
+    /// The Kerberos realms (<c>CORP.EXAMPLE.COM</c>, compared exactly, as Kerberos does) and NetBIOS domains (<c>CORP</c>,
+    /// how a server on Windows names accounts, ignoring case) whose accounts may sign in; any other's (a trusted domain's
+    /// or forest's) are refused. Unset: <see cref="WindowsAuthentication.DefaultRealms"/>, or startup asks for it.
     /// </summary>
     public string[]? Realms { get; set; }
+
+    /// <summary>
+    /// How long looking up the SID of a <c>DOMAIN\Group</c> name that <see cref="Roles"/> maps may take (it may ask a
+    /// domain controller) before the sign-in is refused as unavailable.
+    /// </summary>
+    public TimeSpan GroupLookupTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary><see cref="Realms"/>, trimmed, or the default; set at startup.</summary>
     internal IReadOnlyList<string> AcceptedRealms { get; set; } = [];
 
-    /// <summary>Whether <paramref name="realm"/> (an account's domain or realm) is one of <see cref="AcceptedRealms"/>.</summary>
-    internal bool AcceptsRealm(string? realm) =>
-        realm is { Length: > 0 } && AcceptedRealms.Contains(realm, StringComparer.OrdinalIgnoreCase);
+    /// <summary>
+    /// Whether <paramref name="realm"/> (an account's domain or realm) is one of <see cref="AcceptedRealms"/>: a Windows
+    /// account's NetBIOS domain (<paramref name="windows"/>: the account has a SID) ignoring case, a Kerberos realm exactly.
+    /// </summary>
+    internal bool AcceptsRealm(string? realm, bool windows) =>
+        realm is { Length: > 0 } && AcceptedRealms.Contains(realm, windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 }
 
 /// <summary>The server's own Windows domain (NetBIOS name, when joined to one) and computer name: none off Windows.</summary>
@@ -171,7 +180,7 @@ public static class WindowsAuthentication
     public const string LoginPath = $"{AuthEndpoints.Path}/windows/login";
 
     /// <summary>
-    /// Windows sign-in's own rate limit (per client IP), apart from password login's: <c>3 × Auth:LoginAttemptsPerMinute</c>
+    /// Windows sign-in's own rate limit (per client IP; IPv6 per /64), apart from password login's: <c>3 × Auth:LoginAttemptsPerMinute</c>
     /// requests to <see cref="LoginPath"/> a minute (a sign-in takes two: the challenge and the answer; three with NTLM).
     /// Every step of the handshake counts, failed ones too: the endpoint, not the authentication middleware, runs it.
     /// </summary>
@@ -278,6 +287,11 @@ public static class WindowsAuthentication
             throw new InvalidOperationException($"{section}:DisplayName can't be empty.");
         }
 
+        if (options.GroupLookupTimeout <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException($"{section}:GroupLookupTimeout must be positive.");
+        }
+
         var realms = (options.Realms ?? []).Select(r => r?.Trim() ?? "").ToList();
         if (realms.FirstOrDefault(r => r.Length == 0 || r.IndexOfAny(['\\', '@', '/', '*', ' ']) >= 0) is { } badRealm)
         {
@@ -298,9 +312,9 @@ public static class WindowsAuthentication
     /// The realms accepted when <see cref="WindowsSignInOptions.Realms"/> isn't set. With
     /// <see cref="WindowsSignInOptions.LdapGroups"/>: the realm of <see cref="LdapOptions.SearchBase"/> (its <c>DC=</c>
     /// parts, upper-cased: <c>DC=corp,DC=example,DC=com</c> → <c>CORP.EXAMPLE.COM</c>), and the domain a server on
-    /// Windows is joined to, whose users the directory is presumed to hold; never local accounts, whose names would find
-    /// a domain user's entry. Without: on Windows the joined domain and the server's own (local) accounts, which their
-    /// SIDs key. Otherwise none.
+    /// Windows is joined to (even when the directory holds another domain's users: an entry is a Windows account's only
+    /// when its <c>objectSid</c> is the account's SID); never local accounts. Without: on Windows the joined domain, or on
+    /// a server joined to none its own (local) accounts, which their SIDs key. Otherwise none.
     /// </summary>
     internal static List<string> DefaultRealms(WindowsSignInOptions options, LdapOptions ldap, MachineIdentity machine)
     {
@@ -317,9 +331,10 @@ public static class WindowsAuthentication
                 realms.Add(domain);
             }
         }
-        else
+        else if ((machine.Domain ?? machine.ComputerName) is { } own)
         {
-            realms.AddRange(new[] { machine.Domain, machine.ComputerName }.OfType<string>());
+            // A domain member's local accounts (often only its administrators) sign in only when listed.
+            realms.Add(own);
         }
 
         return [.. realms.Distinct(StringComparer.OrdinalIgnoreCase)];
@@ -373,11 +388,12 @@ public static class WindowsAuthentication
             return Results.Empty;
         }
 
-        // Refused before any handshake: answering it would tell anyone who asks the server's host and domain names and OS.
-        if (!options.Value.AllowNtlm && IsRawNtlm(http.Request))
+        // Without NTLM, only a Kerberos token (read as the handler would read it) reaches the handshake: answering NTLM,
+        // bare or in SPNEGO, would tell anyone who asks the server's host and domain names and OS, and check passwords.
+        if (!options.Value.AllowNtlm && NegotiateToken.Inspect(http.Request) is { } offered and not NegotiateTokenKind.Kerberos)
         {
-            await signIn.RefuseNtlmAsync(cancellationToken);
-            return TypedResults.Redirect("/login?error=ntlm");
+            await signIn.RefuseTokenAsync(offered, cancellationToken);
+            return TypedResults.Redirect(offered == NegotiateTokenKind.NotKerberos ? "/login?error=ntlm" : "/login?error=failed");
         }
 
         // The handshake runs here, behind the rate limit, rather than in the authentication middleware: every step counts.
@@ -407,34 +423,6 @@ public static class WindowsAuthentication
             WindowsOutcome.Unavailable => "/login?error=failed",
             _ => "/login?error=denied",
         });
-    }
-
-    /// <summary>
-    /// Whether the request carries a bare NTLM message (<c>NTLMSSP\0</c>, not wrapped in SPNEGO), which a browser sends
-    /// when it can't get a Kerberos ticket. SPNEGO-wrapped NTLM is only known once the handshake is done: refused then.
-    /// </summary>
-    internal static bool IsRawNtlm(HttpRequest request)
-    {
-        var header = request.Headers.Authorization.ToString().Trim();
-        var space = header.IndexOf(' ', StringComparison.Ordinal);
-        if (space < 0)
-        {
-            return false;
-        }
-
-        var scheme = header[..space];
-        if (!scheme.Equals("Negotiate", StringComparison.OrdinalIgnoreCase) && !scheme.Equals("NTLM", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        // 12 base64 characters are 9 bytes: enough for the 8-byte signature.
-        var token = header[(space + 1)..].TrimStart();
-        Span<byte> start = stackalloc byte[9];
-        return token.Length >= 12
-            && Convert.TryFromBase64String(token[..12], start, out var written)
-            && written == 9
-            && start[..8].SequenceEqual("NTLMSSP\0"u8);
     }
 
     /// <summary>

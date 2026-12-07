@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Security.Claims;
 using System.Security.Principal;
 using System.Text;
@@ -26,6 +25,9 @@ internal sealed record WindowsAccount(string Name, string Protocol, string? Sid,
     /// <summary>The well-known SID of the built-in Guests group (<c>BUILTIN\Guests</c>).</summary>
     private const string GuestsSid = "S-1-5-32-546";
 
+    /// <summary>Whether the account is a Windows account with a SID (a server on Windows), not a bare Kerberos principal.</summary>
+    public bool HasSid => Sid is { Length: > 0 };
+
     /// <summary>The account name: <c>alice</c>.</summary>
     public string AccountName => Split().Account;
 
@@ -36,20 +38,34 @@ internal sealed record WindowsAccount(string Name, string Protocol, string? Sid,
     /// What links the account to its TellTail user (<see cref="UserLoginInfo.ProviderKey"/>): the SID, which Windows never
     /// reuses, else (no SID: a server off Windows) the principal name, ignoring case as Active Directory does.
     /// </summary>
-    public string Key => Sid is { Length: > 0 } sid ? $"sid:{sid.ToUpperInvariant()}" : $"name:{Name.ToLowerInvariant()}";
+    public string Key => HasSid ? $"sid:{Sid!.ToUpperInvariant()}" : $"name:{Name.ToLowerInvariant()}";
 
     /// <summary>
-    /// Why the account may never sign in, whatever the settings: anonymous, a guest (or a member of <c>BUILTIN\Guests</c>),
-    /// a computer or managed service account, or a service principal (<c>HTTP/host@REALM</c>).
+    /// Why the account may never sign in, whatever the settings: anonymous, a guest (the Guest account, or a member of
+    /// <c>BUILTIN\Guests</c> or of its domain's Domain Guests), a computer or managed service account, a service principal
+    /// (<c>HTTP/host@REALM</c>), or a Kerberos principal whose name holds an escaped character (<c>\</c>) or <c>@</c>
+    /// (an enterprise principal, or a name built to read as another realm's: <c>CORP\\alice@EVIL</c>).
     /// </summary>
     public string? Unusable =>
         AccountName.Length == 0 ? "the account has no name"
+        : !HasSid && (AccountName.IndexOfAny(['\\', '@']) >= 0 || Domain?.Contains('\\', StringComparison.Ordinal) == true)
+            ? "the principal name holds an escaped character or '@'"
         : string.Equals(Sid, AnonymousSid, StringComparison.OrdinalIgnoreCase) ? "anonymous logon"
-        : Sid is { } sid && sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) && sid.EndsWith("-501", StringComparison.Ordinal) ? "a guest account"
+        : DomainSid is not null && Sid!.EndsWith("-501", StringComparison.Ordinal) ? "a guest account"
         : GroupSids.Contains(GuestsSid, StringComparer.OrdinalIgnoreCase) ? "a guest account"
+        : DomainSid is { } own && GroupSids.Contains($"{own}-514", StringComparer.OrdinalIgnoreCase) ? "a guest account"
         : AccountName.EndsWith('$') ? "a computer or managed service account"
         : AccountName.Contains('/', StringComparison.Ordinal) ? "a service principal"
         : null;
+
+    /// <summary>
+    /// The SID of the domain (or computer) the account is in (<c>S-1-5-21-a-b-c</c>), or null when its SID isn't such an
+    /// account's.
+    /// </summary>
+    private string? DomainSid =>
+        Sid is { } sid && sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) && sid.LastIndexOf('-') is var last && last > "S-1-5-21".Length
+            ? sid[..last]
+            : null;
 
     /// <summary>The name per <paramref name="format"/>, before characters user names can't hold are dropped.</summary>
     public string UserName(WindowsUserNameFormat format) =>
@@ -72,14 +88,34 @@ internal sealed record WindowsAccount(string Name, string Protocol, string? Sid,
 
     private (string Account, string? Domain) Split()
     {
-        var backslash = Name.IndexOf('\\', StringComparison.Ordinal);
-        if (backslash >= 0)
+        if (HasSid)
         {
-            return (Name[(backslash + 1)..], Name[..backslash]);
+            // Windows: DOMAIN\name (the domain's NetBIOS name).
+            var backslash = Name.IndexOf('\\', StringComparison.Ordinal);
+            if (backslash >= 0)
+            {
+                return (Name[(backslash + 1)..], Name[..backslash]);
+            }
+
+            var at = Name.LastIndexOf('@');
+            return at >= 0 ? (Name[..at], Name[(at + 1)..]) : (Name, null);
         }
 
-        var at = Name.LastIndexOf('@');
-        return at >= 0 ? (Name[..at], Name[(at + 1)..]) : (Name, null);
+        // A Kerberos principal as GSSAPI displays it (RFC 1964 2.1.1): the realm follows the last '@' no '\' escapes.
+        var realmAt = -1;
+        for (var i = 0; i < Name.Length; i++)
+        {
+            if (Name[i] == '\\')
+            {
+                i++;
+            }
+            else if (Name[i] == '@')
+            {
+                realmAt = i;
+            }
+        }
+
+        return realmAt >= 0 ? (Name[..realmAt], Name[(realmAt + 1)..]) : (Name, null);
     }
 }
 
@@ -184,33 +220,86 @@ internal sealed class WindowsGroupLookup : IWindowsGroupLookup
 
 /// <summary>
 /// The SIDs of the <c>DOMAIN\Group</c> names <see cref="WindowsSignInOptions.Roles"/> maps, each looked up once per
-/// <see cref="Lifetime"/> (a blocking call that may ask a domain controller) rather than at every sign-in. A name that
-/// can't be looked up (unknown, or the lookup failed) isn't cached, and fails the sign-in.
+/// <see cref="Lifetime"/> rather than at every sign-in. The lookup blocks (it may ask a domain controller), so it runs on
+/// a thread-pool thread, one at a time per name (sign-ins meanwhile wait for that one), and is given up after
+/// <see cref="WindowsSignInOptions.GroupLookupTimeout"/>. A name that can't be looked up (unknown, failed, timed out)
+/// fails sign-ins for <see cref="FailureBackoff"/> without asking again, so a domain controller that doesn't answer isn't
+/// asked once per sign-in, nor holds a thread per sign-in.
 /// </summary>
-internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider time)
+internal sealed class WindowsGroupSids(IWindowsGroupLookup lookup, TimeProvider time, IOptions<WindowsSignInOptions> options)
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);
 
-    private readonly ConcurrentDictionary<string, (string Sid, DateTimeOffset Until)> _sids = new(StringComparer.OrdinalIgnoreCase);
+    public static readonly TimeSpan FailureBackoff = TimeSpan.FromSeconds(30);
 
-    /// <summary>The group's SID, or null when no group has that name; throws when the lookup failed.</summary>
-    public string? Find(string name)
+    private readonly Lock _lock = new();
+    private readonly Dictionary<string, Lookup> _lookups = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The group's SID, or null when no group has that name; throws <see cref="WindowsGroupLookupException"/> when the
+    /// lookup failed or timed out (or did, less than <see cref="FailureBackoff"/> ago).
+    /// </summary>
+    public async Task<string?> FindAsync(string name, CancellationToken cancellationToken)
     {
-        var now = time.GetUtcNow();
-        if (_sids.TryGetValue(name, out var cached) && cached.Until > now)
+        Task<Found> found;
+        lock (_lock)
         {
-            return cached.Sid;
+            if (!_lookups.TryGetValue(name, out var current) || current.Until <= time.GetUtcNow())
+            {
+                current = new Lookup();
+                _lookups[name] = current;
+                current.Found = RunAsync(name, current);
+            }
+
+            found = current.Found!;
         }
 
-        var sid = lookup.FindSid(name);
-        if (sid is not null)
-        {
-            _sids[name] = (sid, now + Lifetime);
-        }
-
-        return sid;
+        // A sign-in that gives up waiting leaves the lookup to the others.
+        var (sid, failure) = await found.WaitAsync(cancellationToken);
+        return failure is null ? sid : throw new WindowsGroupLookupException($"couldn't look up the SID of {name}", failure);
     }
+
+    /// <summary>Looks the name up, and keeps the answer for <see cref="Lifetime"/> (a SID) or <see cref="FailureBackoff"/>.</summary>
+    private async Task<Found> RunAsync(string name, Lookup state)
+    {
+        var found = new Found(null, null);
+        try
+        {
+            var timeout = options.Value.GroupLookupTimeout;
+            found = found with { Sid = await Task.Run(() => lookup.FindSid(name)).WaitAsync(timeout, time) };
+        }
+        catch (TimeoutException)
+        {
+            found = found with { Failure = new TimeoutException($"no answer within {options.Value.GroupLookupTimeout.TotalSeconds:0.###} s ({WindowsSignInOptions.SectionName}:GroupLookupTimeout)") };
+        }
+        catch (Exception e)
+        {
+            found = found with { Failure = e };
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                state.Until = time.GetUtcNow() + (found.Sid is not null ? Lifetime : FailureBackoff);
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>One name's lookup, running or done, and until when its answer stands (running: until it is done).</summary>
+    private sealed class Lookup
+    {
+        public Task<Found>? Found { get; set; }
+
+        public DateTimeOffset Until { get; set; } = DateTimeOffset.MaxValue;
+    }
+
+    private sealed record Found(string? Sid, Exception? Failure);
 }
+
+/// <summary>Looking up a <c>DOMAIN\Group</c> name's SID failed or timed out (<see cref="WindowsGroupSids"/>).</summary>
+internal sealed class WindowsGroupLookupException(string message, Exception inner) : Exception(message, inner);
 
 /// <summary>
 /// Matches, links or creates the user behind a Windows account the Negotiate handshake authenticated, applies the
@@ -252,17 +341,30 @@ internal sealed class WindowsSignIn(
     }
 
     /// <summary>
-    /// Records a sign-in refused before its handshake because the browser offered bare NTLM, which
-    /// <see cref="WindowsSignInOptions.AllowNtlm"/> doesn't allow (the account isn't known yet).
+    /// Records a sign-in refused before its handshake because, while <see cref="WindowsSignInOptions.AllowNtlm"/> is off,
+    /// the browser's token wasn't Kerberos (<paramref name="offered"/>: NTLM, bare or in SPNEGO, or malformed). The
+    /// account isn't known yet.
     /// </summary>
-    public async Task RefuseNtlmAsync(CancellationToken cancellationToken)
+    public async Task RefuseTokenAsync(NegotiateTokenKind offered, CancellationToken cancellationToken)
     {
-        logger.LogInformation(
-            "Windows sign-in refused: the browser offered NTLM, which {Setting} doesn't allow (Kerberos needs an SPN for TellTail's host name)",
-            $"{WindowsSignInOptions.SectionName}:AllowNtlm");
+        string reason;
+        if (offered == NegotiateTokenKind.NotKerberos)
+        {
+            logger.LogInformation(
+                "Windows sign-in refused: the browser offered NTLM (or another mechanism than Kerberos), which {Setting} doesn't allow"
+                + " (Kerberos needs an SPN for TellTail's host name)",
+                $"{WindowsSignInOptions.SectionName}:AllowNtlm");
+            reason = NtlmRefused;
+        }
+        else
+        {
+            logger.LogInformation("Windows sign-in refused: the browser's Negotiate token is malformed");
+            reason = "the browser's token is malformed";
+        }
+
         await audit.RecordAsync(
             AuditActions.Login,
-            details: $"Windows: {NtlmRefused}",
+            details: $"Windows: {reason}",
             outcome: AuditOutcome.Failure,
             actor: new AuditActor(AuditActorType.Anonymous, null, null),
             cancellationToken: cancellationToken);
@@ -279,7 +381,7 @@ internal sealed class WindowsSignIn(
         }
 
         // Only the configured realms: a trusted realm's alice is not this one's (nor its directory entry's).
-        if (!Options.AcceptsRealm(account.Domain))
+        if (!Options.AcceptsRealm(account.Domain, account.HasSid))
         {
             logger.LogWarning(
                 "Windows sign-in refused for {Name}: its realm isn't one of {Setting} ({Realms})",
@@ -334,7 +436,7 @@ internal sealed class WindowsSignIn(
         {
             // Signed in with Windows before LdapGroups was on (linked by SID or principal name): now the entry's user too.
             user = await users.FindByLoginAsync(WindowsAuthentication.LoginProvider, account.Key);
-            if (user is not null && !await LinkEntryAsync(user, login, entry, cancellationToken))
+            if (user is not null && !await LinkEntryAsync(user, login, account, entry, cancellationToken))
             {
                 return (user, Denied("couldn't link the user"));
             }
@@ -441,9 +543,9 @@ internal sealed class WindowsSignIn(
                 string? sid;
                 try
                 {
-                    sid = groupSids.Find(name);
+                    sid = await groupSids.FindAsync(name, cancellationToken);
                 }
-                catch (SystemException e)
+                catch (WindowsGroupLookupException e)
                 {
                     logger.LogError(e, "Windows sign-in unavailable for {Name}: couldn't look up the SID of group {Group}", account.Name, name);
                     return (null, null, new Refusal($"couldn't look up group {name}", WindowsOutcome.Unavailable));
@@ -484,19 +586,37 @@ internal sealed class WindowsSignIn(
                 return (null, null, new Refusal("the directory is unavailable", WindowsOutcome.Unavailable));
         }
 
-        // The filter finds the entry by name alone: a Kerberos realm (CORP.EXAMPLE.COM) must be the domain the entry is in.
+        // The filter finds the entry by name alone: it must be shown to be the account's before its groups (or its user) are.
         var entry = result.Entry!;
-        if (account.Domain is { } realm
-            && realm.Contains('.', StringComparison.Ordinal)
-            && LdapFilter.DnsDomainOf(entry.DistinguishedName) is { } entryDomain
-            && !string.Equals(entryDomain, realm, StringComparison.OrdinalIgnoreCase))
+        if (NotTheAccounts(account, entry) is { } mismatch)
         {
-            logger.LogWarning(
-                "Windows sign-in refused for {Name}: the directory entry found, {Dn}, is in another domain ({Domain})", account.Name, entry.DistinguishedName, entryDomain);
-            return (null, null, Denied("the directory entry found is in another domain"));
+            logger.LogWarning("Windows sign-in refused for {Name}: the directory entry found, {Dn}, {Mismatch}", account.Name, entry.DistinguishedName, mismatch);
+            return (null, null, Denied($"the directory entry found {mismatch}"));
         }
 
         return (new WindowsGroups(account.GroupSids, nameSids, entry.Groups), entry, null);
+    }
+
+    /// <summary>
+    /// Why the directory entry found for the account isn't shown to be the account's, or null when it is. A Windows account
+    /// (with a SID): the entry's <c>objectSid</c> must be the account's SID, which binds the two whatever their names and
+    /// domains (Windows names accounts by NetBIOS domain, which a DN doesn't spell). A Kerberos principal (no SID): the
+    /// entry's DN must be in the DNS domain the realm names (its <c>DC=</c> parts, ignoring case: <c>CORP.EXAMPLE.COM</c>
+    /// is <c>DC=corp,DC=example,DC=com</c>); a DN without <c>DC=</c> parts (<c>o=corp</c>) can't be shown to be, and is
+    /// refused.
+    /// </summary>
+    internal static string? NotTheAccounts(WindowsAccount account, LdapEntry entry)
+    {
+        if (account.HasSid)
+        {
+            return entry.Sid is null ? "has no objectSid to match the account's SID against"
+                : !string.Equals(entry.Sid, account.Sid, StringComparison.OrdinalIgnoreCase) ? "is another account (its objectSid isn't the account's SID)"
+                : null;
+        }
+
+        return LdapFilter.DnsDomainOf(entry.DistinguishedName) is not { } domain ? "has no DC= parts to match the realm against"
+            : !string.Equals(domain, account.Domain, StringComparison.OrdinalIgnoreCase) ? "is in another domain"
+            : null;
     }
 
     /// <summary>
@@ -535,10 +655,18 @@ internal sealed class WindowsSignIn(
 
     /// <summary>
     /// Links a user who signed in with Windows before <see cref="WindowsSignInOptions.LdapGroups"/> was on to the
-    /// account's directory entry; refused when the user is already another entry's.
+    /// account's directory entry: only one shown to be the account's (<see cref="NotTheAccounts"/>), and never a user
+    /// already linked to an entry (signed in with LDAP before, or relinked): that one is the old entry's, and this one, the
+    /// same name's, may be an account deleted and created again.
     /// </summary>
-    private async Task<bool> LinkEntryAsync(TellTailUser user, UserLoginInfo login, LdapEntry entry, CancellationToken cancellationToken)
+    private async Task<bool> LinkEntryAsync(TellTailUser user, UserLoginInfo login, WindowsAccount account, LdapEntry entry, CancellationToken cancellationToken)
     {
+        if (NotTheAccounts(account, entry) is { } mismatch)
+        {
+            logger.LogWarning("Windows sign-in refused for {UserName}: the directory entry found, {Dn}, {Mismatch}", user.UserName, entry.DistinguishedName, mismatch);
+            return false;
+        }
+
         if ((await users.GetLoginsAsync(user)).Any(l => l.LoginProvider == LdapAuthentication.LoginProvider))
         {
             logger.LogWarning(

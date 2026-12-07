@@ -43,9 +43,14 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
         string? alias = null,
         string? email = null,
         string[]? userNames = null,
-        string? dn = null)
+        string? dn = null,
+        string? sid = null)
     {
-        var entry = new LdapEntry(dn ?? $"uid={userName},ou=people,dc=example,dc=org", id ?? $"entryUUID:{Guid.NewGuid()}", userName, email, groups ?? []);
+        // An objectSid goes through its binary form, as the directory sends it.
+        var entry = new LdapEntry(dn ?? $"uid={userName},ou=people,dc=example,dc=org", id ?? $"entryUUID:{Guid.NewGuid()}", userName, email, groups ?? [])
+        {
+            Sid = sid is null ? null : SecurityIdentifiers.FromBinary(SecurityIdentifiers.ToBinary(sid)),
+        };
         if (userNames is not null)
         {
             entry = entry with { UserNameValues = userNames };

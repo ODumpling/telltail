@@ -77,11 +77,14 @@ public enum LdapOutcome
 /// (<c>objectGUID:</c>, <c>entryUUID:</c>), else the normalized DN (<c>dn:</c>); it keys the user's link.
 /// <see cref="UserName"/> is the first value of <see cref="LdapOptions.UserNameAttribute"/>, trimmed (a new user's name);
 /// <see cref="UserNameValues"/> are all its values as the directory holds them (linking needs exactly one).
-/// <see cref="Groups"/> are group DNs.
+/// <see cref="Groups"/> are group DNs. <see cref="Sid"/> is Active Directory's <c>objectSid</c> (<c>S-1-5-21-...</c>),
+/// when the entry has one: Windows sign-in binds a Windows account to its entry by it.
 /// </summary>
 public sealed record LdapEntry(string DistinguishedName, string Id, string? UserName, string? Email, IReadOnlyList<string> Groups)
 {
     public IReadOnlyList<string> UserNameValues { get; init; } = UserName is null ? [] : [UserName];
+
+    public string? Sid { get; init; }
 }
 
 /// <summary>
@@ -349,7 +352,7 @@ internal sealed class LdapDirectory : ILdapDirectory
                 groups = FindGroups(connection, o, found.DistinguishedName, name ?? userName);
             }
 
-            var entry = new LdapEntry(found.DistinguishedName, id, name, Single(found, o.EmailAttribute), groups) { UserNameValues = names };
+            var entry = new LdapEntry(found.DistinguishedName, id, name, Single(found, o.EmailAttribute), groups) { UserNameValues = names, Sid = SidOf(found) };
             if (password is null || mayBind is null)
             {
                 return LdapResult.Succeeded(entry);
@@ -440,7 +443,7 @@ internal sealed class LdapDirectory : ILdapDirectory
 
     private static (SearchResultEntry? Entry, LdapOutcome Outcome) FindUser(LdapConnection connection, LdapOptions o, string filter)
     {
-        List<string> attributes = ["objectGUID", "entryUUID", o.UserNameAttribute, o.EmailAttribute];
+        List<string> attributes = ["objectGUID", "entryUUID", "objectSid", o.UserNameAttribute, o.EmailAttribute];
         if (string.IsNullOrEmpty(o.GroupSearchBase))
         {
             attributes.Add(o.MemberOfAttribute);
@@ -505,6 +508,10 @@ internal sealed class LdapDirectory : ILdapDirectory
             ? $"entryUUID:{uuid.ToLowerInvariant()}"
             : $"dn:{LdapFilter.NormalizeDn(entry.DistinguishedName)}";
     }
+
+    /// <summary>The entry's <c>objectSid</c> (Active Directory), as text; null when it has none, or several, or a malformed one.</summary>
+    private static string? SidOf(SearchResultEntry entry) =>
+        entry.Attributes["objectSid"]?.GetValues(typeof(byte[])) is [byte[] sid] ? SecurityIdentifiers.FromBinary(sid) : null;
 
     private static string? Single(SearchResultEntry entry, string attribute) =>
         Strings(entry, attribute) is [var value, ..] && !string.IsNullOrWhiteSpace(value) ? value.Trim() : null;

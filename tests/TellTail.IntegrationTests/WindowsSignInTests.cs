@@ -1,10 +1,13 @@
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using TellTail.Data.Users;
 using TellTail.Server;
 
@@ -29,6 +32,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private readonly FakeWindowsGroupLookup _groupLookup = new();
+    private readonly ShiftedTime _clock = new();
     private readonly FakeLdapDirectory _directory = new();
     private readonly List<TellTailFactory> _servers = [];
 
@@ -143,11 +147,47 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         await SignInAsync(server, new FakeWindowsAccount(@"CORP\bob", $"{Domain}-1105"));
         await SignInAsync(server, new FakeWindowsAccount("carol@CORP.EXAMPLE.COM"));
 
-        // A Kerberos principal (a server off Windows) is matched ignoring case.
-        var (_, browser) = await SignInAsync(server, new FakeWindowsAccount("Carol@corp.example.com"));
+        // A Kerberos principal (a server off Windows) is matched ignoring the name's case (its realm is exact).
+        var (_, browser) = await SignInAsync(server, new FakeWindowsAccount("Carol@CORP.EXAMPLE.COM"));
         Assert.Equal("carol@CORP.EXAMPLE.COM", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
 
         Assert.Equal(["admin", "bob@CORP", "carol@CORP.EXAMPLE.COM"], (await Users(admin)).Select(u => u.UserName));
+    }
+
+    [Theory]
+    [InlineData(@"CORP.EXAMPLE.COM\\alice@EVIL.EXAMPLE.ORG")]
+    [InlineData(@"alice\@CORP.EXAMPLE.COM@EVIL.EXAMPLE.ORG")]
+    [InlineData(@"alice@CORP.EXAMPLE.COM@EVIL.EXAMPLE.ORG")]
+    [InlineData(@"CORP\alice")]
+    [InlineData(@"alice@CORP.EXAMPLE.COM\@EVIL")]
+    public async Task A_kerberos_principal_naming_a_realm_inside_its_name_is_refused(string principal)
+    {
+        var server = Server(("AutoProvision", "true"), ("UserNameFormat", "Qualified"));
+        var admin = server.CreateAuthenticatedClient();
+
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount(principal));
+
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Single(await Users(admin));
+        Assert.Equal(
+            ("auth.login", "anonymous", principal, "Windows: the principal name holds an escaped character or '@'"),
+            (await Audit(admin, "outcome=failure"))[0]);
+    }
+
+    [Fact]
+    public async Task Kerberos_realms_are_compared_exactly_and_netbios_domains_ignoring_case()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount("alice@corp.example.com"));
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Equal("Windows: realm corp.example.com isn't accepted", (await Audit(admin, "outcome=failure"))[0].Item4);
+
+        (response, _) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"corp\bob", $"{Domain}-1105"));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
     }
 
     [Fact]
@@ -198,6 +238,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     [InlineData(@"CORP\WS01$", $"{Domain}-1107", "a computer or managed service account")]
     [InlineData(@"CORP\", $"{Domain}-1108", "the account has no name")]
     [InlineData(@"CORP\visitor", $"{Domain}-1120", "a guest account", "S-1-5-32-546")]
+    [InlineData(@"CORP\contractor", $"{Domain}-1121", "a guest account", $"{Domain}-514")]
     [InlineData("HTTP/web.corp.example.com@CORP.EXAMPLE.COM", null, "a service principal")]
     public async Task Anonymous_guest_computer_and_service_accounts_never_sign_in(string name, string? sid, string reason, string? group = null)
     {
@@ -268,23 +309,33 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         // A name nothing has (a typo, a deleted group, a domain controller that can't be asked): refused, not demoted.
         var (response, _) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
         Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+        Assert.Equal(1, _groupLookup.Calls);
+
+        // For 30 seconds, sign-ins are refused without asking again.
+        _groupLookup.Sids[@"corp\telltail admins"] = AdminsGroup;
+        (response, _) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+        Assert.Equal(1, _groupLookup.Calls);
 
         // The lookup itself failing: the same.
+        _clock.Advance(WindowsGroupSids.FailureBackoff);
         _groupLookup.Fail = true;
         (response, _) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
         Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+        Assert.Equal(2, _groupLookup.Calls);
 
         Assert.Single(await Users(admin));
         Assert.Equal(
             [
                 ("auth.login", "anonymous", @"CORP\alice", @"Windows: couldn't look up group CORP\TellTail Admins"),
                 ("auth.login", "anonymous", @"CORP\alice", @"Windows: couldn't look up group CORP\TellTail Admins"),
+                ("auth.login", "anonymous", @"CORP\alice", @"Windows: couldn't look up group CORP\TellTail Admins"),
             ],
             await Audit(admin, "outcome=failure"));
 
         // Found: matched by SID against the token, and kept for later sign-ins (the lookup may ask a domain controller).
+        _clock.Advance(WindowsGroupSids.FailureBackoff);
         _groupLookup.Fail = false;
-        _groupLookup.Sids[@"corp\telltail admins"] = AdminsGroup;
         var calls = _groupLookup.Calls;
         var (_, browser) = await SignInAsync(byName, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
         Assert.Equal("Admin", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
@@ -296,6 +347,58 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         // A Kerberos principal (a server off Windows) has no token to match names against: nothing is looked up.
         await SignInAsync(byName, new FakeWindowsAccount("bob@CORP.EXAMPLE.COM"));
         Assert.Equal(calls + 1, _groupLookup.Calls);
+    }
+
+    [Fact]
+    public async Task A_slow_group_lookup_runs_once_for_every_sign_in_waiting_and_is_given_up_after_its_timeout()
+    {
+        _groupLookup.Sids[@"CORP\TellTail Admins"] = AdminsGroup;
+        using var gate = new ManualResetEventSlim();
+        _groupLookup.Gate = gate;
+        var server = Server(("AutoProvision", "true"), ("Roles:Admin:0", @"CORP\TellTail Admins"), ("GroupLookupTimeout", "00:00:05"));
+        server.CreateAuthenticatedClient();
+
+        // Two sign-ins at once share one lookup, off the request threads.
+        var first = SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        var second = SignInAsync(server, new FakeWindowsAccount(@"CORP\bob", $"{Domain}-1105", [AdminsGroup]));
+        while (_groupLookup.Calls == 0)
+        {
+            await Task.Delay(10, Ct);
+        }
+
+        await Task.Delay(200, Ct);
+        Assert.False(first.IsCompleted || second.IsCompleted);
+        gate.Set();
+        foreach (var signIn in new[] { first, second })
+        {
+            var (_, browser) = await signIn;
+            Assert.Equal("Admin", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+        }
+
+        Assert.Equal(1, _groupLookup.Calls);
+
+        // A domain controller that doesn't answer: given up after GroupLookupTimeout, refused (not demoted), then not
+        // asked again for 30 seconds.
+        _groupLookup.Calls = 0;
+        _clock.Advance(WindowsGroupSids.Lifetime);
+        gate.Reset();
+        var slow = Server(("AutoProvision", "true"), ("Roles:Admin:0", @"CORP\TellTail Admins"), ("GroupLookupTimeout", "00:00:00.3"));
+        var admin = slow.CreateAuthenticatedClient();
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var (response, _) = await SignInAsync(slow, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(10), started.Elapsed.ToString());
+        (response, _) = await SignInAsync(slow, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+        Assert.Equal(1, _groupLookup.Calls);
+        Assert.All(await Audit(admin, "outcome=failure"), e => Assert.Equal(@"Windows: couldn't look up group CORP\TellTail Admins", e.Item4));
+
+        // Answering again: asked once the 30 seconds are up.
+        gate.Set();
+        _clock.Advance(WindowsGroupSids.FailureBackoff);
+        var (_, signedIn) = await SignInAsync(slow, new FakeWindowsAccount(@"CORP\alice", AliceSid, [AdminsGroup]));
+        Assert.Equal("Admin", (await signedIn.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.Role);
+        Assert.Equal(2, _groupLookup.Calls);
     }
 
     [Fact]
@@ -470,10 +573,10 @@ public sealed class WindowsSignInTests : IAsyncDisposable
             ("auth.login", "anonymous", "alice@PARTNER.EXAMPLE.NET", "Windows: realm PARTNER.EXAMPLE.NET isn't accepted"),
             (await Audit(admin, "outcome=failure"))[0]);
 
-        // The directory's own realm (any case) signs in.
-        (response, var browser) = await SignInAsync(server, new FakeWindowsAccount("alice@corp.example.com"));
+        // The directory's own realm signs in.
+        (response, var browser) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
         Assert.Equal("/events", response.Headers.Location?.OriginalString);
-        Assert.Equal(new UserDto("alice@corp.example.com", "Admin"), (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+        Assert.Equal(new UserDto("alice@CORP.EXAMPLE.COM", "Admin"), (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
 
         // A realm accepted too, but the entry the name finds is in the other domain: refused.
         var trusting = Server(
@@ -486,6 +589,131 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(
             ("auth.login", "anonymous", "alice@PARTNER.EXAMPLE.NET", "Windows: the directory entry found is in another domain"),
             (await Audit(admin, "outcome=failure"))[0]);
+    }
+
+    [Fact]
+    public async Task With_a_directory_whose_dns_dont_name_a_domain_a_kerberos_principal_is_refused()
+    {
+        // A search base such as o=corp: nothing to tell the realm's alice from another's by, so nobody signs in.
+        _directory.Add("alice", "unused", groups: [DirectoryAdmins], dn: "uid=alice,ou=people,o=corp");
+        var server = Server(
+            [("AutoProvision", "true"), ("LdapGroups", "true"), ("Roles:Admin:0", DirectoryAdmins), ("Realms:0", "CORP.EXAMPLE.COM")],
+            ldap: true);
+        var admin = server.CreateAuthenticatedClient();
+
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Single(await Users(admin));
+        Assert.Equal(
+            ("auth.login", "anonymous", "alice@CORP.EXAMPLE.COM", "Windows: the directory entry found has no DC= parts to match the realm against"),
+            (await Audit(admin, "outcome=failure"))[0]);
+    }
+
+    [Fact]
+    public async Task With_a_directory_on_windows_the_entry_found_must_have_the_accounts_sid()
+    {
+        // CORP's alice, in the directory; PARTNER (a trusted domain, accepted too) has an alice of its own.
+        const string partnerAlice = "S-1-5-21-2000000000-2000000001-2000000002-1104";
+        _directory.Add("alice", "alice-secret", groups: [DirectoryAdmins], dn: AliceDn, sid: AliceSid);
+        var server = Server(
+            [("AutoProvision", "true"), ("LdapGroups", "true"), ("Roles:Admin:0", DirectoryAdmins), ("Realms:0", "CORP"), ("Realms:1", "PARTNER")],
+            ldap: true,
+            extra: [("Auth:Ldap:AutoProvision", "true")]);
+        var admin = server.CreateAuthenticatedClient();
+
+        // PARTNER's alice is found by name, but the entry is another account's: refused, never CORP alice's user or groups.
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"PARTNER\alice", partnerAlice));
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Single(await Users(admin));
+        Assert.Equal(
+            ("auth.login", "anonymous", @"PARTNER\alice", "Windows: the directory entry found is another account (its objectSid isn't the account's SID)"),
+            (await Audit(admin, "outcome=failure"))[0]);
+
+        // CORP's alice (her SID) signs in, with her directory groups.
+        var (_, browser) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\alice", AliceSid));
+        Assert.Equal(new UserDto("alice", "Admin"), (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User);
+
+        // An entry without an objectSid (not Active Directory) can't be bound to a Windows account.
+        _directory.Add("bob", "unused", dn: BobDn);
+        (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\bob", $"{Domain}-1105"));
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Equal("Windows: the directory entry found has no objectSid to match the account's SID against", (await Audit(admin, "outcome=failure"))[0].Item4);
+    }
+
+    [Fact]
+    public async Task With_a_directory_on_windows_another_accounts_user_is_never_linked_to_the_entry()
+    {
+        // PARTNER's alice signed in before LdapGroups was on: her user is keyed by her SID.
+        const string partnerAlice = "S-1-5-21-2000000000-2000000001-2000000002-1104";
+        _directory.Add("alice", "alice-secret", dn: AliceDn, sid: AliceSid);
+        var server = Server(
+            [("LdapGroups", "true"), ("Realms:0", "CORP"), ("Realms:1", "PARTNER")],
+            ldap: true,
+            extra: [("Auth:Ldap:AutoProvision", "true")]);
+        var admin = server.CreateAuthenticatedClient();
+        await AddUserAsync(server, "partner-alice", new UserLoginInfo("windows", $"sid:{partnerAlice}", "Windows"));
+
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"PARTNER\alice", partnerAlice));
+
+        // Refused, and not linked to CORP alice's entry: her directory password signs her in as a user of her own.
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.False((await Users(admin)).Single(u => u.UserName == "partner-alice").Ldap);
+        Assert.Equal(HttpStatusCode.OK, await PasswordLoginAsync(server, "alice", "alice-secret"));
+        Assert.Equal(["admin", "alice", "partner-alice"], (await Users(admin)).Select(u => u.UserName));
+
+        // Her own SID, though, links the user signed in before to her entry.
+        await AddUserAsync(server, "corp-bob", new UserLoginInfo("windows", $"sid:{Domain}-1105", "Windows"));
+        _directory.Add("bob", "unused", dn: BobDn, sid: $"{Domain}-1105");
+        (response, _) = await SignInAsync(server, new FakeWindowsAccount(@"CORP\bob", $"{Domain}-1105"));
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.True((await Users(admin)).Single(u => u.UserName == "corp-bob").Ldap);
+    }
+
+    [Fact]
+    public async Task A_user_already_linked_to_a_directory_entry_is_never_relinked_to_another()
+    {
+        // Signed in with Windows before LdapGroups, then with the directory (the old entry); the account was since deleted
+        // and created again (a new entry, the same principal name).
+        _directory.Add("alice", "unused", id: "objectGUID:new", dn: AliceDn);
+        var server = Server([("LdapGroups", "true")], ldap: true);
+        var admin = server.CreateAuthenticatedClient();
+        await AddUserAsync(
+            server,
+            "alice",
+            new UserLoginInfo("windows", "name:alice@corp.example.com", "Windows"),
+            new UserLoginInfo(LdapAuthentication.LoginProvider, "objectGUID:old", "LDAP"));
+
+        var (response, _) = await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Equal(("auth.login", "user", "alice", "Windows: couldn't link the user"), (await Audit(admin, "outcome=failure"))[0]);
+        Assert.DoesNotContain(await Audit(admin, "action=user.link"), e => e.Item3 == "Windows sign-in");
+    }
+
+    [Fact]
+    public async Task Without_directory_password_sign_in_an_admin_can_set_a_windows_users_password()
+    {
+        _directory.Add("alice", "alice-secret", dn: AliceDn);
+        var server = Server([("AutoProvision", "true"), ("LdapGroups", "true")], ldap: true, extra: [("Auth:Ldap:PasswordSignIn", "false")]);
+        var admin = server.CreateAuthenticatedClient();
+        await SignInAsync(server, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+        var alice = (await Users(admin)).Single(u => u.UserName == "alice");
+        Assert.True(alice.Ldap);
+
+        // A fallback for when Windows sign-in can't be used: the TellTail password signs in on the form.
+        var reset = await admin.PostAsJsonAsync($"/api/users/{alice.Id}/password", new { password = "a fallback password 1" }, Ct);
+        Assert.Equal(HttpStatusCode.NoContent, reset.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, await PasswordLoginAsync(server, "alice", "a fallback password 1"));
+
+        // With directory passwords on, the directory checks hers: TellTail can't set one.
+        var withPasswords = Server([("AutoProvision", "true"), ("LdapGroups", "true")], ldap: true);
+        admin = withPasswords.CreateAuthenticatedClient();
+        await SignInAsync(withPasswords, new FakeWindowsAccount("alice@CORP.EXAMPLE.COM"));
+        alice = (await Users(admin)).Single(u => u.UserName == "alice");
+        reset = await admin.PostAsJsonAsync($"/api/users/{alice.Id}/password", new { password = "a fallback password 1" }, Ct);
+        Assert.Equal(HttpStatusCode.Conflict, reset.StatusCode);
+        Assert.Contains("change the password in the directory", await reset.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -594,15 +822,18 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal("/login?error=busy", response.Headers.Location?.OriginalString);
     }
 
+    /// <summary>A Kerberos-shaped token the real handler can't accept (an AP-REQ holding an empty SEQUENCE).</summary>
+    private static readonly string JunkKerberos = $"Negotiate {Convert.ToBase64String(GssTokens.Kerberos([0x30, 0x00]))}";
+
     [Fact]
     public async Task The_real_negotiate_handler_reads_only_the_login_path()
     {
-        // No fake: the Negotiate handler itself. On the login path a token that isn't one fails, and goes back to the login
-        // page; elsewhere it isn't even read.
+        // No fake: the Negotiate handler itself. On the login path a Kerberos token that isn't a good one fails, and goes
+        // back to the login page; elsewhere it isn't even read.
         var server = RealHandlerServer();
         var admin = server.CreateAuthenticatedClient();
         var browser = Browser(server);
-        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Negotiate YWJj");
+        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", JunkKerberos);
 
         var api = await browser.GetAsync("/api/events", Ct);
         Assert.Equal(HttpStatusCode.Unauthorized, api.StatusCode);
@@ -620,7 +851,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         var server = RealHandlerServer(("Auth:LoginAttemptsPerMinute", "1"));
         var admin = server.CreateAuthenticatedClient();
         var browser = Browser(server);
-        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Negotiate YWJj");
+        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", JunkKerberos);
 
         for (var i = 0; i < 3; i++)
         {
@@ -638,39 +869,223 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(3, (await Audit(admin, "outcome=failure")).Count(e => e.Item4?.StartsWith("Windows: the handshake failed", StringComparison.Ordinal) == true));
     }
 
-    [Fact]
-    public async Task Bare_ntlm_is_refused_before_the_real_handler_answers_it()
+    /// <summary>
+    /// What a browser (or anyone) may send that isn't Kerberos: NTLM bare (also padded with whitespace, which base64
+    /// decoding skips), NTLM in SPNEGO (listed first, or behind Kerberos as the optimistic token), and a later leg.
+    /// </summary>
+    public static TheoryData<string, string> NtlmHeaders => new()
+    {
+        { "bare NTLM", $"Negotiate {Convert.ToBase64String(GssTokens.NtlmNegotiate)}" },
+        { "bare NTLM, padded", "Negotiate " + string.Join(' ', Convert.ToBase64String(GssTokens.NtlmNegotiate).Chunk(4).Select(c => new string(c))) },
+        { "NTLM scheme", $"NTLM {Convert.ToBase64String(GssTokens.NtlmNegotiate)}" },
+        { "SPNEGO with NTLM", $"Negotiate {Convert.ToBase64String(GssTokens.NegTokenInit([GssTokens.NtlmOid], GssTokens.NtlmNegotiate))}" },
+        { "SPNEGO listing NTLM first, no token", $"Negotiate {Convert.ToBase64String(GssTokens.NegTokenInit([GssTokens.NtlmOid, GssTokens.KerberosOid], null))}" },
+        { "SPNEGO with Kerberos first and an NTLM token", $"Negotiate {Convert.ToBase64String(GssTokens.NegTokenInit([GssTokens.MsKerberosOid, GssTokens.NtlmOid], GssTokens.NtlmNegotiate))}" },
+        { "NegTokenResp with NTLM", $"Negotiate {Convert.ToBase64String(GssTokens.NegTokenResp(GssTokens.NtlmAuthenticate))}" },
+        { "NegTokenResp without a token", $"Negotiate {Convert.ToBase64String(GssTokens.NegTokenResp(null))}" },
+    };
+
+    [Theory]
+    [MemberData(nameof(NtlmHeaders))]
+    public async Task Ntlm_bare_or_in_spnego_is_refused_before_the_real_handler_answers_it(string what, string header)
     {
         var server = RealHandlerServer();
         var admin = server.CreateAuthenticatedClient();
         var browser = Browser(server);
-        byte[] negotiateMessage = [.. "NTLMSSP\0"u8, 1, 0, 0, 0, 0x07, 0x82, 0x08, 0xa2, .. new byte[16]];
-        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", $"Negotiate {Convert.ToBase64String(negotiateMessage)}");
+        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", header);
 
         var response = await browser.GetAsync(LoginPath, Ct);
 
-        // No challenge, which would name the server's host, domains and OS to anyone who asks.
-        Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
+        // No challenge, which would name the server's host, domains and OS to anyone who asks; no handshake, whose last
+        // leg would check a password.
+        Assert.True(response.StatusCode == HttpStatusCode.Redirect, what);
         Assert.Equal("/login?error=ntlm", response.Headers.Location?.OriginalString);
         Assert.Empty(response.Headers.WwwAuthenticate);
         Assert.Equal(("auth.login", "anonymous", null, "Windows: NTLM isn't allowed (Auth:Windows:AllowNtlm)"), (await Audit(admin, "outcome=failure"))[0]);
     }
 
+    [Fact]
+    public async Task With_ntlm_allowed_the_real_handler_answers_it()
+    {
+        // What the refusal above prevents: the handler answers NTLM in SPNEGO with its challenge.
+        var server = RealHandlerServer(("Auth:Windows:AllowNtlm", "true"));
+        server.CreateAuthenticatedClient();
+        var browser = Browser(server);
+        browser.DefaultRequestHeaders.TryAddWithoutValidation(
+            "Authorization", $"Negotiate {Convert.ToBase64String(GssTokens.NegTokenInit([GssTokens.NtlmOid], GssTokens.NtlmNegotiate))}");
+
+        var response = await browser.GetAsync(LoginPath, Ct);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        var challenge = Assert.Single(response.Headers.WwwAuthenticate);
+        Assert.Equal("Negotiate", challenge.Scheme);
+        Assert.True(Convert.FromBase64String(challenge.Parameter!).AsSpan().IndexOf("NTLMSSP\0"u8) >= 0);
+    }
+
+    [Fact]
+    public async Task A_malformed_token_is_refused_before_the_real_handler_reads_it()
+    {
+        var server = RealHandlerServer();
+        var admin = server.CreateAuthenticatedClient();
+        var browser = Browser(server);
+        browser.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Negotiate YWJj");
+
+        var response = await browser.GetAsync(LoginPath, Ct);
+
+        Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+        Assert.Empty(response.Headers.WwwAuthenticate);
+        Assert.Equal("Windows: the browser's token is malformed", (await Audit(admin, "outcome=failure"))[0].Item4);
+    }
+
+    /// <summary>Tokens and what they offer.</summary>
+    public static TheoryData<string, byte[], string> Tokens => new()
+    {
+        { "Kerberos", GssTokens.Kerberos([0x30, 0x00]), nameof(NegotiateTokenKind.Kerberos) },
+        { "Kerberos (Windows OID)", GssTokens.Kerberos([0x30, 0x00], GssTokens.MsKerberosOid), nameof(NegotiateTokenKind.Kerberos) },
+        { "SPNEGO, Windows", GssTokens.NegTokenInit([GssTokens.MsKerberosOid, GssTokens.KerberosOid, GssTokens.NtlmOid], GssTokens.Kerberos([0x30, 0x00])), nameof(NegotiateTokenKind.Kerberos) },
+        { "SPNEGO, Kerberos only", GssTokens.NegTokenInit([GssTokens.KerberosOid], GssTokens.Kerberos(new byte[300])), nameof(NegotiateTokenKind.Kerberos) },
+        { "NegTokenResp with an AP-REQ (skew retry)", GssTokens.NegTokenResp(GssTokens.Kerberos([0x30, 0x00])), nameof(NegotiateTokenKind.Kerberos) },
+        { "bare NTLM", GssTokens.NtlmNegotiate, nameof(NegotiateTokenKind.NotKerberos) },
+        { "NTLM in a Kerberos frame", GssTokens.Kerberos([.. GssTokens.NtlmNegotiate]), nameof(NegotiateTokenKind.NotKerberos) },
+        { "SPNEGO, NTLM only", GssTokens.NegTokenInit([GssTokens.NtlmOid], GssTokens.NtlmNegotiate), nameof(NegotiateTokenKind.NotKerberos) },
+        { "SPNEGO, NTLM first", GssTokens.NegTokenInit([GssTokens.NtlmOid, GssTokens.KerberosOid], GssTokens.Kerberos([0x30, 0x00])), nameof(NegotiateTokenKind.NotKerberos) },
+        { "SPNEGO, Kerberos first, NTLM token", GssTokens.NegTokenInit([GssTokens.KerberosOid, GssTokens.NtlmOid], GssTokens.NtlmNegotiate), nameof(NegotiateTokenKind.NotKerberos) },
+        { "SPNEGO, Kerberos first, no token", GssTokens.NegTokenInit([GssTokens.KerberosOid], null), nameof(NegotiateTokenKind.NotKerberos) },
+        { "SPNEGO, Kerberos first, a KRB-ERROR", GssTokens.NegTokenInit([GssTokens.KerberosOid], GssTokens.Der(0x60, [.. GssTokens.Der(0x06, GssTokens.KerberosOid), 0x03, 0x00, .. GssTokens.Der(0x7E, 0x30, 0x00)])), nameof(NegotiateTokenKind.NotKerberos) },
+        { "Kerberos, not an AP-REQ", GssTokens.Der(0x60, [.. GssTokens.Der(0x06, GssTokens.KerberosOid), 0x01, 0x00, .. GssTokens.Der(0x7E, 0x30, 0x00)]), nameof(NegotiateTokenKind.NotKerberos) },
+        { "NegTokenResp with NTLM", GssTokens.NegTokenResp(GssTokens.NtlmAuthenticate), nameof(NegotiateTokenKind.NotKerberos) },
+        { "NegTokenResp without a token", GssTokens.NegTokenResp(null), nameof(NegotiateTokenKind.NotKerberos) },
+        { "another mechanism", GssTokens.Der(0x60, [.. GssTokens.Der(0x06, GssTokens.NtlmOid), 0x01, 0x02]), nameof(NegotiateTokenKind.NotKerberos) },
+        { "not DER", "abc"u8.ToArray(), nameof(NegotiateTokenKind.Malformed) },
+        { "empty", [], nameof(NegotiateTokenKind.Malformed) },
+        { "trailing bytes", [.. GssTokens.Kerberos([0x30, 0x00]), 0x00], nameof(NegotiateTokenKind.Malformed) },
+        { "truncated", GssTokens.Kerberos([0x30, 0x00])[..^1], nameof(NegotiateTokenKind.Malformed) },
+        { "indefinite length", [0x60, 0x80, .. GssTokens.Kerberos([0x30, 0x00])[2..], 0x00, 0x00], nameof(NegotiateTokenKind.Malformed) },
+        { "long form for a short length", [0x60, 0x81, .. GssTokens.Kerberos([0x30, 0x00])[1..]], nameof(NegotiateTokenKind.Malformed) },
+        { "SPNEGO without mechanisms", GssTokens.NegTokenInit([], GssTokens.Kerberos([0x30, 0x00])), nameof(NegotiateTokenKind.Malformed) },
+        { "SPNEGO, fields out of order", GssTokens.Der(0x60, [.. GssTokens.Der(0x06, GssTokens.SpnegoOid), .. GssTokens.Der(0xA0, GssTokens.Der(0x30, [.. GssTokens.Der(0xA2, GssTokens.Der(0x04, GssTokens.Kerberos([0x30, 0x00]))), .. GssTokens.Der(0xA0, GssTokens.Der(0x30, GssTokens.Der(0x06, GssTokens.KerberosOid)))]))]), nameof(NegotiateTokenKind.Malformed) },
+        { "SPNEGO, a NegTokenResp as the first token", GssTokens.Der(0x60, [.. GssTokens.Der(0x06, GssTokens.SpnegoOid), .. GssTokens.NegTokenResp(GssTokens.Kerberos([0x30, 0x00]))]), nameof(NegotiateTokenKind.Malformed) },
+    };
+
     [Theory]
-    [InlineData("Negotiate TlRMTVNTUAABAAAAB4IIog==", true)]
-    [InlineData("NTLM TlRMTVNTUAABAAAAB4IIog==", true)]
-    [InlineData("negotiate  TlRMTVNTUAADAAAA", true)]
-    [InlineData("Negotiate YIIBhwYGKwYBBQUCoIIBezCCAXegDTALBgkqhkiG9xIBAgI=", false)]
-    [InlineData("Negotiate TlRMTVNT", false)]
-    [InlineData("Negotiate YWJj", false)]
-    [InlineData("Basic TlRMTVNTUAABAAAAB4IIog==", false)]
-    [InlineData("", false)]
-    public void Recognizes_bare_ntlm_messages(string header, bool ntlm)
+    [MemberData(nameof(Tokens))]
+    public void Tells_kerberos_from_ntlm_and_malformed_tokens(string what, byte[] token, string kind) =>
+        Assert.True(kind == NegotiateToken.Classify(token).ToString(), $"{what}: {NegotiateToken.Classify(token)}");
+
+    [Theory]
+    [InlineData("Negotiate YIIBhwYGKwYBBQUCoIIBezCCAXegDTALBgkqhkiG9xIBAgI=", nameof(NegotiateTokenKind.Malformed))]
+    [InlineData("negotiate TlRMTVNTUAABAAAAB4IIog==", nameof(NegotiateTokenKind.NotKerberos))]
+    [InlineData("Negotiate  TlRM TVNT UAAB AAAA B4II og== ", nameof(NegotiateTokenKind.NotKerberos))]
+    [InlineData("NTLM", nameof(NegotiateTokenKind.NotKerberos))]
+    [InlineData("Negotiate not-a-token", nameof(NegotiateTokenKind.Malformed))]
+    [InlineData("Negotiate ", nameof(NegotiateTokenKind.Malformed))]
+    [InlineData("Basic TlRMTVNTUAABAAAAB4IIog==", null)]
+    [InlineData("Negotiate", null)]
+    [InlineData("", null)]
+    public void Reads_the_header_as_the_handler_does(string header, string? kind)
     {
         var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
         http.Request.Headers.Authorization = header;
 
-        Assert.Equal(ntlm, WindowsAuthentication.IsRawNtlm(http.Request));
+        Assert.Equal(kind, NegotiateToken.Inspect(http.Request)?.ToString());
+    }
+
+    [Theory]
+    [InlineData("203.0.113.7", "203.0.113.7")]
+    [InlineData("::ffff:203.0.113.7", "203.0.113.7")]
+    [InlineData("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64")]
+    [InlineData("2001:db8:1:2::1", "2001:db8:1:2::/64")]
+    [InlineData("2001:db8:1:3::1", "2001:db8:1:3::/64")]
+    [InlineData(null, "")]
+    public void Sign_in_rate_limits_count_an_ipv6_client_by_its_64(string? address, string partition)
+    {
+        Assert.Equal(partition, ExternalSignIn.ClientPartition(address is null ? null : IPAddress.Parse(address)));
+
+        var http = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        http.Connection.RemoteIpAddress = address is null ? null : IPAddress.Parse(address);
+        Assert.Equal(partition, new ExternalSignIn.BrowserRateLimit(1).GetPartition(http).PartitionKey);
+    }
+
+    [Fact]
+    public async Task Password_sign_in_counts_an_ipv6_client_by_its_64()
+    {
+        // Each attempt from another address of the same /64: still one client.
+        var server = Track(TellTailFactory.With(new Dictionary<string, string> { ["Auth:LoginAttemptsPerMinute"] = "2" }, services =>
+            services.AddSingleton<IStartupFilter>(new RemoteAddresses())));
+        server.CreateAuthenticatedClient();
+
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 1; i <= 3; i++)
+        {
+            var client = server.CreateClient();
+            client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+            client.DefaultRequestHeaders.Add(RemoteAddresses.Header, $"2001:db8:1:2::{i}");
+            statuses.Add((await client.PostAsJsonAsync("/api/auth/login", new { userName = "admin", password = "wrong" }, Ct)).StatusCode);
+        }
+
+        Assert.Equal([HttpStatusCode.Unauthorized, HttpStatusCode.Unauthorized, HttpStatusCode.TooManyRequests], statuses);
+    }
+
+    /// <summary>
+    /// Gives each request the connection features the Negotiate handler keeps its handshake in (Kestrel has them; the
+    /// test server doesn't), so the real handler runs (Windows' own SSPI here), each request a connection of its own.
+    /// </summary>
+    private sealed class ConnectionItems : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use((http, nextMiddleware) =>
+            {
+                if (http.Features.Get<Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature>() is null)
+                {
+                    var connection = new Connection(http);
+                    http.Features.Set<Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature>(connection);
+                    http.Features.Set<Microsoft.AspNetCore.Connections.Features.IConnectionCompleteFeature>(connection);
+                }
+
+                return nextMiddleware(http);
+            });
+            next(app);
+        };
+
+        /// <summary>A connection that ends with its one request.</summary>
+        private sealed class Connection(Microsoft.AspNetCore.Http.HttpContext http)
+            : Microsoft.AspNetCore.Connections.Features.IConnectionItemsFeature, Microsoft.AspNetCore.Connections.Features.IConnectionCompleteFeature
+        {
+            public IDictionary<object, object?> Items { get; set; } = new LenientItems();
+
+            public void OnCompleted(Func<object, Task> callback, object state) => http.Response.OnCompleted(() => callback(state));
+        }
+
+        /// <summary>Like Kestrel's connection items: a key that isn't there reads as null.</summary>
+        private sealed class LenientItems : Dictionary<object, object?>, IDictionary<object, object?>
+        {
+            object? IDictionary<object, object?>.this[object key]
+            {
+                get => TryGetValue(key, out var value) ? value : null;
+                set => this[key] = value;
+            }
+        }
+    }
+
+    /// <summary>Sets each request's client address from a test header (the test server has none).</summary>
+    private sealed class RemoteAddresses : IStartupFilter
+    {
+        public const string Header = "X-Test-Remote-Address";
+
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use((http, nextMiddleware) =>
+            {
+                if (http.Request.Headers.TryGetValue(Header, out var address))
+                {
+                    http.Connection.RemoteIpAddress = IPAddress.Parse(address.ToString());
+                }
+
+                return nextMiddleware(http);
+            });
+            next(app);
+        };
     }
 
     [Theory]
@@ -726,8 +1141,8 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(["CORP.EXAMPLE.COM"], ValidateOn(off, ldapEnabled: true, ("LdapGroups", "true")).AcceptedRealms);
         Assert.Equal(["CORP.EXAMPLE.COM", "CORP"], ValidateOn(joined, ldapEnabled: true, ("LdapGroups", "true")).AcceptedRealms);
 
-        // Without: a server on Windows accepts its domain's accounts and its own.
-        Assert.Equal(["CORP", "SRV01"], ValidateOn(joined, ldapEnabled: false).AcceptedRealms);
+        // Without: a server on Windows accepts its domain's accounts, or when it isn't joined to one, its own.
+        Assert.Equal(["CORP"], ValidateOn(joined, ldapEnabled: false).AcceptedRealms);
         Assert.Equal(["SRV01"], ValidateOn(new MachineIdentity(null, "SRV01"), ldapEnabled: false).AcceptedRealms);
 
         // Set: only those.
@@ -770,7 +1185,8 @@ public sealed class WindowsSignInTests : IAsyncDisposable
             settings[key] = value;
         }
 
-        return Track(TellTailFactory.With(settings));
+        // The handler keeps a handshake on the connection, which the test server doesn't have: each request is one here.
+        return Track(TellTailFactory.With(settings, services => services.AddSingleton<IStartupFilter>(new ConnectionItems())));
     }
 
     private TellTailFactory Server(params (string Key, string Value)[] windows) => Server(windows, ldap: false);
@@ -810,6 +1226,7 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         {
             FakeNegotiateHandler.Use(services);
             services.AddSingleton<IWindowsGroupLookup>(_groupLookup);
+            services.AddSingleton(sp => new WindowsGroupSids(_groupLookup, _clock, sp.GetRequiredService<IOptions<WindowsSignInOptions>>()));
             services.AddSingleton<ILdapDirectory>(_directory);
         }));
     }
@@ -834,6 +1251,20 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         var response = await browser.SendAsync(request, Ct);
         Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
         return (response, browser);
+    }
+
+    /// <summary>A Viewer with these external logins and no password, as an earlier sign-in would have left them.</summary>
+    private static async Task AddUserAsync(TellTailFactory server, string userName, params UserLoginInfo[] logins)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+        var user = new TellTailUser(userName);
+        (await users.CreateAsync(user)).AssertSucceeded();
+        (await users.AddToRoleAsync(user, "Viewer")).AssertSucceeded();
+        foreach (var login in logins)
+        {
+            (await users.AddLoginAsync(user, login)).AssertSucceeded();
+        }
     }
 
     private static async Task CreateUserAsync(HttpClient admin, string userName, string role) =>

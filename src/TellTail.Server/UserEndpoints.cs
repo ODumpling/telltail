@@ -264,8 +264,9 @@ public static class UserEndpoints
             return TypedResults.NotFound();
         }
 
-        // The directory checks this user's password: a TellTail one would never be used (until LDAP sign-in is turned off).
-        if (ldap.Value.Enabled && await IsLdapUserAsync(db, user, cancellationToken))
+        // The directory checks this user's password while LDAP password sign-in is on: a TellTail one would never be used.
+        // With it off (the directory only serves Windows sign-in), a TellTail password is the user's way in besides Windows.
+        if (ldap.Value.Enabled && ldap.Value.PasswordSignIn && await IsLdapUserAsync(db, user, cancellationToken))
         {
             return Conflict($"{user.UserName} signs in with a directory account: change the password in the directory.");
         }

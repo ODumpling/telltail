@@ -121,7 +121,34 @@ internal static class ExternalSignIn
         };
 
         public RateLimitPartition<string> GetPartition(HttpContext httpContext) => RateLimitPartition.GetFixedWindowLimiter(
-            httpContext.Connection.RemoteIpAddress?.ToString() ?? "",
+            ClientPartition(httpContext.Connection.RemoteIpAddress),
             _ => new FixedWindowRateLimiterOptions { PermitLimit = perMinute, Window = TimeSpan.FromMinutes(1) });
+    }
+
+    /// <summary>
+    /// The client a sign-in rate limit counts a request against: its IPv4 address (also when written as IPv6,
+    /// <c>::ffff:a.b.c.d</c>), or its IPv6 address's /64, which one host usually has all of (so it can't take a fresh
+    /// address, and limit, per attempt).
+    /// </summary>
+    public static string ClientPartition(System.Net.IPAddress? address)
+    {
+        if (address is null)
+        {
+            return "";
+        }
+
+        if (address.IsIPv4MappedToIPv6)
+        {
+            return address.MapToIPv4().ToString();
+        }
+
+        if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+        {
+            return address.ToString();
+        }
+
+        var bytes = address.GetAddressBytes();
+        bytes.AsSpan(8).Clear();
+        return $"{new System.Net.IPAddress(bytes)}/64";
     }
 }
