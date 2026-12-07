@@ -11,7 +11,7 @@ A public key:
 - **only ingests.** It never has the read permission: the read endpoints and live tail refuse it (`403`), even with sign-in off. Elsewhere, as for any API key, it counts for nothing. It is fixed at creation: a public key can't become a secret one, or the other way round.
 - **needs one or more allowed origins**, the pages it may be used from (below).
 - **is rate limited**, per key and per client address (below), and its request bodies are capped.
-- **works over HTTP only**: `POST /v1/logs` and `/v1/traces` (OTLP/HTTP), `/ingest/clef`, `/api/events/raw`, `/api/ingest/json` and `/ingest/gelf`. OTLP/gRPC refuses it, and so does `/v1/metrics` ([metrics](/features/metrics) take a secret key). So do the [Kafka](/ingest/kafka) and [object storage](/ingest/object-storage) inputs: they take a secret key.
+- **works over HTTP only**: `POST /v1/logs` and `/v1/traces` (OTLP/HTTP), `/ingest/clef`, `/api/events/raw`, `/api/ingest/json` and `/ingest/gelf`. OTLP/gRPC refuses it, and so do `/v1/metrics`, `/v1development/profiles` and `/ingest/pprof` ([metrics](/features/metrics) and [profiles](/features/profiles) take a secret key). So do the [Kafka](/ingest/kafka) and [object storage](/ingest/object-storage) inputs: they take a secret key.
 
 Everything else works as for other keys: minimum level, applied properties, [redaction](/ingest/redaction), [parsing pipeline](/ingest/pipelines) and [ingest filters](/ingest/filters). Like every key, its token is shown once, when it is created; only a hash is stored.
 

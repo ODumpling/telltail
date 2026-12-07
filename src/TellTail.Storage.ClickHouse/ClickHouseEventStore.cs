@@ -205,8 +205,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
     /// <summary>
     /// Drops every daily partition that ends at or before its cutoff (whole days only, so no newer row goes), so a
-    /// shorter limit takes effect at once, then maps the policy to each table's TTL (<c>events</c> and
-    /// <c>metric_points</c> by timestamp, <c>spans</c> by start; none when kept forever), so ClickHouse also removes expired rows on merges.
+    /// shorter limit takes effect at once, then maps the policy to each table's TTL (<c>events</c>,
+    /// <c>metric_points</c> and <c>profile_samples</c> by timestamp, <c>spans</c> by start; none when kept forever), so ClickHouse also removes expired rows on merges.
     /// </summary>
     /// <remarks>
     /// Each pass ends by making sure TTL merges run on a table the policy gives a TTL (after its own TTL change, so they
@@ -217,9 +217,13 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     public async Task<RetentionResult> ApplyRetentionAsync(RetentionPolicy policy, DateTimeOffset now, CancellationToken cancellationToken = default)
     {
         // Each table on its own: one whose drop or TTL change keeps failing doesn't hold off the other's restart.
-        (int Partitions, long Rows, long Bytes) events = default, spans = default, metrics = default;
+        (int Partitions, long Rows, long Bytes) events = default, spans = default, metrics = default, profiles = default;
         ExceptionDispatchInfo? failure = null;
-        foreach (var (table, column, age) in new[] { ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans), ("metric_points", "timestamp", policy.Metrics) })
+        foreach (var (table, column, age) in new[]
+        {
+            ("events", "timestamp", policy.Events), ("spans", "start", policy.Spans), ("metric_points", "timestamp", policy.Metrics),
+            ("profile_samples", "timestamp", policy.Profiles),
+        })
         {
             try
             {
@@ -234,8 +238,11 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
                         case "spans":
                             spans = dropped;
                             break;
-                        default:
+                        case "metric_points":
                             metrics = dropped;
+                            break;
+                        default:
+                            profiles = dropped;
                             break;
                     }
                 }
@@ -260,12 +267,14 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
 
         failure?.Throw();
         return new RetentionResult(
-            now - policy.Events, events.Partitions + spans.Partitions + metrics.Partitions, events.Rows + spans.Rows + metrics.Rows,
-            events.Bytes + spans.Bytes + metrics.Bytes, now - policy.Spans)
+            now - policy.Events, events.Partitions + spans.Partitions + metrics.Partitions + profiles.Partitions,
+            events.Rows + spans.Rows + metrics.Rows + profiles.Rows, events.Bytes + spans.Bytes + metrics.Bytes + profiles.Bytes, now - policy.Spans)
         {
             SpansDeleted = spans.Rows,
             MetricPointsDeleted = metrics.Rows,
             MetricsCutoff = now - policy.Metrics,
+            ProfileSamplesDeleted = profiles.Rows,
+            ProfilesCutoff = now - policy.Profiles,
         };
     }
 

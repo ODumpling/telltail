@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using ClickHouse.Driver;
 using TellTail.Core.Events;
+using TellTail.Core.Profiles;
 using TellTail.Core.Traces;
 using TellTail.Query;
 using TellTail.Storage.ClickHouse;
@@ -31,6 +32,9 @@ public sealed class ClickHouseStalledReadTests
     [InlineData("traces")]
     [InlineData("services")]
     [InlineData("service map")]
+    [InlineData("profile types")]
+    [InlineData("flame graph")]
+    [InlineData("profile series")]
     public async Task A_read_whose_body_stalls_after_the_headers_ends_on_cancellation_and_closes_its_connection(string read)
     {
         await using var server = new StallingServer(_ => Response.Stall([]));
@@ -43,7 +47,11 @@ public sealed class ClickHouseStalledReadTests
             "trace" => store.GetTraceAsync("0af7651916cd43dd8448eb211c80319c", cancellationToken: cancel),
             "traces" => store.ListTracesAsync(new TraceSearch { Limit = 10 }, cancel),
             "services" => store.GetServicesAsync(new ServicePerformanceQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
-            _ => store.GetServiceMapAsync(new ServiceMapQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
+            "service map" => store.GetServiceMapAsync(new ServiceMapQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
+            "profile types" => store.ListProfileTypesAsync(new ProfileTypeQuery(), cancel),
+            "flame graph" => store.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, FlameGraph.MaxStacks, FlameGraph.MaxStackSize, cancel),
+            "profile series" => store.ReadSeriesAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, TimeSpan.FromMinutes(1), cancel),
+            _ => store.ListTracesAsync(new TraceSearch { Limit = 10 }, cancel),
         });
     }
 

@@ -40,7 +40,7 @@ public sealed partial class DuckDbEventStore
     /// Merges small segments: those whose newest row falls in the same finished UTC hour (while its day is still
     /// running), or the same finished UTC day, become one segment per group, holding at most <paramref name="maxRows"/>
     /// rows; segments with at least half that many are left alone. Rows <paramref name="policy"/> has expired as of
-    /// <paramref name="now"/> are dropped on the way. Events, spans and metric data points alike.
+    /// <paramref name="now"/> are dropped on the way. Events, spans, metric data points and profile samples alike.
     /// </summary>
     public async Task<CompactionResult> CompactAsync(
         RetentionPolicy policy, DateTimeOffset now, long maxRows, CancellationToken cancellationToken = default)
@@ -333,12 +333,15 @@ public sealed partial class DuckDbEventStore
     private sealed record Expiry(string Sql, IReadOnlyList<SqlParameter> Parameters)
     {
         /// <summary>
-        /// Spans and metric data points: older than their age. Events: the first rule whose filter matches decides the age, else the
+        /// Spans, metric data points and profile samples: older than their age. Events: the first rule whose filter matches decides the age, else the
         /// events age. <c>null</c> when nothing of the signal can expire.
         /// </summary>
         public static Expiry? For(Signal signal, RetentionPolicy policy, DateTimeOffset now)
         {
-            var defaultAge = signal == SpanSignal ? policy.Spans : signal == MetricSignal ? policy.Metrics : policy.Events;
+            var defaultAge = signal == SpanSignal ? policy.Spans
+                : signal == MetricSignal ? policy.Metrics
+                : signal == ProfileSignal ? policy.Profiles
+                : policy.Events;
             var rules = signal == EventSignal ? policy.EventRules : [];
             if (rules.Count == 0)
             {
