@@ -1,0 +1,205 @@
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import type { Options } from 'uplot'
+import { describe, expect, it, vi } from 'vitest'
+import { renderApp, signedIn } from '@/test/render-app'
+import type { RequestStats, ServiceLatency, ServiceOperations, ServicePerformance, ServiceSeries } from '@/lib/api'
+
+// uPlot draws on a canvas jsdom doesn't have; record what the charts are given instead.
+const plots = vi.hoisted(() => [] as { options: Options; data: (number | null)[][] }[])
+vi.mock('uplot', () => ({
+  default: class {
+    constructor(options: Options, data: (number | null)[][]) {
+      plots.push({ options, data })
+    }
+    setSize() {}
+    destroy() {}
+  },
+}))
+
+const from = '2026-12-03T12:00:00Z'
+const to = '2026-12-03T13:00:00Z'
+const previousFrom = '2026-12-03T11:00:00Z'
+
+const stats = (requests: number, errors: number, p95Ns: number | null): RequestStats => ({
+  requests,
+  rate: requests / 3600,
+  errors,
+  errorRate: requests ? errors / requests : null,
+  p50Ns: p95Ns === null ? null : p95Ns / 2,
+  p95Ns,
+  p99Ns: p95Ns === null ? null : p95Ns * 2,
+})
+
+const services: ServicePerformance = {
+  from,
+  to,
+  previousFrom,
+  truncated: false,
+  services: [
+    { name: 'checkout', current: stats(7200, 72, 180e6), previous: stats(3600, 0, 120e6) },
+    { name: null, current: stats(10, 0, 1e6), previous: stats(0, 0, null) },
+    { name: 'legacy', current: stats(0, 0, null), previous: stats(5, 1, 7e6) },
+  ],
+}
+
+const operations: ServiceOperations = {
+  from,
+  to,
+  previousFrom,
+  service: 'checkout',
+  truncated: false,
+  total: { name: 'checkout', current: stats(7200, 72, 180e6), previous: stats(3600, 0, 120e6) },
+  operations: [
+    { name: 'GET /orders/{id}', current: stats(7000, 70, 150e6), previous: stats(3500, 0, 100e6) },
+    { name: 'POST /pay', current: stats(200, 2, 900e6), previous: stats(100, 0, 800e6) },
+  ],
+}
+
+const latency: ServiceLatency = {
+  from,
+  to,
+  previousFrom,
+  service: 'checkout',
+  operation: null,
+  buckets: [
+    { minNs: 10_000_000, maxNs: 20_000_000, current: 100, previous: 50 },
+    { minNs: 20_000_000, maxNs: 50_000_000, current: 0, previous: 10 },
+    { minNs: 50_000_000, maxNs: 100_000_000, current: 7, previous: 0 },
+  ],
+}
+
+const series: ServiceSeries = {
+  from,
+  to,
+  stepSeconds: 60,
+  service: 'checkout',
+  operation: null,
+  points: [{ start: '2026-12-03T12:01:00Z', stats: stats(120, 6, 40e6) }],
+}
+
+function stubApi() {
+  const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    const url = new URL(String(input), 'http://localhost')
+    if (url.pathname === '/api/auth/state') return signedIn()
+    if (url.pathname === '/api/version') return Response.json({ name: 'TellTail', version: '1.2.3', commit: null })
+    if (url.pathname === '/api/traces/services') return Response.json(services)
+    if (url.pathname.endsWith('/operations')) return Response.json(operations)
+    if (url.pathname.endsWith('/latency')) return Response.json({ ...latency, operation: url.searchParams.get('operation') })
+    if (url.pathname.endsWith('/series')) return Response.json(series)
+    if (url.pathname === '/api/traces') return Response.json({ traces: [], truncated: false })
+    return new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
+const requested = (fetchMock: ReturnType<typeof stubApi>, suffix: string) =>
+  fetchMock.mock.calls
+    .map(([input]) => new URL(String(input), 'http://localhost'))
+    .filter((u) => u.pathname.endsWith(suffix))
+
+describe('Services page', () => {
+  it('lists services with their change since the previous period, for the range the server picks', async () => {
+    const fetchMock = stubApi()
+
+    renderApp('/services')
+
+    const table = await screen.findByRole('table', { name: 'Services' })
+    const rows = within(table).getAllByRole('row')
+    const cells = (row: HTMLElement) => within(row).getAllByRole('cell').map((c) => c.firstElementChild?.textContent ?? c.textContent)
+    expect(cells(rows[1])).toEqual(['checkout', '7,200', '2.00/s', '72', '1.0%', '90.0 ms', '180 ms', '360 ms'])
+    expect(within(rows[1]).getAllByText(/^(\+100%|new|\+50%)$/).map((t) => t.textContent)).toEqual(['+100%', '+100%', 'new', 'new', '+50%', '+50%', '+50%'])
+    // Spans without a service aren't a page of their own.
+    expect(within(rows[2]).getByText('unknown')).toBeInTheDocument()
+    expect(within(rows[2]).queryByRole('link')).toBeNull()
+    expect(cells(rows[3]).slice(0, 2)).toEqual(['legacy', '0'])
+    expect(within(rows[3]).getAllByText('−100%')).toHaveLength(3)
+    // Worse latency is marked, with the previous value for screen readers.
+    expect(within(rows[1]).getAllByText('+50%')[0].parentElement).toHaveClass('text-destructive')
+    expect(rows[1]).toHaveTextContent('since the previous period (120 ms)')
+
+    const url = requested(fetchMock, '/api/traces/services').at(-1)!
+    expect([url.searchParams.has('from'), url.searchParams.get('sort')]).toEqual([false, 'requests'])
+    expect(screen.getByRole('button', { name: 'Time range: Last hour' })).toBeInTheDocument()
+    expect(screen.getByRole('navigation', { name: 'Main' })).toHaveTextContent('Services')
+  })
+
+  it('sorts on the server, and opens a service in the range read', async () => {
+    const fetchMock = stubApi()
+    const user = userEvent.setup()
+    const { router } = renderApp('/services')
+    const table = await screen.findByRole('table', { name: 'Services' })
+
+    await user.click(within(table).getByRole('button', { name: 'p95' }))
+    await waitFor(() => expect(requested(fetchMock, '/api/traces/services').at(-1)!.searchParams.get('sort')).toBe('p95'))
+    expect(router.state.location.search).toMatchObject({ sort: 'p95' })
+
+    await user.click(within(await screen.findByRole('table', { name: 'Services' })).getByRole('link', { name: 'checkout' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe('/services/checkout'))
+    expect(router.state.location.search).toMatchObject({ from, to })
+  })
+})
+
+describe('Service page', () => {
+  it('shows the numbers, charts, histogram and operations over the range the operations list read', async () => {
+    plots.length = 0
+    const fetchMock = stubApi()
+
+    renderApp('/services/checkout')
+
+    expect(await screen.findByRole('heading', { name: 'checkout' })).toBeInTheDocument()
+    const ops = await screen.findByRole('table', { name: 'Operations' })
+    expect(within(ops).getAllByRole('row')[1]).toHaveTextContent('GET /orders/{id}7,000')
+    // The charts and histogram read the range the server picked for the list.
+    expect(await screen.findByRole('region', { name: 'Latency histogram' })).toBeInTheDocument()
+    for (const suffix of ['/latency', '/series']) {
+      const url = requested(fetchMock, suffix).at(-1)!
+      expect([url.searchParams.get('from'), url.searchParams.get('to')].map((t) => Date.parse(t!))).toEqual([Date.parse(from), Date.parse(to)])
+    }
+    await waitFor(() => expect(plots).toHaveLength(3))
+    // A step without requests is a zero rate and a gap in latency.
+    expect(plots[0].data[1].slice(0, 3)).toEqual([0, 120 / 3600, 0])
+    expect(plots[2].data[1].slice(0, 2)).toEqual([null, 20])
+  })
+
+  it('links a latency bucket to its traces, slowest first', async () => {
+    stubApi()
+    const user = userEvent.setup()
+    const { router } = renderApp('/services/checkout')
+
+    await user.click(await screen.findByRole('link', { name: /^10 ms – 20 ms: 100 requests, 50 in the previous period/ }))
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/traces'))
+    expect(router.state.location.search).toMatchObject({
+      filter: "@Service = 'checkout' and @Duration >= 10 and @Duration < 20",
+      sort: 'duration',
+      from,
+      to,
+    })
+  })
+
+  it('narrows to an operation, and orders the operations slowest first', async () => {
+    const fetchMock = stubApi()
+    const user = userEvent.setup()
+    const { router } = renderApp('/services/checkout')
+    const ops = await screen.findByRole('table', { name: 'Operations' })
+
+    await user.click(within(ops).getByRole('button', { name: 'POST /pay' }))
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ operation: 'POST /pay' }))
+    await waitFor(() => expect(requested(fetchMock, '/latency').at(-1)!.searchParams.get('operation')).toBe('POST /pay'))
+    const bucket = await screen.findByRole('link', { name: /^10 ms – 20 ms/ })
+    expect(new URL(bucket.getAttribute('href')!, 'http://localhost').searchParams.get('filter')).toBe(
+      "@Service = 'checkout' and @Name = 'POST /pay' and @Duration >= 10 and @Duration < 20",
+    )
+    // The tiles show the operation's numbers (its p95, also in its row).
+    expect(screen.getAllByText('900 ms')).toHaveLength(2)
+
+    await user.click(screen.getByRole('button', { name: 'Slowest' }))
+    await waitFor(() => expect(requested(fetchMock, '/operations').at(-1)!.searchParams.get('sort')).toBe('p95'))
+    expect(screen.getByRole('button', { name: 'Slowest' })).toHaveAttribute('aria-pressed', 'true')
+
+    await user.click(screen.getByRole('button', { name: 'Show all operations' }))
+    await waitFor(() => expect(router.state.location.search.operation).toBeUndefined())
+  })
+})
