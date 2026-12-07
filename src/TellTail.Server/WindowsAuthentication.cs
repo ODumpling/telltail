@@ -3,6 +3,7 @@ using System.Net.Security;
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Negotiate;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
@@ -252,6 +253,11 @@ public static class WindowsAuthentication
     private static async Task<IResult> Login(string? redirect, HttpContext http, WindowsSignIn signIn, CancellationToken cancellationToken)
     {
         NoStore(http);
+        if (RequireHttp11(http))
+        {
+            return Results.Empty;
+        }
+
         var result = await http.AuthenticateAsync(Scheme);
         if (result.Principal is not { Identity.IsAuthenticated: true } principal)
         {
@@ -273,6 +279,25 @@ public static class WindowsAuthentication
             WindowsOutcome.Unavailable => "/login?error=failed",
             _ => "/login?error=denied",
         });
+    }
+
+    /// <summary>
+    /// Negotiate authenticates the connection, which HTTP/2 and HTTP/3 share between requests, so the handler only reads it
+    /// over HTTP/1.x. Over those, resets the request with the code that asks the client to retry it over HTTP/1.1
+    /// (<c>HTTP_1_1_REQUIRED</c>, RFC 9113; <c>H3_VERSION_FALLBACK</c>, RFC 9114), which browsers do by themselves. True
+    /// when it did.
+    /// </summary>
+    private static bool RequireHttp11(HttpContext http)
+    {
+        var protocol = http.Request.Protocol;
+        var code = HttpProtocol.IsHttp2(protocol) ? 0xd : HttpProtocol.IsHttp3(protocol) ? 0x110 : 0;
+        if (code == 0 || http.Features.Get<IHttpResetFeature>() is not { } reset)
+        {
+            return false;
+        }
+
+        reset.Reset(code);
+        return true;
     }
 
     /// <summary>

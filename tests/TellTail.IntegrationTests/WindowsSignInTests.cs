@@ -70,6 +70,20 @@ public sealed class WindowsSignInTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Over_http2_the_browser_is_asked_to_retry_over_http11()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, LoginPath) { Version = HttpVersion.Version20 };
+        request.Headers.Authorization = new FakeWindowsAccount(@"CORP\alice", AliceSid).Header();
+
+        // HTTP_1_1_REQUIRED (RFC 9113, 0xd): Negotiate authenticates the connection, which HTTP/2 shares between requests.
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => Browser(server).SendAsync(request, Ct));
+        Assert.Contains("error code 13", error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(await Users(admin), u => u.UserName == "alice");
+    }
+
+    [Fact]
     public async Task Auto_provisions_a_kerberos_user_and_finds_it_again_by_its_sid()
     {
         var server = Server(("AutoProvision", "true"));
