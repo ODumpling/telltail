@@ -188,7 +188,7 @@ internal static class MetadataSamples
             LearnedFrom = new DateTimeOffset(2026, 11, 10, 9, 0, 0, TimeSpan.Zero),
             Shortened = true,
             Samples = 672,
-            Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2), new DateTimeOffset(2026, 11, 28, 6, 0, 0, TimeSpan.Zero)),
+            Slots = new BaselineSlots(expected, spread, "wd" + new string('-', BaselineSlots.Count - 2), new DateTimeOffset(2026, 11, 28, 6, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 11, 5, 18, 0, 0, TimeSpan.Zero)),
         });
 
         // An error group (the sample ingests no exception), with every status column set.

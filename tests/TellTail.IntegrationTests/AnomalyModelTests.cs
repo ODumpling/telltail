@@ -597,6 +597,35 @@ public sealed class AnomalyModelTests
     }
 
     [Theory]
+    [InlineData(10, false)]
+    [InlineData(60, false)]
+    [InlineData(10, true)]
+    [InlineData(60, true)]
+    public void A_step_in_a_weekly_pattern_is_one_level(int windowMinutes, bool fixedNoise)
+    {
+        // Business hours at UTC+10 (random arrivals: 1000 a window on weekdays from 9:00 to 17:00, 200 at night, 100 on
+        // weekends; or that plus N(0, 20), noise that doesn't grow with it), 2× (or 3×) from a Wednesday on. A second step
+        // was looked for in spreads across all hours: the new level's weekend (a quiet one, many of the old level's spreads
+        // from the weekdays) looked like another level, learned on its own, and its weekdays then fired: up to 92% of windows
+        // on day 4, and again on days 11–12. Each hour of the day (on weekdays, or on weekends) is now judged from its own
+        // level, and a step × k is judged as a ratio, the same in busy and quiet hours.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes + (fixedNoise ? 3 : 0));
+        var step = Sunday.AddDays(31).AddHours(13);
+        var factor = fixedNoise ? 3 : 2;
+        double Rate(DateTimeOffset at) => Business(at, 10) * (at >= step ? factor : 1);
+        var (fired, caught, judged) = Rolling(
+            window, step, 14, TimeSpan.FromHours(windowMinutes == 10 ? 12 : 6), counts: !fixedNoise,
+            at => fixedNoise ? Rate(at) + Normal(random, 0, 20) : Poisson(random, Rate(at)),
+            at => fixedNoise ? 100 : 5 * Math.Sqrt(Rate(at)));
+
+        Assert.All(judged, j => Assert.Equal(1, j));
+        var days = Days(fired, caught, from: 0);
+        Assert.True(fired[0] > 0.5, $"fired by day: {days}");
+        Assert.True(fired.Skip(4).All(f => f <= 0.1), $"fired by day: {days}");
+    }
+
+    [Theory]
     [InlineData(10)]
     [InlineData(60)]
     public void A_trend_isnt_learned_as_one_level(int windowMinutes)

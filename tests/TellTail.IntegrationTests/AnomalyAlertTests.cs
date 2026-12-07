@@ -282,6 +282,40 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_resolve_because_the_baseline_learned_a_stopped_count_says_so()
+    {
+        await Seasonal();
+        var id = await Create(Rule());
+        await Learn(id, Day);
+        await Spike("api", 50, Day.AddHours(3).AddMinutes(10));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        Assert.Equal(["firing -"], Deliveries());
+
+        // The count goes quiet, and a refresh after the firing started learned its outage as normal (as one that has gone
+        // on for nine tenths of the lookback is): the next evaluation resolves, but not as a recovery.
+        using (var scope = _server.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var baseline = await db.AlertBaselines.SingleAsync(b => b.RuleId == id, Ct);
+            baseline.Slots = baseline.Slots with
+            {
+                Expected = [.. baseline.Slots.Expected.Select(_ => (double?)0)],
+                Spread = [.. baseline.Slots.Spread.Select(_ => (double?)1)],
+                StoppedAt = Day.AddHours(3).AddMinutes(30),
+            };
+            baseline.ComputedAt = Day.AddHours(4).AddMinutes(30);
+            await db.SaveChangesAsync(Ct);
+        }
+
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        Assert.Equal(["firing -", "resolved -"], Deliveries());
+        var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
+            .First(h => h.GetProperty("kind").GetString() == "resolved");
+        Assert.Contains("The baseline learned the outage as normal", resolved.GetProperty("detail").GetString());
+        Assert.Contains("The baseline learned the outage as normal", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+    }
+
+    [Fact]
     public async Task A_resolve_sent_again_after_a_failed_delivery_still_says_why()
     {
         await Seasonal();

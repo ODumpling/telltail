@@ -268,7 +268,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
             new ValueComparer<BaselineSlots>(
                 (a, b) => JsonSerializer.Serialize(a, (JsonSerializerOptions?)null) == JsonSerializer.Serialize(b, (JsonSerializerOptions?)null),
                 v => v.Sources.GetHashCode(StringComparison.Ordinal),
-                v => new BaselineSlots(v.Expected.ToArray(), v.Spread.ToArray(), v.Sources, v.ShiftedAt)));
+                v => new BaselineSlots(v.Expected.ToArray(), v.Spread.ToArray(), v.Sources, v.ShiftedAt, v.StoppedAt)));
 
         var history = modelBuilder.Entity<AlertHistoryEntry>();
         history.Property(h => h.Kind).HasConversion<string>().HasMaxLength(16);

@@ -750,6 +750,12 @@ public sealed partial class AlertEvaluator(
                 reason = evaluation.Reasons[seriesId] =
                     $"The baseline learned the new level as normal: it changed at {AlertMessage.Time(shifted)} and has held since (going back to the old level now fires).";
             }
+            else if (!met && state.Status == AlertStatus.Firing && anomaly.LearnedStop(seriesId, state.FiringSince) is { } stopped)
+            {
+                // Not a recovery either: the count stopped and has stayed stopped for most of the lookback.
+                reason = evaluation.Reasons[seriesId] =
+                    $"The baseline learned the outage as normal: the count has been at or near 0 since {AlertMessage.Time(stopped)}, most of the lookback (it may have stopped for good).";
+            }
 
             return met;
         }
@@ -1250,7 +1256,7 @@ public sealed partial class AlertEvaluator(
         public ComputedFields? Computed { get; init; }
 
         /// <summary>
-        /// Why series (by id) resolved without a recovery (no baseline to judge them by, or a level shift learned as
+        /// Why series (by id) resolved without a recovery (no baseline to judge them by, a level shift or a stopped count learned as
         /// normal), for their resolve notifications.
         /// </summary>
         public Dictionary<string, string> Reasons { get; } = new(StringComparer.Ordinal);
@@ -1296,6 +1302,17 @@ public sealed partial class AlertEvaluator(
         /// </summary>
         public DateTimeOffset? LearnedShift(string seriesId, DateTimeOffset? firingSince) =>
             firingSince is { } since && _baselines.TryGetValue(seriesId, out var baseline) && baseline.Slots.ShiftedAt is { } at
+                && baseline.ComputedAt > since && (at - since).Duration() <= ShiftFiring
+                ? at
+                : null;
+
+        /// <summary>
+        /// Where the series' count stopped, when its baseline learned that outage as normal (<see cref="BaselineSlots.StoppedAt"/>)
+        /// and it is what a firing since <paramref name="firingSince"/> fired on: learned after the firing started, and the stop
+        /// within <see cref="ShiftFiring"/> of its start. Null otherwise.
+        /// </summary>
+        public DateTimeOffset? LearnedStop(string seriesId, DateTimeOffset? firingSince) =>
+            firingSince is { } since && _baselines.TryGetValue(seriesId, out var baseline) && baseline.Slots.StoppedAt is { } at
                 && baseline.ComputedAt > since && (at - since).Duration() <= ShiftFiring
                 ? at
                 : null;

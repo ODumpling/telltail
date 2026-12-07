@@ -183,29 +183,57 @@ public static class AnomalyModel
     /// 0 for buckets without events where the query counts. <paramref name="counts"/>: the query counts (its spread is
     /// at least √expected). Outages (of a count) and past incidents are left out (<see cref="WithoutOutages"/>,
     /// <see cref="WithoutIncidents"/>), and a series whose level has shifted (<see cref="ShiftedAt"/>) learns only from
-    /// since it did (<see cref="BaselineSlots.ShiftedAt"/>).
+    /// since it did (<see cref="BaselineSlots.ShiftedAt"/>). A count that stopped long enough ago for its outage to be learned
+    /// as normal says where (<see cref="Stopped"/>).
     /// </summary>
     public static BaselineSlots Learn(IEnumerable<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts)
     {
         var list = values.Where(v => double.IsFinite(v.Value)).OrderBy(v => v.Start).ToList();
-        var outage = false;
+        var (outage, stopped) = (false, (DateTimeOffset?)null);
         if (counts)
         {
-            var all = list.Count;
+            var all = list;
             list = WithoutOutages(list, window);
-            outage = list.Count < all;
+            (outage, stopped) = (list.Count < all.Count, Stopped(all, list, window));
         }
 
-        var clean = WithoutIncidents(list, window);
+        var clean = WithoutIncidents(list, window, counts);
         if (ShiftedAt(clean, window, counts) is not { } from)
         {
             // Hours a long outage left too few days of take the other daily profile's, or all values, as after a shift.
-            return LearnAll(CollectionsMarshal.AsSpan(clean), window, counts, fill: outage);
+            return LearnAll(CollectionsMarshal.AsSpan(clean), window, counts, fill: outage) with { StoppedAt = stopped };
         }
 
         // The incidents since the shift only: days of the level before it would move what is usual, and leave out others.
         var since = list.FindIndex(v => v.Start >= from);
-        return LearnAll(CollectionsMarshal.AsSpan(WithoutIncidents(list[since..], window)), window, counts, fill: true) with { ShiftedAt = from };
+        return LearnAll(CollectionsMarshal.AsSpan(WithoutIncidents(list[since..], window, counts)), window, counts, fill: true) with { ShiftedAt = from, StoppedAt = stopped };
+    }
+
+    /// <summary>
+    /// Where a count stopped, when its outage up to the end is learned as normal (<see cref="BaselineSlots.StoppedAt"/>):
+    /// the start of its values at the end at most <see cref="OutageShare"/> of its usual count (as <see cref="WithoutOutages"/>
+    /// finds an hour's, from all its values; at least <see cref="OutageLevel"/>), when they are at least half its values and
+    /// <paramref name="kept"/> (what WithoutOutages left) has some of them: its hours no longer have enough days of traffic
+    /// in the lookback for it to be left out. Null otherwise.
+    /// </summary>
+    private static DateTimeOffset? Stopped(
+        List<(DateTimeOffset Start, double Value)> all, List<(DateTimeOffset Start, double Value)> kept, TimeSpan window)
+    {
+        if (all.Count == 0 || kept.Count == 0 || Usual([.. all.Select(v => v.Value)]) is not (>= OutageLevel and var usual))
+        {
+            return null;
+        }
+
+        var from = all.Count;
+        while (from > 0 && all[from - 1].Value <= OutageShare * usual)
+        {
+            from--;
+        }
+
+        return all.Count - from >= Math.Max(all.Count / 2, MinOutageWindows) && all[^1].Start + window - all[from].Start >= MinOutage
+            && kept[^1].Start >= all[from].Start
+            ? all[from].Start
+            : null;
     }
 
     /// <summary>
@@ -276,7 +304,7 @@ public static class AnomalyModel
                 at--;
             }
 
-            if (Level(values, at, before, window, side) is { } level)
+            if (Level(values, at, before, window, counts, side) is { } level)
             {
                 return values[level].Start;
             }
@@ -290,12 +318,16 @@ public static class AnomalyModel
     /// <paramref name="before"/> it) settled: the start of its last stretch at one level, when it shifted again since
     /// (<see cref="Split"/>), once that is <see cref="MinLevel"/> long; null if what follows <paramref name="from"/> isn't a
     /// level at all: it trends (<see cref="TrendCorrelation"/>), or it is an incident that comes and goes
-    /// (<see cref="Intermittent"/>). Each value is measured in spreads of <paramref name="before"/> from what it expected: a
-    /// series' shape (its hours, its noise) is much the same before and after a shift, so what is left is its level.
+    /// (<see cref="Intermittent"/>). Each value is measured from what <paramref name="before"/> expected, as a ratio (a
+    /// series that is always positive: log value / expected, log (value + 1) / (expected + 1) for a count) and in its
+    /// spreads: a series' shape (its hours, its noise) is much the same before and after a shift, so what is left is its
+    /// level. A second level is one each hour of the day (on weekdays, or on weekends) moved to, most of them the same way,
+    /// so a week's pattern (its weekdays and weekend, in the series' own time zone) after a single step isn't one.
     /// </summary>
-    private static int? Level(List<(DateTimeOffset Start, double Value)> values, int from, BaselineSlots before, TimeSpan window, int side)
+    private static int? Level(List<(DateTimeOffset Start, double Value)> values, int from, BaselineSlots before, TimeSpan window, bool counts, int side)
     {
-        var (index, z, daily) = (new List<int>(values.Count - from), new List<double>(values.Count - from), new List<int>(values.Count - from));
+        var (index, z, ratio, daily) = (new List<int>(values.Count - from), new List<double>(values.Count - from), new List<double>(values.Count - from), new List<int>(values.Count - from));
+        var positive = true;
         for (var i = from; i < values.Count; i++)
         {
             var (start, value) = values[i];
@@ -304,57 +336,132 @@ public static class AnomalyModel
                 index.Add(i);
                 z.Add((value - expected) / spread);
                 daily.Add(Daily(SlotOf(start + window, window)));
+                positive &= counts || (value > 0 && expected > 0);
+                ratio.Add(positive ? Math.Log(counts ? (Math.Max(value, 0) + 1) / (Math.Max(expected, 0) + 1) : value / expected) : 0);
             }
         }
+
+        // Where a series is always positive, its level is also judged by its ratio to what was expected: a step × k moves
+        // every hour by the same log k, however busy (in spreads, a busy hour moves further than a quiet one).
+        var level = positive ? ratio : z;
 
         // Each later level that holds, the latest last: it starts just after the last value judged at the level before.
         var end = values[^1].Start + window;
         var (s, at) = (0, from);
-        while (Split(z, s, i => values[index[i]].Start) is { } c && end - values[index[c - 1] + 1].Start >= MinLevel)
+        while (Split(level, z, daily, s, i => values[index[i]].Start) is { } c && end - values[index[c - 1] + 1].Start >= MinLevel)
         {
             (s, at) = (c, index[c - 1] + 1);
         }
 
-        return z.Count - s >= MinShiftValues && (Math.Abs(Trend(z, s)) >= TrendCorrelation || Intermittent(z, daily, s, side)) ? null : at;
+        return z.Count - s >= MinShiftValues && (Math.Abs(Trend(Residuals(level, daily, s), 0)) >= TrendCorrelation || Intermittent(z, daily, s, side)) ? null : at;
     }
 
-    // The latest change of level in z[from..] (`time`: each one's start): where splitting it in two fits each part's
-    // median best (the least sum of absolute differences from it; the earlier part a day or more, so it has every time of
-    // day, and each at least MinShiftValues long), when the later part's median is more than 2 of the earlier part's
-    // spreads from the earlier one's and at least one spread of the bands z is measured in; else null.
-    private static int? Split(List<double> z, int from, Func<int, DateTimeOffset> time)
+    // The latest change of level in level[from..] (each value's ratio to what was expected, or its z; `daily`: each one's
+    // daily group, `time`: its start), with each hour of the day (on weekdays, or on weekends) at its own level: after a
+    // step, the hours of the day can differ in how far they moved, and the weekend from the weekdays. Where splitting it
+    // in two fits each daily group's two parts by their own medians best (the least sum of absolute differences; the
+    // earlier part a day or more, so it has every time of day, and each at least MinShiftValues long), if the groups with
+    // values in both parts moved together (Moved), both in `level` and in spreads (z, by at least one spread of the bands
+    // it is measured in). Else null: the weekdays and the weekend after one step don't differ within a group, so they are
+    // no second level, nor (judged by ratio) a day that is another day where the series' users are.
+    private static int? Split(List<double> level, List<double> z, List<int> daily, int from, Func<int, DateTimeOffset> time)
     {
-        var n = z.Count - from;
+        var n = level.Count - from;
         if (n < 2 * MinShiftValues)
         {
             return null;
         }
 
-        // The cost of fitting each prefix (z[from..from + k]) and each suffix by its median: running medians in two heaps.
-        var prefix = MedianCosts(z, from, z.Count, 1);
-        var suffix = MedianCosts(z, z.Count - 1, from - 1, -1);
-        var (best, at) = (double.MaxValue, -1);
-        for (var k = MinShiftValues; k <= n - MinShiftValues; k++)
+        // Each group's values in order, and the cost of fitting each of its prefixes and suffixes by its median.
+        var members = Members(level, daily, from);
+        var prefix = new double[DailyGroups][];
+        var suffix = new double[DailyGroups][];
+        var cost = 0.0;
+        for (var g = 0; g < DailyGroups; g++)
         {
-            var cost = prefix[k - 1] + suffix[n - k - 1];
-            if (cost < best && time(from + k) - time(from) >= TimeSpan.FromDays(1))
+            if (members[g] is { } m)
+            {
+                (prefix[g], suffix[g]) = (MedianCosts(m, 0, m.Count, 1), MedianCosts(m, m.Count - 1, -1, -1));
+                cost += suffix[g][^1];
+            }
+        }
+
+        // Moving each value from the later part to the earlier one changes only its group's cost.
+        double Cost(int g, int earlier) =>
+            (earlier > 0 ? prefix[g][earlier - 1] : 0) + (earlier < members[g]!.Count ? suffix[g][members[g]!.Count - earlier - 1] : 0);
+        var counts = new int[DailyGroups];
+        var (best, at) = (double.MaxValue, -1);
+        for (var k = 1; k <= n - MinShiftValues; k++)
+        {
+            var g = daily[from + k - 1];
+            cost += Cost(g, counts[g] + 1) - Cost(g, counts[g]);
+            counts[g]++;
+            if (k >= MinShiftValues && cost < best && time(from + k) - time(from) >= TimeSpan.FromDays(1))
             {
                 (best, at) = (cost, from + k);
             }
         }
 
-        if (at < 0)
-        {
-            return null;
-        }
-
-        var earlier = z[from..at];
-        var middle = Median(earlier);
-        var spread = MadScale * Median([.. earlier.Select(v => Math.Abs(v - middle))]);
-        var step = Math.Abs(Median(z[at..]) - middle);
-        return step > 2 * spread && step >= 1 ? at : null;
+        return at >= 0 && Moved(level, daily, from, at, 0) && (ReferenceEquals(level, z) || Moved(z, daily, from, at, 1)) ? at : null;
     }
 
+    // Each daily group's values of values[from..], in order.
+    private static List<double>?[] Members(List<double> values, List<int> daily, int from)
+    {
+        var members = new List<double>?[DailyGroups];
+        for (var i = from; i < values.Count; i++)
+        {
+            (members[daily[i]] ??= []).Add(values[i]);
+        }
+
+        return members;
+    }
+
+    // Whether values[at..] moved from values[from..at], each daily group from its own level: of the groups with values in
+    // both, the median of their moves (the later part's median less the earlier part's) is more than 2 spreads of the
+    // earlier part (around its groups' medians) and at least `least`, and most of them moved that way by over a spread.
+    private static bool Moved(List<double> values, List<int> daily, int from, int at, double least)
+    {
+        var (earlier, later) = (Members(values, daily, from), new int[DailyGroups]);
+        for (var i = at; i < values.Count; i++)
+        {
+            later[daily[i]]++;
+        }
+
+        var (moves, residuals) = (new List<double>(), new List<double>(at - from));
+        for (var g = 0; g < DailyGroups; g++)
+        {
+            if (earlier[g] is not { } all || all.Count == later[g])
+            {
+                continue;
+            }
+
+            var before = all[..^later[g]];
+            var middle = Median([.. before]);
+            residuals.AddRange(OneValue([.. before.Select(v => Math.Abs(v - middle)).Order()]));
+            if (later[g] > 0)
+            {
+                moves.Add(Median(all[^later[g]..]) - middle);
+            }
+        }
+
+        if (moves.Count == 0 || residuals.Count == 0)
+        {
+            return false;
+        }
+
+        var spread = MadScale * Median(residuals);
+        var step = Median(moves);
+        var agree = moves.Count(d => Math.Sign(d) == Math.Sign(step) && Math.Abs(d) > spread);
+        return Math.Abs(step) > 2 * spread && Math.Abs(step) >= least && agree * 2 > moves.Count;
+    }
+
+    // values[from..] less the median of its daily group's (there), so a level's hours of the day don't trend with time.
+    private static List<double> Residuals(List<double> values, List<int> daily, int from)
+    {
+        var medians = Members(values, daily, from).Select(m => m is null ? 0 : Median([.. m])).ToArray();
+        return [.. Enumerable.Range(from, values.Count - from).Select(i => values[i] - medians[daily[i]])];
+    }
 
     // Σ |z − median| of z[from..to) (by `direction`) for each length 1, 2, …: a running median from two heaps.
     private static double[] MedianCosts(List<double> z, int from, int to, int direction)
@@ -528,7 +635,7 @@ public static class AnomalyModel
     /// see <see cref="ShiftedAt"/>), and nothing is left out when they would be over <see cref="MaxIncidentShare"/> of the days
     /// (a series that varies that much from day to day). So a past multi-day incident doesn't set or widen its hours.
     /// </summary>
-    public static List<(DateTimeOffset Start, double Value)> WithoutIncidents(List<(DateTimeOffset Start, double Value)> values, TimeSpan window)
+    public static List<(DateTimeOffset Start, double Value)> WithoutIncidents(List<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts = false)
     {
         if (values.Count == 0)
         {
@@ -538,10 +645,14 @@ public static class AnomalyModel
         var end = values[^1].Start + window;
         int Day((DateTimeOffset Start, double Value) v) => (int)((end - (v.Start + (window / 2))).Ticks / TimeSpan.TicksPerDay);
 
-        // Then again with each hour's usual level from the days outside the first pass's week-long stretches only: days at
-        // another level (the old side of a shift, a long incident) moved it, and made days at the new one look off too. (Not
-        // without its shorter ones: those may be all of an hour's days of the new level, a weekend's.)
-        if (IncidentDays(values, window, Day, null) is not { } first || IncidentDays(values, window, Day, Stretches(first, 7)) is not { } sides)
+        // Then again with each hour's usual level (and each day's peers) from the days outside the first pass's week-long
+        // stretches only, a shift's up to the end too: days at another level (either side of a shift, a long incident) moved
+        // it, and made days at the other look off, an old weekend among them once a weekend of the new level was one of its
+        // peers. (Not without its shorter ones: those may be all of an hour's days of the new level, a weekend's.)
+        // A series that is always positive is judged by ratios (its logarithm): a step × k moves its busy days and its quiet
+        // ones alike, so the days since it are one stretch up to the end, not busy days off and a quiet weekend that isn't.
+        Func<double, double> scale = counts || values.All(v => v.Value > 0) ? v => Math.Log(Math.Max(v, 0) + (counts ? 1 : 0)) : v => v;
+        if (IncidentDays(values, window, Day, scale, null, out var marked) is null || IncidentDays(values, window, Day, scale, Stretches(marked, 7), out _) is not { } sides)
         {
             return values;
         }
@@ -574,19 +685,22 @@ public static class AnomalyModel
     }
 
     // WithoutIncidents' days (by Day, from the end): each one's side (+1, -1) if it is an incident's, else 0; null with too
-    // few days to tell, or none. Each hour's usual level is taken from the days not in `excluded` (if it has any).
+    // few days to tell, or none. Each hour's usual level, and each day's peers, are taken from the days not in `excluded`
+    // (if it has any). `marked`: the sides before a stretch up to the end is cleared (a shift's, not an incident).
     private static int[]? IncidentDays(
-        List<(DateTimeOffset Start, double Value)> values, TimeSpan window, Func<(DateTimeOffset Start, double Value), int> day, int[]? excluded)
+        List<(DateTimeOffset Start, double Value)> values, TimeSpan window, Func<(DateTimeOffset Start, double Value), int> day, Func<double, double> scale, int[]? excluded,
+        out int[] marked)
     {
+        marked = [];
         var daily = new List<double>[DailyGroups];
         var others = new List<double>[DailyGroups];
         foreach (var v in values)
         {
             var group = Daily(Slot(v.Start + (window / 2)));
-            (daily[group] ??= []).Add(v.Value);
+            (daily[group] ??= []).Add(scale(v.Value));
             if (excluded is null || excluded[day(v)] == 0)
             {
-                (others[group] ??= []).Add(v.Value);
+                (others[group] ??= []).Add(scale(v.Value));
             }
         }
 
@@ -595,7 +709,7 @@ public static class AnomalyModel
         var differences = new List<double>?[days];
         foreach (var v in values)
         {
-            (differences[day(v)] ??= []).Add(v.Value - medians[Daily(Slot(v.Start + (window / 2)))]);
+            (differences[day(v)] ??= []).Add(scale(v.Value) - medians[Daily(Slot(v.Start + (window / 2)))]);
         }
 
         var levels = differences.Select(d => d is { Count: >= 3 } ? Median(d) : (double?)null).ToArray();
@@ -638,7 +752,8 @@ public static class AnomalyModel
             }
 
             var peers = Enumerable.Range(1, days / 7).SelectMany(w => new[] { d - (7 * w), d + (7 * w) })
-                .Where(p => p >= 0 && p < days && levels[p] is not null).Select(p => levels[p]!.Value).ToList();
+                .Where(p => p >= 0 && p < days && levels[p] is not null && (excluded is null || excluded[p] == 0 || excluded[d] != 0))
+                .Select(p => levels[p]!.Value).ToList();
             if (to - from + 1 >= 7 || (peers.Count > 0 && off[d] * (levels[d]!.Value - Median(peers)) > threshold))
             {
                 sides[d] = off[d];
@@ -646,6 +761,7 @@ public static class AnomalyModel
         }
 
         // A stretch up to the end is a level shift's, not an incident.
+        marked = [.. sides];
         var current = sides[0];
         for (var d = 0; d < days && current != 0 && sides[d] == current; d++)
         {
@@ -858,6 +974,16 @@ public static class AnomalyModel
         return values.Count % 2 == 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
     }
 
+    // Deviations from the median of their values (sorted), on the scale of one value's: for an odd number the median's own 0
+    // is left out, and for an even number they are widened, as the two middle values sit closer to it than a value does to
+    // the true level: × √2 for 2, about × (1 + 1.6 / n) else. None for one value.
+    private static List<double> OneValue(List<double> deviations)
+    {
+        var n = deviations.Count;
+        var correction = n == 2 ? Math.Sqrt(2) : n % 2 == 1 ? 1 : 1 + (1.6 / n);
+        return n < 2 ? [] : [.. deviations.Skip(n % 2).Select(d => d * correction)];
+    }
+
     // A slot's daily group: its hour of the day on weekdays (0–23) or on weekends (24–47).
     private static int Daily(int slot) => (slot % 24) + (slot / 24 is 0 or 6 ? 24 : 0);
 
@@ -1055,12 +1181,7 @@ public static class AnomalyModel
             }
 
             Level = counts ? Math.Max(Expected, 1) : Math.Max(Math.Max(Math.Abs(Expected), LevelFloor * Math.Abs(scale)), MinSpread);
-            var n = Values.Count;
-            if (n >= 2)
-            {
-                var correction = n == 2 ? Math.Sqrt(2) : n % 2 == 1 ? 1 : 1 + (1.6 / n);
-                Deviations = [.. deviations.Skip(n % 2).Select(d => d * correction)];
-            }
+            Deviations = OneValue(deviations);
         }
 
         public List<double> Values { get; }
