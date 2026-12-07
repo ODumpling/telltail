@@ -61,6 +61,8 @@ public sealed class PipelineEnrichment(LookupTableService service, LookupTableCa
         Dictionary<string, string[]> warnings,
         CancellationToken cancellationToken)
     {
+        // One temporary view per table, so lookups on it by the same key column (and case) build one index for this call.
+        var views = new Dictionary<string, LookupTableData?>(StringComparer.Ordinal);
         for (var i = 0; i < processors.Count; i++)
         {
             var key = $"processors[{i}]";
@@ -79,7 +81,12 @@ public sealed class PipelineEnrichment(LookupTableService service, LookupTableCa
                     break;
                 case LookupProcessor p when tables.TryGetValue(p.Table.Trim(), out var table):
                     Redacted(p.Field, [.. LookupOutputs(p, table.Columns)], "the columns looked up with it are");
-                    if (await cache.GetOrReadAsync(table.Name, cancellationToken) is { } data && data.ColumnIndex(p.KeyColumn.Trim()) is var column and >= 0
+                    if (!views.TryGetValue(table.Name, out var view))
+                    {
+                        views[table.Name] = view = await cache.GetOrReadAsync(table.Name, cancellationToken);
+                    }
+
+                    if (view is { } data && data.ColumnIndex(p.KeyColumn.Trim()) is var column and >= 0
                         && data.Duplicates(column, p.IgnoreCase) is var repeats and > 0)
                     {
                         Add(

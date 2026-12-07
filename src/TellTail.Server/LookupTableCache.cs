@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using TellTail.Core.Pipelines;
 using TellTail.Data.LookupTables;
 using TellTail.Ingest.Pipelines;
 
@@ -19,8 +20,17 @@ namespace TellTail.Server;
 /// tables are due, <see cref="WhenReadyAsync"/> starts a refresh in the background and the batch uses the tables held. A
 /// lookup by a key column not indexed here yet (a pipeline saved on another node, before this node's refresh) does nothing
 /// and starts a refresh, which builds the index (<see cref="NotIndexed"/>). Changes made here (a table uploaded or deleted,
-/// a pipeline saved) refresh at once, on that request (<see cref="Invalidate"/>, then <see cref="RefreshAsync"/>). A failed
-/// refresh keeps the tables held (logged), and never fails ingest.
+/// a pipeline saved) refresh at once, on that request (<see cref="Invalidate"/>, then <see cref="RefreshAsync"/>); a
+/// pipeline's save also holds and indexes what its lookups use before it commits (<see cref="PrepareAsync"/>). A failed
+/// refresh keeps the tables held (logged), and never fails ingest; while the store fails, nothing refreshes more often
+/// than every <see cref="RefreshInterval"/>.
+/// </para>
+/// <para>
+/// The pipelines are cached on their own timer (<see cref="ParsingPipelines"/>), so a pipeline loaded before a change can
+/// run for up to <see cref="RefreshInterval"/> after this node's tables saw it. An index (and a table) no saved pipeline
+/// uses any more is therefore kept for <see cref="KeepUnusedFor"/> after the refresh that first found it unused, and only
+/// then dropped: a pipeline loaded before a key column or table change loses no lookups. (One loaded after it, before
+/// this node's tables refresh, is the <see cref="NotIndexed"/> case.)
 /// </para>
 /// <para>
 /// A pipeline's test and a save's warnings get a temporary view of a table (<see cref="GetOrReadAsync"/>), so an index they
@@ -36,6 +46,13 @@ public sealed partial class LookupTableCache(
     /// <summary>The longest ingest waits for the tables' first load after startup, from the first batch that waits.</summary>
     public static readonly TimeSpan FirstLoadWait = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// How long an index or table no saved pipeline uses any more is kept, from the refresh that first found it unused:
+    /// twice <see cref="RefreshInterval"/>, so a pipeline loaded before the change (cached on its own timer) never runs
+    /// without it.
+    /// </summary>
+    public static readonly TimeSpan KeepUnusedFor = 2 * RefreshInterval;
+
     /// <summary>How long a table no pipeline uses, read for a test or a save's warnings, is kept for the next ones.</summary>
     public static readonly TimeSpan RecentFor = TimeSpan.FromMinutes(1);
 
@@ -50,7 +67,10 @@ public sealed partial class LookupTableCache(
     private readonly SemaphoreSlim _reload = new(1, 1);
     private readonly TaskCompletionSource _firstLoad = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentDictionary<string, byte> _warned = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<(string Table, string KeyColumn, bool IgnoreCase), byte> _unindexed = new();
+    private readonly ConcurrentDictionary<Reference, byte> _unindexed = new();
+    private readonly ConcurrentDictionary<(string Table, string? KeyColumn, bool IgnoreCase), DateTimeOffset> _misses = new();
+    private readonly ConcurrentDictionary<Reference, DateTimeOffset> _released = new();
+    private HashSet<Reference> _used = [];
     private readonly Lock _recentLock = new();
     private readonly List<Recent> _recent = [];
     private Snapshot _snapshot = new([], null, [], DateTimeOffset.MinValue, DateTimeOffset.MinValue);
@@ -59,6 +79,9 @@ public sealed partial class LookupTableCache(
     private int _generation;
     private int _failing;
     private int _background;
+
+    /// <summary>A lookup's table, key column and case setting.</summary>
+    private readonly record struct Reference(string Table, string KeyColumn, bool IgnoreCase);
 
     /// <summary>A table's version and parsed data.</summary>
     private sealed record Loaded(Guid Version, LookupTableData Data);
@@ -101,7 +124,7 @@ public sealed partial class LookupTableCache(
         }
         else if (tables.Stored.Contains(name))
         {
-            RefreshSoon(tables);
+            Missed((name, null, false));
         }
         else if (!_warned.ContainsKey(name) && _warned.Count < MaxWarned && _warned.TryAdd(name, 0))
         {
@@ -112,18 +135,33 @@ public sealed partial class LookupTableCache(
     }
 
     /// <summary>
-    /// A lookup in a held table by a key column it has no index for: the pipeline was saved on another node and this node
-    /// hasn't refreshed since. Logged once per table and column, and a refresh (which builds the index) is started; the
-    /// index is never built on the ingest path.
+    /// A lookup in a held table by a key column it has no index for: a pipeline saved on another node started using it and
+    /// this node hasn't refreshed since, or (rarely) a pipeline loaded here before a change still uses one dropped
+    /// <see cref="KeepUnusedFor"/> after no saved pipeline did. Logged once per table and column (again after a refresh
+    /// indexes it, or once no pipeline uses it), and a refresh (which builds the index) is started; the index is never
+    /// built on the ingest path.
     /// </summary>
     public void NotIndexed(string name, string keyColumn, bool ignoreCase)
     {
-        if (!_unindexed.ContainsKey((name, keyColumn, ignoreCase)) && _unindexed.Count < MaxWarned && _unindexed.TryAdd((name, keyColumn, ignoreCase), 0))
+        var reference = new Reference(name, keyColumn, ignoreCase);
+        if (!_unindexed.ContainsKey(reference) && _unindexed.Count < MaxWarned && _unindexed.TryAdd(reference, 0))
         {
-            LogNotIndexed(name, keyColumn, ignoreCase);
+            LogNotIndexed(name, keyColumn, ignoreCase, KeepUnusedFor.TotalSeconds);
         }
 
-        RefreshSoon(Current);
+        Missed((name, keyColumn, ignoreCase));
+    }
+
+    /// <summary>How many tables no pipeline uses are kept for tests and save warnings (for tests).</summary>
+    internal int RecentCount
+    {
+        get
+        {
+            lock (_recentLock)
+            {
+                return _recent.Count;
+            }
+        }
     }
 
     /// <summary>The table as held now (only tables pipelines use are held), without logging a missing one.</summary>
@@ -164,6 +202,30 @@ public sealed partial class LookupTableCache(
 
         Remember(new Recent(name, parsed.Version, parsed.Data, time.GetUtcNow()));
         return parsed.Data.Temporary();
+    }
+
+    /// <summary>
+    /// For a pipeline's save, before it commits: holds the tables its <paramref name="lookups"/> use and builds their
+    /// indexes now, so the saved pipeline never runs here without them. They are kept as if no longer used (for
+    /// <see cref="KeepUnusedFor"/>) until a refresh reads the saved pipeline, so a save that fails keeps them only that
+    /// long; what the pipeline used before is kept as well, for the batches still running it. A store that fails leaves it
+    /// to the refresh after the save.
+    /// </summary>
+    public async Task PrepareAsync(IEnumerable<LookupProcessor> lookups, CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        var any = false;
+        foreach (var lookup in lookups)
+        {
+            _released[new Reference(lookup.Table.Trim(), lookup.KeyColumn.Trim(), lookup.IgnoreCase)] = now;
+            any = true;
+        }
+
+        if (any)
+        {
+            Invalidate();
+            await RefreshAsync(CancellationToken.None).WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
     }
 
     /// <summary>Forgets when the tables were compared, so the next refresh reads the store (a table or pipeline changed here).</summary>
@@ -220,7 +282,7 @@ public sealed partial class LookupTableCache(
     /// <summary>
     /// Brings the tables up to date with the store when they were compared over <see cref="RefreshInterval"/> ago (or
     /// invalidated): reads and parses the changed tables, builds the indexes the pipelines' lookups use and drops those
-    /// none uses any more. Never awaited on the ingest path but for the first load.
+    /// none has used for <see cref="KeepUnusedFor"/>. Never awaited on the ingest path but for the first load.
     /// </summary>
     public async Task RefreshAsync(CancellationToken cancellationToken)
     {
@@ -243,11 +305,12 @@ public sealed partial class LookupTableCache(
             var tables = new Dictionary<string, Loaded>(StringComparer.Ordinal);
             var unreadable = new Dictionary<string, Guid>(StringComparer.Ordinal);
             Dictionary<string, Guid> versions;
+            HashSet<Reference> references;
             await using (var scope = scopes.CreateAsyncScope())
             {
                 var service = scope.ServiceProvider.GetRequiredService<LookupTableService>();
                 versions = await service.VersionsAsync(cancellationToken);
-                var references = await service.ReferencesAsync(cancellationToken);
+                references = Keep([.. (await service.ReferencesAsync(cancellationToken)).Select(r => new Reference(r.Table, r.KeyColumn, r.IgnoreCase))], at);
                 foreach (var name in references.Select(r => r.Table).Distinct(StringComparer.Ordinal))
                 {
                     if (!versions.TryGetValue(name, out var version))
@@ -276,7 +339,8 @@ public sealed partial class LookupTableCache(
                     }
                 }
 
-                // Each table keeps only the indexes lookups use, built here, not by the first event that needs one.
+                // Each table keeps only the indexes lookups use (or used within KeepUnusedFor), built here, not by the first
+                // event that needs one.
                 foreach (var (name, loaded) in tables.ToList())
                 {
                     var used = references.Where(r => r.Table == name)
@@ -296,6 +360,24 @@ public sealed partial class LookupTableCache(
             foreach (var name in versions.Keys)
             {
                 _warned.TryRemove(name, out _);
+            }
+
+            // A lookup not indexed is logged again once it has been indexed, or once no pipeline uses it (a later one is new).
+            foreach (var (reference, _) in _unindexed)
+            {
+                if (Serves(tables, reference.Table, reference.KeyColumn, reference.IgnoreCase) || !references.Contains(reference))
+                {
+                    _unindexed.TryRemove(reference, out _);
+                }
+            }
+
+            // A miss this refresh served, or one first seen an interval ago, may start another.
+            foreach (var (miss, first) in _misses)
+            {
+                if (Serves(tables, miss.Table, miss.KeyColumn, miss.IgnoreCase) || at - first >= RefreshInterval)
+                {
+                    _misses.TryRemove(new KeyValuePair<(string, string?, bool), DateTimeOffset>(miss, first));
+                }
             }
 
             // A held table no longer needs its recent copy; an old one goes.
@@ -332,10 +414,61 @@ public sealed partial class LookupTableCache(
 
     private void MarkStale() => Update(s => s with { CheckedAt = DateTimeOffset.MinValue });
 
-    /// <summary>Starts a refresh unless one ran within <see cref="MissRefreshInterval"/>.</summary>
-    private void RefreshSoon(Snapshot tables)
+    /// <summary>
+    /// The references to hold indexes for, at the refresh at <paramref name="at"/>: those the saved pipelines use, and
+    /// those no longer used (or expected by <see cref="PrepareAsync"/>) within <see cref="KeepUnusedFor"/>. Called under
+    /// the refresh lock.
+    /// </summary>
+    private HashSet<Reference> Keep(HashSet<Reference> used, DateTimeOffset at)
     {
-        if (time.GetUtcNow() - tables.ReadAt >= MissRefreshInterval)
+        foreach (var reference in _used)
+        {
+            if (!used.Contains(reference))
+            {
+                _released.TryAdd(reference, at);
+            }
+        }
+
+        foreach (var reference in used)
+        {
+            _released.TryRemove(reference, out _);
+        }
+
+        foreach (var (reference, since) in _released)
+        {
+            if (at - since >= KeepUnusedFor)
+            {
+                _released.TryRemove(new KeyValuePair<Reference, DateTimeOffset>(reference, since));
+            }
+        }
+
+        _used = used;
+        return [.. used, .. _released.Keys];
+    }
+
+    /// <summary>Whether <paramref name="tables"/> serve a lookup in the table (by the key column, when one is given).</summary>
+    private static bool Serves(Dictionary<string, Loaded> tables, string name, string? keyColumn, bool ignoreCase) =>
+        tables.TryGetValue(name, out var loaded)
+        && (keyColumn is null || loaded.Data.IsIndexed(loaded.Data.ColumnIndex(keyColumn), ignoreCase));
+
+    /// <summary>
+    /// A lookup the tables held can't serve (a table stored but not held, or a key column not indexed): starts a refresh,
+    /// unless one is running, or one started since this miss was first seen (it read the pipelines after the one that
+    /// missed was loaded, so another would find no more before the interval), or one ran within
+    /// <see cref="MissRefreshInterval"/> (<see cref="RefreshInterval"/> while the store fails).
+    /// </summary>
+    private void Missed((string Table, string? KeyColumn, bool IgnoreCase) miss)
+    {
+        if (Volatile.Read(ref _background) != 0)
+        {
+            return;
+        }
+
+        var now = time.GetUtcNow();
+        var first = _misses.TryGetValue(miss, out var seen) ? seen : _misses.Count < MaxWarned ? _misses.GetOrAdd(miss, now) : now;
+        var read = Current.ReadAt;
+        var wait = Volatile.Read(ref _failing) != 0 ? RefreshInterval : MissRefreshInterval;
+        if (read < first && now - read >= wait)
         {
             MarkStale();
             StartRefresh();
@@ -386,16 +519,20 @@ public sealed partial class LookupTableCache(
         var now = time.GetUtcNow();
         lock (_recentLock)
         {
-            return _recent.Find(r => r.Name == name && r.Version == version && now - r.ReadAt < RecentFor)?.Data;
+            _recent.RemoveAll(r => now - r.ReadAt >= RecentFor);
+            return _recent.Find(r => r.Name == name && r.Version == version)?.Data;
         }
     }
 
-    /// <summary>Keeps a table read for a request, dropping another of its name and the oldest beyond <see cref="MaxRecent"/>.</summary>
+    /// <summary>
+    /// Keeps a table read for a request, dropping another of its name, those kept for <see cref="RecentFor"/> already and
+    /// the oldest beyond <see cref="MaxRecent"/>.
+    /// </summary>
     private void Remember(Recent recent)
     {
         lock (_recentLock)
         {
-            _recent.RemoveAll(r => r.Name == recent.Name);
+            _recent.RemoveAll(r => r.Name == recent.Name || recent.ReadAt - r.ReadAt >= RecentFor);
             _recent.Add(recent);
             if (_recent.Count > MaxRecent)
             {
@@ -431,6 +568,8 @@ public sealed partial class LookupTableCache(
     [LoggerMessage(LogLevel.Warning, "The lookup tables weren't read within {Seconds} s of the first events after startup; lookup processors do nothing until they are")]
     private partial void LogFirstLoadSlow(double seconds);
 
-    [LoggerMessage(LogLevel.Information, "A lookup in table {Name} by {KeyColumn} (ignore case: {IgnoreCase}) ran before this node indexed that column (a pipeline saved on another node); such lookups do nothing until a refresh, started now, builds the index")]
-    private partial void LogNotIndexed(string name, string keyColumn, bool ignoreCase);
+    [LoggerMessage(
+        LogLevel.Information,
+        "A lookup in table {Name} by {KeyColumn} (ignore case: {IgnoreCase}) found no index for that column on this node and did nothing: either a pipeline saved on another node started using it and this node's tables haven't been refreshed since (a refresh, started now, builds the index), or a pipeline loaded here before a change still uses it though no saved pipeline has for over {Seconds} s (until that pipeline is reloaded)")]
+    private partial void LogNotIndexed(string name, string keyColumn, bool ignoreCase, double seconds);
 }

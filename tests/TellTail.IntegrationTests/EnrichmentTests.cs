@@ -677,7 +677,8 @@ public sealed class EnrichmentTests : IDisposable
     [Fact]
     public async Task Tests_and_save_warnings_never_add_indexes_to_held_tables_and_unused_ones_are_dropped()
     {
-        await using var factory = new TellTailFactory();
+        var clock = new OffsetTime();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services => services.AddSingleton<TimeProvider>(clock));
         var admin = factory.CreateAuthenticatedClient();
         var cache = factory.Services.GetRequiredService<LookupTableCache>();
         var csv = new StringBuilder("service,team,owner\n");
@@ -725,13 +726,212 @@ public sealed class EnrichmentTests : IDisposable
         Assert.Equal(bytes, held.MemoryBytes);
         Assert.Equal(new[] { (0, false) }, held.Indexed);
 
-        // A pipeline that looks up by another column: its index is built; changed back, it is dropped.
+        // A pipeline that looks up by another column: its index is built, and the old one is kept for the batches still
+        // running the old pipeline; changed back, each is dropped once unused for KeepUnusedFor.
         Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
             "/api/pipelines", new { processors = new[] { new { type = "lookup", field = "t", table = "teams", keyColumn = "team", ignoreCase = true } } }, Ct)).StatusCode);
-        Assert.Equal(new[] { (1, true) }, cache.Get("teams")!.Indexed);
+        Assert.Equal(new[] { (0, false), (1, true) }, cache.Get("teams")!.Indexed.Order());
         Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync("/api/pipelines", new { processors = byService }, Ct)).StatusCode);
+        Assert.Equal(new[] { (0, false), (1, true) }, cache.Get("teams")!.Indexed.Order());
+        clock.Offset = LookupTableCache.KeepUnusedFor;
+        cache.Invalidate();
+        await cache.RefreshAsync(Ct);
         Assert.Equal(new[] { (0, false) }, cache.Get("teams")!.Indexed);
         Assert.Equal(bytes, cache.Get("teams")!.MemoryBytes);
+    }
+
+    // The probe: another node changes the pipeline's key column. This node's tables refresh first (on their own timer):
+    // the old index stays, so the old pipeline, still cached here, loses no lookups; once the pipelines reload, the new
+    // column is indexed already. A table no pipeline uses any more is kept as long.
+    [Fact]
+    public async Task A_key_column_or_table_change_loses_no_lookups_while_the_old_pipeline_still_runs()
+    {
+        var clock = new OffsetTime();
+        var logs = new ListLoggerProvider();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services =>
+        {
+            services.AddSingleton<TimeProvider>(clock);
+            services.AddSingleton<ILoggerProvider>(logs);
+        });
+        var admin = factory.CreateAuthenticatedClient();
+        var cache = factory.Services.GetRequiredService<LookupTableCache>();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/teams", Csv("service,team\nbilling,one\nsearch,two\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/owners", Csv("team,owner\none,ann\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "lookup", field = "svc", table = "teams", keyColumn = "service" } } }, Ct)).StatusCode);
+        var run = await IngestAsync(factory, """{"svc":"billing"}""");
+        Assert.Equal("one", Assert.Single(await EventsOfRun(factory, run)).Attributes["team"].GetString());
+
+        async Task SaveElsewhereAsync(LookupProcessor processor)
+        {
+            await using var scope = factory.Services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            (await db.PipelineSettings.SingleAsync(Ct)).Processors = [processor];
+            await db.SaveChangesAsync(Ct);
+        }
+
+        // Another node looks it up by team now; this node's tables refresh before its pipelines do.
+        await SaveElsewhereAsync(new LookupProcessor { Field = "t", Table = "teams", KeyColumn = "team", Prefix = "by_" });
+        clock.Offset = TimeSpan.FromSeconds(1);
+        cache.Invalidate();
+        await cache.RefreshAsync(Ct);
+        Assert.Equal(new[] { (0, false), (1, false) }, cache.Get("teams")!.Indexed.Order());
+        var events = Enumerable.Range(0, 10).Select(_ => """{"svc":"billing"}""").ToArray();
+        run = await IngestAsync(factory, events);
+        Assert.All(await EventsOfRun(factory, run), e => Assert.Equal("one", e.Attributes["team"].GetString()));
+
+        // The pipelines reload: the new column was indexed already.
+        clock.Offset = TimeSpan.FromSeconds(1) + ParsingPipelines.RefreshInterval;
+        run = await IngestAsync(factory, """{"t":"two"}""");
+        Assert.Equal("search", Assert.Single(await EventsOfRun(factory, run)).Attributes["by_service"].GetString());
+
+        // Then it uses another table: the one it used before is kept as long, and both dropped after.
+        await SaveElsewhereAsync(new LookupProcessor { Field = "t", Table = "owners", KeyColumn = "team" });
+        cache.Invalidate();
+        await cache.RefreshAsync(Ct);
+        run = await IngestAsync(factory, """{"t":"two"}""");
+        Assert.Equal("search", Assert.Single(await EventsOfRun(factory, run)).Attributes["by_service"].GetString());
+        Assert.NotNull(cache.Get("owners"));
+
+        clock.Offset += LookupTableCache.KeepUnusedFor;
+        cache.Invalidate();
+        await cache.RefreshAsync(Ct);
+        Assert.Null(cache.Get("teams"));
+        run = await IngestAsync(factory, """{"t":"one"}""");
+        Assert.Equal("ann", Assert.Single(await EventsOfRun(factory, run)).Attributes["owner"].GetString());
+        Assert.DoesNotContain(logs.Messages, m => m.Text.Contains("found no index", StringComparison.Ordinal));
+    }
+
+    // A pipeline's save holds and indexes what it will use before it commits, so it never runs here without it; one that
+    // isn't saved after all keeps it only for KeepUnusedFor.
+    [Fact]
+    public async Task A_save_indexes_what_its_lookups_use_before_it_commits()
+    {
+        var clock = new OffsetTime();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services => services.AddSingleton<TimeProvider>(clock));
+        var admin = factory.CreateAuthenticatedClient();
+        var cache = factory.Services.GetRequiredService<LookupTableCache>();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/teams", Csv("service,team\nbilling,one\n"), Ct)).StatusCode);
+
+        await cache.PrepareAsync([new LookupProcessor { Field = "t", Table = "teams", KeyColumn = "team", IgnoreCase = true }], Ct);
+        Assert.Equal(new[] { (1, true) }, cache.Get("teams")!.Indexed);
+
+        clock.Offset = LookupTableCache.KeepUnusedFor;
+        cache.Invalidate();
+        await cache.RefreshAsync(Ct);
+        Assert.Null(cache.Get("teams"));
+    }
+
+    // While the store is down, lookups that miss (a table or index not held) never refresh more often than the interval.
+    [Fact]
+    public async Task Misses_dont_refresh_more_often_than_the_interval_while_the_store_fails_or_once_a_refresh_couldnt_help()
+    {
+        var clock = new OffsetTime();
+        var reads = new LookupTableReads();
+        var logs = new ListLoggerProvider();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services =>
+        {
+            services.AddSingleton<TimeProvider>(clock);
+            services.AddSingleton<ILoggerProvider>(logs);
+            services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(reads));
+        });
+        var admin = factory.CreateAuthenticatedClient();
+        var cache = factory.Services.GetRequiredService<LookupTableCache>();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/teams", Csv("service,team,owner\nbilling,one,ann\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/later", Csv("a,b\n1,2\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new[] { new { type = "lookup", field = "svc", table = "teams", keyColumn = "service" } } }, Ct)).StatusCode);
+
+        // A lookup by a column no saved pipeline uses (a pipeline loaded before a change): one refresh, then none, though
+        // it goes on missing; logged once, and again once a refresh finds no pipeline uses it.
+        reads.Commands.Clear();
+        async Task<int> RefreshesAfterAsync(Action miss, int expected)
+        {
+            for (var second = 2; second <= 8; second++)
+            {
+                clock.Offset += TimeSpan.FromSeconds(1);
+                miss();
+                await Task.Delay(100, Ct);
+                for (var wait = 0; wait < 50 && reads.Commands.Count < expected; wait++)
+                {
+                    await Task.Delay(20, Ct);
+                }
+            }
+
+            await Task.Delay(200, Ct);
+            return reads.Commands.Count;
+        }
+
+        Assert.Equal(1, await RefreshesAfterAsync(() => cache.NotIndexed("teams", "owner", ignoreCase: false), 1));
+        Assert.Equal(2, logs.Messages.Count(m => m.Text.Contains("found no index for that column", StringComparison.Ordinal)));
+
+        // The store fails: a refresh fails, then misses don't refresh again within the interval.
+        clock.Offset += LookupTableCache.RefreshInterval;
+        reads.Fail = true;
+        cache.Invalidate();
+        await cache.RefreshAsync(Ct);
+        reads.Commands.Clear();
+        Assert.Equal(0, await RefreshesAfterAsync(
+            () =>
+            {
+                Assert.Null(cache.Find("later"));
+                cache.NotIndexed("teams", "team", ignoreCase: true);
+            },
+            0));
+
+        // An interval after the failure, a miss tries again.
+        clock.Offset += LookupTableCache.RefreshInterval;
+        Assert.Null(cache.Find("later"));
+        for (var wait = 0; wait < 100 && reads.Commands.IsEmpty; wait++)
+        {
+            await Task.Delay(20, Ct);
+        }
+
+        Assert.Single(reads.Commands);
+        reads.Fail = false;
+    }
+
+    // Save warnings read a table once for all the lookups on it; a table kept for tests goes once a minute old, also when
+    // no refresh runs.
+    [Fact]
+    public async Task Save_warnings_read_a_table_once_and_kept_tables_go_after_a_minute()
+    {
+        var clock = new OffsetTime();
+        var reads = new LookupTableReads();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services =>
+        {
+            services.AddSingleton<TimeProvider>(clock);
+            services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(reads));
+        });
+        var admin = factory.CreateAuthenticatedClient();
+        var cache = factory.Services.GetRequiredService<LookupTableCache>();
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/teams", Csv("service,team\nbilling,one\nbilling,two\n"), Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync("/api/lookup-tables/other", Csv("a,b\n1,2\n"), Ct)).StatusCode);
+        reads.Commands.Clear();
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var enrichment = scope.ServiceProvider.GetRequiredService<PipelineEnrichment>();
+            var tables = await enrichment.TablesAsync(Ct);
+            reads.Commands.Clear();
+            var warnings = new Dictionary<string, string[]>();
+            await enrichment.WarnAsync(
+                [
+                    new LookupProcessor { Field = "a", Table = "teams", KeyColumn = "service" },
+                    new LookupProcessor { Field = "b", Table = "teams", KeyColumn = "service", Prefix = "b_" },
+                    new LookupProcessor { Field = "c", Table = "teams", KeyColumn = "service", Prefix = "c_" },
+                ],
+                await factory.Services.GetRequiredService<IngestRedaction>().GetAsync(null, Ct),
+                tables,
+                warnings,
+                Ct);
+            Assert.Equal(3, warnings.Count);
+            Assert.Equal(2, reads.Commands.Count);
+        }
+
+        Assert.Equal(1, cache.RecentCount);
+        clock.Offset = LookupTableCache.RecentFor;
+        Assert.NotNull(await cache.GetOrReadAsync("other", Ct));
+        Assert.Equal(1, cache.RecentCount);
     }
 
     // A pipeline saved on another node can look a held table up by a column this node hasn't indexed: ingest never builds
@@ -741,10 +941,12 @@ public sealed class EnrichmentTests : IDisposable
     {
         var clock = new OffsetTime();
         var logs = new ListLoggerProvider();
+        var reads = new LookupTableReads();
         await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services =>
         {
             services.AddSingleton<TimeProvider>(clock);
             services.AddSingleton<ILoggerProvider>(logs);
+            services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(reads));
         });
         var admin = factory.CreateAuthenticatedClient();
         var cache = factory.Services.GetRequiredService<LookupTableCache>();
@@ -762,12 +964,15 @@ public sealed class EnrichmentTests : IDisposable
             await db.SaveChangesAsync(Ct);
         }
 
+        // The refresh it starts is held up (a slow store), so what ingest itself did is seen alone: it built nothing.
         factory.Services.GetRequiredService<ParsingPipelines>().Invalidate();
         clock.Offset = TimeSpan.FromSeconds(2);
+        reads.Delay = TimeSpan.FromSeconds(2);
         var run = await IngestAsync(factory, """{"t":"one"}""");
         Assert.False(Assert.Single(await EventsOfRun(factory, run)).Attributes.ContainsKey("by_service"));
         Assert.Equal(bytes, held.MemoryBytes);
         Assert.False(held.IsIndexed(1, ignoreCase: false));
+        reads.Delay = TimeSpan.Zero;
 
         string? service = null;
         for (var attempt = 0; attempt < 100 && service is null; attempt++)
@@ -778,8 +983,8 @@ public sealed class EnrichmentTests : IDisposable
         }
 
         Assert.Equal("billing", service);
-        Assert.Equal(new[] { (1, false) }, cache.Get("teams")!.Indexed);
-        Assert.Single(logs.Messages, m => m.Text.Contains("ran before this node indexed that column", StringComparison.Ordinal));
+        Assert.Equal(new[] { (0, false), (1, false) }, cache.Get("teams")!.Indexed.Order());
+        Assert.Single(logs.Messages, m => m.Text.Contains("found no index for that column", StringComparison.Ordinal));
     }
 
     // While the first load after startup is slow, batches wait until one deadline (5 s from the first that waited), then

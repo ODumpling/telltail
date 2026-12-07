@@ -76,11 +76,13 @@ public static class PipelineEndpoints
         var redactor = await redaction.GetAsync(null, cancellationToken);
         SecretWarnings(processors, redactor, warnings, await service.GetKeysWithPipelinesAsync(cancellationToken));
         await enrichment.WarnAsync(processors, redactor, tables, warnings, cancellationToken);
+
+        // The tables its lookups use are held and indexed before it can run here (a batch may read it once committed),
+        // and what the pipeline it replaces uses is kept for the batches still running that one.
+        await lookupTables.PrepareAsync(processors.OfType<LookupProcessor>(), cancellationToken);
         var before = await service.SaveGlobalAsync(processors, cancellationToken);
         await audit.RecordAsync(AuditActions.PipelineUpdate, PipelineTarget, Changes(before, processors), cancellationToken: cancellationToken);
         await locked.CommitAsync(cancellationToken);
-
-        // The tables its lookups use are held (and indexed) before it runs.
         await RefreshTablesAsync(lookupTables, cancellationToken);
         pipelines.Invalidate();
         return TypedResults.Ok(new PipelineDto(ToDto(processors), warnings));
@@ -117,6 +119,7 @@ public static class PipelineEndpoints
         var redactor = await redaction.GetAsync(found, cancellationToken);
         SecretWarnings(processors, redactor, warnings);
         await enrichment.WarnAsync(processors, redactor, tables, warnings, cancellationToken);
+        await lookupTables.PrepareAsync(processors.OfType<LookupProcessor>(), cancellationToken);
         if (await service.SaveKeyPipelineAsync(id, processors, cancellationToken) is not var (key, before))
         {
             return TypedResults.NotFound();
@@ -133,8 +136,9 @@ public static class PipelineEndpoints
     }
 
     /// <summary>
-    /// Brings the lookup tables held here up to date after a save (a table it starts using is read and indexed now, on
-    /// this request, rather than by ingest). Saved already: a store that fails now leaves it to the next refresh.
+    /// Brings the lookup tables held here up to date after a save (what it uses was read and indexed before it committed,
+    /// <see cref="LookupTableCache.PrepareAsync"/>; this records it as used). Saved already: a store that fails now leaves
+    /// it to the next refresh.
     /// </summary>
     private static async Task RefreshTablesAsync(LookupTableCache lookupTables, CancellationToken cancellationToken)
     {
