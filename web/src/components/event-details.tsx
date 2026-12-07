@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { useEventCopy } from '@/components/event-copy'
 import { PinControl } from '@/components/pin-control'
 import { Button } from '@/components/ui/button'
-import { eventQuery, isTraceId, NotFoundError, queryErrorMessage, type LogEvent } from '@/lib/api'
+import { eventComputedQuery, eventQuery, isTraceId, NotFoundError, queryErrorMessage, type LogEvent } from '@/lib/api'
 import { isRawJson } from '@/lib/json'
 import { propertyFilter, type FilterTarget } from '@/lib/property-filter'
 
@@ -140,12 +140,41 @@ export function EventBody({ event, onFilter }: { event: LogEvent; onFilter: OnFi
           <p className="text-muted-foreground">No properties.</p>
         )}
       </Section>
+      <ComputedValues eventId={event.id} onFilter={onFilter} />
       {Object.keys(event.resource).length > 0 && (
         <Section title="Resource">
           <PropertyTree value={event.resource} path={null} resource onFilter={onFilter} />
         </Section>
       )}
     </>
+  )
+}
+
+/**
+ * Each computed field's value for the event, worked out by the server; nothing when there are no computed fields (or
+ * they couldn't be loaded: the event itself still shows).
+ */
+function ComputedValues({ eventId, onFilter }: { eventId: string; onFilter: OnFilter }) {
+  const { data } = useQuery(eventComputedQuery(eventId))
+  if (!data || data.length === 0) return null
+  return (
+    <Section title="Computed">
+      <ul className="flex flex-col gap-0.5 font-mono text-xs">
+        {data.map(({ name, value, error }) => (
+          <li key={name} className="flex items-start gap-2 leading-6">
+            <span className="shrink-0 text-muted-foreground">${name}</span>
+            {error ? (
+              <span className="min-w-0 flex-1 font-sans break-words text-destructive">{error}</span>
+            ) : value === null ? (
+              <span className="min-w-0 flex-1 font-sans text-muted-foreground italic">no value</span>
+            ) : (
+              <ScalarValue value={value} />
+            )}
+            {!error && <FilterActions target={{ computed: name }} value={value} onFilter={onFilter} />}
+          </li>
+        ))}
+      </ul>
+    </Section>
   )
 }
 

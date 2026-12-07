@@ -103,6 +103,9 @@ public static class AuditActions
     public const string SignalCreate = "signal.create";
     public const string SignalUpdate = "signal.update";
     public const string SignalDelete = "signal.delete";
+    public const string ComputedFieldCreate = "computed_field.create";
+    public const string ComputedFieldUpdate = "computed_field.update";
+    public const string ComputedFieldDelete = "computed_field.delete";
     public const string TemplateImport = "template.import";
     public const string WorkspaceCreate = "workspace.create";
     public const string WorkspaceUpdate = "workspace.update";
@@ -145,6 +148,7 @@ public static class AuditTargets
     public const string Alert = "alert";
     public const string Dashboard = "dashboard";
     public const string Signal = "signal";
+    public const string ComputedField = "computed_field";
     public const string Templates = "templates";
     public const string Workspace = "workspace";
     public const string Event = "event";

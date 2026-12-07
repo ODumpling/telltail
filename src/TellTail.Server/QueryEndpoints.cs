@@ -27,9 +27,10 @@ public static class QueryEndpoints
         CancellationToken cancellationToken)
     {
         AggregateQuery query;
+        var computed = await signals.ComputedFieldsAsync(cancellationToken);
         try
         {
-            query = TqlParser.ParseAggregate(request.Query ?? "");
+            query = TqlParser.ParseAggregate(request.Query ?? "", computed);
         }
         catch (TqlException ex)
         {
@@ -50,7 +51,7 @@ public static class QueryEndpoints
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [SignalService.InvalidIdsMessage] });
         }
 
-        var (where, signalError) = await signals.CombineAsync(signalIds, query.Where, cancellationToken);
+        var (where, signalError) = await signals.CombineAsync(signalIds, query.Where, computed, cancellationToken);
         if (signalError is not null)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["signals"] = [signalError] });

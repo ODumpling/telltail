@@ -144,6 +144,53 @@ public sealed class TemplatePostgresTests(PostgresFixture postgres) : IClassFixt
         Assert.Equal(1, result.Summary.Create);
     }
 
+    [Fact]
+    public async Task An_import_takes_the_computed_field_lock_before_its_first_write_on_postgres()
+    {
+        var connection = NewDatabase();
+        await using var server = Server(connection);
+        var client = server.CreateAuthenticatedClient();
+        await ComputedFieldTests.CreateAsync(client, new { name = "user", kind = "expression", expression = "User" });
+        var plain = await SignalTests.CreateAsync(client, "Plain", "a = 1");
+
+        // A save on another node holds the lock.
+        await using var other = new NpgsqlConnection(connection);
+        await other.OpenAsync(Ct);
+        await using var transaction = await other.BeginTransactionAsync(Ct);
+        await using (var command = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", other, transaction))
+        {
+            command.Parameters.AddWithValue("key", TellTail.Data.Computed.ComputedFieldStore.LockKey);
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        var import = ImportAsync(client, """
+            {"kind":"Bundle","version":1,
+             "signals":[{"title":"Plain","filter":"a = 2"},{"title":"Alice","filter":"$user = 'alice'"}]}
+            """);
+        await Task.Delay(TimeSpan.FromSeconds(2), Ct);
+        Assert.False(import.IsCompleted);
+
+        // The import waits for the lock before it writes: the save holding it can still write the signal. (Taking the
+        // lock only for "Alice", it would have updated "Plain" first and held its row: the save waiting for that row,
+        // and the import for the lock, deadlocked.)
+        await using (var command = new NpgsqlCommand("SET LOCAL lock_timeout = '2s'", other, transaction))
+        {
+            await command.ExecuteNonQueryAsync(Ct);
+        }
+
+        await using (var command = new NpgsqlCommand("""UPDATE "Signals" SET "Filter" = 'a = 3' WHERE "Id" = @id""", other, transaction))
+        {
+            command.Parameters.AddWithValue("id", plain.Id);
+            Assert.Equal(1, await command.ExecuteNonQueryAsync(Ct));
+        }
+
+        await transaction.CommitAsync(Ct);
+        var (status, result) = await import;
+        Assert.Equal(HttpStatusCode.OK, status);
+        Assert.True(result.Applied);
+        Assert.Equal((1, 1), (result.Summary.Create, result.Summary.Update));
+    }
+
     private string NewDatabase()
     {
         if (!postgres.Available)

@@ -61,6 +61,7 @@ public sealed class AuditTests : IAsyncDisposable
         var alertId = 0;
         var dashboardId = 0;
         var signalId = 0;
+        var computedFieldId = 0;
         var workspaceId = 0;
         var channelId = 0;
         var outputId = 0;
@@ -198,6 +199,15 @@ public sealed class AuditTests : IAsyncDisposable
             ("SetDefaultWorkspace", AuditActions.WorkspaceSetDefault, () => admin.PutAsJsonAsync("/api/workspaces/default", new { workspaceId }, Ct)),
             ("DeleteWorkspace", AuditActions.WorkspaceDelete, () => admin.DeleteAsync($"/api/workspaces/{workspaceId}", Ct)),
             ("DeleteSignal", AuditActions.SignalDelete, () => admin.DeleteAsync($"/api/signals/{signalId}", Ct)),
+            ("CreateComputedField", AuditActions.ComputedFieldCreate, async () =>
+            {
+                var response = await admin.PostAsJsonAsync("/api/computed-fields", new { name = "kb", kind = "expression", expression = "Bytes / 1024" }, Ct);
+                computedFieldId = (await response.Content.ReadFromJsonAsync<ComputedFieldEndpoints.ComputedFieldDto>(Ct))!.Id;
+                return response;
+            }),
+            ("UpdateComputedField", AuditActions.ComputedFieldUpdate, () => admin.PutAsJsonAsync(
+                $"/api/computed-fields/{computedFieldId}", new { name = "kib", kind = "expression", expression = "Bytes / 1000" }, Ct)),
+            ("DeleteComputedField", AuditActions.ComputedFieldDelete, () => admin.DeleteAsync($"/api/computed-fields/{computedFieldId}", Ct)),
             ("PinEvent", AuditActions.EventPin, async () =>
             {
                 (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { message = "pin me" } }, Ct)).EnsureSuccessStatusCode();
@@ -309,6 +319,9 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardUpdate, TargetType: AuditTargets.Dashboard, TargetName: "Ops v2", Details: "Changed title; 1 panel" });
         Assert.Contains(entries, e => e is { Action: AuditActions.DashboardDelete, TargetName: "Ops v2" });
         Assert.Contains(entries, e => e is { Action: AuditActions.SignalUpdate, TargetType: AuditTargets.Signal, TargetName: "Errors", Details: "Changed filter, group" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ComputedFieldCreate, TargetType: AuditTargets.ComputedField, TargetName: "$kb", Details: "Definition: Bytes / 1024" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ComputedFieldUpdate, TargetName: "$kib", Details: "Changed name. Definition: Bytes / 1024 → Bytes / 1000" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ComputedFieldDelete, TargetName: "$kib" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceCreate, TargetType: AuditTargets.Workspace, TargetName: "Team", Details: "Shared; 1 signal, 0 dashboards, 0 queries" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceUpdate, Details: "Changed queries; 1 signal, 0 dashboards, 1 query" });
         Assert.Contains(entries, e => e is { Action: AuditActions.WorkspaceUpdate, Details: "Changed queries; 1 signal, 0 dashboards, 2 queries" });

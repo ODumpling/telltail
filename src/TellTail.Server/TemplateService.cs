@@ -9,6 +9,7 @@ using TellTail.Core.Templates;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
+using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
 using TellTail.Data.Signals;
 
@@ -146,6 +147,11 @@ public sealed partial class TemplateService(
         TemplateBundle bundle, TemplateImportOptions options, CancellationToken cancellationToken = default)
     {
         await using var held = await _gate.EnterAsync(_db, cancellationToken);
+
+        // Before the first write, and outside the items' savepoints (rolling one back would release it): the saves that
+        // use $name join it. Taken only there, with row locks from earlier items held, it could deadlock with a computed
+        // field change or a save holding it that waits for one of those rows.
+        await using var fieldsLocked = await _db.LockComputedFieldsAsync(cancellationToken);
         var run = new ImportRun(this, options, held.Transaction);
         await run.ImportAsync(bundle, cancellationToken);
 

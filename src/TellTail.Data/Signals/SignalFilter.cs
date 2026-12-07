@@ -37,9 +37,10 @@ public static class SignalFilter
 
     /// <summary>
     /// The signals' combined filter with <paramref name="filter"/> ANDed on the end (just <paramref name="filter"/>
-    /// if there are none). Error = a stored filter no longer parses.
+    /// if there are none). Error = a stored filter no longer parses. <paramref name="computed"/>: the computed fields the
+    /// filters may use (none if null).
     /// </summary>
-    public static (Predicate? Filter, string? Error) Combine(IEnumerable<Signal> signals, Predicate? filter)
+    public static (Predicate? Filter, string? Error) Combine(IEnumerable<Signal> signals, Predicate? filter, ComputedFields? computed = null)
     {
         Predicate? combined = null;
         foreach (var (_, members) in Arrange(signals))
@@ -50,7 +51,7 @@ public static class SignalFilter
                 Predicate parsed;
                 try
                 {
-                    parsed = TqlParser.Parse(signal.Filter);
+                    parsed = TqlParser.Parse(signal.Filter, computed: computed ?? ComputedFields.Empty);
                 }
                 catch (TqlException ex)
                 {

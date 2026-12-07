@@ -1569,6 +1569,68 @@ export async function deleteSignal(id: number): Promise<void> {
   await send('DELETE', `/api/signals/${id}`)
 }
 
+/** Most computed fields the server keeps. */
+export const maxComputedFields = 100
+
+/** `regex`: `pattern` picked out of the text property `source`; `expression`: a TQL expression. */
+export type ComputedFieldKind = 'regex' | 'expression'
+
+export type ComputedFieldInput = {
+  name: string
+  kind: ComputedFieldKind
+  source?: string | null
+  pattern?: string | null
+  expression?: string | null
+  description?: string | null
+}
+
+/**
+ * A named value computed from each event when a query reads it (`$name` in TQL). `definition` is the field as TQL;
+ * `type` what it holds (`property`: it stands for a property), null with `error` when the stored definition no longer parses.
+ */
+export type ComputedField = {
+  id: number
+  name: string
+  kind: ComputedFieldKind
+  source: string | null
+  pattern: string | null
+  expression: string | null
+  description: string | null
+  definition: string
+  type: 'text' | 'number' | 'property' | null
+  error: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export const computedFieldsQuery = queryOptions({
+  queryKey: ['computed-fields'],
+  queryFn: () => getJson<ComputedField[]>('/api/computed-fields'),
+})
+
+export async function createComputedField(field: ComputedFieldInput): Promise<ComputedField> {
+  return (await (await send('POST', '/api/computed-fields', field)).json()) as ComputedField
+}
+
+export async function updateComputedField(id: number, field: ComputedFieldInput): Promise<ComputedField> {
+  return (await (await send('PUT', `/api/computed-fields/${id}`, field)).json()) as ComputedField
+}
+
+/** Refused (409, {@link ApiError} `title` naming them) while signals, alert rules or dashboard panels use it. */
+export async function deleteComputedField(id: number): Promise<void> {
+  await send('DELETE', `/api/computed-fields/${id}`)
+}
+
+/** One computed field's value for an event: JSON value, number or text, null when it has none; `error` if it can't be computed. */
+export type ComputedValue = { name: string; value: unknown; error: string | null }
+
+/** Each computed field's value for event `id` (`[]` when there are none). */
+export const eventComputedQuery = (id: string) =>
+  queryOptions({
+    queryKey: ['event-computed', id],
+    queryFn: () => getJson<ComputedValue[]>(`/api/events/${encodeURIComponent(id)}/computed`),
+  })
+
 /**
  * Signals applied to a search: `ids` go to the server, which combines their filters; `key` changes whenever one of
  * their filters does, so cached results and live streams restart.
