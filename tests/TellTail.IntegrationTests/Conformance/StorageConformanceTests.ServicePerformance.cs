@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -174,6 +175,20 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         var none = await PerformanceAsync<LatencyDto>(data, $"/api/traces/services/api/latency?operation=missing&{PerformanceRange}");
         Assert.Empty(none.Buckets);
+
+        // The trace search a bucket links to (@Duration in milliseconds, min inclusive, max exclusive) finds its requests'
+        // traces, a request on a bound in the bucket it starts.
+        foreach (var (bucket, traces) in new[]
+        {
+            (service.Buckets[2], new[] { "a0000000000000000000000000000005" }),
+            (service.Buckets[3], ["a0000000000000000000000000000001"]),
+            (service.Buckets[4], ["a0000000000000000000000000000002", "a0000000000000000000000000000003", "a0000000000000000000000000000004"]),
+        })
+        {
+            var filter = string.Create(CultureInfo.InvariantCulture, $"@Service = 'api' and @Duration >= {bucket.MinNs / 1e6:R} and @Duration < {bucket.MaxNs!.Value / 1e6:R}");
+            var list = await ListTracesAsync(data, filter, "&" + PerformanceRange);
+            Assert.Equal(traces, list.Traces.Select(t => t.TraceId).Order());
+        }
 
         static string Bucket(LatencyBucket b) => $"{b.MinNs / 1_000_000}-{b.MaxNs / 1_000_000} ms {b.Current}/{b.Previous}";
     }
