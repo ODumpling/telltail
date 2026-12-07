@@ -118,6 +118,7 @@ export function EventBody({ event, onFilter }: { event: LogEvent; onFilter: OnFi
         {field('Span ID', { builtIn: 'SpanId' }, event.spanId)}
         {field('Event type', { builtIn: 'EventType' }, event.templateHash)}
         {field('Template', { builtIn: 'MessageTemplate' }, event.messageTemplate)}
+        {field('Pattern', { builtIn: 'Pattern' }, event.pattern ?? null)}
       </dl>
       <Button asChild variant="outline" size="sm" className="mt-3 self-start">
         <Link to="/events/$eventId/context" params={{ eventId: event.id }} title="The events just before and after this one, whatever the filter">

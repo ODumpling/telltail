@@ -312,6 +312,7 @@ export const builtIns = [
   'Service',
   'Environment',
   'EventType',
+  'Pattern',
   'Id',
 ] as const
 

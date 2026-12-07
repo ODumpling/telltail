@@ -4,14 +4,17 @@ import { canonicalEventId } from '@/lib/api'
 import { parseSignalsParam } from '@/lib/signals'
 import { parseTimeRange, type TimeRange } from '@/lib/time-range'
 
-/** `event` is the id of the event open in the details panel; `signals` the selected signal ids (`1,4`). */
-export type EventsSearch = { filter?: string; signals?: string; event?: string } & TimeRange
+/**
+ * `event` is the id of the event open in the details panel; `signals` the selected signal ids (`1,4`); `view` is
+ * `patterns` for the log patterns of the matching events instead of the events.
+ */
+export type EventsSearch = { filter?: string; signals?: string; event?: string; view?: 'patterns' } & TimeRange
 
 export const Route = createFileRoute('/events/')({
   // `?filter=true` / `?filter=123` arrive as primitives (see searchSerialization); String() restores the text.
   // Every key is set, even to undefined: the router passes unvalidated raw values through otherwise.
   validateSearch: (search: Record<string, unknown>): EventsSearch => {
-    const { filter, signals, event } = search
+    const { filter, signals, event, view } = search
     const { range, from, to } = parseTimeRange(search)
     return {
       filter:
@@ -20,6 +23,7 @@ export const Route = createFileRoute('/events/')({
           : undefined,
       signals: parseSignalsParam(signals),
       event: typeof event === 'string' && event ? canonicalEventId(event) : undefined,
+      view: view === 'patterns' ? 'patterns' : undefined,
       range,
       from,
       to,

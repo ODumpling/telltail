@@ -1,7 +1,7 @@
 import { isRawJson } from '@/lib/json'
 
 /** Built-in event fields the drawer offers as filters, by TQL name (`@Level`, ...). */
-export type FilterBuiltIn = 'Level' | 'Service' | 'Environment' | 'TraceId' | 'SpanId' | 'EventType' | 'MessageTemplate'
+export type FilterBuiltIn = 'Level' | 'Service' | 'Environment' | 'TraceId' | 'SpanId' | 'EventType' | 'MessageTemplate' | 'Pattern'
 
 /**
  * What a click-to-filter clause compares: a built-in, an attribute by its key path (`['Customer', 'Tier']`), a
