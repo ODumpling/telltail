@@ -3,6 +3,7 @@ using System.Globalization;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
+using TellTail.Ingest.Pipelines;
 
 namespace TellTail.Server;
 
@@ -26,7 +27,20 @@ public static class IngestPipeline
         builder.Services.AddSingleton<IngestQueue>();
         builder.Services.AddSingleton<IngestRedaction>();
         builder.Services.AddSingleton<IngestFilters>();
+        builder.Services.AddOptions<EnrichmentOptions>()
+            .BindConfiguration(EnrichmentOptions.SectionName)
+            .Validate(
+                o => o.GeoIp.CheckInterval >= TimeSpan.FromSeconds(1) && o.GeoIp.CheckInterval <= TimeSpan.FromDays(1),
+                "Enrichment: GeoIp:CheckInterval must be 1 second to 1 day.")
+            .ValidateOnStart();
+        builder.Services.AddSingleton<GeoIpDatabases>();
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<GeoIpDatabases>());
+        builder.Services.AddSingleton<UserAgents>();
+        builder.Services.AddSingleton<LookupTableCache>();
+        builder.Services.AddSingleton(sp => new PipelineServices(
+            sp.GetRequiredService<GeoIpDatabases>(), sp.GetRequiredService<UserAgents>(), sp.GetRequiredService<LookupTableCache>()));
         builder.Services.AddSingleton<ParsingPipelines>();
+        builder.Services.AddScoped<PipelineEnrichment>();
         builder.AddEventForwarding();
         builder.Services.AddHostedService<BatchWriter>();
         builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));

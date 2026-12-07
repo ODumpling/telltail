@@ -693,7 +693,19 @@ export async function saveApiKeyIngestFilters(id: number, filters: IngestFilter[
 }
 
 /** The kinds of parsing pipeline processor (`PipelineProcessor` on the server). */
-export type ProcessorType = 'extract' | 'split' | 'json' | 'kv' | 'rename' | 'remove' | 'set' | 'timestamp' | 'level'
+export type ProcessorType =
+  | 'extract'
+  | 'split'
+  | 'json'
+  | 'kv'
+  | 'rename'
+  | 'remove'
+  | 'set'
+  | 'timestamp'
+  | 'level'
+  | 'geoip'
+  | 'useragent'
+  | 'lookup'
 
 /**
  * One parsing pipeline processor: `type` picks which settings apply (the server leaves the others out). Fields are a
@@ -728,6 +740,12 @@ export type PipelineProcessor = {
   formats?: string[]
   timeZone?: string
   mapping?: Record<string, string>
+  /** `lookup`: the lookup table's name. */
+  table?: string
+  /** `lookup`: the table's column matched against the field. */
+  keyColumn?: string
+  /** `lookup`: match the key without regard to case. */
+  ignoreCase?: boolean
 }
 
 export const pipelineQuery = queryOptions({
@@ -759,6 +777,50 @@ export async function savePipeline(processors: PipelineProcessor[]): Promise<Sav
 /** 409 when the key is revoked or can't send events. */
 export async function saveApiKeyPipeline(id: number, processors: PipelineProcessor[]): Promise<SavedPipeline> {
   return (await (await send('PUT', `/api/apikeys/${id}/pipeline`, { processors })).json()) as SavedPipeline
+}
+
+/** A processor of a pipeline that uses a lookup table: the global pipeline's (`keyId` null) or a key's. */
+export type LookupTableUse = { keyId: number | null; keyTitle: string | null; index: number }
+
+/** An uploaded lookup table (CSV); `preview` (its first rows) only from {@link lookupTableQuery}. */
+export type LookupTable = {
+  name: string
+  columns: string[]
+  rows: number
+  bytes: number
+  createdAt: string
+  updatedAt: string
+  usedBy: LookupTableUse[]
+  preview?: string[][]
+}
+
+export const lookupTablesQuery = queryOptions({
+  queryKey: ['lookup-tables'],
+  queryFn: () => getJson<LookupTable[]>('/api/lookup-tables'),
+})
+
+export const lookupTableQuery = (name: string) =>
+  queryOptions({
+    queryKey: ['lookup-tables', name],
+    queryFn: () => getJson<LookupTable>(`/api/lookup-tables/${encodeURIComponent(name)}`),
+  })
+
+/** Where the table's CSV downloads from. */
+export const lookupTableCsvUrl = (name: string) => `/api/lookup-tables/${encodeURIComponent(name)}/csv`
+
+/**
+ * Creates or replaces a lookup table from a CSV file. A CSV that can't be one is an {@link ApiError} with `errors.file`;
+ * 409 when over the limits or when a pipeline uses a column the new file lacks; 413 when the file is too large.
+ */
+export async function uploadLookupTable(name: string, file: Blob): Promise<LookupTable> {
+  const form = new FormData()
+  form.append('file', file)
+  return (await (await send('PUT', `/api/lookup-tables/${encodeURIComponent(name)}`, form)).json()) as LookupTable
+}
+
+/** 409 (an {@link ApiError} whose `title` names them) while a pipeline uses the table. */
+export async function deleteLookupTable(name: string): Promise<void> {
+  await send('DELETE', `/api/lookup-tables/${encodeURIComponent(name)}`)
 }
 
 /** `skipped`: its condition didn't match; `nothing`: its field was missing. */

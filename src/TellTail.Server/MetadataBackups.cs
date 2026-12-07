@@ -339,6 +339,13 @@ public sealed partial class MetadataBackups(
     private async Task ReloadAsync()
     {
         services.GetService<IngestFilters>()?.Invalidate();
+        if (services.GetService<LookupTableCache>() is { } lookupTables)
+        {
+            // Read here (not by ingest), before the pipelines that use them.
+            lookupTables.Invalidate();
+            await lookupTables.RefreshAsync(CancellationToken.None);
+        }
+
         services.GetService<ParsingPipelines>()?.Invalidate();
         services.GetService<IngestRedaction>()?.Invalidate();
         services.GetService<HttpCheckScheduler>()?.Invalidate();

@@ -31,6 +31,7 @@ public static class ApiEndpoints
         api.MapRedactionEndpoints();
         api.MapIngestFilterEndpoints();
         api.MapPipelineEndpoints();
+        api.MapLookupTableEndpoints();
         api.MapForwardingEndpoints();
         api.MapUserEndpoints();
         api.MapAlertEndpoints();

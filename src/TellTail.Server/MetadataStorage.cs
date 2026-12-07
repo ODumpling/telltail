@@ -4,6 +4,7 @@ using TellTail.Data;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
 using TellTail.Data.IngestFilters;
+using TellTail.Data.LookupTables;
 using TellTail.Data.Pipelines;
 using TellTail.Data.Redaction;
 using TellTail.Data.Retention;
@@ -44,6 +45,7 @@ public static class MetadataStorage
         builder.Services.AddScoped<RedactionSettingsService>();
         builder.Services.AddScoped<IngestFilterService>();
         builder.Services.AddScoped<PipelineService>();
+        builder.Services.AddScoped<LookupTableService>();
         builder.Services.AddScoped<AuditLogStore>();
         builder.Services.AddScoped<DashboardService>();
         builder.Services.AddScoped<SignalService>();
