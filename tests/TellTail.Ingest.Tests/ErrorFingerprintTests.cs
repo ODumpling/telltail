@@ -504,6 +504,9 @@ public sealed class ErrorFingerprintTests
             ErrorFingerprints.Of(Span("GET /orders/17", "orders", null, null))!.Fingerprint,
             ErrorFingerprints.Of(Span("GET /orders/18", "orders", null, null))!.Fingerprint);
         Assert.Equal(SpanFingerprint("GET /users/123"), SpanFingerprint("GET /users/456"));
+
+        // The culprit is stored past retention too: the id is masked there as well.
+        Assert.Equal("GET /users/<n>", ErrorFingerprints.Of(Span("GET /users/123", "web", null, null))!.Culprit);
         Assert.Equal(SpanFingerprint("GET /jobs/3f2504e0-4f89-11d3-9a0c-0305e82c3301"), SpanFingerprint("GET /jobs/6ba7b810-9dad-11d1-80b4-00c04fd430c8"));
 
         // Two routes, or two operations, are two groups: a span name's path isn't masked.

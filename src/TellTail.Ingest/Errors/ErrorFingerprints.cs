@@ -21,7 +21,7 @@ public enum ErrorSource
 /// What an error groups by (<see cref="Fingerprint"/>) and how its group reads: <see cref="Title"/> (type and normalized
 /// message: what varies, and may be personal, masked as <see cref="ErrorFingerprints.NormalizeMessage"/> does),
 /// <see cref="Culprit"/> (for an event the first frame of the application's own code, else the top frame; for a span its
-/// name).
+/// name, normalized as <see cref="ErrorFingerprints.NormalizeSpanName"/> does: a group outlives its occurrences).
 /// </summary>
 public sealed record ErrorSignature(string Fingerprint, ErrorSource Source, string? Type, string Title, string? Culprit);
 
@@ -182,20 +182,21 @@ public static partial class ErrorFingerprints
         var title = type is not null || !string.IsNullOrWhiteSpace(message)
             ? Title(type, message ?? "", fallback: span.StatusMessage)
             : Title(null, span.StatusMessage ?? "", fallback: "Error");
-        return new ErrorSignature(Hash(key), ErrorSource.Span, type, title, Cut(span.Name, MaxCulpritLength));
+        return new ErrorSignature(Hash(key), ErrorSource.Span, type, title, Cut(name, MaxCulpritLength));
     }
 
     /// <summary>
     /// <paramref name="events"/> with <see cref="LogEvent.ErrorGroup"/> set from each event's exception (cleared without
-    /// one): the same list when no event changes.
+    /// one): the same list when no event changes. Never throws for an event: one whose fingerprint can't be worked out is
+    /// stored without a group and passed to <paramref name="failed"/>.
     /// </summary>
-    public static IReadOnlyList<LogEvent> Assign(IReadOnlyList<LogEvent> events)
+    public static IReadOnlyList<LogEvent> Assign(IReadOnlyList<LogEvent> events, Action<Exception>? failed = null)
     {
         LogEvent[]? changed = null;
         for (var i = 0; i < events.Count; i++)
         {
             var e = events[i];
-            var group = Of(e)?.Fingerprint;
+            var group = Fingerprint(e, Of, failed);
             if (group != e.ErrorGroup)
             {
                 changed ??= [.. events];
@@ -206,14 +207,14 @@ public static partial class ErrorFingerprints
         return changed ?? events;
     }
 
-    /// <summary><see cref="Assign(IReadOnlyList{LogEvent})"/> for spans.</summary>
-    public static IReadOnlyList<Span> Assign(IReadOnlyList<Span> spans)
+    /// <summary><see cref="Assign(IReadOnlyList{LogEvent}, Action{Exception})"/> for spans.</summary>
+    public static IReadOnlyList<Span> Assign(IReadOnlyList<Span> spans, Action<Exception>? failed = null)
     {
         Span[]? changed = null;
         for (var i = 0; i < spans.Count; i++)
         {
             var s = spans[i];
-            var group = Of(s)?.Fingerprint;
+            var group = Fingerprint(s, Of, failed);
             if (group != s.ErrorGroup)
             {
                 changed ??= [.. spans];
@@ -222,6 +223,21 @@ public static partial class ErrorFingerprints
         }
 
         return changed ?? spans;
+    }
+
+    // A record's fingerprint, or null (and the failure reported) if working it out threw: a bug here must cost a record its
+    // group, never the request that carried it (which a client would retry for good).
+    private static string? Fingerprint<T>(T record, Func<T, ErrorSignature?> of, Action<Exception>? failed)
+    {
+        try
+        {
+            return of(record)?.Fingerprint;
+        }
+        catch (Exception ex)
+        {
+            failed?.Invoke(ex);
+            return null;
+        }
     }
 
     /// <summary>

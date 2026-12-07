@@ -14,11 +14,11 @@ The fingerprint is worked out when an event or span is ingested, by every ingest
 
 The event's service is not part of an exception's fingerprint: an exception thrown by shared code in several services is one group, whose **Services** lists them all.
 
-Grouping starts when you upgrade to a version with it: events and spans stored before then have no `@ErrorGroup` and don't appear on the Errors page. The fingerprint has a version of its own; if a future version changes how it is worked out, the change notes will say so.
+Grouping starts when you upgrade to a version with it: events and spans stored before then have no `@ErrorGroup` and don't appear on the Errors page. The fingerprint has a version of its own; if a future version changes how it is worked out, the change notes will say so. If working out a fingerprint ever fails, the event or span is stored without a group rather than refused, counted by the `telltail.ingest.fingerprint.failed` metric (tagged `signal`: `logs` or `traces`) and logged at most once a minute.
 
 ## The Errors page
 
-**Errors** in the sidebar lists the groups with occurrences in the time range (the last 24 hours by default), most recently seen first; sort by **Count** or **First seen** instead. Each row shows the error's title (the type and the first line of the first occurrence's message, normalised as a frameless message is, so `Order <n> has no lines`), where it was thrown (the top frame, or the span name), a trend over the range, the count, the services and when it was last and first seen. Search by text in the title, type, top frame or fingerprint, or narrow to a service.
+**Errors** in the sidebar lists the groups with occurrences in the time range (the last 24 hours by default), most recently seen first; sort by **Count** or **First seen** instead. Each row shows the error's title (the type and the first line of the first occurrence's message, normalised as a frameless message is, so `Order <n> has no lines`), where it was thrown (the top frame, or the span name with its numbers and ids masked), a trend over the range, the count, the services and when it was last and first seen. Search by text in the title, type, top frame or fingerprint, or narrow to a service. Search matches the normalised title, so a literal id or number in a message won't match (`Order 42` finds nothing; `Order <n>` or `has no lines` finds the group).
 
 The tabs choose by status: **Unresolved** (the default, including regressed groups and ignores whose time is up), **Resolved**, **Ignored** and **All**, each with how many groups in the range have it.
 
@@ -34,7 +34,7 @@ Editors and Admins change a group's status, from the list or the group's page; V
 - **Ignore** for an hour, a day, a week or until reopened: the group leaves the Unresolved tab and new occurrences don't change that. When the time is up it is unresolved again.
 - **Reopen** a resolved or ignored group to make it unresolved.
 
-Statuses and titles are kept in the metadata database, so they survive [retention](/operations/retention) of the events themselves (that is why a title is normalised: the numbers, ids, email addresses, paths and tokens in a message aren't kept past retention) (a group with no occurrences in the range still opens from a link), and are in [backups](/operations/backup) and [migrations](/operations/migration) to PostgreSQL.
+Statuses and titles are kept in the metadata database, so they survive [retention](/operations/retention) of the events themselves (a group with no occurrences in the range still opens from a link), and are in [backups](/operations/backup) and [migrations](/operations/migration) to PostgreSQL. That is why a title, and a span group's span name, is normalised: the numbers, ids, email addresses, paths and tokens in a message aren't kept past retention.
 
 ## Alerts on errors
 

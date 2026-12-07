@@ -42,13 +42,13 @@ public sealed class ErrorGroup
 
     public ErrorGroupSource Source { get; set; }
 
-    /// <summary>The error's type and message, from the first occurrence recorded.</summary>
+    /// <summary>The error's type and normalised first line of the message, from the first occurrence recorded.</summary>
     public required string Title { get; set; }
 
     /// <summary>The exception type, if it named one.</summary>
     public string? Type { get; set; }
 
-    /// <summary>Where it happened: the top stack frame of an event, the name of a span.</summary>
+    /// <summary>Where it happened: the top stack frame of an event, the normalised name of a span.</summary>
     public string? Culprit { get; set; }
 
     /// <summary>The first occurrence's timestamp (of the batch that made the row).</summary>

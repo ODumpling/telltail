@@ -73,7 +73,7 @@ public sealed partial class ErrorGroupTracker(
         {
             if (e.ErrorGroup is { } group)
             {
-                Observe(new Occurrence(group, e.Timestamp, e, null));
+                Observe(group, e.Timestamp, e, null);
             }
         }
     }
@@ -84,7 +84,7 @@ public sealed partial class ErrorGroupTracker(
         {
             if (s.ErrorGroup is { } group)
             {
-                Observe(new Occurrence(group, s.Start, null, s));
+                Observe(group, s.Start, null, s);
             }
         }
     }
@@ -120,11 +120,11 @@ public sealed partial class ErrorGroupTracker(
         await WhenIdleAsync().WaitAsync(cancellationToken);
     }
 
-    private void Observe(Occurrence occurrence)
+    private void Observe(string fingerprint, DateTimeOffset at, LogEvent? e, Span? s)
     {
         try
         {
-            Enqueue(occurrence);
+            Enqueue(fingerprint, at, e, s);
         }
         finally
         {
@@ -132,24 +132,28 @@ public sealed partial class ErrorGroupTracker(
         }
     }
 
-    private void Enqueue(Occurrence occurrence)
+    private void Enqueue(string fingerprint, DateTimeOffset at, LogEvent? e, Span? s)
     {
-        if (_known.TryGetValue(occurrence.Fingerprint, out var known) && (known.ResolvedAt is not { } at || occurrence.At <= at))
+        if (_known.TryGetValue(fingerprint, out var known) && (known.ResolvedAt is not { } resolvedAt || at <= resolvedAt))
         {
             return;
         }
 
-        var ticks = occurrence.At.UtcTicks;
-        while (!_queued.TryAdd(occurrence.Fingerprint, (ticks, ticks)))
+        var ticks = at.UtcTicks;
+        while (!_queued.TryAdd(fingerprint, (ticks, ticks)))
         {
             // Already queued: its span of times widens. Taken for writing meanwhile (gone from the map): queued afresh.
-            if (_queued.TryGetValue(occurrence.Fingerprint, out var queued)
+            if (_queued.TryGetValue(fingerprint, out var queued)
                 && ((queued.First <= ticks && ticks <= queued.Last)
-                    || _queued.TryUpdate(occurrence.Fingerprint, (Math.Min(queued.First, ticks), Math.Max(queued.Last, ticks)), queued)))
+                    || _queued.TryUpdate(fingerprint, (Math.Min(queued.First, ticks), Math.Max(queued.Last, ticks)), queued)))
             {
                 return;
             }
         }
+
+        // Worked out only for an occurrence that is queued (a known or already queued group needs none), and only its
+        // signature is kept: not the event or span, which can be large.
+        var occurrence = new Occurrence(fingerprint, at, Signature(fingerprint, e, s));
 
         lock (_queue)
         {
@@ -439,10 +443,22 @@ public sealed partial class ErrorGroupTracker(
     }
 
     // CreatedAt is set when it's saved.
-    private static ErrorGroup? New(Occurrence occurrence)
+    private static ErrorGroup? New(Occurrence occurrence) =>
+        occurrence.Signature is { } signature ? Row(signature, occurrence.First, default) : null;
+
+    // The event's or span's signature; null unless it has the fingerprint stored with it (its group gets no row from it).
+    // It already worked out at ingest, so it doesn't throw here; if it did, the group must not stay marked queued.
+    private static ErrorSignature? Signature(string fingerprint, LogEvent? e, Span? s)
     {
-        var signature = occurrence.Event is { } e ? ErrorFingerprints.Of(e) : ErrorFingerprints.Of(occurrence.Span!);
-        return signature is null || signature.Fingerprint != occurrence.Fingerprint ? null : Row(signature, occurrence.First, default);
+        try
+        {
+            var signature = e is not null ? ErrorFingerprints.Of(e) : ErrorFingerprints.Of(s!);
+            return signature?.Fingerprint == fingerprint ? signature : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -492,14 +508,15 @@ public sealed partial class ErrorGroupTracker(
 
     private static TaskCompletionSource NewDrained() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>
-    /// One occurrence of a group: the event or span it is, and its time (<see cref="At"/>); once taken for writing,
-    /// <see cref="First"/> and <see cref="At"/> span every occurrence of the group seen while it was queued.
-    /// </summary>
     // A remembered group: when it was resolved (null when not), and the version of the read or status change that said so.
     private readonly record struct Known(DateTimeOffset? ResolvedAt, long Version);
 
-    private sealed record Occurrence(string Fingerprint, DateTimeOffset At, LogEvent? Event, Span? Span)
+    /// <summary>
+    /// One occurrence of a group: the signature of the event or span it is (what a new row is made from; null if it
+    /// doesn't match the stored fingerprint) and its time (<see cref="At"/>); once taken for writing, <see cref="First"/>
+    /// and <see cref="At"/> span every occurrence of the group seen while it was queued.
+    /// </summary>
+    private sealed record Occurrence(string Fingerprint, DateTimeOffset At, ErrorSignature? Signature)
     {
         public DateTimeOffset First { get; init; } = At;
     }
