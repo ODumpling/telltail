@@ -91,11 +91,13 @@ public static class UserAuthentication
         {
             authentication.AddOidc(builder.Configuration, builder.Services);
             builder.AddLdap();
+            authentication.AddWindows(builder);
         }
         else
         {
             builder.Services.AddSingleton(Options.Create(new OidcOptions()));
             builder.Services.AddSingleton(Options.Create(new LdapOptions()));
+            builder.Services.AddSingleton(Options.Create(new WindowsSignInOptions()));
         }
 
         builder.Services.ConfigureApplicationCookie(cookie =>
