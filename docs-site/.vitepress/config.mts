@@ -39,6 +39,7 @@ export default defineConfig({
           { text: 'Overview and API keys', link: '/ingest/' },
           { text: 'CLEF and JSON over HTTP', link: '/ingest/http' },
           { text: 'OpenTelemetry (OTLP)', link: '/ingest/otlp' },
+          { text: 'Browser apps', link: '/ingest/browser' },
           { text: 'Syslog', link: '/ingest/syslog' },
           { text: 'GELF', link: '/ingest/gelf' },
           { text: 'Kafka', link: '/ingest/kafka' },

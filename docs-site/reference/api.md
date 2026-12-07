@@ -28,7 +28,7 @@ Everything the UI does goes through this JSON API, so scripts can do the same. A
 
 ## Ingest
 
-See [Sending data](/ingest/).
+See [Sending data](/ingest/). The HTTP ingest endpoints also answer CORS preflights (`OPTIONS`) for the origins of [public keys](/ingest/browser).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
@@ -99,8 +99,9 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token; `409` for a user linked to the directory while LDAP is on |
 | `DELETE` | `/api/users/{id}` | Admin | Delete a user |
 | `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
-| `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties? }` → `201 { apiKey, token }` (the only time the token is returned) |
+| `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties?, public?, allowedOrigins?, requestsPerMinute?, clientRequestsPerMinute? }` → `201 { apiKey, token }` (the only time the token is returned). `public: true` makes a [public (browser) key](/ingest/browser): ingest only, `allowedOrigins` required, rate limits optional (the `Ingest:Browser:*` defaults when left out) |
 | `DELETE` | `/api/apikeys/{id}` | Admin | Revoke |
+| `PUT` | `/api/apikeys/{id}/browser` | Admin | A public key's `{ allowedOrigins, requestsPerMinute?, clientRequestsPerMinute? }`, replacing what it had → the key; `409` for a secret or revoked key; see [Browser ingest](/ingest/browser) |
 | `PUT` | `/api/apikeys/{id}/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop`, `keep` |
 | `PUT` | `/api/apikeys/{id}/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep`; see [Ingest filters](/ingest/filters) |
 | `PUT` | `/api/apikeys/{id}/pipeline` | Admin | `{ processors: [{ type, condition, ignoreFailure, ... }] }` → `{ processors, warnings }`; `409` for a revoked key or one without the ingest permission; see [Parsing pipelines](/ingest/pipelines) |
