@@ -224,6 +224,9 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         };
     }
 
+    /// <summary>What redaction does to a property of this name: <see cref="RedactionAction.Mask"/>, <see cref="RedactionAction.Drop"/>, or null (kept).</summary>
+    public RedactionAction? ActionFor(string name) => Match(name);
+
     // Keep (or no match) → null.
     private RedactionAction? Match(ReadOnlySpan<char> name) =>
         (keyRules.Match(name) ?? defaults.Match(name)) is { } action && action != RedactionAction.Keep ? action : null;

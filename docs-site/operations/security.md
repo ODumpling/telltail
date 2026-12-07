@@ -19,7 +19,7 @@ Each user has exactly one role. Admins manage users under **Settings › Users**
 | Search events and traces, run queries, live tail | ✓ | ✓ | ✓ |
 | View signals, dashboards, alert rules and channel names, pinned events; storage usage | ✓ | ✓ | ✓ |
 | Create, edit and delete signals, dashboards, alert rules and channels; pin and unpin events |  | ✓ | ✓ |
-| Users, API keys, redaction, ingest filters, event forwarding, retention, storage migration, audit log |  |  | ✓ |
+| Users, API keys, redaction, parsing pipelines, ingest filters, event forwarding, retention, storage migration, audit log |  |  | ✓ |
 
 The UI hides what a role can't do, and the server enforces it. Admins can't change their own role or disable or delete themselves, and at least one enabled Admin always remains.
 
@@ -161,6 +161,15 @@ Auth__Ldap__Roles__Editor__0=telltail-editors
 - LDAP is refused until setup has created the first Admin.
 - **Client library:** on Linux and macOS the server uses OpenLDAP's `libldap`: it is in the container image; for the Linux service install it (`libldap2` on Ubuntu 24.04 and Debian 13, `libldap-2.5-0` on Debian 12, `openldap` on RHEL). Startup fails with that hint when LDAP is configured and the library is missing. Windows has its own.
 
+## Redaction and parsing pipelines
+
+[Redaction](/ingest/redaction) masks or drops properties by name, after the [parsing pipelines](/ingest/pipelines) run. Two things follow for Admins who edit pipelines:
+
+- Built-ins (`@Message`, `@Exception`, `@Service`, ...) are never redacted by name.
+- A pipeline that renames or copies a property moves its value out of the rules that match its name: renaming `password` to `pw`, or copying `api_token` into `@Message`, stores the secret unredacted.
+
+Saving such a pipeline warns about it (the default rules, and for a key's pipeline the key's rules over them, are checked), but doesn't stop it. See [Pipelines and redaction](/ingest/pipelines#pipelines-and-redaction).
+
 ## Audit log
 
 Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC and LDAP provisioning, linking and role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
@@ -168,7 +177,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user; LDAP sign-ins say `LDAP` and why one was refused), `auth.logout`
 - Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity or directory account linked to a user)
 - Access tokens: `access_token.create`, `access_token.revoke` (the token's name and expiry; never the token)
-- API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `retention.update`, `retention.run`
+- API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `apikey.pipeline_update`, `pipeline.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.group_mute`, `alert.group_unmute`, `alert.group_delete`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`
 - Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)
 - Query history: `query_history.clear` (how many queries and of which kinds; not the queries). Running a query and recording it in your history aren't audited.

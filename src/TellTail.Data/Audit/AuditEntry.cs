@@ -84,6 +84,8 @@ public static class AuditActions
     public const string RedactionUpdate = "redaction.update";
     public const string ApiKeyIngestFilterUpdate = "apikey.ingest_filter_update";
     public const string IngestFilterUpdate = "ingest_filter.update";
+    public const string ApiKeyPipelineUpdate = "apikey.pipeline_update";
+    public const string PipelineUpdate = "pipeline.update";
     public const string RetentionUpdate = "retention.update";
     public const string RetentionRun = "retention.run";
     public const string AlertCreate = "alert.create";

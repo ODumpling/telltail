@@ -24,8 +24,8 @@ public sealed class AuditTests : IAsyncDisposable
     private const string ClientIp = "203.0.113.7";
     private const string UserAgent = "audit-test/1.0";
 
-    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries and recording a run query in the caller's own history.</summary>
-    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "RunQuery", "RecordQuery"];
+    /// <summary>State-changing endpoints that are deliberately not audited: high-volume ingest, read-only queries, a pipeline test run (nothing saved or sent) and recording a run query in the caller's own history.</summary>
+    private static readonly HashSet<string> Exempt = ["IngestJson", "IngestClef", "IngestClefRaw", "IngestGelf", "OtlpLogs", "OtlpTraces", "RunQuery", "RecordQuery", "TestPipeline"];
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -99,6 +99,10 @@ public sealed class AuditTests : IAsyncDisposable
                 $"/api/apikeys/{keyId}/ingest-filters", new { filters = new[] { new { filter = "UserId = 'secret-ish filter'", mode = "drop" } } }, Ct)),
             ("SaveIngestFilters", AuditActions.IngestFilterUpdate, () => admin.PutAsJsonAsync(
                 "/api/ingest-filters", new { filters = new[] { new { filter = "A = 1", mode = "drop" }, new { filter = "B = 2", mode = "drop" } } }, Ct)),
+            ("SaveApiKeyPipeline", AuditActions.ApiKeyPipelineUpdate, () => admin.PutAsJsonAsync(
+                $"/api/apikeys/{keyId}/pipeline", new { processors = new[] { new { type = "set", field = "x", value = "secret-ish pipeline" } } }, Ct)),
+            ("SavePipeline", AuditActions.PipelineUpdate, () => admin.PutAsJsonAsync(
+                "/api/pipelines", new { processors = new object[] { new { type = "kv" }, new { type = "extract", pattern = "user=%{word:secret_ish_user}" } } }, Ct)),
             ("RevokeApiKey", AuditActions.ApiKeyRevoke, () => admin.DeleteAsync($"/api/apikeys/{keyId}", Ct)),
             ("SaveRetention", AuditActions.RetentionUpdate, () => admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)),
             ("RunRetention", AuditActions.RetentionRun, () => admin.PostAsync("/api/retention/run", null, Ct)),
@@ -319,8 +323,10 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.RedactionUpdate } && e.Details!.StartsWith("Changed: *secret* (drop); Removed: *password*", StringComparison.Ordinal));
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyIngestFilterUpdate, TargetName: "ci", Details: "1 filter (1 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyPipelineUpdate, TargetName: "ci", Details: "1 processor (set); was 0 processors" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.PipelineUpdate, TargetName: "Parsing pipeline", Details: "2 processors (kv, extract); was 0 processors" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

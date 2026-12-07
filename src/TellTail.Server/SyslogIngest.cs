@@ -36,12 +36,13 @@ public sealed class SyslogListeners(
     IngestQueue queue,
     IngestRedaction redaction,
     IngestFilters filters,
+    ParsingPipelines pipelines,
     IngestMetrics metrics,
     IHostEnvironment environment,
     TimeProvider time,
     ILogger<SyslogListeners> logger)
     : NetworkListeners<SyslogListenerOptions>(
-        "Syslog", "syslog", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Syslog, ingestOptions, queue, redaction, filters, environment, time, logger)
+        "Syslog", "syslog", options.Value.Listeners, options.Value.MaxBufferedBytes, metrics.Syslog, ingestOptions, queue, redaction, filters, pipelines, environment, time, logger)
 {
     /// <summary>
     /// The most <see cref="ListenerByteBudget.Estimate"/> gives for a message of <paramref name="messageBytes"/> bytes

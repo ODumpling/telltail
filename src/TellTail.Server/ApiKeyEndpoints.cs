@@ -124,6 +124,7 @@ public static class ApiKeyEndpoints
         ],
         RedactionEndpoints.ToDto(key.RedactionRules),
         IngestFilterEndpoints.ToDto(key.IngestFilters),
+        PipelineEndpoints.ToDto(key.Pipeline),
         key.CreatedAt,
         key.RevokedAt);
 
@@ -142,6 +143,7 @@ public static class ApiKeyEndpoints
         IReadOnlyList<string> Permissions,
         IReadOnlyList<RedactionEndpoints.RuleDto> RedactionRules,
         IReadOnlyList<IngestFilterEndpoints.FilterDto> IngestFilters,
+        IReadOnlyList<PipelineEndpoints.ProcessorDto> Pipeline,
         DateTimeOffset CreatedAt,
         DateTimeOffset? RevokedAt);
 

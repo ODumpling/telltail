@@ -844,13 +844,14 @@ public sealed partial class PluginSupervisor : BackgroundService
 
 /// <summary>
 /// Stores the events inputs send (<c>events</c> messages of CLEF objects): read like CLEF ingest, tagged with the resource
-/// attributes <see cref="PluginResource"/> and <see cref="InstanceResource"/>, then through the global ingest filters and
+/// attributes <see cref="PluginResource"/> and <see cref="InstanceResource"/>, then through the global parsing pipeline, ingest filters and
 /// default redaction rules (as for HTTP ingest without an API key) into the ingest queue, waiting while it is full. The
 /// reply comes once they are stored: <c>{ accepted, rejected, errors: [{ index, error }] }</c>. An error reply means they
 /// may not have been stored (sending them again can duplicate them).
 /// </summary>
 public sealed class PluginInputSink(
     IngestFilters filters,
+    ParsingPipelines pipelines,
     IngestRedaction redaction,
     IngestQueue queue,
     IOptions<IngestOptions> ingestOptions,
@@ -905,7 +906,7 @@ public sealed class PluginInputSink(
         }
 
         var accepted = events.Count;
-        IReadOnlyList<LogEvent> stored = await filters.ApplyAsync(events, null, cancellationToken);
+        IReadOnlyList<LogEvent> stored = await filters.ApplyAsync(await pipelines.ApplyAsync(events, null, cancellationToken), null, cancellationToken);
         if (stored.Count > 0)
         {
             stored = (await redaction.GetAsync(null, cancellationToken)).Apply(stored);
