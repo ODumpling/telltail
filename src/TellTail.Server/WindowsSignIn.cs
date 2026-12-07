@@ -496,11 +496,9 @@ internal sealed class WindowsSignIn(
             return (user, Denied("the user is disabled"));
         }
 
-        if (await users.IsLockedOutAsync(user))
-        {
-            logger.LogInformation("Windows sign-in refused for {UserName}: locked out", user.UserName);
-            return (user, Denied("locked out after too many failed attempts"));
-        }
+        // The password lockout isn't checked: a Kerberos ticket isn't a password guess, and anyone can send wrong passwords
+        // on the form (for a directory-linked user, to the directory), so honouring it would let them refuse the user's
+        // Windows sign-in, again and again. The lockout still holds on the password form.
 
         if (Options.Roles.Count > 0)
         {

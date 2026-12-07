@@ -142,7 +142,12 @@ internal static class ExternalSignIn
             return RateLimitPartition.GetFixedWindowLimiter(client, _ => Window(perMinute));
         }
 
-        var networks = http.RequestServices.GetRequiredService<NetworkLimits>().For(policy, perMinute * NetworkMultiplier);
+        if (http.RequestServices.GetRequiredService<NetworkLimits>().For(policy, perMinute * NetworkMultiplier) is not { } networks)
+        {
+            // Shutting down: the per-address tier alone.
+            return RateLimitPartition.GetFixedWindowLimiter(client, _ => Window(perMinute));
+        }
+
         return RateLimitPartition.Get(client, _ => new TwoTierLimiter(new FixedWindowRateLimiter(Window(perMinute)), networks, network));
     }
 
@@ -178,20 +183,27 @@ internal static class ExternalSignIn
     /// </summary>
     internal sealed class NetworkLimits : IDisposable
     {
-        private readonly Dictionary<string, PartitionedRateLimiter<string>> policies = [];
+        private readonly Dictionary<string, NetworkTier> policies = [];
+        private bool disposed;
 
-        public PartitionedRateLimiter<string> For(string policy, int perMinute)
+        /// <summary>The /64 tier of <paramref name="policy"/>; null once disposed (the server is shutting down).</summary>
+        public NetworkTier? For(string policy, int perMinute)
         {
             lock (policies)
             {
-                if (!policies.TryGetValue(policy, out var limiter))
+                if (disposed)
                 {
-                    limiter = PartitionedRateLimiter.Create<string, string>(network =>
-                        RateLimitPartition.GetFixedWindowLimiter(network, _ => Window(perMinute)));
-                    policies.Add(policy, limiter);
+                    return null;
                 }
 
-                return limiter;
+                if (!policies.TryGetValue(policy, out var tier))
+                {
+                    tier = new NetworkTier(PartitionedRateLimiter.Create<string, string>(network =>
+                        RateLimitPartition.GetFixedWindowLimiter(network, _ => Window(perMinute))));
+                    policies.Add(policy, tier);
+                }
+
+                return tier;
             }
         }
 
@@ -199,9 +211,10 @@ internal static class ExternalSignIn
         {
             lock (policies)
             {
-                foreach (var limiter in policies.Values)
+                disposed = true;
+                foreach (var tier in policies.Values)
                 {
-                    limiter.Dispose();
+                    tier.Limiter.Dispose();
                 }
 
                 policies.Clear();
@@ -210,11 +223,23 @@ internal static class ExternalSignIn
     }
 
     /// <summary>
+    /// A policy's /64 limiter, and the lock its clients take to pass both tiers at once (<see cref="TwoTierLimiter"/>).
+    /// </summary>
+    internal sealed class NetworkTier(PartitionedRateLimiter<string> limiter)
+    {
+        public PartitionedRateLimiter<string> Limiter { get; } = limiter;
+
+        public Lock Gate { get; } = new();
+    }
+
+    /// <summary>
     /// An IPv6 client's limit: its own window, then its /64's. A request its own window turns down, or that arrives while
     /// the /64's is used up, takes nothing from the other, so one address over its limit never uses up its network's (and
-    /// the middleware trying again after a refusal costs nothing). Replenished by the middleware, like its own limiters.
+    /// the middleware trying again after a refusal costs nothing). The /64's clients pass both tiers under its lock, so
+    /// none can take the /64's last permit between another's check and its acquiring. Replenished by the middleware, like
+    /// its own limiters.
     /// </summary>
-    private sealed class TwoTierLimiter(FixedWindowRateLimiter client, PartitionedRateLimiter<string> networks, string network)
+    private sealed class TwoTierLimiter(FixedWindowRateLimiter client, NetworkTier tier, string network)
         : ReplenishingRateLimiter
     {
         public override bool IsAutoReplenishing => false;
@@ -228,6 +253,14 @@ internal static class ExternalSignIn
         public override RateLimiterStatistics? GetStatistics() => client.GetStatistics();
 
         protected override RateLimitLease AttemptAcquireCore(int permitCount)
+        {
+            lock (tier.Gate)
+            {
+                return AttemptAcquireBoth(tier.Limiter, permitCount);
+            }
+        }
+
+        private RateLimitLease AttemptAcquireBoth(PartitionedRateLimiter<string> networks, int permitCount)
         {
             if (networks.GetStatistics(network) is { } shared && shared.CurrentAvailablePermits < permitCount)
             {

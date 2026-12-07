@@ -162,7 +162,7 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | `Auth:Ldap:Timeout` | `00:00:10` | Longest connecting and each search may take (at least 1 millisecond); on Linux each bind and StartTLS too (it sets the OpenLDAP client's timeouts). A whole sign-in (connect, binds, searches) is given up after three times this and answers `503` (on Windows a bind isn't bounded by it otherwise) |
 | `Auth:Ldap:MaxConcurrentSignIns` | `16` | Most sign-ins waiting for the directory at once (each holds a thread); further sign-ins answer `503` at once until one ends |
 | `Auth:Ldap:DisplayName` | `directory` | Login page: "Use your TellTail or … account" |
-| `Auth:Ldap:PasswordSignIn` | `true` | Directory accounts sign in with their password on the login form. `false`: the directory only serves `Auth:Windows:LdapGroups` lookups |
+| `Auth:Ldap:PasswordSignIn` | `true` | Directory accounts sign in with their password on the login form. `false`: the directory only serves `Auth:Windows:LdapGroups` lookups (recommended when the form isn't needed: wrong passwords on it are binds that count toward the directory's own lockout) |
 | `Auth:Ldap:AutoProvision` | `false` | Create unknown users on their first sign-in |
 | `Auth:Ldap:LinkLocalUsers` | `false` | Link a local user whose user name equals the directory account's only `UserNameAttribute` value exactly (ignoring ASCII case) to that account the first time it signs in (their TellTail password is removed). Never links an Admin. Until linked, their sign-ins send the typed password to the directory first |
 | `Auth:Ldap:DefaultRole` | `Viewer` | Role for new users and for mapped users whose groups match nothing; `none` refuses them |

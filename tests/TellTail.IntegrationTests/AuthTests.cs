@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data;
 using TellTail.Server;
 
@@ -162,6 +163,49 @@ public sealed class AuthTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Unauthorized, locked.StatusCode);
         Assert.Contains("Too many", (await locked.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("title").GetString(), StringComparison.Ordinal);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/events", Ct)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Refusals_without_a_password_check_hash_one_all_the_same()
+    {
+        await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Auth:LoginAttemptsPerMinute"] = "100" });
+        var admin = server.CreateAuthenticatedClient();
+        var standIn = server.Services.GetRequiredService<StandInPassword>();
+        foreach (var name in new[] { "carol", "dave" })
+        {
+            (await admin.PostAsJsonAsync("/api/users", new { userName = name, password = TellTailFactory.AdminPassword, role = "Viewer" }, Ct))
+                .EnsureSuccessStatusCode();
+        }
+
+        var client = server.CreateClient();
+        client.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        async Task<int> StandInChecksAsync(string userName, string password)
+        {
+            var before = standIn.Verifications;
+            var response = await client.PostAsJsonAsync("/api/auth/login", new { userName, password }, Ct);
+            Assert.NotEqual(HttpStatusCode.TooManyRequests, response.StatusCode);
+            return standIn.Verifications - before;
+        }
+
+        // A wrong password is checked against the user's hash; an unknown user name against the stand-in.
+        Assert.Equal(0, await StandInChecksAsync("carol", "a wrong password"));
+        Assert.Equal(1, await StandInChecksAsync("nobody", "a wrong password"));
+
+        // Disabled: refused before the password is checked, so it is checked against the stand-in.
+        var users = (await admin.GetFromJsonAsync<JsonElement>("/api/users", Ct)).EnumerateArray();
+        var carol = users.Single(u => u.GetProperty("userName").GetString() == "carol").GetProperty("id").GetString();
+        (await admin.PatchAsJsonAsync($"/api/users/{carol}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+        Assert.Equal(1, await StandInChecksAsync("carol", "a wrong password"));
+        Assert.Equal(1, await StandInChecksAsync("carol", TellTailFactory.AdminPassword));
+
+        // Locked out: likewise.
+        for (var i = 0; i < 5; i++)
+        {
+            await StandInChecksAsync("dave", "a wrong password");
+        }
+
+        Assert.Equal(1, await StandInChecksAsync("dave", "a wrong password"));
+        Assert.Equal(1, await StandInChecksAsync("dave", TellTailFactory.AdminPassword));
     }
 
     [Fact]

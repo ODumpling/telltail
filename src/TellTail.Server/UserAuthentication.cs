@@ -152,6 +152,7 @@ public static class UserAuthentication
             limiter.AddPolicy(LoginRateLimit, http => ExternalSignIn.ClientLimit(http, LoginRateLimit, Math.Max(1, options.LoginAttemptsPerMinute)));
         });
         builder.Services.AddSingleton<ExternalSignIn.NetworkLimits>();
+        builder.Services.AddSingleton<StandInPassword>();
 
         builder.Services.AddSingleton<UserGate>();
         return builder;

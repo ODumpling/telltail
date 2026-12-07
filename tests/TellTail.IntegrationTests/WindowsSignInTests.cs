@@ -921,6 +921,14 @@ public sealed class WindowsSignInTests : IAsyncDisposable
 
         var response = await browser.GetAsync(LoginPath, Ct);
 
+        // Off Windows the handler asks GSSAPI, which answers NTLM only with the gss-ntlmssp mechanism installed; without
+        // it the token reaches the handler (it isn't refused as NTLM) and the handshake fails.
+        if (!OperatingSystem.IsWindows() && response.StatusCode == HttpStatusCode.Redirect)
+        {
+            Assert.Equal("/login?error=failed", response.Headers.Location?.OriginalString);
+            Assert.Skip("GSSAPI here can't answer NTLM (no gss-ntlmssp).");
+        }
+
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
         var challenge = Assert.Single(response.Headers.WwwAuthenticate);
         Assert.Equal("Negotiate", challenge.Scheme);
@@ -1125,6 +1133,42 @@ public sealed class WindowsSignInTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Unauthorized, lockedOut.Status);
         Assert.Contains("Too many failed sign-in attempts", lockedOut.Body, StringComparison.Ordinal);
         Assert.Equal(lockedOut, await PasswordAnswerAsync(server, "carol", TellTailFactory.AdminPassword));
+    }
+
+    [Fact]
+    public async Task Wrong_directory_passwords_lock_the_form_but_not_windows_sign_in()
+    {
+        _directory.Add("alice", "alice-secret", dn: AliceDn);
+        var server = Server(
+            [("AutoProvision", "true"), ("LdapGroups", "true")], ldap: true, extra: [("Auth:LoginAttemptsPerMinute", "100")]);
+        var admin = server.CreateAuthenticatedClient();
+        var account = new FakeWindowsAccount("alice@CORP.EXAMPLE.COM");
+        await SignInAsync(server, account);
+        Assert.True((await Users(admin)).Single(u => u.UserName == "alice").Ldap);
+
+        // Anyone can send five wrong passwords for alice: the form locks her out, her directory password too.
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, await PasswordLoginAsync(server, "alice", "a wrong password"));
+        }
+
+        var lockedOut = await PasswordAnswerAsync(server, "alice", "a wrong password");
+        Assert.Equal(HttpStatusCode.Unauthorized, lockedOut.Status);
+        Assert.Contains("Too many failed sign-in attempts", lockedOut.Body, StringComparison.Ordinal);
+        Assert.Equal(lockedOut, await PasswordAnswerAsync(server, "alice", "alice-secret"));
+
+        // A Kerberos ticket isn't a password guess: Windows sign-in doesn't honour the lockout.
+        var (response, browser) = await SignInAsync(server, account);
+        Assert.Equal("/events", response.Headers.Location?.OriginalString);
+        Assert.Equal("alice", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+        Assert.Equal(lockedOut, await PasswordAnswerAsync(server, "alice", "alice-secret"));
+
+        // A disabled user is still refused.
+        var alice = (await Users(admin)).Single(u => u.UserName == "alice");
+        (await admin.PatchAsJsonAsync($"/api/users/{alice.Id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
+        (response, _) = await SignInAsync(server, account);
+        Assert.Equal("/login?error=denied", response.Headers.Location?.OriginalString);
+        Assert.Equal(("auth.login", "user", "alice", "Windows: the user is disabled"), (await Audit(admin, "outcome=failure"))[0]);
     }
 
     /// <summary>

@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -19,6 +18,7 @@ public static class AuthEndpoints
 
     public static IEndpointRouteBuilder MapAuthEndpoints(this IEndpointRouteBuilder app)
     {
+        app.ServiceProvider.GetRequiredService<StandInPassword>().Warm();
         var auth = app.MapGroup(Path).AllowAnonymous();
         auth.MapGet("/state", GetState).WithName("GetAuthState");
         auth.MapPost("/setup", Setup).WithName("Setup").RequireRateLimiting(UserAuthentication.LoginRateLimit);
@@ -109,7 +109,8 @@ public static class AuthEndpoints
     /// user name is a directory user's, else with the TellTail password.
     /// </summary>
     private static async Task<IResult> Login(
-        Credentials request, HttpContext http, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit, CancellationToken cancellationToken)
+        Credentials request, HttpContext http, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit,
+        StandInPassword standIn, CancellationToken cancellationToken)
     {
         var userName = request.UserName?.Trim() ?? "";
         if (http.RequestServices.GetService<LdapAuthentication.LdapSignIn>() is { } ldap
@@ -126,13 +127,20 @@ public static class AuthEndpoints
             if (hasPassword)
             {
                 result = await signIn.PasswordSignInAsync(user!, request.Password, isPersistent: false, lockoutOnFailure: true);
+                if (result.IsNotAllowed || result.IsLockedOut)
+                {
+                    // Refused before the password was hashed: hash one all the same, so a disabled user's answer takes as
+                    // long as a wrong password's.
+                    standIn.Verify(signIn.UserManager.PasswordHasher, request.Password);
+                }
             }
             else
             {
                 // An unknown user, or one without a TellTail password (Windows, single sign-on, directory): no password can
                 // be right, so nothing counts toward the lockout, which would also refuse their own sign-in (anyone could
-                // lock them out). Checked against a stand-in hash all the same, so the answer takes as long as a wrong one.
-                VerifyStandInHash(signIn.UserManager, request.Password);
+                // lock them out). Checked against a stand-in hash all the same, so the answer takes about as long as a
+                // wrong one.
+                standIn.Verify(signIn.UserManager.PasswordHasher, request.Password);
             }
         }
 
@@ -159,17 +167,6 @@ public static class AuthEndpoints
         return TypedResults.Problem(
             statusCode: StatusCodes.Status401Unauthorized,
             title: result.IsLockedOut ? "Too many failed sign-in attempts. Try again in a few minutes." : "Invalid user name or password.");
-    }
-
-    /// <summary>A hash of a random password, made once by the server's password hasher.</summary>
-    private static string? standInHash;
-
-    /// <summary>Checks <paramref name="password"/> against <see cref="standInHash"/>: the work of a wrong password, for none.</summary>
-    private static void VerifyStandInHash(UserManager<TellTailUser> users, string password)
-    {
-        var user = new TellTailUser();
-        var hash = standInHash ??= users.PasswordHasher.HashPassword(user, Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)));
-        users.PasswordHasher.VerifyHashedPassword(user, hash, password);
     }
 
     private static async Task<IResult> Logout(HttpContext http, SignInManager<TellTailUser> signIn, IAuditLog audit, CancellationToken cancellationToken)
