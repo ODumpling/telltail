@@ -46,6 +46,15 @@ describe('propertyFilter', () => {
   })
 })
 
+describe('propertyFilter on computed fields', () => {
+  it('writes $name, and nothing for a name TQL can’t write', () => {
+    expect(propertyFilter({ computed: 'user' }, 'alice', 'include')).toBe("$user = 'alice'")
+    expect(propertyFilter({ computed: 'kb' }, 2.5, 'exclude')).toBe('$kb != 2.5')
+    expect(propertyFilter({ computed: 'user' }, null, 'include')).toBe('$user = null')
+    expect(propertyFilter({ computed: 'a-b' }, 1, 'include')).toBeNull()
+  })
+})
+
 describe('appendFilter', () => {
   it.each(fixture.combined.map((c) => [c.filter, c.clause, c.expected] as const))(
     '%j and %j',

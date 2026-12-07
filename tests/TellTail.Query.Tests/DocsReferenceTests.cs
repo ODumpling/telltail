@@ -118,6 +118,11 @@ public sealed class DocsReferenceTests
         Assert.Equal($"{TqlParser.MaxListLength}", limits["Values in one `in [...]` list"]);
         Assert.Equal($"{TqlParser.MaxElementSteps}", limits["`[?]` and `[*]` in one property path"]);
         Assert.Equal($"{TqlParser.MinBucket.TotalSeconds:0}s to {TqlParser.MaxBucket.TotalDays:0}d", limits["`time()` bucket width"]);
+        Assert.Equal($"{ComputedFields.MaxDefinitionLength} characters", limits["Computed field definition"]);
+        Assert.Equal($"{ComputedFields.MaxCount}", limits["Computed fields"]);
+        Assert.Equal(
+            $"{ComputedFields.MaxExpansion} characters",
+            limits["Computed field definitions one query's references add (each reference counts its definition's length)"]);
     }
 
     /// <summary>Every line of every <c>```tql</c> block on every page is a valid filter (events or spans) or aggregate query.</summary>
@@ -142,14 +147,24 @@ public sealed class DocsReferenceTests
         Assert.True(count > 20, $"Only {count} TQL examples found; is docs-site copied to the test output?");
     }
 
+    /// <summary>The computed fields the docs' examples name (every page uses these, as defined on the computed fields page).</summary>
+    private static readonly ComputedFields Computed = new(
+    [
+        ("user", ComputedFields.RegexDefinition("@Message", @"user=(\w+)")),
+        ("order_id", ComputedFields.RegexDefinition("@Message", @"order (\d+)")),
+        ("kb", "Bytes / 1024"),
+        ("route", "Http.Route"),
+        ("outcome", "if StatusCode >= 500 then 'error' else 'ok'"),
+    ]);
+
     private static string? Parses(string query)
     {
         if (TqlParser.IsAggregate(query))
         {
-            return Try(() => TqlParser.ParseAggregate(query));
+            return Try(() => TqlParser.ParseAggregate(query, Computed));
         }
 
-        return Try(() => TqlParser.Parse(query)) is { } eventsError && Try(() => TqlParser.Parse(query, TqlTarget.Spans)) is not null
+        return Try(() => TqlParser.Parse(query, computed: Computed)) is { } eventsError && Try(() => TqlParser.Parse(query, TqlTarget.Spans)) is not null
             ? eventsError
             : null;
     }

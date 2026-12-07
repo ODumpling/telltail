@@ -49,6 +49,7 @@ public static class MetadataStorage
         builder.Services.AddScoped<AuditLogStore>();
         builder.Services.AddScoped<DashboardService>();
         builder.Services.AddScoped<SignalService>();
+        builder.Services.AddScoped<ComputedFieldService>();
         builder.Services.AddScoped<WorkspaceService>();
         builder.Services.AddScoped<PinService>();
         builder.Services.AddScoped<QueryHistoryService>();

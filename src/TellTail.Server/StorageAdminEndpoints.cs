@@ -123,7 +123,9 @@ public static class StorageAdminEndpoints
         if (group == UsageGroup.Filter)
         {
             // Signals in their list order (by title); ones whose filter no longer parses, and any past the caps (on signals
-            // and on their filters' text, which keeps the query within the size a store takes), are skipped.
+            // and on their filters' text with the computed field definitions they use written out, which keeps the query
+            // within the size a store takes), are skipped.
+            var computed = await signals.ComputedFieldsAsync(cancellationToken);
             var counted = new List<Signal>();
             var filters = new List<Predicate>();
             var (skipped, text) = (0, 0);
@@ -132,7 +134,7 @@ public static class StorageAdminEndpoints
                 Predicate filter;
                 try
                 {
-                    filter = TqlParser.Parse(signal.Filter);
+                    filter = TqlParser.Parse(signal.Filter, computed: computed);
                 }
                 catch (TqlException)
                 {
@@ -140,7 +142,8 @@ public static class StorageAdminEndpoints
                     continue;
                 }
 
-                if (filters.Count == EventUsageQuery.MaxFilters || text + signal.Filter.Length > EventUsageQuery.MaxFilterText)
+                var length = signal.Filter.Length + computed.Expansion(signal.Filter);
+                if (filters.Count == EventUsageQuery.MaxFilters || text + length > EventUsageQuery.MaxFilterText)
                 {
                     skipped++;
                     continue;
@@ -148,7 +151,7 @@ public static class StorageAdminEndpoints
 
                 counted.Add(signal);
                 filters.Add(filter);
-                text += signal.Filter.Length;
+                text += length;
             }
 
             // Nothing to count: no scan (the total stays 0).

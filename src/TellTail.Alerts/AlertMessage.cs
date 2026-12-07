@@ -42,7 +42,7 @@ public sealed record AlertMessage(
     {
         var rule = n.Rule;
         var title = n.Group is { } group ? $"{rule.Title} — {group.Name}" : rule.Title;
-        var valueName = ValueNameOf(rule.Query);
+        var valueName = ValueNameOf(rule.Query, n.Computed);
         var condition = AlertCondition.Describe(rule, valueName);
         var value = n.Kind == AlertNotificationKind.Test ? null : n.Value?.ToString(CultureInfo.InvariantCulture) ?? "no value";
         var (status, summary) = n.Kind switch
@@ -55,7 +55,7 @@ public sealed record AlertMessage(
         return new AlertMessage(
             n, title, status, summary, valueName, value, condition, AlertDuration.Format(rule.Window), Time(n.At),
             n.FiringSince is { } since ? Time(since) : null, rule.Query,
-            EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)], n.Group),
+            EventsLink(publicUrl, rule.Query, n.At - rule.Window, n.At, [.. rule.Signals.Select(s => s.Id)], n.Group, n.Computed),
             SignalFilter.Describe(rule.Signals),
             n.Group?.Name);
     }
@@ -67,10 +67,12 @@ public sealed record AlertMessage(
     /// <c>{publicUrl}/events?filter=…&amp;signals=…&amp;from=…&amp;to=…</c>: the events the rule counts (a
     /// <c>select</c>'s <c>where</c>, else the filter itself, narrowed by <paramref name="signalIds"/>), and for a
     /// <paramref name="group"/> its key values (those that are text, numbers, booleans or missing, and not shortened).
-    /// Null if <paramref name="publicUrl"/> isn't an absolute http(s) URL.
+    /// Null if <paramref name="publicUrl"/> isn't an absolute http(s) URL. <paramref name="computed"/>: the computed fields
+    /// the query may use (none if null).
     /// </summary>
     public static string? EventsLink(
-        string? publicUrl, string query, DateTimeOffset from, DateTimeOffset to, IReadOnlyCollection<int>? signalIds = null, AlertGroupKey? group = null)
+        string? publicUrl, string query, DateTimeOffset from, DateTimeOffset to, IReadOnlyCollection<int>? signalIds = null, AlertGroupKey? group = null,
+        ComputedFields? computed = null)
     {
         if (string.IsNullOrWhiteSpace(publicUrl) || !Uri.TryCreate(publicUrl.Trim(), UriKind.Absolute, out var root)
             || (root.Scheme != Uri.UriSchemeHttp && root.Scheme != Uri.UriSchemeHttps))
@@ -78,11 +80,11 @@ public sealed record AlertMessage(
             return null;
         }
 
-        var filter = Filter(query);
-        if (group is not null && GroupFilter(group) is { } narrowed)
+        var filter = Filter(query, computed);
+        if (group is not null && GroupFilter(group, computed) is { } narrowed)
         {
             var combined = filter is { Length: > 0 } ? $"({filter}) and {narrowed}" : narrowed;
-            filter = Parses(combined) ? combined : filter;
+            filter = Parses(combined, computed) ? combined : filter;
         }
 
         var signals = signalIds is { Count: > 0 }
@@ -96,7 +98,7 @@ public sealed record AlertMessage(
     private static string Instant(DateTimeOffset at) =>
         Uri.EscapeDataString(at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture));
 
-    private static string? Filter(string query)
+    private static string? Filter(string query, ComputedFields? computed)
     {
         if (!TqlParser.IsAggregate(query))
         {
@@ -105,7 +107,7 @@ public sealed record AlertMessage(
 
         try
         {
-            return AlertQuery.Parse(query).Where is { } where ? query.Substring(where.Span.Start, where.Span.Length) : null;
+            return AlertQuery.Parse(query, computed).Where is { } where ? query.Substring(where.Span.Start, where.Span.Length) : null;
         }
         catch (TqlException)
         {
@@ -114,7 +116,7 @@ public sealed record AlertMessage(
     }
 
     /// <summary><c>@Service = 'checkout' and Status = 500</c> for a group's key values; null if none can be written.</summary>
-    private static string? GroupFilter(AlertGroupKey group)
+    private static string? GroupFilter(AlertGroupKey group, ComputedFields? computed)
     {
         try
         {
@@ -133,7 +135,7 @@ public sealed record AlertMessage(
 
                 // Each condition on its own, so one that doesn't parse (a type the property can't compare with) only
                 // leaves its key out.
-                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part))
+                if (literal is not null && $"{key.Name} = {literal}" is var part && Parses(part, computed))
                 {
                     parts.Add(part);
                 }
@@ -147,11 +149,11 @@ public sealed record AlertMessage(
         }
     }
 
-    private static bool Parses(string filter)
+    private static bool Parses(string filter, ComputedFields? computed)
     {
         try
         {
-            TqlParser.Parse(filter);
+            TqlParser.Parse(filter, computed: computed ?? ComputedFields.Empty);
             return true;
         }
         catch (TqlException)
@@ -160,11 +162,11 @@ public sealed record AlertMessage(
         }
     }
 
-    private static string ValueNameOf(string query)
+    private static string ValueNameOf(string query, ComputedFields? computed)
     {
         try
         {
-            return AlertQuery.Parse(query).Aggregates[0].ToString();
+            return AlertQuery.Parse(query, computed).Aggregates[0].ToString();
         }
         catch (TqlException)
         {

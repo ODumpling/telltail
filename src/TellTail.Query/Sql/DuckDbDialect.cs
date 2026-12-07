@@ -46,6 +46,11 @@ public sealed class DuckDbDialect : ISqlDialect
 
     public string Matches(string expression, string pattern) => $"regexp_matches({expression}, {pattern})";
 
+    // RegexPattern's group is group 1, so the pattern's first is 2. regexp_extract gives '' when nothing matches, so
+    // whether it matches is tested first. The group number is ours, not query text.
+    public string Extract(string expression, string pattern, int groups) =>
+        $"CASE WHEN regexp_matches({expression}, {pattern}) THEN regexp_extract({expression}, {pattern}, {(groups > 0 ? 2 : 1)}) END";
+
     // Integers keep their text; a non-integer JSON number (1.0, 1e2) is keyed by its double value.
     public string JsonText(string column, string path) =>
         $"CASE json_type({column}, {path}) WHEN 'DOUBLE' THEN {NumberKey($"CAST(json_extract_string({column}, {path}) AS DOUBLE)")} "

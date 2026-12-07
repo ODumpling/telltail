@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TellTail.Data;
 using TellTail.Data.Alerts;
+using TellTail.Data.Computed;
 
 namespace TellTail.Alerts;
 
@@ -125,7 +126,8 @@ public sealed partial class AlertRunner(
         IReadOnlyList<AlertHistoryEntry> entries;
         try
         {
-            entries = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().EvaluateAsync(rule, now, cancellationToken);
+            var computed = await db.LoadComputedFieldsAsync(cancellationToken);
+            entries = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().EvaluateAsync(rule, now, computed, cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -174,7 +176,8 @@ public sealed partial class AlertRunner(
             return null;
         }
 
-        var entry = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().TestAsync(rule, time.GetUtcNow(), cancellationToken);
+        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
+        var entry = await scope.ServiceProvider.GetRequiredService<AlertEvaluator>().TestAsync(rule, time.GetUtcNow(), computed, cancellationToken);
         try
         {
             using var hold = await restores.TryEnterAsync(generation, cancellationToken);

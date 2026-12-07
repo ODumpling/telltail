@@ -26,6 +26,7 @@ import { Route as SettingsAccessTokensRouteImport } from './routes/settings.acce
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
 import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
 import { Route as SettingsBackupRouteImport } from './routes/settings.backup'
+import { Route as SettingsComputedFieldsRouteImport } from './routes/settings.computed-fields'
 import { Route as SettingsForwardingRouteImport } from './routes/settings.forwarding'
 import { Route as SettingsIngestFiltersRouteImport } from './routes/settings.ingest-filters'
 import { Route as SettingsLookupTablesRouteImport } from './routes/settings.lookup-tables'
@@ -126,6 +127,11 @@ const SettingsBackupRoute = SettingsBackupRouteImport.update({
   path: '/backup',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsComputedFieldsRoute = SettingsComputedFieldsRouteImport.update({
+  id: '/computed-fields',
+  path: '/computed-fields',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsForwardingRoute = SettingsForwardingRouteImport.update({
   id: '/forwarding',
   path: '/forwarding',
@@ -212,6 +218,7 @@ export interface FileRoutesByFullPath {
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/backup': typeof SettingsBackupRoute
+  '/settings/computed-fields': typeof SettingsComputedFieldsRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/lookup-tables': typeof SettingsLookupTablesRoute
@@ -244,6 +251,7 @@ export interface FileRoutesByTo {
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/backup': typeof SettingsBackupRoute
+  '/settings/computed-fields': typeof SettingsComputedFieldsRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/lookup-tables': typeof SettingsLookupTablesRoute
@@ -278,6 +286,7 @@ export interface FileRoutesById {
   '/settings/api-keys': typeof SettingsApiKeysRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/backup': typeof SettingsBackupRoute
+  '/settings/computed-fields': typeof SettingsComputedFieldsRoute
   '/settings/forwarding': typeof SettingsForwardingRoute
   '/settings/ingest-filters': typeof SettingsIngestFiltersRoute
   '/settings/lookup-tables': typeof SettingsLookupTablesRoute
@@ -313,6 +322,7 @@ export interface FileRouteTypes {
     | '/settings/api-keys'
     | '/settings/audit-log'
     | '/settings/backup'
+    | '/settings/computed-fields'
     | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/lookup-tables'
@@ -345,6 +355,7 @@ export interface FileRouteTypes {
     | '/settings/api-keys'
     | '/settings/audit-log'
     | '/settings/backup'
+    | '/settings/computed-fields'
     | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/lookup-tables'
@@ -378,6 +389,7 @@ export interface FileRouteTypes {
     | '/settings/api-keys'
     | '/settings/audit-log'
     | '/settings/backup'
+    | '/settings/computed-fields'
     | '/settings/forwarding'
     | '/settings/ingest-filters'
     | '/settings/lookup-tables'
@@ -536,6 +548,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsBackupRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/computed-fields': {
+      id: '/settings/computed-fields'
+      path: '/computed-fields'
+      fullPath: '/settings/computed-fields'
+      preLoaderRoute: typeof SettingsComputedFieldsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/forwarding': {
       id: '/settings/forwarding'
       path: '/forwarding'
@@ -642,6 +661,7 @@ interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsAuditLogRoute: typeof SettingsAuditLogRoute
   SettingsBackupRoute: typeof SettingsBackupRoute
+  SettingsComputedFieldsRoute: typeof SettingsComputedFieldsRoute
   SettingsForwardingRoute: typeof SettingsForwardingRoute
   SettingsIngestFiltersRoute: typeof SettingsIngestFiltersRoute
   SettingsLookupTablesRoute: typeof SettingsLookupTablesRoute
@@ -661,6 +681,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsAuditLogRoute: SettingsAuditLogRoute,
   SettingsBackupRoute: SettingsBackupRoute,
+  SettingsComputedFieldsRoute: SettingsComputedFieldsRoute,
   SettingsForwardingRoute: SettingsForwardingRoute,
   SettingsIngestFiltersRoute: SettingsIngestFiltersRoute,
   SettingsLookupTablesRoute: SettingsLookupTablesRoute,

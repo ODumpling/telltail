@@ -38,6 +38,7 @@ public static class ApiEndpoints
         api.MapPluginEndpoints();
         api.MapDashboardEndpoints();
         api.MapSignalEndpoints();
+        api.MapComputedFieldEndpoints();
         api.MapTemplateEndpoints();
         api.MapWorkspaceEndpoints();
         api.MapPinEndpoints();

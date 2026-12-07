@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using TellTail.Data;
+using TellTail.Data.Computed;
 using TellTail.Data.Dashboards;
 using TellTail.Query;
 
@@ -33,9 +34,11 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     public async Task<(Dashboard? Dashboard, Dictionary<string, string[]>? Errors)> CreateAsync(
         DashboardInput input, CancellationToken cancellationToken = default)
     {
+        // One that uses computed fields is checked and saved holding their lock, so none it uses goes meanwhile.
+        await using var locked = UsesComputedFields(input) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var now = time.GetUtcNow();
         var dashboard = new Dashboard { Title = "", CreatedAt = now };
-        if (Apply(input, dashboard) is { } errors)
+        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken)) is { } errors)
         {
             return (null, errors);
         }
@@ -43,6 +46,11 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         dashboard.UpdatedAt = now;
         db.Dashboards.Add(dashboard);
         await db.SaveChangesAsync(cancellationToken);
+        if (locked is not null)
+        {
+            await locked.CommitAsync(cancellationToken);
+        }
+
         return (dashboard, null);
     }
 
@@ -54,6 +62,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     public async Task<(Dashboard? Before, Dashboard? Dashboard, Dictionary<string, string[]>? Errors, bool Conflict)> UpdateAsync(
         int id, DashboardInput input, CancellationToken cancellationToken = default)
     {
+        await using var locked = UsesComputedFields(input) ? await db.LockComputedFieldsAsync(cancellationToken) : null;
         var dashboard = await db.Dashboards.SingleOrDefaultAsync(d => d.Id == id, cancellationToken);
         if (dashboard is null)
         {
@@ -77,7 +86,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             UpdatedAt = dashboard.UpdatedAt,
             Version = dashboard.Version,
         };
-        if (Apply(input, dashboard) is { } errors)
+        if (Apply(input, dashboard, await db.LoadComputedFieldsAsync(cancellationToken)) is { } errors)
         {
             return (null, null, errors, false);
         }
@@ -95,15 +104,23 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             return (null, null, null, true);
         }
 
+        if (locked is not null)
+        {
+            await locked.CommitAsync(cancellationToken);
+        }
+
         return (before, dashboard, null, false);
     }
+
+    private static bool UsesComputedFields(DashboardInput input) =>
+        ComputedFieldStore.UseComputedFields(input.Panels?.Select(p => p?.Query) ?? []);
 
     /// <summary>False if it doesn't exist.</summary>
     public async Task<bool> DeleteAsync(int id, CancellationToken cancellationToken = default) =>
         await db.Dashboards.Where(d => d.Id == id).ExecuteDeleteAsync(cancellationToken) > 0;
 
     /// <summary>Copies valid input onto <paramref name="dashboard"/>; returns the errors instead if any field is invalid.</summary>
-    private static Dictionary<string, string[]>? Apply(DashboardInput input, Dashboard dashboard)
+    private static Dictionary<string, string[]>? Apply(DashboardInput input, Dashboard dashboard, ComputedFields computed)
     {
         var errors = new Dictionary<string, string[]>();
 
@@ -134,7 +151,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         var panels = new List<DashboardPanel>();
         for (var i = 0; i < inputs.Count && i < Dashboard.MaxPanels; i++)
         {
-            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors) is { } panel)
+            if (Panel(inputs[i], $"panels[{i.ToString(CultureInfo.InvariantCulture)}]", errors, computed) is { } panel)
             {
                 panels.Add(panel);
             }
@@ -152,7 +169,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         return null;
     }
 
-    private static DashboardPanel? Panel(PanelInput? input, string key, Dictionary<string, string[]> errors)
+    private static DashboardPanel? Panel(PanelInput? input, string key, Dictionary<string, string[]> errors, ComputedFields computed)
     {
         var count = errors.Count;
         input ??= new PanelInput(null, null, null, null, null);
@@ -172,7 +189,7 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             try
             {
-                TqlParser.ParseAggregate(query);
+                TqlParser.ParseAggregate(query, computed);
             }
             catch (TqlException ex)
             {

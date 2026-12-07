@@ -35,9 +35,10 @@ public sealed class BackupTests : IDisposable
     private static readonly string[] BackedUp =
     [
         "AlertGroups", "AlertHistory", "AlertRuleChannels", "AlertRuleSignals", "AlertRules", "ApiKeys", "AspNetRoleClaims", "AspNetRoles",
-        "AspNetUserClaims", "AspNetUserLogins", "AspNetUserRoles", "AspNetUserTokens", "AspNetUsers", "Dashboards", "ForwardingOutputs",
-        "HttpChecks", "IngestFilterSettings", "LookupTables", "NotificationChannels", "PinnedEvents", "PipelineSettings", "PluginInstances", "QueryHistory", "RedactionSettings",
-        "RetentionSettings", "Signals", "UserAccessTokens", "WorkspaceDashboards", "WorkspaceDefaults", "WorkspaceSignals", "Workspaces",
+        "AspNetUserClaims", "AspNetUserLogins", "AspNetUserRoles", "AspNetUserTokens", "AspNetUsers", "ComputedFields", "Dashboards",
+        "ForwardingOutputs", "HttpChecks", "IngestFilterSettings", "LookupTables", "NotificationChannels", "PinnedEvents", "PipelineSettings",
+        "PluginInstances", "QueryHistory", "RedactionSettings", "RetentionSettings", "Signals", "UserAccessTokens", "WorkspaceDashboards",
+        "WorkspaceDefaults", "WorkspaceSignals", "Workspaces",
     ];
 
     private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "UsedSamlMessages"];
@@ -608,8 +609,8 @@ public sealed class BackupTests : IDisposable
         var entries = (await admin.GetFromJsonAsync<JsonElement>("/api/audit?action=backup", Ct)).GetProperty("entries").EnumerateArray().ToList();
         Assert.Equal([AuditActions.BackupRestore, AuditActions.BackupCreate], entries.Select(e => e.GetProperty("action").GetString()));
         Assert.All(entries, e => Assert.Equal("admin", e.GetProperty("actor").GetProperty("name").GetString()));
-        Assert.Matches(@"^\d+ rows in 31 tables; schema \w+$", entries[1].GetProperty("details").GetString());
-        Assert.Matches(@"^\d+ rows in 31 tables from a backup taken .+ \(schema \w+, Sqlite\)$", entries[0].GetProperty("details").GetString());
+        Assert.Matches(@"^\d+ rows in 32 tables; schema \w+$", entries[1].GetProperty("details").GetString());
+        Assert.Matches(@"^\d+ rows in 32 tables from a backup taken .+ \(schema \w+, Sqlite\)$", entries[0].GetProperty("details").GetString());
         Assert.DoesNotContain(Passphrase, string.Join("\n", entries.Select(e => e.GetRawText())), StringComparison.Ordinal);
     }
 

@@ -40,7 +40,8 @@ public static class QueryHistoryEndpoints
     /// crowd out good ones. Not audited: like running the query itself, it changes nothing but the caller's own list.
     /// </summary>
     private static async Task<IResult> Record(
-        QueryInput request, HttpContext http, IOptions<AuthOptions> auth, QueryHistoryService history, CancellationToken cancellationToken)
+        QueryInput request, HttpContext http, IOptions<AuthOptions> auth, QueryHistoryService history, SignalService signals,
+        CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var kind = ParseKind(request.Kind);
@@ -54,7 +55,7 @@ public static class QueryHistoryEndpoints
         {
             errors["query"] = ["Enter a query."];
         }
-        else if (kind is { } k && Validate(k, query) is { } queryError)
+        else if (kind is { } k && Validate(k, query, await signals.ComputedFieldsAsync(cancellationToken)) is { } queryError)
         {
             errors["query"] = [queryError];
         }
@@ -99,21 +100,24 @@ public static class QueryHistoryEndpoints
     internal static string? UserId(ClaimsPrincipal user, IOptions<AuthOptions> auth) =>
         auth.Value.Enabled && user.GetRole() is not null ? user.FindFirstValue(ClaimTypes.NameIdentifier) : null;
 
-    /// <summary>Why <paramref name="query"/> isn't valid TQL of <paramref name="kind"/>, or null if it is.</summary>
-    private static string? Validate(QueryKind kind, string query)
+    /// <summary>
+    /// Why <paramref name="query"/> isn't valid TQL of <paramref name="kind"/> (with the <paramref name="computed"/> fields), or
+    /// null if it is.
+    /// </summary>
+    private static string? Validate(QueryKind kind, string query, ComputedFields computed)
     {
         try
         {
             switch (kind)
             {
                 case QueryKind.Aggregates:
-                    TqlParser.ParseAggregate(query);
+                    TqlParser.ParseAggregate(query, computed);
                     break;
                 case QueryKind.Traces:
                     TqlParser.Parse(query, TqlTarget.Spans);
                     break;
                 default:
-                    TqlParser.Parse(query);
+                    TqlParser.Parse(query, computed: computed);
                     break;
             }
 

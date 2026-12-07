@@ -109,7 +109,11 @@ public sealed partial class AlertEvaluator(
     /// Tracked, with its <see cref="AlertRule.Channels"/>, <see cref="AlertRule.ChannelStates"/>,
     /// <see cref="AlertRule.Groups"/> and <see cref="AlertRule.Signals"/> (which narrow its query).
     /// </param>
-    public async Task<IReadOnlyList<AlertHistoryEntry>> EvaluateAsync(AlertRule rule, DateTimeOffset now, CancellationToken cancellationToken)
+    /// <param name="now">The end of the window.</param>
+    /// <param name="computed">The computed fields the query and signals may use, as they are now.</param>
+    /// <param name="cancellationToken">Stops the evaluation.</param>
+    public async Task<IReadOnlyList<AlertHistoryEntry>> EvaluateAsync(
+        AlertRule rule, DateTimeOffset now, ComputedFields computed, CancellationToken cancellationToken)
     {
         var entries = new List<AlertHistoryEntry>();
         rule.LastEvaluatedAt = now;
@@ -118,7 +122,7 @@ public sealed partial class AlertEvaluator(
         AlertGroupResult? groups = null;
         try
         {
-            query = QueryOf(rule);
+            query = QueryOf(rule, computed);
             if (query.GroupBy.Count > 0)
             {
                 groups = await QueryTimeout.RunAsync(
@@ -149,7 +153,7 @@ public sealed partial class AlertEvaluator(
         }
 
         rule.LastError = null;
-        var evaluation = new Evaluation();
+        var evaluation = new Evaluation { Computed = computed };
         var delivered = groups is null
             ? await EvaluateRuleAsync(rule, value, now, evaluation, entries, cancellationToken)
             : await EvaluateGroupsAsync(rule, query, groups, now, evaluation, entries, cancellationToken);
@@ -162,11 +166,14 @@ public sealed partial class AlertEvaluator(
         return entries;
     }
 
-    /// <summary>Sends a test notification for the rule (its saved settings) and returns the history entry.</summary>
-    public async Task<AlertHistoryEntry> TestAsync(AlertRule rule, DateTimeOffset now, CancellationToken cancellationToken)
+    /// <summary>
+    /// Sends a test notification for the rule (its saved settings) and returns the history entry. <paramref name="computed"/>:
+    /// the computed fields its query may use, for the message.
+    /// </summary>
+    public async Task<AlertHistoryEntry> TestAsync(AlertRule rule, DateTimeOffset now, ComputedFields? computed, CancellationToken cancellationToken)
     {
         var (delivery, error) = await notifications.SendAsync(
-            new AlertNotification(AlertNotificationKind.Test, rule, null, now, null), cancellationToken);
+            new AlertNotification(AlertNotificationKind.Test, rule, null, now, null) { Computed = computed }, cancellationToken);
         return Entry(rule, null, now, AlertHistoryKind.Test, null, delivery, error);
     }
 
@@ -255,13 +262,13 @@ public sealed partial class AlertEvaluator(
         return errors.Length == 0 ? null : Truncate(string.Join("; ", errors));
     }
 
-    private static AggregateQuery QueryOf(AlertRule rule)
+    private static AggregateQuery QueryOf(AlertRule rule, ComputedFields computed)
     {
-        var query = AlertQuery.Parse(rule.Query);
+        var query = AlertQuery.Parse(rule.Query, computed);
         if (rule.Signals.Count > 0)
         {
             // Narrowed by the rule's signals as they are now, combined as on every other read path.
-            var (where, error) = SignalFilter.Combine(rule.Signals, query.Where);
+            var (where, error) = SignalFilter.Combine(rule.Signals, query.Where, computed);
             query = error is null ? query with { Where = where } : throw new InvalidOperationException(error);
         }
 
@@ -781,6 +788,7 @@ public sealed partial class AlertEvaluator(
             Gate = gate.For(rule, series.Group?.Id, stored: series.Group is not { } created || !evaluation.Created.Contains(created.Id)),
             SingleAttempt = once.Count > 0 ? once : null,
             ChannelFiringSince = shown,
+            Computed = evaluation.Computed,
         };
 
         // A group's resolve stays due on a channel that failed (or was skipped): see Unresolved.
@@ -957,5 +965,8 @@ public sealed partial class AlertEvaluator(
 
         /// <summary>The groups this evaluation created (not stored yet).</summary>
         public HashSet<string> Created { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>The computed fields the rule's query and signals may use.</summary>
+        public ComputedFields? Computed { get; init; }
     }
 }

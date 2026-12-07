@@ -244,6 +244,23 @@ public sealed record ResourceProperty(string Key, TextSpan Span) : Property(Span
         "@Resource." + (Key.Split('.') is var keys && keys.All(k => TqlNames.Quote(k, first: false) == k) ? Key : TqlNames.Quote(Key));
 }
 
+/// <summary>
+/// <c>$name</c>: a computed field (see <see cref="ComputedFields"/>), standing for <see cref="Value"/>, its definition
+/// parsed from the field's own text. It is a property, so it goes wherever one does (comparisons, <c>in</c>, text matches,
+/// <c>has()</c>, aggregates, <c>group by</c>); its type is its definition's. Over the event, it holds exactly what its
+/// definition holds: a comparison with it is <see cref="ValueComparison"/>'s (or, when the definition is a property,
+/// <see cref="Alias"/>, that property's own).
+/// </summary>
+/// <param name="Name">The field's name as defined (a query may spell it in another case).</param>
+/// <param name="Value">The definition: a property, or a number or text expression of the event's properties.</param>
+public sealed record ComputedProperty(string Name, Operand Value, TextSpan Span) : Property(Span)
+{
+    /// <summary>The property the field stands for when its definition is just one (<c>Http.Request.Path</c>); else null.</summary>
+    public Property? Alias => Value as Property;
+
+    public override string ToString() => "$" + Name;
+}
+
 /// <summary>How property names are written in TQL.</summary>
 public static class TqlNames
 {
@@ -437,6 +454,13 @@ public enum TqlFunction
     /// <c>'boolean'</c>, <c>'null'</c>, <c>'object'</c> or <c>'array'</c>; null when it is missing.
     /// </summary>
     TypeOf,
+
+    /// <summary>
+    /// <c>extract(text, 'regex')</c>: of the first match of the regular expression (a <see cref="TqlRegex"/> pattern, a
+    /// string literal) in the text, its first capturing group, or the whole match when it has none; null when it doesn't
+    /// match (or the text has none). A group that didn't take part in the match is empty text.
+    /// </summary>
+    Extract,
 }
 
 public static class TqlFunctionExtensions
@@ -452,6 +476,7 @@ public static class TqlFunctionExtensions
         TqlFunction.HourOfDay => "hour_of_day",
         TqlFunction.DayOfWeek => "day_of_week",
         TqlFunction.TypeOf => "typeof",
+        TqlFunction.Extract => "extract",
         _ => throw new ArgumentOutOfRangeException(nameof(function), function, null),
     };
 
@@ -465,7 +490,7 @@ public static class TqlFunctionExtensions
     /// <summary>The type of value the function gives.</summary>
     public static ValueTypes Result(this TqlFunction function) => function switch
     {
-        TqlFunction.Lower or TqlFunction.Upper or TqlFunction.Substring or TqlFunction.TypeOf => ValueTypes.String,
+        TqlFunction.Lower or TqlFunction.Upper or TqlFunction.Substring or TqlFunction.TypeOf or TqlFunction.Extract => ValueTypes.String,
         _ => ValueTypes.Number,
     };
 
@@ -531,10 +556,12 @@ public static class OperandExtensions
 {
     /// <summary>
     /// The types of value <paramref name="operand"/> can hold: one for literals, built-ins, resource attributes and
-    /// arithmetic; <see cref="ValueTypes.Any"/> for attributes; <see cref="ValueTypes.None"/> for <c>null</c>.
+    /// arithmetic; <see cref="ValueTypes.Any"/> for attributes; <see cref="ValueTypes.None"/> for <c>null</c>; a computed
+    /// field's definition's.
     /// </summary>
     public static ValueTypes Types(this Operand operand) => operand switch
     {
+        ComputedProperty c => c.Value.Types(),
         NullLiteral => ValueTypes.None,
         StringLiteral => ValueTypes.String,
         AggregateValue { Aggregate.Function: AggregateFunction.First or AggregateFunction.Last } a => a.Aggregate.Argument?.Types() ?? ValueTypes.Any,
@@ -568,6 +595,7 @@ public static class OperandExtensions
     /// </summary>
     public static ColumnType KeyType(this Operand operand) => operand switch
     {
+        ComputedProperty c => c.Value.KeyType(),
         BuiltInProperty { Field: BuiltIn.EventType or BuiltIn.Duration } => ColumnType.Number,
         BuiltInProperty or ResourceProperty => ColumnType.String,
         Property => ColumnType.Json,
