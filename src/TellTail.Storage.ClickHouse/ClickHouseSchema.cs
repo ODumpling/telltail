@@ -155,7 +155,25 @@ public static class ClickHouseSchema
             ORDER BY (name, series_id, timestamp)
             SETTINGS materialize_ttl_recalculate_only = 1
             """);
+
+        // Error groups: the fingerprint ingest gives an event with an exception or a span with status Error (null for rows
+        // stored before). The bloom filters let a group's lookups (its events, a sample, alert queries) skip granules.
+        yield return (5,
+            """
+            ALTER TABLE events
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
+        yield return (6,
+            """
+            ALTER TABLE spans
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
     }
+
+    /// <summary>Every step's version, in order: a database migrated to the latest has these in <see cref="MigrationsTable"/>.</summary>
+    public static IReadOnlyList<int> Versions => [.. Steps().Select(s => s.Version)];
 
     private static string Identifier(string name) => "`" + name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("`", "\\`", StringComparison.Ordinal) + "`";
 }

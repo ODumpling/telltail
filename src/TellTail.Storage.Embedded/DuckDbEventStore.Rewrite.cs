@@ -31,6 +31,12 @@ public sealed partial class DuckDbEventStore
     public Func<bool> RewritesAllowed { get; set; } = () => true;
 
     /// <summary>
+    /// For tests: the format segment files are written in from now on (<see cref="SegmentInfo.Format"/>); an older one
+    /// stands in for files written before a column existed.
+    /// </summary>
+    internal int WriteFormat { get; set; } = SegmentInfo.CurrentFormat;
+
+    /// <summary>
     /// Merges small segments: those whose newest row falls in the same finished UTC hour (while its day is still
     /// running), or the same finished UTC day, become one segment per group, holding at most <paramref name="maxRows"/>
     /// rows; segments with at least half that many are left alone. Rows <paramref name="policy"/> has expired as of
@@ -148,8 +154,8 @@ public sealed partial class DuckDbEventStore
         await using var connection = await OpenConnectionAsync(cancellationToken);
         var writtenAt = DateTimeOffset.UtcNow;
         var id = Guid.CreateVersion7(writtenAt);
-        var source = $"read_parquet([{string.Join(", ", inputs.Select(s => Literal(FullPath(s.Path))))}])";
-        var (relativePath, bytes, shredded, bloom) = await WriteSegmentFileAsync(
+        var source = SegmentRows(signal, inputs.Select(s => (s.Path, s.Format))) + " AS s";
+        var (relativePath, bytes, shredded, bloom, format) = await WriteSegmentFileAsync(
             connection, signal, source, expiry is null ? null : $"NOT ({expiry.Sql})", expiry?.Parameters ?? [], id, writtenAt, cancellationToken);
         var output = $"read_parquet({Literal(FullPath(relativePath))})";
 
@@ -192,7 +198,7 @@ public sealed partial class DuckDbEventStore
                 {
                     await using var register = connection.CreateCommand();
                     register.CommandText = RegisterSegmentSql(signal, output);
-                    AddRegisterParameters(register, id, relativePath, bytes, writtenAt, shredded, bloom);
+                    AddRegisterParameters(register, id, relativePath, bytes, writtenAt, shredded, bloom, format);
                     await register.ExecuteNonQueryAsync(cancellationToken);
                 }
 
@@ -227,10 +233,10 @@ public sealed partial class DuckDbEventStore
     /// Writes the rows of <paramref name="source"/> (a table or <c>read_parquet</c>) matching <paramref name="where"/> as a
     /// segment file: <c>&lt;folder&gt;/yyyy/MM/dd/seg-&lt;id&gt;.parquet</c>, zstd, sorted by the signal's sort key, flushed to
     /// disk before it gets its final name, with the attributes it shreds (DuckDbEventStore.Shredding.cs), then its token
-    /// bloom sidecar (DuckDbEventStore.Blooms.cs). Uncataloged: the caller registers both (or deletes them). The only
-    /// writer of segment files, for seals and rewrites alike.
+    /// bloom sidecar (DuckDbEventStore.Blooms.cs). Uncataloged: the caller registers both (or deletes them), with the
+    /// format written (<see cref="WriteFormat"/>). The only writer of segment files, for seals and rewrites alike.
     /// </summary>
-    private async Task<(string RelativePath, long Bytes, IReadOnlyList<ShreddedProperty> Shredded, string? Bloom)> WriteSegmentFileAsync(
+    private async Task<(string RelativePath, long Bytes, IReadOnlyList<ShreddedProperty> Shredded, string? Bloom, int Format)> WriteSegmentFileAsync(
         DuckDBConnection connection, Signal signal, string source, string? where, IReadOnlyList<SqlParameter> parameters,
         Guid id, DateTimeOffset writtenAt, CancellationToken cancellationToken)
     {
@@ -239,6 +245,7 @@ public sealed partial class DuckDbEventStore
         var path = FullPath(relativePath);
         var tempPath = path + TempSuffix;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var format = WriteFormat;
         try
         {
             var shredded = await ChooseShreddedAsync(connection, signal, source, where, parameters, cancellationToken);
@@ -249,7 +256,7 @@ public sealed partial class DuckDbEventStore
             {
                 var shredColumns = ShredColumns(shredded);
                 copy.CommandText =
-                    $"COPY (SELECT {signal.Columns}{shredColumns.Sql} FROM {source}{(where is null ? "" : " WHERE " + where)} ORDER BY {signal.SortKey}) " +
+                    $"COPY (SELECT {signal.FileColumns(format)}{shredColumns.Sql} FROM {source}{(where is null ? "" : " WHERE " + where)} ORDER BY {signal.SortKey}) " +
                     $"TO {Literal(tempPath)} (FORMAT parquet, COMPRESSION zstd)";
                 foreach (var parameter in parameters)
                 {
@@ -272,7 +279,7 @@ public sealed partial class DuckDbEventStore
 
             File.Move(tempPath, path);
             var bytes = new FileInfo(path).Length;
-            return (relativePath, bytes, shredded, await WriteBloomAsync(connection, signal, relativePath, cancellationToken));
+            return (relativePath, bytes, shredded, await WriteBloomAsync(connection, signal, relativePath, cancellationToken), format);
         }
         catch
         {
@@ -291,14 +298,16 @@ public sealed partial class DuckDbEventStore
                {signal.Levels},
                $sealed_at,
                map($shredded_names, $shredded_types),
-               $bloom
+               $bloom,
+               $format
         FROM {source}
         """;
 
     private static void AddRegisterParameters(
         DuckDBCommand command, Guid id, string relativePath, long bytes, DateTimeOffset sealedAt, IReadOnlyList<ShreddedProperty> shredded,
-        string? bloom)
+        string? bloom, int format)
     {
+        command.Parameters.Add(new DuckDBParameter("format", format));
         command.Parameters.Add(new DuckDBParameter("shredded_names", shredded.Select(p => p.Name).ToList()));
         command.Parameters.Add(new DuckDBParameter("shredded_types", shredded.Select(p => p.Type.ToString()).ToList()));
         command.Parameters.Add(new DuckDBParameter("bloom", (object?)bloom ?? DBNull.Value));

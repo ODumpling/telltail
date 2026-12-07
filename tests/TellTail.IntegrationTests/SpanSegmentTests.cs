@@ -65,7 +65,7 @@ public sealed class SpanSegmentTests : IDisposable
         await duck.OpenAsync(Ct);
         Assert.Equal(
             ["trace_id", "span_id", "parent_span_id", "name", "kind", "start", "duration_ns", "status", "status_message",
-             "attributes", "events", "links", "service", "environment", "resource", "ingested_at", "api_key_id"],
+             "attributes", "events", "links", "service", "environment", "resource", "ingested_at", "api_key_id", "error_group"],
             await Strings(duck, $"SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{file}'))"));
         Assert.Equal(["ZSTD"], await Strings(duck, $"SELECT DISTINCT compression FROM parquet_metadata('{file}')"));
         Assert.Equal(

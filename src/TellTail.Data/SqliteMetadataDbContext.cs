@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Design;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using TellTail.Data.Audit;
+using TellTail.Data.Errors;
 using TellTail.Data.Users;
 
 namespace TellTail.Data;
@@ -25,6 +26,12 @@ public sealed class SqliteMetadataDbContext(DbContextOptions<SqliteMetadataDbCon
 
         // Expired SAML messages are deleted by time.
         modelBuilder.Entity<UsedSamlMessage>().Property(m => m.ExpiresAt).HasConversion(new DateTimeOffsetToBinaryConverter());
+
+        // Error groups are found by when their row was made or their status last changed (new-or-regressed alert rules,
+        // and each node's refresh of resolved groups).
+        var errorGroup = modelBuilder.Entity<ErrorGroup>();
+        errorGroup.Property(g => g.CreatedAt).HasConversion(new DateTimeOffsetToBinaryConverter());
+        errorGroup.Property(g => g.StatusChangedAt).HasConversion(new DateTimeOffsetToBinaryConverter());
     }
 }
 

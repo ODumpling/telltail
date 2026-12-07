@@ -126,7 +126,8 @@ public static class AlertEndpoints
         }
 
         var signals = rule!.Signals.Count > 0 ? $"; signals: {string.Join(", ", rule.Signals.Select(s => s.Title).Order())}" : "";
-        await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), $"Query: {rule.Query}{signals}", cancellationToken: cancellationToken);
+        var created = rule.Kind == AlertRuleKind.ErrorGroups ? "Error groups: " + ErrorGroupAlerts.Describe(rule) : $"Query: {rule.Query}{signals}";
+        await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), created, cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)));
     }
@@ -191,6 +192,9 @@ public static class AlertEndpoints
         var changed = new (string Name, bool Changed)[]
         {
             ("title", before.Title != after.Title),
+            ("kind", before.Kind != after.Kind),
+            ("service", before.ErrorGroupService != after.ErrorGroupService),
+            ("environment", before.ErrorGroupEnvironment != after.ErrorGroupEnvironment),
             ("query", before.Query != after.Query),
             ("condition", before.Operator != after.Operator || !before.Threshold.Equals(after.Threshold)),
             ("window", before.Window != after.Window),
@@ -300,7 +304,10 @@ public static class AlertEndpoints
             editor || error is null ? error : ViewerDeliveryError(rule),
             groups),
         rule.CreatedAt,
-        rule.UpdatedAt);
+        rule.UpdatedAt,
+        rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : "query",
+        rule.ErrorGroupService,
+        rule.ErrorGroupEnvironment);
     }
 
     /// <summary>What Viewers see instead of a delivery error (which can echo a channel's URL).</summary>
@@ -342,6 +349,9 @@ public static class AlertEndpoints
 
     /// <param name="ChannelIds">The channels notified (see <c>GET /api/alerts/channels</c>).</param>
     /// <param name="SignalIds">The signals narrowing the query (OR within a group, AND across groups).</param>
+    /// <param name="Kind"><c>query</c>, or <c>errorGroups</c> (new or regressed error groups; no query, condition, window or signals).</param>
+    /// <param name="Service">An error-group rule's service; null for any (and for a query rule).</param>
+    /// <param name="Environment">An error-group rule's environment; null for any (and for a query rule).</param>
     public sealed record AlertRuleDto(
         int Id,
         string Title,
@@ -356,7 +366,10 @@ public static class AlertEndpoints
         int[] SignalIds,
         AlertStateDto State,
         DateTimeOffset CreatedAt,
-        DateTimeOffset UpdatedAt);
+        DateTimeOffset UpdatedAt,
+        string Kind = "query",
+        string? Service = null,
+        string? Environment = null);
 
     /// <param name="Status"><c>ok</c> or <c>firing</c> (a grouped rule: firing while any group is).</param>
     /// <param name="LastValue">A grouped rule: the value of the group furthest past the threshold.</param>
