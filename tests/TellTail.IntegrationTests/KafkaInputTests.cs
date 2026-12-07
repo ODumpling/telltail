@@ -1,0 +1,657 @@
+using System.Diagnostics.Metrics;
+using System.Net.Http.Json;
+using System.Text;
+using Confluent.Kafka;
+using Confluent.Kafka.Admin;
+using DotNet.Testcontainers.Builders;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using OpenTelemetry.Proto.Collector.Logs.V1;
+using OpenTelemetry.Proto.Common.V1;
+using OpenTelemetry.Proto.Logs.V1;
+using Testcontainers.Redpanda;
+using TellTail.Core.Events;
+using TellTail.Ingest.Otlp;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// The Kafka consumer's batching, offset commits and failure handling (<see cref="KafkaConsumer"/>) against a fake client
+/// and sink: no broker.
+/// </summary>
+public sealed class KafkaConsumerTests
+{
+    private static readonly TopicPartition P0 = new("logs", 0);
+    private static readonly TopicPartition P1 = new("logs", 1);
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Offsets_are_committed_only_once_the_batch_is_stored()
+    {
+        var client = new FakeKafkaClient(P0, P1);
+        client.Write(P0, Clef("a"), Clef("b"), Clef("c"));
+        client.Write(P1, Clef("d"), Clef("e"));
+        var sink = new FakeSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var options = Options(maxBatchMessages: 5);
+        options.ApiKey = "tt_key";
+        options.Properties["site"] = "dc1";
+
+        await using var run = Run(options, client, sink);
+        await Until(() => sink.Calls == 1);
+        await Task.Delay(100, Ct);
+        Assert.Empty(client.Commits);
+
+        sink.Gate.SetResult();
+        await Until(() => client.Commits.Count == 1);
+        Assert.Equal([new TopicPartitionOffset(P0, 3), new TopicPartitionOffset(P1, 2)], client.Commits[0].OrderBy(o => o.Partition.Value));
+        Assert.Equal(["a", "b", "c", "d", "e"], sink.Stored.Select(e => e.Message).Order());
+        Assert.All(sink.Stored, e => Assert.Equal("dc1", e.Attributes["site"].GetString()));
+        Assert.Equal(["tt_key"], sink.ApiKeys.Distinct());
+        Assert.Null(run.Status.LastError);
+        Assert.NotNull(run.Status.LastSuccessAt);
+    }
+
+    [Fact]
+    public async Task A_batch_that_is_not_stored_is_not_committed_and_is_read_again()
+    {
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, Clef("a"), Clef("b"));
+        var sink = new FakeSink { Failures = 1 };
+
+        await using var run = Run(Options(maxBatchMessages: 2), client, sink);
+        await Until(() => client.Commits.Count == 1);
+
+        Assert.Equal([new TopicPartitionOffset(P0, 0)], client.Seeks);
+        Assert.Equal(2, sink.Calls);
+        Assert.Equal(["a", "b"], sink.Stored.Select(e => e.Message));
+        Assert.Equal([new TopicPartitionOffset(P0, 2)], client.Commits[0]);
+    }
+
+    [Fact]
+    public async Task Messages_that_cant_be_read_are_skipped_and_committed()
+    {
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, Clef("a"), Encoding.UTF8.GetBytes("not json"), null, Encoding.UTF8.GetBytes(new string(' ', 100) + "{\"@t\":\"2026-12-07T10:00:00Z\",\"@m\":\"big\"}"), Clef("b"));
+        var sink = new FakeSink();
+        var options = Options(maxBatchMessages: 5);
+        options.MaxMessageBytes = 100;
+
+        await using var run = Run(options, client, sink);
+        await Until(() => client.Commits.Count == 1);
+
+        Assert.Equal(["a", "b"], sink.Stored.Select(e => e.Message));
+        Assert.Equal([new TopicPartitionOffset(P0, 5)], client.Commits[0]);
+    }
+
+    [Fact]
+    public async Task Messages_of_a_partition_revoked_before_they_are_stored_are_left_to_its_next_owner()
+    {
+        var client = new FakeKafkaClient(P0, P1);
+        client.Write(P0, Clef("a"), Clef("b"));
+        client.Write(P1, Clef("c"), Clef("d"));
+        client.RevokeAfter(4, P1);
+        var sink = new FakeSink();
+        var options = Options(maxBatchMessages: 100);
+        options.MaxBatchDelay = TimeSpan.FromMilliseconds(200);
+
+        await using var run = Run(options, client, sink);
+        await Until(() => client.Commits.Count == 1);
+
+        Assert.Equal(["a", "b"], sink.Stored.Select(e => e.Message));
+        Assert.Equal([new TopicPartitionOffset(P0, 2)], client.Commits[0]);
+    }
+
+    [Fact]
+    public async Task While_the_queue_is_full_the_partitions_are_paused_and_polled_then_resumed()
+    {
+        var client = new FakeKafkaClient(P0, P1);
+        client.Write(P0, Clef("a"));
+        client.Write(P1, Clef("b"));
+        var sink = new FakeSink { FullTimes = 3 };
+
+        await using var run = Run(Options(maxBatchMessages: 2), client, sink);
+        await Until(() => client.Commits.Count == 1);
+
+        Assert.Equal([P0, P1], client.PausedCalls.SelectMany(p => p).Order(Comparer));
+        Assert.Equal([P0, P1], client.ResumedCalls.SelectMany(p => p).Order(Comparer));
+        Assert.True(client.Polls >= 3, "the client was polled while waiting");
+        Assert.Equal(["a", "b"], sink.Stored.Select(e => e.Message).Order());
+    }
+
+    [Fact]
+    public async Task A_failed_commit_is_counted_and_the_consumer_goes_on()
+    {
+        var client = new FakeKafkaClient(P0) { FailCommits = 1 };
+        client.Write(P0, Clef("a"));
+        var sink = new FakeSink();
+
+        await using var run = Run(Options(maxBatchMessages: 1), client, sink);
+        await Until(() => run.Status.LastError is not null);
+        Assert.Contains("Committing offsets failed", run.Status.LastError, StringComparison.Ordinal);
+
+        client.Write(P0, Clef("b"));
+        await Until(() => client.Commits.Count == 1);
+        Assert.Equal([new TopicPartitionOffset(P0, 2)], client.Commits[0]);
+        Assert.Null(run.Status.LastError);
+    }
+
+    [Fact]
+    public async Task A_fatal_client_error_starts_a_new_client()
+    {
+        var first = new FakeKafkaClient(P0) { FatalOnConsume = "broker fenced this member" };
+        var second = new FakeKafkaClient(P0);
+        second.Write(P0, Clef("a"));
+        var factory = new FakeFactory(first, second);
+        var sink = new FakeSink();
+        var status = new InputStatus("kafka", "orders");
+        using var meter = new Meter("test");
+        var consumer = new KafkaConsumer(
+            Options(maxBatchMessages: 1), factory, sink, new KafkaInputMetrics(meter), status, "telltail-test", TimeProvider.System, NullLogger<KafkaConsumer>.Instance);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        var running = Task.Run(() => consumer.RunAsync(stop.Token), CancellationToken.None);
+        await Until(() => second.Commits.Count == 1, TimeSpan.FromSeconds(10));
+        await stop.CancelAsync();
+        await running;
+
+        Assert.True(first.Closed);
+        Assert.True(second.Closed);
+        Assert.Equal(["logs"], first.Subscribed);
+        Assert.Equal(["a"], sink.Stored.Select(e => e.Message));
+    }
+
+    private static readonly Comparer<TopicPartition> Comparer = Comparer<TopicPartition>.Create((a, b) => a.Partition.Value.CompareTo(b.Partition.Value));
+
+    private static KafkaConsumerOptions Options(int maxBatchMessages) => new()
+    {
+        Name = "orders",
+        BootstrapServers = "kafka:9092",
+        Topics = "logs",
+        Format = InputFormat.Clef,
+        MaxBatchMessages = maxBatchMessages,
+        MaxBatchDelay = TimeSpan.FromSeconds(30),
+    };
+
+    private static byte[] Clef(string message) => Encoding.UTF8.GetBytes($"{{\"@t\":\"2026-12-07T10:00:00Z\",\"@m\":\"{message}\"}}");
+
+    private static Running Run(KafkaConsumerOptions options, FakeKafkaClient client, FakeSink sink)
+    {
+        var meter = new Meter("test");
+        var status = new InputStatus("kafka", options.Name!);
+        var consumer = new KafkaConsumer(
+            options, new FakeFactory(client), sink, new KafkaInputMetrics(meter), status, "telltail-test", TimeProvider.System, NullLogger<KafkaConsumer>.Instance);
+        var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        // On a thread of its own: it only yields when it stores a batch.
+        return new Running(Task.Run(() => consumer.ConsumeAsync(client, stop.Token), CancellationToken.None), stop, status, meter);
+    }
+
+    private static async Task Until(Func<bool> condition, TimeSpan? timeout = null)
+    {
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(10));
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "timed out waiting");
+            await Task.Delay(10, Ct);
+        }
+    }
+
+    private sealed class Running(Task consuming, CancellationTokenSource stop, InputStatus status, Meter meter) : IAsyncDisposable
+    {
+        public InputStatus Status { get; } = status;
+
+        public async ValueTask DisposeAsync()
+        {
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => consuming);
+            stop.Dispose();
+            meter.Dispose();
+        }
+    }
+
+    /// <summary>Partitions as lists of messages with a read position each; seeks move it, commits are recorded.</summary>
+    internal sealed class FakeKafkaClient(params TopicPartition[] assigned) : IKafkaClient
+    {
+        private readonly Lock _lock = new();
+        private readonly Dictionary<TopicPartition, List<byte[]?>> _log = [];
+        private readonly Dictionary<TopicPartition, long> _position = [];
+        private readonly List<TopicPartition> _assigned = [.. assigned];
+        private readonly HashSet<TopicPartition> _paused = [];
+        private readonly List<TopicPartition> _revoked = [];
+        private (int After, TopicPartition Partition)? _revoke;
+        private int _consumed;
+
+        public List<IReadOnlyList<TopicPartitionOffset>> Commits { get; } = [];
+
+        public List<TopicPartitionOffset> Seeks { get; } = [];
+
+        public List<IReadOnlyList<TopicPartition>> PausedCalls { get; } = [];
+
+        public List<IReadOnlyList<TopicPartition>> ResumedCalls { get; } = [];
+
+        public IReadOnlyList<string> Subscribed { get; private set; } = [];
+
+        public int Polls { get; private set; }
+
+        public int FailCommits { get; set; }
+
+        public string? FatalOnConsume { get; init; }
+
+        public Action<string, bool>? OnError { get; set; }
+
+        public bool Closed { get; private set; }
+
+        public IReadOnlyList<TopicPartition> Assignment
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return [.. _assigned];
+                }
+            }
+        }
+
+        public void Write(TopicPartition partition, params byte[]?[] values)
+        {
+            lock (_lock)
+            {
+                if (!_log.TryGetValue(partition, out var log))
+                {
+                    _log[partition] = log = [];
+                    _position[partition] = 0;
+                }
+
+                log.AddRange(values);
+            }
+        }
+
+        /// <summary>Revokes <paramref name="partition"/> in the poll after <paramref name="after"/> messages were read.</summary>
+        public void RevokeAfter(int after, TopicPartition partition) => _revoke = (after, partition);
+
+        public void Subscribe(IReadOnlyList<string> topics) => Subscribed = topics;
+
+        public KafkaRecord? Consume(TimeSpan timeout)
+        {
+            if (FatalOnConsume is { } fatal)
+            {
+                OnError?.Invoke(fatal, true);
+                return null;
+            }
+
+            lock (_lock)
+            {
+                Polls++;
+                if (_revoke is { } revoke && _consumed >= revoke.After)
+                {
+                    _revoke = null;
+                    _assigned.Remove(revoke.Partition);
+                    _revoked.Add(revoke.Partition);
+                }
+
+                foreach (var partition in _assigned.Where(p => !_paused.Contains(p)))
+                {
+                    if (_log.TryGetValue(partition, out var log) && _position[partition] < log.Count)
+                    {
+                        var offset = _position[partition]++;
+                        _consumed++;
+                        return new KafkaRecord(partition, offset, log[(int)offset]);
+                    }
+                }
+            }
+
+            Thread.Sleep(TimeSpan.FromMilliseconds(Math.Min(5, timeout.TotalMilliseconds)));
+            return null;
+        }
+
+        public IReadOnlyList<TopicPartition> TakeRevoked()
+        {
+            lock (_lock)
+            {
+                var revoked = _revoked.ToList();
+                _revoked.Clear();
+                return revoked;
+            }
+        }
+
+        public void Commit(IReadOnlyList<TopicPartitionOffset> offsets)
+        {
+            lock (_lock)
+            {
+                if (FailCommits > 0)
+                {
+                    FailCommits--;
+                    throw new KafkaException(ErrorCode.RebalanceInProgress);
+                }
+
+                Commits.Add(offsets);
+            }
+        }
+
+        public void Seek(TopicPartitionOffset offset)
+        {
+            lock (_lock)
+            {
+                Seeks.Add(offset);
+                _position[offset.TopicPartition] = offset.Offset.Value;
+            }
+        }
+
+        public void Pause(IReadOnlyList<TopicPartition> partitions)
+        {
+            lock (_lock)
+            {
+                PausedCalls.Add(partitions);
+                _paused.UnionWith(partitions);
+            }
+        }
+
+        public void Resume(IReadOnlyList<TopicPartition> partitions)
+        {
+            lock (_lock)
+            {
+                ResumedCalls.Add(partitions);
+                _paused.ExceptWith(partitions);
+            }
+        }
+
+        public long? Lag()
+        {
+            lock (_lock)
+            {
+                return _assigned.Sum(p => _log.TryGetValue(p, out var log) ? log.Count - _position[p] : 0);
+            }
+        }
+
+        public void Close() => Closed = true;
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class FakeFactory(params FakeKafkaClient[] clients) : IKafkaClientFactory
+    {
+        private int _next;
+
+        public IKafkaClient Create(KafkaConsumerOptions options, string clientId, Action<string, bool> onError)
+        {
+            var client = clients[Math.Min(_next++, clients.Length - 1)];
+            client.OnError = onError;
+            return client;
+        }
+    }
+
+    /// <summary>Records what it stores; can hold a store (<see cref="Gate"/>), fail it, or report a full queue first.</summary>
+    internal sealed class FakeSink : IInputSink
+    {
+        private readonly Lock _lock = new();
+
+        public List<LogEvent> Stored { get; } = [];
+
+        public List<string?> ApiKeys { get; } = [];
+
+        public int Calls;
+
+        public TaskCompletionSource? Gate { get; init; }
+
+        public int Failures { get; set; }
+
+        public int FullTimes { get; set; }
+
+        public async Task StoreAsync(
+            IReadOnlyList<LogEvent> events, string? apiKey, Func<CancellationToken, Task>? waitForRoom, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Calls);
+            while (FullTimes > 0)
+            {
+                FullTimes--;
+                await (waitForRoom ?? (_ => Task.CompletedTask))(cancellationToken);
+            }
+
+            if (Gate is not null)
+            {
+                await Gate.Task.WaitAsync(cancellationToken);
+            }
+
+            if (Failures > 0)
+            {
+                Failures--;
+                throw new InvalidOperationException("The store is down.");
+            }
+
+            lock (_lock)
+            {
+                Stored.AddRange(events);
+                ApiKeys.Add(apiKey);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// The Kafka consumers of a real server against a Redpanda broker (the Kafka protocol): CLEF and OTLP messages are
+/// stored and their offsets committed; two nodes in one group split the partitions. Skipped without Docker.
+/// </summary>
+public sealed class KafkaIngestTests : IAsyncDisposable
+{
+    private const string Group = "telltail-tests";
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly List<TellTailFactory> _servers = [];
+    private RedpandaContainer? _broker;
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var server in _servers)
+        {
+            await server.DisposeAsync();
+        }
+
+        if (_broker is not null)
+        {
+            await _broker.DisposeAsync();
+        }
+
+        SqliteConnection.ClearAllPools();
+    }
+
+    [Fact]
+    public async Task Clef_and_otlp_messages_are_stored_and_their_offsets_committed()
+    {
+        var brokers = await StartBrokerAsync();
+        await CreateTopicAsync(brokers, "clef-logs", partitions: 2);
+        await CreateTopicAsync(brokers, "otlp-logs", partitions: 1);
+        var run = Guid.NewGuid().ToString("N");
+        var server = Server(new()
+        {
+            ["Ingest:Kafka:Consumers:0:Name"] = "clef",
+            ["Ingest:Kafka:Consumers:0:BootstrapServers"] = brokers,
+            ["Ingest:Kafka:Consumers:0:Topics"] = "clef-logs",
+            ["Ingest:Kafka:Consumers:0:GroupId"] = Group,
+            ["Ingest:Kafka:Consumers:0:Format"] = "Clef",
+            ["Ingest:Kafka:Consumers:0:StartOffset"] = "Earliest",
+            ["Ingest:Kafka:Consumers:0:MaxBatchDelay"] = "00:00:00.100",
+            ["Ingest:Kafka:Consumers:0:Properties:source"] = "kafka",
+            ["Ingest:Kafka:Consumers:1:Name"] = "otlp",
+            ["Ingest:Kafka:Consumers:1:BootstrapServers"] = brokers,
+            ["Ingest:Kafka:Consumers:1:Topics"] = "otlp-logs",
+            ["Ingest:Kafka:Consumers:1:GroupId"] = Group,
+            ["Ingest:Kafka:Consumers:1:Format"] = "OtlpProtobuf",
+            ["Ingest:Kafka:Consumers:1:StartOffset"] = "Earliest",
+            ["Ingest:Kafka:Consumers:1:MaxBatchDelay"] = "00:00:00.100",
+        });
+
+        using (var producer = new ProducerBuilder<Null, byte[]>(new ProducerConfig { BootstrapServers = brokers, Acks = Acks.All }).Build())
+        {
+            for (var i = 0; i < 10; i++)
+            {
+                var value = $"{{\"@t\":\"2026-12-07T10:00:00Z\",\"@mt\":\"clef {{N}} {run}\",\"N\":{i}}}\n";
+                await producer.ProduceAsync(new TopicPartition("clef-logs", i % 2), new Message<Null, byte[]> { Value = Encoding.UTF8.GetBytes(value) }, Ct);
+            }
+
+            await producer.ProduceAsync("clef-logs", new Message<Null, byte[]> { Value = "not json"u8.ToArray() }, Ct);
+            await producer.ProduceAsync("otlp-logs", new Message<Null, byte[]> { Value = OtlpRequest($"otlp one {run}", $"otlp two {run}") }, Ct);
+        }
+
+        var events = await WaitForEventsAsync(server, run, 12);
+        Assert.Equal(12, events.Count);
+        Assert.Equal(10, events.Count(e => e.Attributes.TryGetValue("source", out var s) && s.GetString() == "kafka"));
+        Assert.Contains(events, e => e.Message == $"otlp two {run}" && e.Service == "checkout");
+
+        // Committed: the bad message too (it never holds up its partition).
+        await WaitForCommittedAsync(brokers, ("clef-logs", 11), ("otlp-logs", 1));
+    }
+
+    [Fact]
+    public async Task Two_nodes_in_one_group_split_the_partitions_and_store_each_message_once()
+    {
+        var brokers = await StartBrokerAsync();
+        await CreateTopicAsync(brokers, "shared-logs", partitions: 2);
+        var run = Guid.NewGuid().ToString("N");
+        Dictionary<string, string> settings = new()
+        {
+            ["Ingest:Kafka:Consumers:0:Name"] = "shared",
+            ["Ingest:Kafka:Consumers:0:BootstrapServers"] = brokers,
+            ["Ingest:Kafka:Consumers:0:Topics"] = "shared-logs",
+            ["Ingest:Kafka:Consumers:0:GroupId"] = Group,
+            ["Ingest:Kafka:Consumers:0:Format"] = "Json",
+            ["Ingest:Kafka:Consumers:0:StartOffset"] = "Earliest",
+            ["Ingest:Kafka:Consumers:0:MaxBatchDelay"] = "00:00:00.100",
+        };
+        var first = Server(settings);
+        var second = Server(settings);
+
+        // Both members have a partition before anything is written.
+        using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = brokers }).Build();
+        await Until(async () =>
+        {
+            var group = (await admin.DescribeConsumerGroupsAsync([Group])).ConsumerGroupDescriptions.Single();
+            return group.State == ConsumerGroupState.Stable && group.Members.Count == 2 && group.Members.All(m => m.Assignment.TopicPartitions.Count == 1);
+        });
+
+        using (var producer = new ProducerBuilder<Null, byte[]>(new ProducerConfig { BootstrapServers = brokers, Acks = Acks.All }).Build())
+        {
+            for (var i = 0; i < 20; i++)
+            {
+                await producer.ProduceAsync(
+                    new TopicPartition("shared-logs", i % 2), new Message<Null, byte[]> { Value = Encoding.UTF8.GetBytes($"{{\"message\":\"shared {i} {run}\"}}") }, Ct);
+            }
+        }
+
+        await WaitForCommittedAsync(brokers, ("shared-logs", 20));
+        var onFirst = await WaitForEventsAsync(first, run, 10);
+        var onSecond = await WaitForEventsAsync(second, run, 10);
+        Assert.Equal(10, onFirst.Count);
+        Assert.Equal(10, onSecond.Count);
+        Assert.Equal(20, onFirst.Concat(onSecond).Select(e => e.Message).Distinct().Count());
+    }
+
+    private TellTailFactory Server(Dictionary<string, string> settings)
+    {
+        var server = TellTailFactory.With(settings);
+        _servers.Add(server);
+        server.CreateAuthenticatedClient();
+        return server;
+    }
+
+    /// <summary>Starts Redpanda (skipping the test without Docker) and returns its bootstrap address.</summary>
+    private async Task<string> StartBrokerAsync()
+    {
+        try
+        {
+            _broker = new RedpandaBuilder("docker.redpanda.com/redpandadata/redpanda:v22.2.1").Build();
+            await _broker.StartAsync(Ct);
+        }
+        catch (DockerUnavailableException)
+        {
+            Assert.Skip("Docker is not available.");
+        }
+
+        return _broker.GetBootstrapAddress().Replace("PLAINTEXT://", "", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Creates the topic, retrying while the broker isn't ready yet (its "started" log line comes before it takes every
+    /// request), and waits until each partition has a leader: then producing and consuming work at once.
+    /// </summary>
+    private static async Task CreateTopicAsync(string brokers, string topic, int partitions)
+    {
+        using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = brokers }).Build();
+        await Until(async () =>
+        {
+            try
+            {
+                await admin.CreateTopicsAsync([new TopicSpecification { Name = topic, NumPartitions = partitions, ReplicationFactor = 1 }]);
+            }
+            catch (CreateTopicsException ex) when (ex.Results.All(r => r.Error.Code == ErrorCode.TopicAlreadyExists))
+            {
+            }
+            catch (KafkaException)
+            {
+                return false;
+            }
+
+            var metadata = admin.GetMetadata(topic, TimeSpan.FromSeconds(5)).Topics.Single();
+            return metadata.Error.Code == ErrorCode.NoError && metadata.Partitions.Count == partitions && metadata.Partitions.All(p => p.Leader >= 0);
+        });
+    }
+
+    /// <summary>Waits until the group's committed offsets add up to <c>Total</c> for each topic.</summary>
+    private static async Task WaitForCommittedAsync(string brokers, params (string Topic, long Total)[] expected)
+    {
+        using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = brokers }).Build();
+        await Until(async () =>
+        {
+            var offsets = (await admin.ListConsumerGroupOffsetsAsync([new ConsumerGroupTopicPartitions(Group, null)])).Single().Partitions;
+            return expected.All(e => offsets.Where(o => o.Topic == e.Topic && o.Offset >= 0).Sum(o => o.Offset.Value) == e.Total);
+        });
+    }
+
+    private static async Task<List<EventDto>> WaitForEventsAsync(TellTailFactory server, string run, int count)
+    {
+        var client = server.CreateAuthenticatedClient();
+        var filter = Uri.EscapeDataString($"@Message ci_contains '{run}'");
+        List<EventDto> events = [];
+        await Until(async () =>
+        {
+            events = (await client.GetFromJsonAsync<EventPageDto>($"/api/events?limit=100&filter={filter}", Ct))!.Events;
+            return events.Count >= count;
+        });
+
+        // A moment more, so an event stored twice would show up too.
+        await Task.Delay(500, Ct);
+        return (await client.GetFromJsonAsync<EventPageDto>($"/api/events?limit=100&filter={filter}", Ct))!.Events;
+    }
+
+    private static byte[] OtlpRequest(params string[] messages)
+    {
+        var scope = new ScopeLogs();
+        scope.LogRecords.AddRange(messages.Select(m => new LogRecord { Body = new AnyValue { StringValue = m }, SeverityNumber = SeverityNumber.Info }));
+        var request = new ExportLogsServiceRequest
+        {
+            ResourceLogs =
+            {
+                new ResourceLogs
+                {
+                    Resource = new OpenTelemetry.Proto.Resource.V1.Resource { Attributes = { new KeyValue { Key = "service.name", Value = new AnyValue { StringValue = "checkout" } } } },
+                    ScopeLogs = { scope },
+                },
+            },
+        };
+        return OtlpPayload.Encode(request, OtlpEncoding.Protobuf);
+    }
+
+    private static async Task Until(Func<Task<bool>> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        while (!await condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "timed out waiting");
+            await Task.Delay(250, Ct);
+        }
+    }
+}
