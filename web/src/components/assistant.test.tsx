@@ -195,6 +195,31 @@ describe('Assistant', () => {
     expect(await screen.findByText('Quote the text: @Level = \'Error\'')).toBeInTheDocument()
     expect(posts(fetchMock, '/api/assistant/explain-query')).toEqual([{ query: '@Level =', target: 'events' }])
   })
+
+  it('hides the filter’s error for a query from the assistant until it is applied', async () => {
+    // The proposed query is the applied filter itself: applying it fetches nothing new, so the same error must come back.
+    stubApi(
+      { enabled: true, dataSharing: false },
+      {
+        'GET /api/events?': () =>
+          Response.json({ title: 'Invalid filter', status: 400, errors: { filter: ['Expected a value'] }, position: 8, length: 0 }, { status: 400 }),
+        'POST /api/assistant/query': () => Response.json({ query: '@Level =', explanation: 'Same.' }),
+      },
+    )
+    const user = userEvent.setup()
+    renderApp('/events?filter=%40Level%20%3D')
+
+    expect(await screen.findByRole('button', { name: 'Explain this error' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Ask' }))
+    const panel = within(screen.getByRole('region', { name: 'Ask the assistant' }))
+    await user.type(panel.getByLabelText('Describe what you’re looking for'), 'errors')
+    await user.click(panel.getByRole('button', { name: 'Write query' }))
+    await user.click(await panel.findByRole('button', { name: 'Use this query' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Explain this error' })).not.toBeInTheDocument())
+
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    expect(await screen.findByRole('button', { name: 'Explain this error' })).toBeInTheDocument()
+  })
 })
 
 const settings: AssistantSettings = {

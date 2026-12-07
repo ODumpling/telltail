@@ -117,7 +117,7 @@ public static class AssistantEndpoints
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 var user = AssistantPrompts.QueryUser(question, spans, current, names, computed?.Names ?? [], previous);
-                var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.QuerySystem, user, AssistantPrompts.QuerySchema()), cancellationToken);
+                var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.QuerySystem, user, AssistantPrompts.QuerySchema(), AssistantPrompts.QueryEffort), cancellationToken);
                 var (query, explanation) = AssistantPrompts.ParseQueryAnswer(answer);
                 if (query is null)
                 {
@@ -178,7 +178,7 @@ public static class AssistantEndpoints
 
         try
         {
-            var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.ErrorSystem, AssistantPrompts.ErrorUser(query, error, spans)), cancellationToken);
+            var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.ErrorSystem, AssistantPrompts.ErrorUser(query, error, spans), Effort: AssistantPrompts.QueryEffort), cancellationToken);
             return TypedResults.Ok(new ExplanationDto(answer));
         }
         catch (AssistantException ex)
@@ -222,11 +222,6 @@ public static class AssistantEndpoints
             {
                 ["id"] = ["Send eventId (a UUID) or traceId (32 hexadecimal digits), not both."],
             });
-        }
-
-        if (limit.TryAcquire(http.User) is { } limited)
-        {
-            return limited;
         }
 
         // Read with the caller's access (this endpoint's policy is the read policy's user half), under Query:Timeout.
@@ -273,11 +268,17 @@ public static class AssistantEndpoints
                 extensions: new Dictionary<string, object?> { ["code"] = QueryLimits.TimeoutCode });
         }
 
+        // Counted only once there is something to send: a missing event or trace doesn't use up a request.
+        if (limit.TryAcquire(http.User) is { } limited)
+        {
+            return limited;
+        }
+
         var host = AssistantClient.EndpointOf(settings).Host;
         var details = string.Create(CultureInfo.InvariantCulture, $"Sent {document.Length} characters (redacted) to {host}");
         try
         {
-            var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.ExplainSystem, document), cancellationToken);
+            var answer = await client.CompleteAsync(settings, new AssistantPrompt(AssistantPrompts.ExplainSystem, document, Effort: AssistantPrompts.ExplainEffort, Cache: false), cancellationToken);
             await audit.RecordAsync(AuditActions.AssistantExplain, target, details, cancellationToken: cancellationToken);
             return TypedResults.Ok(new ExplanationDto(answer));
         }
@@ -329,9 +330,10 @@ public static class AssistantEndpoints
             errors["apiKey"] = [$"Use at most {AssistantSettings.MaxApiKeyLength} characters, without line breaks or control characters."];
         }
 
-        // A saved key only ever goes where it was entered for: changing where requests go needs it entered again (or removed).
-        if (input.ApiKey is null && settings.ApiKey is not null && provider is { } p && baseUrl is not null
-            && (p != settings.Provider || !SameOrigin(baseUrl, settings.BaseUrl, p)))
+        // A saved key only ever goes where it was entered for: changing the provider, or the scheme, host or port requests go
+        // to (a removed URL means the provider's default address), needs it entered again (or removed).
+        if (input.ApiKey is null && settings.ApiKey is not null && provider is { } p
+            && (p != settings.Provider || Origin(p, baseUrl) != Origin(settings.Provider, settings.BaseUrl)))
         {
             errors["apiKey"] = ["Enter the API key again for the new address or provider, or clear it."];
         }
@@ -443,15 +445,11 @@ public static class AssistantEndpoints
 
     private static IResult Failed(AssistantException ex) => TypedResults.Problem(statusCode: ex.Status, title: ex.Message);
 
-    private static bool SameOrigin(string url, string? other, AssistantProvider provider)
-    {
-        static string Origin(string? url, AssistantProvider provider) =>
-            Uri.TryCreate(url ?? (provider == AssistantProvider.Anthropic ? AssistantClient.AnthropicBaseUrl : ""), UriKind.Absolute, out var uri)
-                ? uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant()
-                : "";
-
-        return Origin(url, provider) == Origin(other, provider);
-    }
+    /// <summary>The scheme, host and port requests go to (the provider's default address when no URL is set); "" for none.</summary>
+    internal static string Origin(AssistantProvider provider, string? baseUrl) =>
+        Uri.TryCreate(AssistantClient.BaseUrlOf(provider, baseUrl), UriKind.Absolute, out var uri)
+            ? uri.GetLeftPart(UriPartial.Authority).ToLowerInvariant()
+            : "";
 
     private static string ProviderName(AssistantProvider provider) =>
         provider == AssistantProvider.Anthropic ? "anthropic" : "openai-compatible";

@@ -21,7 +21,7 @@ It is **off by default**. Nothing is sent anywhere until an Admin sets up an end
 | **Turn on the assistant** | Shows **Ask** and **Explain this error** to everyone who can search |
 | **Share event and trace data** | Shows **Explain** on events and traces. See [What is sent](#what-is-sent) |
 
-The key only ever goes to the address it was entered for: changing the provider or the URL's scheme, host or port needs it entered again (or removed).
+The key only ever goes to the address it was entered for: changing the provider or the scheme, host or port requests go to needs it entered again (or removed). An empty base URL counts as the provider's default address, so removing a gateway's URL for Anthropic (which then sends to `https://api.anthropic.com`) needs the key again too.
 
 ### Self-hosted models
 
@@ -34,13 +34,21 @@ Any server with a chat completions API works. Common base URLs:
 | Ollama | `http://<host>:11434/v1` |
 | LM Studio | `http://<host>:1234/v1` |
 
-Pick a model that is good at following instructions and writing code; small models write invalid queries more often (the assistant checks every query, see below). Models that write their reasoning in `<think>` tags are fine: the reasoning is dropped.
+Pick a model that is good at following instructions and writing code; small models write invalid queries more often (the assistant checks every query, see below). Models that write their reasoning in `<think>` tags are fine: the reasoning is dropped. Answers sent as a list of text parts are read too.
 
-The server makes the requests, so they follow the same address rules as alert webhooks, checked on every connection: private networks are allowed, but a model server on the **same host** (`localhost`, `127.0.0.1`) needs `Assistant:AllowLoopback=true`, and link-local and cloud metadata addresses are always blocked unless listed in `Assistant:AllowedNetworks`. Redirects aren't followed and proxies aren't used. See the [configuration reference](/reference/configuration#assistant).
+The output cap is sent as `max_tokens`. Some hosted reasoning models take only `max_completion_tokens`: when an endpoint answers `400` with an error that names `max_tokens`, the request is sent again once with `max_completion_tokens`, and that URL and model get it from then on (until the server restarts).
+
+The server makes the requests, so they follow the same address rules as alert webhooks, checked on every connection: private networks are allowed, but a model server on the **same host** (`localhost`, `127.0.0.1`) needs `Assistant:AllowLoopback=true`, and link-local and cloud metadata addresses are always blocked unless listed in `Assistant:AllowedNetworks`. Redirects aren't followed and proxies aren't used. When an address is blocked, users see only that the endpoint can't be reached; the reason (the address and the setting to change) is in the server log. See the [configuration reference](/reference/configuration#assistant).
 
 ### Hosted models
 
-For Anthropic, choose **Anthropic**, leave the base URL empty and paste an API key from the Claude Console. Requests use API version `2026-10-21`, cache the fixed part of the prompt (the TQL reference) and, for questions, ask for JSON matching a schema. With the current Claude models (`claude-opus-5-5`, `claude-sonnet-5-5`, ...), a request a safety classifier declines is retried on a fallback model by the API itself.
+For Anthropic, choose **Anthropic**, leave the base URL empty and paste an API key from the Claude Console. Requests:
+
+- use API version `2026-10-21` to `https://api.anthropic.com`, and `2023-06-01` to any other base URL (a gateway, or a platform in front of models that don't take the newer version). The requests use nothing the two versions treat differently.
+- set no thinking or sampling settings, and ask for `low` effort for questions and query errors (a short answer, where speed matters most) and `medium` for explaining an event or trace. Effort is sent only to Claude 4.6 and later models; older ones (`claude-haiku-4-5`, for example) don't take it.
+- for questions, ask for JSON matching a schema.
+- mark the fixed part of the prompt (the TQL reference, in questions and query-error explanations) for the API's prompt cache. The explain prompt is too short to be cached, so it isn't marked. A cache entry lasts five minutes and writing one costs more than sending the prompt uncached, so with sparse traffic (a few questions an hour) caching costs a little more than it saves; it pays off when people ask several questions within a few minutes.
+- with the current Claude models (`claude-opus-5-5`, `claude-sonnet-5-5`, ...) and only to `https://api.anthropic.com`, opt into the server-side fallback: a request a safety classifier declines is retried on a fallback model by the API itself. Gateways don't get it, since only the Claude API has it.
 
 Other hosted services with a chat completions API work as **Chat completions** with their base URL, model and key.
 
@@ -69,7 +77,8 @@ Every query the model writes is parsed with TellTail's own TQL parser before you
 
 ## Limits
 
-- **Cost:** each user gets `Assistant:RequestsPerHour` requests per hour (default 60, counted per node); a question counts once, even when the model is asked a second time. Answers are capped at `Assistant:MaxOutputTokens` tokens, and requests at `Assistant:Timeout`.
+- **Cost:** each user gets `Assistant:RequestsPerHour` requests per hour (default 60, counted per node); a question counts once, even when the model is asked a second time. Explaining an event or trace that isn't found doesn't count. Answers are capped at `Assistant:MaxOutputTokens` tokens, and requests at `Assistant:Timeout`.
+- **Busy endpoints:** an endpoint that answers `503` or `529` (overloaded) is asked once more, after the wait its `retry-after` asks for (1 second if none), when that leaves at least as long again within `Assistant:Timeout`; otherwise, or if it fails again, the user gets an error to try later.
 - **Access:** every signed-in user (Viewers and up, or their [access tokens](/operations/security#access-tokens)) can use the assistant once it is on; only Admins see or change its settings. API keys can't use it.
 
 ## API

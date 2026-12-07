@@ -13,19 +13,22 @@ namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// A language model endpoint on a free loopback port for the assistant tests: records every request and answers each
-/// with the next queued reply (status and the model's text), as a chat completions API or the Anthropic Messages API
-/// depending on the path. Unqueued requests get <see cref="DefaultText"/>.
+/// with the next queued reply (status and the model's text, or a whole JSON body), as a chat completions API or the
+/// Anthropic Messages API depending on the path. Unqueued requests get <see cref="DefaultText"/>. A 503 or 529 is sent
+/// with <c>retry-after: 0</c>. <see cref="Reset"/> clears the queue and the recorded requests between tests.
 /// </summary>
 public sealed class FakeLlmServer : IAsyncDisposable
 {
+    public const string DefaultAnswer = """{"query": "@Level = 'Error'", "explanation": "Error events."}""";
+
     private readonly WebApplication _app;
-    private readonly ConcurrentQueue<(int Status, string Text)> _replies = new();
+    private readonly ConcurrentQueue<(int Status, string Text, JsonNode? Body)> _replies = new();
 
     private FakeLlmServer(WebApplication app) => _app = app;
 
     public ConcurrentQueue<Request> Requests { get; } = new();
 
-    public string DefaultText { get; set; } = """{"query": "@Level = 'Error'", "explanation": "Error events."}""";
+    public string DefaultText { get; set; } = DefaultAnswer;
 
     /// <summary>Base URL, e.g. <c>http://127.0.0.1:54321</c>.</summary>
     public string Url { get; private set; } = "";
@@ -43,28 +46,37 @@ public sealed class FakeLlmServer : IAsyncDisposable
             var body = await reader.ReadToEndAsync();
             server.Requests.Enqueue(new Request(
                 http.Request.Path, http.Request.Headers.ToDictionary(h => h.Key, h => h.Value.ToString(), StringComparer.OrdinalIgnoreCase), body));
-            var (status, text) = server._replies.TryDequeue(out var reply) ? reply : (200, server.DefaultText);
+            var (status, text, json) = server._replies.TryDequeue(out var reply) ? reply : (200, server.DefaultText, null);
             http.Response.StatusCode = status;
             http.Response.ContentType = "application/json";
-            JsonNode answer = status >= 400
-                ? new JsonObject { ["error"] = new JsonObject { ["type"] = "authentication_error", ["message"] = text } }
-                : http.Request.Path.Value!.EndsWith("/v1/messages", StringComparison.Ordinal)
+            if (status is 503 or 529)
+            {
+                http.Response.Headers.RetryAfter = "0";
+            }
+
+            JsonNode answer = json
+                ?? (status >= 400
                     ? new JsonObject
                     {
-                        ["type"] = "message",
-                        ["role"] = "assistant",
-                        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
-                        ["stop_reason"] = "end_turn",
+                        ["error"] = new JsonObject { ["type"] = status == 400 ? "invalid_request_error" : "authentication_error", ["message"] = text },
                     }
-                    : new JsonObject
-                    {
-                        ["choices"] = new JsonArray(new JsonObject
+                    : http.Request.Path.Value!.EndsWith("/v1/messages", StringComparison.Ordinal)
+                        ? new JsonObject
                         {
-                            ["index"] = 0,
-                            ["message"] = new JsonObject { ["role"] = "assistant", ["content"] = text },
-                            ["finish_reason"] = "stop",
-                        }),
-                    };
+                            ["type"] = "message",
+                            ["role"] = "assistant",
+                            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
+                            ["stop_reason"] = "end_turn",
+                        }
+                        : new JsonObject
+                        {
+                            ["choices"] = new JsonArray(new JsonObject
+                            {
+                                ["index"] = 0,
+                                ["message"] = new JsonObject { ["role"] = "assistant", ["content"] = text },
+                                ["finish_reason"] = "stop",
+                            }),
+                        });
             await http.Response.WriteAsync(answer.ToJsonString());
         });
         await app.StartAsync();
@@ -75,13 +87,24 @@ public sealed class FakeLlmServer : IAsyncDisposable
     /// <summary>Queues replies: the model's text with 200, or an error status with that message.</summary>
     public void Reply(params (int Status, string Text)[] replies)
     {
-        foreach (var reply in replies)
+        foreach (var (status, text) in replies)
         {
-            _replies.Enqueue(reply);
+            _replies.Enqueue((status, text, null));
         }
     }
 
     public void Reply(params string[] texts) => Reply([.. texts.Select(t => (200, t))]);
+
+    /// <summary>Queues a reply with this whole body.</summary>
+    public void ReplyJson(int status, JsonNode body) => _replies.Enqueue((status, "", body));
+
+    /// <summary>Clears queued replies and recorded requests, and restores <see cref="DefaultText"/>.</summary>
+    public void Reset()
+    {
+        _replies.Clear();
+        Requests.Clear();
+        DefaultText = DefaultAnswer;
+    }
 
     public async ValueTask DisposeAsync()
     {

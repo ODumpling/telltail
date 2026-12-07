@@ -336,7 +336,7 @@ See [Assistant](/features/assistant). The endpoint itself is set in **Settings â
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `Assistant:Timeout` | `00:01:00` | How long one request to the endpoint may take, the answer included |
+| `Assistant:Timeout` | `00:01:00` | How long one request to the endpoint may take, the answer and a retry (after a `503` or `529`, or for `max_completion_tokens`) included |
 | `Assistant:MaxOutputTokens` | `8192` | Most tokens the model may write per answer (its reasoning included, for models that reason first); 1 to 64000 |
 | `Assistant:RequestsPerHour` | `60` | Requests each user may make per hour (questions and explanations together); `0` turns the limit off. Counted per node |
 | `Assistant:MaxExplainCharacters` | `30000` | Most characters of an event or trace sent to be explained, after redaction; at least 1000 |

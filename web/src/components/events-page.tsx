@@ -391,8 +391,14 @@ export function FilterForm({
   const askId = useId()
   const formRef = useRef<HTMLFormElement>(null)
   const history = useQueryHistory(target === 'spans' ? traceHistoryKinds : eventHistoryKinds)
-  // The error is about the applied filter, not a query put in the box since.
-  const shownError = seed.n === 0 ? error : null
+  // The error is about the applied filter: hidden once a query from the assistant replaces it in the box, until the
+  // next Apply (which may apply the same filter again) or a new error.
+  const [hiddenError, setHiddenError] = useState<InvalidFilterError | null>(null)
+  const shownError = error !== hiddenError ? error : null
+  const apply = (query: string) => {
+    setHiddenError(null)
+    onApply(query)
+  }
 
   useEffect(() => {
     if (seed.n > 0) formRef.current?.querySelector<HTMLElement>('.cm-content')?.focus()
@@ -405,7 +411,7 @@ export function FilterForm({
       className="flex flex-col gap-2"
       onSubmit={(e) => {
         e.preventDefault()
-        onApply(draft)
+        apply(draft)
       }}
     >
       <div className="flex gap-2">
@@ -416,7 +422,7 @@ export function FilterForm({
           target={target}
           value={seed.text}
           onChange={setDraft}
-          onSubmit={onApply}
+          onSubmit={apply}
           error={shownError}
           describedBy={shownError ? errorId : undefined}
           history={history}
@@ -438,6 +444,7 @@ export function FilterForm({
           onClose={() => setAsking(false)}
           onUse={(query) => {
             setAsking(false)
+            setHiddenError(error)
             setDraft(query)
             setSeed((s) => ({ text: query, n: s.n + 1 }))
           }}

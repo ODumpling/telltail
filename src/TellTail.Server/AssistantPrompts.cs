@@ -9,8 +9,9 @@ using TellTail.Core.Traces;
 namespace TellTail.Server;
 
 /// <summary>
-/// What the assistant sends: system prompts (fixed text, so the API can cache them), the user's turn for each request,
-/// and the event and trace documents sent to be explained, shortened to fit <c>Assistant:MaxExplainCharacters</c>.
+/// What the assistant sends: system prompts (fixed text; the two that carry the TQL reference are long enough for the
+/// Anthropic prompt cache, the explain prompt isn't), the user's turn for each request, and the event and trace
+/// documents sent to be explained, shortened to fit <c>Assistant:MaxExplainCharacters</c>.
 /// </summary>
 public static partial class AssistantPrompts
 {
@@ -19,6 +20,12 @@ public static partial class AssistantPrompts
 
     /// <summary>Longest single text value in an explained event or span before it is shortened.</summary>
     public const int MaxValueLength = 2000;
+
+    /// <summary>Effort for a question and for a query error: a one-line answer checked by the parser, where speed matters most.</summary>
+    public const string QueryEffort = "low";
+
+    /// <summary>Effort for explaining an event or a trace: finding a likely cause across spans gains from some reasoning.</summary>
+    public const string ExplainEffort = "medium";
 
     // Words a bare name can't be (they would be read as keywords).
     private static readonly HashSet<string> Keywords = new(
