@@ -1,0 +1,225 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using TellTail.Core.Traces;
+using TellTail.Storage.ClickHouse;
+using static TellTail.Server.ServicePerformanceEndpoints;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>
+/// Service performance (<c>GET /api/traces/services</c> and the per-service endpoints): which spans are requests, both
+/// periods' counts, error rates and percentiles, the sort orders, the latency histogram and the series.
+/// </summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    private static string PerformanceRange => $"from={Uri.EscapeDataString(T0.ToString("O"))}&to={Uri.EscapeDataString(T0.AddHours(1).ToString("O"))}";
+
+    private Task<Dataset> PerformanceDatasetAsync()
+    {
+        const string Orders = "GET /orders";
+        static Span Request(string trace, string id, DateTimeOffset start, int ms, string name = Orders, string? service = "api",
+            string kind = SpanKinds.Server, string? parent = null, string status = SpanStatuses.Unset) =>
+            Span(trace, id, start, ms, parent: parent, name: name, service: service, kind: kind, status: status);
+
+        // The range is [T0, T0 + 1 h), the previous period [T0 - 1 h, T0).
+        return Backend.DatasetAsync("service-performance",
+            new[]
+            {
+                // api, in the range: GET /orders 10, 20 (failed), 30 ms as roots and 40 ms as a server span whose parent
+                // (another service's) isn't stored; an internal root (cron tick, 5 ms) and a span naming itself as its
+                // parent (self, 1 ms).
+                Request("a0000000000000000000000000000001", "0000000000000001", T0.AddMinutes(1), 10),
+                Request("a0000000000000000000000000000002", "0000000000000002", T0.AddMinutes(2), 20, status: SpanStatuses.Error),
+                Request("a0000000000000000000000000000003", "0000000000000003", T0.AddMinutes(3), 30),
+                Request("a0000000000000000000000000000004", "0000000000000004", T0.AddMinutes(4), 40, parent: "00000000000000ff"),
+                Request("a0000000000000000000000000000005", "0000000000000005", T0.AddMinutes(5), 5, name: "cron tick", kind: SpanKinds.Internal),
+                Request("a0000000000000000000000000000006", "0000000000000006", T0.AddMinutes(5).AddSeconds(30), 1, name: "self", kind: SpanKinds.Internal, parent: "0000000000000006"),
+                // Not requests: an internal, a client and a producer child of a request.
+                Request("a0000000000000000000000000000001", "0000000000000011", T0.AddMinutes(1), 3, name: "load", kind: SpanKinds.Internal, parent: "0000000000000001"),
+                Request("a0000000000000000000000000000001", "0000000000000012", T0.AddMinutes(1), 2, name: "SELECT", kind: SpanKinds.Client, parent: "0000000000000001"),
+                Request("a0000000000000000000000000000001", "0000000000000013", T0.AddMinutes(1), 2, name: "publish", kind: SpanKinds.Producer, parent: "0000000000000001"),
+            },
+            new[]
+            {
+                // worker: a consumer span under api's producer span.
+                Request("a0000000000000000000000000000001", "0000000000000021", T0.AddMinutes(1), 100, name: "process order", service: "worker", kind: SpanKinds.Consumer, parent: "0000000000000013"),
+                // db sends no kinds: its root counts, its child doesn't.
+                Request("b0000000000000000000000000000001", "0000000000000031", T0.AddMinutes(10), 2, name: "query", service: "db", kind: SpanKinds.Unspecified),
+                Request("b0000000000000000000000000000001", "0000000000000032", T0.AddMinutes(10), 1, name: "parse", service: "db", kind: SpanKinds.Unspecified, parent: "0000000000000031"),
+                // A request without a service.
+                Request("b0000000000000000000000000000002", "0000000000000041", T0.AddMinutes(20), 1, name: "GET /", service: null),
+                // The previous period: api's GET /orders at its very start (failed), and GET /legacy; a service only there.
+                Request("c0000000000000000000000000000001", "0000000000000051", T0.AddHours(-1), 50, status: SpanStatuses.Error),
+                Request("c0000000000000000000000000000002", "0000000000000052", T0.AddMinutes(-30), 8, name: "GET /legacy"),
+                Request("c0000000000000000000000000000003", "0000000000000053", T0.AddMinutes(-10), 7, name: "GET /old", service: "legacy"),
+                // Outside both periods: just before the previous one, and at the end of the range.
+                Request("c0000000000000000000000000000004", "0000000000000054", T0.AddHours(-1).AddTicks(-10), 900),
+                Request("c0000000000000000000000000000005", "0000000000000055", T0.AddHours(1), 900),
+            },
+            new[]
+            {
+                // A copy of the 10 ms request stored again later (a retried export) counts once, as the first copy.
+                Request("a0000000000000000000000000000001", "0000000000000001", T0.AddMinutes(1), 999) with { IngestedAt = T0.AddDays(1) },
+            });
+    }
+
+    [Fact]
+    public async Task Service_performance_counts_requests_per_service_in_both_periods()
+    {
+        var data = await PerformanceDatasetAsync();
+
+        var services = await PerformanceAsync<ServicesDto>(data, "/api/traces/services?" + PerformanceRange);
+
+        Assert.False(services.Truncated);
+        Assert.Equal((T0, T0.AddHours(1), T0.AddHours(-1)), (services.From, services.To, services.PreviousFrom));
+        Assert.Equal(
+            ["api 6/1 (2/1)", "(none) 1/0 (0/0)", "db 1/0 (0/0)", "worker 1/0 (0/0)", "legacy 0/0 (1/0)"],
+            services.Services.Select(s => $"{s.Name ?? "(none)"} {s.Current.Requests}/{s.Current.Errors} ({s.Previous.Requests}/{s.Previous.Errors})"));
+
+        // api: 1, 5, 10, 20, 30 and 40 ms, interpolated between ranks.
+        var api = services.Services[0];
+        AssertNear([6 / 3600.0, 1 / 6.0, 15e6, 37.5e6, 39.5e6],
+            [api.Current.Rate, api.Current.ErrorRate, api.Current.P50Ns, api.Current.P95Ns, api.Current.P99Ns]);
+        // The previous period: 8 and 50 ms.
+        AssertNear([0.5, 29e6, 49.58e6], [api.Previous.ErrorRate, api.Previous.P50Ns, api.Previous.P99Ns]);
+        // Without requests in a period, no error rate or percentiles.
+        var legacy = services.Services[^1];
+        Assert.Equal((0d, null, null), (legacy.Current.Rate, legacy.Current.ErrorRate, legacy.Current.P50Ns));
+        AssertNear([7e6], [legacy.Previous.P95Ns]);
+
+        // Sorted by a percentile, the slowest first: worker (100 ms) and api (37.5 ms) before db and the service-less span.
+        var slowest = await PerformanceAsync<ServicesDto>(data, "/api/traces/services?sort=P95&" + PerformanceRange);
+        Assert.Equal(["worker", "api", "db", null, "legacy"], slowest.Services.Select(s => s.Name));
+
+        // ClickHouse: the same numbers when the aggregations spill to disk.
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            var spillBytes = clickHouse.ServicePerformanceSpillBytes;
+            clickHouse.ServicePerformanceSpillBytes = 1;
+            try
+            {
+                Assert.Equal(
+                    JsonSerializer.Serialize(services),
+                    JsonSerializer.Serialize(await PerformanceAsync<ServicesDto>(data, "/api/traces/services?" + PerformanceRange)));
+            }
+            finally
+            {
+                clickHouse.ServicePerformanceSpillBytes = spillBytes;
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("", "GET /orders 4/1 (1/1), cron tick 1/0 (0/0), self 1/0 (0/0), GET /legacy 0/0 (1/0)")]
+    [InlineData("requests", "GET /orders 4/1 (1/1), cron tick 1/0 (0/0), self 1/0 (0/0), GET /legacy 0/0 (1/0)")]
+    [InlineData("p95", "GET /orders 4/1 (1/1), cron tick 1/0 (0/0), self 1/0 (0/0), GET /legacy 0/0 (1/0)")]
+    [InlineData("errorRate", "GET /orders 4/1 (1/1), cron tick 1/0 (0/0), self 1/0 (0/0), GET /legacy 0/0 (1/0)")]
+    [InlineData("p50", "GET /orders 4/1 (1/1), cron tick 1/0 (0/0), self 1/0 (0/0), GET /legacy 0/0 (1/0)")]
+    public async Task Service_performance_lists_a_services_operations(string sort, string expected)
+    {
+        var data = await PerformanceDatasetAsync();
+
+        var operations = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/api/operations?sort={sort}&{PerformanceRange}");
+
+        Assert.Equal(("api", false), (operations.Service, operations.Truncated));
+        Assert.Equal(expected, string.Join(", ", operations.Operations.Select(o =>
+            $"{o.Name} {o.Current.Requests}/{o.Current.Errors} ({o.Previous.Requests}/{o.Previous.Errors})")));
+        // The service's own numbers alongside.
+        Assert.Equal(("api", 6L, 1L, 2L), (operations.Total.Name, operations.Total.Current.Requests, operations.Total.Current.Errors, operations.Total.Previous.Requests));
+        AssertNear([37.5e6], [operations.Total.Current.P95Ns]);
+        var orders = operations.Operations[0].Current;
+        AssertNear([25e6, 38.5e6, 39.7e6], [orders.P50Ns, orders.P95Ns, orders.P99Ns]);
+    }
+
+    [Fact]
+    public async Task Service_performance_sorts_ties_by_previous_requests_then_name_and_limits_rows()
+    {
+        var data = await PerformanceDatasetAsync();
+
+        // By errors: GET /orders (1), then the rest without errors by previous requests (none), then by name.
+        var byErrors = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/api/operations?sort=errors&{PerformanceRange}");
+        Assert.Equal(["GET /orders", "cron tick", "self", "GET /legacy"], byErrors.Operations.Select(o => o.Name));
+        // p99: cron tick (5 ms) before self (1 ms).
+        var byP99 = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/api/operations?sort=p99&limit=3&{PerformanceRange}");
+        Assert.Equal(["GET /orders", "cron tick", "self"], byP99.Operations.Select(o => o.Name));
+        Assert.True(byP99.Truncated);
+
+        // A service without requests has no operations, and no numbers.
+        var none = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/nothing/operations?{PerformanceRange}");
+        Assert.Empty(none.Operations);
+        Assert.Equal(("nothing", 0L, 0L, null), (none.Total.Name, none.Total.Current.Requests, none.Total.Previous.Requests, none.Total.Current.P50Ns));
+
+        var invalid = await data.Client.GetAsync($"/api/traces/services?sort=latency&{PerformanceRange}", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        var backwards = await data.Client.GetAsync($"/api/traces/services?from={Uri.EscapeDataString(T0.ToString("O"))}&to={Uri.EscapeDataString(T0.ToString("O"))}", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, backwards.StatusCode);
+    }
+
+    [Fact]
+    public async Task Service_performance_histograms_latency_in_log_buckets_for_both_periods()
+    {
+        var data = await PerformanceDatasetAsync();
+
+        var service = await PerformanceAsync<LatencyDto>(data, $"/api/traces/services/api/latency?{PerformanceRange}");
+        Assert.Equal(
+            ["1-2 ms 1/0", "2-5 ms 0/0", "5-10 ms 1/1", "10-20 ms 1/0", "20-50 ms 3/0", "50-100 ms 0/1"],
+            service.Buckets.Select(Bucket));
+        Assert.Null(service.Operation);
+
+        // One operation (its name escaped in the query string).
+        var orders = await PerformanceAsync<LatencyDto>(data, $"/api/traces/services/api/latency?operation={Uri.EscapeDataString("GET /orders")}&{PerformanceRange}");
+        Assert.Equal("GET /orders", orders.Operation);
+        Assert.Equal(["10-20 ms 1/0", "20-50 ms 3/0", "50-100 ms 0/1"], orders.Buckets.Select(Bucket));
+
+        var none = await PerformanceAsync<LatencyDto>(data, $"/api/traces/services/api/latency?operation=missing&{PerformanceRange}");
+        Assert.Empty(none.Buckets);
+
+        static string Bucket(LatencyBucket b) => $"{b.MinNs / 1_000_000}-{b.MaxNs / 1_000_000} ms {b.Current}/{b.Previous}";
+    }
+
+    [Fact]
+    public async Task Service_performance_series_has_the_steps_with_requests()
+    {
+        var data = await PerformanceDatasetAsync();
+
+        var series = await PerformanceAsync<SeriesDto>(data, $"/api/traces/services/api/series?{PerformanceRange}");
+
+        Assert.Equal((60L, "api"), (series.StepSeconds, series.Service));
+        Assert.Equal(
+            ["1 1/0", "2 1/1", "3 1/0", "4 1/0", "5 2/0"],
+            series.Points.Select(p => $"{(p.Start - T0).TotalMinutes} {p.Stats.Requests}/{p.Stats.Errors}"));
+        AssertNear([2 / 60.0, 3e6], [series.Points[^1].Stats.Rate, series.Points[^1].Stats.P50Ns]);
+
+        var orders = await PerformanceAsync<SeriesDto>(data, $"/api/traces/services/api/series?operation={Uri.EscapeDataString("GET /orders")}&{PerformanceRange}");
+        Assert.Equal([1d, 2, 3, 4], orders.Points.Select(p => (p.Start - T0).TotalMinutes));
+    }
+
+    [Fact]
+    public async Task Service_performance_reads_a_service_with_a_slash_in_its_name()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, new[] { Span(TraceA, "0000000000000001", T0.AddMinutes(1), 10, service: "team/api", name: "op") });
+
+        var operations = await PerformanceAsync<OperationsDto>(data, $"/api/traces/services/{Uri.EscapeDataString("team/api")}/operations?{PerformanceRange}");
+
+        Assert.Equal(("team/api", "op"), (operations.Service, Assert.Single(operations.Operations).Name));
+    }
+
+    // Each actual value is set and within a millionth (relative) of the expected one.
+    private static void AssertNear(double[] expected, double?[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (var i = 0; i < expected.Length; i++)
+        {
+            Assert.True(actual[i] is { } value && Math.Abs(value - expected[i]) <= Math.Abs(expected[i]) * 1e-6, $"[{i}]: expected {expected[i]}, got {actual[i]}");
+        }
+    }
+
+    private static async Task<T> PerformanceAsync<T>(Dataset data, string path)
+    {
+        using var response = await data.Client.GetAsync(path, Ct);
+        Assert.True(response.IsSuccessStatusCode, $"{path}: {response.StatusCode} {await response.Content.ReadAsStringAsync(Ct)}");
+        return (await response.Content.ReadFromJsonAsync<T>(Ct))!;
+    }
+}
