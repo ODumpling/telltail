@@ -146,6 +146,21 @@ public sealed class KafkaConsumerTests
     }
 
     [Fact]
+    public async Task The_backlog_is_worked_out_at_most_once_a_second_not_per_message()
+    {
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, [.. Enumerable.Range(0, 2000).Select(i => Clef($"m{i}"))]);
+        var sink = new FakeSink();
+        var started = DateTime.UtcNow;
+
+        await using var run = Run(Options(maxBatchMessages: 100), client, sink);
+        await Until(() => client.Commits.Count == 20);
+        await Until(() => run.Status.Backlog == 0);
+        var seconds = (DateTime.UtcNow - started).TotalSeconds;
+        Assert.InRange(client.LagCalls, 1, (int)Math.Ceiling(seconds / KafkaConsumer.LagInterval.TotalSeconds) + 2);
+    }
+
+    [Fact]
     public async Task The_consumer_runs_on_a_thread_of_its_own_not_the_pools()
     {
         var client = new FakeKafkaClient(P0);
@@ -532,10 +547,13 @@ public sealed class KafkaConsumerTests
             }
         }
 
+        public int LagCalls { get; private set; }
+
         public long? Lag()
         {
             lock (_lock)
             {
+                LagCalls++;
                 return _assigned.Sum(p => _log.TryGetValue(p, out var log) ? log.Count - _position[p] : 0);
             }
         }

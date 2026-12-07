@@ -251,7 +251,9 @@ internal sealed class KafkaInputOptionsValidator(IHostEnvironment environment) :
             // start of the consumer.
             if (errors.Count == before && consumer.Settings.Count > 0 && CheckClientSettings(consumer) is { } refused)
             {
-                errors.Add($"{at}:Settings were refused by the Kafka client: {refused}");
+                errors.Add(refused.LibraryMissing
+                    ? $"{at}: the Kafka client's native library (librdkafka) couldn't be loaded: {refused.Message}"
+                    : $"{at}:Settings were refused by the Kafka client: {refused.Message}");
             }
         }
 
@@ -307,9 +309,9 @@ internal sealed class KafkaInputOptionsValidator(IHostEnvironment environment) :
 
     /// <summary>
     /// Builds (and drops) a client with the consumer's settings, without its brokers, so it connects to none; returns why
-    /// the client refused them, or null.
+    /// the client refused them (or that its native library is missing, as from a build without it), or null.
     /// </summary>
-    private string? CheckClientSettings(KafkaConsumerOptions consumer)
+    private (string Message, bool LibraryMissing)? CheckClientSettings(KafkaConsumerOptions consumer)
     {
         try
         {
@@ -321,9 +323,13 @@ internal sealed class KafkaInputOptionsValidator(IHostEnvironment environment) :
                 .Build();
             return null;
         }
+        catch (Exception ex) when (ex is DllNotFoundException || ex.InnerException is DllNotFoundException)
+        {
+            return ((ex as DllNotFoundException ?? ex.InnerException)!.Message, true);
+        }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KafkaException)
         {
-            return ex.Message;
+            return (ex.Message, false);
         }
     }
 }

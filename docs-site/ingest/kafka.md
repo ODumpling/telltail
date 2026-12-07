@@ -29,7 +29,7 @@ Ingest__Kafka__Consumers__1__CaPath=/etc/telltail/kafka-ca.pem
 
 `Topics` is a comma-separated list. A topic starting with `^` is a regular expression of topic names (`^logs\..*`), and matching topics created later are picked up. Every key is listed in the [configuration reference](/reference/configuration#kafka).
 
-Each consumer has a consumer group of its own, `telltail-<Name>`, unless `GroupId` names one. Two consumers can share a group only when no topic can be read by both: consumers in one group split their topics' partitions between them, so each would read part of a shared topic with its own format and key. Startup refuses two consumers with one group whose topics are the same, a `^` pattern of one matching a topic of the other, or both patterns (whose overlap can't be told).
+Each consumer has a consumer group of its own, `telltail-<Name>`, unless `GroupId` names one. Two consumers can share a group only when no topic can be read by both: consumers in one group split their topics' partitions between them, so each would read part of a shared topic with its own format and key. Startup refuses two consumers with one group whose topics are the same, a `^` pattern of one matching a topic of the other, or both patterns (whose overlap can't be told). The check is by group name within this server's configuration: it ignores `BootstrapServers` (two consumers of different clusters with one group and the same topics are refused too; give them different groups), and it can't see other deployments. A group belongs to the cluster, so deployments sharing a Kafka cluster share the default `telltail-<Name>` groups too, and split each other's partitions: set `GroupId` per deployment when they share one.
 
 ## Payloads
 

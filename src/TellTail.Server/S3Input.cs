@@ -99,7 +99,8 @@ internal sealed class ObjectGoneException(string key) : Exception($"The object {
 
 /// <summary>
 /// Downloading the object was refused in a way trying again won't fix until it changes: access denied (a KMS key the
-/// input may not use, say), archived (Glacier: <c>InvalidObjectState</c>), or not found though it was listed.
+/// input may not use, say) or archived (Glacier: <c>InvalidObjectState</c>). Not found, the object is gone
+/// (<see cref="ObjectGoneException"/>).
 /// </summary>
 internal sealed class ObjectUnreadableException(string key, string reason, Exception? inner = null) : Exception($"{key} can't be downloaded: {reason}", inner);
 
@@ -152,10 +153,13 @@ internal interface IObjectStoreFactory
 /// <see cref="S3BucketOptions.MaxObjectBytes"/> (decompressed).</item>
 /// <item>An object that can't be downloaded or read is skipped, the next ones read: the failure is saved on its row and it
 /// is tried again after a back-off (a poll interval, doubling to an hour); after <see cref="MaxFailures"/> failures in a
-/// row, or at once when trying again won't help (access denied, archived, not found though listed; not gzip, corrupt;
-/// over <see cref="S3BucketOptions.MaxObjectBytes"/>), it is given up as unreadable (counted, logged; what was read of
-/// it before is kept) until it changes. Only a failure to list the bucket, store events (the API key too) or save
-/// progress ends the poll; the next one tries again.</item>
+/// row, or at once when trying again won't help (access denied, archived; not gzip, corrupt; over
+/// <see cref="S3BucketOptions.MaxObjectBytes"/>), it is given up as unreadable (counted, logged; what was read of it
+/// before is kept) until it changes. Progress (a batch stored) starts the failures in a row over. One deleted or written
+/// again since it was listed is passed over quietly (the next poll lists what is there now). Only a failure to list the
+/// bucket, store events (the API key too) or save progress ends the poll; the next one tries again.</item>
+/// <item>Health (<see cref="InputStatus"/>) shows a failed poll until one succeeds; an object that failed, waits to be
+/// tried again or whose delete or move failed, for that poll; and an object given up, until another is read to its end.</item>
 /// <item>Rows of objects no longer listed are deleted, so the store holds about one row per object under the prefix;
 /// listing every object each poll, its cost grows with them too: keep the prefix small (a lifecycle rule, or
 /// <see cref="S3BucketOptions.AfterRead"/>).</item>
@@ -184,6 +188,12 @@ internal sealed partial class S3BucketReader(
 
     internal static readonly TimeSpan MaxRetryDelay = TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// The largest object a copy (<c>CopyObject</c>) takes, so <c>AfterRead=Move</c> can move: a larger one is read and
+    /// left where it is (multipart copies aren't made).
+    /// </summary>
+    internal const long MaxMoveBytes = 5L * 1024 * 1024 * 1024;
+
     /// <summary><c>StartFrom=Now</c> without the service's time: the server's, less this, so a server clock ahead of the service's skips nothing new.</summary>
     internal static readonly TimeSpan ClockMargin = TimeSpan.FromMinutes(5);
 
@@ -194,8 +204,14 @@ internal sealed partial class S3BucketReader(
     private readonly List<(string Name, JsonElement Value)> _properties = InputPayloads.Properties(options.Properties);
     private State? _state;
 
-    /// <summary>An object that failed or was given up in this poll, for the health check.</summary>
+    /// <summary>
+    /// For the health check: an object that failed, is waiting to be tried again, or whose delete or move failed, in this
+    /// poll.
+    /// </summary>
     private string? _objectError;
+
+    /// <summary>For the health check: the last object given up, until an object is next read to its end.</summary>
+    private string? _gaveUp;
 
     /// <summary>The input's saved state: when it starts from, and the objects read, part-way read or failing.</summary>
     private sealed record State(DateTimeOffset? Since, Dictionary<string, S3InputObject> Objects);
@@ -218,7 +234,7 @@ internal sealed partial class S3BucketReader(
                     store ??= stores.Create(options);
                     _objectError = null;
                     await PollAsync(store, cancellationToken, storing.Token);
-                    if (_objectError is { } error)
+                    if ((_objectError ?? _gaveUp) is { } error)
                     {
                         status.Failed(time.GetUtcNow(), error);
                     }
@@ -273,9 +289,10 @@ internal sealed partial class S3BucketReader(
                 {
                     done.Add(item);
                 }
-                else if (read?.RetryAt > now)
+                else if (read?.RetryAt is { } retryAt && retryAt > now)
                 {
                     waiting++;
+                    _objectError ??= $"{read.Error} Trying it again from {retryAt:O}.";
                 }
                 else if (state.Since is not { } since || item.LastModified >= since)
                 {
@@ -296,7 +313,7 @@ internal sealed partial class S3BucketReader(
         {
             foreach (var item in done.Where(o => !state.Objects[o.Key].Unreadable))
             {
-                await AfterReadAsync(store, state, item, cancellationToken);
+                await AfterReadAsync(store, state, item, justRead: false, cancellationToken);
             }
         }
 
@@ -329,12 +346,12 @@ internal sealed partial class S3BucketReader(
         }
         else
         {
-            var content = await OpenAsync(store, item, offset, cancellationToken);
+            var content = await OpenAsync(store, state, item, offset, cancellationToken);
             if (content is not null && content.Start != 0 && (content.Start != offset || IsGzip(item.Key, content)))
             {
                 // Not the range asked for, or compressed after all: read it from its start, skipping the lines stored.
                 await content.DisposeAsync();
-                content = await OpenAsync(store, item, 0, cancellationToken);
+                content = await OpenAsync(store, state, item, 0, cancellationToken);
             }
 
             if (content is null)
@@ -344,21 +361,26 @@ internal sealed partial class S3BucketReader(
 
             if (await ReadLinesAsync(state, item, content, skip, cancellationToken, storeToken) is { } gaveUp)
             {
-                metrics.GaveUp(_name, gaveUp);
+                metrics.GaveUp(_name, gaveUp.Reason);
+                _gaveUp = $"{gaveUp.Error} Given up until it changes.";
                 return;
             }
 
             metrics.Read(_name, item.Size);
         }
 
+        _gaveUp = null;
         if (options.AfterRead != S3AfterRead.Keep)
         {
-            await AfterReadAsync(store, state, item, cancellationToken);
+            await AfterReadAsync(store, state, item, justRead: true, cancellationToken);
         }
     }
 
-    /// <summary>Opens the object from <paramref name="offset"/>; null when it changed or went since it was listed.</summary>
-    private async Task<ObjectContent?> OpenAsync(IObjectStore store, StoredObject item, long offset, CancellationToken cancellationToken)
+    /// <summary>
+    /// Opens the object from <paramref name="offset"/>; null when it changed or went since it was listed (its row is
+    /// forgotten: the next poll lists what is there now).
+    /// </summary>
+    private async Task<ObjectContent?> OpenAsync(IObjectStore store, State state, StoredObject item, long offset, CancellationToken cancellationToken)
     {
         try
         {
@@ -366,6 +388,8 @@ internal sealed partial class S3BucketReader(
         }
         catch (ObjectGoneException)
         {
+            LogGone(_name, item.Key);
+            await ForgetAsync(state, [item.Key], cancellationToken);
             return null;
         }
         catch (ObjectUnreadableException ex)
@@ -381,9 +405,13 @@ internal sealed partial class S3BucketReader(
     /// <summary>
     /// Reads and stores the object's lines after the first <paramref name="skip"/> (those before <see cref="ObjectContent.Start"/>
     /// are among them), then saves it as done; returns why it was given up (the <c>reason</c> of
-    /// <see cref="S3InputMetrics.GaveUp"/>), or null.
+    /// <see cref="S3InputMetrics.GaveUp"/>, and the error saved), or null.
     /// </summary>
-    private async Task<string?> ReadLinesAsync(
+    /// <remarks>
+    /// At most <see cref="S3BucketOptions.MaxObjectBytes"/> are taken from the (decompressed) stream, whatever its lines,
+    /// so a runaway compressed object (a newline-free gzip bomb, say) is given up after reading that much.
+    /// </remarks>
+    private async Task<(string Reason, string Error)?> ReadLinesAsync(
         State state, StoredObject item, ObjectContent content, long skip, CancellationToken cancellationToken, CancellationToken storeToken)
     {
         await using (content)
@@ -391,7 +419,7 @@ internal sealed partial class S3BucketReader(
             var path = $"s3://{options.Bucket}/{item.Key}";
             var gzip = IsGzip(item.Key, content);
             Stream stream = gzip ? new GZipStream(content.Stream, CompressionMode.Decompress, leaveOpen: true) : content.Stream;
-            await using var reader = new BoundedLineReader(stream, options.MaxLineBytes);
+            await using var reader = new BoundedLineReader(stream, options.MaxLineBytes, Math.Max(0, options.MaxObjectBytes - content.Start));
 
             // Resumed by a range: the lines before it aren't read at all, so are counted as read.
             long lines = content.Start > 0 ? skip : 0, bytes = 0;
@@ -419,13 +447,12 @@ internal sealed partial class S3BucketReader(
 
                     if (line is not { } l)
                     {
-                        break;
-                    }
+                        if (reader.TooLarge)
+                        {
+                            LogTooLarge(_name, item.Key, options.MaxObjectBytes);
+                            gaveUp = "too_large";
+                        }
 
-                    if (content.Start + reader.Position > options.MaxObjectBytes)
-                    {
-                        LogTooLarge(_name, item.Key, options.MaxObjectBytes);
-                        gaveUp = "too_large";
                         break;
                     }
 
@@ -473,7 +500,7 @@ internal sealed partial class S3BucketReader(
                 _ => null,
             };
             await StoreAsync(state, item, batch, Math.Max(lines, skip), Offset(), completed: true, error, storeToken);
-            return gaveUp;
+            return gaveUp is null ? null : (gaveUp, $"{item.Key}: {error}");
         }
     }
 
@@ -526,19 +553,28 @@ internal sealed partial class S3BucketReader(
 
         metrics.Stored(_name, batch.Count);
         batch.Clear();
-        await SaveAsync(state, item, row =>
-        {
-            row.Lines = lines;
-            row.Offset = offset;
-            row.Completed = completed;
-            row.Unreadable = gaveUp is not null;
-            if (completed)
-            {
-                row.Failures = 0;
-                row.RetryAt = null;
-                row.Error = gaveUp;
-            }
-        }, storeToken);
+
+        // Progress: the failures in a row (and the back-off) start over, so an object read a bit further on each try of a
+        // flaky connection is never given up.
+        var now = time.GetUtcNow();
+        var error = completed ? gaveUp : null;
+        await SaveAsync(
+            state,
+            item,
+            rows => rows
+                .Where(o => o.Lines <= lines && o.Offset <= offset && !o.Completed)
+                .ExecuteUpdateAsync(
+                    s => s
+                        .SetProperty(o => o.Lines, lines)
+                        .SetProperty(o => o.Offset, offset)
+                        .SetProperty(o => o.Completed, completed)
+                        .SetProperty(o => o.Unreadable, gaveUp != null)
+                        .SetProperty(o => o.Failures, 0)
+                        .SetProperty(o => o.RetryAt, (DateTimeOffset?)null)
+                        .SetProperty(o => o.Error, error)
+                        .SetProperty(o => o.UpdatedAt, now),
+                    storeToken),
+            storeToken);
     }
 
     /// <summary>Saves that downloading or reading the object failed: it is tried again after a back-off, or given up.</summary>
@@ -546,26 +582,35 @@ internal sealed partial class S3BucketReader(
     {
         var failures = (state.Objects.GetValueOrDefault(item.Key) is { } read && read.ETag == item.ETag ? read.Failures : 0) + 1;
         var giveUp = failure.Permanent || failures >= MaxFailures;
-        var retryAt = time.GetUtcNow() + RetryDelay(failures);
-        await SaveAsync(state, item, row =>
-        {
-            row.Failures = failures;
-            row.Error = failure.Message.Length > S3InputObject.MaxErrorLength ? failure.Message[..S3InputObject.MaxErrorLength] : failure.Message;
-            row.Completed = giveUp;
-            row.Unreadable = giveUp;
-            row.RetryAt = giveUp ? null : retryAt;
-        }, cancellationToken);
+        var now = time.GetUtcNow();
+        DateTimeOffset? retryAt = giveUp ? null : now + RetryDelay(failures);
+        var error = failure.Message.Length > S3InputObject.MaxErrorLength ? failure.Message[..S3InputObject.MaxErrorLength] : failure.Message;
+        await SaveAsync(
+            state,
+            item,
+            rows => rows
+                .Where(o => !o.Completed)
+                .ExecuteUpdateAsync(
+                    s => s
+                        .SetProperty(o => o.Failures, failures)
+                        .SetProperty(o => o.Error, error)
+                        .SetProperty(o => o.Completed, giveUp)
+                        .SetProperty(o => o.Unreadable, giveUp)
+                        .SetProperty(o => o.RetryAt, retryAt)
+                        .SetProperty(o => o.UpdatedAt, now),
+                    cancellationToken),
+            cancellationToken);
 
         metrics.Failed(_name, "read");
         if (giveUp)
         {
             metrics.GaveUp(_name, failure.Reason);
             LogGaveUp(failure, _name, item.Key, failures);
-            _objectError ??= $"{failure.Message} Given up until it changes.";
+            _gaveUp = $"{failure.Message} Given up until it changes.";
         }
         else
         {
-            LogObjectFailed(failure, _name, item.Key, failures, retryAt);
+            LogObjectFailed(failure, _name, item.Key, failures, retryAt!.Value);
             _objectError ??= $"{failure.Message} Trying it again from {retryAt:O}.";
         }
     }
@@ -582,33 +627,44 @@ internal sealed partial class S3BucketReader(
         return delay < MaxRetryDelay ? delay : MaxRetryDelay;
     }
 
-    /// <summary>Updates (or adds) the object's row; a row of another version of it starts over.</summary>
-    private async Task SaveAsync(State state, StoredObject item, Action<S3InputObject> update, CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs <paramref name="update"/> (a conditional <c>UPDATE</c>) on the object's row at the listed ETag, adding the row
+    /// first, or starting it over when it is of another version of the object; then reads the row as it now is.
+    /// </summary>
+    /// <remarks>
+    /// The conditions are in the <c>UPDATE</c> itself, so they hold across nodes: a save from a leadership term that has
+    /// ended (finishing its last batch while the next leader reads on) can't move progress back, or undo
+    /// <see cref="S3InputObject.Completed"/>; it changes nothing, and the row as the other node saved it is kept.
+    /// </remarks>
+    private async Task SaveAsync(State state, StoredObject item, Func<IQueryable<S3InputObject>, Task<int>> update, CancellationToken cancellationToken)
     {
         try
         {
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
-            var row = await db.S3InputObjects.FindAsync([_name, item.Key], cancellationToken);
-            if (row is null)
+            var rows = db.S3InputObjects.Where(o => o.Input == _name && o.Key == item.Key);
+            var now = time.GetUtcNow();
+            var started = await rows.Where(o => o.ETag != item.ETag).ExecuteUpdateAsync(
+                s => s
+                    .SetProperty(o => o.ETag, item.ETag)
+                    .SetProperty(o => o.Lines, 0)
+                    .SetProperty(o => o.Offset, 0)
+                    .SetProperty(o => o.Completed, false)
+                    .SetProperty(o => o.Unreadable, false)
+                    .SetProperty(o => o.Failures, 0)
+                    .SetProperty(o => o.RetryAt, (DateTimeOffset?)null)
+                    .SetProperty(o => o.Error, (string?)null)
+                    .SetProperty(o => o.UpdatedAt, now),
+                cancellationToken);
+            if (started == 0 && !await rows.AnyAsync(cancellationToken))
             {
-                row = new S3InputObject { Input = _name, Key = item.Key, ETag = item.ETag };
-                db.S3InputObjects.Add(row);
-            }
-            else if (row.ETag != item.ETag)
-            {
-                row.ETag = item.ETag;
-                row.Lines = row.Offset = 0;
-                row.Completed = row.Unreadable = false;
-                row.Failures = 0;
-                row.RetryAt = null;
-                row.Error = null;
+                db.S3InputObjects.Add(new S3InputObject { Input = _name, Key = item.Key, ETag = item.ETag, UpdatedAt = now });
+                await db.SaveChangesAsync(cancellationToken);
+                db.ChangeTracker.Clear();
             }
 
-            update(row);
-            row.UpdatedAt = time.GetUtcNow();
-            await db.SaveChangesAsync(cancellationToken);
-            state.Objects[item.Key] = row;
+            await update(rows.Where(o => o.ETag == item.ETag));
+            state.Objects[item.Key] = await rows.AsNoTracking().SingleAsync(cancellationToken);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -616,14 +672,27 @@ internal sealed partial class S3BucketReader(
         }
     }
 
-    /// <summary>Deletes or moves a read object (<see cref="S3BucketOptions.AfterRead"/>), then forgets it.</summary>
-    private async Task AfterReadAsync(IObjectStore store, State state, StoredObject item, CancellationToken cancellationToken)
+    /// <summary>
+    /// Deletes or moves a read object (<see cref="S3BucketOptions.AfterRead"/>), then forgets it.
+    /// <paramref name="justRead"/>: just read in full (else read in an earlier poll, the delete or move failing then).
+    /// </summary>
+    private async Task AfterReadAsync(IObjectStore store, State state, StoredObject item, bool justRead, CancellationToken cancellationToken)
     {
         try
         {
             if (options.AfterRead == S3AfterRead.Delete)
             {
                 await store.DeleteAsync(item.Key, item.ETag, cancellationToken);
+            }
+            else if (item.Size > MaxMoveBytes)
+            {
+                // Over what a copy can take (multipart copies aren't made): left where it is, read.
+                if (justRead)
+                {
+                    LogTooLargeToMove(_name, item.Key, item.Size);
+                }
+
+                return;
             }
             else
             {
@@ -638,8 +707,9 @@ internal sealed partial class S3BucketReader(
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             // Kept as read: tried again next poll.
-            metrics.Failed(_name, "read");
+            metrics.Failed(_name, "after_read");
             LogAfterReadFailed(ex, _name, options.AfterRead, item.Key);
+            _objectError ??= $"{options.AfterRead} of {item.Key} failed: {ex.Message} Trying it again next poll.";
             return;
         }
 
@@ -676,7 +746,10 @@ internal sealed partial class S3BucketReader(
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         var input = await db.S3Inputs.FindAsync([_name], cancellationToken);
-        if (input is null || input.Bucket != options.Bucket || input.Prefix != options.PrefixOrEmpty || input.Endpoint != options.Endpoint)
+
+        // The endpoint as saved by an earlier version too (before it was normalised): only a real change starts over.
+        if (input is null || input.Bucket != options.Bucket || input.Prefix != options.PrefixOrEmpty
+            || S3BucketOptions.NormalizeEndpoint(input.Endpoint) != options.Endpoint)
         {
             if (input is not null)
             {
@@ -696,6 +769,11 @@ internal sealed partial class S3BucketReader(
                 CreatedAt = time.GetUtcNow(),
             };
             db.S3Inputs.Add(input);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        else if (input.Endpoint != options.Endpoint)
+        {
+            input.Endpoint = options.Endpoint;
             await db.SaveChangesAsync(cancellationToken);
         }
 
@@ -734,10 +812,10 @@ internal sealed partial class S3BucketReader(
     [LoggerMessage(LogLevel.Error, "Object storage input {Name}: the poll failed; trying again in {PollInterval}")]
     private partial void LogPollFailed(Exception exception, string name, TimeSpan pollInterval);
 
-    [LoggerMessage(LogLevel.Warning, "Object storage input {Name}: {Key} can't be read (not gzip, or corrupt); skipped until it changes")]
+    [LoggerMessage(LogLevel.Error, "Object storage input {Name}: {Key} can't be read (not gzip, or corrupt); skipped until it changes")]
     private partial void LogUnreadable(Exception exception, string name, string key);
 
-    [LoggerMessage(LogLevel.Warning, "Object storage input {Name}: {Key} is larger than MaxObjectBytes ({MaxObjectBytes} bytes, decompressed); read up to there, skipped until it changes")]
+    [LoggerMessage(LogLevel.Error, "Object storage input {Name}: {Key} is larger than MaxObjectBytes ({MaxObjectBytes} bytes, decompressed); read up to there, skipped until it changes")]
     private partial void LogTooLarge(string name, string key, long maxObjectBytes);
 
     [LoggerMessage(LogLevel.Warning, "Object storage input {Name}: reading {Key} failed ({Failures} in a row); the next objects are read, it is tried again from {RetryAt}")]
@@ -748,11 +826,17 @@ internal sealed partial class S3BucketReader(
 
     [LoggerMessage(LogLevel.Warning, "Object storage input {Name}: {AfterRead} of {Key} failed; trying again next poll")]
     private partial void LogAfterReadFailed(Exception exception, string name, S3AfterRead afterRead, string key);
+
+    [LoggerMessage(LogLevel.Warning, "Object storage input {Name}: {Key} ({Size} bytes) is larger than a copy takes (5 GiB), so it isn't moved; it is left where it is, read")]
+    private partial void LogTooLargeToMove(string name, string key, long size);
+
+    [LoggerMessage(LogLevel.Debug, "Object storage input {Name}: {Key} was deleted or written again since it was listed; passed over")]
+    private partial void LogGone(string name, string key);
 }
 
 /// <summary>
 /// The <see cref="IObjectStore"/> of the AWS SDK: AWS S3, or another S3-compatible service at a service URL. Deletes are
-/// conditional on the ETag read (<c>If-Match</c>) until the service says it doesn't take them (501).
+/// conditional on the ETag read (<c>If-Match</c>) until the service says it doesn't take them (<see cref="RefusesConditionalDelete"/>).
 /// </summary>
 internal sealed class AwsObjectStoreFactory : IObjectStoreFactory
 {
@@ -767,7 +851,7 @@ internal sealed class AwsObjectStoreFactory : IObjectStoreFactory
         };
         if (!string.IsNullOrWhiteSpace(options.ServiceUrl))
         {
-            config.ServiceURL = options.Endpoint;
+            config.ServiceURL = options.ServiceUrl.Trim();
             config.AuthenticationRegion = string.IsNullOrWhiteSpace(options.Region) ? "us-east-1" : options.Region.Trim();
         }
         else if (!string.IsNullOrWhiteSpace(options.Region))
@@ -783,7 +867,19 @@ internal sealed class AwsObjectStoreFactory : IObjectStoreFactory
 
     /// <summary>Errors downloading an object that trying again won't fix until it changes.</summary>
     internal static bool IsPermanent(AmazonS3Exception exception) =>
-        exception.StatusCode == HttpStatusCode.NotFound || exception.ErrorCode is "AccessDenied" or "InvalidObjectState" or "NoSuchKey";
+        exception.ErrorCode is "AccessDenied" or "InvalidObjectState";
+
+    /// <summary>The object is gone: not found (deleted since it was listed), or not at the ETag asked for (written again).</summary>
+    internal static bool IsGone(AmazonS3Exception exception) =>
+        exception.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.PreconditionFailed || exception.ErrorCode is "NoSuchKey" or "PreconditionFailed";
+
+    /// <summary>
+    /// A conditional delete the service doesn't take: 501, or <c>NotImplemented</c> or <c>InvalidArgument</c> (as some
+    /// services answer an <c>If-Match</c> they don't know). Never a 412: that is the condition working (the object changed).
+    /// </summary>
+    internal static bool RefusesConditionalDelete(AmazonS3Exception exception) =>
+        exception.StatusCode != HttpStatusCode.PreconditionFailed
+        && (exception.StatusCode == HttpStatusCode.NotImplemented || exception.ErrorCode is "NotImplemented" or "InvalidArgument");
 
     /// <summary>The first byte of a <c>Content-Range</c> (<c>bytes 100-199/200</c>); 0 without one.</summary>
     internal static long RangeStart(string? contentRange) =>
@@ -857,7 +953,7 @@ internal sealed class AwsObjectStoreFactory : IObjectStoreFactory
             {
                 response = await _client.GetObjectAsync(request, cancellationToken);
             }
-            catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
+            catch (AmazonS3Exception ex) when (IsGone(ex))
             {
                 throw new ObjectGoneException(key);
             }
@@ -878,11 +974,11 @@ internal sealed class AwsObjectStoreFactory : IObjectStoreFactory
                     await _client.DeleteObjectAsync(new DeleteObjectRequest { BucketName = _bucket, Key = key, IfMatch = etag }, cancellationToken);
                     return;
                 }
-                catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
+                catch (AmazonS3Exception ex) when (IsGone(ex))
                 {
                     throw new ObjectGoneException(key);
                 }
-                catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.NotImplemented || ex.ErrorCode == "NotImplemented")
+                catch (AmazonS3Exception ex) when (RefusesConditionalDelete(ex))
                 {
                     // The service doesn't take conditional deletes: an object written again between its read and its delete
                     // is deleted unread there.
@@ -908,7 +1004,7 @@ internal sealed class AwsObjectStoreFactory : IObjectStoreFactory
                     },
                     cancellationToken);
             }
-            catch (AmazonS3Exception ex) when (ex.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
+            catch (AmazonS3Exception ex) when (IsGone(ex))
             {
                 throw new ObjectGoneException(key);
             }

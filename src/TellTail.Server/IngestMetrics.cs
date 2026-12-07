@@ -289,7 +289,7 @@ internal sealed class S3InputMetrics(Meter meter)
 
     /// <param name="reason">
     /// <c>corrupt</c> (not gzip, or corrupt), <c>too_large</c> (over <c>MaxObjectBytes</c>), <c>refused</c> (access denied,
-    /// archived, not found though listed) or <c>failures</c> (failing too often), recorded as the <c>reason</c> tag.
+    /// archived) or <c>failures</c> (failing too often), recorded as the <c>reason</c> tag.
     /// </param>
     public void GaveUp(string input, string reason) =>
         _failed.Add(1, new KeyValuePair<string, object?>("input", input), new KeyValuePair<string, object?>("reason", reason));

@@ -152,22 +152,49 @@ public sealed class S3InputTests : IAsyncDisposable
     [Fact]
     public async Task A_failing_object_is_tried_again_later_while_newer_ones_are_read()
     {
+        // Two failures, then the third try waits for the test: the failing state holds however slow the run (it isn't
+        // timed), and never reaches MaxFailures.
+        var third = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _bucket.Put("app/flaky.json", Lines("flaky"), lastModified: DateTimeOffset.UtcNow.AddMinutes(-10));
         _bucket.Put("app/new.json", Lines("new"));
         _bucket.Fail("app/flaky.json", attempt => attempt <= 2 ? new IOException("The connection was reset.") : null);
+        _bucket.BeforeOpen = (key, attempt) => key == "app/flaky.json" && attempt == 3 ? third.Task : Task.CompletedTask;
         var server = Start(Settings());
 
-        Assert.Contains("new", Messages(await WaitForEventsAsync(server, 1)));
-        var flaky = await UntilAsync(async () => (await ObjectsAsync(server)).SingleOrDefault(o => o.Key == "app/flaky.json" && o.Failures > 0));
+        Assert.Equal(["new"], Messages(await WaitForEventsAsync(server, 1)));
+
+        // Tried again after backing off a poll interval, failing again: waiting (two intervals) for its third try.
+        var flaky = await UntilAsync(async () => (await ObjectsAsync(server)).SingleOrDefault(o => o.Key == "app/flaky.json" && o.Failures == 2));
         Assert.False(flaky.Completed);
         Assert.NotNull(flaky.RetryAt);
         Assert.Contains("connection was reset", flaky.Error, StringComparison.Ordinal);
+        Assert.Contains("connection was reset", Status(server).LastError, StringComparison.Ordinal);
 
-        // Backing off (a poll interval, then two), then read.
+        await Until(() => _bucket.OpensOf("app/flaky.json") == 3);
+        third.SetResult();
         Assert.Equal(["flaky", "new"], Messages(await WaitForEventsAsync(server, 2)));
         flaky = (await ObjectsAsync(server)).Single(o => o.Key == "app/flaky.json");
         Assert.Equal((true, false, 0, null, null), (flaky.Completed, flaky.Unreadable, flaky.Failures, flaky.RetryAt, flaky.Error));
         Assert.Equal(3, _bucket.OpensOf("app/flaky.json"));
+        await Until(() => Status(server).LastError is null);
+    }
+
+    [Fact]
+    public async Task An_object_read_further_on_each_try_is_not_given_up()
+    {
+        // Every download breaks after about a batch and a half: each try stores one more batch, over MaxFailures tries
+        // in all. Progress starts the failures in a row over, so it is read to its end.
+        var batches = S3BucketReader.MaxFailures + 1;
+        var lines = Enumerable.Range(1, S3BucketReader.BatchLines * batches).Select(i => $"line {i}").ToArray();
+        var content = Lines(lines);
+        _bucket.Put("app/far.json", content);
+        _bucket.BreakEveryReadAfter = content.Length / batches * 3 / 2;
+        var server = Start(Settings());
+
+        var row = await UntilAsync(async () => (await ObjectsAsync(server)).SingleOrDefault(o => o.Completed), TimeSpan.FromSeconds(60));
+        Assert.Equal((false, 0, lines.Length, null), (row.Unreadable, row.Failures, row.Lines, row.Error));
+        Assert.Equal(batches, _bucket.Reads);
+        Assert.Equal(lines.Length, (await WaitForEventsAsync(server, lines.Length)).Count);
     }
 
     [Fact]
@@ -195,6 +222,135 @@ public sealed class S3InputTests : IAsyncDisposable
         var row = Assert.Single(await ObjectsAsync(server));
         Assert.Equal((true, true), (row.Completed, row.Unreadable));
         Assert.Contains("MaxObjectBytes", row.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_compressed_object_of_one_endless_line_is_given_up_once_max_object_bytes_are_read()
+    {
+        // 256 MiB of zeros and no newline, a few hundred KB compressed: only MaxObjectBytes (1 MiB) of it is read.
+        var bomb = GzipZeros(256 * 1024 * 1024);
+        _bucket.Put("app/bomb.json.gz", bomb, lastModified: DateTimeOffset.UtcNow.AddMinutes(-1));
+        _bucket.Put("app/next.json", Lines("next"));
+        var server = Start(Settings(("MaxObjectBytes", "1048576")));
+
+        Assert.Equal(["next"], Messages(await WaitForEventsAsync(server, 1)));
+        var row = (await ObjectsAsync(server)).Single(o => o.Key == "app/bomb.json.gz");
+        Assert.Equal((true, true, 0), (row.Completed, row.Unreadable, row.Lines));
+        Assert.Contains("MaxObjectBytes", row.Error, StringComparison.Ordinal);
+        Assert.InRange(_bucket.BytesRead("app/bomb.json.gz"), 1, bomb.Length / 4);
+    }
+
+    [Fact]
+    public async Task An_object_given_up_shows_in_health_until_another_is_read()
+    {
+        _bucket.Put("app/bad.gz", Encoding.UTF8.GetBytes("not gzip at all"));
+        var server = Start(Settings());
+
+        await UntilAsync(async () => (await ObjectsAsync(server)).SingleOrDefault(o => o.Unreadable));
+        await PollsAsync(2);
+        Assert.Contains("app/bad.gz: Not gzip, or corrupt. Given up until it changes.", Status(server).LastError, StringComparison.Ordinal);
+        Assert.Equal("Degraded", await (await server.CreateClient().GetAsync("/health/ready", Ct)).Content.ReadAsStringAsync(Ct));
+
+        _bucket.Put("app/good.json", Lines("good"));
+        Assert.Equal(["good"], Messages(await WaitForEventsAsync(server, 1)));
+        await Until(() => Status(server).LastError is null);
+    }
+
+    [Fact]
+    public async Task An_object_gone_since_it_was_listed_is_passed_over_quietly()
+    {
+        // Part-way read (a broken download), then deleted though still listed (a listing lagging behind).
+        var lines = Enumerable.Range(1, S3BucketReader.BatchLines * 2).Select(i => $"line {i}").ToArray();
+        var content = Lines(lines);
+        _bucket.Put("app/gone.json", content);
+        _bucket.BreakFirstReadAfter = content.Length * 3 / 4;
+        _bucket.Fail("app/gone.json", attempt => attempt >= 2 ? new ObjectGoneException("app/gone.json") : null);
+        var server = Start(Settings());
+
+        await Until(() => _bucket.OpensOf("app/gone.json") >= 3);
+        Assert.Empty(await ObjectsAsync(server));
+        await Until(() => Status(server).LastError is null);
+    }
+
+    [Fact]
+    public async Task A_late_progress_save_from_an_ended_term_does_not_move_progress_back()
+    {
+        var lines = Enumerable.Range(1, S3BucketReader.BatchLines * 2).Select(i => $"line {i}").ToArray();
+        _bucket.Put("app/big.json", Lines(lines));
+
+        // No input configured: the two leaders' readers are driven here.
+        var server = Start(new Dictionary<string, string>());
+        var options = new S3BucketOptions { Name = "archive", Bucket = "logs", Prefix = "app/", StartFrom = S3StartFrom.Beginning };
+        S3BucketReader Reader(IInputSink sink) => new(
+            options, _bucket, sink, server.Services.GetRequiredService<IServiceScopeFactory>(), server.Services.GetRequiredService<IngestMetrics>().S3,
+            new InputStatus("s3", "archive"), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<S3BucketReader>.Instance);
+
+        // The old leader is slow storing its first batch; its term ends meanwhile.
+        var slow = new RecordingSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var term = new CancellationTokenSource();
+        var old = Reader(slow).PollAsync(_bucket, term.Token, CancellationToken.None);
+        await Until(() => slow.Calls == 1);
+        await term.CancelAsync();
+
+        // The next leader reads the whole object.
+        await Reader(new RecordingSink()).PollAsync(_bucket, Ct, Ct);
+        var done = Assert.Single(await ObjectsAsync(server));
+        Assert.Equal((lines.Length, true), (done.Lines, done.Completed));
+
+        // The old leader's batch is stored at last and its progress saved: behind the row, it changes nothing.
+        slow.Gate.SetResult();
+        try
+        {
+            await old;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        var row = Assert.Single(await ObjectsAsync(server));
+        Assert.Equal((done.Lines, done.Offset, true, done.UpdatedAt), (row.Lines, row.Offset, row.Completed, row.UpdatedAt));
+    }
+
+    [Fact]
+    public async Task A_service_url_written_another_way_does_not_start_the_input_over()
+    {
+        var dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
+        try
+        {
+            _bucket.Put("app/a.json", Lines("a"));
+            await using (var first = TellTailFactory.WithDataPath(dataPath, Settings(("ServiceUrl", "http://minio.internal:9000/")), services: Services))
+            {
+                first.CreateAuthenticatedClient();
+                Assert.Equal(["a"], Messages(await WaitForEventsAsync(first, 1)));
+
+                // Saved normalised; set back to how an earlier version saved it (as configured).
+                using var scope = first.Services.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+                var input = await db.S3Inputs.SingleAsync(Ct);
+                Assert.Equal("http://minio.internal:9000", input.Endpoint);
+                input.Endpoint = "HTTP://Minio.Internal:9000/";
+                await db.SaveChangesAsync(Ct);
+            }
+
+            SqliteConnection.ClearAllPools();
+            _bucket.Put("app/b.json", Lines("b"));
+            _server = TellTailFactory.WithDataPath(dataPath, Settings(("ServiceUrl", "http://MINIO.internal:9000")), services: Services);
+            _server.CreateAuthenticatedClient();
+            Assert.Equal(["a", "b"], Messages(await WaitForEventsAsync(_server, 2)));
+            using var after = _server.Services.CreateScope();
+            Assert.Equal("http://minio.internal:9000", (await after.ServiceProvider.GetRequiredService<MetadataDbContext>().S3Inputs.SingleAsync(Ct)).Endpoint);
+        }
+        finally
+        {
+            if (_server is not null)
+            {
+                await _server.DisposeAsync();
+                _server = null;
+            }
+
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(dataPath, recursive: true);
+        }
     }
 
     [Fact]
@@ -294,6 +450,37 @@ public sealed class S3InputTests : IAsyncDisposable
 
         // The deleted object's row is gone; the unreadable one's stays (so it isn't read again).
         Assert.Equal(["app/bad.gz"], (await ObjectsAsync(server)).Select(o => o.Key));
+    }
+
+    [Fact]
+    public async Task A_failing_delete_shows_in_health_and_is_tried_again()
+    {
+        var failing = new IOException("The connection was reset.");
+        _bucket.DeleteFailure = _ => failing;
+        _bucket.Put("app/a.json", Lines("a"));
+        var server = Start(Settings(("AfterRead", "Delete")));
+
+        Assert.Equal(["a"], Messages(await WaitForEventsAsync(server, 1)));
+        await Until(() => Status(server).LastError?.Contains("Delete of app/a.json failed", StringComparison.Ordinal) == true);
+        Assert.Equal(["app/a.json"], _bucket.Keys);
+
+        _bucket.DeleteFailure = null;
+        await Until(() => _bucket.Keys.Count == 0);
+        await Until(() => Status(server).LastError is null);
+        Assert.Equal(["a"], Messages(await WaitForEventsAsync(server, 1)));
+    }
+
+    [Fact]
+    public async Task An_object_too_large_to_copy_is_read_but_not_moved()
+    {
+        _bucket.Put("app/huge.json", Lines("huge"), size: S3BucketReader.MaxMoveBytes + 1);
+        var server = Start(Settings(("AfterRead", "Move"), ("MoveToPrefix", "done/")));
+
+        Assert.Equal(["huge"], Messages(await WaitForEventsAsync(server, 1)));
+        await PollsAsync(2);
+        Assert.Equal(["app/huge.json"], _bucket.Keys);
+        Assert.True(Assert.Single(await ObjectsAsync(server)).Completed);
+        Assert.Null(Status(server).LastError);
     }
 
     [Fact]
@@ -440,6 +627,23 @@ public sealed class S3InputTests : IAsyncDisposable
         return output.ToArray();
     }
 
+    private static byte[] GzipZeros(int length)
+    {
+        using var output = new MemoryStream();
+        using (var gzip = new GZipStream(output, CompressionLevel.SmallestSize))
+        {
+            var zeros = new byte[1024 * 1024];
+            for (var written = 0; written < length; written += zeros.Length)
+            {
+                gzip.Write(zeros, 0, Math.Min(zeros.Length, length - written));
+            }
+        }
+
+        return output.ToArray();
+    }
+
+    private static InputStatus Status(TellTailFactory server) => server.Services.GetRequiredService<InputStatuses>().Get("s3", "archive");
+
     private List<string> Messages(List<EventDto> events) =>
         [.. events.Select(e => e.Message.Replace($" {_run}", "", StringComparison.Ordinal)).Order(StringComparer.Ordinal)];
 
@@ -518,9 +722,10 @@ public sealed class S3InputTests : IAsyncDisposable
     /// <summary>One in-memory bucket; can break its first download part-way, or fail an object's downloads.</summary>
     private sealed class FakeBucket : IObjectStoreFactory, IObjectStore
     {
-        private readonly ConcurrentDictionary<string, (byte[] Content, string ETag, DateTimeOffset LastModified, string? ContentEncoding)> _objects = new();
+        private readonly ConcurrentDictionary<string, (byte[] Content, string ETag, DateTimeOffset LastModified, string? ContentEncoding, long? Size)> _objects = new();
         private readonly ConcurrentDictionary<string, Func<int, Exception?>> _failures = new();
         private readonly ConcurrentDictionary<string, int> _opens = new();
+        private readonly ConcurrentDictionary<string, long> _bytesRead = new();
         private readonly ConcurrentQueue<long> _offsets = new();
         private int _version;
         private int _lists;
@@ -536,6 +741,15 @@ public sealed class S3InputTests : IAsyncDisposable
         /// <summary>The first download throws after this many bytes.</summary>
         public int? BreakFirstReadAfter { get; set; }
 
+        /// <summary>Every download throws after this many bytes (of its own: a range's from its start).</summary>
+        public int? BreakEveryReadAfter { get; set; }
+
+        /// <summary>Awaited before a download (of a key, at an attempt: 1, 2, ...) is served, after <see cref="Fail"/>.</summary>
+        public Func<string, int, Task>? BeforeOpen { get; set; }
+
+        /// <summary>What deletes (and moves) of a key throw, if anything.</summary>
+        public Func<string, Exception?>? DeleteFailure { get; set; }
+
         /// <summary>What <see cref="ServiceTimeAsync"/> says (null: the service gives no time).</summary>
         public DateTimeOffset? ServiceTime { get; set; }
 
@@ -543,6 +757,9 @@ public sealed class S3InputTests : IAsyncDisposable
         public Action? BeforeFirstDelete { get; set; }
 
         public int OpensOf(string key) => _opens.GetValueOrDefault(key);
+
+        /// <summary>Bytes of <paramref name="key"/> its downloads read, all together (as stored: compressed when it is).</summary>
+        public long BytesRead(string key) => _bytesRead.GetValueOrDefault(key);
 
         /// <summary>Downloads of <paramref name="key"/> throw what <paramref name="failure"/> gives for the attempt (1, 2, ...), if anything.</summary>
         public void Fail(string key, Func<int, Exception?>? failure)
@@ -559,8 +776,9 @@ public sealed class S3InputTests : IAsyncDisposable
 
         public List<string> Keys => [.. _objects.Keys.Order(StringComparer.Ordinal)];
 
-        public void Put(string key, byte[] content, DateTimeOffset? lastModified = null, string? contentEncoding = null) =>
-            _objects[key] = (content, $"\"etag-{Interlocked.Increment(ref _version)}\"", lastModified ?? DateTimeOffset.UtcNow, contentEncoding);
+        /// <param name="size">The size listed, when not the content's (a huge object, say).</param>
+        public void Put(string key, byte[] content, DateTimeOffset? lastModified = null, string? contentEncoding = null, long? size = null) =>
+            _objects[key] = (content, $"\"etag-{Interlocked.Increment(ref _version)}\"", lastModified ?? DateTimeOffset.UtcNow, contentEncoding, size);
 
         public IObjectStore Create(S3BucketOptions options) => this;
 
@@ -570,18 +788,23 @@ public sealed class S3InputTests : IAsyncDisposable
             await Task.Yield();
             foreach (var (key, o) in _objects.Where(o => o.Key.StartsWith(prefix, StringComparison.Ordinal)).OrderBy(o => o.Key, StringComparer.Ordinal))
             {
-                yield return new StoredObject(key, o.ETag, o.Content.Length, o.LastModified);
+                yield return new StoredObject(key, o.ETag, o.Size ?? o.Content.Length, o.LastModified);
             }
         }
 
         public Task<DateTimeOffset?> ServiceTimeAsync(string prefix, CancellationToken cancellationToken) => Task.FromResult(ServiceTime);
 
-        public Task<ObjectContent> OpenAsync(string key, string etag, long offset, CancellationToken cancellationToken)
+        public async Task<ObjectContent> OpenAsync(string key, string etag, long offset, CancellationToken cancellationToken)
         {
             var attempt = _opens.AddOrUpdate(key, 1, (_, n) => n + 1);
             if (_failures.TryGetValue(key, out var fail) && fail(attempt) is { } failure)
             {
                 throw failure;
+            }
+
+            if (BeforeOpen is { } before)
+            {
+                await before(key, attempt).WaitAsync(cancellationToken);
             }
 
             if (!_objects.TryGetValue(key, out var o) || o.ETag != etag)
@@ -590,13 +813,17 @@ public sealed class S3InputTests : IAsyncDisposable
             }
 
             _offsets.Enqueue(offset);
-            Stream stream = new MemoryStream(o.Content, (int)offset, o.Content.Length - (int)offset);
+            Stream stream = new CountingStream(new MemoryStream(o.Content, (int)offset, o.Content.Length - (int)offset), n => _bytesRead.AddOrUpdate(key, n, (_, total) => total + n));
             if (Interlocked.Increment(ref _reads) == 1 && BreakFirstReadAfter is { } after)
             {
                 stream = new BreakingStream(stream, after);
             }
+            else if (BreakEveryReadAfter is { } every)
+            {
+                stream = new BreakingStream(stream, every);
+            }
 
-            return Task.FromResult(new ObjectContent(stream, o.ContentEncoding, null, offset));
+            return new ObjectContent(stream, o.ContentEncoding, null, offset);
         }
 
         public Task DeleteAsync(string key, string etag, CancellationToken cancellationToken)
@@ -605,6 +832,11 @@ public sealed class S3InputTests : IAsyncDisposable
             {
                 BeforeFirstDelete = null;
                 before();
+            }
+
+            if (DeleteFailure?.Invoke(key) is { } failure)
+            {
+                throw failure;
             }
 
             if (_objects.TryGetValue(key, out var o) && o.ETag != etag)
@@ -618,6 +850,11 @@ public sealed class S3InputTests : IAsyncDisposable
 
         public Task MoveAsync(string key, string etag, string destinationKey, CancellationToken cancellationToken)
         {
+            if (DeleteFailure?.Invoke(key) is { } failure)
+            {
+                throw failure;
+            }
+
             if (_objects.TryGetValue(key, out var o) && o.ETag != etag)
             {
                 throw new ObjectGoneException(key);
@@ -658,6 +895,37 @@ public sealed class S3InputTests : IAsyncDisposable
 
             _batches.Enqueue(events.Count);
         }
+    }
+
+    /// <summary>Reports the bytes read from it.</summary>
+    private sealed class CountingStream(Stream inner, Action<long> read) : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = inner.Read(buffer, offset, count);
+            read(n);
+            return n;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     /// <summary>Throws (as a dropped connection would) once <c>after</c> bytes were read.</summary>
@@ -737,19 +1005,21 @@ public sealed class S3InputTests : IAsyncDisposable
 }
 
 /// <summary>
-/// An object storage input against MinIO with the AWS SDK client (<see cref="AwsObjectStoreFactory"/>): plain and gzip
-/// objects are read and then moved. Skipped without Docker.
+/// An object storage input against an S3-compatible service (S3Mock, which takes conditional gets, copies and deletes)
+/// with the AWS SDK client (<see cref="AwsObjectStoreFactory"/>): plain and gzip objects are read and then moved (a
+/// conditional copy, then a conditional delete). Skipped without Docker.
 /// </summary>
-public sealed class S3MinioTests : IAsyncDisposable
+public sealed class S3ServiceTests : IAsyncDisposable
 {
     private const string Bucket = "telltail-logs";
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
+    // S3Mock checks no credentials; they are sent (signed) all the same.
     private const string AccessKey = "telltail";
-    private const string SecretKey = "telltail-minio-secret";
+    private const string SecretKey = "telltail-s3-secret";
 
-    private IContainer? _minio;
+    private IContainer? _s3;
     private TellTailFactory? _server;
 
     public async ValueTask DisposeAsync()
@@ -759,38 +1029,42 @@ public sealed class S3MinioTests : IAsyncDisposable
             await _server.DisposeAsync();
         }
 
-        if (_minio is not null)
+        if (_s3 is not null)
         {
-            await _minio.DisposeAsync();
+            await _s3.DisposeAsync();
         }
 
         SqliteConnection.ClearAllPools();
     }
 
     [Fact]
-    public async Task Plain_and_gzip_objects_are_read_from_minio_and_moved()
+    public async Task Plain_and_gzip_objects_are_read_from_an_s3_service_and_moved()
     {
         try
         {
-            // Ready once its health endpoint answers (not merely once the port is open).
-            _minio = new ContainerBuilder("minio/minio:RELEASE.2023-01-31T02-24-19Z")
-                .WithCommand("server", "/data")
-                .WithEnvironment("MINIO_ROOT_USER", AccessKey)
-                .WithEnvironment("MINIO_ROOT_PASSWORD", SecretKey)
-                .WithPortBinding(9000, assignRandomHostPort: true)
-                .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(9000).ForPath("/minio/health/ready")))
+            // Ready once it serves requests (not merely once the port is open). Path-style addressing only.
+            _s3 = new ContainerBuilder("adobe/s3mock:5.2.3")
+                .WithPortBinding(9090, assignRandomHostPort: true)
+                .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(9090).ForPath("/favicon.ico")))
                 .Build();
-            await _minio.StartAsync(Ct);
+            await _s3.StartAsync(Ct);
         }
         catch (DockerUnavailableException)
         {
             Assert.Skip("Docker is not available.");
         }
 
-        var url = $"http://{_minio.Hostname}:{_minio.GetMappedPublicPort(9000)}";
+        var url = $"http://{_s3.Hostname}:{_s3.GetMappedPublicPort(9090)}";
         using var s3 = new AmazonS3Client(
             new BasicAWSCredentials(AccessKey, SecretKey),
-            new AmazonS3Config { ServiceURL = url, ForcePathStyle = true, AuthenticationRegion = "us-east-1" });
+            new AmazonS3Config
+            {
+                ServiceURL = url,
+                ForcePathStyle = true,
+                AuthenticationRegion = "us-east-1",
+                RequestChecksumCalculation = RequestChecksumCalculation.WHEN_REQUIRED,
+                ResponseChecksumValidation = ResponseChecksumValidation.WHEN_REQUIRED,
+            });
 
         // The container reports ready once its port answers; retry until the bucket can be made.
         await Until(async () =>
@@ -825,7 +1099,7 @@ public sealed class S3MinioTests : IAsyncDisposable
 
         _server = TellTailFactory.With(new Dictionary<string, string>
         {
-            ["Ingest:S3:Buckets:0:Name"] = "minio",
+            ["Ingest:S3:Buckets:0:Name"] = "s3",
             ["Ingest:S3:Buckets:0:Bucket"] = Bucket,
             ["Ingest:S3:Buckets:0:Prefix"] = "app/",
             ["Ingest:S3:Buckets:0:ServiceUrl"] = url,

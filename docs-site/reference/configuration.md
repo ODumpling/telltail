@@ -100,7 +100,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:Kafka:Consumers:<n>:Name` | — | Required: names the consumer in metrics, health and logs (at most 100 letters, digits, `.`, `_` or `-`; unique, ignoring case) |
 | `Ingest:Kafka:Consumers:<n>:BootstrapServers` | — | Required: brokers to connect to first, comma-separated `host:port` |
 | `Ingest:Kafka:Consumers:<n>:Topics` | — | Required: comma-separated topic names; one starting with `^` is a regular expression of names |
-| `Ingest:Kafka:Consumers:<n>:GroupId` | — | Consumer group. Nodes with the same group share the partitions; offsets are committed to it. Unset: `telltail-<Name>`. Consumers sharing one must not share topics |
+| `Ingest:Kafka:Consumers:<n>:GroupId` | — | Consumer group. Nodes with the same group share the partitions; offsets are committed to it. Unset: `telltail-<Name>`. Consumers sharing one must not share topics. Set one per deployment when deployments share a Kafka cluster |
 | `Ingest:Kafka:Consumers:<n>:Format` | `Json` | What a message holds: `Json` (JSON lines, CLEF or generic), `Clef`, `Text` (one event), `OtlpProtobuf` or `OtlpJson` (an OTLP logs request) |
 | `Ingest:Kafka:Consumers:<n>:ApiKey` | — | Token of an API key with ingest permission to ingest as (its level, properties, pipeline, filters and redaction). Unset: only the global ones apply |
 | `Ingest:Kafka:Consumers:<n>:StartOffset` | `Latest` | Where a partition starts when the group has no committed offset: `Latest` (new messages) or `Earliest` (all the topic holds) |
@@ -135,7 +135,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:S3:Buckets:<n>:StartFrom` | `Now` | When the input first starts: `Now` skips objects last modified before then (the service's time, or the server's less 5 minutes), `Beginning` reads them all |
 | `Ingest:S3:Buckets:<n>:PollInterval` | `00:01:00` | How often the bucket is listed (1 second to 1 day) |
 | `Ingest:S3:Buckets:<n>:AfterRead` | `Keep` | What happens to a read object: `Keep`, `Delete` or `Move` (to `MoveToPrefix`) |
-| `Ingest:S3:Buckets:<n>:MoveToPrefix` | — | With `AfterRead=Move` (required): the prefix that replaces `Prefix` in a moved object's key; must be outside `Prefix` |
+| `Ingest:S3:Buckets:<n>:MoveToPrefix` | — | With `AfterRead=Move` (required): the prefix that replaces `Prefix` in a moved object's key; must not overlap `Prefix` or another input's prefix (neither starting with the other) |
 | `Ingest:S3:Buckets:<n>:MaxLineBytes` | `1048576` | A longer line is cut (text) or skipped (JSON, CLEF) (1 to 16777216) |
 | `Ingest:S3:Buckets:<n>:MaxObjectBytes` | `10737418240` | An object is read up to this many bytes (decompressed), then given up as unreadable |
 | `Ingest:S3:Buckets:<n>:Properties:<Property>` | — | Added to every event as text, overriding a property of the same name |

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -211,6 +212,9 @@ public sealed class InputPayloadTests
                     MaxLineBytes = 0,
                 },
                 new S3BucketOptions { Name = "third", Bucket = "other", MoveToPrefix = "done/", MaxObjectBytes = 0 },
+
+                // logs/app moving to logs/ would take logs/appapp.log to logs/app.log, under its own prefix.
+                new S3BucketOptions { Name = "own", Bucket = "own", Prefix = "logs/app", AfterRead = S3AfterRead.Move, MoveToPrefix = "logs/" },
             ],
         };
 
@@ -223,10 +227,11 @@ public sealed class InputPayloadTests
                 "Ingest:S3:Buckets:1:AccessKeyId and SecretAccessKey go together.",
                 "Ingest:S3:Buckets:1:Format must be Json, Clef or Text.",
                 "Ingest:S3:Buckets:1:PollInterval must be from 00:00:01 to 1.00:00:00.",
-                "Ingest:S3:Buckets:1:MoveToPrefix must be outside Prefix ('app/'), or moved objects would be read again.",
+                "Ingest:S3:Buckets:1:MoveToPrefix must not overlap Prefix ('app/'): neither may start with the other, or moved objects could be read again.",
                 "Ingest:S3:Buckets:1:MaxLineBytes must be 1 to 16777216.",
                 "Ingest:S3:Buckets:2:MoveToPrefix is only used with AfterRead Move.",
                 "Ingest:S3:Buckets:2:MaxObjectBytes must be positive.",
+                "Ingest:S3:Buckets:3:MoveToPrefix must not overlap Prefix ('logs/app'): neither may start with the other, or moved objects could be read again.",
             ],
             result.Failures);
     }
@@ -244,6 +249,14 @@ public sealed class InputPayloadTests
                 new S3BucketOptions { Name = "elsewhere", Bucket = "logs", Prefix = "app/", ServiceUrl = "http://minio:9000" },
                 new S3BucketOptions { Name = "same-service", Bucket = "logs", Prefix = "app", ServiceUrl = "HTTP://minio:9000/" },
                 new S3BucketOptions { Name = "other-bucket", Bucket = "logs2", Prefix = "" },
+
+                // Moving in/x to done/x, under the other's prefix (done/ starts with done).
+                new S3BucketOptions { Name = "in", Bucket = "moves", Prefix = "in", AfterRead = S3AfterRead.Move, MoveToPrefix = "done" },
+                new S3BucketOptions { Name = "done", Bucket = "moves", Prefix = "done/" },
+
+                // The same service written two ways.
+                new S3BucketOptions { Name = "norm-a", Bucket = "norm", Prefix = "x/", ServiceUrl = "https://s3.example.com" },
+                new S3BucketOptions { Name = "norm-b", Bucket = "norm", Prefix = "x/", ServiceUrl = "HTTPS://S3.Example.com:443/" },
             ],
         };
 
@@ -252,10 +265,71 @@ public sealed class InputPayloadTests
         Assert.Equal(
             [
                 "Ingest:S3:Buckets:1:Prefix 'app/web/' overlaps the prefix 'app/' of input 'app' on the same bucket: both would read (and store) the same objects.",
-                "Ingest:S3:Buckets:2:MoveToPrefix 'app/done/' is under the prefix 'app/' of input 'app': it would read the moved objects again.",
+                "Ingest:S3:Buckets:2:MoveToPrefix 'app/done/' overlaps the prefix 'app/' of input 'app' (one starts with the other): it could read the moved objects again.",
                 "Ingest:S3:Buckets:4:Prefix 'app' overlaps the prefix 'app/' of input 'elsewhere' on the same bucket: both would read (and store) the same objects.",
+                "Ingest:S3:Buckets:6:MoveToPrefix 'done' overlaps the prefix 'done/' of input 'done' (one starts with the other): it could read the moved objects again.",
+                "Ingest:S3:Buckets:9:Prefix 'x/' overlaps the prefix 'x/' of input 'norm-a' on the same bucket: both would read (and store) the same objects.",
             ],
             result.Failures);
+    }
+
+    [Theory]
+    [InlineData(null, "")]
+    [InlineData(" ", "")]
+    [InlineData("http://minio:9000", "http://minio:9000")]
+    [InlineData(" HTTP://MinIO:9000/ ", "http://minio:9000")]
+    [InlineData("http://minio:80/", "http://minio")]
+    [InlineData("https://S3.Example.com:443", "https://s3.example.com")]
+    [InlineData("https://gateway.example.com/S3/", "https://gateway.example.com/S3")]
+    public void A_service_url_is_normalised(string? serviceUrl, string expected) =>
+        Assert.Equal(expected, S3BucketOptions.NormalizeEndpoint(serviceUrl));
+
+    [Fact]
+    public async Task The_line_reader_stops_after_its_byte_limit_however_the_lines_run()
+    {
+        // A newline-free stream with no end: reading stops at the limit, and what the limit cuts isn't a line.
+        await using var endless = new BoundedLineReader(new EndlessStream(), maxLineBytes: 100, maxBytes: 1_000_000);
+        Assert.Null(await endless.ReadLineAsync(Ct));
+        Assert.True(endless.TooLarge);
+
+        // Lines up to the limit are read (one ending right at it too); the rest isn't.
+        await using var reader = new BoundedLineReader(new MemoryStream("one\ntwo\nthree\n"u8.ToArray()), maxLineBytes: 100, maxBytes: 8);
+        Assert.Equal(("one", false), await reader.ReadLineAsync(Ct));
+        Assert.Equal(("two", false), await reader.ReadLineAsync(Ct));
+        Assert.Null(await reader.ReadLineAsync(Ct));
+        Assert.True(reader.TooLarge);
+        Assert.Equal(8, reader.Position);
+
+        await using var cut = new BoundedLineReader(new MemoryStream("one\ntwo\nthree\n"u8.ToArray()), maxLineBytes: 100, maxBytes: 10);
+        Assert.Equal(("one", false), await cut.ReadLineAsync(Ct));
+        Assert.Equal(("two", false), await cut.ReadLineAsync(Ct));
+        Assert.Null(await cut.ReadLineAsync(Ct));
+        Assert.True(cut.TooLarge);
+
+        // Exactly the limit: not too large.
+        await using var exact = new BoundedLineReader(new MemoryStream("one\ntwo"u8.ToArray()), maxLineBytes: 100, maxBytes: 7);
+        Assert.Equal(("one", false), await exact.ReadLineAsync(Ct));
+        Assert.Equal(("two", false), await exact.ReadLineAsync(Ct));
+        Assert.Null(await exact.ReadLineAsync(Ct));
+        Assert.False(exact.TooLarge);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, "NoSuchKey", true, false, false)]
+    [InlineData(HttpStatusCode.PreconditionFailed, "PreconditionFailed", true, false, false)]
+    [InlineData(HttpStatusCode.Forbidden, "AccessDenied", false, true, false)]
+    [InlineData(HttpStatusCode.Forbidden, "InvalidObjectState", false, true, false)]
+    [InlineData(HttpStatusCode.Forbidden, "RequestTimeTooSkewed", false, false, false)]
+    [InlineData(HttpStatusCode.NotImplemented, "NotImplemented", false, false, true)]
+    [InlineData(HttpStatusCode.NotImplemented, null, false, false, true)]
+    [InlineData(HttpStatusCode.BadRequest, "InvalidArgument", false, false, true)]
+    [InlineData(HttpStatusCode.InternalServerError, "InternalError", false, false, false)]
+    public void Object_storage_errors_are_told_apart(HttpStatusCode status, string? code, bool gone, bool permanent, bool noConditionalDelete)
+    {
+        var error = new Amazon.S3.AmazonS3Exception("refused") { StatusCode = status, ErrorCode = code };
+        Assert.Equal(
+            (gone, permanent, noConditionalDelete),
+            (AwsObjectStoreFactory.IsGone(error), AwsObjectStoreFactory.IsPermanent(error), AwsObjectStoreFactory.RefusesConditionalDelete(error)));
     }
 
     [Fact]
@@ -370,5 +444,35 @@ public sealed class InputPayloadTests
         public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
 
         public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = null!;
+    }
+
+    /// <summary>An endless stream of <c>x</c>, never a newline.</summary>
+    private sealed class EndlessStream : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            buffer.AsSpan(offset, count).Fill((byte)'x');
+            return count;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

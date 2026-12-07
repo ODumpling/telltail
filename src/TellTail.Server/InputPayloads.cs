@@ -153,15 +153,32 @@ internal static class InputPayloads
 /// <c>maxLineBytes</c>: the rest of a longer line is skipped. Lines end at <c>\n</c> (a <c>\r</c> before it is dropped); a
 /// last line without one is still a line. A UTF-8 byte order mark at the start is dropped.
 /// </summary>
-internal sealed class BoundedLineReader(Stream stream, int maxLineBytes) : IAsyncDisposable
+/// <remarks>
+/// At most <c>maxBytes</c> are read from the stream, however its lines run (a newline-free one included): past them,
+/// reading ends (<see cref="ReadLineAsync"/> returns null) and <see cref="TooLarge"/> is set; a line the limit cuts is
+/// dropped, not returned.
+/// </remarks>
+internal sealed class BoundedLineReader : IAsyncDisposable
 {
-    private readonly PipeReader _reader = PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: 64 * 1024, leaveOpen: true));
+    private readonly int _maxLineBytes;
+    private readonly LimitedReadStream _stream;
+    private readonly PipeReader _reader;
     private bool _first = true;
+
+    public BoundedLineReader(Stream stream, int maxLineBytes, long maxBytes = long.MaxValue)
+    {
+        _maxLineBytes = maxLineBytes;
+        _stream = new LimitedReadStream(stream, maxBytes);
+        _reader = PipeReader.Create(_stream, new StreamPipeReaderOptions(bufferSize: 64 * 1024, leaveOpen: true));
+    }
 
     /// <summary>Bytes read from the stream so far, up to the end of the last line returned.</summary>
     public long Position { get; private set; }
 
-    /// <summary>The next line and whether it was cut, or null at the end.</summary>
+    /// <summary>The stream holds more than <c>maxBytes</c>: reading stopped there.</summary>
+    public bool TooLarge => _stream.Exceeded;
+
+    /// <summary>The next line and whether it was cut, or null at the end (or at <c>maxBytes</c>: see <see cref="TooLarge"/>).</summary>
     public async ValueTask<(string Text, bool Truncated)?> ReadLineAsync(CancellationToken cancellationToken)
     {
         string? kept = null;
@@ -172,8 +189,8 @@ internal sealed class BoundedLineReader(Stream stream, int maxLineBytes) : IAsyn
             if (buffer.PositionOf((byte)'\n') is { } newline)
             {
                 var line = buffer.Slice(0, newline);
-                var text = kept ?? Decode(line.Length > maxLineBytes ? line.Slice(0, maxLineBytes) : line);
-                var truncated = kept is not null || line.Length > maxLineBytes;
+                var text = kept ?? Decode(line.Length > _maxLineBytes ? line.Slice(0, _maxLineBytes) : line);
+                var truncated = kept is not null || line.Length > _maxLineBytes;
                 var next = buffer.GetPosition(1, newline);
                 Position += buffer.Slice(0, next).Length;
                 _reader.AdvanceTo(next);
@@ -182,23 +199,24 @@ internal sealed class BoundedLineReader(Stream stream, int maxLineBytes) : IAsyn
 
             if (result.IsCompleted)
             {
-                if (buffer.Length == 0 && kept is null)
+                if ((buffer.Length == 0 && kept is null) || _stream.Exceeded)
                 {
+                    // The end; or the limit, which cut what is left: it isn't a line.
                     _reader.AdvanceTo(buffer.End);
                     return null;
                 }
 
-                var text = kept ?? Decode(buffer.Length > maxLineBytes ? buffer.Slice(0, maxLineBytes) : buffer);
-                var truncated = kept is not null || buffer.Length > maxLineBytes;
+                var text = kept ?? Decode(buffer.Length > _maxLineBytes ? buffer.Slice(0, _maxLineBytes) : buffer);
+                var truncated = kept is not null || buffer.Length > _maxLineBytes;
                 Position += buffer.Length;
                 _reader.AdvanceTo(buffer.End);
                 return (Clean(text), truncated);
             }
 
-            if (kept is not null || buffer.Length > maxLineBytes)
+            if (kept is not null || buffer.Length > _maxLineBytes)
             {
-                // Too long: keep its start, skip the rest up to its newline.
-                kept ??= Decode(buffer.Slice(0, maxLineBytes));
+                // Too long: keep its start, skip the rest up to its newline (or the limit).
+                kept ??= Decode(buffer.Slice(0, _maxLineBytes));
                 Position += buffer.Length;
                 _reader.AdvanceTo(buffer.End);
                 continue;
@@ -222,4 +240,74 @@ internal sealed class BoundedLineReader(Stream stream, int maxLineBytes) : IAsyn
     }
 
     private static string Decode(ReadOnlySequence<byte> bytes) => Encoding.UTF8.GetString(bytes);
+
+    /// <summary>Ends (reads 0) after <c>limit</c> bytes, noting whether the inner stream had more.</summary>
+    private sealed class LimitedReadStream(Stream inner, long limit) : Stream
+    {
+        private long _read;
+
+        public bool Exceeded { get; private set; }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (Remaining(buffer.Length) is not { } count)
+            {
+                Span<byte> probe = stackalloc byte[1];
+                return Probe(inner.Read(probe));
+            }
+
+            return Count(inner.Read(buffer[..count]));
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Remaining(buffer.Length) is not { } count)
+            {
+                return Probe(await inner.ReadAsync(new byte[1], cancellationToken));
+            }
+
+            return Count(await inner.ReadAsync(buffer[..count], cancellationToken));
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        /// <summary>How much of <paramref name="wanted"/> may be read; null once the limit is reached.</summary>
+        private int? Remaining(int wanted) =>
+            _read >= limit ? null : wanted == 0 ? 0 : (int)Math.Min(wanted, limit - _read);
+
+        private int Count(int read)
+        {
+            _read += read;
+            return read;
+        }
+
+        private int Probe(int read)
+        {
+            Exceeded |= read > 0;
+            return 0;
+        }
+    }
 }

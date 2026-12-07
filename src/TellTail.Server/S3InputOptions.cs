@@ -99,7 +99,7 @@ public sealed class S3BucketOptions
 
     public S3AfterRead AfterRead { get; set; } = S3AfterRead.Keep;
 
-    /// <summary>With <c>AfterRead=Move</c>: where read objects go, outside <see cref="Prefix"/>.</summary>
+    /// <summary>With <c>AfterRead=Move</c>: where read objects go; neither it nor <see cref="Prefix"/> may start with the other.</summary>
     public string? MoveToPrefix { get; set; }
 
     /// <summary>Longer lines are cut to this many bytes (a cut JSON or CLEF line is skipped as malformed).</summary>
@@ -121,17 +121,31 @@ public sealed class S3BucketOptions
 
     internal string PrefixOrEmpty => Prefix ?? "";
 
-    internal string Endpoint => ServiceUrl?.Trim() ?? "";
+    /// <summary>The service URL normalised (<see cref="NormalizeEndpoint"/>): empty for AWS.</summary>
+    internal string Endpoint => NormalizeEndpoint(ServiceUrl);
 
-    /// <summary>Where the bucket is, for telling two inputs on one bucket apart: the service URL (without a final /) and the bucket.</summary>
-    internal (string Endpoint, string Bucket) Location => (Endpoint.TrimEnd('/').ToLowerInvariant(), Bucket?.Trim() ?? "");
+    /// <summary>Where the bucket is, for telling two inputs on one bucket apart: the normalised service URL and the bucket.</summary>
+    internal (string Endpoint, string Bucket) Location => (Endpoint, Bucket?.Trim() ?? "");
+
+    /// <summary>
+    /// A service URL as saved and compared, so writing it another way (the scheme's or host's case, the default port, a
+    /// final <c>/</c>) doesn't start the input over: <c>HTTP://MinIO:80/</c> is <c>http://minio</c>. Empty for none.
+    /// </summary>
+    internal static string NormalizeEndpoint(string? serviceUrl)
+    {
+        var url = serviceUrl?.Trim() ?? "";
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+            ? uri.GetLeftPart(UriPartial.Authority) + uri.AbsolutePath.TrimEnd('/')
+            : url;
+    }
 }
 
 /// <summary>Checks <see cref="S3InputOptions"/> at startup, naming the input and setting at fault.</summary>
 /// <remarks>
 /// Two inputs on one bucket with overlapping prefixes (one starts with the other) would both read the objects under the
-/// longer one, storing them twice, and one deleting or moving them would take them from the other: refused. So is one
-/// input moving objects under another's prefix.
+/// longer one, storing them twice, and one deleting or moving them would take them from the other: refused. So is an
+/// input whose <see cref="S3BucketOptions.MoveToPrefix"/> overlaps its own prefix or another's (either starting with the
+/// other), since it could move objects where they are read again.
 /// </remarks>
 internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
 {
@@ -204,10 +218,10 @@ internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
                 {
                     errors.Add($"{at}:MoveToPrefix is required with AfterRead Move.");
                 }
-                else if (input.MoveToPrefix.StartsWith(input.PrefixOrEmpty, StringComparison.Ordinal))
+                else if (Overlap(input.MoveToPrefix, input.PrefixOrEmpty))
                 {
-                    // Moved objects would be listed (and read) again.
-                    errors.Add($"{at}:MoveToPrefix must be outside Prefix ('{input.PrefixOrEmpty}'), or moved objects would be read again.");
+                    // Moved objects could be listed (and read) again: logs/app moving to logs/ takes logs/appapp.log to logs/app.log.
+                    errors.Add($"{at}:MoveToPrefix must not overlap Prefix ('{input.PrefixOrEmpty}'): neither may start with the other, or moved objects could be read again.");
                 }
             }
             else if (!string.IsNullOrEmpty(input.MoveToPrefix))
@@ -251,20 +265,21 @@ internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
                     continue;
                 }
 
-                if (j < i && (input.PrefixOrEmpty.StartsWith(other.PrefixOrEmpty, StringComparison.Ordinal)
-                    || other.PrefixOrEmpty.StartsWith(input.PrefixOrEmpty, StringComparison.Ordinal)))
+                if (j < i && Overlap(input.PrefixOrEmpty, other.PrefixOrEmpty))
                 {
                     errors.Add($"{input.Setting(i)}:Prefix '{input.PrefixOrEmpty}' overlaps the prefix '{other.PrefixOrEmpty}' of input '{other.Name}' "
                         + "on the same bucket: both would read (and store) the same objects.");
                 }
 
-                if (input.AfterRead == S3AfterRead.Move && !string.IsNullOrEmpty(input.MoveToPrefix)
-                    && input.MoveToPrefix.StartsWith(other.PrefixOrEmpty, StringComparison.Ordinal))
+                if (input.AfterRead == S3AfterRead.Move && !string.IsNullOrEmpty(input.MoveToPrefix) && Overlap(input.MoveToPrefix, other.PrefixOrEmpty))
                 {
-                    errors.Add($"{input.Setting(i)}:MoveToPrefix '{input.MoveToPrefix}' is under the prefix '{other.PrefixOrEmpty}' of input '{other.Name}': "
-                        + "it would read the moved objects again.");
+                    errors.Add($"{input.Setting(i)}:MoveToPrefix '{input.MoveToPrefix}' overlaps the prefix '{other.PrefixOrEmpty}' of input '{other.Name}' "
+                        + "(one starts with the other): it could read the moved objects again.");
                 }
             }
         }
     }
+
+    /// <summary>One prefix starts with the other: some key can be under both.</summary>
+    private static bool Overlap(string a, string b) => a.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(a, StringComparison.Ordinal);
 }

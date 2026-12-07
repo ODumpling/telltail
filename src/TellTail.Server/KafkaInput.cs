@@ -27,10 +27,6 @@ public static class KafkaIngest
 /// The configured Kafka consumers (<see cref="KafkaInputOptions"/>), one <see cref="KafkaConsumer"/> each. Every node
 /// runs them: the consumer group spreads the topics' partitions over the nodes, and over again when one joins or leaves.
 /// </summary>
-/// <summary>
-/// The configured Kafka consumers (<see cref="KafkaInputOptions"/>), one <see cref="KafkaConsumer"/> each. Every node
-/// runs them: the consumer group spreads the topics' partitions over the nodes, and over again when one joins or leaves.
-/// </summary>
 /// <remarks>
 /// Stopping, each consumer gets up to <see cref="KafkaConsumer.DefaultDrainTimeout"/> to finish storing the batch it is
 /// storing and commit it: registered after the <see cref="BatchWriter"/>, this stops first, while the writer still runs.
@@ -140,6 +136,9 @@ internal sealed partial class KafkaConsumer(
     /// <summary>An error is cleared once this old with no new one while the client is idle (it recovered, or has nothing to read).</summary>
     internal static readonly TimeSpan RecoveredAfter = TimeSpan.FromMinutes(1);
 
+    /// <summary>How often the backlog (<see cref="IKafkaClient.Lag"/>, a watermark query per partition) is worked out at most.</summary>
+    internal static readonly TimeSpan LagInterval = TimeSpan.FromSeconds(1);
+
     private static readonly TimeSpan WarningInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan PausedPoll = TimeSpan.FromMilliseconds(100);
 
@@ -246,6 +245,7 @@ internal sealed partial class KafkaConsumer(
         var pending = new List<KafkaRecord>();
         long bytes = 0;
         var deadline = DateTimeOffset.MaxValue;
+        var lagAt = DateTimeOffset.MinValue;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -273,7 +273,11 @@ internal sealed partial class KafkaConsumer(
                 deadline = DateTimeOffset.MaxValue;
             }
 
-            status.Backlog = client.Lag() ?? -1;
+            if (time.GetUtcNow() >= lagAt)
+            {
+                status.Backlog = client.Lag() ?? -1;
+                lagAt = time.GetUtcNow() + LagInterval;
+            }
             if (record is null)
             {
                 // Idle a while after an error, with no new one: the client recovered from it (or, assigned no partition,
