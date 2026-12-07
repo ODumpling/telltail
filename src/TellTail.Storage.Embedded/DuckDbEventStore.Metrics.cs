@@ -163,7 +163,7 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
 
         await using var command = connection.CreateCommand();
         command.CommandText =
-            $"SELECT name, type, max(unit), max(description), max(temporality), bool_or(monotonic), count(*), max(timestamp) FROM ({source})"
+            $"SELECT name, type, max(unit), max(description), arg_max(temporality, timestamp), arg_max(monotonic, timestamp), count(*), max(timestamp) FROM ({source})"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + " GROUP BY name, type ORDER BY name, type LIMIT $limit";
         command.Parameters.Add(new DuckDBParameter("limit", query.Limit));
@@ -221,22 +221,32 @@ public sealed partial class DuckDbEventStore : IMetricStore, IMetricQuery
     }
 
     /// <inheritdoc />
-    /// <remarks>Hot points plus the metric segments overlapping the range, in one snapshot (a seal can't hide or double rows).</remarks>
+    /// <remarks>
+    /// Hot points plus the metric segments overlapping the range (from <see cref="MetricAggregation.ReadFrom"/>, so a
+    /// cumulative series' baseline is read), in one snapshot (a seal can't hide or double rows).
+    /// </remarks>
     public async Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)
     {
         using var lease = _reaper.Enter();
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var source = await MetricSourceAsync(connection, MetricColumns, aggregation.From, aggregation.To, cancellationToken);
+        var readFrom = aggregation.ReadFrom;
+        var source = await MetricSourceAsync(connection, MetricColumns, readFrom, aggregation.To, cancellationToken);
 
+        var start = aggregation.From is null ? null : new MetricRangeStart("timestamp >= $from", readFrom != aggregation.From ? "timestamp >= $baseline" : null);
         var statement = SqlTranslator.TranslateMetric(
-            aggregation.Query, aggregation.Type, DuckDbDialect.Instance, $"({source})", TimeConditions(aggregation.From, aggregation.To), "$limit",
-            now: aggregation.Now ?? DateTimeOffset.UtcNow);
+            aggregation.Query, aggregation.Type, DuckDbDialect.Instance, $"({source})", TimeConditions(null, aggregation.To), "$limit",
+            now: aggregation.Now ?? DateTimeOffset.UtcNow, start: start);
 
         await using var command = connection.CreateCommand();
         command.CommandText = statement.Sql;
         command.Parameters.Add(new DuckDBParameter("limit", aggregation.RowsToRead));
         AddTimeParameters(command, aggregation.From, aggregation.To);
+        if (start?.Baseline is not null)
+        {
+            command.Parameters.Add(new DuckDBParameter("baseline", readFrom!.Value));
+        }
+
         foreach (var parameter in statement.Parameters)
         {
             command.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));

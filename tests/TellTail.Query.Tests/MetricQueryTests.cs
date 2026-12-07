@@ -26,13 +26,20 @@ public sealed class MetricQueryTests
     [InlineData("metric")]
     [InlineData("metric = 1")]
     [InlineData("metric(x)")]
+    [InlineData("metric like ('x')")]
+    [InlineData("metric CI_CONTAINS ('x')")]
+    [InlineData("metric matches ('x')")]
+    [InlineData("metric in ('x')")]
     [InlineData("select count(*)")]
     [InlineData("@Level = 'Error'")]
     public void Only_metric_queries_are_metric_queries(string tql) => Assert.False(TqlParser.IsMetric(tql));
 
     [Fact]
-    public void A_filter_on_an_attribute_called_metric_is_still_a_filter() =>
+    public void A_filter_on_an_attribute_called_metric_is_still_a_filter()
+    {
         Assert.Equal("(metric = 1)", TqlParser.Parse("metric = 1").ToString());
+        Assert.Equal("(metric like 'x')", TqlParser.Parse("metric like ('x')").ToString());
+    }
 
     [Theory]
     [InlineData("metric median(x)", "median")]
@@ -98,16 +105,61 @@ public sealed class MetricQueryTests
             MetricType.Histogram, ClickHouseDialect.Instance, "metric_points", [], "{limit:UInt32}");
 
         Assert.StartsWith(
-            "SELECT g0, sumForEach(CASE WHEN m_temp <> 'Cumulative' THEN m_bc WHEN m_rn = 1 THEN arrayMap(tql_i -> m_bc[tql_i] - m_bc[tql_i], arrayEnumerate(m_bc)) "
-            + "WHEN m_st <> m_pst OR m_c < m_pc OR m_b <> m_pb THEN m_bc ELSE arrayMap(tql_i -> m_bc[tql_i] - m_pbc[tql_i], arrayEnumerate(m_bc)) END) AS r0, "
-            + "m_b AS r1, min(m_min) AS r2, max(m_max) AS r3 FROM (SELECT ",
+            "SELECT g0, tql_sum AS r0, m_b AS r1, tql_min AS r2, tql_max AS r3 FROM (SELECT g0, m_b, sumForEach(arrayMap(tql_x -> toFloat64(tql_x), "
+            + "CASE WHEN m_temp <> 'Cumulative' THEN m_bc WHEN m_rn = 1 THEN arrayMap(tql_i -> m_bc[tql_i] - m_bc[tql_i], arrayEnumerate(m_bc)) "
+            + "WHEN m_st <> m_pst OR m_c < m_pc OR m_b <> m_pb THEN m_bc ELSE arrayMap(tql_i -> m_bc[tql_i] - m_pbc[tql_i], arrayEnumerate(m_bc)) END)) AS tql_sum, "
+            + "min(m_min) AS tql_min, max(m_max) AS tql_max FROM (SELECT ",
             result.Sql);
         Assert.Contains(
             "lagInFrame(bucket_counts, 1) OVER (PARTITION BY series_id ORDER BY timestamp, ingested_at ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m_pbc",
             result.Sql,
             StringComparison.Ordinal);
-        Assert.EndsWith(" GROUP BY g0, m_b ORDER BY g0 ASC NULLS LAST, r1 ASC LIMIT {limit:UInt32}", result.Sql);
+        Assert.EndsWith(" GROUP BY g0, m_b) ORDER BY g0 ASC NULLS LAST, r1 ASC LIMIT {limit:UInt32}", result.Sql);
         Assert.Equal(MetricRawShape.Buckets, result.Shape);
+    }
+
+    [Fact]
+    public void Percentiles_sum_bucket_increases_per_position_on_duckdb()
+    {
+        var result = SqlTranslator.TranslateMetric(
+            TqlParser.ParseMetric("metric percentile(latency, 95)"), MetricType.Histogram, DuckDbDialect.Instance, "metric_points", [], "$limit");
+
+        // Unnested with positions and summed per group, bounds and position: memory bounded by groups × buckets, not points.
+        Assert.StartsWith(
+            "SELECT tql_sum AS r0, m_b AS r1, tql_min AS r2, tql_max AS r3 FROM (SELECT m_b, list(coalesce(tql_s, 0) ORDER BY tql_i) FILTER (WHERE tql_i > 0) AS tql_sum, "
+            + "min(tql_lo) AS tql_min, max(tql_hi) AS tql_max FROM (SELECT m_b, tql_i, CAST(sum(tql_v) AS DOUBLE) AS tql_s, min(m_min) AS tql_lo, max(m_max) AS tql_hi "
+            + "FROM (SELECT m_b, m_min, m_max, unnest(range(len(tql_a) + 1)) AS tql_i, unnest(list_prepend(NULL, tql_a)) AS tql_v FROM (SELECT *, CASE ",
+            result.Sql);
+        Assert.EndsWith(" GROUP BY m_b, tql_i) GROUP BY m_b) ORDER BY r1 ASC LIMIT $limit", result.Sql);
+    }
+
+    [Theory]
+    [InlineData("metric increase(requests)", true)]
+    [InlineData("metric percentile(latency, 50)", true)]
+    [InlineData("metric sum(requests)", false)]
+    [InlineData("metric last(requests)", false)]
+    public void Queries_of_increases_read_baselines_before_the_range(string tql, bool baseline)
+    {
+        var query = TqlParser.ParseMetric(tql);
+        var type = query.Function == MetricFunction.Percentile ? MetricType.Histogram : MetricType.Sum;
+
+        var result = SqlTranslator.TranslateMetric(
+            query, type, DuckDbDialect.Instance, "metric_points", ["timestamp < $to"], "$limit",
+            start: new MetricRangeStart("timestamp >= $from", "timestamp >= $baseline"));
+
+        Assert.Equal(baseline, query.UsesIncreases(type));
+        if (baseline)
+        {
+            // Read from the baseline's start; counted from the range's.
+            Assert.Contains(" FROM metric_points WHERE timestamp < $to AND timestamp >= $baseline AND name = ", result.Sql, StringComparison.Ordinal);
+            Assert.Contains(", (timestamp >= $from) AS m_in, ", result.Sql, StringComparison.Ordinal);
+            Assert.Contains(") WHERE m_in)", result.Sql, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains(" WHERE timestamp < $to AND timestamp >= $from AND name = ", result.Sql, StringComparison.Ordinal);
+            Assert.DoesNotContain("$baseline", result.Sql, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

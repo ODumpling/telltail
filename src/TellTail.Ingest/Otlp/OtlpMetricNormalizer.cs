@@ -12,14 +12,15 @@ public sealed record OtlpMetricBatch(IReadOnlyList<MetricPoint> Points, int Reje
 /// <summary>Maps OTLP metric data points to <see cref="MetricPoint"/>s. Shared by every OTLP transport.</summary>
 /// <remarks>
 /// Gauges, sums and histograms are stored as they are; an exponential histogram becomes a histogram whose bounds are
-/// its buckets' (negative buckets, the zero bucket, then positive ones; the last positive bucket's upper bound and the
-/// first negative one's lower bound are left to max and min). Summaries are rejected (counted, with a message). A
-/// point flagged as having no recorded value is skipped (neither stored nor rejected). Integer values become doubles
-/// (exact up to 2^53). Times: a missing timestamp is the ingest time; a missing start time is unknown (stored as the
-/// Unix epoch). Resource attributes → resource, with <c>service.name</c> → service and
-/// <c>deployment.environment(.name)</c> → environment; the scope's name and version are kept. Rejected: a point without
-/// a value, a value that isn't finite, histogram buckets that don't match their bounds (one count more than bounds),
-/// bounds that aren't finite and increasing, or more than <see cref="MaxBuckets"/> buckets.
+/// all its buckets' edges (negative buckets, the zero bucket, then positive ones, with empty buckets between and around
+/// them). Summaries are rejected (counted, with a message). A point flagged as having no recorded value is skipped
+/// (neither stored nor rejected). Integer values become doubles (exact up to 2^53). Times: a missing timestamp is the
+/// ingest time; a missing start time is unknown (stored as the Unix epoch). Resource attributes → resource, with
+/// <c>service.name</c> → service and <c>deployment.environment(.name)</c> → environment; the scope's name and version
+/// are kept. Rejected: a point without a value, a value that isn't finite, histogram buckets that don't match their
+/// bounds (one count more than bounds), bounds that aren't finite and increasing, more than <see cref="MaxBuckets"/>
+/// buckets, a count over 2^63 - 1 or bucket counts that add up to more, bucket counts (with an exponential histogram's
+/// zero count) that don't add up to the count, or a zero threshold that is negative or not a finite number.
 /// </remarks>
 public static class OtlpMetricNormalizer
 {
@@ -172,22 +173,44 @@ public static class OtlpMetricNormalizer
             return null;
         }
 
-        var bounds = point.ExplicitBounds.ToList();
-        var counts = point.BucketCounts.Select(Clamp).ToList();
-        if (counts.Count != 0 && counts.Count != bounds.Count + 1)
+        // Sizes first: nothing is copied for a point with too many buckets.
+        if (point.BucketCounts.Count > MaxBuckets)
+        {
+            throw new InvalidEventException($"A histogram can have at most {MaxBuckets} buckets.");
+        }
+
+        if (point.BucketCounts.Count != 0 && point.BucketCounts.Count != point.ExplicitBounds.Count + 1)
         {
             throw new InvalidEventException("A histogram's bucket_counts must have one more element than its explicit_bounds.");
         }
 
-        if (counts.Count == 0)
+        var count = Count(point.Count, "count");
+        var counts = new List<long>(point.BucketCounts.Count);
+        long total = 0;
+        foreach (var bucket in point.BucketCounts)
         {
-            bounds = []; // no buckets: count and sum only
+            counts.Add(Count(bucket, "bucket_counts"));
+            total = Add(total, counts[^1]);
         }
 
-        CheckBuckets(bounds, counts.Count);
+        if (counts.Count != 0 && total != count)
+        {
+            throw new InvalidEventException("A histogram's bucket_counts must add up to its count.");
+        }
+
+        // No buckets: count and sum only.
+        List<double> bounds = counts.Count == 0 ? [] : [.. point.ExplicitBounds];
+        for (var i = 0; i < bounds.Count; i++)
+        {
+            if (!double.IsFinite(bounds[i]) || (i > 0 && bounds[i] <= bounds[i - 1]))
+            {
+                throw new InvalidEventException("A histogram's explicit_bounds must be finite and increasing.");
+            }
+        }
+
         return Times(template, point.TimeUnixNano, point.StartTimeUnixNano) with
         {
-            Count = Clamp(point.Count),
+            Count = count,
             Sum = point.HasSum ? Finite(point.Sum, "sum") : null,
             Min = point.HasMin ? Finite(point.Min, "min") : null,
             Max = point.HasMax ? Finite(point.Max, "max") : null,
@@ -198,8 +221,12 @@ public static class OtlpMetricNormalizer
     }
 
     // Bucket i of scale s holds (base^i, base^(i+1)] with base = 2^(2^-s); negative buckets mirror that below zero, and
-    // the zero bucket holds [-zero_threshold, zero_threshold]. Upper bounds in ascending order, the last one dropped
-    // (an explicit histogram's last bucket is unbounded); a bucket whose bound isn't above the previous one joins it.
+    // the zero bucket holds [-zero_threshold, zero_threshold]. As explicit buckets, in ascending order: an empty one up to
+    // the lowest negative bucket's lower edge; the negative buckets; an empty one up to -zero_threshold; the zero bucket
+    // (up to zero_threshold; with a threshold of 0, one bucket up to 0 takes the place of both); an empty one up to the
+    // first positive bucket's lower edge; the positive buckets; an empty one past the last one's upper edge. Every edge is
+    // a bound, so values interpolate within their own bucket. An outermost edge past the largest number is left out (the
+    // bucket beyond it is unbounded); a bucket whose bound isn't above the previous one joins it.
     private static MetricPoint? Exponential(ExponentialHistogramDataPoint point, MetricPoint template)
     {
         if ((point.Flags & NoRecordedValue) != 0)
@@ -207,16 +234,44 @@ public static class OtlpMetricNormalizer
             return null;
         }
 
-        var logBase = Math.Pow(2, -point.Scale) * Math.Log(2);
-        double Bound(long index) => Math.Exp(index * logBase);
+        IList<ulong> negative = point.Negative?.BucketCounts ?? [];
+        IList<ulong> positive = point.Positive?.BucketCounts ?? [];
+        // Sizes first: nothing is copied for a point with too many buckets.
+        if ((long)negative.Count + positive.Count + 1 > MaxBuckets)
+        {
+            throw new InvalidEventException($"A histogram can have at most {MaxBuckets} buckets.");
+        }
+
+        if (!(point.ZeroThreshold >= 0) || double.IsPositiveInfinity(point.ZeroThreshold))
+        {
+            throw new InvalidEventException("An exponential histogram's zero_threshold must be a finite number, 0 or more.");
+        }
+
+        var count = Count(point.Count, "count");
+        var zero = Count(point.ZeroCount, "zero_count");
+        var total = zero;
+        foreach (var bucket in negative.Concat(positive))
+        {
+            total = Add(total, Count(bucket, "bucket_counts"));
+        }
+
+        if (total != count)
+        {
+            throw new InvalidEventException("An exponential histogram's zero_count and bucket_counts must add up to its count.");
+        }
+
+        // base^index = 2^(index * 2^-scale): exact for whole powers of two.
+        var step = Math.ScaleB(1, -point.Scale);
+        double Bound(long index) => Math.Pow(2, index * step);
         var buckets = new List<(double Upper, long Count)>();
-        void Add(double upper, long count)
+        void Bucket(double upper, long count)
         {
             if (!double.IsFinite(upper))
             {
                 throw new InvalidEventException("An exponential histogram's buckets reach past the largest number.");
             }
 
+            upper = upper == 0 ? 0 : upper; // -0 (a bound too close to zero) is 0
             if (buckets.Count > 0 && upper <= buckets[^1].Upper)
             {
                 buckets[^1] = (buckets[^1].Upper, buckets[^1].Count + count);
@@ -227,35 +282,63 @@ public static class OtlpMetricNormalizer
             }
         }
 
-        if (point.Negative is { } negative)
+        var unbounded = false;
+        if (zero > 0 || negative.Count > 0 || positive.Count > 0)
         {
-            for (var i = negative.BucketCounts.Count - 1; i >= 0; i--)
+            if (negative.Count > 0)
             {
-                Add(-Bound((long)negative.Offset + i), Clamp(negative.BucketCounts[i]));
+                var offset = (long)point.Negative!.Offset;
+                if (-Bound(offset + negative.Count) is var lowest && double.IsFinite(lowest))
+                {
+                    Bucket(lowest, 0);
+                }
+
+                for (var i = negative.Count - 1; i >= 0; i--)
+                {
+                    Bucket(-Bound(offset + i), (long)negative[i]);
+                }
             }
-        }
 
-        if (point.ZeroCount > 0 || buckets.Count > 0 || point.Positive is { BucketCounts.Count: > 0 })
-        {
-            Add(Math.Max(point.ZeroThreshold, 0), Clamp(point.ZeroCount));
-        }
-
-        if (point.Positive is { } positive)
-        {
-            for (var i = 0; i < positive.BucketCounts.Count; i++)
+            if (point.ZeroThreshold > 0)
             {
-                Add(Bound((long)positive.Offset + i + 1), Clamp(positive.BucketCounts[i]));
+                Bucket(-point.ZeroThreshold, 0);
             }
-        }
 
-        if (buckets.Count > MaxBuckets)
-        {
-            throw new InvalidEventException($"A histogram can have at most {MaxBuckets} buckets.");
+            Bucket(point.ZeroThreshold, zero);
+            if (positive.Count > 0)
+            {
+                var offset = (long)point.Positive!.Offset;
+                Bucket(Bound(offset), 0);
+                for (var i = 0; i < positive.Count; i++)
+                {
+                    var upper = Bound(offset + i + 1);
+                    if (i == positive.Count - 1 && double.IsPositiveInfinity(upper))
+                    {
+                        // The last bucket ends past the largest number: it is the unbounded one.
+                        buckets.Add((upper, (long)positive[i]));
+                        unbounded = true;
+                    }
+                    else
+                    {
+                        Bucket(upper, (long)positive[i]);
+                    }
+                }
+            }
+
+            if (!unbounded)
+            {
+                buckets.Add((double.PositiveInfinity, 0));
+            }
+
+            if (buckets.Count > MaxBuckets)
+            {
+                throw new InvalidEventException($"A histogram can have at most {MaxBuckets} buckets.");
+            }
         }
 
         return Times(template, point.TimeUnixNano, point.StartTimeUnixNano) with
         {
-            Count = Clamp(point.Count),
+            Count = count,
             Sum = point.HasSum ? Finite(point.Sum, "sum") : null,
             Min = point.HasMin ? Finite(point.Min, "min") : null,
             Max = point.HasMax ? Finite(point.Max, "max") : null,
@@ -263,22 +346,6 @@ public static class OtlpMetricNormalizer
             BucketCounts = [.. buckets.Select(b => b.Count)],
             Attributes = OtlpValues.ToDictionary(point.Attributes),
         };
-    }
-
-    private static void CheckBuckets(List<double> bounds, int counts)
-    {
-        if (counts > MaxBuckets)
-        {
-            throw new InvalidEventException($"A histogram can have at most {MaxBuckets} buckets.");
-        }
-
-        for (var i = 0; i < bounds.Count; i++)
-        {
-            if (!double.IsFinite(bounds[i]) || (i > 0 && bounds[i] <= bounds[i - 1]))
-            {
-                throw new InvalidEventException("A histogram's explicit_bounds must be finite and increasing.");
-            }
-        }
     }
 
     private static MetricPoint Times(MetricPoint template, ulong time, ulong start) => template with
@@ -290,7 +357,12 @@ public static class OtlpMetricNormalizer
     private static double Finite(double value, string field) =>
         double.IsFinite(value) ? value : throw new InvalidEventException($"A histogram's '{field}' must be a finite number.");
 
-    private static long Clamp(ulong value) => (long)Math.Min(value, long.MaxValue);
+    // Counts are stored as 64-bit signed integers, and so are their sums: larger ones are refused, not clamped.
+    private static long Count(ulong value, string field) =>
+        value <= long.MaxValue ? (long)value : throw new InvalidEventException($"A histogram's '{field}' can't be over {long.MaxValue}.");
+
+    private static long Add(long total, long count) =>
+        total <= long.MaxValue - count ? total + count : throw new InvalidEventException($"A histogram's bucket counts can't add up to over {long.MaxValue}.");
 
     private static string Temporality(AggregationTemporality temporality) => temporality switch
     {

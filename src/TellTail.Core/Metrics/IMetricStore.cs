@@ -32,6 +32,8 @@ public interface IMetricQuery
 }
 
 /// <summary>One metric: its name and type, and what its newest points say about it.</summary>
+/// <param name="Temporality">The newest point's, should the metric's points disagree.</param>
+/// <param name="Monotonic">The newest point's.</param>
 /// <param name="Points">Data points in the range.</param>
 public sealed record MetricInfo(
     string Name, MetricType Type, string? Unit, string? Description, string Temporality, bool Monotonic, long Points, DateTimeOffset LastSeen);
@@ -42,10 +44,11 @@ public sealed record MetricListQuery
     public const int DefaultLimit = 1000;
     public const int MaxLimit = 10_000;
 
+    /// <summary>Most metrics to return, clamped to [1, <see cref="MaxLimit"/> + 1] (one past the API's cap, to tell whether more matched).</summary>
     public int Limit
     {
         get;
-        init => field = Math.Clamp(value, 1, MaxLimit);
+        init => field = Math.Clamp(value, 1, MaxLimit + 1);
     } = DefaultLimit;
 
     /// <summary>Only data points at or after this time.</summary>
@@ -95,6 +98,17 @@ public sealed record MetricAggregation
 
     /// <summary>The time <c>now()</c> in the filter stands for; the current time when null.</summary>
     public DateTimeOffset? Now { get; init; }
+
+    /// <summary>
+    /// How far before <see cref="From"/> a query of increases (<see cref="MetricQuery.UsesIncreases"/>) reads a
+    /// cumulative series' last point: the baseline its first increase in the range is taken from. A series exporting
+    /// less often than this has no baseline, and its first point in the range only sets one.
+    /// </summary>
+    public static readonly TimeSpan BaselineLookback = TimeSpan.FromMinutes(10);
+
+    /// <summary>Where a store starts reading: <see cref="BaselineLookback"/> before <see cref="From"/> for a query of increases, else <see cref="From"/>.</summary>
+    public DateTimeOffset? ReadFrom =>
+        From is { } from && Query.UsesIncreases(Type) && from - DateTimeOffset.MinValue > BaselineLookback ? from - BaselineLookback : From;
 
     /// <summary>Rows a store reads: one past <see cref="Limit"/> (to tell whether more matched), and room for histogram rows a merge joins.</summary>
     public int RowsToRead => Limit + 1;

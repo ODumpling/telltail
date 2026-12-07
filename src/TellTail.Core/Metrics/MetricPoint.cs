@@ -73,15 +73,16 @@ public sealed record MetricPoint
     public uint? ApiKeyId { get; init; }
 
     /// <summary>
-    /// The point's series: a 64-bit hash of its name, type, temporality, resource, scope and attributes (as stored), so
-    /// points of one series share it and increases can be taken between them.
+    /// The point's series: a 64-bit hash of its name, type, temporality, whether monotonic, resource, scope and attributes
+    /// (as stored), so points of one series share it and increases can be taken between them (a monotonic sum and one
+    /// that isn't, under one name, are two instruments: their points are never compared).
     /// </summary>
     public ulong SeriesId
     {
         get
         {
             var text = new StringBuilder();
-            text.Append(Name).Append('\0').Append(Type).Append('\0').Append(Temporality).Append('\0')
+            text.Append(Name).Append('\0').Append(Type).Append('\0').Append(Temporality).Append('\0').Append(Monotonic ? '1' : '0').Append('\0')
                 .Append(ScopeName).Append('\0').Append(ScopeVersion).Append('\0');
             foreach (var (key, value) in Resource.OrderBy(r => r.Key, StringComparer.Ordinal))
             {

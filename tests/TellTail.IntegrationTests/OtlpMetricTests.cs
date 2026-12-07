@@ -35,7 +35,8 @@ public sealed class OtlpMetricTests(TellTailFactory factory) : IClassFixture<Tel
         Assert.Contains("Summary", export.PartialSuccess.ErrorMessage, StringComparison.Ordinal);
 
         var metrics = await _client.GetFromJsonAsync<JsonElement>($"/api/metrics?from={Iso(T0.AddHours(-1))}&to={Iso(T0.AddHours(1))}", Ct);
-        var mine = metrics.EnumerateArray().Where(m => m.GetProperty("name").GetString()!.Contains(run, StringComparison.Ordinal)).ToList();
+        Assert.False(metrics.GetProperty("truncated").GetBoolean());
+        var mine = metrics.GetProperty("metrics").EnumerateArray().Where(m => m.GetProperty("name").GetString()!.Contains(run, StringComparison.Ordinal)).ToList();
         Assert.Equal(
             [($"test.{run}.cpu", "gauge"), ($"test.{run}.latency", "histogram"), ($"test.{run}.requests", "sum")],
             mine.Select(m => (m.GetProperty("name").GetString(), m.GetProperty("type").GetString())));
@@ -114,6 +115,27 @@ public sealed class OtlpMetricTests(TellTailFactory factory) : IClassFixture<Tel
 
         Assert.Equal(1, response.PartialSuccess.RejectedDataPoints);
         Assert.Equal(95.0, await ValueAsync($"metric increase(test.{run}.requests)"));
+    }
+
+    [Fact]
+    public async Task Histograms_whose_bucket_counts_overflow_or_dont_add_up_are_rejected_and_the_rest_stored()
+    {
+        var run = Run();
+        var histogram = new Histogram { AggregationTemporality = AggregationTemporality.Delta };
+        histogram.DataPoints.Add(new HistogramDataPoint { TimeUnixNano = Nanos(T0), Count = 2, ExplicitBounds = { 10 }, BucketCounts = { ulong.MaxValue, ulong.MaxValue } });
+        histogram.DataPoints.Add(new HistogramDataPoint { TimeUnixNano = Nanos(T0), Count = 3, ExplicitBounds = { 10 }, BucketCounts = { 1, 1 } });
+        histogram.DataPoints.Add(new HistogramDataPoint { TimeUnixNano = Nanos(T0), Count = 2, ExplicitBounds = { 10 }, BucketCounts = { 1, 1 } });
+        var request = new ExportMetricsServiceRequest
+        {
+            ResourceMetrics = { new ResourceMetrics { ScopeMetrics = { new ScopeMetrics { Metrics = { new Metric { Name = $"test.{run}.sizes", Histogram = histogram } } } } } },
+        };
+
+        var response = await factory.CreateClient().PostAsync("/v1/metrics", Protobuf(request), Ct);
+
+        var export = ExportMetricsServiceResponse.Parser.ParseFrom(await response.Content.ReadAsByteArrayAsync(Ct));
+        Assert.Equal(2, export.PartialSuccess.RejectedDataPoints);
+        Assert.Equal($"A histogram's 'bucket_counts' can't be over {long.MaxValue}.", export.PartialSuccess.ErrorMessage);
+        Assert.Equal(2.0, await ValueAsync($"metric count(test.{run}.sizes)"));
     }
 
     [Fact]

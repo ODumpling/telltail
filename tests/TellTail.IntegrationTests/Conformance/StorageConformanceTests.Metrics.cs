@@ -158,6 +158,96 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.False(below.Capped);
     }
 
+    [Theory]
+    [InlineData("metric rate(counter)", "1")]
+    [InlineData("metric increase(counter)", "300")]
+    [InlineData("metric increase(counter) group by time(1m)", "12:00:00 60; 12:01:00 60; 12:02:00 60; 12:03:00 60; 12:04:00 60")]
+    [InlineData("metric count(sizes)", "5")]
+    [InlineData("metric percentile(sizes, 50)", "5")]
+    public async Task A_cumulative_series_first_increase_in_the_range_is_from_its_last_point_before_it(string query, string expected)
+    {
+        // 1 a second, exported every 60 s at :30, from 11:58:30; cumulative histograms one observation (in (0, 10]) a minute.
+        var data = await Backend.DatasetAsync("metric-baselines", BaselinePoints().Where(p => p.Timestamp < M0).ToArray(), BaselinePoints().Where(p => p.Timestamp >= M0).ToArray());
+
+        // A 5 minute range: its first point (12:00:30) increases from the 11:59:30 one; earlier points aren't counted.
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query, from = M0, to = M0.AddMinutes(5) }, Ct);
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal(expected, string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell)))));
+    }
+
+    [Fact]
+    public async Task Baseline_points_are_read_but_never_counted()
+    {
+        var data = await Backend.DatasetAsync("metric-baselines", BaselinePoints().Where(p => p.Timestamp < M0).ToArray(), BaselinePoints().Where(p => p.Timestamp >= M0).ToArray());
+
+        // From 12:04:31: the points of the 10 minutes before are read as baselines, but none is in the range.
+        var late = await data.Metrics.QueryMetricAsync(
+            new MetricAggregation { Query = TqlParser.ParseMetric("metric increase(counter)"), Type = MetricType.Sum, From = M0.AddMinutes(4).AddSeconds(31), To = M0.AddMinutes(20) },
+            Ct);
+        Assert.Null(Assert.Single(Assert.Single(late.Rows)));
+    }
+
+    [Fact]
+    public async Task Percentiles_of_bucket_counts_past_64_bits_are_computed()
+    {
+        // Two points each counting 2^63 - 1 observations (valid on their own); their buckets add up past a 64-bit integer.
+        MetricPoint Point(int seconds) => new()
+        {
+            Name = "huge",
+            Type = MetricType.Histogram,
+            Temporality = MetricTemporalities.Delta,
+            Timestamp = M0.AddSeconds(seconds),
+            StartTime = M0.AddSeconds(seconds - 30),
+            Count = long.MaxValue,
+            Bounds = [10],
+            BucketCounts = [1L << 62, (1L << 62) - 1],
+            IngestedAt = M0,
+        };
+        var data = await Backend.DatasetAsync("metric-huge", new MetricPoint[] { Point(0) }, new MetricPoint[] { Point(30) });
+
+        var response = await data.Client.PostAsJsonAsync("/api/query", new { query = "metric percentile(huge, 25) group by time(1h)", from = M0.AddHours(-1), to = M0.AddHours(1) }, Ct);
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync(Ct));
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal("12:00:00 5", string.Join("; ", result.GetProperty("rows").EnumerateArray().Select(r => string.Join(" ", r.EnumerateArray().Select(Cell)))));
+    }
+
+    private static IEnumerable<MetricPoint> BaselinePoints()
+    {
+        var start = M0.AddHours(-1);
+        for (var i = -2; i < 5; i++)
+        {
+            var at = M0.AddSeconds(30 + (i * 60));
+            var seconds = (at - start).TotalSeconds;
+            yield return new MetricPoint
+            {
+                Name = "counter",
+                Type = MetricType.Sum,
+                Temporality = MetricTemporalities.Cumulative,
+                Monotonic = true,
+                Timestamp = at,
+                StartTime = start,
+                Value = seconds,
+                IngestedAt = at,
+            };
+            yield return new MetricPoint
+            {
+                Name = "sizes",
+                Type = MetricType.Histogram,
+                Temporality = MetricTemporalities.Cumulative,
+                Timestamp = at,
+                StartTime = start,
+                Count = i + 3,
+                Sum = (i + 3) * 5,
+                Bounds = [10],
+                BucketCounts = [i + 3, 0],
+                IngestedAt = at,
+            };
+        }
+    }
+
     private Task<Dataset> MetricsAsync()
     {
         var points = MetricPoints();

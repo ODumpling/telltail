@@ -38,6 +38,19 @@ public sealed record MetricQuery(
         _ => true,
     };
 
+    /// <summary>
+    /// Whether the query on points of <paramref name="type"/> adds up increases between each series' consecutive points
+    /// (<see cref="MetricFunction.Rate"/>, <see cref="MetricFunction.Increase"/>, and a histogram's
+    /// <see cref="MetricFunction.Avg"/>, <see cref="MetricFunction.Sum"/>, <see cref="MetricFunction.Count"/> and
+    /// <see cref="MetricFunction.Percentile"/>), so a cumulative series' point before the range is its baseline.
+    /// </summary>
+    public bool UsesIncreases(MetricType type) => Function switch
+    {
+        MetricFunction.Rate or MetricFunction.Increase or MetricFunction.Percentile => true,
+        MetricFunction.Avg or MetricFunction.Sum or MetricFunction.Count => type == MetricType.Histogram,
+        _ => false,
+    };
+
     public override string ToString() =>
         "metric " + AggregateName
         + (Where is null ? "" : $" where {Where}")

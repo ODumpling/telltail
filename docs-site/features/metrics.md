@@ -4,7 +4,7 @@ TellTail stores OpenTelemetry metrics next to log events and spans: gauges, sums
 
 ## Metrics explorer
 
-**Metrics** lists the metrics with at least one data point in the time range (the last hour unless you pick another), with their type, temporality and unit. Type in the search box to narrow the list by name.
+**Metrics** lists the metrics with at least one data point in the time range (the last hour unless you pick another), with their type, temporality and unit (as of their newest data point). Type in the search box to narrow the list by name. At most 1000 are listed; when there are more, the list says so, and a narrower time range shows the others. A name sent with more than one type is listed once per type, and is charted as the type seen last.
 
 Pick a metric to chart it. The explorer starts with the function that suits its type, over time buckets sized for the range (about 60 to 200 points):
 

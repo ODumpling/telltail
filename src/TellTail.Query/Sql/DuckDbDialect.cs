@@ -73,10 +73,16 @@ public sealed class DuckDbDialect : ISqlDialect
     public string SubtractArrays(string left, string right) =>
         $"list_transform(range(1, len({left}) + 1), lambda tql_i: {left}[tql_i] - coalesce({right}[tql_i], 0))";
 
-    // No element-wise sum aggregate: the group's lists, added up pairwise (padding the shorter with 0).
-    public string SumArrays(string expression) =>
-        $"list_reduce(list({expression}), lambda tql_a, tql_b: "
-        + "list_transform(range(1, greatest(len(tql_a), len(tql_b)) + 1), lambda tql_i: coalesce(tql_a[tql_i], 0) + coalesce(tql_b[tql_i], 0)))";
+    // No element-wise sum aggregate: each array unnested with its positions (0, a placeholder, so a row with an empty
+    // array still has its min and max counted), summed per group and position, then rebuilt in position order.
+    public string SumArrays(string source, IReadOnlyList<string> keys, string array, string min, string max)
+    {
+        var k = string.Join(", ", keys);
+        return $"SELECT {k}, list(coalesce(tql_s, 0) ORDER BY tql_i) FILTER (WHERE tql_i > 0) AS tql_sum, min(tql_lo) AS tql_min, max(tql_hi) AS tql_max "
+            + $"FROM (SELECT {k}, tql_i, CAST(sum(tql_v) AS DOUBLE) AS tql_s, min({min}) AS tql_lo, max({max}) AS tql_hi "
+            + $"FROM (SELECT {k}, {min}, {max}, unnest(range(len(tql_a) + 1)) AS tql_i, unnest(list_prepend(NULL, tql_a)) AS tql_v "
+            + $"FROM (SELECT *, {array} AS tql_a FROM {source})) GROUP BY {k}, tql_i) GROUP BY {k}";
+    }
 
     public string JsonTextNumber(string text) => $"TRY_CAST({text} AS DOUBLE)";
 

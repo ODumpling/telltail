@@ -133,10 +133,14 @@ public interface ISqlDialect
     string SubtractArrays(string left, string right);
 
     /// <summary>
-    /// SQL aggregate: the element-by-element sum of the integer arrays <paramref name="expression"/> (a shorter one counts
-    /// 0 past its end), as long as the longest; NULL or empty when there are no rows.
+    /// SQL query: the rows of relation <paramref name="source"/> grouped by the columns <paramref name="keys"/>, selecting
+    /// the keys, then <c>tql_sum</c>: the element-by-element sum of the integer arrays <paramref name="array"/> (an
+    /// expression of a row's columns; a shorter array counts 0 past its end) as doubles, so no sum overflows, as long as
+    /// the longest (NULL or empty without elements); then <c>tql_min</c> and <c>tql_max</c>, the least of column
+    /// <paramref name="min"/> and the largest of column <paramref name="max"/>. Memory is bounded by the groups and
+    /// their arrays' length, not by the rows.
     /// </summary>
-    string SumArrays(string expression);
+    string SumArrays(string source, IReadOnlyList<string> keys, string array, string min, string max);
 
     /// <summary>SQL expression: JSON <paramref name="text"/> as a number when it is one, else NULL.</summary>
     string JsonTextNumber(string text);

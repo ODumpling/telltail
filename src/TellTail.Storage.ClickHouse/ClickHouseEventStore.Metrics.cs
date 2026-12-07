@@ -71,8 +71,8 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
         parameters.AddParameter("limit", query.Limit);
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         var sql =
-            "SELECT name, type, max(unit) AS m_unit, max(description) AS m_description, max(temporality) AS m_temporality, "
-            + "max(monotonic) AS m_monotonic, count() AS m_points, max(timestamp) AS m_last FROM metric_points"
+            "SELECT name, type, max(unit) AS m_unit, max(description) AS m_description, argMax(temporality, timestamp) AS m_temporality, "
+            + "argMax(monotonic, timestamp) AS m_monotonic, count() AS m_points, max(timestamp) AS m_last FROM metric_points"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + " GROUP BY name, type ORDER BY name, type LIMIT {limit:UInt32}";
 
@@ -123,9 +123,24 @@ public sealed partial class ClickHouseEventStore : IMetricStore, IMetricQuery
     public async Task<AggregateResult> QueryMetricAsync(MetricAggregation aggregation, CancellationToken cancellationToken = default)
     {
         var parameters = new ClickHouseParameterCollection();
-        var conditions = TimeConditions(aggregation.From, aggregation.To, parameters, "timestamp");
+        var conditions = TimeConditions(null, aggregation.To, parameters, "timestamp");
+        // A query of increases also reads from ReadFrom (cumulative series' baselines); both bounds prune partitions.
+        MetricRangeStart? start = null;
+        if (aggregation.From is { } from)
+        {
+            parameters.AddParameter("from", Microseconds(from));
+            string? baseline = null;
+            if (aggregation.ReadFrom is { } readFrom && readFrom != from)
+            {
+                baseline = $"timestamp >= {ClickHouseDialect.Bound("{baseline:DateTime64(9, 'UTC')}", readFrom)}";
+                parameters.AddParameter("baseline", Microseconds(readFrom));
+            }
+
+            start = new MetricRangeStart($"timestamp >= {ClickHouseDialect.Bound("{from:DateTime64(9, 'UTC')}", from)}", baseline);
+        }
+
         var statement = SqlTranslator.TranslateMetric(
-            aggregation.Query, aggregation.Type, ClickHouseDialect.Instance, "metric_points", conditions, "{limit:UInt32}", now: aggregation.Now);
+            aggregation.Query, aggregation.Type, ClickHouseDialect.Instance, "metric_points", conditions, "{limit:UInt32}", now: aggregation.Now, start: start);
         AddParameters(parameters, statement.Parameters);
         parameters.AddParameter("limit", aggregation.RowsToRead);
 

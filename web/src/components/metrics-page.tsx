@@ -44,7 +44,10 @@ export function MetricsPage() {
   const queryClient = useQueryClient()
   const metrics = useQuery(metricsQuery(range))
   const parts = useMemo(() => (query ? parseMetricQuery(query) : null), [query])
-  const selected = metrics.data?.find((m) => m.name === parts?.metric)
+  // A name sent with several types: the one seen last, as the server's queries use.
+  const selected = metrics.data?.metrics
+    .filter((m) => m.name === parts?.metric)
+    .reduce<MetricInfo | undefined>((latest, m) => (!latest || Date.parse(m.lastSeen) > Date.parse(latest.lastSeen) ? m : latest), undefined)
 
   const show = (next: string) => void navigate({ search: (prev) => ({ ...prev, query: next.trim() ? next : undefined }) })
   const applyRange = (next: TimeRange) =>
@@ -68,7 +71,8 @@ export function MetricsPage() {
       </div>
       <div className="flex min-h-0 flex-1 gap-6">
         <MetricList
-          metrics={metrics.data}
+          metrics={metrics.data?.metrics}
+          truncated={metrics.data?.truncated ?? false}
           error={metrics.error}
           selected={parts?.metric}
           onPick={(metric) => show(defaultMetricQuery(metric, range))}
@@ -91,11 +95,13 @@ export function MetricsPage() {
 
 function MetricList({
   metrics,
+  truncated,
   error,
   selected,
   onPick,
 }: {
   metrics: MetricInfo[] | undefined
+  truncated: boolean
   error: Error | null
   selected: string | undefined
   onPick: (metric: MetricInfo) => void
@@ -139,6 +145,9 @@ function MetricList({
               </li>
             ))}
           </ul>
+        )}
+        {truncated && !error && (
+          <p className="mt-2 text-xs text-muted-foreground">Only the first {metrics?.length} metrics are listed. Narrow the time range to see others.</p>
         )}
       </div>
     </nav>

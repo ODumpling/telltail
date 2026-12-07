@@ -47,12 +47,16 @@ const series: AggregateResult = {
 
 type QueryBody = { query: string; from?: string; to?: string; signals?: number[] }
 
-function stubApi(query: (body: QueryBody) => Response = () => Response.json(series), metrics: MetricInfo[] = [latency, requests, memory]) {
+function stubApi(
+  query: (body: QueryBody) => Response = () => Response.json(series),
+  metrics: MetricInfo[] = [latency, requests, memory],
+  truncated = false,
+) {
   const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
-    if (url.startsWith('/api/metrics?')) return Response.json(metrics)
+    if (url.startsWith('/api/metrics?')) return Response.json({ metrics, truncated })
     if (url.startsWith('/api/metrics/attributes?')) return Response.json({ attributes: ['http.route', 'status code'], resource: ['host.name'] })
     if (url === '/api/query') return query(JSON.parse(String(init?.body)) as QueryBody)
     return new Response(null, { status: 404 })
@@ -153,6 +157,17 @@ describe('Metrics page', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent("Expected a value after 'where'. (at character 38)")
     // Not one the builder can edit.
     expect(screen.queryByRole('form', { name: 'Query builder' })).not.toBeInTheDocument()
+  })
+
+  it('builds for the type seen last when a name has several, and says when the list is cut short', async () => {
+    // Sent as a gauge earlier, as a histogram since: the histogram's functions apply.
+    const earlier: MetricInfo = { ...latency, type: 'gauge', temporality: 'Unspecified', lastSeen: '2026-12-03T11:00:00Z' }
+    stubApi(undefined, [earlier, latency], true)
+
+    renderApp(`/metrics?query=${encodeURIComponent('metric percentile(http.server.request.duration, 95) group by time(30s)')}&range=1h`)
+
+    expect(await screen.findByRole('combobox', { name: 'Percentile' })).toHaveValue('95')
+    expect(screen.getByText(/Only the first 2 metrics are listed/)).toBeInTheDocument()
   })
 
   it('says when there are no metrics yet', async () => {

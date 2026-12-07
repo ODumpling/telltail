@@ -17,7 +17,8 @@ public static class MetricEndpoints
 
     /// <summary>
     /// The metrics with a data point in the optional <c>from</c> (inclusive) / <c>to</c> (exclusive) range, by name then
-    /// type: unit, description, temporality, whether monotonic, data points and when last seen.
+    /// type: unit, description, temporality and whether monotonic (as of the newest point), data points and when last
+    /// seen; <c>truncated</c> when more than <c>limit</c> matched.
     /// </summary>
     private static async Task<IResult> List(
         IMetricQuery metrics, DateTimeOffset? from, DateTimeOffset? to, int? limit, IOptions<QueryLimitOptions> limits, TimeProvider time,
@@ -28,9 +29,14 @@ public static class MetricEndpoints
             return tooWide;
         }
 
-        var query = new MetricListQuery { From = from, To = to, Limit = limits.Value.CapRows(limit ?? MetricListQuery.DefaultLimit) };
-        return TypedResults.Ok(await metrics.ListMetricsAsync(query, cancellationToken));
+        // One past the limit tells whether more matched.
+        var rows = Math.Clamp(limits.Value.CapRows(limit ?? MetricListQuery.DefaultLimit), 1, MetricListQuery.MaxLimit);
+        var found = await metrics.ListMetricsAsync(new MetricListQuery { From = from, To = to, Limit = rows + 1 }, cancellationToken);
+        var truncated = found.Count > rows;
+        return TypedResults.Ok(new MetricListDto(truncated ? [.. found.Take(rows)] : found, truncated));
     }
+
+    public sealed record MetricListDto(IReadOnlyList<MetricInfo> Metrics, bool Truncated);
 
     /// <summary>
     /// The attribute and resource attribute names on the newest data points of metric <c>name</c> in the range (a sample

@@ -83,6 +83,7 @@ public static class MetricResults
     /// The percentile of observations counted in <paramref name="histogram"/>'s buckets, interpolated linearly within
     /// the bucket it falls in. The first bucket starts at the smallest observation if known, else at 0 (or its upper
     /// bound, if negative); the last ends at the largest if known, else at the last bound. Null without observations.
+    /// Counts are doubles, so however large the stored ones (or their sums) are, nothing overflows.
     /// </summary>
     public static double? Percentile(double percentile, Histogram histogram)
     {
@@ -94,7 +95,7 @@ public static class MetricResults
         }
 
         var rank = percentile / 100 * total;
-        long below = 0;
+        double below = 0;
         for (var k = 0; k < counts.Count; k++)
         {
             var count = counts[k];
@@ -128,15 +129,15 @@ public static class MetricResults
     }
 
     /// <summary>Bucket counts with their upper bounds (one fewer: the last bucket is unbounded) and the extremes, if known.</summary>
-    public sealed record Histogram(IReadOnlyList<double> Bounds, IReadOnlyList<long> Counts, double? Min, double? Max);
+    public sealed record Histogram(IReadOnlyList<double> Bounds, IReadOnlyList<double> Counts, double? Min, double? Max);
 
     // One group's rows: bucket counts summed onto the bounds of them all (each bucket's count goes to the bucket of the
     // union that ends where it ends), the least min and the largest max.
     private static Histogram Merge(List<MetricRawRow> rows)
     {
-        var parts = rows.Select(r => (Counts: Longs(r.R0), Bounds: Doubles(r.R1), Min: Number(r.R2), Max: Number(r.R3))).ToList();
+        var parts = rows.Select(r => (Counts: Doubles(r.R0), Bounds: Doubles(r.R1), Min: Number(r.R2), Max: Number(r.R3))).ToList();
         var bounds = parts.SelectMany(p => p.Bounds).Distinct().Order().ToList();
-        var counts = new long[bounds.Count + 1];
+        var counts = new double[bounds.Count + 1];
         foreach (var part in parts)
         {
             for (var k = 0; k < part.Counts.Count; k++)
@@ -153,7 +154,7 @@ public static class MetricResults
 
     private static string Key(object?[] groups) => JsonSerializer.Serialize(groups);
 
-    // DuckDB sums BIGINTs as HUGEINT (a BigInteger).
+    // DuckDB sums BIGINTs as HUGEINT (a BigInteger); bucket counts arrive as doubles, BIGINTs (stored) or HUGEINTs.
     private static double? Number(object? value) => value switch
     {
         null or DBNull => null,
@@ -162,10 +163,6 @@ public static class MetricResults
     };
 
     private static double? Finite(double? value) => value is not { } v || !double.IsFinite(v) ? null : v == 0 ? 0 : v;
-
-    private static List<long> Longs(object? value) => value is System.Collections.IEnumerable items and not string
-        ? [.. items.Cast<object?>().Select(i => i switch { null => 0, System.Numerics.BigInteger big => (long)big, _ => Convert.ToInt64(i, CultureInfo.InvariantCulture) })]
-        : [];
 
     private static List<double> Doubles(object? value) => value is System.Collections.IEnumerable items and not string
         ? [.. items.Cast<object?>().Select(i => Number(i) ?? 0)]

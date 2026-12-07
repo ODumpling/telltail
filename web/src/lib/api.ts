@@ -2214,6 +2214,9 @@ export type MetricInfo = {
   lastSeen: string
 }
 
+/** `GET /api/metrics`: the metrics, and whether more matched than the limit. */
+export type MetricList = { metrics: MetricInfo[]; truncated: boolean }
+
 /** Attribute and resource attribute names on a metric's newest data points. */
 export type MetricAttributes = { attributes: string[]; resource: string[] }
 
@@ -2229,7 +2232,7 @@ const rangeParams = (range: TimeRange) => {
 export const metricsQuery = (range: TimeRange = {}) =>
   queryOptions({
     queryKey: ['metrics', 'list', range],
-    queryFn: () => getJson<MetricInfo[]>(`/api/metrics?${rangeParams(range)}`),
+    queryFn: () => getJson<MetricList>(`/api/metrics?${rangeParams(range)}`),
   })
 
 /** A metric's attribute names, for its filter and group by (`GET /api/metrics/attributes`). */

@@ -456,9 +456,9 @@ The metric name is written as it was sent: dot-separated plain names bare, anyth
 | `rate` | — | `increase` per second | Observations per second |
 | `percentile(m, n)` | — | — | The n-th percentile (0 to 100) of the observations recorded in the range, estimated from the buckets |
 
-A function that doesn't apply to the metric's type is an error that lists the ones that do. A series is one combination of name, type, temporality, scope, resource and attributes.
+A function that doesn't apply to the metric's type is an error that lists the ones that do. A series is one combination of name, type, temporality, whether monotonic, scope, resource and attributes.
 
-**Increases.** Delta points each count in full. Cumulative points count as the difference from the same series' previous point in the range, so the first point in the range is only a baseline: a range that starts mid-series misses the growth before its first point. A new start time, or a monotonic sum (or a histogram's count) going down, is a reset: the point counts from zero. `rate` divides each `time()` bucket's increase by the bucket's width, or without `time()` by the query's time range (no value without one).
+**Increases.** Delta points each count in full. Cumulative points count as the difference from the same series' previous point. For a series' first point in the range, that is its last point in the 10 minutes before the range (read as a baseline, never counted itself), so a 5 minute window over a counter exported every minute counts all 5 minutes. A series that exported nothing in those 10 minutes has no baseline: its first point in the range only sets one, and the growth before it is missed. A new start time, or a monotonic sum (or a histogram's count) going down, is a reset: the point counts from zero. `rate` divides each `time()` bucket's increase by the bucket's width, or without `time()` by the query's time range (no value without one).
 
 **Percentiles** add up the buckets' increases per bounds and interpolate linearly within the bucket the percentile falls in, bounded by the observed min and max when known; series with different bounds are merged onto all of their bounds, which is approximate.
 

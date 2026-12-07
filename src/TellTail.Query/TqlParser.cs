@@ -75,7 +75,8 @@ public static partial class TqlParser
 
     /// <summary>
     /// Whether the text is a metric query rather than a filter or a <c>select</c>: it starts with <c>metric</c>, a name and
-    /// <c>(</c> (so <c>metric = 1</c> is still a filter on an attribute called metric).
+    /// <c>(</c> (so <c>metric = 1</c> is still a filter on an attribute called metric), the name not
+    /// <c>like</c>/<c>ci_contains</c>/<c>matches</c>/<c>in</c> (so <c>metric like ('x')</c> is one too).
     /// </summary>
     public static bool IsMetric(string text)
     {
@@ -83,7 +84,8 @@ public static partial class TqlParser
         try
         {
             var lexer = new TqlLexer(text);
-            return IsWord(lexer.Next(), "metric") && lexer.Next() is { Kind: TokenKind.Identifier } && lexer.Next().Kind == TokenKind.LeftParen;
+            return IsWord(lexer.Next(), "metric") && lexer.Next() is { Kind: TokenKind.Identifier } function && !IsOperatorWord(function)
+                && lexer.Next().Kind == TokenKind.LeftParen;
         }
         catch (TqlException)
         {
@@ -139,8 +141,7 @@ public static partial class TqlParser
         {
             var lexer = new TqlLexer(text);
             // select like 'x' / select ci_contains 'x' / select matches 'x' / select in [...] are filters on an attribute called select.
-            return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next
-                && !IsWord(next, "like") && !IsWord(next, "ci_contains") && !IsWord(next, "matches") && !IsWord(next, "in");
+            return IsSelect(lexer.Next()) && lexer.Next() is { Kind: TokenKind.Identifier or TokenKind.BuiltIn } next && !IsOperatorWord(next);
         }
         catch (TqlException)
         {
@@ -149,6 +150,10 @@ public static partial class TqlParser
     }
 
     private static bool IsSelect(Token token) => IsWord(token, "select");
+
+    // Operators written as words: a name before one is a property in a filter, not the start of a query.
+    private static bool IsOperatorWord(Token token) =>
+        IsWord(token, "like") || IsWord(token, "ci_contains") || IsWord(token, "matches") || IsWord(token, "in");
 
     private static bool IsWord(Token token, string word) =>
         token.Kind == TokenKind.Identifier && token.Text.Equals(word, StringComparison.OrdinalIgnoreCase);
