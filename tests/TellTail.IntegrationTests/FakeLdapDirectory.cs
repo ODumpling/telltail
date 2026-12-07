@@ -32,12 +32,25 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
     /// <summary>
     /// Adds (or replaces) an account found by <paramref name="userName"/> and, if given, <paramref name="alias"/> (as a
     /// user filter matching uid or mail would). <paramref name="userNames"/>: the entry's user name attribute holds these
-    /// values rather than only <paramref name="userName"/>.
+    /// values rather than only <paramref name="userName"/>. <paramref name="dn"/>: the entry's DN, by default under
+    /// <c>ou=people,dc=example,dc=org</c>.
     /// </summary>
     public LdapEntry Add(
-        string userName, string password, string[]? groups = null, string? id = null, string? alias = null, string? email = null, string[]? userNames = null)
+        string userName,
+        string password,
+        string[]? groups = null,
+        string? id = null,
+        string? alias = null,
+        string? email = null,
+        string[]? userNames = null,
+        string? dn = null,
+        string? sid = null)
     {
-        var entry = new LdapEntry($"uid={userName},ou=people,dc=example,dc=org", id ?? $"entryUUID:{Guid.NewGuid()}", userName, email, groups ?? []);
+        // An objectSid goes through its binary form, as the directory sends it.
+        var entry = new LdapEntry(dn ?? $"uid={userName},ou=people,dc=example,dc=org", id ?? $"entryUUID:{Guid.NewGuid()}", userName, email, groups ?? [])
+        {
+            Sid = sid is null ? null : SecurityIdentifiers.FromBinary(SecurityIdentifiers.ToBinary(sid)),
+        };
         if (userNames is not null)
         {
             entry = entry with { UserNameValues = userNames };
@@ -104,5 +117,26 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
         return sent.Length == 0 || account.Password == sent
             ? LdapResult.Succeeded(account.Entry)
             : new LdapResult(LdapOutcome.WrongPassword, Id: account.Entry.Id);
+    }
+
+    /// <summary>The filters each lookup was given, filled in with its values (escaped).</summary>
+    public ConcurrentQueue<string> Lookups { get; } = new();
+
+    /// <summary>
+    /// Finds the account named by the first value (the account name, as the default Windows filter's
+    /// <c>sAMAccountName={0}</c> would); <paramref name="filter"/>, filled in, is recorded in <see cref="Lookups"/>.
+    /// </summary>
+    public Task<LdapResult> FindAsync(string filter, string[] values, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _calls);
+        Lookups.Enqueue(LdapFilter.Format(filter, values));
+        if (Unavailable)
+        {
+            return Task.FromResult(new LdapResult(LdapOutcome.Unavailable));
+        }
+
+        return Task.FromResult(_accounts.TryGetValue(values[0], out var account)
+            ? LdapResult.Succeeded(account.Entry)
+            : new LdapResult(LdapOutcome.UnknownUser));
     }
 }

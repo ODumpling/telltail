@@ -1,4 +1,6 @@
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
@@ -6,9 +8,10 @@ using TellTail.Data.Users;
 namespace TellTail.Server;
 
 /// <summary>
-/// What OIDC (<see cref="OidcAuthentication"/>), LDAP (<see cref="LdapAuthentication"/>) and SAML
-/// (<see cref="SamlAuthentication"/>) sign-in share: role mapping from the provider's groups, user names for provisioned
-/// users, and applying a mapped role. Callers hold the <see cref="UserAuthentication.UserGate"/>.
+/// What OIDC (<see cref="OidcAuthentication"/>), LDAP (<see cref="LdapAuthentication"/>), SAML
+/// (<see cref="SamlAuthentication"/>) and Windows (<see cref="WindowsSignIn"/>) sign-in share: role mapping from the
+/// provider's groups, user names for provisioned users, and applying a mapped role. Callers hold the
+/// <see cref="UserAuthentication.UserGate"/>.
 /// </summary>
 internal static class ExternalSignIn
 {
@@ -96,5 +99,204 @@ internal static class ExternalSignIn
         }
 
         return result.Succeeded;
+    }
+
+    /// <summary>
+    /// The rate limit of a browser sign-in's own endpoints (SAML's, Windows'): <see cref="ClientLimit"/> under
+    /// <c>policy</c>, partitioned apart from password login (each policy keeps its own), so neither can use up the other.
+    /// Over it, the browser, which got here by a navigation (or an identity provider's form post), is sent to the login
+    /// page to say so (<see cref="BusyRedirect"/>) rather than shown a bare 429.
+    /// </summary>
+    internal sealed class BrowserRateLimit(string policy, int perMinute) : IRateLimiterPolicy<string>
+    {
+        /// <summary>Where a browser over the limit is sent: the login page says to try again shortly.</summary>
+        public const string BusyRedirect = "/login?error=busy";
+
+        public Func<OnRejectedContext, CancellationToken, ValueTask>? OnRejected { get; } = (context, _) =>
+        {
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            context.HttpContext.Response.StatusCode = StatusCodes.Status303SeeOther;
+            context.HttpContext.Response.Headers.Location = BusyRedirect;
+            return ValueTask.CompletedTask;
+        };
+
+        public RateLimitPartition<string> GetPartition(HttpContext httpContext) => ClientLimit(httpContext, policy, perMinute);
+    }
+
+    /// <summary>How many times a client's limit an IPv6 /64 gets, shared by all of its addresses (<see cref="ClientLimit"/>).</summary>
+    public const int NetworkMultiplier = 10;
+
+    /// <summary>
+    /// A sign-in rate limit (<paramref name="policy"/>): <paramref name="perMinute"/> requests a minute per client address
+    /// (<see cref="ClientPartition"/>), and for an IPv6 client also <see cref="NetworkMultiplier"/> times that per /64
+    /// (<see cref="ClientNetwork"/>), shared by its addresses; a request must pass both. The /64 tier keeps a host that
+    /// takes a fresh address per attempt bounded, without the hosts of one network (SLAAC puts a whole office LAN in one
+    /// /64) sharing a single client's allowance.
+    /// </summary>
+    public static RateLimitPartition<string> ClientLimit(HttpContext http, string policy, int perMinute)
+    {
+        var address = http.Connection.RemoteIpAddress;
+        var client = ClientPartition(address);
+        if (ClientNetwork(address) is not { } network)
+        {
+            return RateLimitPartition.GetFixedWindowLimiter(client, _ => Window(perMinute));
+        }
+
+        if (http.RequestServices.GetRequiredService<NetworkLimits>().For(policy, perMinute * NetworkMultiplier) is not { } networks)
+        {
+            // Shutting down: the per-address tier alone.
+            return RateLimitPartition.GetFixedWindowLimiter(client, _ => Window(perMinute));
+        }
+
+        return RateLimitPartition.Get(client, _ => new TwoTierLimiter(new FixedWindowRateLimiter(Window(perMinute)), networks, network));
+    }
+
+    /// <summary>A minute's window, replenished by whoever holds the limiter (the rate limiting middleware's partitions).</summary>
+    private static FixedWindowRateLimiterOptions Window(int perMinute) =>
+        new() { PermitLimit = perMinute, Window = TimeSpan.FromMinutes(1), AutoReplenishment = false };
+
+    /// <summary>
+    /// The client a sign-in rate limit counts a request against: its address, an IPv4 one also when written as IPv6
+    /// (<c>::ffff:a.b.c.d</c>).
+    /// </summary>
+    public static string ClientPartition(System.Net.IPAddress? address) =>
+        address is null ? ""
+        : address.IsIPv4MappedToIPv6 ? address.MapToIPv4().ToString()
+        : address.ToString();
+
+    /// <summary>The /64 of an IPv6 client (<c>2001:db8:1:2::/64</c>), which one host usually has all of; null for IPv4.</summary>
+    public static string? ClientNetwork(System.Net.IPAddress? address)
+    {
+        if (address is null || address.IsIPv4MappedToIPv6 || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+        {
+            return null;
+        }
+
+        var bytes = address.GetAddressBytes();
+        bytes.AsSpan(8).Clear();
+        return $"{new System.Net.IPAddress(bytes)}/64";
+    }
+
+    /// <summary>
+    /// The /64 tier of the sign-in rate limits: a fixed window per policy and /64. A singleton, so its limiters (and their
+    /// timers) end with the server.
+    /// </summary>
+    internal sealed class NetworkLimits : IDisposable
+    {
+        private readonly Dictionary<string, NetworkTier> policies = [];
+        private bool disposed;
+
+        /// <summary>The /64 tier of <paramref name="policy"/>; null once disposed (the server is shutting down).</summary>
+        public NetworkTier? For(string policy, int perMinute)
+        {
+            lock (policies)
+            {
+                if (disposed)
+                {
+                    return null;
+                }
+
+                if (!policies.TryGetValue(policy, out var tier))
+                {
+                    tier = new NetworkTier(PartitionedRateLimiter.Create<string, string>(network =>
+                        RateLimitPartition.GetFixedWindowLimiter(network, _ => Window(perMinute))));
+                    policies.Add(policy, tier);
+                }
+
+                return tier;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (policies)
+            {
+                disposed = true;
+                foreach (var tier in policies.Values)
+                {
+                    tier.Limiter.Dispose();
+                }
+
+                policies.Clear();
+            }
+        }
+    }
+
+    /// <summary>
+    /// A policy's /64 limiter, and the lock its clients take to pass both tiers at once (<see cref="TwoTierLimiter"/>).
+    /// </summary>
+    internal sealed class NetworkTier(PartitionedRateLimiter<string> limiter)
+    {
+        public PartitionedRateLimiter<string> Limiter { get; } = limiter;
+
+        public Lock Gate { get; } = new();
+    }
+
+    /// <summary>
+    /// An IPv6 client's limit: its own window, then its /64's. A request its own window turns down, or that arrives while
+    /// the /64's is used up, takes nothing from the other, so one address over its limit never uses up its network's (and
+    /// the middleware trying again after a refusal costs nothing). The /64's clients pass both tiers under its lock, so
+    /// none can take the /64's last permit between another's check and its acquiring. Replenished by the middleware, like
+    /// its own limiters.
+    /// </summary>
+    private sealed class TwoTierLimiter(FixedWindowRateLimiter client, NetworkTier tier, string network)
+        : ReplenishingRateLimiter
+    {
+        public override bool IsAutoReplenishing => false;
+
+        public override TimeSpan ReplenishmentPeriod => client.ReplenishmentPeriod;
+
+        public override TimeSpan? IdleDuration => client.IdleDuration;
+
+        public override bool TryReplenish() => client.TryReplenish();
+
+        public override RateLimiterStatistics? GetStatistics() => client.GetStatistics();
+
+        protected override RateLimitLease AttemptAcquireCore(int permitCount)
+        {
+            lock (tier.Gate)
+            {
+                return AttemptAcquireBoth(tier.Limiter, permitCount);
+            }
+        }
+
+        private RateLimitLease AttemptAcquireBoth(PartitionedRateLimiter<string> networks, int permitCount)
+        {
+            if (networks.GetStatistics(network) is { } shared && shared.CurrentAvailablePermits < permitCount)
+            {
+                return networks.AttemptAcquire(network, permitCount);
+            }
+
+            var lease = client.AttemptAcquire(permitCount);
+            if (!lease.IsAcquired)
+            {
+                return lease;
+            }
+
+            var networkLease = networks.AttemptAcquire(network, permitCount);
+            if (networkLease.IsAcquired)
+            {
+                // A fixed window's lease holds nothing to give back.
+                networkLease.Dispose();
+                return lease;
+            }
+
+            lease.Dispose();
+            return networkLease;
+        }
+
+        // No queue: waiting is trying now.
+        protected override ValueTask<RateLimitLease> AcquireAsyncCore(int permitCount, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(AttemptAcquireCore(permitCount));
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                client.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }

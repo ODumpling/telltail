@@ -1036,6 +1036,30 @@ public sealed class SamlTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Wrong_passwords_never_lock_a_saml_user_without_a_password_out()
+    {
+        var settings = Settings(("AutoProvision", "true"));
+        settings["Auth:LoginAttemptsPerMinute"] = "100";
+        var server = Track(TellTailFactory.With(settings));
+        server.CreateAuthenticatedClient();
+        var dana = (string id) => Valid(id) with { NameId = "dana-id", Attributes = new() { ["email"] = ["dana@corp.test"] } };
+        await SignInAsync(server, dana);
+
+        var password = server.CreateClient();
+        password.DefaultRequestHeaders.Add(UserAuthentication.CsrfHeader, "1");
+        for (var i = 0; i < 6; i++)
+        {
+            var login = await password.PostAsJsonAsync("/api/auth/login", new { userName = "dana@corp.test", password = "a wrong password" }, Ct);
+            Assert.Equal(HttpStatusCode.Unauthorized, login.StatusCode);
+            Assert.Contains("Invalid user name or password.", await login.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+        }
+
+        var (browser, response) = await SignInAsync(server, dana);
+        Assert.Equal("/events", response.Headers.Location!.OriginalString);
+        Assert.Equal("dana@corp.test", (await browser.GetFromJsonAsync<AuthStateDto>("/api/auth/state", Ct))!.User!.UserName);
+    }
+
+    [Fact]
     public async Task Password_login_used_up_by_saml_sign_ins_isnt()
     {
         var settings = Settings();

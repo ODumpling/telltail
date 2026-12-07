@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { Button } from '@/components/ui/button'
@@ -11,9 +11,11 @@ import {
   oidcLoginHref,
   samlLoginHref,
   setup,
+  windowsLoginHref,
   type AuthUser,
   type Credentials,
 } from '@/lib/api'
+import { browser, signedOut } from '@/lib/auth'
 
 const minPasswordLength = 12
 
@@ -22,6 +24,7 @@ function useSignedIn(redirect?: string) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   return (user: AuthUser) => {
+    signedOut.set(false)
     queryClient.clear()
     queryClient.setQueryData(authStateQuery.queryKey, { enabled: true, setupRequired: false, user })
     void navigate({ href: redirect ?? '/events', replace: true })
@@ -32,6 +35,9 @@ const ssoErrors = {
   denied: 'Your account can’t sign in to TellTail. Ask an admin for access.',
   failed: 'Single sign-on didn’t complete. Try again.',
   busy: 'Too many sign-ins from your network. Try again in a minute.',
+  windows:
+    'Your browser didn’t sign in with Windows. It works from a computer on the domain, with TellTail in the browser’s intranet sites.',
+  ntlm: 'Windows sign-in needs Kerberos, but your browser used NTLM. Open TellTail by its host name, not an IP address, or ask an admin.',
 }
 
 export function LoginPage() {
@@ -42,16 +48,30 @@ export function LoginPage() {
   const formError =
     mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null
 
+  // With autoSignIn, Windows sign-in starts on its own: once, and not after a failed attempt (which comes back with an
+  // error) or signing out, so it can never loop.
+  const autoStarted = useRef(false)
+  const autoSignIn = Boolean(auth?.windows?.autoSignIn) && !ssoError && !signedOut.get()
+  useEffect(() => {
+    if (!autoSignIn || autoStarted.current) return
+    autoStarted.current = true
+    browser.assign(windowsLoginHref(redirect))
+  }, [autoSignIn, redirect])
+
   // Directory (LDAP) accounts use the same form: the server checks a user name with the directory unless it is a
   // local user's.
   const description = auth?.ldap
     ? `Use your TellTail or ${auth.ldap.displayName} account.`
     : 'Sign in to TellTail.'
 
-  // Single sign-on buttons (OIDC, SAML) come first; with any, the password form doesn't take the focus.
-  const sso: { href: string; displayName: string }[] = []
+  // Single sign-on buttons (OIDC, SAML, Windows) come first; with any, the password form doesn't take the focus.
+  const sso: { href: string; displayName: string; onClick?: () => void }[] = []
   if (auth?.oidc) sso.push({ href: oidcLoginHref(redirect), displayName: auth.oidc.displayName })
   if (auth?.saml) sso.push({ href: samlLoginHref(redirect), displayName: auth.saml.displayName })
+  if (auth?.windows) {
+    // Choosing it is signing in again: the login page may start it on its own from now on.
+    sso.push({ href: windowsLoginHref(redirect), displayName: auth.windows.displayName, onClick: () => signedOut.set(false) })
+  }
 
   return (
     <AuthCard title="Sign in" description={description}>
@@ -59,7 +79,9 @@ export function LoginPage() {
         <>
           {sso.map((provider) => (
             <Button key={provider.href} asChild variant="outline">
-              <a href={provider.href}>Sign in with {provider.displayName}</a>
+              <a href={provider.href} onClick={provider.onClick}>
+                Sign in with {provider.displayName}
+              </a>
             </Button>
           ))}
           <div className="flex items-center gap-3 text-xs text-muted-foreground">

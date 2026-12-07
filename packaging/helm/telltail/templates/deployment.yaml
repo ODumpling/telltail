@@ -259,6 +259,9 @@ spec:
               mountPath: /etc/telltail/templates
               readOnly: true
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: data
           {{- if $scaled }}
@@ -287,6 +290,9 @@ spec:
         - name: templates
           configMap:
             name: {{ . }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
