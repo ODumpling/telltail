@@ -11,6 +11,7 @@ export const settingsSections: readonly {
     | '/settings/lookup-tables'
     | '/settings/forwarding'
     | '/settings/plugins'
+    | '/settings/assistant'
     | '/settings/retention'
     | '/settings/backup'
     | '/settings/audit-log'
@@ -30,6 +31,7 @@ export const settingsSections: readonly {
   { to: '/settings/lookup-tables', label: 'Lookup tables', minimum: 'Admin' },
   { to: '/settings/forwarding', label: 'Forwarding', minimum: 'Admin' },
   { to: '/settings/plugins', label: 'Plugins', minimum: 'Admin' },
+  { to: '/settings/assistant', label: 'Assistant', minimum: 'Admin' },
   { to: '/settings/retention', label: 'Retention', minimum: 'Admin' },
   { to: '/settings/backup', label: 'Backup', minimum: 'Admin' },
   { to: '/settings/audit-log', label: 'Audit log', minimum: 'Admin' },

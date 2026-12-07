@@ -30,6 +30,7 @@ import { Route as ServicesServiceRouteImport } from './routes/services.$service'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsAccessTokensRouteImport } from './routes/settings.access-tokens'
 import { Route as SettingsApiKeysRouteImport } from './routes/settings.api-keys'
+import { Route as SettingsAssistantRouteImport } from './routes/settings.assistant'
 import { Route as SettingsAuditLogRouteImport } from './routes/settings.audit-log'
 import { Route as SettingsBackupRouteImport } from './routes/settings.backup'
 import { Route as SettingsComputedFieldsRouteImport } from './routes/settings.computed-fields'
@@ -153,6 +154,11 @@ const SettingsApiKeysRoute = SettingsApiKeysRouteImport.update({
   path: '/api-keys',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsAssistantRoute = SettingsAssistantRouteImport.update({
+  id: '/assistant',
+  path: '/assistant',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsAuditLogRoute = SettingsAuditLogRouteImport.update({
   id: '/audit-log',
   path: '/audit-log',
@@ -256,6 +262,7 @@ export interface FileRoutesByFullPath {
   '/services/$service': typeof ServicesServiceRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/assistant': typeof SettingsAssistantRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/backup': typeof SettingsBackupRoute
   '/settings/computed-fields': typeof SettingsComputedFieldsRoute
@@ -295,6 +302,7 @@ export interface FileRoutesByTo {
   '/services/$service': typeof ServicesServiceRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/assistant': typeof SettingsAssistantRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/backup': typeof SettingsBackupRoute
   '/settings/computed-fields': typeof SettingsComputedFieldsRoute
@@ -336,6 +344,7 @@ export interface FileRoutesById {
   '/services/$service': typeof ServicesServiceRoute
   '/settings/access-tokens': typeof SettingsAccessTokensRoute
   '/settings/api-keys': typeof SettingsApiKeysRoute
+  '/settings/assistant': typeof SettingsAssistantRoute
   '/settings/audit-log': typeof SettingsAuditLogRoute
   '/settings/backup': typeof SettingsBackupRoute
   '/settings/computed-fields': typeof SettingsComputedFieldsRoute
@@ -378,6 +387,7 @@ export interface FileRouteTypes {
     | '/services/$service'
     | '/settings/access-tokens'
     | '/settings/api-keys'
+    | '/settings/assistant'
     | '/settings/audit-log'
     | '/settings/backup'
     | '/settings/computed-fields'
@@ -417,6 +427,7 @@ export interface FileRouteTypes {
     | '/services/$service'
     | '/settings/access-tokens'
     | '/settings/api-keys'
+    | '/settings/assistant'
     | '/settings/audit-log'
     | '/settings/backup'
     | '/settings/computed-fields'
@@ -457,6 +468,7 @@ export interface FileRouteTypes {
     | '/services/$service'
     | '/settings/access-tokens'
     | '/settings/api-keys'
+    | '/settings/assistant'
     | '/settings/audit-log'
     | '/settings/backup'
     | '/settings/computed-fields'
@@ -654,6 +666,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsApiKeysRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/assistant': {
+      id: '/settings/assistant'
+      path: '/assistant'
+      fullPath: '/settings/assistant'
+      preLoaderRoute: typeof SettingsAssistantRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/audit-log': {
       id: '/settings/audit-log'
       path: '/audit-log'
@@ -779,6 +798,7 @@ declare module '@tanstack/react-router' {
 interface SettingsRouteChildren {
   SettingsAccessTokensRoute: typeof SettingsAccessTokensRoute
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
+  SettingsAssistantRoute: typeof SettingsAssistantRoute
   SettingsAuditLogRoute: typeof SettingsAuditLogRoute
   SettingsBackupRoute: typeof SettingsBackupRoute
   SettingsComputedFieldsRoute: typeof SettingsComputedFieldsRoute
@@ -799,6 +819,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsAccessTokensRoute: SettingsAccessTokensRoute,
   SettingsApiKeysRoute: SettingsApiKeysRoute,
+  SettingsAssistantRoute: SettingsAssistantRoute,
   SettingsAuditLogRoute: SettingsAuditLogRoute,
   SettingsBackupRoute: SettingsBackupRoute,
   SettingsComputedFieldsRoute: SettingsComputedFieldsRoute,

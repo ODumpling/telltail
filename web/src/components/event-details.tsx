@@ -4,6 +4,7 @@ import { Link } from '@tanstack/react-router'
 import { AlignVerticalSpaceAround, Minus, Plus, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { useEventCopy } from '@/components/event-copy'
+import { ExplainWithAssistant } from '@/components/assistant'
 import { PinControl } from '@/components/pin-control'
 import { Button } from '@/components/ui/button'
 import { eventComputedQuery, eventQuery, isTraceId, NotFoundError, queryErrorMessage, type LogEvent } from '@/lib/api'
@@ -65,6 +66,7 @@ export function EventDetails({
       ) : event ? (
         <>
           <PinControl eventId={id} />
+          <ExplainWithAssistant key={id} subject={{ eventId: id }} />
           <EventBody event={event} onFilter={onFilter} />
         </>
       ) : error ? (

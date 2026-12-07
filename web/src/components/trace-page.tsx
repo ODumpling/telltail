@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { CircleAlert, ScrollText } from 'lucide-react'
+import { ExplainWithAssistant } from '@/components/assistant'
 import { LevelBadge } from '@/components/level-badge'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -150,6 +151,7 @@ function TraceView({ spans, traceId, truncated }: { spans: Span[]; traceId: stri
             <LogsLink logs={logs}>View in Events</LogsLink>
           </Stat>
         </dl>
+        <ExplainWithAssistant key={traceId} subject={{ traceId }} />
         {logs.status === 'error' && (
           <p role="alert" className="mt-2 text-sm text-destructive">
             {queryErrorMessage(logs.error, 'Couldn’t load this trace’s logs.')}

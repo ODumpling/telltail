@@ -709,6 +709,83 @@ export async function saveRedaction(rules: RedactionRule[]): Promise<Redaction> 
   return (await (await send('PUT', '/api/redaction', { rules })).json()) as Redaction
 }
 
+/** Whether the assistant is on (an Admin set an endpoint), and whether events and traces can be sent to it. */
+export type AssistantStatus = { enabled: boolean; dataSharing: boolean }
+
+/** Off when the request fails (an older server, or the assistant can't be reached): its buttons just don't show. */
+export const assistantStatusQuery = queryOptions({
+  queryKey: ['assistant'],
+  queryFn: async (): Promise<AssistantStatus> => {
+    try {
+      return await getJson<AssistantStatus>('/api/assistant')
+    } catch (error) {
+      if (error instanceof UnauthorizedError || error instanceof ForbiddenError) throw error
+      return { enabled: false, dataSharing: false }
+    }
+  },
+  staleTime: 60_000,
+})
+
+/** Where a query from the assistant runs: the Events page (a filter or a `select` query) or the Traces page (a span filter). */
+export type AssistantTarget = 'events' | 'spans'
+
+export type AssistantQuery = { query: string; explanation: string | null }
+
+/** The server's reason for a failed assistant request (it is off, over the hourly limit, the endpoint failed, ...). */
+export const assistantErrorMessage = (error: Error) =>
+  (error instanceof ApiError && error.title) ||
+  (error instanceof ApiError && Object.values(error.errors)[0]?.join(' ')) ||
+  'The assistant couldn’t answer. Try again.'
+
+/** A question → a query that parses, to show (never run here). */
+export async function askAssistant(question: string, target: AssistantTarget, query: string): Promise<AssistantQuery> {
+  return (await (await send('POST', '/api/assistant/query', { question, target, query: query.trim() || undefined })).json()) as AssistantQuery
+}
+
+/** Why a query doesn't parse: sends the query; the server adds its parser's error. */
+export async function explainQueryError(query: string, target: AssistantTarget): Promise<string> {
+  return ((await (await send('POST', '/api/assistant/explain-query', { query, target })).json()) as { explanation: string }).explanation
+}
+
+/** Explains one event or trace (sent redacted to the endpoint; needs data sharing). */
+export async function explainWithAssistant(subject: { eventId: string } | { traceId: string }): Promise<string> {
+  return ((await (await send('POST', '/api/assistant/explain', subject)).json()) as { explanation: string }).explanation
+}
+
+export type AssistantProvider = 'openai-compatible' | 'anthropic'
+
+/** The assistant's endpoint (Admins). The API key is never returned: `hasApiKey` says whether one is saved. */
+export type AssistantSettings = {
+  enabled: boolean
+  provider: AssistantProvider
+  baseUrl: string | null
+  model: string | null
+  hasApiKey: boolean
+  dataSharing: boolean
+  defaultAnthropicModel: string
+  defaultAnthropicBaseUrl: string
+  updatedAt: string | null
+}
+
+/** Left-out fields stay as they are; `apiKey: ''` removes the key. */
+export type AssistantSettingsInput = {
+  enabled?: boolean
+  provider?: AssistantProvider
+  baseUrl?: string
+  model?: string
+  apiKey?: string
+  dataSharing?: boolean
+}
+
+export const assistantSettingsQuery = queryOptions({
+  queryKey: ['assistant', 'settings'],
+  queryFn: () => getJson<AssistantSettings>('/api/assistant/settings'),
+})
+
+export async function saveAssistantSettings(input: AssistantSettingsInput): Promise<AssistantSettings> {
+  return (await (await send('PUT', '/api/assistant/settings', input)).json()) as AssistantSettings
+}
+
 export async function saveApiKeyRedaction(id: number, rules: RedactionRule[]): Promise<RedactionRule[]> {
   return (await (await send('PUT', `/api/apikeys/${id}/redaction`, { rules })).json()) as RedactionRule[]
 }

@@ -330,6 +330,22 @@ See [HTTP checks](/features/http-checks).
 | `HttpChecks:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |
 | `HttpChecks:DeniedNetworks` | — | List of CIDRs always blocked, unless also allowed |
 
+## Assistant
+
+See [Assistant](/features/assistant). The endpoint itself is set in **Settings › Assistant**; these limit what it may cost and reach. The server makes the requests, so they follow the same address rules as alert webhooks, checked on every connection.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Assistant:Timeout` | `00:01:00` | How long one request to the endpoint may take, the answer included |
+| `Assistant:MaxOutputTokens` | `8192` | Most tokens the model may write per answer (its reasoning included, for models that reason first); 1 to 64000 |
+| `Assistant:RequestsPerHour` | `60` | Requests each user may make per hour (questions and explanations together); `0` turns the limit off. Counted per node |
+| `Assistant:MaxExplainCharacters` | `30000` | Most characters of an event or trace sent to be explained, after redaction; at least 1000 |
+| `Assistant:MaxPropertyNames` | `200` | Most property names sent with a question (`0`: none) |
+| `Assistant:AllowLoopback` | `false` | Allow `127.0.0.0/8` and `::1` (a model server on the same host) |
+| `Assistant:AllowPrivateNetworks` | `true` | Allow `10/8`, `172.16/12`, `192.168/16`, `100.64/10` and `fc00::/7` |
+| `Assistant:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |
+| `Assistant:DeniedNetworks` | — | List of CIDRs always blocked, unless also allowed |
+
 ## Templates
 
 [Config as code](/features/templates#startup-apply): apply a directory of templates when the server starts.
