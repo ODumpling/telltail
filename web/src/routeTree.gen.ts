@@ -15,6 +15,7 @@ import { Route as ChecksRouteImport } from './routes/checks'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as MetricsRouteImport } from './routes/metrics'
 import { Route as ProfilesRouteImport } from './routes/profiles'
+import { Route as ServiceMapRouteImport } from './routes/service-map'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as SignalsRouteImport } from './routes/signals'
@@ -74,6 +75,11 @@ const MetricsRoute = MetricsRouteImport.update({
 const ProfilesRoute = ProfilesRouteImport.update({
   id: '/profiles',
   path: '/profiles',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ServiceMapRoute = ServiceMapRouteImport.update({
+  id: '/service-map',
+  path: '/service-map',
   getParentRoute: () => rootRouteImport,
 } as any)
 const SettingsRoute = SettingsRouteImport.update({
@@ -234,6 +240,7 @@ export interface FileRoutesByFullPath {
   '/login': typeof LoginRoute
   '/metrics': typeof MetricsRoute
   '/profiles': typeof ProfilesRoute
+  '/service-map': typeof ServiceMapRoute
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
@@ -272,6 +279,7 @@ export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/metrics': typeof MetricsRoute
   '/profiles': typeof ProfilesRoute
+  '/service-map': typeof ServiceMapRoute
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
   '/workspaces': typeof WorkspacesRoute
@@ -310,6 +318,7 @@ export interface FileRoutesById {
   '/login': typeof LoginRoute
   '/metrics': typeof MetricsRoute
   '/profiles': typeof ProfilesRoute
+  '/service-map': typeof ServiceMapRoute
   '/settings': typeof SettingsRouteWithChildren
   '/setup': typeof SetupRoute
   '/signals': typeof SignalsRoute
@@ -350,6 +359,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/metrics'
     | '/profiles'
+    | '/service-map'
     | '/settings'
     | '/setup'
     | '/signals'
@@ -388,6 +398,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/metrics'
     | '/profiles'
+    | '/service-map'
     | '/setup'
     | '/signals'
     | '/workspaces'
@@ -425,6 +436,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/metrics'
     | '/profiles'
+    | '/service-map'
     | '/settings'
     | '/setup'
     | '/signals'
@@ -464,6 +476,7 @@ export interface RootRouteChildren {
   LoginRoute: typeof LoginRoute
   MetricsRoute: typeof MetricsRoute
   ProfilesRoute: typeof ProfilesRoute
+  ServiceMapRoute: typeof ServiceMapRoute
   SettingsRoute: typeof SettingsRouteWithChildren
   SetupRoute: typeof SetupRoute
   SignalsRoute: typeof SignalsRoute
@@ -521,6 +534,13 @@ declare module '@tanstack/react-router' {
       path: '/profiles'
       fullPath: '/profiles'
       preLoaderRoute: typeof ProfilesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/service-map': {
+      id: '/service-map'
+      path: '/service-map'
+      fullPath: '/service-map'
+      preLoaderRoute: typeof ServiceMapRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/settings': {
@@ -787,6 +807,7 @@ const rootRouteChildren: RootRouteChildren = {
   LoginRoute: LoginRoute,
   MetricsRoute: MetricsRoute,
   ProfilesRoute: ProfilesRoute,
+  ServiceMapRoute: ServiceMapRoute,
   SettingsRoute: SettingsRouteWithChildren,
   SetupRoute: SetupRoute,
   SignalsRoute: SignalsRoute,

@@ -31,6 +31,7 @@ public sealed class ClickHouseStalledReadTests
     [InlineData("trace")]
     [InlineData("traces")]
     [InlineData("services")]
+    [InlineData("service map")]
     [InlineData("profile types")]
     [InlineData("flame graph")]
     [InlineData("profile series")]
@@ -44,7 +45,9 @@ public sealed class ClickHouseStalledReadTests
             "search" => store.SearchAsync(new EventSearch { Limit = 10 }, cancel),
             "aggregate" => store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)") }, cancel),
             "trace" => store.GetTraceAsync("0af7651916cd43dd8448eb211c80319c", cancellationToken: cancel),
+            "traces" => store.ListTracesAsync(new TraceSearch { Limit = 10 }, cancel),
             "services" => store.GetServicesAsync(new ServicePerformanceQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
+            "service map" => store.GetServiceMapAsync(new ServiceMapQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
             "profile types" => store.ListProfileTypesAsync(new ProfileTypeQuery(), cancel),
             "flame graph" => store.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, FlameGraph.MaxStacks, cancel),
             "profile series" => store.ReadSeriesAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds" }, TimeSpan.FromMinutes(1), cancel),
