@@ -351,11 +351,16 @@ public static class OtlpMetricNormalizer
         };
     }
 
-    private static MetricPoint Times(MetricPoint template, ulong time, ulong start) => template with
+    // A start time after the point's time means nothing in the OpenTelemetry data model (start = time is a reset with an
+    // unknown start): it is stored as unknown (the epoch, as when not given), not rejected, so the series counts as
+    // differences. That also bounds it: the time is at most EventNormalizer.MaxTimestamp, so a start near 2^64 ns (past
+    // what ClickHouse's DateTime64(9) holds) is unknown too.
+    private static MetricPoint Times(MetricPoint template, ulong time, ulong start)
     {
-        Timestamp = time != 0 ? OtlpValues.RecordTime(time, "time_unix_nano") : template.IngestedAt,
-        StartTime = start != 0 ? OtlpValues.FromUnixNanos(start) : DateTimeOffset.UnixEpoch,
-    };
+        var timestamp = time != 0 ? OtlpValues.RecordTime(time, "time_unix_nano") : template.IngestedAt;
+        var startTime = start != 0 ? OtlpValues.FromUnixNanos(start) : DateTimeOffset.UnixEpoch;
+        return template with { Timestamp = timestamp, StartTime = startTime <= timestamp ? startTime : DateTimeOffset.UnixEpoch };
+    }
 
     private static double Finite(double value, string field) =>
         double.IsFinite(value) ? value : throw new InvalidEventException($"A histogram's '{field}' must be a finite number.");

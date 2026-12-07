@@ -97,15 +97,11 @@ export function StoragePage() {
           ) : (
             <SegmentsTable segments={data.spans.segments} rowsLabel="Spans" label="Span segments" />
           )}
-          {data.metrics && (
-            <>
-              <h3 className="mt-2 text-base font-semibold tracking-tight">Metric segments</h3>
-              {data.metrics.segments.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No sealed metric segments yet.</p>
-              ) : (
-                <SegmentsTable segments={data.metrics.segments} rowsLabel="Data points" label="Metric segments" />
-              )}
-            </>
+          <h3 className="mt-2 text-base font-semibold tracking-tight">Metric segments</h3>
+          {data.metrics.segments.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No sealed metric segments yet.</p>
+          ) : (
+            <SegmentsTable segments={data.metrics.segments} rowsLabel="Data points" label="Metric segments" />
           )}
         </>
       )}
@@ -115,24 +111,19 @@ export function StoragePage() {
 
 function StorageStats({ usage }: { usage: StorageUsage }) {
   const { spans, metrics } = usage
-  const metricHot = metrics ? ` · ${formatCount(metrics.hotRows)} metric data points` : ''
   const stats = [
     { label: 'Total events', value: formatCount(usage.totalRows), detail: 'Hot table and segments' },
     { label: 'Total spans', value: formatCount(spans.totalRows), detail: 'Hot table and segments' },
-    ...(metrics
-      ? [
-          {
-            label: 'Metric data points',
-            value: formatCount(metrics.totalRows),
-            detail: `Hot table and segments · ${formatBytes(metrics.totalBytes)}`,
-          },
-        ]
-      : []),
+    {
+      label: 'Metric data points',
+      value: formatCount(metrics.totalRows),
+      detail: `Hot table and segments · ${formatBytes(metrics.totalBytes)}`,
+    },
     { label: 'On disk', value: formatBytes(usage.totalBytes), detail: 'Hot database and segment files' },
     {
       label: 'Hot table',
-      value: formatCount(usage.hotRows + spans.hotRows + (metrics?.hotRows ?? 0)),
-      detail: `${formatCount(usage.hotRows)} events · ${formatCount(spans.hotRows)} spans${metricHot} not yet sealed · ${formatBytes(usage.hotBytes)}`,
+      value: formatCount(usage.hotRows + spans.hotRows + metrics.hotRows),
+      detail: `${formatCount(usage.hotRows)} events · ${formatCount(spans.hotRows)} spans · ${formatCount(metrics.hotRows)} metric data points not yet sealed · ${formatBytes(usage.hotBytes)}`,
     },
     {
       label: 'Event segments',
@@ -144,15 +135,11 @@ function StorageStats({ usage }: { usage: StorageUsage }) {
       value: formatCount(spans.segmentCount),
       detail: `${formatCount(spans.segmentRows)} spans · ${formatBytes(spans.segmentBytes)}`,
     },
-    ...(metrics
-      ? [
-          {
-            label: 'Metric segments',
-            value: formatCount(metrics.segmentCount),
-            detail: `${formatCount(metrics.segmentRows)} data points · ${formatBytes(metrics.segmentBytes)}`,
-          },
-        ]
-      : []),
+    {
+      label: 'Metric segments',
+      value: formatCount(metrics.segmentCount),
+      detail: `${formatCount(metrics.segmentRows)} data points · ${formatBytes(metrics.segmentBytes)}`,
+    },
   ]
 
   return (

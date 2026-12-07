@@ -135,17 +135,19 @@ describe('Settings > Storage', () => {
     expect(within(metricRow).getAllByRole('cell')[1]).toHaveTextContent((30_000).toLocaleString())
   })
 
-  it('leaves metrics out when the server reports none', async () => {
-    stubStorage({ ...usage, metrics: undefined })
+  it('shows zero metric data points when there are none, like spans', async () => {
+    const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
+    stubStorage({ ...usage, metrics: none })
 
     renderApp('/settings/storage')
 
     await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Metric data points')).toHaveTextContent(/^Metric data points0/)
     expect(stat('Hot table')).toHaveTextContent(
-      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans not yet sealed · 1.0 MB`,
+      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans · 0 metric data points not yet sealed · 1.0 MB`,
     )
-    expect(screen.queryByText('Metric data points', { selector: 'dt' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Metric segments' })).not.toBeInTheDocument()
+    expect(stat('Metric segments')).toHaveTextContent(/^Metric segments0/)
+    expect(screen.getByText('No sealed metric segments yet.')).toBeInTheDocument()
   })
 
   it('shows the last retention run', async () => {
@@ -208,7 +210,7 @@ describe('Settings > Storage', () => {
       segmentBytes: 0,
       segments: [],
       spans: { ...usage.spans, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
-      metrics: { ...usage.metrics!, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+      metrics: { ...usage.metrics, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
     }
     const fetchMock = stubStorage(empty, usage)
 

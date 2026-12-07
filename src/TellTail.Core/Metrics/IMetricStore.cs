@@ -105,7 +105,7 @@ public sealed record MetricAggregation
     /// in the lookback counts its first point in the range in full when its start time is known, in the lookback or the
     /// range, and before that point's time (it grew from zero since); otherwise (it exports less often than this, or its
     /// start is unknown or before the lookback, or the point is zero-width: start time = time) that point only sets the
-    /// baseline.
+    /// baseline. Ingest stores a start time after the point's time as unknown.
     /// </summary>
     public static readonly TimeSpan BaselineLookback = TimeSpan.FromMinutes(10);
 

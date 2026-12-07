@@ -41,6 +41,28 @@ public sealed class OtlpMetricNormalizerTests
     }
 
     [Fact]
+    public void A_start_time_after_the_points_time_is_stored_as_unknown()
+    {
+        var sum = new Sum { AggregationTemporality = AggregationTemporality.Cumulative, IsMonotonic = true };
+        sum.DataPoints.Add(new NumberDataPoint { TimeUnixNano = T, StartTimeUnixNano = T + 1_000, AsInt = 1 });
+        sum.DataPoints.Add(new NumberDataPoint { TimeUnixNano = T, StartTimeUnixNano = ulong.MaxValue, AsInt = 2 });
+        sum.DataPoints.Add(new NumberDataPoint { StartTimeUnixNano = T + 1_000, AsInt = 3 }); // no time: ingested at T
+        sum.DataPoints.Add(new NumberDataPoint { TimeUnixNano = T, StartTimeUnixNano = T, AsInt = 4 }); // zero-width: kept
+        var histogram = new Histogram { AggregationTemporality = AggregationTemporality.Cumulative };
+        histogram.DataPoints.Add(new HistogramDataPoint { TimeUnixNano = T, StartTimeUnixNano = ulong.MaxValue - 1, Count = 1, ExplicitBounds = { 1 }, BucketCounts = { 1, 0 } });
+
+        var batch = OtlpMetricNormalizer.Normalize(Request(
+            new Metric { Name = "requests", Sum = sum },
+            new Metric { Name = "latency", Histogram = histogram }), IngestedAt);
+
+        Assert.Equal((0, null), (batch.Rejected, batch.Error));
+        Assert.All(batch.Points, p => Assert.Equal(IngestedAt, p.Timestamp));
+        Assert.Equal(
+            [DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, IngestedAt, DateTimeOffset.UnixEpoch],
+            batch.Points.Select(p => p.StartTime));
+    }
+
+    [Fact]
     public void The_same_series_gets_the_same_id_whatever_the_attribute_order()
     {
         var gauge = new Gauge();

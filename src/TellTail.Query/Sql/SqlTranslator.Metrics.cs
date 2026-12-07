@@ -173,7 +173,8 @@ public static partial class SqlTranslator
 
         // A delta point is its own increase; a cumulative one is the difference from the previous point, or its value
         // after a reset; the first point read has none, unless the series started after reading starts. A zero-width
-        // cumulative point (start time at or after its time) is a reset with an unknown start: only a baseline.
+        // cumulative point (start time = its time) is a reset with an unknown start: only a baseline. Ingest stores a
+        // start time after the point's time as unknown (the epoch), so >= only matches = on stored data: it's a guard.
         string Delta(string current, string previous, string reset, string first = "NULL") =>
             $"CASE WHEN m_temp <> 'Cumulative' THEN {current} WHEN m_st >= m_ts THEN {first} "
             + (started is null ? "" : $"WHEN m_rn = 1 AND {started} THEN {current} ")

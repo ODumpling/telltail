@@ -246,6 +246,12 @@ public abstract partial class StorageConformanceTests<TBackend>
         { "metric percentile(zw_hist, 50) group by time(1m)", "12:00:00 null; 12:01:00 5" },
         { "metric increase(zr_hist)", "3" },
 
+        // A start time after the point's time (ingest stores it as unknown; only other writers leave it): a baseline only, as
+        // a zero-width point is.
+        { "metric increase(late_start)", "null" },
+        { "metric increase(late_start) group by time(1m)", "12:00:00 null; 12:01:00 null" },
+        { "metric count(late_start)", "2" },
+
         // A point exactly at the range's start is in it; several lookback points: the latest is the baseline.
         { "metric increase(at_from)", "30" },
         { "metric increase(lookbacks)", "30" },
@@ -441,6 +447,10 @@ public abstract partial class StorageConformanceTests<TBackend>
         Histogram("zr_hist", -60, [2, 0], before);
         Histogram("zr_hist", 60, [50, 50], M0.AddSeconds(60));
         Histogram("zr_hist", 120, [51, 52], M0.AddSeconds(60));
+
+        // Started after its points' time (as stored data only: ingest stores such a start as unknown).
+        Sum("late_start", 30, 5, M0.AddMinutes(10));
+        Sum("late_start", 90, 8, M0.AddMinutes(10));
 
         // A point exactly at the range's start: 15 from its baseline, then 15 more.
         Sum("at_from", -60, 10, before);

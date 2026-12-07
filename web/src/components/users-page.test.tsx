@@ -27,6 +27,7 @@ function stubApi(role: Role, routes: Record<string, Handler> = {}) {
         segmentBytes: 0,
         segments: [],
         spans: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+        metrics: { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
         lastRetentionRun: null,
       })
     return new Response(null, { status: 404 })

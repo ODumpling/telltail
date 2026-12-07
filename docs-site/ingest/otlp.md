@@ -91,7 +91,7 @@ Spans map the same way for service, environment and resource; see [Traces](/feat
 
 ## How OTLP maps to metrics
 
-Each data point is stored with its metric's name, description, unit and type, its time and start time, its attributes, and the resource (`service.name` → `@Service`, `deployment.environment.name` or `deployment.environment` → `@Environment`) and scope (name and version) it came from. Query them in the [metrics explorer](/features/metrics) or with [metric queries](/query/reference#metric-queries).
+Each data point is stored with its metric's name, description, unit and type, its time and start time (unknown when not given or after the point's time), its attributes, and the resource (`service.name` → `@Service`, `deployment.environment.name` or `deployment.environment` → `@Environment`) and scope (name and version) it came from. Query them in the [metrics explorer](/features/metrics) or with [metric queries](/query/reference#metric-queries).
 
 | OTLP | TellTail |
 | --- | --- |

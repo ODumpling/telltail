@@ -1086,8 +1086,8 @@ export type StorageUsage = {
   /** Newest data first. */
   segments: Segment[]
   spans: SpanStorage
-  /** Metric data points, like `spans`. */
-  metrics?: SpanStorage
+  /** Metric data points, like `spans` (always sent; zero without any). */
+  metrics: SpanStorage
   /** Since the server started; `null` until the first pass. */
   lastRetentionRun: RetentionRun | null
 }
