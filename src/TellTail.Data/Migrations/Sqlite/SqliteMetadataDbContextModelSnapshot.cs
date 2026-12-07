@@ -307,6 +307,17 @@ namespace TellTail.Data.Migrations.Sqlite
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("ErrorGroupEnvironment")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ErrorGroupService")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTimeOffset?>("ErrorGroupsCheckedUntil")
+                        .HasColumnType("TEXT");
+
                     b.Property<bool>("FiringNotified")
                         .HasColumnType("INTEGER");
 
@@ -317,6 +328,11 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasColumnType("INTEGER");
 
                     b.Property<TimeSpan>("Interval")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("LastError")
@@ -698,18 +714,21 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasMaxLength(16)
                         .HasColumnType("TEXT");
 
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Culprit")
                         .HasMaxLength(300)
                         .HasColumnType("TEXT");
 
-                    b.Property<long>("FirstSeenAt")
-                        .HasColumnType("INTEGER");
+                    b.Property<DateTimeOffset>("FirstSeenAt")
+                        .HasColumnType("TEXT");
 
                     b.Property<DateTimeOffset?>("IgnoredUntil")
                         .HasColumnType("TEXT");
 
-                    b.Property<long?>("RegressedAt")
-                        .HasColumnType("INTEGER");
+                    b.Property<DateTimeOffset?>("RegressedAt")
+                        .HasColumnType("TEXT");
 
                     b.Property<DateTimeOffset?>("ResolvedAt")
                         .HasColumnType("TEXT");
@@ -724,8 +743,8 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasMaxLength(16)
                         .HasColumnType("TEXT");
 
-                    b.Property<DateTimeOffset?>("StatusChangedAt")
-                        .HasColumnType("TEXT");
+                    b.Property<long?>("StatusChangedAt")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("StatusChangedBy")
                         .HasMaxLength(256)
@@ -742,7 +761,11 @@ namespace TellTail.Data.Migrations.Sqlite
 
                     b.HasKey("Fingerprint");
 
+                    b.HasIndex("CreatedAt");
+
                     b.HasIndex("Status");
+
+                    b.HasIndex("StatusChangedAt");
 
                     b.ToTable("ErrorGroups");
                 });

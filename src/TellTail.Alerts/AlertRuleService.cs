@@ -9,7 +9,9 @@ namespace TellTail.Alerts;
 
 /// <summary>
 /// A rule as submitted for create or update; every field is required except the channels, the signals and muted.
-/// <c>SignalIds</c>: signals that narrow the query (<see cref="SignalFilter.Combine"/>).
+/// <c>SignalIds</c>: signals that narrow the query (<see cref="SignalFilter.Combine"/>). <c>Kind</c>: <c>query</c> (the
+/// default) or <c>errorGroups</c>, which takes only the title, interval, muted, channels and optionally <c>Service</c> and
+/// <c>Environment</c> (the query, operator, threshold, window, suppression and signals don't apply and may be left out).
 /// </summary>
 public sealed record AlertRuleInput(
     string? Title,
@@ -21,7 +23,10 @@ public sealed record AlertRuleInput(
     string? SuppressFor,
     bool? Muted,
     int[]? ChannelIds,
-    int[]? SignalIds = null);
+    int[]? SignalIds = null,
+    string? Kind = null,
+    string? Service = null,
+    string? Environment = null);
 
 /// <summary>
 /// Field errors for an <see cref="AlertRuleInput"/>; <c>QuerySpan</c> locates a query error. <c>Conflict</c>: the input
@@ -159,6 +164,9 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             Id = rule.Id,
             Title = rule.Title,
             Query = rule.Query,
+            Kind = rule.Kind,
+            ErrorGroupService = rule.ErrorGroupService,
+            ErrorGroupEnvironment = rule.ErrorGroupEnvironment,
             Operator = rule.Operator,
             Threshold = rule.Threshold,
             Window = rule.Window,
@@ -265,31 +273,50 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             errors["title"] = [$"Enter a title of 1–{AlertRule.MaxTitleLength} characters."];
         }
 
-        var query = input.Query?.Trim() ?? "";
-        try
+        AlertRuleKind? kind = input.Kind switch
         {
-            AlertQuery.Parse(query, await db.LoadComputedFieldsAsync(cancellationToken));
-        }
-        catch (TqlException ex)
+            null or "" or "query" => AlertRuleKind.Query,
+            "errorGroups" => AlertRuleKind.ErrorGroups,
+            _ => null,
+        };
+        if (kind is null)
         {
-            errors["query"] = [ex.Message];
-            querySpan = ex.Span;
+            errors["kind"] = ["Use query or errorGroups."];
         }
 
-        var op = AlertCondition.Parse(input.Operator);
+        // An error-group rule has no query, condition, window, suppression or signals: what it is sent with is left out.
+        var errorGroupRule = kind == AlertRuleKind.ErrorGroups;
+        var query = errorGroupRule ? "" : input.Query?.Trim() ?? "";
+        if (!errorGroupRule)
+        {
+            try
+            {
+                AlertQuery.Parse(query, await db.LoadComputedFieldsAsync(cancellationToken));
+            }
+            catch (TqlException ex)
+            {
+                errors["query"] = [ex.Message];
+                querySpan = ex.Span;
+            }
+        }
+
+        var op = errorGroupRule ? AlertOperator.GreaterThan : AlertCondition.Parse(input.Operator);
         if (op is null)
         {
             errors["operator"] = ["Choose >, >=, < or <=."];
         }
 
-        if (input.Threshold is not { } threshold || !double.IsFinite(threshold))
+        var threshold = errorGroupRule ? 0 : input.Threshold;
+        if (threshold is not { } value || !double.IsFinite(value))
         {
             errors["threshold"] = ["Enter a number."];
         }
 
-        var window = Duration(input.Window, "window", MinWindow, MaxWindow, errors);
         var interval = Duration(input.Interval, "interval", MinInterval, MaxInterval, errors);
-        var suppress = Duration(input.SuppressFor, "suppressFor", TimeSpan.Zero, MaxSuppress, errors);
+        var window = errorGroupRule ? interval : Duration(input.Window, "window", MinWindow, MaxWindow, errors);
+        var suppress = errorGroupRule ? TimeSpan.Zero : Duration(input.SuppressFor, "suppressFor", TimeSpan.Zero, MaxSuppress, errors);
+        var service = errorGroupRule ? Filter(input.Service, "service", errors) : null;
+        var environment = errorGroupRule ? Filter(input.Environment, "environment", errors) : null;
 
         var ids = (input.ChannelIds ?? []).Distinct().ToArray();
         var channels = ids.Length == 0 ? [] : await db.NotificationChannels.Where(c => ids.Contains(c.Id)).ToListAsync(cancellationToken);
@@ -303,10 +330,14 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         }
 
         var signalIds = (input.SignalIds ?? []).Distinct().ToArray();
-        var signals = signalIds.Length == 0 || signalIds.Length > Signal.MaxSelected
+        var signals = signalIds.Length == 0 || signalIds.Length > Signal.MaxSelected || errorGroupRule
             ? []
             : await db.Signals.Where(s => signalIds.Contains(s.Id)).ToListAsync(cancellationToken);
-        if (signalIds.Length > Signal.MaxSelected)
+        if (errorGroupRule && signalIds.Length > 0)
+        {
+            errors["signalIds"] = ["An error-group rule takes no signals; narrow it by service or environment."];
+        }
+        else if (signalIds.Length > Signal.MaxSelected)
         {
             errors["signalIds"] = [$"Choose at most {Signal.MaxSelected} signals."];
         }
@@ -320,10 +351,25 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
             return new AlertRuleErrors(errors, querySpan);
         }
 
+        if (rule.Kind != kind!.Value)
+        {
+            // Another kind of rule now: its state starts afresh (and an error-group rule reads from now on).
+            (rule.Status, rule.FiringSince, rule.FiringNotified, rule.LastValue, rule.LastError) = (AlertStatus.Ok, null, false, null, null);
+            rule.ErrorGroupsCheckedUntil = null;
+            foreach (var link in rule.ChannelStates)
+            {
+                link.FiringNotified = false;
+            }
+        }
+
+        rule.Kind = kind.Value;
+        rule.ErrorGroupService = service;
+        rule.ErrorGroupEnvironment = environment;
+        rule.ErrorGroupsCheckedUntil = errorGroupRule ? rule.ErrorGroupsCheckedUntil ?? ErrorGroupAlerts.Start(time.GetUtcNow()) : null;
         rule.Title = title;
         rule.Query = query;
         rule.Operator = op!.Value;
-        rule.Threshold = input.Threshold!.Value;
+        rule.Threshold = threshold!.Value;
         rule.Window = window;
         rule.Interval = interval;
         rule.SuppressFor = suppress;
@@ -333,6 +379,23 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         rule.Signals.RemoveAll(s => !signalIds.Contains(s.Id));
         rule.Signals.AddRange(signals.Where(s => !rule.Signals.Any(existing => existing.Id == s.Id)));
         return null;
+    }
+
+    // An error-group rule's service or environment: trimmed, none if empty.
+    private static string? Filter(string? text, string field, Dictionary<string, string[]> errors)
+    {
+        var value = text?.Trim();
+        if (string.IsNullOrEmpty(value))
+        {
+            return null;
+        }
+
+        if (value.Length > AlertRule.MaxErrorGroupFilterLength || value.Any(char.IsControl))
+        {
+            errors[field] = [$"Enter at most {AlertRule.MaxErrorGroupFilterLength} characters, without control characters."];
+        }
+
+        return value;
     }
 
     private static TimeSpan Duration(string? text, string field, TimeSpan min, TimeSpan max, Dictionary<string, string[]> errors)

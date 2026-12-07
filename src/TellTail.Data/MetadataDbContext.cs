@@ -187,6 +187,9 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         rule.Property(r => r.Title).HasMaxLength(AlertRule.MaxTitleLength);
         rule.Property(r => r.Operator).HasConversion<string>().HasMaxLength(32);
         rule.Property(r => r.Status).HasConversion<string>().HasMaxLength(16);
+        rule.Property(r => r.Kind).HasConversion<string>().HasMaxLength(16);
+        rule.Property(r => r.ErrorGroupService).HasMaxLength(AlertRule.MaxErrorGroupFilterLength);
+        rule.Property(r => r.ErrorGroupEnvironment).HasMaxLength(AlertRule.MaxErrorGroupFilterLength);
 
         // Rule ↔ channel links (with each channel's delivery state): deleting a rule drops its links; a channel still
         // linked to a rule can't be deleted.
@@ -299,6 +302,8 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         errorGroup.Property(g => g.Culprit).HasMaxLength(ErrorGroup.MaxCulpritLength);
         errorGroup.Property(g => g.StatusChangedBy).HasMaxLength(ErrorGroup.MaxNameLength);
         errorGroup.HasIndex(g => g.Status);
+        errorGroup.HasIndex(g => g.CreatedAt);
+        errorGroup.HasIndex(g => g.StatusChangedAt);
 
         // Deleting a user deletes their query history.
         var queryHistory = modelBuilder.Entity<QueryHistoryEntry>();

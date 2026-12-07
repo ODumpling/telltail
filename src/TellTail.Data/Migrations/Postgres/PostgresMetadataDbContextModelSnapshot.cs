@@ -322,6 +322,17 @@ namespace TellTail.Data.Migrations.Postgres
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("ErrorGroupEnvironment")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<string>("ErrorGroupService")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)");
+
+                    b.Property<DateTimeOffset?>("ErrorGroupsCheckedUntil")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<bool>("FiringNotified")
                         .HasColumnType("boolean");
 
@@ -333,6 +344,11 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.Property<TimeSpan>("Interval")
                         .HasColumnType("interval");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
 
                     b.Property<string>("LastError")
                         .HasColumnType("text");
@@ -723,6 +739,9 @@ namespace TellTail.Data.Migrations.Postgres
                         .HasMaxLength(16)
                         .HasColumnType("character varying(16)");
 
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Culprit")
                         .HasMaxLength(300)
                         .HasColumnType("character varying(300)");
@@ -767,7 +786,11 @@ namespace TellTail.Data.Migrations.Postgres
 
                     b.HasKey("Fingerprint");
 
+                    b.HasIndex("CreatedAt");
+
                     b.HasIndex("Status");
+
+                    b.HasIndex("StatusChangedAt");
 
                     b.ToTable("ErrorGroups");
                 });

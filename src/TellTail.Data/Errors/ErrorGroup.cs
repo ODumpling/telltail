@@ -54,6 +54,9 @@ public sealed class ErrorGroup
     /// <summary>The first occurrence's timestamp (of the batch that made the row).</summary>
     public DateTimeOffset FirstSeenAt { get; set; }
 
+    /// <summary>When the row was made (the server's clock, unlike <see cref="FirstSeenAt"/>): what new-group alerts read.</summary>
+    public DateTimeOffset CreatedAt { get; set; }
+
     public ErrorGroupStatus Status { get; set; }
 
     /// <summary>When it was marked resolved; occurrences after this regress it. Null unless resolved.</summary>

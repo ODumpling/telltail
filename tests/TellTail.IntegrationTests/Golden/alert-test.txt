@@ -107,9 +107,12 @@
   "rule": {
     "id": 7,
     "title": "Checkout <errors> & timeouts",
+    "kind": "query",
     "query": "select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100",
     "condition": "avg(Elapsed) >= 250 in 5m",
-    "signals": []
+    "signals": [],
+    "service": null,
+    "environment": null
   },
   "group": null,
   "value": null,
@@ -118,7 +121,9 @@
   "window": "5m",
   "firingSince": null,
   "at": "2026-12-03T12:00:00+00:00",
-  "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+  "url": "https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z",
+  "errorGroups": null,
+  "errorGroupsFound": null
 }
 == email subject ==
 [TEST] Checkout <errors> & timeouts: test notification from TellTail
@@ -145,3 +150,8 @@ Sent by TellTail
 <p><a href="https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&amp;from=2026-12-03T11%3A55%3A00Z&amp;to=2026-12-03T12%3A00%3A00Z">Open events</a></p>
 <p style="color: #777; font-size: 12px;">Sent by TellTail</p>
 </body></html>
+== default body template ==
+Test: Checkout <errors> & timeouts
+Condition: avg(Elapsed) >= 250 in 5m
+Query: select avg(Elapsed) where @Service = 'checkout' and Elapsed > 100
+Events: https://logs.example.com/telltail/events?filter=%40Service%20%3D%20%27checkout%27%20and%20Elapsed%20%3E%20100&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z

@@ -84,6 +84,9 @@ internal static class MetadataSamples
         var alert = await admin.PostAsJsonAsync("/api/alerts", Alert(channelId), Ct);
         Assert.Equal(HttpStatusCode.Created, alert.StatusCode);
         var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        // An error-group rule: its kind, filters and read cursor.
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync(
+            "/api/alerts", new { title = "New errors", kind = "errorGroups", interval = "1m", service = "billing", environment = "prod", channelIds = new[] { channelId } }, Ct)).StatusCode);
         dashboardId = await CreateDashboard(admin, "Ops");
         var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
         Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
@@ -163,6 +166,7 @@ internal static class MetadataSamples
             Type = "PaymentDeclined",
             Culprit = "POST /pay",
             FirstSeenAt = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.FromHours(2)),
+            CreatedAt = new DateTimeOffset(2026, 12, 1, 10, 0, 5, TimeSpan.Zero),
             Status = ErrorGroupStatus.Ignored,
             ResolvedAt = new DateTimeOffset(2026, 12, 1, 11, 0, 0, TimeSpan.Zero),
             IgnoredUntil = new DateTimeOffset(2026, 12, 31, 0, 0, 0, TimeSpan.Zero),

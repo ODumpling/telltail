@@ -17,7 +17,8 @@ namespace TellTail.Server;
 /// Error groups: <c>/api/errors</c>. Events with an exception and spans with status Error are grouped at ingest by
 /// fingerprint (<see cref="ErrorFingerprints"/>); a group's counts, trend and samples come from storage
 /// (<see cref="IErrorGroupQuery"/>) over a time range, its title and status from the metadata (<see cref="ErrorGroup"/>).
-/// Reads take a user or a read key; Editors resolve, ignore and reopen.
+/// Reads take a user or a read key (a key is never shown who changed a status: <c>statusChangedBy</c> is null); Editors
+/// resolve, ignore and reopen.
 /// </summary>
 public static class ErrorEndpoints
 {
@@ -38,7 +39,7 @@ public static class ErrorEndpoints
         var errors = api.MapGroup("/errors");
         errors.MapGet("", List).WithName("ListErrorGroups").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         errors.MapGet("/{fingerprint}", Get).WithName("GetErrorGroup").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
-        errors.MapPut("/{fingerprint}/status", SetStatus).WithName("SetErrorGroupStatus").RequireAuthorization(UserAuthentication.EditorPolicy);
+        errors.MapPut("/{fingerprint}/status", SetStatus).WithName("SetErrorGroupStatus").RequireAuthorization(UserAuthentication.EditorPolicy).WithQueryLimits();
         return api;
     }
 
@@ -52,7 +53,7 @@ public static class ErrorEndpoints
     /// </summary>
     private static async Task<IResult> List(
         DateTimeOffset? from, DateTimeOffset? to, string? status, string? q, string? sort, string? service, string? environment, int? limit,
-        IErrorGroupQuery store, IEventQuery events, ITraceQuery traces, MetadataDbContext db, IOptions<QueryLimitOptions> limits, TimeProvider time,
+        HttpContext http, IErrorGroupQuery store, IEventQuery events, ITraceQuery traces, MetadataDbContext db, IOptions<QueryLimitOptions> limits, TimeProvider time,
         CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
@@ -124,18 +125,70 @@ public static class ErrorEndpoints
         };
         var trends = Trends(trend, await store.ErrorGroupTrendAsync(trend, cancellationToken));
 
-        var groups = new List<ErrorGroupDto>(page.Count);
-        foreach (var (stats, row) in page)
+        var standIns = await StandInsAsync(events, traces, [.. page.Where(g => g.Row is null).Select(g => g.Stats)], now, cancellationToken);
+        var names = ShowsNames(http);
+        var groups = page.ConvertAll(g => ToDto(
+            g.Row ?? standIns[g.Stats.Fingerprint], g.Stats, trends.GetValueOrDefault(g.Stats.Fingerprint) ?? new long[trend.Buckets], now, names));
+        return TypedResults.Ok(new ErrorGroupPage(groups, start, end, (long)trend.Bucket.TotalSeconds, matching.Count, counts, found.Truncated));
+    }
+
+    /// <summary>Most span lookups (a trace read each) one list makes for titles of groups the metadata doesn't have yet.</summary>
+    public const int MaxSpanStandIns = 10;
+
+    /// <summary>
+    /// Stand-in rows for groups the metadata doesn't have yet (just ingested, or their row was lost): titled from a sample.
+    /// The sample events are read in one search; span samples need a trace read each, so at most
+    /// <see cref="MaxSpanStandIns"/> are, and the rest are titled by fingerprint until their row is made.
+    /// </summary>
+    private static async Task<Dictionary<string, ErrorGroup>> StandInsAsync(
+        IEventQuery events, ITraceQuery traces, List<ErrorGroupStats> missing, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var standIns = new Dictionary<string, ErrorGroup>(StringComparer.Ordinal);
+        if (missing.Count == 0)
         {
-            groups.Add(ToDto(row ?? await StandInAsync(stats, cancellationToken), stats, trends.GetValueOrDefault(stats.Fingerprint) ?? new long[trend.Buckets], now));
+            return standIns;
         }
 
-        return TypedResults.Ok(new ErrorGroupPage(groups, start, end, (long)trend.Bucket.TotalSeconds, matching.Count, counts, found.Truncated));
+        var ids = missing.Where(s => s.SampleEventId is not null).Select(s => s.SampleEventId!.Value).Distinct().ToList();
+        var samples = new Dictionary<Guid, LogEvent>();
+        if (ids.Count > 0)
+        {
+            var span = new TextSpan(0, 0);
+            var found = await events.SearchAsync(
+                new EventSearch
+                {
+                    Limit = ids.Count,
+                    Filter = new InList(new BuiltInProperty(BuiltIn.Id, span), [.. ids.Select(id => (Literal)new UuidLiteral(id, span))], Negated: false, span),
+                },
+                cancellationToken);
+            foreach (var e in found)
+            {
+                samples.TryAdd(e.Id, e);
+            }
+        }
 
-        // Titles of groups the metadata doesn't have yet (just ingested): from a sample.
-        async Task<ErrorGroup> StandInAsync(ErrorGroupStats stats, CancellationToken ct) =>
-            StandIn(stats, await SampleSignatureAsync(events, traces, stats, ct));
+        var spanLookups = 0;
+        foreach (var stats in missing)
+        {
+            ErrorSignature? signature = null;
+            if (stats.SampleEventId is { } id && samples.TryGetValue(id, out var sample))
+            {
+                signature = ErrorFingerprints.Of(sample);
+            }
+            else if (stats.Count > stats.Events && spanLookups < MaxSpanStandIns)
+            {
+                spanLookups++;
+                signature = await SampleSpanAsync(traces, stats, cancellationToken) is { } s ? ErrorFingerprints.Of(s) : null;
+            }
+
+            standIns[stats.Fingerprint] = StandIn(stats, signature, now);
+        }
+
+        return standIns;
     }
+
+    // Who changed a status is shown to users only, not to read keys.
+    private static bool ShowsNames(HttpContext http) => http.User.GetRole() is not null;
 
     /// <summary>
     /// One group over <c>from</c>..<c>to</c> (default: the last 24 hours): its counts, a trend of <see cref="DetailBuckets"/>,
@@ -143,7 +196,7 @@ public static class ErrorEndpoints
     /// neither a metadata row nor occurrences in the range.
     /// </summary>
     private static async Task<IResult> Get(
-        string fingerprint, DateTimeOffset? from, DateTimeOffset? to, IErrorGroupQuery store, IEventQuery events, ITraceQuery traces,
+        string fingerprint, DateTimeOffset? from, DateTimeOffset? to, HttpContext http, IErrorGroupQuery store, IEventQuery events, ITraceQuery traces,
         MetadataDbContext db, IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         if (!ErrorFingerprints.IsFingerprint(fingerprint))
@@ -171,17 +224,20 @@ public static class ErrorEndpoints
 
         var sampleEvent = stats.SampleEventId is { } id ? await EventEndpoints.FindAsync(events, id, cancellationToken) : null;
         var sampleSpan = await SampleSpanAsync(traces, stats, cancellationToken);
-        row ??= StandIn(stats, sampleEvent is not null ? ErrorFingerprints.Of(sampleEvent) : sampleSpan is not null ? ErrorFingerprints.Of(sampleSpan) : null);
-        return TypedResults.Ok(new ErrorGroupDetail(ToDto(row, stats, counts, now), start, end, (long)trend.Bucket.TotalSeconds, sampleEvent, sampleSpan));
+        row ??= StandIn(stats, sampleEvent is not null ? ErrorFingerprints.Of(sampleEvent) : sampleSpan is not null ? ErrorFingerprints.Of(sampleSpan) : null, now);
+        return TypedResults.Ok(new ErrorGroupDetail(ToDto(row, stats, counts, now, ShowsNames(http)), start, end, (long)trend.Bucket.TotalSeconds, sampleEvent, sampleSpan));
     }
 
     /// <summary>
     /// Sets a group's status: <c>resolved</c> (occurrences after now regress it), <c>ignored</c> (for good, or until
-    /// <c>ignoredUntil</c>, which must be in the future) or <c>unresolved</c>. 404 for a group the metadata doesn't have.
+    /// <c>ignoredUntil</c>, which must be in the future) or <c>unresolved</c>. A group with occurrences in storage that the
+    /// metadata doesn't have yet (ingest is acknowledged before its group's row is made, and a full queue drops some) gets
+    /// its row first, from a sample; 404 for a group with neither.
     /// </summary>
     private static async Task<IResult> SetStatus(
         string fingerprint, StatusInput input, HttpContext http, MetadataDbContext db, ErrorGroupTracker tracker, IAuditLog audit,
-        TimeProvider time, CancellationToken cancellationToken)
+        IErrorGroupQuery store, IEventQuery events, ITraceQuery traces, IOptions<QueryLimitOptions> limits, TimeProvider time,
+        CancellationToken cancellationToken)
     {
         if (!ErrorFingerprints.IsFingerprint(fingerprint))
         {
@@ -205,7 +261,8 @@ public static class ErrorEndpoints
             return TypedResults.ValidationProblem(errors, title: "Invalid status");
         }
 
-        var group = await db.ErrorGroups.SingleOrDefaultAsync(g => g.Fingerprint == fingerprint, cancellationToken);
+        var group = await db.ErrorGroups.SingleOrDefaultAsync(g => g.Fingerprint == fingerprint, cancellationToken)
+            ?? await MakeRowAsync(fingerprint, db, store, events, traces, limits.Value, now, cancellationToken);
         if (group is null)
         {
             return TypedResults.NotFound();
@@ -227,6 +284,41 @@ public static class ErrorEndpoints
         await transaction.CommitAsync(CancellationToken.None);
         tracker.StatusChanged(group);
         return TypedResults.Ok(StatusDto(group, now));
+    }
+
+    /// <summary>
+    /// The row of a group the metadata doesn't have, made from its most recent occurrence in storage (over
+    /// <c>Query:MaxRange</c>, else all time), tracked by <paramref name="db"/>; null without occurrences. Made by the tracker
+    /// or another node meanwhile, that one is read instead.
+    /// </summary>
+    private static async Task<ErrorGroup?> MakeRowAsync(
+        string fingerprint, MetadataDbContext db, IErrorGroupQuery store, IEventQuery events, ITraceQuery traces, QueryLimitOptions limits,
+        DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var search = new ErrorGroupSearch
+        {
+            From = limits.MaxRange is { } range ? now - range : DateTimeOffset.UnixEpoch,
+            To = now.AddDays(1),
+            Fingerprints = [fingerprint],
+            Limit = 1,
+        };
+        if ((await store.ListErrorGroupsAsync(search, cancellationToken)).Groups.SingleOrDefault() is not { } stats)
+        {
+            return null;
+        }
+
+        var row = StandIn(stats, await SampleSignatureAsync(events, traces, stats, cancellationToken), now);
+        db.ErrorGroups.Add(row);
+        try
+        {
+            await db.SaveChangesAsync(CancellationToken.None);
+            return row;
+        }
+        catch (DbUpdateException)
+        {
+            db.ChangeTracker.Clear();
+            return await db.ErrorGroups.SingleOrDefaultAsync(g => g.Fingerprint == fingerprint, CancellationToken.None);
+        }
     }
 
     /// <summary>Named by type and fingerprint, not message: the audit log outlives the occurrences, the message mustn't.</summary>
@@ -305,16 +397,27 @@ public static class ErrorEndpoints
         return await SampleSpanAsync(traces, stats, cancellationToken) is { } span ? ErrorFingerprints.Of(span) : null;
     }
 
-    private static ErrorGroup StandIn(ErrorGroupStats stats, ErrorSignature? signature) => new()
+    // A row for a group the metadata doesn't have: from a sample's signature (cut as the tracker cuts it), else titled by
+    // fingerprint.
+    private static ErrorGroup StandIn(ErrorGroupStats stats, ErrorSignature? signature, DateTimeOffset now)
     {
-        Fingerprint = stats.Fingerprint,
-        Source = signature?.Source == ErrorSource.Span || (signature is null && stats.Events == 0) ? ErrorGroupSource.Span : ErrorGroupSource.Event,
-        Title = signature?.Title ?? "Error group " + stats.Fingerprint,
-        Type = signature?.Type,
-        Culprit = signature?.Culprit,
-        FirstSeenAt = stats.FirstSeen,
-        Status = ErrorGroupStatus.Unresolved,
-    };
+        if (signature is not null)
+        {
+            var row = ErrorGroupTracker.Row(signature, stats.FirstSeen, now);
+            row.Fingerprint = stats.Fingerprint;
+            return row;
+        }
+
+        return new()
+        {
+            Fingerprint = stats.Fingerprint,
+            Source = stats.Events == 0 ? ErrorGroupSource.Span : ErrorGroupSource.Event,
+            Title = "Error group " + stats.Fingerprint,
+            FirstSeenAt = stats.FirstSeen,
+            CreatedAt = now,
+            Status = ErrorGroupStatus.Unresolved,
+        };
+    }
 
     // The most recent span occurrence, for a group of spans.
     private static async Task<Span?> SampleSpanAsync(ITraceQuery traces, ErrorGroupStats stats, CancellationToken cancellationToken)
@@ -351,7 +454,7 @@ public static class ErrorEndpoints
 
     private static string? Cut(string? text, int length) => text is null || text.Length <= length ? text : text[..length];
 
-    private static ErrorGroupDto ToDto(ErrorGroup row, ErrorGroupStats stats, IReadOnlyList<long> trend, DateTimeOffset now) => new(
+    private static ErrorGroupDto ToDto(ErrorGroup row, ErrorGroupStats stats, IReadOnlyList<long> trend, DateTimeOffset now, bool names) => new(
         stats.Fingerprint,
         row.Title,
         row.Type,
@@ -373,7 +476,7 @@ public static class ErrorEndpoints
         row.IgnoredUntil,
         row.RegressedAt,
         row.StatusChangedAt,
-        row.StatusChangedBy);
+        names ? row.StatusChangedBy : null);
 
     private static ErrorGroupStatusDto StatusDto(ErrorGroup row, DateTimeOffset now) => new(
         row.Fingerprint, StatusName(row.StatusAt(now)), row.StatusAt(now) == ErrorGroupStatus.Unresolved && row.RegressedAt is not null,
@@ -403,6 +506,7 @@ public static class ErrorEndpoints
     /// <param name="FirstSeen">The first occurrence recorded (or in the range, if earlier).</param>
     /// <param name="LastSeen">The latest occurrence in the range; null without one.</param>
     /// <param name="Trend">Occurrences per bucket over the range.</param>
+    /// <param name="StatusChangedBy">Who last set the status; null for a regression, with sign-in off, and for a read key.</param>
     public sealed record ErrorGroupDto(
         string Fingerprint,
         string Title,

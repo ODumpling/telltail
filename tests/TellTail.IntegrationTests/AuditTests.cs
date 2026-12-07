@@ -221,8 +221,11 @@ public sealed class AuditTests : IAsyncDisposable
             ("UnpinEvent", AuditActions.EventUnpin, () => admin.DeleteAsync($"/api/pins/{eventId}", Ct)),
             ("SetErrorGroupStatus", AuditActions.ErrorGroupStatus, async () =>
             {
+                // Ingest acknowledges before the tracker sees the event: wait until it has (not only until it is idle).
+                var tracker = _server.Services.GetRequiredService<ErrorGroupTracker>();
+                var observed = tracker.Observed;
                 (await admin.PostAsJsonAsync("/api/ingest/json", new[] { new { message = "failed", exception = "System.Exception: secret-ish error text" } }, Ct)).EnsureSuccessStatusCode();
-                await _server.Services.GetRequiredService<ErrorGroupTracker>().WhenIdleAsync();
+                await tracker.WhenObservedAsync(observed + 1, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
                 var group = (await admin.GetFromJsonAsync<EventPageDto>("/api/events", Ct))!.Events[0].ErrorGroup;
                 return await admin.PutAsJsonAsync($"/api/errors/{group}/status", new { status = "resolved" }, Ct);
             }),

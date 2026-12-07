@@ -102,8 +102,9 @@ public sealed class ErrorGroupTests : IAsyncDisposable
                 {"traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"00f067aa0ba902b8","name":"fine","kind":1,
                  "startTimeUnixNano":"{{{nanos}}}","endTimeUnixNano":"{{{nanos + 1_000_000}}}"}]}]}]}
             """;
+        var observed = Tracker.Observed;
         (await _server.CreateClient().PostAsync("/v1/traces", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).EnsureSuccessStatusCode();
-        await IdleAsync();
+        await ObservedAsync(observed + 1);
 
         var group = Assert.Single((await ListAsync(admin, "")).Groups);
 
@@ -214,6 +215,53 @@ public sealed class ErrorGroupTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_status_can_be_set_before_the_groups_row_is_written()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        var at = DateTimeOffset.UtcNow.AddMinutes(-3);
+        await IngestAsync(admin, Event("Placing failed", Failure, at, "orders"));
+        var fingerprint = Assert.Single((await ListAsync(admin, "")).Groups).Fingerprint;
+
+        // As if the tracker hadn't written it yet (or gave up on it): the row is made from the stored occurrences.
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().ErrorGroups.ExecuteDeleteAsync(Ct);
+        }
+
+        var resolved = await admin.PutAsJsonAsync($"/api/errors/{fingerprint}/status", new { status = "resolved" }, Ct);
+
+        Assert.Equal(HttpStatusCode.OK, resolved.StatusCode);
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var row = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().ErrorGroups.SingleAsync(Ct);
+            Assert.Equal((fingerprint, "System.InvalidOperationException: Order {0} has no lines", ErrorGroupStatus.Resolved), (row.Fingerprint, row.Title, row.Status));
+            Assert.Equal(at, row.FirstSeenAt, TimeSpan.FromMilliseconds(1));
+        }
+
+        Assert.Equal("resolved", Assert.Single((await ListAsync(admin, "?status=all")).Groups).Status);
+    }
+
+    [Fact]
+    public async Task Read_keys_list_groups_without_who_changed_their_status()
+    {
+        var admin = _server.CreateAuthenticatedClient();
+        await IngestAsync(admin, Event("Placing failed", Failure, DateTimeOffset.UtcNow.AddMinutes(-1), "orders"));
+        var fingerprint = Assert.Single((await ListAsync(admin, "")).Groups).Fingerprint;
+        (await admin.PutAsJsonAsync($"/api/errors/{fingerprint}/status", new { status = "resolved" }, Ct)).EnsureSuccessStatusCode();
+        var created = await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "reader", permissions = new[] { "read" } }, Ct))
+            .Content.ReadFromJsonAsync<System.Text.Json.JsonElement>(Ct);
+        var key = _server.CreateClient();
+        key.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", created.GetProperty("token").GetString());
+
+        var listed = Assert.Single((await ListAsync(key, "?status=resolved")).Groups);
+        var detail = (await key.GetFromJsonAsync<ErrorGroupDetailDto>($"/api/errors/{fingerprint}", Ct))!;
+
+        Assert.Equal(("resolved", null, null), (listed.Status, listed.StatusChangedBy, detail.Group.StatusChangedBy));
+        Assert.Equal("admin", Assert.Single((await ListAsync(admin, "?status=resolved")).Groups).StatusChangedBy);
+        Assert.False((await key.PutAsJsonAsync($"/api/errors/{fingerprint}/status", new { status = "unresolved" }, Ct)).IsSuccessStatusCode);
+    }
+
+    [Fact]
     public async Task A_group_is_recorded_once_with_its_first_occurrence()
     {
         var admin = _server.CreateAuthenticatedClient();
@@ -227,13 +275,17 @@ public sealed class ErrorGroupTests : IAsyncDisposable
         Assert.Equal(first, group.FirstSeenAt, TimeSpan.FromMilliseconds(1));
     }
 
+    private ErrorGroupTracker Tracker => _server.Services.GetRequiredService<ErrorGroupTracker>();
+
+    // Ingest acknowledges a batch before the tracker sees it: waits until it has seen (and written) each event with an exception.
     private async Task IngestAsync(HttpClient client, params object[] events)
     {
+        var observed = Tracker.Observed;
         (await client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
-        await IdleAsync();
+        await ObservedAsync(observed + events.Count(e => e.GetType().GetProperty("exception")?.GetValue(e) is not null));
     }
 
-    private Task IdleAsync() => _server.Services.GetRequiredService<ErrorGroupTracker>().WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(10), Ct);
+    private Task ObservedAsync(long count) => Tracker.WhenObservedAsync(count, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
 
     private static async Task<ErrorGroupPage> ListAsync(HttpClient client, string query) =>
         (await client.GetFromJsonAsync<ErrorGroupPage>("/api/errors" + query, Ct))!;

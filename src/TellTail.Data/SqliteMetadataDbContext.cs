@@ -27,10 +27,11 @@ public sealed class SqliteMetadataDbContext(DbContextOptions<SqliteMetadataDbCon
         // Expired SAML messages are deleted by time.
         modelBuilder.Entity<UsedSamlMessage>().Property(m => m.ExpiresAt).HasConversion(new DateTimeOffsetToBinaryConverter());
 
-        // Error groups are found by when they were first seen or regressed (new-or-regressed alerts).
+        // Error groups are found by when their row was made or their status last changed (new-or-regressed alert rules,
+        // and each node's refresh of resolved groups).
         var errorGroup = modelBuilder.Entity<ErrorGroup>();
-        errorGroup.Property(g => g.FirstSeenAt).HasConversion(new DateTimeOffsetToBinaryConverter());
-        errorGroup.Property(g => g.RegressedAt).HasConversion(new DateTimeOffsetToBinaryConverter());
+        errorGroup.Property(g => g.CreatedAt).HasConversion(new DateTimeOffsetToBinaryConverter());
+        errorGroup.Property(g => g.StatusChangedAt).HasConversion(new DateTimeOffsetToBinaryConverter());
     }
 }
 
