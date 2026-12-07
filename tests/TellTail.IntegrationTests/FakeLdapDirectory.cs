@@ -37,6 +37,10 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
         _accounts[userName] = (entry with { Groups = groups }, password);
     }
 
+    /// <summary>
+    /// Like a real directory behind a C client library: the password ends at its first NUL, and an empty one is an
+    /// anonymous bind the directory accepts (under the found entry's DN, so it looks like a success).
+    /// </summary>
     public Task<LdapResult> AuthenticateAsync(string userName, string password, CancellationToken cancellationToken)
     {
         Assert.NotEmpty(password);
@@ -51,6 +55,10 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
             return Task.FromResult(new LdapResult(LdapOutcome.UnknownUser));
         }
 
-        return Task.FromResult(account.Password == password ? LdapResult.Succeeded(account.Entry) : new LdapResult(LdapOutcome.WrongPassword));
+        var sent = password.Split('\0')[0];
+        return Task.FromResult(
+            sent.Length == 0 || account.Password == sent
+                ? LdapResult.Succeeded(account.Entry)
+                : new LdapResult(LdapOutcome.WrongPassword, Id: account.Entry.Id));
     }
 }

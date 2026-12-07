@@ -54,8 +54,16 @@ public sealed class LdapOptions
     /// <summary>Finds the user's groups; <c>{0}</c> is the user's DN and <c>{1}</c> their user name, both escaped.</summary>
     public string GroupFilter { get; set; } = "(member={0})";
 
-    /// <summary>Longest each directory operation (connect, bind, search) may take.</summary>
+    /// <summary>
+    /// Longest connecting and each search may take; a whole sign-in (connect, binds, searches) is given up after
+    /// <see cref="SignInTimeout"/>.
+    /// </summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Most sign-ins waiting for the directory at once (each holds a thread); beyond it, sign-ins answer 503 at once.
+    /// </summary>
+    public int MaxConcurrentSignIns { get; set; } = 16;
 
     /// <summary>Shown on the login page: "Use your TellTail or ... account".</summary>
     public string DisplayName { get; set; } = "directory";
@@ -64,8 +72,9 @@ public sealed class LdapOptions
     public bool AutoProvision { get; set; }
 
     /// <summary>
-    /// Link a local user (one without single sign-on or LDAP) whose user name equals the directory user name the first
-    /// time that account signs in; the TellTail password is removed. Off: such a user keeps signing in with their password.
+    /// Link a local user (one without single sign-on or LDAP, and not an Admin) whose user name equals the directory
+    /// account's <see cref="UserNameAttribute"/> as is (ignoring case) the first time that account signs in; the TellTail
+    /// password is removed. Off: such a user keeps signing in with their password.
     /// </summary>
     public bool LinkLocalUsers { get; set; }
 
@@ -76,13 +85,16 @@ public sealed class LdapOptions
     public string? DefaultRole { get; set; } = Role.Viewer;
 
     /// <summary>
-    /// Role → groups granting it (DNs, or group names: the value of a group's first RDN). When set, the directory owns the
-    /// role of users who sign in with it: every sign-in applies the highest matching role, or <see cref="DefaultRole"/>
-    /// (except demoting the last enabled Admin).
+    /// Role → groups granting it (DNs, or group names: the value of a group's first RDN, wherever the group is; startup
+    /// warns about names). When set, the directory owns the role of users who sign in with it: every sign-in applies the
+    /// highest matching role, or <see cref="DefaultRole"/> (except demoting the last enabled Admin).
     /// </summary>
     public Dictionary<string, string[]> Roles { get; set; } = [];
 
     public bool Enabled => !string.IsNullOrWhiteSpace(Url);
+
+    /// <summary>How long a whole directory sign-in may take before it answers 503: three <see cref="Timeout"/>s.</summary>
+    internal TimeSpan SignInTimeout => Timeout * 3;
 
     /// <summary><see cref="Url"/>, parsed and checked at startup.</summary>
     internal Uri Server { get; set; } = null!;
@@ -127,6 +139,38 @@ public static class LdapAuthentication
         ProbeClientLibrary(options);
         builder.Services.TryAddSingleton<ILdapDirectory, LdapDirectory>();
         builder.Services.AddScoped<LdapSignIn>();
+        builder.Services.AddHostedService<SettingsWarnings>();
+    }
+
+    /// <summary>
+    /// The roles mapped from a group name rather than a DN, highest first: a name matches a group of that name anywhere
+    /// the user's groups come from, so anyone able to create a group there (and join it) could claim the role.
+    /// </summary>
+    internal static List<string> RolesMappedByName(LdapOptions options) =>
+        [.. Role.All.Where(role => options.Roles
+            .Where(m => Role.Normalize(m.Key) == role)
+            .Any(m => m.Value.Any(group => !string.IsNullOrWhiteSpace(group) && !LdapFilter.IsDn(group))))];
+
+    /// <summary>Logs, at startup, the settings that work but are risky.</summary>
+    private sealed class SettingsWarnings(IOptions<LdapOptions> options, ILogger<SettingsWarnings> logger) : IHostedService
+    {
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            var byName = RolesMappedByName(options.Value);
+            if (byName.Count > 0)
+            {
+                logger.LogWarning(
+                    "{Section}:Roles maps {Roles} from group names, which match a group of that name in any OU"
+                    + "{Scope}: anyone who can create a group there can claim the role. Use group DNs, at least for Admin",
+                    LdapOptions.SectionName,
+                    string.Join(", ", byName),
+                    string.IsNullOrWhiteSpace(options.Value.GroupSearchBase) ? " the user is a member of" : $" under {options.Value.GroupSearchBase}");
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     /// <summary>Checks the settings, failing startup with what to fix; fills in <see cref="LdapOptions.Server"/> and the bind password path.</summary>
@@ -161,10 +205,22 @@ public static class LdapAuthentication
             throw new InvalidOperationException($"{section}:UserFilter must contain {{0}}, the user name.");
         }
 
-        if (!string.IsNullOrWhiteSpace(options.GroupSearchBase)
-            && !options.GroupFilter.Contains("{0}", StringComparison.Ordinal) && !options.GroupFilter.Contains("{1}", StringComparison.Ordinal))
+        if (LdapFilter.Problem(options.UserFilter) is { } userFilterProblem)
         {
-            throw new InvalidOperationException($"{section}:GroupFilter must contain {{0}} (the user's DN) or {{1}} (the user name).");
+            throw new InvalidOperationException($"{section}:UserFilter '{options.UserFilter}' {userFilterProblem}.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.GroupSearchBase))
+        {
+            if (!options.GroupFilter.Contains("{0}", StringComparison.Ordinal) && !options.GroupFilter.Contains("{1}", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"{section}:GroupFilter must contain {{0}} (the user's DN) or {{1}} (the user name).");
+            }
+
+            if (LdapFilter.Problem(options.GroupFilter) is { } groupFilterProblem)
+            {
+                throw new InvalidOperationException($"{section}:GroupFilter '{options.GroupFilter}' {groupFilterProblem}.");
+            }
         }
 
         if (string.IsNullOrWhiteSpace(options.UserNameAttribute))
@@ -197,6 +253,11 @@ public static class LdapAuthentication
             throw new InvalidOperationException($"{section}:Timeout must be positive.");
         }
 
+        if (options.MaxConcurrentSignIns < 1)
+        {
+            throw new InvalidOperationException($"{section}:MaxConcurrentSignIns must be at least 1.");
+        }
+
         ExternalSignIn.ValidateRoles(section, options.Roles);
         if (string.IsNullOrWhiteSpace(options.DefaultRole) || string.Equals(options.DefaultRole.Trim(), "none", StringComparison.OrdinalIgnoreCase))
         {
@@ -209,7 +270,7 @@ public static class LdapAuthentication
         }
         else
         {
-            options.DefaultRole = Role.Normalize(options.DefaultRole)
+            options.DefaultRole = Role.Normalize(options.DefaultRole.Trim())
                 ?? throw new InvalidOperationException($"{section}:DefaultRole must be one of {string.Join(", ", Role.All)} or none.");
         }
     }
@@ -260,7 +321,7 @@ public static class LdapAuthentication
             var local = await users.FindByNameAsync(userName);
             var logins = local is null ? [] : await users.GetLoginsAsync(local);
             var linked = logins.Any(l => l.LoginProvider == LoginProvider);
-            var linkable = local is not null && logins.Count == 0 && Options.LinkLocalUsers;
+            var linkable = local is not null && await IsLinkableAsync(local, logins);
             if (local is not null ? !linked && !linkable : !await users.Users.AnyAsync(cancellationToken))
             {
                 return null;
@@ -280,7 +341,11 @@ public static class LdapAuthentication
                 }
             }
 
-            var result = await directory.AuthenticateAsync(userName, password, cancellationToken);
+            // The client library ends a password at its first NUL: "\0x" would be an empty password, which a directory
+            // takes as an anonymous bind (a success) under the user's DN. Such a password is simply wrong.
+            var result = password.Contains('\0', StringComparison.Ordinal)
+                ? new LdapResult(LdapOutcome.WrongPassword)
+                : await directory.AuthenticateAsync(userName, password, cancellationToken);
             if (result is { Outcome: LdapOutcome.Success, Entry: { } entry })
             {
                 var (signedIn, refusal) = await CompleteAsync(userName, entry, cancellationToken);
@@ -307,17 +372,23 @@ public static class LdapAuthentication
                 _ => "wrong password",
             };
 
-            // Failed attempts lock a linked user out as they would a local one (before the directory locks its account).
-            if (linked)
+            // Failed attempts lock a linked user out as they would a local one (before the directory locks its account):
+            // the user the entry is linked to, whichever of its names (uid, mail, ...) was typed.
+            var failing = result.Id is { } id ? await users.FindByLoginAsync(LoginProvider, id) ?? (linked ? local : null) : linked ? local : null;
+            if (failing is not null)
             {
-                await users.AccessFailedAsync(local!);
-                if (await users.IsLockedOutAsync(local!))
+                if (!await users.IsLockedOutAsync(failing))
                 {
-                    return await RefuseAsync(new Refusal(local, $"{reason}; locked out after too many failed attempts", LockedOut()), userName, cancellationToken);
+                    await users.AccessFailedAsync(failing);
+                }
+
+                if (await users.IsLockedOutAsync(failing))
+                {
+                    return await RefuseAsync(new Refusal(failing, $"{reason}; locked out after too many failed attempts", LockedOut()), userName, cancellationToken);
                 }
             }
 
-            return await RefuseAsync(new Refusal(local, reason, InvalidCredentials()), userName, cancellationToken);
+            return await RefuseAsync(new Refusal(failing ?? local, reason, InvalidCredentials()), userName, cancellationToken);
         }
 
         /// <summary>
@@ -336,14 +407,22 @@ public static class LdapAuthentication
             var user = await users.FindByLoginAsync(LoginProvider, entry.Id);
             if (user is null)
             {
+                // Sanitized for a new user's name only: linking compares the directory's own user name as is, or ADMIN$
+                // (a computer account) would link to the local admin.
                 var name = ExternalSignIn.UserNameFrom(users, entry.UserName ?? userName);
                 user = await users.FindByNameAsync(name);
                 if (user is not null)
                 {
-                    if (!Options.LinkLocalUsers || (await users.GetLoginsAsync(user)).Count > 0)
+                    if (!string.Equals(entry.UserName, user.UserName, StringComparison.OrdinalIgnoreCase)
+                        || !await IsLinkableAsync(user, await users.GetLoginsAsync(user)))
                     {
                         logger.LogWarning(
-                            "LDAP sign-in refused for {Dn}: TellTail user {UserName} exists and isn't linked to that directory account", entry.DistinguishedName, name);
+                            "LDAP sign-in refused for {Dn} ({DirectoryUserName}): TellTail user {UserName} exists and isn't linked to that directory account"
+                            + " (only a user with the same name, no other sign-in, not an Admin, and with {Setting}=true is linked)",
+                            entry.DistinguishedName,
+                            entry.UserName,
+                            user.UserName,
+                            $"{LdapOptions.SectionName}:LinkLocalUsers");
                         return (null, new Refusal(user, "a user with that name exists and isn't linked to this directory account", NoAccess()));
                     }
 
@@ -408,6 +487,14 @@ public static class LdapAuthentication
             var current = Role.All.FirstOrDefault((await users.GetRolesAsync(user)).Contains);
             return (TypedResults.Ok(new AuthEndpoints.UserDto(user.UserName!, current)), null);
         }
+
+        /// <summary>
+        /// Whether <see cref="LdapOptions.LinkLocalUsers"/> may link this local user (with these external logins) to a
+        /// directory account of the same name: not one with single sign-on or LDAP already, and never an Admin, whom a
+        /// directory account would otherwise take over.
+        /// </summary>
+        private async Task<bool> IsLinkableAsync(TellTailUser user, IList<UserLoginInfo> logins) =>
+            Options.LinkLocalUsers && logins.Count == 0 && !await users.IsInRoleAsync(user, Role.Admin);
 
         /// <summary>Links a local user to the directory account and removes their TellTail password.</summary>
         private async Task<bool> LinkAsync(TellTailUser user, UserLoginInfo login, CancellationToken cancellationToken)

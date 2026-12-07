@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -320,6 +321,165 @@ public sealed class LdapTests : IAsyncDisposable
         Assert.Equal(LdapOutcome.Unavailable, result.Outcome);
     }
 
+    [Fact]
+    public async Task A_directory_that_never_answers_is_a_503_within_the_bound_and_caps_the_sign_ins_waiting_for_it()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        var accepted = new List<TcpClient>();
+        try
+        {
+            var server = Track(TellTailFactory.With(new Dictionary<string, string>
+            {
+                ["Auth:Ldap:Url"] = $"ldap://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}",
+                ["Auth:Ldap:AllowUnencrypted"] = "true",
+                ["Auth:Ldap:SearchBase"] = "dc=example,dc=org",
+                ["Auth:Ldap:AutoProvision"] = "true",
+                ["Auth:Ldap:Timeout"] = "00:00:01",
+                ["Auth:Ldap:MaxConcurrentSignIns"] = "1",
+            }));
+            var admin = server.CreateAuthenticatedClient();
+
+            // The connection is accepted but no answer ever comes: given up after 3 × Timeout.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var first = LoginAsync(server, "dana", Password);
+            accepted.Add(await silent.AcceptTcpClientAsync(Ct));
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await first).Status);
+            Assert.InRange(clock.Elapsed, TimeSpan.FromSeconds(2.5), TimeSpan.FromSeconds(10));
+            Assert.Equal(("auth.login", "anonymous", "dana", "LDAP: the directory is unavailable"), (await Audit(admin, "outcome=failure"))[0]);
+
+            // Its thread still waits for the directory, so the one sign-in allowed to is taken: the next is a 503 at once.
+            clock.Restart();
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await LoginAsync(server, "erin", Password)).Status);
+            Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(2));
+            Assert.False(silent.Pending());
+        }
+        finally
+        {
+            // Closing the connection ends the waiting bind.
+            foreach (var client in accepted)
+            {
+                client.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task The_real_client_refuses_a_password_holding_a_nul_and_an_empty_service_password()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, "\n");
+            var options = Options(
+                ("Url", $"ldap://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}"),
+                ("AllowUnencrypted", "true"),
+                ("BindDn", "cn=reader,dc=example,dc=org"),
+                ("BindPasswordFile", file));
+            var directory = new LdapDirectory(Microsoft.Extensions.Options.Options.Create(options), NullLogger<LdapDirectory>.Instance);
+
+            await Assert.ThrowsAsync<ArgumentException>(() => directory.AuthenticateAsync("dana", "\0x", Ct));
+
+            // An emptied password file would be an anonymous bind: unavailable, without connecting.
+            Assert.Equal(LdapOutcome.Unavailable, (await directory.AuthenticateAsync("dana", Password, Ct)).Outcome);
+            Assert.False(silent.Pending());
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
+    public async Task A_password_holding_a_nul_is_wrong_and_never_reaches_the_directory()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        _directory.Add("pat", Password);
+
+        // The client library would send an empty password: an anonymous bind the directory accepts.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await LoginAsync(server, "pat", "\0x")).Status);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await LoginAsync(server, "pat", "\0")).Status);
+
+        Assert.Equal(0, _directory.Calls);
+        Assert.Single(await Users(admin));
+        Assert.Equal(("auth.login", "anonymous", "pat", "LDAP: wrong password"), (await Audit(admin, "outcome=failure"))[0]);
+    }
+
+    [Fact]
+    public async Task Wrong_passwords_lock_the_user_out_whichever_of_its_names_is_typed()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        _directory.Add("quinn", Password, alias: "quinn@example.org");
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "quinn", Password)).Status);
+
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await LoginAsync(server, attempt % 2 == 0 ? "quinn" : "quinn@example.org", "wrong password")).Status);
+        }
+
+        var calls = _directory.Calls;
+        Assert.Equal(HttpStatusCode.Unauthorized, (await LoginAsync(server, "quinn", Password)).Status);
+        Assert.Equal(calls, _directory.Calls);
+        var failures = await Audit(admin, "outcome=failure");
+        Assert.Equal(("auth.login", "user", "quinn", "LDAP: locked out after too many failed attempts"), failures[0]);
+        Assert.Equal(("auth.login", "user", "quinn", "LDAP: wrong password; locked out after too many failed attempts"), failures[1]);
+        Assert.Equal(("auth.login", "user", "quinn", "LDAP: wrong password"), failures[2]);
+
+        // The other name is refused too, once the directory has said whose it is.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await LoginAsync(server, "quinn@example.org", Password)).Status);
+    }
+
+    [Fact]
+    public async Task Linking_needs_the_directory_user_name_as_is_and_never_takes_an_admin()
+    {
+        var server = Server(("LinkLocalUsers", "true"), ("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        (await admin.PostAsJsonAsync("/api/users", new { userName = "svc", password = TellTailFactory.AdminPassword, role = "Editor" }, Ct))
+            .EnsureSuccessStatusCode();
+
+        // A computer account's name, SVC$, would be svc once cleaned up for a new user name: it doesn't link to svc.
+        _directory.Add("SVC$", Password);
+        Assert.Equal(HttpStatusCode.Forbidden, (await LoginAsync(server, "SVC$", Password)).Status);
+        _directory.Add("ADMIN$", Password);
+        Assert.Equal(HttpStatusCode.Forbidden, (await LoginAsync(server, "ADMIN$", Password)).Status);
+        Assert.Equal(
+            ("auth.login", "user", "admin", "LDAP: a user with that name exists and isn't linked to this directory account"),
+            (await Audit(admin, "outcome=failure"))[0]);
+
+        // A directory account named admin: the local Admin keeps their password, which never goes to the directory.
+        _directory.Add("admin", Password);
+        var calls = _directory.Calls;
+        Assert.Equal(HttpStatusCode.Unauthorized, (await LoginAsync(server, "ADMIN", Password)).Status);
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, TellTailFactory.AdminUserName, TellTailFactory.AdminPassword)).Status);
+        Assert.Equal(calls, _directory.Calls);
+
+        // Reached by another name, that account is still refused rather than linked to the Admin.
+        _directory.Add("admin", Password, alias: "admin@example.org");
+        Assert.Equal(HttpStatusCode.Forbidden, (await LoginAsync(server, "admin@example.org", Password)).Status);
+
+        var users = await Users(admin);
+        Assert.DoesNotContain(users, u => u.Ldap);
+        Assert.Equal(2, users.Count);
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "svc", TellTailFactory.AdminPassword)).Status);
+    }
+
+    [Fact]
+    public void Roles_mapped_by_group_name_are_reported()
+    {
+        var options = Options(
+            ("Url", "ldaps://ldap.example.org"),
+            ("Roles:Admin:0", "TellTail Admins"),
+            ("Roles:Editor:0", "cn=editors,ou=groups,dc=example,dc=org"),
+            ("Roles:Viewer:0", "cn=viewers,ou=groups,dc=example,dc=org"),
+            ("Roles:Viewer:1", "everyone"));
+
+        Assert.Equal(["Admin", "Viewer"], LdapAuthentication.RolesMappedByName(options));
+    }
+
     [Theory]
     [InlineData("Url", "https://ldap.example.org", "must be ldaps://")]
     [InlineData("Url", "ldap://ldap.example.org", "clear text")]
@@ -332,6 +492,10 @@ public sealed class LdapTests : IAsyncDisposable
     [InlineData("DefaultRole", "Owner", "must be one of")]
     [InlineData("Roles:Owner:0", "owners", "is not a role")]
     [InlineData("Timeout", "00:00:00", "must be positive")]
+    [InlineData("MaxConcurrentSignIns", "0", "must be at least 1")]
+    [InlineData("UserFilter", "(&(objectClass=user)(sAMAccountName={0})", "has a '(' without its ')'")]
+    [InlineData("UserFilter", "sAMAccountName={0}", "must be wrapped in parentheses")]
+    [InlineData("UserFilter", "(uid={0}))(cn=*)", "more than one top-level filter")]
     public void Startup_refuses_unsafe_or_incomplete_settings(string key, string value, string message)
     {
         var options = new Dictionary<string, string?> { ["Url"] = "ldaps://ldap.example.org", ["SearchBase"] = "dc=example,dc=org", [key] = value };
@@ -348,7 +512,7 @@ public sealed class LdapTests : IAsyncDisposable
         try
         {
             File.WriteAllText(file, "s3cret\n");
-            var options = Options(("Url", "ldap://[::1]"), ("StartTls", "true"), ("BindDn", "cn=reader"), ("BindPasswordFile", file), ("DefaultRole", "editor"));
+            var options = Options(("Url", "ldap://[::1]"), ("StartTls", "true"), ("BindDn", "cn=reader"), ("BindPasswordFile", file), ("DefaultRole", " editor "));
 
             Assert.Equal("s3cret", options.ReadBindPassword());
             Assert.Equal(389, LdapOptions.PortOf(options.Server));
@@ -385,6 +549,10 @@ public sealed class LdapTests : IAsyncDisposable
     [InlineData("groups", "cn=ops,ou=Groups,dc=example,dc=org", false)]
     [InlineData("cn=ops,dc=example,dc=org", "cn=ops,ou=Groups,dc=example,dc=org", false)]
     [InlineData("Smith, Ops", @"cn=Smith\, Ops,dc=example,dc=org", true)]
+    [InlineData("Smith, Ops", @"cn=Smith\2C Ops,dc=example,dc=org", true)]
+    [InlineData(@"cn=Smith\, Ops,dc=example,dc=org", @"CN=smith\2c ops, DC=example, DC=org", true)]
+    [InlineData(@"cn=J\C3\B6rg,dc=example,dc=org", "cn=jörg,dc=example,dc=org", true)]
+    [InlineData(@"cn=a\,dc=example", "cn=a,dc=example", false)]
     [InlineData("", "cn=ops,dc=example,dc=org", false)]
     public void Groups_match_by_dn_or_name(string configured, string groupDn, bool matches) =>
         Assert.Equal(matches, LdapFilter.GroupMatches(configured, groupDn));

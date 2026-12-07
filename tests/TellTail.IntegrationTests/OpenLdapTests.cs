@@ -1,6 +1,7 @@
 using System.DirectoryServices.Protocols;
 using System.Net;
 using System.Net.Http.Json;
+using Docker.DotNet.Models;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
 using Microsoft.Data.Sqlite;
@@ -42,23 +43,7 @@ public sealed class OpenLdapTests : IAsyncDisposable
     [Fact]
     public async Task Signs_in_with_a_directory_account_and_maps_its_group_to_a_role()
     {
-        try
-        {
-            _openLdap = new ContainerBuilder("osixia/openldap:1.5.0")
-                .WithEnvironment("LDAP_ORGANISATION", "Example")
-                .WithEnvironment("LDAP_DOMAIN", "example.org")
-                .WithEnvironment("LDAP_ADMIN_PASSWORD", AdminPassword)
-                .WithPortBinding(389, assignRandomHostPort: true)
-                .WithWaitStrategy(Wait.ForUnixContainer().UntilInternalTcpPortIsAvailable(389))
-                .Build();
-            await _openLdap.StartAsync(Ct);
-        }
-        catch (DockerUnavailableException)
-        {
-            Assert.Skip("Docker is not available.");
-        }
-
-        var url = $"ldap://{_openLdap.Hostname}:{_openLdap.GetMappedPublicPort(389)}";
+        var url = await StartOpenLdapAsync();
         await SeedAsync(url);
         _server = TellTailFactory.With(new Dictionary<string, string>
         {
@@ -81,6 +66,55 @@ public sealed class OpenLdapTests : IAsyncDisposable
         var signedIn = await LoginAsync("dana", "dana-password-1");
         Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
         Assert.Equal(new UserDto("dana", "Editor"), await signedIn.Content.ReadFromJsonAsync<UserDto>(Ct));
+    }
+
+    [Fact]
+    public async Task StartTls_checks_the_server_certificate()
+    {
+        // The image offers StartTLS with a certificate from its own CA, which this machine doesn't trust.
+        var url = await StartOpenLdapAsync();
+        await SeedAsync(url);
+        _server = TellTailFactory.With(new Dictionary<string, string>
+        {
+            ["Auth:Ldap:Url"] = url,
+            ["Auth:Ldap:StartTls"] = "true",
+            ["Auth:Ldap:BindDn"] = AdminDn,
+            ["Auth:Ldap:BindPassword"] = AdminPassword,
+            ["Auth:Ldap:SearchBase"] = $"ou=people,{BaseDn}",
+            ["Auth:Ldap:AutoProvision"] = "true",
+        });
+        _server.CreateAuthenticatedClient();
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await LoginAsync("dana", "dana-password-1")).StatusCode);
+    }
+
+    /// <summary>
+    /// Starts the OpenLDAP container (skipping the test without Docker) and returns its <c>ldap://</c> URL. The image is
+    /// osixia/openldap: unmaintained, but nothing as simple is; its slapd hangs at startup under a very high open-files
+    /// limit (as some CI runners' Docker sets), so the limit is lowered.
+    /// </summary>
+    private async Task<string> StartOpenLdapAsync()
+    {
+        try
+        {
+            // LDAP_TLS_VERIFY_CLIENT: no client certificate asked for, so a failed StartTLS can only be the server certificate's check.
+            _openLdap = new ContainerBuilder("osixia/openldap:1.5.0")
+                .WithEnvironment("LDAP_ORGANISATION", "Example")
+                .WithEnvironment("LDAP_DOMAIN", "example.org")
+                .WithEnvironment("LDAP_ADMIN_PASSWORD", AdminPassword)
+                .WithEnvironment("LDAP_TLS_VERIFY_CLIENT", "never")
+                .WithCreateParameterModifier(p => (p.HostConfig ??= new HostConfig()).Ulimits = [new Ulimit { Name = "nofile", Soft = 1024, Hard = 1024 }])
+                .WithPortBinding(389, assignRandomHostPort: true)
+                .WithWaitStrategy(Wait.ForUnixContainer().UntilInternalTcpPortIsAvailable(389))
+                .Build();
+            await _openLdap.StartAsync(Ct);
+        }
+        catch (DockerUnavailableException)
+        {
+            Assert.Skip("Docker is not available.");
+        }
+
+        return $"ldap://{_openLdap.Hostname}:{_openLdap.GetMappedPublicPort(389)}";
     }
 
     private async Task<HttpResponseMessage> LoginAsync(string userName, string password)
