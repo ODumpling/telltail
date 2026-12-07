@@ -53,7 +53,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         parameters.AddParameter("limit", query.Limit);
         // Aliases differ from column names: ClickHouse substitutes an alias wherever its name appears in the query.
         var sql =
-            "SELECT service, profile_type, unit, uniqExact(profile_id) AS p_profiles, sum(value) AS p_total, max(timestamp) AS p_last FROM profile_samples"
+            "SELECT service, profile_type, unit, uniqExact(profile_id) AS p_profiles, " + ClampedSum("sum(toInt128(value))") + " AS p_total, max(timestamp) AS p_last FROM profile_samples"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + " GROUP BY service, profile_type, unit ORDER BY service NULLS LAST, profile_type, unit LIMIT {limit:UInt32}";
 
@@ -80,30 +80,37 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         var parameters = new ClickHouseParameterCollection();
         var where = ProfileConditions(filter, overlapping: true, parameters);
 
-        var (total, count) = await ReadAsync(
-            $"SELECT sum(value) AS p_total, uniqExact(stack_id) AS p_stacks FROM profile_samples WHERE {where}", parameters, async reader =>
-            {
-                await reader.ReadAsync(cancellationToken);
-                return (Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture), Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture));
-            }, cancellationToken);
-
         parameters.AddParameter("limit", Math.Max(1, maxStacks));
-        var stacks = await ReadAsync(
-            $"SELECT any(stack) AS p_stack, sum(value) AS p_value FROM profile_samples WHERE {where} "
-            + "GROUP BY stack_id ORDER BY p_value DESC, stack_id LIMIT {limit:UInt32}",
-            parameters,
-            async reader =>
+        // One aggregation of (stack_id, value) gives the top stacks, the total and the stack count; only those stacks'
+        // frames are read (the same top again, light columns only, picks their rows). Ties break on stack_id, as in DuckDB.
+        var top = $"SELECT stack_id FROM profile_samples WHERE {where} GROUP BY stack_id ORDER BY sum(toInt128(value)) DESC, stack_id LIMIT {{limit:UInt32}}";
+        var sql =
+            $$"""
+            SELECT {{ClampedSum("p_sum")}} AS p_value, {{ClampedSum("p_all")}} AS p_total, p_stacks, p_stack
+            FROM (
+                SELECT stack_id AS p_id, sum(toInt128(value)) AS p_sum, sum(p_sum) OVER () AS p_all, count() OVER () AS p_stacks
+                FROM profile_samples WHERE {{where}} GROUP BY stack_id ORDER BY p_sum DESC, stack_id LIMIT {limit:UInt32}
+            ) AS p_top
+            INNER JOIN (
+                SELECT stack_id AS p_frames_id, any(stack) AS p_stack FROM profile_samples
+                WHERE {{where}} AND stack_id IN ({{top}}) GROUP BY stack_id
+            ) AS p_frames ON p_top.p_id = p_frames.p_frames_id
+            ORDER BY p_sum DESC, p_id
+            """;
+        var (stacks, total, count) = await ReadAsync(sql, parameters, async reader =>
+        {
+            var result = new List<StackValue>();
+            long all = 0, distinct = 0;
+            while (await reader.ReadAsync(cancellationToken))
             {
-                var result = new List<StackValue>();
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    var frames = ((System.Collections.IEnumerable)reader.GetValue(0)).Cast<object>().Select(f => f.ToString()!).ToList();
-                    result.Add(new StackValue(frames, Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture)));
-                }
+                var frames = ((System.Collections.IEnumerable)reader.GetValue(3)).Cast<object>().Select(f => f.ToString()!).ToList();
+                result.Add(new StackValue(frames, Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture)));
+                all = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+                distinct = Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture);
+            }
 
-                return result;
-            },
-            cancellationToken);
+            return (result, all, distinct);
+        }, cancellationToken);
 
         return new ProfileStacks(stacks, total, count);
     }
@@ -114,7 +121,7 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
         var where = ProfileConditions(filter, overlapping: false, parameters);
         parameters.AddParameter("step", (long)step.TotalMilliseconds);
         var sql =
-            $"SELECT {ClickHouseDialect.Instance.TimeBucket("timestamp", "{step:Int64}")} AS p_time, sum(value) AS p_value "
+            $"SELECT {ClickHouseDialect.Instance.TimeBucket("timestamp", "{step:Int64}")} AS p_time, " + ClampedSum("sum(toInt128(value))") + " AS p_value "
             + $"FROM profile_samples WHERE {where} GROUP BY p_time ORDER BY p_time";
 
         return await ReadAsync(sql, parameters, async reader =>
@@ -166,18 +173,22 @@ public sealed partial class ClickHouseEventStore : IProfileStore, IProfileQuery
             parameters.AddParameter("service", filter.Service);
         }
 
-        if (filter.TraceId is not null)
-        {
-            conditions.Add("trace_id = {trace_id:String}");
-            parameters.AddParameter("trace_id", filter.TraceId);
-        }
-
+        // A span id alone picks the span: some integrations label samples with span_id only.
         if (filter.SpanId is not null)
         {
             conditions.Add("span_id = {span_id:String}");
             parameters.AddParameter("span_id", filter.SpanId);
         }
+        else if (filter.TraceId is not null)
+        {
+            conditions.Add("trace_id = {trace_id:String}");
+            parameters.AddParameter("trace_id", filter.TraceId);
+        }
 
         return string.Join(" AND ", conditions);
     }
+
+    // An Int128 sum clamped to ±2^53 as Int64, as the embedded store's: totals stay exact in JSON, and never wrap.
+    private static string ClampedSum(string sum) =>
+        $"toInt64(greatest(least({sum}, toInt128({ProfileSample.MaxValue})), toInt128(-{ProfileSample.MaxValue})))";
 }

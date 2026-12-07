@@ -194,6 +194,55 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("total 2/0; -main 2/0; --new 2/2", Render(graph));
     }
 
+    // Some integrations label samples with span_id only: a span link (trace and span id) finds them by the span id.
+    [Fact]
+    public async Task A_span_link_finds_samples_labelled_with_only_the_span_id()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data, new[]
+        {
+            Sample("s", Pr0, 4, "main;spanned", duration: TimeSpan.FromSeconds(10), spanId: P0Span),
+            Sample("s", Pr0, 6, "main;traced", duration: TimeSpan.FromSeconds(10), traceId: P0Trace, spanId: P0Span),
+            Sample("s", Pr0, 9, "main;other", duration: TimeSpan.FromSeconds(10), traceId: P0Trace, spanId: P0OtherSpan),
+        });
+        var range = $"from={Q(Pr0.AddHours(-1))}&to={Q(Pr0.AddHours(1))}";
+
+        var span = await FlameGraphAsync(data, $"type=cpu:nanoseconds&traceId={P0Trace}&spanId={P0Span}&{range}");
+        var trace = await FlameGraphAsync(data, $"type=cpu:nanoseconds&traceId={P0Trace}&{range}");
+
+        Assert.Equal("total 10/0; -main 10/0; --spanned 4/4; --traced 6/6", Render(span));
+        Assert.Equal("total 15/0; -main 15/0; --other 9/9; --traced 6/6", Render(trace));
+        var series = await data.Profiles.ReadSeriesAsync(
+            new ProfileFilter { Type = "cpu", Unit = "nanoseconds", TraceId = P0Trace, SpanId = P0Span, From = Pr0, To = Pr0.AddMinutes(1) }, TimeSpan.FromMinutes(1), Ct);
+        Assert.Equal([(Pr0, 10L)], series.Select(p => (p.Time, p.Value)));
+    }
+
+    // Sums of values (stored before ingest dropped values past 2^53, or many of them) clamp to 2^53 in every read and
+    // both stores, rather than failing (DuckDB's BIGINT cast) or wrapping (ClickHouse's Int64 sum).
+    [Fact]
+    public async Task Sums_past_2_pow_53_are_clamped_the_same_in_every_read()
+    {
+        var data = Backend.New();
+        var max = ProfileSample.MaxValue;
+        await Backend.SeedAsync(
+            data,
+            new[] { Sample("x", Pr0, long.MaxValue, "main;big"), Sample("x", Pr0, long.MaxValue, "main;big") },
+            new[] { Sample("y", Pr0, long.MaxValue, "main;big"), Sample("y", Pr0, max, "main;other"), Sample("z", Pr0, 5, "main;small") });
+        var range = $"from={Q(Pr0.AddHours(-1))}&to={Q(Pr0.AddHours(1))}";
+
+        var types = await data.Client.GetFromJsonAsync<JsonElement>($"/api/profiles/types?{range}", Ct);
+        var graph = await FlameGraphAsync(data, $"type=cpu:nanoseconds&{range}");
+        var series = await data.Client.GetFromJsonAsync<JsonElement>($"/api/profiles/series?type=cpu:nanoseconds&{range}&step=3600", Ct);
+        var stacks = await data.Profiles.ReadStacksAsync(new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) }, 10, Ct);
+
+        Assert.Equal(max, Assert.Single(types.GetProperty("types").EnumerateArray()).GetProperty("total").GetInt64());
+        Assert.Equal($"total {max}/0; -main {max}/0; --big {max}/{max}; --other {max}/{max}; --small 5/5", Render(graph));
+        Assert.Equal([max], series.GetProperty("points").EnumerateArray().Select(p => p.GetProperty("value").GetInt64()));
+        Assert.Equal((max, 3L), (stacks.Total, stacks.StackCount));
+        // Ordered by the unclamped sums, then stack id: big (3 × Int64.MaxValue) before other (2^53).
+        Assert.Equal([$"main;big {max}", $"main;other {max}", "main;small 5"], stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
+    }
+
     private static string Q(DateTimeOffset time) => Uri.EscapeDataString(time.ToString("O", CultureInfo.InvariantCulture));
 
     private static async Task<JsonElement> FlameGraphAsync(Dataset data, string query)

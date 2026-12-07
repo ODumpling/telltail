@@ -33,11 +33,14 @@ public sealed record PprofOptions
 /// <remarks>
 /// A frame is its function's name (else its system name; a location without lines is its address in hex, after its
 /// mapping's file name when known); inlined functions are frames of their own, innermost first, as pprof lists them.
-/// String labels are kept as they are, numeric ones as decimal text. <c>trace_id</c> and <c>span_id</c> labels holding
+/// A stack keeps its outermost <see cref="ProfileSampleBuilder.MaxFrames"/> frames, each cut to
+/// <see cref="ProfileSampleBuilder.MaxFrameLength"/> characters. String labels are kept as they are, numeric ones as
+/// decimal text (bounded as <see cref="ProfileSampleBuilder.Add"/> says). <c>trace_id</c> and <c>span_id</c> labels holding
 /// hex ids link a sample to a trace (see <see cref="ProfileSampleBuilder"/>). <c>drop_frames</c>/<c>keep_frames</c>
 /// are ignored. Rejected (<see cref="InvalidEventException"/>): bytes that aren't a profile, a string table not starting
 /// with "", an index or id that refers to nothing, a sample whose value count differs from the sample types', no sample
-/// types, or a time after 2149-06-06.
+/// types, a time after 2149-06-06, or a stack whose values sum past 2^53; a sample value that is negative or past 2^53
+/// is dropped (<see cref="ProfileBatch.Dropped"/>).
 /// </remarks>
 public static class PprofParser
 {
@@ -75,9 +78,14 @@ public static class PprofParser
         return output.GetBuffer().AsMemory(0, (int)output.Length);
     }
 
-    /// <summary>Parses an uncompressed profile (see <see cref="Decompress"/>).</summary>
+    /// <summary>Parses an uncompressed profile (see <see cref="Decompress"/>) on its own budget (<see cref="ProfileBudget.MaxExpandedChars"/>).</summary>
     /// <exception cref="InvalidEventException">The profile is malformed.</exception>
-    public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt)
+    /// <exception cref="ProfileTooLargeException">Its stacks and labels expand past <see cref="ProfileBudget.MaxExpandedChars"/>.</exception>
+    public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt) =>
+        Parse(profileBytes, options, ingestedAt, new ProfileBudget(0));
+
+    /// <summary>Parses an uncompressed profile, charging what it stores to <paramref name="budget"/> (shared with the rest of its request).</summary>
+    public static ProfileBatch Parse(ReadOnlyMemory<byte> profileBytes, PprofOptions options, DateTimeOffset ingestedAt, ProfileBudget budget)
     {
         Profile profile;
         try
@@ -89,10 +97,11 @@ public static class PprofParser
             throw new InvalidEventException($"The body is not a pprof profile: {ex.Message}");
         }
 
-        return new ProfileBatch([.. Read(profile, options, ingestedAt)], 1);
+        var builder = Read(profile, options, ingestedAt, budget);
+        return new ProfileBatch([.. builder.Samples], 1, Dropped: builder.Dropped);
     }
 
-    private static IEnumerable<ProfileSample> Read(Profile profile, PprofOptions options, DateTimeOffset ingestedAt)
+    private static ProfileSampleBuilder Read(Profile profile, PprofOptions options, DateTimeOffset ingestedAt, ProfileBudget budget)
     {
         var strings = profile.StringTable;
         if (strings.Count == 0 || strings[0] != "")
@@ -101,7 +110,7 @@ public static class PprofParser
         }
 
         string Str(long index, string field) => index >= 0 && index < strings.Count
-            ? OtlpNoNul(strings[(int)index], field)
+            ? Otlp.OtlpValues.NoNul(strings[(int)index], field)
             : throw new InvalidEventException($"'{field}' refers to string {index}, past the string table.");
 
         if (profile.SampleType.Count == 0)
@@ -121,12 +130,35 @@ public static class PprofParser
             functions[function.Id] = function;
         }
 
+        // Each function's frame name, cut once: lines refer to them many times.
+        var names = new Dictionary<ulong, string>();
+        string FunctionName(ulong id)
+        {
+            if (names.TryGetValue(id, out var frame))
+            {
+                return frame;
+            }
+
+            if (!functions.TryGetValue(id, out var function))
+            {
+                throw new InvalidEventException($"A line refers to function {id}, which the profile doesn't have.");
+            }
+
+            var name = Str(function.Name, "function.name");
+            frame = budget.Truncate(
+                name.Length > 0 ? name : Str(function.SystemName, "function.system_name") is { Length: > 0 } system ? system : "(unknown)",
+                ProfileSampleBuilder.MaxFrameLength);
+            names[id] = frame;
+            return frame;
+        }
+
         var mappings = new Dictionary<ulong, Mapping>();
         foreach (var mapping in profile.Mapping)
         {
             mappings[mapping.Id] = mapping;
         }
 
+        // Each location's frames, leaf first (inlined functions innermost first): every line is resolved once here.
         var locations = new Dictionary<ulong, string[]>();
         foreach (var location in profile.Location)
         {
@@ -139,19 +171,10 @@ public static class PprofParser
             {
                 var file = location.MappingId != 0 && mappings.TryGetValue(location.MappingId, out var mapping) ? Str(mapping.Filename, "mapping.filename") : "";
                 var address = "0x" + location.Address.ToString("x", CultureInfo.InvariantCulture);
-                return [file.Length > 0 ? $"{Path.GetFileName(file)} {address}" : address];
+                return [budget.Truncate(file.Length > 0 ? $"{ProfileSampleBuilder.FileName(file)} {address}" : address, ProfileSampleBuilder.MaxFrameLength)];
             }
 
-            return [.. location.Line.Select(line =>
-            {
-                if (!functions.TryGetValue(line.FunctionId, out var function))
-                {
-                    throw new InvalidEventException($"A line refers to function {line.FunctionId}, which the profile doesn't have.");
-                }
-
-                var name = Str(function.Name, "function.name");
-                return name.Length > 0 ? name : Str(function.SystemName, "function.system_name") is { Length: > 0 } system ? system : "(unknown)";
-            })];
+            return [.. location.Line.Select(line => FunctionName(line.FunctionId))];
         }
 
         var duration = options.Duration ?? TimeSpan.FromTicks(Math.Max(0, profile.DurationNanos) / 100);
@@ -162,8 +185,9 @@ public static class PprofParser
             throw new InvalidEventException("The profile's time must be between 1970 and 2149-06-06.");
         }
 
-        var builder = new ProfileSampleBuilder(new ProfileSampleBuilder.Profile(
-            start, start + duration, options.Service, options.Environment, options.Resource, ProfileSampleBuilder.NewProfileId(), ingestedAt));
+        var builder = new ProfileSampleBuilder(
+            new ProfileSampleBuilder.Profile(start, start + duration, options.Service, options.Environment, options.Resource, ProfileSampleBuilder.NewProfileId(), ingestedAt),
+            budget);
         foreach (var sample in profile.Sample)
         {
             if (sample.Value.Count != types.Count)
@@ -171,14 +195,15 @@ public static class PprofParser
                 throw new InvalidEventException($"A sample has {sample.Value.Count} values for {types.Count} sample types.");
             }
 
-            var stack = new List<string>(sample.LocationId.Count);
             foreach (var id in sample.LocationId)
             {
-                stack.AddRange(locations.TryGetValue(id, out var frames)
-                    ? frames
-                    : throw new InvalidEventException($"A sample refers to location {id}, which the profile doesn't have."));
+                if (!locations.ContainsKey(id))
+                {
+                    throw new InvalidEventException($"A sample refers to location {id}, which the profile doesn't have.");
+                }
             }
 
+            var stack = ProfileStack.FromLeafFirst(sample.LocationId, id => locations[id], budget);
             var labels = new Dictionary<string, string>(options.Labels, StringComparer.Ordinal);
             foreach (var label in sample.Label)
             {
@@ -193,8 +218,6 @@ public static class PprofParser
             }
         }
 
-        return builder.Samples;
+        return builder;
     }
-
-    private static string OtlpNoNul(string value, string field) => Otlp.OtlpValues.NoNul(value, field);
 }

@@ -21,7 +21,7 @@ Both use an [API key](/ingest/#api-keys) with ingest permission, like every inge
 | `duration` | How long it ran, in seconds. Default: the profile's own `duration_nanos` |
 | `label.<name>` | A label added to every sample, e.g. `label.host=web-1` (a sample's own label of that name wins) |
 
-The response is `200 { "ingested": n }` (rows stored; see [How samples are stored](#how-samples-are-stored)), `400` when the body isn't a valid profile, `413` when it is larger than the request body limit (30 MB by default; also once unzipped) and `415` for another `Content-Encoding`.
+The response is `200 { "ingested": n, "dropped": d }` (rows stored, and samples dropped for a value that is negative or past 2^53; see [How samples are stored](#how-samples-are-stored)), `400` when the body isn't a valid profile (or a parameter holds a NUL character, or a stack's values add up past 2^53), `413` when it is larger than the request body limit (30 MB by default; also once unzipped) or [expands past what a request may store](#limits), and `415` for another `Content-Encoding`.
 
 ### Go, with curl
 
@@ -33,7 +33,7 @@ curl -X POST "http://localhost:5341/ingest/pprof?service=checkout&environment=pr
   -H "Authorization: Bearer $TELLTAIL_KEY" --data-binary @cpu.pb.gz
 ```
 
-For continuous profiling, loop it (each CPU profile takes its 15 seconds, so they follow each other); the heap profile holds allocations since the process started (`alloc_space`, `alloc_objects`) and what is in use now (`inuse_space`, `inuse_objects`):
+For continuous profiling, loop it (each CPU profile takes its 15 seconds, so they follow each other). For memory, `/debug/pprof/allocs?seconds=15` gives the allocations made in those 15 seconds (`alloc_space`, `alloc_objects`, a delta like a CPU profile) alongside what is in use at the end (`inuse_space`, `inuse_objects`). Don't loop `/debug/pprof/heap` for allocations: its `alloc_*` values count everything since the process started, so each profile repeats all the ones before it and a range adds them up again (see [How samples are stored](#how-samples-are-stored)).
 
 ```sh
 #!/bin/sh
@@ -41,7 +41,7 @@ TELLTAIL=http://localhost:5341/ingest/pprof?service=checkout\&label.host=$(hostn
 while true; do
   curl -s "http://localhost:6060/debug/pprof/profile?seconds=15" |
     curl -s -X POST "$TELLTAIL" -H "Authorization: Bearer $TELLTAIL_KEY" --data-binary @- > /dev/null
-  curl -s "http://localhost:6060/debug/pprof/heap" |
+  curl -s "http://localhost:6060/debug/pprof/allocs?seconds=15" |
     curl -s -X POST "$TELLTAIL" -H "Authorization: Bearer $TELLTAIL_KEY" --data-binary @- > /dev/null
 done
 ```
@@ -125,13 +125,18 @@ For gRPC use the `otlp` exporter with `endpoint: telltail:4317`. TellTail speaks
 
 A profile has one or more sample types, each a type and a unit: `cpu` `nanoseconds`, `samples` `count`, `alloc_space` `bytes` and so on. TellTail stores each sample type apart and adds up the values of a profile's samples with the same stack (and labels, and linked span), so a profile is one row per distinct stack and type.
 
-- **Frames** are function names, root first. A location without a function name is its binary's file name and address (`app.so 0x4f2a10`); inlined functions are frames of their own. Stacks are cut at 1024 frames from the root, and names at 1024 characters.
-- **Labels** (string and numeric, numbers as text) are kept with each sample, and redacted like resource attributes. An API key's applied properties are set as labels too. `trace_id` and `span_id` labels holding hex ids are the sample's link to a span instead.
+- **Frames** are function names, root first. A location without a function name is its binary's file name and address (`app.so 0x4f2a10`, the file name taken after the last `/` or `\`); inlined functions are frames of their own. Stacks keep their 1024 frames nearest the root, and names their first 512 characters.
+- **Labels** (string and numeric, numbers as text) are kept with each sample, and redacted like resource attributes (a service taken from a `service.name` label is redacted with it). An API key's applied properties are set as labels too; samples whose labels then match (or match once redacted) are added up into one row. `trace_id` and `span_id` labels holding hex ids are the sample's link to a span instead. A sample keeps at most 64 labels (the first by name), label names of up to 256 characters (a longer one is dropped) and values of up to 1024 characters.
+- **Values** are whole numbers from 0 to 2^53 (9,007,199,254,740,992, the largest a browser reads exactly). A sample with a negative value or one past 2^53 is dropped and counted (`dropped` for pprof, the OTLP response's `partial_success` message); a stack whose samples add up past 2^53 refuses the profile. Sums that reads add up past 2^53 show as 2^53.
 - **Service and environment**: the `service`/`environment` parameters for pprof, the resource's `service.name` and `deployment.environment.name` for OTLP. A sample with neither is listed with no service.
 - **Time**: when the profile started and how long it ran. A flame graph reads every profile that overlaps its range (that started up to 5 minutes before it); the series counts a profile at its start.
 - Samples with a value of 0 aren't stored.
 
-For in-use memory types (`inuse_space`, `inuse_objects`) each profile is a snapshot, so a range covering several snapshots adds them up: narrow the range to one profile to see what was in use then.
+For in-use memory types (`inuse_space`, `inuse_objects`) each profile is a snapshot, so a range covering several snapshots adds them up: narrow the range to one profile to see what was in use then. The same goes for cumulative allocation types: Go's `/debug/pprof/heap` reports `alloc_space` and `alloc_objects` since the process started, so several of its profiles add up the same allocations again. Send `/debug/pprof/allocs?seconds=N` (a delta over those seconds) for allocations over time.
+
+### Limits
+
+A small request can describe a great deal: a stack can refer to the same locations over and over, and every distinct stack and label set is a row of its own. So that a request can't expand far past what it sent, each one may store at most 64 Mi characters of frames and labels across all its rows (each frame and label counting 16 more for its overhead): a pprof profile past it is refused with `413`, an OTLP profile past it is rejected (`rejected_profiles`) while the request's other profiles are kept. OTLP profiles carrying their original pprof payload share one budget for unzipping those payloads: the request body limit (30 MB by default) for the whole request. A profile with that many distinct stacks is far larger than profilers send; send fewer, shorter profiles if you reach it.
 
 ## Profiles page
 
@@ -141,9 +146,10 @@ For in-use memory types (`inuse_space`, `inuse_objects`) each profile is a snaps
 - The **series** above the graph shows the values over time, by when each profile started. Drag across it to narrow the range to those profiles.
 - The **flame graph** draws the merged call stacks with the root (`total`) at the top and callees below: a frame's width is its total value (itself and what it called), and the gap at a frame's right edge is its self value. Click a frame to zoom into it; **Reset zoom** goes back to the root. Hover over a frame for its total and self values and their share of the whole.
 - **Highlight functions** dims every frame whose name doesn't contain the text, and says how much of the total the highlighted frames hold.
-- **Top functions** lists the functions with the most self value (time spent in the function itself), with their total value (counted once per stack, so recursion isn't counted twice). Click one to highlight it.
+- **Top functions** lists the functions with the most self value (time spent in the function itself), with their total value (counted once per stack, so recursion isn't counted twice). Click one to highlight that function exactly (`main.parse`, not `main.parseX`); typing in **Highlight functions** matches any name containing the text.
+- With the keyboard, Tab reaches the flame graph; the arrow keys move between frames (left and right to the neighbouring frame, up to the caller, down to the first callee) and Enter or Space zooms into the frame.
 
-To keep the page fast, a flame graph has at most 2048 frames: smaller call paths are left out and their value counts in their caller's self, and the page says so. Merging reads at most 50,000 distinct stacks (or `Query:MaxRows` when lower), the largest first; the rest count in the root's self.
+To keep the page fast, a flame graph has at most 2048 frames: smaller call paths are left out, and the page says so. A left-out call still counts in its caller's total but not in its self, so it shows as unlabelled space under its caller, next to the caller's self; hovering the caller shows how much was left out. Merging reads at most 50,000 distinct stacks (or `Query:MaxRows` when lower), the largest first; the rest count in the root's self.
 
 The service, type and range are kept in the page's URL, so a link opens the same view. Anyone who can sign in can see profiles; a [read API key](/ingest/#api-keys) can call the profile API.
 
@@ -151,7 +157,7 @@ The service, type and range are kept in the page's URL, so a link opens the same
 
 In the [trace view](/features/traces), a span of at least 10 ms with a service has a **View profile** link in its details. It opens the Profiles page over the span's time:
 
-- with the samples linked to the span (by an OTLP sample's link, or `trace_id`/`span_id` labels), when there are any;
+- with the samples linked to the span (by an OTLP sample's link, or `trace_id`/`span_id` labels; a sample labelled with the span's `span_id` alone counts too), when there are any. The chart over time is hidden then: it places each profile at its start, usually before the span, so it would mostly be empty;
 - otherwise with the span's service's profiles that overlap the span. A CPU profile usually covers 10 seconds or more, so this shows what the service did around the span, not only for it.
 
 **Clear** drops the span and shows the service's profiles over the same time.
@@ -177,7 +183,7 @@ All profile reads take `from` and `to` (within `Query:MaxRange` when set), stop 
   }
   ```
 
-  `maxNodes` (16 to 20000, default 2048) caps the nodes; `traceId` and `spanId` keep only samples linked to them.
+  `maxNodes` (16 to 20000, default 2048) caps the nodes; `traceId` keeps only samples linked to the trace and `spanId` those linked to the span (by the span id alone when both are given). A node left out of a truncated graph stays in its parent's `total` but not its `self`: what was left out under a node is its `total` less its `self` and its children's totals. Values and totals are at most 2^53.
 - `GET /api/profiles/series` takes the same filter plus `step` (seconds) and returns `{ step, points: [{ time, value }] }`.
 
 See the [HTTP API](/reference/api#events-and-queries) for every parameter.

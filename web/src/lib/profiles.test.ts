@@ -3,8 +3,10 @@ import type { FlameGraph, ProfileTypeInfo, Span } from '@/lib/api'
 import {
   defaultProfileType,
   formatProfileValue,
+  hiddenValues,
   layoutFlameGraph,
   matchedTotal,
+  moveInFlameGraph,
   parseProfileType,
   percentOf,
   profileSearch,
@@ -66,6 +68,34 @@ describe('profiles', () => {
     // "total" contains an a: everything is under it.
     expect(matchedTotal(graph, 'a')).toBe(100)
     expect(matchedTotal(graph, '  ')).toBe(0)
+  })
+
+  it('matches exactly when picked from the table, by substring when typed', () => {
+    const named = { ...graph, names: ['total', 'main.parse', 'main.parseX', 'b', 'x', 'other'] }
+    expect(matchedTotal(named, { text: 'main.parse', exact: false })).toBe(85)
+    expect(matchedTotal(named, { text: 'main.parse', exact: true })).toBe(85)
+    expect(matchedTotal(named, { text: 'main.parseX', exact: true })).toBe(45)
+    expect(matchedTotal(named, { text: 'MAIN.PARSEX', exact: true })).toBe(0)
+  })
+
+  it('counts what was left out of a node as its total less its self and its children', () => {
+    const truncated = { ...graph, nodes: graph.nodes.filter((_, i) => i !== 4), truncated: true }
+    // b (40, 10 self) lost x (30); main lost nothing; the root's self is the stacks past the limit, not left-out calls.
+    expect(Array.from(hiddenValues(truncated))).toEqual([0, 0, 0, 30, 0])
+  })
+
+  it('moves between drawn frames with the arrow keys', () => {
+    const { rects } = layoutFlameGraph(graph)
+    const names = (node: number) => graph.names[graph.nodes[node].name]
+    const walk = (from: number, ...keys: string[]) => names(keys.reduce((at, key) => moveInFlameGraph(graph, rects, at, key), from))
+    expect(walk(0, 'ArrowDown')).toBe('main')
+    expect(walk(0, 'ArrowDown', 'ArrowRight')).toBe('other')
+    expect(walk(0, 'ArrowDown', 'ArrowRight', 'ArrowRight')).toBe('other')
+    expect(walk(0, 'ArrowDown', 'ArrowDown', 'ArrowRight', 'ArrowDown')).toBe('x')
+    expect(walk(4, 'ArrowUp', 'ArrowLeft', 'ArrowUp', 'ArrowUp', 'ArrowUp')).toBe('total')
+    expect(walk(0, 'ArrowLeft')).toBe('total')
+    // A frame not drawn (zoomed away) moves to the first drawn one.
+    expect(names(moveInFlameGraph(graph, layoutFlameGraph(graph, 3).rects, 5, 'ArrowDown'))).toBe('total')
   })
 
   it('opens on a CPU type if one was sent, else the type with the most profiles', () => {

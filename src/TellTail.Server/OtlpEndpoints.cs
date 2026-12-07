@@ -123,11 +123,19 @@ public static class OtlpEndpoints
         return (response, null);
     }
 
-    /// <summary><see cref="ExportLogsAsync"/> for profiles (see <see cref="OtlpProfileNormalizer"/>); <c>rejected_profiles</c> counts whole profiles.</summary>
+    /// <summary>
+    /// <see cref="ExportLogsAsync"/> for profiles (see <see cref="OtlpProfileNormalizer"/>): <c>rejected_profiles</c> counts
+    /// whole profiles; samples dropped for their value are reported in <c>error_message</c>. Original pprof payloads are
+    /// decompressed under one budget, the request body limit, for the whole request.
+    /// </summary>
     internal static async Task<(ExportProfilesServiceResponse? Response, StoreFailure? Failure)> ExportProfilesAsync(
         HttpContext http, ExportProfilesServiceRequest request, CancellationToken cancellationToken)
     {
-        var batch = OtlpProfileNormalizer.Normalize(request, DateTimeOffset.UtcNow);
+        // gRPC lifts the request's own limit (it bounds each message instead): fall back to Kestrel's.
+        var limit = http.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize
+            ?? http.RequestServices.GetRequiredService<Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>>().Value.Limits.MaxRequestBodySize
+            ?? DefaultMaxBodyBytes;
+        var batch = OtlpProfileNormalizer.Normalize(request, DateTimeOffset.UtcNow, limit);
         var key = http.GetApiKey();
         var accepted = key is null ? batch.Samples : ApiKeyIngest.Apply(batch.Samples, key);
         if (await http.TryStoreAsync(accepted, cancellationToken) is { } failure)
@@ -136,9 +144,15 @@ public static class OtlpEndpoints
         }
 
         var response = new ExportProfilesServiceResponse();
-        if (batch.Rejected > 0)
+        if (batch.Rejected > 0 || batch.Dropped > 0)
         {
-            response.PartialSuccess = new ExportProfilesPartialSuccess { RejectedProfiles = batch.Rejected, ErrorMessage = batch.Error ?? "" };
+            // A dropped sample isn't a rejected profile: with none rejected, the message alone is a warning.
+            var dropped = batch.Dropped > 0 ? $"{batch.Dropped} samples with a value that is negative or past 2^53 were dropped." : null;
+            response.PartialSuccess = new ExportProfilesPartialSuccess
+            {
+                RejectedProfiles = batch.Rejected,
+                ErrorMessage = string.Join(" ", new[] { batch.Error, dropped }.Where(m => m is not null)),
+            };
         }
 
         return (response, null);

@@ -14,25 +14,32 @@ namespace TellTail.Ingest.Otlp;
 /// </summary>
 /// <remarks>
 /// Every reference goes through the request's dictionary; an index past its table rejects the profile (counted in
-/// <c>rejected_profiles</c>, the first reason in the message), as does a time after 2149-06-06. A sample's value is the
-/// sum of its <c>values</c>, or the number of its timestamps when it has none. Its stack is its locations' lines, leaf
-/// first, inlined functions innermost first; its labels are the profile's attributes then its own; its link sets the
-/// trace and span ids. Resource attributes → resource, with <c>service.name</c> → service and
+/// <c>rejected_profiles</c>, the first reason in the message), as does a time after 2149-06-06, a stack whose values sum
+/// past 2^53, or a profile past the request's <see cref="ProfileBudget"/>. A sample's value is the sum of its
+/// <c>values</c>, or the number of its timestamps when it has none; one that is negative (or has a negative value) or
+/// past 2^53 is dropped (<see cref="ProfileBatch.Dropped"/>). Its stack is its locations' lines, leaf first, inlined
+/// functions innermost first (each stack built once per request, from the root, keeping
+/// <see cref="ProfileSampleBuilder.MaxFrames"/> frames); its labels are the profile's attributes then its own; its link
+/// sets the trace and span ids. Resource attributes → resource, with <c>service.name</c> → service and
 /// <c>deployment.environment(.name)</c> → environment. A profile without samples that carries its original pprof payload
-/// (<c>original_payload_format</c> <c>pprof</c>) is read from that payload. The signal is still in development: a
-/// request built from another version of the proto may be rejected or misread, so pprof is the stable way in.
+/// (<c>original_payload_format</c> <c>pprof</c>) is read from that payload; the request's payloads are decompressed
+/// under one budget of <c>maxDecompressedBytes</c> in all. The signal is still in development: a request built from
+/// another version of the proto may be rejected or misread, so pprof is the stable way in.
 /// </remarks>
 public static class OtlpProfileNormalizer
 {
-    /// <summary>Most decompressed bytes of an original pprof payload read.</summary>
-    public const long MaxOriginalPayloadBytes = 64 * 1024 * 1024;
+    /// <summary>Kestrel's default request body limit: what <see cref="Normalize"/> decompresses at most when not told.</summary>
+    public const long DefaultMaxDecompressedBytes = 30_000_000;
 
-    public static ProfileBatch Normalize(ExportProfilesServiceRequest request, DateTimeOffset ingestedAt)
+    /// <param name="maxDecompressedBytes">Most bytes of original pprof payloads decompressed for the whole request: the request body limit.</param>
+    public static ProfileBatch Normalize(ExportProfilesServiceRequest request, DateTimeOffset ingestedAt, long maxDecompressedBytes = DefaultMaxDecompressedBytes)
     {
-        var dictionary = request.Dictionary ?? new ProfilesDictionary();
+        var budget = new ProfileBudget(maxDecompressedBytes);
+        var tables = new Tables(request.Dictionary ?? new ProfilesDictionary(), budget);
         var samples = new List<ProfileSample>();
         var profiles = 0;
         var rejected = 0;
+        var dropped = 0;
         string? error = null;
 
         foreach (var resourceProfiles in request.ResourceProfiles)
@@ -53,6 +60,7 @@ public static class OtlpProfileNormalizer
             foreach (var profile in resourceProfiles.ScopeProfiles.SelectMany(s => s.Profiles))
             {
                 profiles++;
+                var charged = budget.ExpandedChars;
                 try
                 {
                     if (resourceError is not null)
@@ -60,33 +68,42 @@ public static class OtlpProfileNormalizer
                         throw new InvalidEventException(resourceError);
                     }
 
-                    samples.AddRange(Read(profile, dictionary, resource, service, environment, ingestedAt));
+                    var batch = Read(profile, tables, resource, service, environment, ingestedAt, budget);
+                    samples.AddRange(batch.Samples);
+                    dropped += batch.Dropped;
                 }
-                catch (Exception ex) when (ex is InvalidEventException or ArgumentException or InvalidDataException or OverflowException)
+                catch (Exception ex) when (ex is InvalidEventException or ArgumentException or InvalidDataException or ProfileTooLargeException)
                 {
+                    budget.RefundTo(charged);
                     rejected++;
                     error ??= ex.Message;
                 }
             }
         }
 
-        return new ProfileBatch(samples, profiles, rejected, error);
+        return new ProfileBatch(samples, profiles, rejected, error, dropped);
     }
 
-    private static IEnumerable<ProfileSample> Read(
-        Profile profile, ProfilesDictionary dictionary, Dictionary<string, string> resource, string? service, string? environment,
-        DateTimeOffset ingestedAt)
+    private static ProfileBatch Read(
+        Profile profile, Tables tables, Dictionary<string, string> resource, string? service, string? environment,
+        DateTimeOffset ingestedAt, ProfileBudget budget)
     {
-        var labels = Attributes(profile.AttributeIndices, dictionary);
+        var labels = tables.Attributes(profile.AttributeIndices);
         if (profile.Samples.Count == 0 && profile.OriginalPayloadFormat == "pprof" && !profile.OriginalPayload.IsEmpty)
         {
-            var body = PprofParser.Decompress(profile.OriginalPayload.Memory, MaxOriginalPayloadBytes)
-                ?? throw new InvalidEventException("The original pprof payload is too large.");
-            return PprofParser.Parse(body, new PprofOptions { Service = service, Environment = environment, Labels = labels, Resource = resource }, ingestedAt).Samples;
+            var payload = profile.OriginalPayload.Memory;
+            var body = PprofParser.Decompress(payload, budget.DecompressedBytesLeft)
+                ?? throw new ProfileTooLargeException("The request's original pprof payloads decompress past the request body limit.");
+            if (PprofParser.IsGzip(payload.Span))
+            {
+                budget.Decompressed(body.Length);
+            }
+
+            return PprofParser.Parse(body, new PprofOptions { Service = service, Environment = environment, Labels = labels, Resource = resource }, ingestedAt, budget);
         }
 
-        var type = Str(dictionary, profile.SampleType?.TypeStrindex ?? 0, "sample_type");
-        var unit = Str(dictionary, profile.SampleType?.UnitStrindex ?? 0, "sample_type");
+        var type = tables.Str(profile.SampleType?.TypeStrindex ?? 0, "sample_type");
+        var unit = tables.Str(profile.SampleType?.UnitStrindex ?? 0, "sample_type");
         if (type.Length == 0)
         {
             throw new InvalidEventException("A profile must have a sample type.");
@@ -97,34 +114,13 @@ public static class OtlpProfileNormalizer
         var id = profile.ProfileId.IsEmpty || profile.ProfileId.Span.IndexOfAnyExcept((byte)0) < 0
             ? ProfileSampleBuilder.NewProfileId()
             : Convert.ToHexStringLower(profile.ProfileId.Span);
-        var builder = new ProfileSampleBuilder(new ProfileSampleBuilder.Profile(start, end, service, environment, resource, id, ingestedAt));
+        var builder = new ProfileSampleBuilder(new ProfileSampleBuilder.Profile(start, end, service, environment, resource, id, ingestedAt), budget);
 
         foreach (var sample in profile.Samples)
         {
-            var stack = new List<string>();
-            foreach (var locationIndex in At(dictionary.StackTable, sample.StackIndex, "stack_index").LocationIndices)
-            {
-                var location = At(dictionary.LocationTable, locationIndex, "location_indices");
-                if (location.Lines.Count == 0)
-                {
-                    var mapping = At(dictionary.MappingTable, location.MappingIndex, "mapping_index");
-                    var file = Str(dictionary, mapping.FilenameStrindex, "filename_strindex");
-                    var address = "0x" + location.Address.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
-                    stack.Add(file.Length > 0 ? $"{Path.GetFileName(file)} {address}" : address);
-                    continue;
-                }
-
-                foreach (var line in location.Lines)
-                {
-                    var function = At(dictionary.FunctionTable, line.FunctionIndex, "function_index");
-                    var name = Str(dictionary, function.NameStrindex, "name_strindex");
-                    stack.Add(name.Length > 0 ? name : Str(dictionary, function.SystemNameStrindex, "system_name_strindex") is { Length: > 0 } system ? system : "(unknown)");
-                }
-            }
-
-            var value = sample.Values.Count > 0 ? sample.Values.Aggregate(0L, (sum, v) => checked(sum + v)) : sample.TimestampsUnixNano.Count;
+            var stack = tables.Stack(sample.StackIndex);
             var sampleLabels = new Dictionary<string, string>(labels, StringComparer.Ordinal);
-            foreach (var (key, text) in Attributes(sample.AttributeIndices, dictionary))
+            foreach (var (key, text) in tables.Attributes(sample.AttributeIndices))
             {
                 sampleLabels[key] = text;
             }
@@ -132,35 +128,41 @@ public static class OtlpProfileNormalizer
             string? traceId = null, spanId = null;
             if (sample.LinkIndex != 0)
             {
-                var link = At(dictionary.LinkTable, sample.LinkIndex, "link_index");
+                var link = At(tables.Dictionary.LinkTable, sample.LinkIndex, "link_index");
                 traceId = OtlpValues.Id(link.TraceId, OtlpValues.TraceIdBytes, "trace_id");
                 spanId = OtlpValues.Id(link.SpanId, OtlpValues.SpanIdBytes, "span_id");
             }
 
-            builder.Add(type, unit, stack, value, sampleLabels, traceId, spanId);
+            builder.Add(type, unit, stack, Value(sample), sampleLabels, traceId, spanId);
         }
 
-        return builder.Samples;
+        return new ProfileBatch([.. builder.Samples], 1, Dropped: builder.Dropped);
     }
 
-    private static Dictionary<string, string> Attributes(RepeatedField<int> indices, ProfilesDictionary dictionary)
+    // The sum of the values (or the number of timestamps): -1 when one is negative, past 2^53 when the sum is (never overflowing).
+    private static long Value(Sample sample)
     {
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var index in indices)
+        if (sample.Values.Count == 0)
         {
-            var attribute = At(dictionary.AttributeTable, index, "attribute_indices");
-            var key = Str(dictionary, attribute.KeyStrindex, "key_strindex");
-            if (key.Length == 0)
-            {
-                continue;
-            }
-
-            result[key] = OtlpValues.NoNul(
-                attribute.Value?.ValueCase == AnyValue.ValueOneofCase.StringValue ? attribute.Value.StringValue : OtlpValues.ToJsonText(attribute.Value),
-                "attribute");
+            return sample.TimestampsUnixNano.Count;
         }
 
-        return result;
+        var sum = 0L;
+        foreach (var value in sample.Values)
+        {
+            if (value < 0)
+            {
+                return -1;
+            }
+
+            sum += Math.Min(value, ProfileSample.MaxValue + 1);
+            if (sum > ProfileSample.MaxValue)
+            {
+                return sum;
+            }
+        }
+
+        return sum;
     }
 
     // Index 0 is the zero value ("not set"); a sender that leaves a table empty gets that too.
@@ -171,8 +173,111 @@ public static class OtlpProfileNormalizer
             ? new T()
             : throw new InvalidEventException($"'{field}' {index} is past its dictionary table.");
 
-    private static string Str(ProfilesDictionary dictionary, int index, string field) =>
-        index == 0 && dictionary.StringTable.Count == 0 ? ""
-        : index >= 0 && index < dictionary.StringTable.Count ? OtlpValues.NoNul(dictionary.StringTable[index], field)
-        : throw new InvalidEventException($"'{field}' {index} is past the string table.");
+    /// <summary>
+    /// The request's dictionary, with what its profiles share resolved once: function names (cut to
+    /// <see cref="ProfileSampleBuilder.MaxFrameLength"/>), each location's frames, each stack and each attribute. A
+    /// reference that fails isn't remembered, so it rejects every profile using it.
+    /// </summary>
+    private sealed class Tables(ProfilesDictionary dictionary, ProfileBudget budget)
+    {
+        private readonly Dictionary<int, string> _functions = [];
+        private readonly Dictionary<int, string[]> _locations = [];
+        private readonly Dictionary<int, ProfileStack> _stacks = [];
+        private readonly Dictionary<int, (string Key, string Value)?> _attributes = [];
+
+        public ProfilesDictionary Dictionary => dictionary;
+
+        public string Str(int index, string field) =>
+            index == 0 && dictionary.StringTable.Count == 0 ? ""
+            : index >= 0 && index < dictionary.StringTable.Count ? OtlpValues.NoNul(dictionary.StringTable[index], field)
+            : throw new InvalidEventException($"'{field}' {index} is past the string table.");
+
+        public ProfileStack Stack(int index)
+        {
+            if (!_stacks.TryGetValue(index, out var stack))
+            {
+                var locations = At(dictionary.StackTable, index, "stack_index").LocationIndices;
+                foreach (var location in locations)
+                {
+                    Location(location);
+                }
+
+                stack = ProfileStack.FromLeafFirst(locations, Location, budget);
+                _stacks[index] = stack;
+            }
+
+            return stack;
+        }
+
+        public Dictionary<string, string> Attributes(RepeatedField<int> indices)
+        {
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var index in indices)
+            {
+                if (Attribute(index) is { } attribute)
+                {
+                    result[attribute.Key] = attribute.Value;
+                }
+            }
+
+            return result;
+        }
+
+        // A location's frames, leaf first.
+        private string[] Location(int index)
+        {
+            if (_locations.TryGetValue(index, out var frames))
+            {
+                return frames;
+            }
+
+            var location = At(dictionary.LocationTable, index, "location_indices");
+            if (location.Lines.Count == 0)
+            {
+                var mapping = At(dictionary.MappingTable, location.MappingIndex, "mapping_index");
+                var file = Str(mapping.FilenameStrindex, "filename_strindex");
+                var address = "0x" + location.Address.ToString("x", System.Globalization.CultureInfo.InvariantCulture);
+                frames = [budget.Truncate(file.Length > 0 ? $"{ProfileSampleBuilder.FileName(file)} {address}" : address, ProfileSampleBuilder.MaxFrameLength)];
+            }
+            else
+            {
+                frames = [.. location.Lines.Select(line => Function(line.FunctionIndex))];
+            }
+
+            _locations[index] = frames;
+            return frames;
+        }
+
+        private string Function(int index)
+        {
+            if (!_functions.TryGetValue(index, out var name))
+            {
+                var function = At(dictionary.FunctionTable, index, "function_index");
+                var text = Str(function.NameStrindex, "name_strindex");
+                name = budget.Truncate(
+                    text.Length > 0 ? text : Str(function.SystemNameStrindex, "system_name_strindex") is { Length: > 0 } system ? system : "(unknown)",
+                    ProfileSampleBuilder.MaxFrameLength);
+                _functions[index] = name;
+            }
+
+            return name;
+        }
+
+        private (string Key, string Value)? Attribute(int index)
+        {
+            if (!_attributes.TryGetValue(index, out var attribute))
+            {
+                var entry = At(dictionary.AttributeTable, index, "attribute_indices");
+                var key = Str(entry.KeyStrindex, "key_strindex");
+                attribute = key.Length == 0
+                    ? null
+                    : (key, OtlpValues.NoNul(
+                        entry.Value?.ValueCase == AnyValue.ValueOneofCase.StringValue ? entry.Value.StringValue : OtlpValues.ToJsonText(entry.Value),
+                        "attribute"));
+                _attributes[index] = attribute;
+            }
+
+            return attribute;
+        }
+    }
 }

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
@@ -68,13 +68,13 @@ const series: ProfileSeries = {
   ],
 }
 
-function stubApi({ list = types, linked = graph }: { list?: ProfileTypeInfo[]; linked?: FlameGraph } = {}) {
+function stubApi({ list = types, linked = graph, flame = graph }: { list?: ProfileTypeInfo[]; linked?: FlameGraph; flame?: FlameGraph } = {}) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
     if (url.startsWith('/api/profiles/types?')) return Response.json({ types: list, truncated: false })
-    if (url.startsWith('/api/profiles/flamegraph?')) return Response.json(new URL(url, 'http://localhost').searchParams.has('spanId') ? linked : graph)
+    if (url.startsWith('/api/profiles/flamegraph?')) return Response.json(new URL(url, 'http://localhost').searchParams.has('spanId') ? linked : flame)
     if (url.startsWith('/api/profiles/series?')) return Response.json(series)
     return new Response(null, { status: 404 })
   })
@@ -156,6 +156,71 @@ describe('Profiles page', () => {
     expect(tooltip).toHaveTextContent('Self 30.0 ms (30.0%)')
   })
 
+  it('moves between frames with the arrow keys and zooms with Enter or Space', async () => {
+    stubApi()
+    const user = userEvent.setup()
+    renderApp('/profiles')
+
+    const tree = await screen.findByRole('group', { name: 'Call tree' })
+    // One frame at a time is in the tab order.
+    expect(within(tree).getAllByRole('button').filter((b) => b.getAttribute('tabindex') === '0')).toEqual([frame('total')])
+    act(() => frame('total').focus())
+
+    await user.keyboard('{ArrowDown}')
+    expect(frame('gc')).toHaveFocus()
+    await user.keyboard('{ArrowRight}{ArrowDown}')
+    expect(frame('parse')).toHaveFocus()
+    await user.keyboard('{ArrowRight}')
+    expect(frame('render')).toHaveFocus()
+    expect(frame('render')).toHaveAttribute('tabindex', '0')
+    expect(frame('parse')).toHaveAttribute('tabindex', '-1')
+    await user.keyboard('{ArrowLeft}{Enter}')
+    expect(frame('parse')).toHaveAttribute('aria-current', 'true')
+    expect(frame('parse')).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'Reset zoom' })).toBeInTheDocument()
+
+    await user.keyboard('{ArrowUp}{ArrowUp}[Space]')
+    expect(frame('total')).toHaveAttribute('aria-current', 'true')
+    expect(screen.queryByRole('button', { name: 'Reset zoom' })).not.toBeInTheDocument()
+  })
+
+  it('highlights exactly the function picked in the table, and names containing what is typed', async () => {
+    // main.parse (60 ms) calls main.parseX (40 ms).
+    const names = ['total', 'main', 'main.parse', 'main.parseX', 'render', 'gc']
+    stubApi({ flame: { ...graph, names, functions: [{ name: 2, self: 20_000_000, total: 60_000_000 }, { name: 3, self: 40_000_000, total: 40_000_000 }] } })
+    const user = userEvent.setup()
+    renderApp('/profiles')
+
+    await screen.findByRole('group', { name: 'Call tree' })
+    await user.click(within(screen.getByRole('table', { name: 'Functions by self value' })).getByRole('button', { name: 'main.parse' }))
+    expect(screen.getByRole('searchbox')).toHaveValue('main.parse')
+    // main.parse (60 ms) alone, not main.parseX inside it twice over.
+    expect(screen.getByText(/Highlighted: 60.0 ms \(60.0%\)/)).toBeInTheDocument()
+    expect(frame('main.parseX').querySelector('rect')).toHaveClass('fill-muted')
+
+    await user.type(screen.getByRole('searchbox'), 'X')
+    expect(screen.getByText(/Highlighted: 40.0 ms \(40.0%\)/)).toBeInTheDocument()
+    await user.clear(screen.getByRole('searchbox'))
+    await user.type(screen.getByRole('searchbox'), 'main.pars')
+    expect(screen.getByText(/Highlighted: 60.0 ms \(60.0%\)/)).toBeInTheDocument()
+    expect(frame('main.parseX').querySelector('rect')).not.toHaveClass('fill-muted')
+  })
+
+  it('says how much of a frame was left out when small calls are', async () => {
+    // json.decode (40 ms under parse) left out.
+    stubApi({ flame: { ...graph, nodes: graph.nodes.filter((_, i) => i !== 4), truncated: true } })
+    const user = userEvent.setup()
+    renderApp('/profiles')
+
+    await screen.findByRole('group', { name: 'Call tree' })
+    expect(screen.getByText(/Small call paths are left out: they show as unlabelled space under their callers/)).toBeInTheDocument()
+    expect(frame('parse')).toHaveAttribute('aria-label', 'parse: 60.0 ms total (60.0%), 20.0 ms self, 40.0 ms in calls left out')
+    await user.hover(frame('parse'))
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Calls left out 40.0 ms (40.0%)')
+    await user.hover(frame('render'))
+    expect(screen.getByRole('tooltip')).not.toHaveTextContent('left out')
+  })
+
   it('reads one service’s profiles, and picking a service resets the type', async () => {
     const fetchMock = stubApi()
     const user = userEvent.setup()
@@ -196,6 +261,11 @@ describe('Profiles page', () => {
     expect(await screen.findByRole('status')).toHaveTextContent('Showing only samples linked to span 00f067aa0ba902b7.')
     const linked = requests(fetchMock, '/api/profiles/flamegraph')
     expect(linked.every((url) => url.searchParams.get('spanId') === '00f067aa0ba902b7')).toBe(true)
+    // Its series would count profiles by their start, before the span: it isn't read or drawn.
+    await screen.findByRole('group', { name: 'Call tree' })
+    expect(screen.getByRole('status')).toHaveTextContent('The chart over time is hidden')
+    expect(requests(fetchMock, '/api/profiles/series')).toEqual([])
+    expect(plots).toHaveLength(0)
     // Types are looked up from a little earlier: a profile started before the span may cover it.
     expect(requests(fetchMock, '/api/profiles/types')[0].searchParams.get('from')).toBe('2026-12-03T11:55:00.000Z')
 

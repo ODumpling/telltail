@@ -71,6 +71,120 @@ public sealed class ProfileIngestTests(TellTailFactory factory) : IClassFixture<
         Assert.Equal(status, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData("service=a%00b", "service")]
+    [InlineData("environment=prod%00", "environment")]
+    [InlineData("label.pod=p%001", "label.pod")]
+    [InlineData("label.p%00d=x", "label.p?d")]
+    public async Task A_nul_in_a_pprof_parameter_is_a_400(string query, string field)
+    {
+        var response = await factory.CreateClient().PostAsync($"/ingest/pprof?{query}", new ByteArrayContent(Fixture), Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty(field, out _));
+    }
+
+    [Fact]
+    public async Task A_pprof_profile_expanding_past_the_budget_is_a_413()
+    {
+        var profile = Pprof(out var s);
+        for (var i = 0; i < 1600; i++)
+        {
+            profile.Function.Add(new Perftools.Profiles.Function { Id = (ulong)i + 1, Name = s(i + new string('x', 600)) });
+            profile.Location.Add(new Perftools.Profiles.Location { Id = (ulong)i + 1, Line = { new Perftools.Profiles.Line { FunctionId = (ulong)i + 1 } } });
+        }
+
+        for (var i = 0; i < 300; i++)
+        {
+            var sample = new Perftools.Profiles.Sample { Value = { 1 }, LocationId = { (ulong)i + 1 } };
+            sample.LocationId.AddRange(Enumerable.Range(501, 1023).Select(id => (ulong)id));
+            profile.Sample.Add(sample);
+        }
+
+        var response = await factory.CreateClient().PostAsync($"/ingest/pprof?service={Service()}", new ByteArrayContent(profile.ToByteArray()), Ct);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Contains("64 Mi characters", await response.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Pprof_values_past_2_pow_53_are_dropped_and_a_sum_past_it_is_a_400()
+    {
+        var service = Service();
+        var profile = Pprof(out var s);
+        profile.Function.Add(new Perftools.Profiles.Function { Id = 1, Name = s("main") });
+        profile.Location.Add(new Perftools.Profiles.Location { Id = 1, Line = { new Perftools.Profiles.Line { FunctionId = 1 } } });
+        foreach (var value in new[] { 40, -1, (1L << 53) + 1 })
+        {
+            profile.Sample.Add(new Perftools.Profiles.Sample { LocationId = { 1 }, Value = { value } });
+        }
+
+        var response = await factory.CreateClient().PostAsync($"/ingest/pprof?service={service}", new ByteArrayContent(profile.ToByteArray()), Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+        Assert.Equal((1, 2), (result.GetProperty("ingested").GetInt32(), result.GetProperty("dropped").GetInt32()));
+        Assert.Equal(40, await TotalAsync(service));
+
+        profile.Sample.Add(new Perftools.Profiles.Sample { LocationId = { 1 }, Value = { 1L << 53 } });
+        var overflow = await factory.CreateClient().PostAsync($"/ingest/pprof?service={service}", new ByteArrayContent(profile.ToByteArray()), Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, overflow.StatusCode);
+        Assert.Contains("sum past 2^53", await overflow.Content.ReadAsStringAsync(Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Otlp_samples_with_values_past_2_pow_53_are_dropped_and_reported()
+    {
+        var service = Service();
+        var request = Request(service);
+        request.ResourceProfiles[0].ScopeProfiles[0].Profiles[0].Samples.Add(new Sample { StackIndex = 1, Values = { -5 } });
+        request.ResourceProfiles[0].ScopeProfiles[0].Profiles[0].Samples.Add(new Sample { StackIndex = 1, Values = { long.MaxValue } });
+
+        var response = await factory.CreateClient().PostAsync("/v1development/profiles", Protobuf(request), Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var export = ExportProfilesServiceResponse.Parser.ParseFrom(await response.Content.ReadAsByteArrayAsync(Ct));
+        Assert.Equal(0, export.PartialSuccess.RejectedProfiles);
+        Assert.Contains("2 samples", export.PartialSuccess.ErrorMessage, StringComparison.Ordinal);
+        Assert.Equal(150, await TotalAsync(service));
+    }
+
+    [Fact]
+    public async Task Otlp_original_payloads_share_the_request_body_limit_when_decompressed()
+    {
+        var service = Service();
+        var padded = Perftools.Profiles.Profile.Parser.ParseFrom(Decompress(Fixture));
+        padded.StringTable.Add(new string('a', 12_000_000));
+        using var gzipped = new MemoryStream();
+        using (var gzip = new GZipStream(gzipped, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            padded.WriteTo(gzip);
+        }
+
+        var payload = ByteString.CopyFrom(gzipped.ToArray());
+        var request = new ExportProfilesServiceRequest
+        {
+            Dictionary = new ProfilesDictionary(),
+            ResourceProfiles =
+            {
+                new ResourceProfiles
+                {
+                    Resource = new Resource { Attributes = { new KeyValue { Key = "service.name", Value = new AnyValue { StringValue = service } } } },
+                    ScopeProfiles = { new ScopeProfiles { Profiles = { Enumerable.Range(0, 3).Select(_ => new Profile { OriginalPayloadFormat = "pprof", OriginalPayload = payload }) } } },
+                },
+            },
+        };
+
+        var response = await factory.CreateClient().PostAsync("/v1development/profiles", Protobuf(request), Ct);
+
+        // 30 MB in all: two 12 MB payloads fit, the third doesn't.
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var export = ExportProfilesServiceResponse.Parser.ParseFrom(await response.Content.ReadAsByteArrayAsync(Ct));
+        Assert.Equal(1, export.PartialSuccess.RejectedProfiles);
+        Assert.Contains("request body limit", export.PartialSuccess.ErrorMessage, StringComparison.Ordinal);
+        Assert.Equal(2 * 130_000_000, await TotalAsync(service));
+    }
+
     [Fact]
     public async Task Otlp_profiles_store_their_samples_and_report_rejected_profiles()
     {
@@ -118,6 +232,21 @@ public sealed class ProfileIngestTests(TellTailFactory factory) : IClassFixture<
         var graph = await _client.GetFromJsonAsync<JsonElement>(
             $"/api/profiles/flamegraph?type=cpu:nanoseconds&service={service}&from={Iso(T0.AddHours(-1))}&to={Iso(T0.AddHours(1))}", Ct);
         return graph.GetProperty("total").GetInt64();
+    }
+
+    // A cpu profile without samples; s adds a string and returns its index.
+    private static Perftools.Profiles.Profile Pprof(out Func<string, long> s)
+    {
+        var profile = new Perftools.Profiles.Profile { TimeNanos = T0.ToUnixTimeMilliseconds() * 1_000_000 };
+        profile.StringTable.Add("");
+        var strings = profile.StringTable;
+        s = text =>
+        {
+            strings.Add(text);
+            return strings.Count - 1;
+        };
+        profile.SampleType.Add(new Perftools.Profiles.ValueType { Type = s("cpu"), Unit = s("nanoseconds") });
+        return profile;
     }
 
     private static string Service() => "s" + Guid.NewGuid().ToString("N")[..12];

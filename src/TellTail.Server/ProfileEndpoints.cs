@@ -6,6 +6,7 @@ using TellTail.Core.Events;
 using TellTail.Core.Profiles;
 using TellTail.Ingest;
 using TellTail.Ingest.Pprof;
+using TellTail.Ingest.Profiles;
 
 namespace TellTail.Server;
 
@@ -184,20 +185,32 @@ public static class ProfileEndpoints
     /// Stores one pprof profile: the body (or a <c>multipart/form-data</c> body's first file) is a <c>profile.proto</c>,
     /// gzip-compressed or not (also <c>Content-Encoding: gzip</c>). Query parameters say what the profile can't:
     /// <c>service</c>, <c>environment</c>, <c>time</c> (RFC 3339 or Unix seconds) and <c>duration</c> (seconds) override
-    /// its own; each <c>label.&lt;key&gt;</c> is added to every sample. 200 with the samples stored; 400 malformed,
-    /// 413 too large, 415 another Content-Encoding; 429 and 503 as for all ingest.
+    /// its own; each <c>label.&lt;key&gt;</c> is added to every sample. 200 with the rows stored and the samples dropped
+    /// (a value negative or past 2^53); 400 malformed (a NUL in a parameter too), 413 too large (also once its stacks
+    /// and labels are written out: <see cref="ProfileBudget.MaxExpandedChars"/>), 415 another Content-Encoding; 429 and
+    /// 503 as for all ingest.
     /// </summary>
     private static async Task<IResult> IngestPprof(HttpContext http, CancellationToken cancellationToken)
     {
         var query = http.Request.Query;
         var errors = new Dictionary<string, string[]>();
+        var labels = query.Where(q => q.Key.StartsWith("label.", StringComparison.Ordinal) && q.Key.Length > "label.".Length)
+            .ToDictionary(q => q.Key["label.".Length..], q => q.Value.ToString(), StringComparer.Ordinal);
         var options = new PprofOptions
         {
             Service = NonEmpty(query["service"]),
             Environment = NonEmpty(query["environment"]),
-            Labels = query.Where(q => q.Key.StartsWith("label.", StringComparison.Ordinal) && q.Key.Length > "label.".Length)
-                .ToDictionary(q => q.Key["label.".Length..], q => q.Value.ToString(), StringComparer.Ordinal),
+            Labels = labels,
         };
+        foreach (var (name, value) in new[] { ("service", options.Service), ("environment", options.Environment) }
+            .Concat(labels.Select(l => ((string)$"label.{l.Key}", (string?)l.Value))))
+        {
+            if (name.Contains('\0') || value?.Contains('\0') == true)
+            {
+                errors[name.Replace('\0', '?')] = ["Parameters must not contain NUL characters."];
+            }
+        }
+
         if (NonEmpty(query["time"]) is { } timeText)
         {
             if (ParseTime(timeText) is { } parsed)
@@ -238,6 +251,10 @@ public static class ProfileEndpoints
 
             batch = PprofParser.Parse(body, options, DateTimeOffset.UtcNow);
         }
+        catch (ProfileTooLargeException ex)
+        {
+            return TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: ex.Message);
+        }
         catch (UnsupportedEncodingException ex)
         {
             return TypedResults.Problem(statusCode: StatusCodes.Status415UnsupportedMediaType, title: ex.Message);
@@ -259,8 +276,12 @@ public static class ProfileEndpoints
         var accepted = key is null ? batch.Samples : ApiKeyIngest.Apply(batch.Samples, key);
         return await http.TryStoreAsync(accepted, cancellationToken) is { } failure
             ? TypedResults.Problem(statusCode: failure.StatusCode, title: failure.Title)
-            : TypedResults.Ok(new EventEndpoints.IngestResult(accepted.Count));
+            : TypedResults.Ok(new PprofIngestResult(accepted.Count, batch.Dropped));
     }
+
+    /// <param name="Ingested">Rows stored: distinct stacks, labels and links per sample type.</param>
+    /// <param name="Dropped">Samples dropped for a value that is negative or past 2^53.</param>
+    public sealed record PprofIngestResult(int Ingested, int Dropped);
 
     /// <summary>The uncompressed profile bytes, or null when they exceed <paramref name="limit"/>.</summary>
     private static async Task<ReadOnlyMemory<byte>?> ReadProfileAsync(HttpContext http, long limit, CancellationToken cancellationToken)

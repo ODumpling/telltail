@@ -47,11 +47,14 @@ public static class ApiKeyIngest
         return [.. points.Select(p => p with { Attributes = Merge(p.Attributes, applied), ApiKeyId = (uint)key.Id })];
     }
 
-    /// <summary>Adds the key's applied properties to each profile sample's labels (as text, overriding labels of the same name) and stamps the key id.</summary>
+    /// <summary>
+    /// Adds the key's applied properties to each profile sample's labels (as text, overriding labels of the same name) and
+    /// stamps the key id; rows whose labels then match are merged (<see cref="ProfileSample.Merge"/>).
+    /// </summary>
     public static IReadOnlyList<ProfileSample> Apply(IReadOnlyList<ProfileSample> samples, ApiKey key)
     {
         var applied = key.AppliedProperties;
-        return [.. samples.Select(s => s with
+        IReadOnlyList<ProfileSample> stamped = [.. samples.Select(s => s with
         {
             Labels = applied.Count == 0 ? s.Labels : applied.Aggregate(new Dictionary<string, string>(s.Labels, StringComparer.Ordinal), (labels, p) =>
             {
@@ -60,6 +63,7 @@ public static class ApiKeyIngest
             }),
             ApiKeyId = (uint)key.Id,
         })];
+        return applied.Count == 0 ? stamped : ProfileSample.Merge(stamped);
     }
 
     private static List<(string Key, JsonElement Value)> AppliedProperties(ApiKey key) =>

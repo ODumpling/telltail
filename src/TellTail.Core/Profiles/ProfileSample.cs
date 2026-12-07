@@ -57,18 +57,96 @@ public sealed record ProfileSample
     /// <summary>A 64-bit hash of <see cref="Stack"/>: what a flame graph groups samples by.</summary>
     public ulong StackId => HashStack(Stack);
 
+    /// <summary>
+    /// The largest value a sample, a stack's sum or a total may have: 2^53, the largest integer a JSON reader (a browser)
+    /// holds exactly. Ingest drops samples past it; reads clamp sums to it.
+    /// </summary>
+    public const long MaxValue = 1L << 53;
+
     /// <summary>The <see cref="StackId"/> of <paramref name="stack"/> (frames root first).</summary>
     public static ulong HashStack(IReadOnlyList<string> stack)
     {
-        var text = new StringBuilder();
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        HashStack(stack, hash, HashText);
+        return BinaryPrimitives.ReadUInt64LittleEndian(hash);
+    }
+
+    /// <summary>
+    /// SHA-256 over each frame's <see cref="HashText"/> in turn, into <paramref name="hash"/>: its first 8 bytes are the
+    /// <see cref="StackId"/>. Frames are hashed one by one, so <paramref name="hashText"/> may remember a frame shared
+    /// by many stacks and a deep stack is never copied into one string.
+    /// </summary>
+    public static void HashStack(IReadOnlyList<string> stack, Span<byte> hash, Func<string, UInt128> hashText)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> item = stackalloc byte[16];
         foreach (var frame in stack)
         {
-            text.Append(frame).Append('\0');
+            BinaryPrimitives.WriteUInt128LittleEndian(item, hashText(frame));
+            sha.AppendData(item);
+        }
+
+        sha.GetHashAndReset(hash);
+    }
+
+    /// <summary>A 128-bit hash of a label set (each key and value by <paramref name="hashText"/>), the same in any order.</summary>
+    public static UInt128 HashLabels(IEnumerable<KeyValuePair<string, string>> labels, Func<string, UInt128> hashText)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> item = stackalloc byte[32];
+        foreach (var (key, value) in labels.OrderBy(l => l.Key, StringComparer.Ordinal))
+        {
+            BinaryPrimitives.WriteUInt128LittleEndian(item, hashText(key));
+            BinaryPrimitives.WriteUInt128LittleEndian(item[16..], hashText(value));
+            sha.AppendData(item);
         }
 
         Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
-        SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()), hash);
-        return BinaryPrimitives.ReadUInt64LittleEndian(hash);
+        sha.GetHashAndReset(hash);
+        return BinaryPrimitives.ReadUInt128LittleEndian(hash);
+    }
+
+    /// <summary>The first 128 bits of the SHA-256 of <paramref name="text"/>'s UTF-8.</summary>
+    public static UInt128 HashText(string text)
+    {
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        var size = Encoding.UTF8.GetMaxByteCount(text.Length);
+        if (size <= 1024)
+        {
+            Span<byte> bytes = stackalloc byte[size];
+            SHA256.HashData(bytes[..Encoding.UTF8.GetBytes(text, bytes)], hash);
+        }
+        else
+        {
+            SHA256.HashData(Encoding.UTF8.GetBytes(text), hash);
+        }
+
+        return BinaryPrimitives.ReadUInt128LittleEndian(hash);
+    }
+
+    /// <summary>
+    /// Sums the samples that are the same row (profile, type, unit, service, environment, trace link, stack and labels),
+    /// keeping the first's order: what a profile's rows become when applied properties or redaction make two label sets
+    /// equal, so no two stored rows of a profile differ only in their value. Sums clamp at <see cref="MaxValue"/>.
+    /// </summary>
+    public static IReadOnlyList<ProfileSample> Merge(IReadOnlyList<ProfileSample> samples)
+    {
+        var rows = new Dictionary<(string, string, string, string?, string?, string?, string?, ulong, UInt128), int>();
+        var merged = new List<ProfileSample>(samples.Count);
+        foreach (var sample in samples)
+        {
+            var key = (sample.ProfileId, sample.Type, sample.Unit, sample.Service, sample.Environment, sample.TraceId, sample.SpanId, sample.StackId, HashLabels(sample.Labels, HashText));
+            if (rows.TryGetValue(key, out var at))
+            {
+                merged[at] = merged[at] with { Value = Math.Min(MaxValue, merged[at].Value + Math.Min(sample.Value, MaxValue)) };
+                continue;
+            }
+
+            rows[key] = merged.Count;
+            merged.Add(sample);
+        }
+
+        return merged.Count == samples.Count ? samples : merged;
     }
 
     /// <summary><paramref name="text"/> as a lower-case hex id of <paramref name="digits"/> digits (32: a trace, 16: a span), or null if it isn't one (or is all zero).</summary>
@@ -78,5 +156,6 @@ public sealed record ProfileSample
     private static readonly IReadOnlyDictionary<string, string> Empty = new Dictionary<string, string>();
 }
 
-/// <summary>Samples from one ingest request, and how many profiles in it were refused (with the first reason).</summary>
-public sealed record ProfileBatch(IReadOnlyList<ProfileSample> Samples, int Profiles, int Rejected = 0, string? Error = null);
+/// <summary>Samples from one ingest request, how many profiles in it were refused (with the first reason) and how many samples were dropped.</summary>
+/// <param name="Dropped">Samples dropped for a value that is negative or past <see cref="ProfileSample.MaxValue"/>.</param>
+public sealed record ProfileBatch(IReadOnlyList<ProfileSample> Samples, int Profiles, int Rejected = 0, string? Error = null, int Dropped = 0);

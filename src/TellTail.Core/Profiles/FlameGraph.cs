@@ -3,10 +3,15 @@ namespace TellTail.Core.Profiles;
 /// <summary>
 /// Stacks merged into a call tree, flattened in pre-order (children by name) so any depth serializes: node 0 is the
 /// root (named <c>total</c>, every sample), and each other node names its parent. A node's <see cref="FlameNode.Total"/>
-/// counts its whole subtree, kept or not; <see cref="FlameNode.Self"/> only the samples whose leaf it is.
+/// counts its whole subtree, kept or not; <see cref="FlameNode.Self"/> only the samples whose leaf it is. Sums are
+/// clamped to ±<see cref="ProfileSample.MaxValue"/>, as the stores clamp theirs.
 /// </summary>
 /// <param name="Names">Function names the nodes and functions index into.</param>
-/// <param name="Truncated">Nodes or stacks were left out: the smallest subtrees past the node limit, or stacks past the stack limit (their samples count in the root).</param>
+/// <param name="Truncated">
+/// Nodes or stacks were left out: the smallest subtrees past the node limit (their value stays in their parent's total,
+/// not its self: the total less the self and the kept children's totals), or stacks past the stack limit (their samples
+/// count in the root's self).
+/// </param>
 /// <param name="Functions">The functions with the most self value (then total), each counted once per stack it is in.</param>
 public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<FlameNode> Nodes, long Total, bool Truncated, IReadOnlyList<FunctionValue> Functions)
 {
@@ -38,24 +43,24 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
             foreach (var frame in stack)
             {
                 node = node.Child(frame);
-                node.Total += value;
+                node.Total = Add(node.Total, value);
                 if (seen.Add(frame))
                 {
                     var f = functions.GetValueOrDefault(frame);
-                    functions[frame] = (f.Self, f.Total + value);
+                    functions[frame] = (f.Self, Add(f.Total, value));
                 }
             }
 
-            node.Self += value;
+            node.Self = Add(node.Self, value);
             if (stack.Count > 0)
             {
                 var leaf = functions[stack[^1]];
-                functions[stack[^1]] = (leaf.Self + value, leaf.Total);
+                functions[stack[^1]] = (Add(leaf.Self, value), leaf.Total);
             }
         }
 
         root.Total = stacks.Total;
-        root.Self = Math.Max(0, stacks.Total - root.Children.Values.Sum(c => c.Total));
+        root.Self = Math.Max(0, stacks.Total - root.Children.Values.Aggregate(0L, (sum, c) => Add(sum, c.Total)));
 
         // Keep the largest nodes whose parent is kept: a max-heap over the kept nodes' children.
         var kept = new HashSet<Node> { root };
@@ -111,6 +116,9 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
         var truncated = frontier.Count > 0 || stacks.StackCount > stacks.Stacks.Count;
         return new FlameGraph(names, nodes, stacks.Total, truncated, top);
     }
+
+    // Both within ±2^53 (the stores clamp every sum): no overflow before the clamp.
+    private static long Add(long a, long b) => Math.Clamp(Math.Clamp(a, -ProfileSample.MaxValue, ProfileSample.MaxValue) + Math.Clamp(b, -ProfileSample.MaxValue, ProfileSample.MaxValue), -ProfileSample.MaxValue, ProfileSample.MaxValue);
 
     private sealed class Node(string name)
     {

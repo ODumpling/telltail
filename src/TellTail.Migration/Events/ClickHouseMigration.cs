@@ -126,7 +126,9 @@ public sealed class ClickHouseMigration : IDisposable
             "profile_samples",
             DuckDbEventStore.ProfileSegmentsFolder,
             "timestamp",
-            // One distinct stack, label set and trace link of one profile per row; a profile sent twice is stored twice, ingested at different times.
+            // One distinct stack, label set and trace link of one profile per row; a profile sent twice is stored twice, ingested at
+            // different times. Labels are as stored: ingest merges rows that applied properties or redaction make the same
+            // (ProfileSample.Merge), so no two rows of a profile share this key.
             "(profile_id, profile_type, unit, stack_id, coalesce(trace_id, ''), coalesce(span_id, ''), labels, ingested_at)",
             "concat(profile_id, '/', profile_type, '/', unit, '/', toString(stack_id), '/', toString(ingested_at))",
             "timestamp, end_time, service, environment, profile_type, unit, stack_id, stack, value, trace_id, span_id, labels, resource, profile_id, ingested_at, api_key_id",

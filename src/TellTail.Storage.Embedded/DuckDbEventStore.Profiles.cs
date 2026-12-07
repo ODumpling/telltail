@@ -132,7 +132,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 
         await using var command = connection.CreateCommand();
         command.CommandText =
-            "SELECT service, profile_type, unit, count(DISTINCT profile_id), CAST(sum(value) AS BIGINT), max(timestamp) "
+            $"SELECT service, profile_type, unit, count(DISTINCT profile_id), {ClampedSum("sum(value)")}, max(timestamp) "
             + $"FROM ({source})"
             + (conditions.Count == 0 ? "" : " WHERE " + string.Join(" AND ", conditions))
             + " GROUP BY service, profile_type, unit ORDER BY service NULLS LAST, profile_type, unit LIMIT $limit";
@@ -168,30 +168,34 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         var source = await ProfileSourceAsync(connection, ProfileColumns, filter.ReadFrom, filter.To, cancellationToken);
         var where = ProfileConditions(filter, overlapping: true);
 
-        long total, count;
-        await using (var totals = connection.CreateCommand())
-        {
-            totals.CommandText = $"SELECT CAST(coalesce(sum(value), 0) AS BIGINT), count(DISTINCT stack_id) FROM ({source}) WHERE {where}";
-            AddProfileParameters(totals, filter, overlapping: true);
-            await using var reader = await totals.ExecuteReaderAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            total = reader.GetInt64(0);
-            count = reader.GetInt64(1);
-        }
+        // One pass sums (stack_id, value) by stack, with the total and the stack count over every group; only the top
+        // stacks' frames are read, by a second scan limited to their ids. Ties break on stack_id, as in ClickHouse.
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            $"""
+            WITH top AS MATERIALIZED (
+                SELECT stack_id, p_sum, sum(p_sum) OVER () AS p_all, count(*) OVER () AS p_stacks
+                FROM (SELECT stack_id, sum(value) AS p_sum FROM ({source}) WHERE {where} GROUP BY stack_id)
+                ORDER BY p_sum DESC, stack_id LIMIT $limit
+            )
+            SELECT {ClampedSum("top.p_sum")}, {ClampedSum("top.p_all")}, top.p_stacks, frames.p_stack
+            FROM top JOIN (
+                SELECT stack_id, any_value(stack) AS p_stack FROM ({source})
+                WHERE {where} AND stack_id IN (SELECT stack_id FROM top) GROUP BY stack_id
+            ) AS frames ON frames.stack_id = top.stack_id
+            ORDER BY top.p_sum DESC, top.stack_id
+            """;
+        AddProfileParameters(command, filter, overlapping: true);
+        command.Parameters.Add(new DuckDBParameter("limit", Math.Max(1, maxStacks)));
 
+        long total = 0, count = 0;
         var stacks = new List<StackValue>();
-        await using (var command = connection.CreateCommand())
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
         {
-            command.CommandText =
-                $"SELECT any_value(stack), CAST(sum(value) AS BIGINT) AS p_value FROM ({source}) WHERE {where} "
-                + "GROUP BY stack_id ORDER BY p_value DESC, stack_id LIMIT $limit";
-            AddProfileParameters(command, filter, overlapping: true);
-            command.Parameters.Add(new DuckDBParameter("limit", Math.Max(1, maxStacks)));
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                stacks.Add(new StackValue(reader.GetFieldValue<List<string>>(0), reader.GetInt64(1)));
-            }
+            total = reader.GetInt64(1);
+            count = reader.GetInt64(2);
+            stacks.Add(new StackValue(reader.GetFieldValue<List<string>>(3), reader.GetInt64(0)));
         }
 
         return new ProfileStacks(stacks, total, count);
@@ -206,7 +210,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 
         await using var command = connection.CreateCommand();
         command.CommandText =
-            $"SELECT {DuckDbDialect.Instance.TimeBucket("timestamp", "$step")} AS p_time, CAST(sum(value) AS BIGINT) "
+            $"SELECT {DuckDbDialect.Instance.TimeBucket("timestamp", "$step")} AS p_time, {ClampedSum("sum(value)")} "
             + $"FROM ({source}) WHERE {ProfileConditions(filter, overlapping: false)} GROUP BY p_time ORDER BY p_time";
         AddProfileParameters(command, filter, overlapping: false);
         command.Parameters.Add(new DuckDBParameter("step", (long)step.TotalMilliseconds));
@@ -270,18 +274,22 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
             conditions.Add("service = $service");
         }
 
-        if (filter.TraceId is not null)
-        {
-            conditions.Add("trace_id = $trace_id");
-        }
-
+        // A span id alone picks the span: some integrations label samples with span_id only.
         if (filter.SpanId is not null)
         {
             conditions.Add("span_id = $span_id");
         }
+        else if (filter.TraceId is not null)
+        {
+            conditions.Add("trace_id = $trace_id");
+        }
 
         return string.Join(" AND ", conditions);
     }
+
+    // A sum (HUGEINT for BIGINT values: it can't overflow) clamped to ±2^53, as ClickHouse's: totals stay exact in JSON.
+    private static string ClampedSum(string sum) =>
+        $"CAST(greatest(least(coalesce({sum}, 0), {ProfileSample.MaxValue}), -{ProfileSample.MaxValue}) AS BIGINT)";
 
     private static void AddProfileParameters(DuckDBCommand command, ProfileFilter filter, bool overlapping)
     {
@@ -298,14 +306,13 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
             command.Parameters.Add(new DuckDBParameter("service", filter.Service));
         }
 
-        if (filter.TraceId is not null)
-        {
-            command.Parameters.Add(new DuckDBParameter("trace_id", filter.TraceId));
-        }
-
         if (filter.SpanId is not null)
         {
             command.Parameters.Add(new DuckDBParameter("span_id", filter.SpanId));
+        }
+        else if (filter.TraceId is not null)
+        {
+            command.Parameters.Add(new DuckDBParameter("trace_id", filter.TraceId));
         }
     }
 }

@@ -166,7 +166,10 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
     public IReadOnlyList<TellTail.Core.Profiles.ProfileSample> Apply(IReadOnlyList<TellTail.Core.Profiles.ProfileSample> samples) =>
         IsEmpty ? samples : [.. samples.Select(Redact)];
 
-    /// <summary>A profile sample's labels and resource attributes, both matched like resource attributes (frames are code, never redacted).</summary>
+    /// <summary>
+    /// A profile sample's labels and resource attributes, both matched like resource attributes (frames are code, never
+    /// redacted). The service follows the key it was taken from: the resource's <c>service.name</c>, else the label's.
+    /// </summary>
     public TellTail.Core.Profiles.ProfileSample Redact(TellTail.Core.Profiles.ProfileSample sample)
     {
         List<string>? secrets = null;
@@ -187,7 +190,9 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         {
             Labels = labels ?? sample.Labels,
             Resource = resource ?? sample.Resource,
-            Service = Scrub(Derived(sample.Service, sample.Resource, ServiceKeys), secrets),
+            Service = Scrub(
+                sample.Resource.ContainsKey("service.name") ? Derived(sample.Service, sample.Resource, ServiceKeys) : Derived(sample.Service, sample.Labels, ServiceKeys),
+                secrets),
             Environment = Scrub(Derived(sample.Environment, sample.Resource, EnvironmentKeys), secrets),
         };
     }

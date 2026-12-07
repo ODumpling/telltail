@@ -2446,8 +2446,9 @@ export type FunctionValue = { name: number; self: number; total: number }
 
 /**
  * `GET /api/profiles/flamegraph`: the merged call tree, its nodes in pre-order (children by name) from the root
- * (`total`), and the functions with the most self value. `truncated`: small subtrees or stacks were left out (their
- * value still counts in their parent's self).
+ * (`total`), and the functions with the most self value. `truncated`: small subtrees or stacks were left out. A
+ * left-out subtree's value stays in its parent's `total` but not its `self` (it is the total less the self and the
+ * kept children's totals); stacks past the stack limit count in the root's `self`.
  */
 export type FlameGraph = { names: string[]; nodes: FlameNode[]; total: number; truncated: boolean; functions: FunctionValue[] }
 

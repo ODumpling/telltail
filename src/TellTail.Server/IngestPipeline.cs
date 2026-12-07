@@ -141,7 +141,10 @@ public static class IngestPipeline
         return await http.TryStoreAsync(queue => (queue.TryEnqueue(redacted, out var committed), committed), "data points", cancellationToken);
     }
 
-    /// <summary><see cref="TryStoreAsync(HttpContext, IReadOnlyList{LogEvent}, CancellationToken)"/> for profile samples (redaction applies to their labels and resource).</summary>
+    /// <summary>
+    /// <see cref="TryStoreAsync(HttpContext, IReadOnlyList{LogEvent}, CancellationToken)"/> for profile samples (redaction
+    /// applies to their labels and resource); rows that redaction makes the same are merged (<see cref="ProfileSample.Merge"/>).
+    /// </summary>
     public static async Task<StoreFailure?> TryStoreAsync(
         this HttpContext http, IReadOnlyList<ProfileSample> samples, CancellationToken cancellationToken)
     {
@@ -151,7 +154,8 @@ public static class IngestPipeline
         }
 
         var redacted = (await http.RedactorAsync(cancellationToken)).Apply(samples);
-        return await http.TryStoreAsync(queue => (queue.TryEnqueue(redacted, out var committed), committed), "profile samples", cancellationToken);
+        var rows = ReferenceEquals(redacted, samples) ? samples : ProfileSample.Merge(redacted);
+        return await http.TryStoreAsync(queue => (queue.TryEnqueue(rows, out var committed), committed), "profile samples", cancellationToken);
     }
 
     private static ValueTask<Ingest.Redaction.Redactor> RedactorAsync(this HttpContext http, CancellationToken cancellationToken) =>

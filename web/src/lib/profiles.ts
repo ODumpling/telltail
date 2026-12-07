@@ -71,21 +71,68 @@ export function layoutFlameGraph(graph: FlameGraph, focus = 0): { rects: FlameRe
 }
 
 /**
- * The value of the nodes whose function name contains `search` (case-insensitive), counting a match inside another
- * match once.
+ * What the flame graph highlights: function names containing `text` (case-insensitive) as typed, or exactly `text`
+ * when picked from the functions table (so `main.parse` doesn't also light up `main.parseX`).
  */
-export function matchedTotal(graph: FlameGraph, search: string): number {
-  const needle = search.trim().toLowerCase()
-  if (!needle) return 0
+export type FlameSearch = { text: string; exact: boolean }
+
+/** Whether `name` is highlighted by `search`; nothing is when its text is blank. */
+export function matchesSearch(name: string, search: FlameSearch): boolean {
+  const needle = search.text.trim()
+  if (!needle) return false
+  return search.exact ? name === needle : name.toLowerCase().includes(needle.toLowerCase())
+}
+
+/** The value of the nodes `search` highlights, counting a match inside another match once. */
+export function matchedTotal(graph: FlameGraph, search: FlameSearch | string): number {
+  const query = typeof search === 'string' ? { text: search, exact: false } : search
+  if (!query.text.trim()) return 0
   const matched = new Uint8Array(graph.nodes.length)
   let total = 0
   graph.nodes.forEach((node, i) => {
     const inMatch = node.parent >= 0 && matched[node.parent] === 1
-    const hit = graph.names[node.name].toLowerCase().includes(needle)
+    const hit = matchesSearch(graph.names[node.name], query)
     matched[i] = inMatch || hit ? 1 : 0
     if (hit && !inMatch) total += node.total
   })
   return total
+}
+
+/**
+ * Per node, the value of the calls left out of the graph (past its node limit): its total less its self and its kept
+ * children's totals. It is drawn as the unlabelled space at the right of the node's children.
+ */
+export function hiddenValues(graph: FlameGraph): Float64Array {
+  const children = new Float64Array(graph.nodes.length)
+  graph.nodes.forEach((node) => {
+    if (node.parent >= 0) children[node.parent] += node.total
+  })
+  return Float64Array.from(graph.nodes, (node, i) => Math.max(0, node.total - node.self - children[i]))
+}
+
+/**
+ * Where an arrow key moves from node `from` among the drawn `rects` (in layout order): left and right to the drawn
+ * sibling before or after it, up to its parent, down to its first drawn child. Stays put when there is none; a node
+ * not drawn moves to the first drawn one.
+ */
+export function moveInFlameGraph(graph: FlameGraph, rects: FlameRect[], from: number, key: string): number {
+  const at = rects.findIndex((r) => r.node === from)
+  if (at < 0) return rects[0]?.node ?? from
+  const parent = graph.nodes[from].parent
+  switch (key) {
+    case 'ArrowUp':
+      return parent >= 0 && rects.some((r) => r.node === parent) ? parent : from
+    case 'ArrowDown':
+      return rects.find((r) => graph.nodes[r.node].parent === from)?.node ?? from
+    case 'ArrowLeft':
+    case 'ArrowRight': {
+      const siblings = rects.filter((r) => graph.nodes[r.node].parent === parent && r.depth === rects[at].depth)
+      const i = siblings.findIndex((r) => r.node === from) + (key === 'ArrowLeft' ? -1 : 1)
+      return siblings[i]?.node ?? from
+    }
+    default:
+      return from
+  }
 }
 
 /** A warm colour per function name, the same on every render. */
