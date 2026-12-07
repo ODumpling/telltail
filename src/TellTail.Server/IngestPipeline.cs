@@ -26,6 +26,10 @@ public static class IngestPipeline
         builder.Services.AddSingleton<IngestRedaction>();
         builder.Services.AddSingleton<IngestFilters>();
         builder.Services.AddSingleton<ParsingPipelines>();
+        // The pull inputs (Kafka, object storage): where they store, and how they are doing.
+        builder.Services.AddSingleton<IInputSink, InputSink>();
+        builder.Services.AddSingleton<InputStatuses>();
+        builder.Services.AddHealthChecks().AddCheck<InputHealthCheck>("inputs");
         builder.AddEventForwarding();
         builder.Services.AddHostedService<BatchWriter>();
         builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
