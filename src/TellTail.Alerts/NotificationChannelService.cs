@@ -68,12 +68,32 @@ public sealed partial class NotificationChannelService(
     public Task<NotificationChannel?> GetAsync(int id, CancellationToken cancellationToken = default) =>
         db.NotificationChannels.AsNoTracking().Include(c => c.Rules).SingleOrDefaultAsync(c => c.Id == id, cancellationToken);
 
+    /// <summary>
+    /// The secret a channel still needs before it can deliver (<c>url</c>: webhook, Slack, Teams, and Jira, whose site
+    /// address can hold a key; <c>token</c>: the paging and issue kinds), or null. Only a template import saves a
+    /// channel without it (see <see cref="CreateAsync(NotificationChannelInput, bool, CancellationToken)"/>); deliveries
+    /// to it fail until an Editor enters it.
+    /// </summary>
+    public static string? MissingSecret(NotificationChannel channel) => channel.Kind switch
+    {
+        ChannelKind.Webhook or ChannelKind.Slack or ChannelKind.Teams or ChannelKind.Jira when string.IsNullOrEmpty(channel.Url) => "url",
+        var kind when UsesToken(kind) && string.IsNullOrEmpty(channel.Token) => "token",
+        _ => null,
+    };
+
+    public Task<(NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> CreateAsync(
+        NotificationChannelInput input, CancellationToken cancellationToken = default) => CreateAsync(input, secretsOptional: false, cancellationToken);
+
+    /// <summary>
+    /// <paramref name="secretsOptional"/> (template imports, which never carry secrets): a missing URL (webhook, Slack,
+    /// Teams, Jira) or token (paging and issue kinds) is saved as missing instead of refused (<see cref="MissingSecret"/>).
+    /// </summary>
     public async Task<(NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> CreateAsync(
-        NotificationChannelInput input, CancellationToken cancellationToken = default)
+        NotificationChannelInput input, bool secretsOptional, CancellationToken cancellationToken = default)
     {
         var now = time.GetUtcNow();
         var channel = new NotificationChannel { Name = "", CreatedAt = now, UpdatedAt = now };
-        if (await ApplyAsync(input, channel, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, channel, secretsOptional, cancellationToken) is { } errors)
         {
             return (null, errors);
         }
@@ -87,8 +107,12 @@ public sealed partial class NotificationChannelService(
     /// The channel as read for this update (for the audit entry) and as saved, or the field errors; all null if it
     /// doesn't exist. Runs in the caller's transaction if one is open.
     /// </summary>
+    public Task<(NotificationChannel? Before, NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> UpdateAsync(
+        int id, NotificationChannelInput input, CancellationToken cancellationToken = default) => UpdateAsync(id, input, secretsOptional: false, cancellationToken);
+
+    /// <summary>As <see cref="UpdateAsync(int, NotificationChannelInput, CancellationToken)"/>; <paramref name="secretsOptional"/> as for create.</summary>
     public async Task<(NotificationChannel? Before, NotificationChannel? Channel, IReadOnlyDictionary<string, string[]>? Errors)> UpdateAsync(
-        int id, NotificationChannelInput input, CancellationToken cancellationToken = default)
+        int id, NotificationChannelInput input, bool secretsOptional, CancellationToken cancellationToken = default)
     {
         var channel = await db.NotificationChannels.Include(c => c.Rules).SingleOrDefaultAsync(c => c.Id == id, cancellationToken);
         if (channel is null)
@@ -116,7 +140,7 @@ public sealed partial class NotificationChannelService(
             CreatedAt = channel.CreatedAt,
             UpdatedAt = channel.UpdatedAt,
         };
-        if (await ApplyAsync(input, channel, cancellationToken) is { } errors)
+        if (await ApplyAsync(input, channel, secretsOptional, cancellationToken) is { } errors)
         {
             return (null, null, errors);
         }
@@ -217,7 +241,8 @@ public sealed partial class NotificationChannelService(
         return await notifications.SendAsync(new AlertNotification(AlertNotificationKind.Test, rule, null, now, null), cancellationToken);
     }
 
-    private async Task<Dictionary<string, string[]>?> ApplyAsync(NotificationChannelInput input, NotificationChannel channel, CancellationToken cancellationToken)
+    private async Task<Dictionary<string, string[]>?> ApplyAsync(
+        NotificationChannelInput input, NotificationChannel channel, bool secretsOptional, CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
         var name = input.Name?.Trim() ?? "";
@@ -237,7 +262,11 @@ public sealed partial class NotificationChannelService(
         if (kind is ChannelKind.Webhook or ChannelKind.Slack or ChannelKind.Teams)
         {
             url = input.Url?.Trim() ?? "";
-            if (http.Validate(url, NotificationChannel.MaxUrlLength) is { } urlError)
+            if (url.Length == 0 && secretsOptional)
+            {
+                url = null;
+            }
+            else if (http.Validate(url, NotificationChannel.MaxUrlLength) is { } urlError)
             {
                 errors["url"] = [urlError];
             }
@@ -281,19 +310,20 @@ public sealed partial class NotificationChannelService(
 
         if (kind is { } api && UsesToken(api))
         {
-            // Optional except for Jira (the site): empty means the service's own address.
+            // Optional except for Jira (the site): empty means the service's own address. A template import may leave
+            // Jira's out (its address can hold a key): the channel is saved needing it (MissingSecret).
             url = input.Url?.Trim() is { Length: > 0 } entered ? entered.TrimEnd('/') : null;
-            if (url is null && api == ChannelKind.Jira)
+            if (url is null && api == ChannelKind.Jira && !secretsOptional)
             {
                 errors["url"] = ["Enter your Jira site's address, such as https://example.atlassian.net."];
             }
-            else if (url is not null && (http.Validate(url, NotificationChannel.MaxUrlLength) ?? PlainHttp(url)) is { } urlError)
+            else if (url is not null && (http.Validate(url, NotificationChannel.MaxUrlLength) ?? PlainHttp(url) ?? SignIn(url)) is { } urlError)
             {
                 errors["url"] = [urlError];
             }
         }
 
-        var settings = kind is { } k && UsesToken(k) ? Settings(input, channel, k, url, errors) : new ChannelSettings();
+        var settings = kind is { } k && UsesToken(k) ? Settings(input, channel, k, url, secretsOptional, errors) : new ChannelSettings();
 
         if (errors.Count > 0)
         {
@@ -348,15 +378,26 @@ public sealed partial class NotificationChannelService(
             : "Use an https:// URL (http:// only to localhost or a private IP address): the token is sent with each request.";
     }
 
+    /// <summary>
+    /// Null if a paging or issue channel's own <paramref name="url"/> (valid http(s)) holds no user name or password:
+    /// these channels sign in with their token, and the URL isn't a secret (it is shown to Editors and exported).
+    /// </summary>
+    private static string? SignIn(string url) =>
+        new Uri(url).UserInfo.Length == 0 ? null : "Leave the user name and password out of the URL: the channel signs in with its token.";
+
     /// <summary>The settings of a paging or issue channel, checked; errors go in <paramref name="errors"/>.</summary>
     private static ChannelSettings Settings(
-        NotificationChannelInput input, NotificationChannel channel, ChannelKind kind, string? url, Dictionary<string, string[]> errors)
+        NotificationChannelInput input, NotificationChannel channel, ChannelKind kind, string? url, bool secretsOptional, Dictionary<string, string[]> errors)
     {
         // Write-only: left out (null), the saved token is kept, but only for the same kind sending to the same address:
         // changing where it goes takes the token again, so a channel's token can't be redirected to another server.
         var saved = channel.Id != 0 && channel.Kind == kind && ApiUrl(channel.Kind, channel.Url) == ApiUrl(kind, url);
         var token = input.Token is null && saved ? channel.Token : input.Token?.Trim();
-        if (string.IsNullOrEmpty(token) && input.Token is null && channel.Id != 0 && channel.Kind == kind && !saved)
+        if (string.IsNullOrEmpty(token) && secretsOptional)
+        {
+            token = null;
+        }
+        else if (string.IsNullOrEmpty(token) && input.Token is null && channel.Id != 0 && channel.Kind == kind && !saved)
         {
             errors["token"] = ["Enter the token again: it is sent to the new address."];
         }

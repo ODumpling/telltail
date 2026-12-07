@@ -457,6 +457,21 @@
         }
       }
     },
+    "templates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "configMap": {
+          "type": "string"
+        },
+        "createOnly": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      }
+    },
     "persistence": {
       "type": "object",
       "additionalProperties": false,

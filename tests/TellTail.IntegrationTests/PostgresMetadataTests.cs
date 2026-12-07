@@ -382,7 +382,7 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
         new(new DbContextOptionsBuilder<PostgresMetadataDbContext>().UseNpgsql(connection).Options);
 
     /// <summary>Once armed, commits an action on its own connection just before the next save that touches <c>table</c>.</summary>
-    private sealed class RaceOnSave(string table) : SaveChangesInterceptor
+    internal sealed class RaceOnSave(string table) : SaveChangesInterceptor
     {
         private Func<PostgresMetadataDbContext, Task<int>>? _action;
         private string? _connection;

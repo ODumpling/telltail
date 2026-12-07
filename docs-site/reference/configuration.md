@@ -223,6 +223,17 @@ See [HTTP checks](/features/http-checks).
 | `HttpChecks:AllowedNetworks` | — | List of CIDRs always allowed, even in otherwise blocked ranges (link-local, reserved) |
 | `HttpChecks:DeniedNetworks` | — | List of CIDRs always blocked, unless also allowed |
 
+## Templates
+
+[Config as code](/features/templates#startup-apply): apply a directory of templates when the server starts.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Templates:Directory` | — | The directory of template files (`*.json`, any depth: the layout `telltail templates export --dir` writes, bundles, or both), relative to the content root |
+| `Templates:ApplyOnStartup` | `false` | Import `Templates:Directory` as the server starts, before it takes requests, as the system (audit actor `templates`). Every node does; imports run one at a time and change nothing the second time |
+| `Templates:CreateOnly` | `false` | Only create what is missing: objects that exist (by name) are left as they are, so changes made in the UI stay |
+| `Templates:Strict` | `false` | A startup apply that fails (a file that isn't valid templates, an invalid object) stops the server. Off: it is logged (and audited) and the server starts without it |
+
 ## Backup
 
 Scheduled, encrypted [metadata backups](/operations/backup). Read at startup.

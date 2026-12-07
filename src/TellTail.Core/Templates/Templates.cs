@@ -1,0 +1,96 @@
+using System.Text.Json.Serialization;
+
+namespace TellTail.Core.Templates;
+
+/// <summary>
+/// Config as code: signals, dashboards, notification channels and alert rules as portable, secret-free JSON templates.
+/// Objects are matched by name (title; name for channels, ignoring case) and refer to each other by name, never by id.
+/// A document is a bundle (<see cref="TemplateBundle"/>) or one object (<see cref="TemplateDocuments"/>); both start with
+/// <c>kind</c> and <c>version</c>. The published JSON schema (docs site, <c>schemas/templates-v1.json</c>) describes the
+/// same shapes; property order here is the order files are written in.
+/// </summary>
+public static class TemplateFormat
+{
+    /// <summary>The only template format version this build reads and writes.</summary>
+    public const int Version = 1;
+
+    public const string Bundle = "Bundle";
+    public const string Signal = "Signal";
+    public const string Dashboard = "Dashboard";
+    public const string Channel = "Channel";
+    public const string AlertRule = "AlertRule";
+
+    /// <summary>Settings of a channel that are secrets: never exported, kept on update (<see cref="ChannelTemplate.Secrets"/>).</summary>
+    public const string SecretUrl = "url";
+    public const string SecretSigningSecret = "secret";
+    public const string SecretToken = "token";
+}
+
+/// <summary>Several objects of every kind in one document.</summary>
+public sealed record TemplateBundle(
+    IReadOnlyList<SignalTemplate>? Signals = null,
+    IReadOnlyList<DashboardTemplate>? Dashboards = null,
+    IReadOnlyList<ChannelTemplate>? Channels = null,
+    IReadOnlyList<AlertRuleTemplate>? Alerts = null)
+{
+    public static TemplateBundle Empty { get; } = new([], [], [], []);
+
+    [JsonIgnore]
+    public int Count => (Signals?.Count ?? 0) + (Dashboards?.Count ?? 0) + (Channels?.Count ?? 0) + (Alerts?.Count ?? 0);
+}
+
+/// <summary>A signal: a named, shared TQL filter.</summary>
+/// <param name="Group">Signals in one group are ORed when selected together; null: none.</param>
+public sealed record SignalTemplate(string Title, string Filter, string? Group = null);
+
+/// <summary>A dashboard and its panels, in order.</summary>
+/// <param name="TimeRange"><c>5m</c>, <c>15m</c>, <c>1h</c>, <c>4h</c>, <c>24h</c>, <c>7d</c> or <c>30d</c>; null: all time.</param>
+/// <param name="RefreshInterval"><c>10s</c> … <c>1h</c>; null: only on demand.</param>
+public sealed record DashboardTemplate(string Title, string? TimeRange = null, string? RefreshInterval = null, IReadOnlyList<PanelTemplate>? Panels = null);
+
+/// <param name="Visualization"><c>chart</c>, <c>table</c> or <c>value</c>.</param>
+public sealed record PanelTemplate(string Title, string Query, string Visualization, int Width, int Height);
+
+/// <summary>
+/// A notification channel without its secrets. <see cref="Secrets"/> names the secret settings the channel had where it
+/// was exported (<c>url</c> for webhooks, Slack and Teams, and for a URL that holds a key; <c>secret</c>, a
+/// webhook's signing secret; <c>token</c>, the paging and issue kinds'): an import keeps the existing channel's, and a
+/// channel created without them is reported as needing them.
+/// </summary>
+/// <param name="Kind"><c>webhook</c>, <c>email</c>, <c>slack</c>, <c>teams</c>, <c>plugin</c>, <c>pagerduty</c>, <c>opsgenie</c>, <c>github</c> or <c>jira</c>.</param>
+/// <param name="Plugin">Plugin channels: the plugin instance's name.</param>
+public sealed record ChannelTemplate(
+    string Name,
+    string Kind,
+    string? Url = null,
+    string? Recipients = null,
+    string? Plugin = null,
+    string? Severity = null,
+    string? Project = null,
+    string? IssueType = null,
+    string? Labels = null,
+    string? Username = null,
+    string? TitleTemplate = null,
+    string? BodyTemplate = null,
+    IReadOnlyList<string>? Secrets = null);
+
+/// <summary>An alert rule; its signals and channels by title and name.</summary>
+/// <param name="Operator"><c>&gt;</c>, <c>&gt;=</c>, <c>&lt;</c> or <c>&lt;=</c>.</param>
+/// <param name="SuppressFor">Least time between firing notifications; null: <c>0s</c>.</param>
+public sealed record AlertRuleTemplate(
+    string Title,
+    string Query,
+    string Operator,
+    double Threshold,
+    string Window,
+    string Interval,
+    string? SuppressFor = null,
+    bool Muted = false,
+    IReadOnlyList<string>? Signals = null,
+    IReadOnlyList<string>? Channels = null);
+
+/// <summary>A problem with a template document: where (<c>Source</c>: a file or <c>document 2</c>; <c>Path</c> in it) and what.</summary>
+public sealed record TemplateError(string Source, string? Path, string Message)
+{
+    public override string ToString() => Path is null or "$" ? $"{Source}: {Message}" : $"{Source} ({Path}): {Message}";
+}
