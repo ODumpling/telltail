@@ -48,6 +48,7 @@ See [Sending data](/ingest/).
 | `GET` | `/api/events` | Read | Search: `filter` (TQL), `from`, `to`, `limit` (default 100, max 1000), `after` (cursor), `signals` (`1,4`) → `{ events, next }` |
 | `GET` | `/api/events/export` | Read | Download a search: `format` (`csv`, `json`, `clef`), `filter`, `from`, `to`, `signals`, `limit` (default and max `Query:MaxRows`); streamed newest first ([formats](/query/#export)) |
 | `GET` | `/api/events/{id}` | Read | One event by UUID: the [pinned](/features/pinned-events) copy if pinned, else the stored event (`404` if neither) |
+| `GET` | `/api/events/{id}/computed` | Read | Each [computed field](/features/computed-fields)'s value for one event (found as above), sorted by name → `[{ name, value, error }]`: `value` is the property's JSON value, a number or text, or null when it has none; `error` when the definition no longer parses. `[]` when there are no computed fields |
 | `GET` | `/api/events/{id}/context` | Read | [Surrounding events](/query/#surrounding-events): `limit` per side (default 25, max 1000), `same` (`service`, `resource`, `trace`), `direction` (`both`, `older`, `newer`), `after` (cursor, with `older` or `newer`); each side within a day of the event → `{ event, older, newer, from, to }` (`from`/`to`: that window) |
 | `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default the query's own `limit`, else 1000; max 10000; `signals` narrow the `where` as in [Signals](#signals)) → `{ columns, rows, truncated }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
@@ -169,6 +170,20 @@ See [Migration](/operations/migration#from-the-ui). Only while the server runs o
 | `DELETE` | `/api/signals/{id}` | Editor | Delete (`409` naming the alert rules that use it) |
 
 Signals are returned as `{ id, title, filter, group, createdAt, updatedAt }`. Wherever `signals` ids are taken (events search and export, `/api/query`, live tail, alert rules), selected signals in the same group (compared ignoring case) are ORed, the groups and each ungrouped signal are ANDed, and the request's own filter or `where` is ANDed on the end. At most 50 ids; unknown ids are ignored.
+
+## Computed fields
+
+Named values computed from each event when a query reads them (`$name` in TQL). See [Computed fields](/features/computed-fields).
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/computed-fields` | Viewer | List computed fields, by name |
+| `GET` | `/api/computed-fields/{id}` | Viewer | One computed field |
+| `POST` | `/api/computed-fields` | Editor | `{ name, kind, source?, pattern?, expression?, description? }` → `201`. `kind` is `regex` (`source`: the text property it reads, such as `@Message`; `pattern`: the regular expression) or `expression` (`expression`: TQL). A leading `$` on `name` is dropped. `400` with `errors` per input, and `spans.{input}` (`{ position, length }` in that input) where the parser points; `409` past 100 fields |
+| `PUT` | `/api/computed-fields/{id}` | Editor | Same body. `409` (`title` naming them) when signals, alert rules or dashboard panels use the field and it is renamed (other than its case), or redefined so that one of them no longer parses |
+| `DELETE` | `/api/computed-fields/{id}` | Editor | Delete (`409` naming the signals, alert rules and dashboard panels that use it) |
+
+Computed fields are returned as `{ id, name, kind, source, pattern, expression, description, definition, type, error, createdAt, updatedAt }`: `definition` is the field as TQL (a regex field's is `extract(source, 'pattern')`), `type` is `text`, `number` or `property` (it stands for a property), and `error` says why a stored definition no longer parses (`type` is then null).
 
 ## Workspaces
 

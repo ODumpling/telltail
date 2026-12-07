@@ -145,7 +145,11 @@ public sealed class AggregateClauseTests
         "@Id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'",
         "@Timestamp > '2026-12-03T10:00:00Z'",
         "@Timestamp > now() - 1h",
+        "$c = 1",
     ];
+
+    // The computed field EveryNode names.
+    private static readonly ComputedFields Computed = new([("c", "a + 1")]);
 
     /// <summary>
     /// having and order by look inside every kind of node for properties of events, which would reach SQL outside an
@@ -157,11 +161,11 @@ public sealed class AggregateClauseTests
         var kinds = new HashSet<Type> { typeof(AggregateValue), typeof(DurationLiteral) };
         foreach (var filter in EveryNode)
         {
-            Collect(TqlParser.Parse(filter), kinds);
-            var having = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate($"select count(*) having count(*) > 0 and ({filter})"));
+            Collect(TqlParser.Parse(filter, computed: Computed), kinds);
+            var having = Assert.Throws<TqlException>(() => TqlParser.ParseAggregate($"select count(*) having count(*) > 0 and ({filter})", Computed));
             Assert.Contains("is a property of events", having.Message, StringComparison.Ordinal);
             var order = Assert.Throws<TqlException>(
-                () => TqlParser.ParseAggregate($"select count(*) group by OnlyGrouped order by if {filter} then count(*) else 0"));
+                () => TqlParser.ParseAggregate($"select count(*) group by OnlyGrouped order by if {filter} then count(*) else 0", Computed));
             Assert.Contains("order by takes a group key or aggregates", order.Message, StringComparison.Ordinal);
         }
 

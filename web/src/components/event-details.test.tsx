@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn } from '@/test/render-app'
-import type { LogEvent } from '@/lib/api'
+import type { ComputedValue, LogEvent } from '@/lib/api'
 import { editorText } from '@/test/editor'
 
 const id = '0193a5c2-7d1e-7c3a-8f00-123456789abc'
@@ -33,12 +33,16 @@ const stored: LogEvent = {
   apiKeyId: null,
 }
 
-/** `/api/events/{id}` answers with `detail`; `/api/events` with `stored`. Returns the fetch mock. */
-function stubApi(detail: () => Response = () => Response.json(stored)) {
+/**
+ * `/api/events/{id}` answers with `detail`, its `/computed` with `computed`; `/api/events` with `stored`. Returns the
+ * fetch mock.
+ */
+function stubApi(detail: () => Response = () => Response.json(stored), computed: ComputedValue[] = []) {
   const fetchMock = vi.fn<typeof fetch>(async (input) => {
     const url = String(input)
     if (url === '/api/auth/state') return signedIn()
     if (url === '/api/version') return Response.json({ name: 'TellTail', version: '1', commit: null })
+    if (url.endsWith('/computed')) return Response.json(computed)
     if (url.startsWith('/api/events/')) return detail()
     if (url.startsWith('/api/events')) return Response.json({ events: [stored] })
     return new Response(null, { status: 404 })
@@ -153,6 +157,39 @@ describe('Event details', () => {
     )
     // Only queries run from the query box go into the query history.
     expect(fetchMock).not.toHaveBeenCalledWith('/api/query-history', expect.objectContaining({ method: 'POST' }))
+  })
+
+  it('shows computed field values, and filters on them', async () => {
+    stubApi(undefined, [
+      { name: 'user', value: 'alice', error: null },
+      { name: 'kb', value: null, error: null },
+      { name: 'broken', value: null, error: 'Unknown function nope.' },
+    ])
+    const user = userEvent.setup()
+    renderApp(`/events?event=${id}`)
+    const details = within(await panel())
+
+    const section = within((await details.findByRole('heading', { name: 'Computed' })).parentElement!)
+    const items = section.getAllByRole('listitem')
+    expect(items.map((item) => item.firstChild?.textContent)).toEqual(['$user', '$kb', '$broken'])
+    expect(items[0]).toHaveTextContent('alice')
+    expect(items[1]).toHaveTextContent('no value')
+    expect(items[2]).toHaveTextContent('Unknown function nope.')
+    expect(within(items[2]).queryByRole('button')).not.toBeInTheDocument()
+
+    await user.click(section.getByRole('button', { name: "Include $user = 'alice'" }))
+    await waitFor(() => expect(editorText()).toBe("$user = 'alice'"))
+    await user.click(within(await panel()).getByRole('button', { name: 'Exclude $kb != null' }))
+    await waitFor(() => expect(editorText()).toBe("$user = 'alice' and $kb != null"))
+  })
+
+  it('leaves out the computed section when there are no computed fields', async () => {
+    stubApi()
+    renderApp(`/events?event=${id}`)
+    const details = within(await panel())
+
+    expect(await details.findByRole('heading', { name: 'Properties' })).toBeInTheDocument()
+    expect(details.queryByRole('heading', { name: 'Computed' })).not.toBeInTheDocument()
   })
 
   it('copies the event as JSON', async () => {

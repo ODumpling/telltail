@@ -6,6 +6,8 @@ using TellTail.Alerts;
 using TellTail.Data;
 using TellTail.Data.Alerts;
 using TellTail.Data.Audit;
+using TellTail.Data.Computed;
+using TellTail.Query;
 
 namespace TellTail.Server;
 
@@ -37,17 +39,18 @@ public static class AlertEndpoints
     }
 
     private static async Task<IResult> List(
-        AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken)
+        AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db, CancellationToken cancellationToken)
     {
         var editor = await IsEditor(authorization, user);
         var counts = await rules.GroupCountsAsync(cancellationToken: cancellationToken);
-        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts)));
+        var computed = await db.LoadComputedFieldsAsync(cancellationToken);
+        return TypedResults.Ok((await rules.ListAsync(cancellationToken)).Select(r => ToDto(r, editor, counts, computed)));
     }
 
     private static async Task<IResult> Get(
-        int id, AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, CancellationToken cancellationToken) =>
+        int id, AlertRuleService rules, IAuthorizationService authorization, ClaimsPrincipal user, MetadataDbContext db, CancellationToken cancellationToken) =>
         await rules.GetAsync(id, cancellationToken) is { } rule
-            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken)))
+            ? TypedResults.Ok(ToDto(rule, await IsEditor(authorization, user), await rules.GroupCountsAsync(id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)))
             : TypedResults.NotFound();
 
     /// <summary>Newest first: <c>limit</c> entries (default 50, at most 200); <c>group</c>: only those about that group.</summary>
@@ -125,7 +128,7 @@ public static class AlertEndpoints
         var signals = rule!.Signals.Count > 0 ? $"; signals: {string.Join(", ", rule.Signals.Select(s => s.Title).Order())}" : "";
         await audit.RecordAsync(AuditActions.AlertCreate, Target(rule), $"Query: {rule.Query}{signals}", cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken)));
+        return TypedResults.Created($"/api/alerts/{rule.Id}", ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)));
     }
 
     private static async Task<IResult> Update(
@@ -146,7 +149,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(AuditActions.AlertUpdate, Target(rule), Changes(before, rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken)));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)));
     }
 
     private static async Task<IResult> Mute(
@@ -161,7 +164,7 @@ public static class AlertEndpoints
 
         await audit.RecordAsync(request.Muted ? AuditActions.AlertMute : AuditActions.AlertUnmute, Target(rule), cancellationToken: cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken)));
+        return TypedResults.Ok(ToDto(rule, editor: true, await rules.GroupCountsAsync(rule.Id, cancellationToken), await db.LoadComputedFieldsAsync(cancellationToken)));
     }
 
     private static async Task<IResult> Delete(int id, AlertRuleService rules, IAuditLog audit, MetadataDbContext db, CancellationToken cancellationToken)
@@ -268,9 +271,9 @@ public static class AlertEndpoints
     private static async Task<bool> IsEditor(IAuthorizationService authorization, ClaimsPrincipal user) =>
         (await authorization.AuthorizeAsync(user, UserAuthentication.EditorPolicy)).Succeeded;
 
-    private static AlertRuleDto ToDto(AlertRule rule, bool editor, IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts)
+    private static AlertRuleDto ToDto(AlertRule rule, bool editor, IReadOnlyDictionary<int, (int Count, int Firing)> groupCounts, ComputedFields computed)
     {
-        var groups = AlertQuery.IsGrouped(rule.Query)
+        var groups = AlertQuery.IsGrouped(rule.Query, computed)
             ? new AlertGroupsDto(groupCounts.GetValueOrDefault(rule.Id).Count, groupCounts.GetValueOrDefault(rule.Id).Firing, rule.GroupsCapped)
             : null;
         // From the channels' current errors: a channel's clears when it is pointed somewhere new.

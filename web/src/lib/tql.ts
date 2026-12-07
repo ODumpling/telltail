@@ -13,7 +13,7 @@ export type TokenType =
   | 'string'
   | 'number'
   | 'name' // property path or contextual word (like, select, has, ...)
-  | 'builtin' // @Level, @Resource.key
+  | 'builtin' // @Level, @Resource.key, $computed
   | 'keyword' // and, or, not
   | 'atom' // true, false, null
   | 'operator' // comparisons and + - / % (* is 'star')
@@ -90,6 +90,8 @@ function readToken(text: string, pos: number): { type: TokenType; end: number } 
     return { type: 'string', end: text.length }
   }
   if (c === '@') return { type: 'builtin', end: isSegmentStart(text[pos + 1]) ? pathEnd(text, pos + 1) : pos + 1 }
+  // A computed field: $ and a plain ASCII name, as the server's lexer reads it (no keys or elements).
+  if (c === '$') return { type: 'builtin', end: pos + 1 + (/^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(pos + 1))?.[0].length ?? 0) }
   if (/\d/.test(c) || (c === '.' && /\d/.test(text[pos + 1] ?? ''))) {
     const match = /^(?:\d*\.?\d+|\d+\.)(?:[eE][+-]?\d+)?[\p{L}\p{N}_.]*/u.exec(text.slice(pos))!
     return { type: 'number', end: pos + match[0].length }
@@ -154,6 +156,7 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
   ['length', '(text or array)'],
   ['substring', '(text, start, length)'],
   ['index_of', '(text, search)'],
+  ['extract', "(text, 'regex')"],
   ['hour_of_day', '(@Timestamp)'],
   ['day_of_week', '(@Timestamp)'],
   ['typeof', '(attribute)'],
@@ -162,7 +165,7 @@ const valueFunctions: readonly (readonly [name: string, args: string])[] = [
 /** The functions in valueFunctions that are conditions, not values. */
 const conditionFunctions = new Set(['starts_with', 'ends_with'])
 /** The functions whose arguments are text (or, for typeof, an attribute): never @Timestamp or @Id. */
-const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'typeof'])
+const textFunctions = new Set(['starts_with', 'ends_with', 'lower', 'upper', 'length', 'substring', 'index_of', 'extract', 'typeof'])
 const functions = new Set(['has', 'count', 'sum', 'avg', 'min', 'max', 'percentile', 'first', 'last', 'time', ...valueFunctions.map(([name]) => name)])
 const isOperand = (type: TokenType | null) =>
   type === 'name' || type === 'builtin' || type === 'string' || type === 'number' || type === 'atom' || type === 'close'
@@ -348,12 +351,19 @@ const nextClauses = {
   limit: [],
 } as const
 
+/** A computed field for completion: its name, and whether it stands for an attribute (so `typeof()` takes it). */
+export type ComputedName = { name: string; attribute: boolean }
+
 /**
- * Autocomplete: built-ins, attribute paths and resource keys (quoted where TQL needs it) where a property can go,
- * their common values after a comparison, and keywords/operators after an operand. `catalog` is read on each call,
- * so it can arrive after the editor is created.
+ * Autocomplete: built-ins, computed fields, attribute paths and resource keys (quoted where TQL needs it) where a
+ * property can go, their common values after a comparison, and keywords/operators after an operand. `catalog` and
+ * `computed` (the computed fields) are read on each call, so they can arrive after the editor is created.
  */
-export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names: readonly string[] = builtIns) {
+export function tqlCompletions(
+  catalog: () => PropertyCatalog | undefined,
+  names: readonly string[] = builtIns,
+  computed: () => readonly ComputedName[] | undefined = () => undefined,
+) {
   return (context: CompletionContext): CompletionResult | null => {
     const text = context.state.sliceDoc(0, context.pos)
     const tokens = tokenize(text)
@@ -471,6 +481,9 @@ export function tqlCompletions(catalog: () => PropertyCatalog | undefined, names
       ...(havingOnly ? [] : names)
         .filter((name) => !attributesOnly && (timeOrId || (name !== 'Timestamp' && name !== 'Id')))
         .map((name) => ({ label: `@${name}`, type: 'constant' })),
+      ...(havingOnly ? [] : (computed() ?? []))
+        .filter((field) => !attributesOnly || field.attribute)
+        .map(({ name }) => ({ label: `$${name}`, type: 'variable', detail: 'computed' })),
       ...(havingOnly ? [] : (data?.attributes ?? [])).flatMap(({ path, values }) => {
         const apply = propertyName({ path })
         return apply ? [{ label: quoted ? apply : path.join('.'), apply, type: 'property', detail: sample(values) }] : []
