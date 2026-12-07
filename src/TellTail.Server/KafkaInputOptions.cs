@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
+using Confluent.Kafka;
 using Microsoft.Extensions.Options;
 
 namespace TellTail.Server;
@@ -46,7 +48,9 @@ public sealed class KafkaConsumerOptions
 {
     public const int DefaultMaxBatchMessages = 1000;
     public const int DefaultMaxMessageBytes = 4 * 1024 * 1024;
-    public const string DefaultGroupId = "telltail";
+
+    /// <summary>Without a <see cref="GroupId"/>, the group is this followed by the consumer's <see cref="Name"/>.</summary>
+    public const string DefaultGroupIdPrefix = "telltail-";
 
     /// <summary>Required: names the consumer in logs, metrics (the <c>input</c> tag) and health. Unique among the consumers.</summary>
     public string? Name { get; set; }
@@ -57,8 +61,11 @@ public sealed class KafkaConsumerOptions
     /// <summary>Required: the topics, comma-separated; one starting with <c>^</c> is a regular expression of topic names.</summary>
     public string? Topics { get; set; }
 
-    /// <summary>The consumer group, whose committed offsets say where reading resumes. Every node joins it.</summary>
-    public string GroupId { get; set; } = DefaultGroupId;
+    /// <summary>
+    /// The consumer group, whose committed offsets say where reading resumes. Every node joins it. Unset:
+    /// <c>telltail-&lt;Name&gt;</c>, a group of its own. Two consumers can share one only when their topics can't overlap.
+    /// </summary>
+    public string? GroupId { get; set; }
 
     public InputFormat Format { get; set; } = InputFormat.Json;
 
@@ -76,7 +83,10 @@ public sealed class KafkaConsumerOptions
     /// <summary>...or this long after its first message.</summary>
     public TimeSpan MaxBatchDelay { get; set; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Larger messages are skipped (counted as malformed).</summary>
+    /// <summary>
+    /// Larger messages are skipped (counted as malformed). The client's <c>receive.message.max.bytes</c> is raised to at
+    /// least this plus <see cref="KafkaInputOptionsValidator.ReceiveOverheadBytes"/>, so it can still fetch them to skip them.
+    /// </summary>
     public int MaxMessageBytes { get; set; } = DefaultMaxMessageBytes;
 
     public KafkaSecurityProtocol SecurityProtocol { get; set; } = KafkaSecurityProtocol.Plaintext;
@@ -105,6 +115,9 @@ public sealed class KafkaConsumerOptions
 
     internal string Setting(int index) => $"{KafkaInputOptions.SectionName}:Consumers:{Key ?? index.ToString(CultureInfo.InvariantCulture)}";
 
+    /// <summary>The group the consumer joins: <see cref="GroupId"/>, or <c>telltail-&lt;Name&gt;</c>.</summary>
+    internal string EffectiveGroupId => string.IsNullOrWhiteSpace(GroupId) ? DefaultGroupIdPrefix + Name : GroupId.Trim();
+
     /// <summary>The <see cref="Topics"/>, trimmed.</summary>
     internal IReadOnlyList<string> TopicList =>
         [.. (Topics ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)];
@@ -116,12 +129,23 @@ internal sealed class KafkaInputOptionsValidator(IHostEnvironment environment) :
     internal const int MaxBatchMessagesLimit = 100_000;
     internal const int MaxMessageBytesLimit = 256 * 1024 * 1024;
 
-    /// <summary>Client settings the consumer sets itself (from the options above, or for its offset handling).</summary>
+    /// <summary>The client's own default <c>receive.message.max.bytes</c>.</summary>
+    internal const int DefaultReceiveMessageMaxBytes = 100_000_000;
+
+    /// <summary>Room for the protocol around a message (its batch and the fetch response) in <c>receive.message.max.bytes</c>.</summary>
+    internal const int ReceiveOverheadBytes = 1024 * 1024;
+
+    internal const string ReceiveMessageMaxBytes = "receive.message.max.bytes";
+
+    /// <summary>
+    /// Client settings the consumer sets itself (from the options above, for its offset handling, or because its batching
+    /// relies on them: one member per node with a generated id, and cooperative rebalances).
+    /// </summary>
     internal static readonly HashSet<string> ManagedSettings = new(StringComparer.OrdinalIgnoreCase)
     {
         "bootstrap.servers", "metadata.broker.list", "group.id", "client.id", "enable.auto.commit", "enable.auto.offset.store",
         "auto.offset.reset", "security.protocol", "sasl.mechanism", "sasl.mechanisms", "sasl.username", "sasl.password",
-        "ssl.ca.location", "enable.partition.eof",
+        "ssl.ca.location", "enable.partition.eof", "group.instance.id", "partition.assignment.strategy",
     };
 
     public ValidateOptionsResult Validate(string? name, KafkaInputOptions options)
@@ -132,6 +156,7 @@ internal sealed class KafkaInputOptionsValidator(IHostEnvironment environment) :
         {
             var consumer = options.Consumers[i];
             var at = consumer.Setting(i);
+            var before = errors.Count;
             InputValidation.CheckName(errors, at, consumer.Name, names);
             if (string.IsNullOrWhiteSpace(consumer.BootstrapServers))
             {
@@ -143,9 +168,9 @@ internal sealed class KafkaInputOptionsValidator(IHostEnvironment environment) :
                 errors.Add($"{at}:Topics is required (comma-separated topic names).");
             }
 
-            if (string.IsNullOrWhiteSpace(consumer.GroupId))
+            if (consumer.GroupId is { } groupId && string.IsNullOrWhiteSpace(groupId))
             {
-                errors.Add($"{at}:GroupId must not be empty.");
+                errors.Add($"{at}:GroupId must not be empty (leave it unset for telltail-<Name>).");
             }
 
             if (!Enum.IsDefined(consumer.Format))
@@ -209,16 +234,97 @@ internal sealed class KafkaInputOptionsValidator(IHostEnvironment environment) :
             }
 
             InputValidation.CheckProperties(errors, at, consumer.Properties);
-            foreach (var setting in consumer.Settings.Keys)
+            foreach (var (setting, value) in consumer.Settings)
             {
                 if (ManagedSettings.Contains(setting.Trim()))
                 {
                     errors.Add($"{at}:Settings:{setting} is set by the consumer itself; use its own setting, if it has one.");
                 }
+                else if (string.Equals(setting.Trim(), ReceiveMessageMaxBytes, StringComparison.OrdinalIgnoreCase)
+                    && (!long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var receive) || receive < (long)consumer.MaxMessageBytes + ReceiveOverheadBytes))
+                {
+                    errors.Add($"{at}:Settings:{setting} must be at least MaxMessageBytes + {ReceiveOverheadBytes} ({(long)consumer.MaxMessageBytes + ReceiveOverheadBytes}), or larger messages couldn't be fetched to be skipped.");
+                }
+            }
+
+            // The client checks the settings passed through when it's created: refused ones fail startup rather than every
+            // start of the consumer.
+            if (errors.Count == before && consumer.Settings.Count > 0 && CheckClientSettings(consumer) is { } refused)
+            {
+                errors.Add($"{at}:Settings were refused by the Kafka client: {refused}");
             }
         }
 
+        CheckGroups(errors, options.Consumers);
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
+    }
+
+    /// <summary>
+    /// Two consumers in one group would split their topics' partitions between them (each reading some with its own format
+    /// and key): they may share a group only when no topic can be read by both. A <c>^</c> pattern overlaps a topic name
+    /// it matches, and any other pattern (which topics two patterns share can't be told).
+    /// </summary>
+    private static void CheckGroups(List<string> errors, List<KafkaConsumerOptions> consumers)
+    {
+        for (var i = 0; i < consumers.Count; i++)
+        {
+            for (var j = 0; j < i; j++)
+            {
+                if (string.IsNullOrWhiteSpace(consumers[i].Name) || string.IsNullOrWhiteSpace(consumers[j].Name)
+                    || consumers[i].EffectiveGroupId != consumers[j].EffectiveGroupId || !Overlap(consumers[i].TopicList, consumers[j].TopicList))
+                {
+                    continue;
+                }
+
+                errors.Add($"{consumers[i].Setting(i)}:GroupId '{consumers[i].EffectiveGroupId}' is also the group of consumer '{consumers[j].Name}', "
+                    + "whose topics may overlap: give each its own group.");
+                break;
+            }
+        }
+    }
+
+    private static bool Overlap(IReadOnlyList<string> a, IReadOnlyList<string> b) =>
+        a.Any(x => b.Any(y => (x.StartsWith('^'), y.StartsWith('^')) switch
+        {
+            (false, false) => x == y,
+            (true, false) => Matches(x, y),
+            (false, true) => Matches(y, x),
+            _ => true,
+        }));
+
+    /// <summary>Whether the topic pattern matches <paramref name="topic"/> (an invalid pattern is taken to: the client refuses it anyway).</summary>
+    private static bool Matches(string pattern, string topic)
+    {
+        try
+        {
+            return Regex.IsMatch(topic, pattern, RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+        }
+        catch (Exception ex) when (ex is ArgumentException or RegexMatchTimeoutException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Builds (and drops) a client with the consumer's settings, without its brokers, so it connects to none; returns why
+    /// the client refused them, or null.
+    /// </summary>
+    private string? CheckClientSettings(KafkaConsumerOptions consumer)
+    {
+        try
+        {
+            var config = ConfluentKafkaClientFactory.Config(consumer, "telltail-check", environment.ContentRootPath)
+                .Where(s => !string.Equals(s.Key, "bootstrap.servers", StringComparison.Ordinal));
+            using var client = new ConsumerBuilder<Ignore, byte[]>(new ConsumerConfig(config.ToDictionary(s => s.Key, s => s.Value)))
+                .SetLogHandler((_, _) => { })
+                .SetErrorHandler((_, _) => { })
+                .Build();
+            return null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KafkaException)
+        {
+            return ex.Message;
+        }
     }
 }
 

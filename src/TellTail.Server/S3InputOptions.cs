@@ -49,6 +49,7 @@ public enum S3Compression
 public sealed class S3BucketOptions
 {
     public const int DefaultMaxLineBytes = 1024 * 1024;
+    public const long DefaultMaxObjectBytes = 10L * 1024 * 1024 * 1024;
 
     /// <summary>
     /// Required: names the input in logs, metrics (the <c>input</c> tag), health and its saved progress. Unique among the
@@ -87,7 +88,11 @@ public sealed class S3BucketOptions
     /// </summary>
     public string? ApiKey { get; set; }
 
-    /// <summary>Applies when the input first starts, or starts over.</summary>
+    /// <summary>
+    /// Applies when the input first starts, or starts over. <c>Now</c> is the service's time (the <c>Date</c> of its
+    /// listing), so the server's clock being off doesn't skip or read objects it shouldn't; when the service gives none,
+    /// the server's time less <see cref="S3BucketReader.ClockMargin"/>.
+    /// </summary>
     public S3StartFrom StartFrom { get; set; } = S3StartFrom.Now;
 
     public TimeSpan PollInterval { get; set; } = TimeSpan.FromMinutes(1);
@@ -100,6 +105,12 @@ public sealed class S3BucketOptions
     /// <summary>Longer lines are cut to this many bytes (a cut JSON or CLEF line is skipped as malformed).</summary>
     public int MaxLineBytes { get; set; } = DefaultMaxLineBytes;
 
+    /// <summary>
+    /// An object is read up to this many bytes (decompressed): the lines up to there are stored, and the object is given
+    /// up as unreadable, so a runaway (or malicious) compressed object can't be read forever.
+    /// </summary>
+    public long MaxObjectBytes { get; set; } = DefaultMaxObjectBytes;
+
     /// <summary>Added to every event (as text), overriding properties of the same name.</summary>
     public Dictionary<string, string> Properties { get; set; } = [];
 
@@ -111,9 +122,17 @@ public sealed class S3BucketOptions
     internal string PrefixOrEmpty => Prefix ?? "";
 
     internal string Endpoint => ServiceUrl?.Trim() ?? "";
+
+    /// <summary>Where the bucket is, for telling two inputs on one bucket apart: the service URL (without a final /) and the bucket.</summary>
+    internal (string Endpoint, string Bucket) Location => (Endpoint.TrimEnd('/').ToLowerInvariant(), Bucket?.Trim() ?? "");
 }
 
 /// <summary>Checks <see cref="S3InputOptions"/> at startup, naming the input and setting at fault.</summary>
+/// <remarks>
+/// Two inputs on one bucket with overlapping prefixes (one starts with the other) would both read the objects under the
+/// longer one, storing them twice, and one deleting or moving them would take them from the other: refused. So is one
+/// input moving objects under another's prefix.
+/// </remarks>
 internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
 {
     internal const int MaxLineBytesLimit = 16 * 1024 * 1024;
@@ -201,9 +220,51 @@ internal sealed class S3InputOptionsValidator : IValidateOptions<S3InputOptions>
                 errors.Add($"{at}:MaxLineBytes must be 1 to {MaxLineBytesLimit}.");
             }
 
+            if (input.MaxObjectBytes < 1)
+            {
+                errors.Add($"{at}:MaxObjectBytes must be positive.");
+            }
+
             InputValidation.CheckProperties(errors, at, input.Properties);
         }
 
+        CheckOverlaps(errors, options.Buckets);
+
         return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
+    }
+
+    private static void CheckOverlaps(List<string> errors, List<S3BucketOptions> inputs)
+    {
+        for (var i = 0; i < inputs.Count; i++)
+        {
+            var input = inputs[i];
+            if (string.IsNullOrWhiteSpace(input.Bucket))
+            {
+                continue;
+            }
+
+            for (var j = 0; j < inputs.Count; j++)
+            {
+                var other = inputs[j];
+                if (i == j || string.IsNullOrWhiteSpace(other.Bucket) || input.Location != other.Location)
+                {
+                    continue;
+                }
+
+                if (j < i && (input.PrefixOrEmpty.StartsWith(other.PrefixOrEmpty, StringComparison.Ordinal)
+                    || other.PrefixOrEmpty.StartsWith(input.PrefixOrEmpty, StringComparison.Ordinal)))
+                {
+                    errors.Add($"{input.Setting(i)}:Prefix '{input.PrefixOrEmpty}' overlaps the prefix '{other.PrefixOrEmpty}' of input '{other.Name}' "
+                        + "on the same bucket: both would read (and store) the same objects.");
+                }
+
+                if (input.AfterRead == S3AfterRead.Move && !string.IsNullOrEmpty(input.MoveToPrefix)
+                    && input.MoveToPrefix.StartsWith(other.PrefixOrEmpty, StringComparison.Ordinal))
+                {
+                    errors.Add($"{input.Setting(i)}:MoveToPrefix '{input.MoveToPrefix}' is under the prefix '{other.PrefixOrEmpty}' of input '{other.Name}': "
+                        + "it would read the moved objects again.");
+                }
+            }
+        }
     }
 }

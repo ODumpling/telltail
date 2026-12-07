@@ -265,7 +265,8 @@ internal sealed class S3InputMetrics(Meter meter)
     private readonly Counter<long> _read = meter.CreateCounter<long>("telltail.ingest.s3.objects.read", "{object}", "Objects read to their end.");
 
     private readonly Counter<long> _failed = meter.CreateCounter<long>(
-        "telltail.ingest.s3.objects.failed", "{object}", "Objects given up as unreadable (not gzip, corrupt): not read again until they change.");
+        "telltail.ingest.s3.objects.failed", "{object}",
+        "Objects given up as unreadable (not gzip or corrupt, too large, refused, or failing too often): not read again until they change.");
 
     private readonly Counter<long> _bytes = meter.CreateCounter<long>("telltail.ingest.s3.bytes", "By", "Bytes of objects read, as stored (compressed when they are).");
 
@@ -276,7 +277,8 @@ internal sealed class S3InputMetrics(Meter meter)
         "telltail.ingest.s3.events", "{event}", "Events read from objects (before ingest filters), counted once stored.");
 
     private readonly Counter<long> _failures = meter.CreateCounter<long>(
-        "telltail.ingest.s3.failures", "{failure}", "Object storage input failures, tried again: listing the bucket, reading an object, or storing its events.");
+        "telltail.ingest.s3.failures", "{failure}",
+        "Object storage input failures: listing the bucket, downloading or reading an object (or deleting or moving it), or storing its events.");
 
     public void Read(string input, long bytes)
     {
@@ -285,7 +287,12 @@ internal sealed class S3InputMetrics(Meter meter)
         _bytes.Add(bytes, tag);
     }
 
-    public void GaveUp(string input) => _failed.Add(1, new KeyValuePair<string, object?>("input", input));
+    /// <param name="reason">
+    /// <c>corrupt</c> (not gzip, or corrupt), <c>too_large</c> (over <c>MaxObjectBytes</c>), <c>refused</c> (access denied,
+    /// archived, not found though listed) or <c>failures</c> (failing too often), recorded as the <c>reason</c> tag.
+    /// </param>
+    public void GaveUp(string input, string reason) =>
+        _failed.Add(1, new KeyValuePair<string, object?>("input", input), new KeyValuePair<string, object?>("reason", reason));
 
     /// <param name="reason"><c>invalid</c> or <c>too_long</c>, recorded as the <c>reason</c> tag.</param>
     public void Malformed(string input, int lines, string reason)

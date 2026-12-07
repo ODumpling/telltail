@@ -210,7 +210,7 @@ public sealed class InputPayloadTests
                     Prefix = "app/",
                     MaxLineBytes = 0,
                 },
-                new S3BucketOptions { Name = "third", Bucket = "logs", MoveToPrefix = "done/" },
+                new S3BucketOptions { Name = "third", Bucket = "other", MoveToPrefix = "done/", MaxObjectBytes = 0 },
             ],
         };
 
@@ -226,8 +226,118 @@ public sealed class InputPayloadTests
                 "Ingest:S3:Buckets:1:MoveToPrefix must be outside Prefix ('app/'), or moved objects would be read again.",
                 "Ingest:S3:Buckets:1:MaxLineBytes must be 1 to 16777216.",
                 "Ingest:S3:Buckets:2:MoveToPrefix is only used with AfterRead Move.",
+                "Ingest:S3:Buckets:2:MaxObjectBytes must be positive.",
             ],
             result.Failures);
+    }
+
+    [Fact]
+    public void Object_storage_inputs_on_one_bucket_must_not_overlap()
+    {
+        var options = new S3InputOptions
+        {
+            Buckets =
+            [
+                new S3BucketOptions { Name = "app", Bucket = "logs", Prefix = "app/" },
+                new S3BucketOptions { Name = "app-web", Bucket = "logs", Prefix = "app/web/", AfterRead = S3AfterRead.Delete },
+                new S3BucketOptions { Name = "db", Bucket = "logs", Prefix = "db/", AfterRead = S3AfterRead.Move, MoveToPrefix = "app/done/" },
+                new S3BucketOptions { Name = "elsewhere", Bucket = "logs", Prefix = "app/", ServiceUrl = "http://minio:9000" },
+                new S3BucketOptions { Name = "same-service", Bucket = "logs", Prefix = "app", ServiceUrl = "HTTP://minio:9000/" },
+                new S3BucketOptions { Name = "other-bucket", Bucket = "logs2", Prefix = "" },
+            ],
+        };
+
+        var result = new S3InputOptionsValidator().Validate(null, options);
+
+        Assert.Equal(
+            [
+                "Ingest:S3:Buckets:1:Prefix 'app/web/' overlaps the prefix 'app/' of input 'app' on the same bucket: both would read (and store) the same objects.",
+                "Ingest:S3:Buckets:2:MoveToPrefix 'app/done/' is under the prefix 'app/' of input 'app': it would read the moved objects again.",
+                "Ingest:S3:Buckets:4:Prefix 'app' overlaps the prefix 'app/' of input 'elsewhere' on the same bucket: both would read (and store) the same objects.",
+            ],
+            result.Failures);
+    }
+
+    [Fact]
+    public void Kafka_consumers_get_a_group_of_their_own_and_share_one_only_without_common_topics()
+    {
+        var options = new KafkaInputOptions
+        {
+            Consumers =
+            [
+                new KafkaConsumerOptions { Name = "orders", BootstrapServers = "kafka:9092", Topics = "orders" },
+                new KafkaConsumerOptions { Name = "payments", BootstrapServers = "kafka:9092", Topics = "orders", GroupId = "telltail-orders" },
+                new KafkaConsumerOptions { Name = "a", BootstrapServers = "kafka:9092", Topics = "logs-a", GroupId = "shared" },
+                new KafkaConsumerOptions { Name = "b", BootstrapServers = "kafka:9092", Topics = "logs-b", GroupId = "shared" },
+                new KafkaConsumerOptions { Name = "c", BootstrapServers = "kafka:9092", Topics = "^logs-[ab]$", GroupId = "shared" },
+                new KafkaConsumerOptions { Name = "d", BootstrapServers = "kafka:9092", Topics = "^metrics-.*", GroupId = "patterns" },
+                new KafkaConsumerOptions { Name = "e", BootstrapServers = "kafka:9092", Topics = "^traces-.*", GroupId = "patterns" },
+                new KafkaConsumerOptions { Name = "f", BootstrapServers = "kafka:9092", Topics = "logs-f", GroupId = " " },
+            ],
+        };
+
+        var result = new KafkaInputOptionsValidator(new Environment()).Validate(null, options);
+
+        Assert.Equal("telltail-orders", options.Consumers[0].EffectiveGroupId);
+        Assert.Equal("shared", options.Consumers[2].EffectiveGroupId);
+        Assert.Equal(
+            [
+                "Ingest:Kafka:Consumers:7:GroupId must not be empty (leave it unset for telltail-<Name>).",
+                "Ingest:Kafka:Consumers:1:GroupId 'telltail-orders' is also the group of consumer 'orders', whose topics may overlap: give each its own group.",
+                "Ingest:Kafka:Consumers:4:GroupId 'shared' is also the group of consumer 'a', whose topics may overlap: give each its own group.",
+                "Ingest:Kafka:Consumers:6:GroupId 'patterns' is also the group of consumer 'd', whose topics may overlap: give each its own group.",
+            ],
+            result.Failures);
+    }
+
+    [Fact]
+    public void Kafka_client_settings_are_checked_by_the_client_at_startup()
+    {
+        var options = new KafkaInputOptions
+        {
+            Consumers =
+            [
+                new KafkaConsumerOptions { Name = "unknown", BootstrapServers = "kafka:9092", Topics = "a", Settings = { ["no.such.setting"] = "1" } },
+                new KafkaConsumerOptions { Name = "invalid", BootstrapServers = "kafka:9092", Topics = "b", Settings = { ["fetch.wait.max.ms"] = "soon" } },
+                new KafkaConsumerOptions
+                {
+                    Name = "managed",
+                    BootstrapServers = "kafka:9092",
+                    Topics = "c",
+                    Settings = { ["group.instance.id"] = "node-1", ["partition.assignment.strategy"] = "range" },
+                },
+                new KafkaConsumerOptions { Name = "small", BootstrapServers = "kafka:9092", Topics = "d", Settings = { ["receive.message.max.bytes"] = "1000000" } },
+                new KafkaConsumerOptions { Name = "fine", BootstrapServers = "kafka:9092", Topics = "e", Settings = { ["client.rack"] = "a", ["fetch.wait.max.ms"] = "100" } },
+            ],
+        };
+
+        var failures = new KafkaInputOptionsValidator(new Environment()).Validate(null, options).Failures!.ToList();
+
+        Assert.Equal(5, failures.Count);
+        Assert.StartsWith("Ingest:Kafka:Consumers:0:Settings were refused by the Kafka client: ", failures[0], StringComparison.Ordinal);
+        Assert.Contains("no.such.setting", failures[0], StringComparison.Ordinal);
+        Assert.StartsWith("Ingest:Kafka:Consumers:1:Settings were refused by the Kafka client: ", failures[1], StringComparison.Ordinal);
+        Assert.Contains("fetch.wait.max.ms", failures[1], StringComparison.Ordinal);
+        Assert.Equal("Ingest:Kafka:Consumers:2:Settings:group.instance.id is set by the consumer itself; use its own setting, if it has one.", failures[2]);
+        Assert.Equal("Ingest:Kafka:Consumers:2:Settings:partition.assignment.strategy is set by the consumer itself; use its own setting, if it has one.", failures[3]);
+        Assert.Equal(
+            "Ingest:Kafka:Consumers:3:Settings:receive.message.max.bytes must be at least MaxMessageBytes + 1048576 (5242880), or larger messages couldn't be fetched to be skipped.",
+            failures[4]);
+    }
+
+    [Fact]
+    public void The_kafka_client_can_fetch_messages_up_to_max_message_bytes()
+    {
+        var consumer = new KafkaConsumerOptions { Name = "big", BootstrapServers = "kafka:9092", Topics = "a", MaxMessageBytes = 200 * 1024 * 1024 };
+        var config = ConfluentKafkaClientFactory.Config(consumer, "telltail-test", AppContext.BaseDirectory);
+        Assert.Equal(201 * 1024 * 1024, config.ReceiveMessageMaxBytes);
+        Assert.Equal("telltail-big", config.GroupId);
+
+        consumer.MaxMessageBytes = 1024;
+        Assert.Equal(100_000_000, ConfluentKafkaClientFactory.Config(consumer, "telltail-test", AppContext.BaseDirectory).ReceiveMessageMaxBytes);
+
+        consumer.Settings["receive.message.max.bytes"] = "300000000";
+        Assert.Equal(300_000_000, ConfluentKafkaClientFactory.Config(consumer, "telltail-test", AppContext.BaseDirectory).ReceiveMessageMaxBytes);
     }
 
     [Fact]

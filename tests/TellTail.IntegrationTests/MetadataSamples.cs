@@ -162,7 +162,11 @@ internal static class MetadataSamples
             Key = "app/2026/12/01/part-0001.json.gz",
             ETag = "\"9b2cf535f27731c974343645a3985328\"",
             Lines = 1000,
+            Offset = 0,
+            Completed = true,
             Unreadable = true,
+            Failures = 5,
+            Error = "Reading app/2026/12/01/part-0001.json.gz failed: The connection was reset.",
             UpdatedAt = new DateTimeOffset(2026, 12, 1, 11, 30, 0, TimeSpan.Zero),
         });
         await db.SaveChangesAsync(Ct);

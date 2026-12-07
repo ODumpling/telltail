@@ -13,11 +13,12 @@ public interface IInputSink
 {
     /// <summary>
     /// Stores <paramref name="events"/> as HTTP ingest with the API key whose token is <paramref name="apiKey"/> would
-    /// (none: as syslog does), and returns once they are durably stored. While the ingest queue is full it calls
-    /// <paramref name="waitForRoom"/> (or waits <see cref="IngestOptions.RetryAfter"/>) and tries again. Throws when they
-    /// were not stored: <see cref="InputKeyException"/> when the key can't be used, or the store's failure.
+    /// (none: as syslog does), and returns once they are durably stored. While the ingest queue is full it waits
+    /// <see cref="IngestOptions.RetryAfter"/> and tries again (a Kafka consumer polls its client meanwhile). Throws when they
+    /// were not stored: <see cref="InputKeyException"/> when the key can't be used, <see cref="OperationCanceledException"/>
+    /// when the server is stopping, or the store's failure.
     /// </summary>
-    Task StoreAsync(IReadOnlyList<LogEvent> events, string? apiKey, Func<CancellationToken, Task>? waitForRoom, CancellationToken cancellationToken);
+    Task StoreAsync(IReadOnlyList<LogEvent> events, string? apiKey, CancellationToken cancellationToken);
 }
 
 /// <summary>The configured API key of an input is unknown, revoked or can't ingest: nothing is stored until it's fixed.</summary>
@@ -42,8 +43,7 @@ public sealed class InputSink(
 
     private readonly ConcurrentDictionary<string, (ApiKey? Key, DateTimeOffset At)> _keys = new(StringComparer.Ordinal);
 
-    public async Task StoreAsync(
-        IReadOnlyList<LogEvent> events, string? apiKey, Func<CancellationToken, Task>? waitForRoom, CancellationToken cancellationToken)
+    public async Task StoreAsync(IReadOnlyList<LogEvent> events, string? apiKey, CancellationToken cancellationToken)
     {
         if (events.Count == 0)
         {
@@ -86,14 +86,7 @@ public sealed class InputSink(
                     throw new OperationCanceledException("The server is shutting down.");
                 }
 
-                if (waitForRoom is null)
-                {
-                    await Task.Delay(retryAfter, time, cancellationToken);
-                }
-                else
-                {
-                    await waitForRoom(cancellationToken);
-                }
+                await Task.Delay(retryAfter, time, cancellationToken);
             }
         }
     }

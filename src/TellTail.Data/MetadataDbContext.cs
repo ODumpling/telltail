@@ -333,6 +333,7 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         s3Object.Property(o => o.Input).HasMaxLength(S3InputState.MaxNameLength);
         s3Object.Property(o => o.Key).HasMaxLength(S3InputObject.MaxKeyLength);
         s3Object.Property(o => o.ETag).HasMaxLength(S3InputObject.MaxETagLength);
+        s3Object.Property(o => o.Error).HasMaxLength(S3InputObject.MaxErrorLength);
         s3Object.HasOne<S3InputState>().WithMany().HasForeignKey(o => o.Input).OnDelete(DeleteBehavior.Cascade);
 
         var usedSaml = modelBuilder.Entity<UsedSamlMessage>();

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Net.Http.Json;
 using System.Text;
@@ -105,20 +106,150 @@ public sealed class KafkaConsumerTests
     }
 
     [Fact]
-    public async Task While_the_queue_is_full_the_partitions_are_paused_and_polled_then_resumed()
+    public async Task While_a_batch_is_being_stored_the_partitions_are_paused_and_polled_then_resumed()
+    {
+        // The queue full, or a slow store waiting for the batch's commit: either way the store takes a while.
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, Clef("a"));
+        var sink = new FakeSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+
+        await using var run = Run(Options(maxBatchMessages: 1), client, sink, pauseAfter: TimeSpan.FromMilliseconds(50));
+        await Until(() => client.PausedCalls.Count == 1);
+        var polls = client.Polls;
+        await Until(() => client.Polls >= polls + 3);
+
+        // Assigned meanwhile: its message is put back and the partition paused too, until the batch is stored.
+        client.Write(P1, Clef("b"));
+        client.Assign(P1);
+        await Until(() => client.PausedCalls.SelectMany(p => p).Contains(P1));
+        Assert.Empty(client.Commits);
+
+        sink.Gate.SetResult();
+        await Until(() => client.Commits.Count == 2);
+        Assert.Equal([P0, P1], client.ResumedCalls.SelectMany(p => p).Order(Comparer));
+        Assert.Equal([new TopicPartitionOffset(P0, 1)], client.Commits[0]);
+        Assert.Equal([new TopicPartitionOffset(P1, 1)], client.Commits[1]);
+        Assert.Equal(["a", "b"], sink.Stored.Select(e => e.Message));
+        Assert.False(client.PolledOnPoolThread, "Consume ran on a thread pool thread");
+    }
+
+    [Fact]
+    public async Task A_store_done_quickly_neither_pauses_nor_polls()
+    {
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, Clef("a"), Clef("b"));
+        var sink = new FakeSink();
+
+        await using var run = Run(Options(maxBatchMessages: 1), client, sink);
+        await Until(() => client.Commits.Count == 2);
+        Assert.Empty(client.PausedCalls);
+    }
+
+    [Fact]
+    public async Task The_consumer_runs_on_a_thread_of_its_own_not_the_pools()
+    {
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, Clef("a"), Clef("b"), Clef("c"));
+        var sink = new FakeSink { Yield = true };
+        using var meter = new Meter("test");
+        var consumer = new KafkaConsumer(
+            Options(maxBatchMessages: 1), new FakeFactory(client), sink, new KafkaInputMetrics(meter), new InputStatus("kafka", "orders"), "telltail-test",
+            TimeProvider.System, NullLogger<KafkaConsumer>.Instance);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        var running = consumer.Start(stop.Token);
+        await Until(() => client.Commits.Count == 3);
+        await stop.CancelAsync();
+        await running;
+
+        Assert.True(client.Polls > 3);
+        Assert.False(client.PolledOnPoolThread, "Consume ran on a thread pool thread");
+        Assert.False(sink.StoredOnConsumingThread, "the store's continuations ran on the consuming thread");
+    }
+
+    [Fact]
+    public async Task Stopping_waits_for_the_batch_being_stored_commits_it_and_leaves_the_group()
+    {
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, Clef("a"));
+        var sink = new FakeSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var meter = new Meter("test");
+        var consumer = new KafkaConsumer(
+            Options(maxBatchMessages: 1), new FakeFactory(client), sink, new KafkaInputMetrics(meter), new InputStatus("kafka", "orders"), "telltail-test",
+            TimeProvider.System, NullLogger<KafkaConsumer>.Instance);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        var running = consumer.Start(stop.Token);
+        await Until(() => sink.Calls == 1);
+        await stop.CancelAsync();
+        await Task.Delay(200, Ct);
+        Assert.False(running.IsCompleted);
+        Assert.False(client.Closed);
+
+        sink.Gate.SetResult();
+        await running.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        Assert.Equal([new TopicPartitionOffset(P0, 1)], Assert.Single(client.Commits));
+        Assert.True(client.Closed);
+        Assert.Equal(["a"], sink.Stored.Select(e => e.Message));
+    }
+
+    [Fact]
+    public async Task Stopping_gives_up_a_batch_not_stored_within_the_drain_timeout()
+    {
+        var client = new FakeKafkaClient(P0);
+        client.Write(P0, Clef("a"));
+        var sink = new FakeSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var meter = new Meter("test");
+        var consumer = new KafkaConsumer(
+            Options(maxBatchMessages: 1), new FakeFactory(client), sink, new KafkaInputMetrics(meter), new InputStatus("kafka", "orders"), "telltail-test",
+            TimeProvider.System, NullLogger<KafkaConsumer>.Instance)
+        {
+            DrainTimeout = TimeSpan.FromMilliseconds(300),
+        };
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+
+        var running = consumer.Start(stop.Token);
+        await Until(() => sink.Calls == 1);
+        await stop.CancelAsync();
+        await running.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Empty(client.Commits);
+        Assert.True(client.Closed);
+        Assert.Empty(sink.Stored);
+    }
+
+    [Fact]
+    public async Task An_error_is_cleared_a_minute_on_when_no_partition_is_assigned_and_nothing_failed_since()
+    {
+        var client = new FakeKafkaClient();
+        var sink = new FakeSink();
+
+        await using var run = Run(Options(maxBatchMessages: 1), client, sink);
+        run.Status.Failed(DateTimeOffset.UtcNow - TimeSpan.FromSeconds(30), "Broker: Coordinator not available");
+        await Task.Delay(300, Ct);
+        Assert.NotNull(run.Status.LastError);
+
+        run.Status.Failed(DateTimeOffset.UtcNow - KafkaConsumer.RecoveredAfter - TimeSpan.FromSeconds(1), "Broker: Coordinator not available");
+        await Until(() => run.Status.LastError is null);
+        Assert.Empty(client.Assignment);
+    }
+
+    [Fact]
+    public async Task Revoked_partitions_are_no_longer_resumed()
     {
         var client = new FakeKafkaClient(P0, P1);
         client.Write(P0, Clef("a"));
-        client.Write(P1, Clef("b"));
-        var sink = new FakeSink { FullTimes = 3 };
+        var sink = new FakeSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
 
-        await using var run = Run(Options(maxBatchMessages: 2), client, sink);
+        await using var run = Run(Options(maxBatchMessages: 1), client, sink, pauseAfter: TimeSpan.FromMilliseconds(50));
+        await Until(() => client.PausedCalls.SelectMany(p => p).Distinct().Count() == 2);
+        client.Revoke(P1);
+        await Until(() => client.Polls > 0 && client.Assignment.Count == 1);
+        await Task.Delay(100, Ct);
+
+        sink.Gate.SetResult();
         await Until(() => client.Commits.Count == 1);
-
-        Assert.Equal([P0, P1], client.PausedCalls.SelectMany(p => p).Order(Comparer));
-        Assert.Equal([P0, P1], client.ResumedCalls.SelectMany(p => p).Order(Comparer));
-        Assert.True(client.Polls >= 3, "the client was polled while waiting");
-        Assert.Equal(["a", "b"], sink.Stored.Select(e => e.Message).Order());
+        Assert.Equal([P0], client.ResumedCalls.SelectMany(p => p));
     }
 
     [Fact]
@@ -126,11 +257,28 @@ public sealed class KafkaConsumerTests
     {
         var client = new FakeKafkaClient(P0) { FailCommits = 1 };
         client.Write(P0, Clef("a"));
-        var sink = new FakeSink();
-
+        var sink = new FakeSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
         await using var run = Run(Options(maxBatchMessages: 1), client, sink);
+        var counted = new ConcurrentDictionary<string, long>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, l) =>
+        {
+            if (instrument.Meter == run.Meter)
+            {
+                l.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) => counted.AddOrUpdate(instrument.Name, value, (_, total) => total + value));
+        listener.Start();
+        sink.Gate.SetResult();
+
         await Until(() => run.Status.LastError is not null);
         Assert.Contains("Committing offsets failed", run.Status.LastError, StringComparison.Ordinal);
+
+        // Stored though not committed: counted as consumed and stored.
+        Assert.Equal(1, counted.GetValueOrDefault("telltail.ingest.kafka.messages.consumed"));
+        Assert.Equal(1, counted.GetValueOrDefault("telltail.ingest.kafka.events"));
+        Assert.Equal(1, counted.GetValueOrDefault("telltail.ingest.kafka.failures"));
 
         client.Write(P0, Clef("b"));
         await Until(() => client.Commits.Count == 1);
@@ -152,7 +300,7 @@ public sealed class KafkaConsumerTests
             Options(maxBatchMessages: 1), factory, sink, new KafkaInputMetrics(meter), status, "telltail-test", TimeProvider.System, NullLogger<KafkaConsumer>.Instance);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
 
-        var running = Task.Run(() => consumer.RunAsync(stop.Token), CancellationToken.None);
+        var running = consumer.Start(stop.Token);
         await Until(() => second.Commits.Count == 1, TimeSpan.FromSeconds(10));
         await stop.CancelAsync();
         await running;
@@ -177,15 +325,17 @@ public sealed class KafkaConsumerTests
 
     private static byte[] Clef(string message) => Encoding.UTF8.GetBytes($"{{\"@t\":\"2026-12-07T10:00:00Z\",\"@m\":\"{message}\"}}");
 
-    private static Running Run(KafkaConsumerOptions options, FakeKafkaClient client, FakeSink sink)
+    private static Running Run(KafkaConsumerOptions options, FakeKafkaClient client, FakeSink sink, TimeSpan? pauseAfter = null)
     {
         var meter = new Meter("test");
         var status = new InputStatus("kafka", options.Name!);
         var consumer = new KafkaConsumer(
-            options, new FakeFactory(client), sink, new KafkaInputMetrics(meter), status, "telltail-test", TimeProvider.System, NullLogger<KafkaConsumer>.Instance);
+            options, new FakeFactory(client), sink, new KafkaInputMetrics(meter), status, "telltail-test", TimeProvider.System, NullLogger<KafkaConsumer>.Instance)
+        {
+            PauseAfter = pauseAfter ?? TimeSpan.FromSeconds(1),
+        };
         var stop = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        // On a thread of its own: it only yields when it stores a batch.
-        return new Running(Task.Run(() => consumer.ConsumeAsync(client, stop.Token), CancellationToken.None), stop, status, meter);
+        return new Running(KafkaConsumer.OnOwnThread("test-consumer", () => consumer.Consume(client, stop.Token)), stop, status, meter);
     }
 
     private static async Task Until(Func<bool> condition, TimeSpan? timeout = null)
@@ -202,12 +352,14 @@ public sealed class KafkaConsumerTests
     {
         public InputStatus Status { get; } = status;
 
+        public Meter Meter { get; } = meter;
+
         public async ValueTask DisposeAsync()
         {
             await stop.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => consuming);
             stop.Dispose();
-            meter.Dispose();
+            Meter.Dispose();
         }
     }
 
@@ -223,17 +375,26 @@ public sealed class KafkaConsumerTests
         private (int After, TopicPartition Partition)? _revoke;
         private int _consumed;
 
-        public List<IReadOnlyList<TopicPartitionOffset>> Commits { get; } = [];
+        private readonly List<IReadOnlyList<TopicPartitionOffset>> _commits = [];
+        private readonly List<TopicPartitionOffset> _seeks = [];
+        private readonly List<IReadOnlyList<TopicPartition>> _pausedCalls = [];
+        private readonly List<IReadOnlyList<TopicPartition>> _resumedCalls = [];
 
-        public List<TopicPartitionOffset> Seeks { get; } = [];
+        // Copies: the consumer adds to them on its own thread.
+        public List<IReadOnlyList<TopicPartitionOffset>> Commits => Snapshot(_commits);
 
-        public List<IReadOnlyList<TopicPartition>> PausedCalls { get; } = [];
+        public List<TopicPartitionOffset> Seeks => Snapshot(_seeks);
 
-        public List<IReadOnlyList<TopicPartition>> ResumedCalls { get; } = [];
+        public List<IReadOnlyList<TopicPartition>> PausedCalls => Snapshot(_pausedCalls);
+
+        public List<IReadOnlyList<TopicPartition>> ResumedCalls => Snapshot(_resumedCalls);
 
         public IReadOnlyList<string> Subscribed { get; private set; } = [];
 
         public int Polls { get; private set; }
+
+        /// <summary>Whether <see cref="Consume"/> was ever called on a thread pool thread.</summary>
+        public bool PolledOnPoolThread { get; private set; }
 
         public int FailCommits { get; set; }
 
@@ -271,6 +432,18 @@ public sealed class KafkaConsumerTests
         /// <summary>Revokes <paramref name="partition"/> in the poll after <paramref name="after"/> messages were read.</summary>
         public void RevokeAfter(int after, TopicPartition partition) => _revoke = (after, partition);
 
+        /// <summary>Revokes <paramref name="partition"/> in the next poll.</summary>
+        public void Revoke(TopicPartition partition) => _revoke = (0, partition);
+
+        /// <summary>Assigns <paramref name="partition"/> too (as a rebalance in a poll would).</summary>
+        public void Assign(TopicPartition partition)
+        {
+            lock (_lock)
+            {
+                _assigned.Add(partition);
+            }
+        }
+
         public void Subscribe(IReadOnlyList<string> topics) => Subscribed = topics;
 
         public KafkaRecord? Consume(TimeSpan timeout)
@@ -284,10 +457,12 @@ public sealed class KafkaConsumerTests
             lock (_lock)
             {
                 Polls++;
+                PolledOnPoolThread |= Thread.CurrentThread.IsThreadPoolThread;
                 if (_revoke is { } revoke && _consumed >= revoke.After)
                 {
                     _revoke = null;
                     _assigned.Remove(revoke.Partition);
+                    _paused.Remove(revoke.Partition);
                     _revoked.Add(revoke.Partition);
                 }
 
@@ -326,7 +501,7 @@ public sealed class KafkaConsumerTests
                     throw new KafkaException(ErrorCode.RebalanceInProgress);
                 }
 
-                Commits.Add(offsets);
+                _commits.Add(offsets);
             }
         }
 
@@ -334,7 +509,7 @@ public sealed class KafkaConsumerTests
         {
             lock (_lock)
             {
-                Seeks.Add(offset);
+                _seeks.Add(offset);
                 _position[offset.TopicPartition] = offset.Offset.Value;
             }
         }
@@ -343,7 +518,7 @@ public sealed class KafkaConsumerTests
         {
             lock (_lock)
             {
-                PausedCalls.Add(partitions);
+                _pausedCalls.Add([.. partitions]);
                 _paused.UnionWith(partitions);
             }
         }
@@ -352,7 +527,7 @@ public sealed class KafkaConsumerTests
         {
             lock (_lock)
             {
-                ResumedCalls.Add(partitions);
+                _resumedCalls.Add([.. partitions]);
                 _paused.ExceptWith(partitions);
             }
         }
@@ -366,6 +541,14 @@ public sealed class KafkaConsumerTests
         }
 
         public void Close() => Closed = true;
+
+        private List<T> Snapshot<T>(List<T> list)
+        {
+            lock (_lock)
+            {
+                return [.. list];
+            }
+        }
 
         public void Dispose()
         {
@@ -384,7 +567,7 @@ public sealed class KafkaConsumerTests
         }
     }
 
-    /// <summary>Records what it stores; can hold a store (<see cref="Gate"/>), fail it, or report a full queue first.</summary>
+    /// <summary>Records what it stores; can hold a store (<see cref="Gate"/>), fail it, or finish it on another thread (<see cref="Yield"/>).</summary>
     internal sealed class FakeSink : IInputSink
     {
         private readonly Lock _lock = new();
@@ -399,16 +582,20 @@ public sealed class KafkaConsumerTests
 
         public int Failures { get; set; }
 
-        public int FullTimes { get; set; }
+        /// <summary>Completes each store after a moment, on a thread pool thread (as the batch writer's commit does).</summary>
+        public bool Yield { get; init; }
 
-        public async Task StoreAsync(
-            IReadOnlyList<LogEvent> events, string? apiKey, Func<CancellationToken, Task>? waitForRoom, CancellationToken cancellationToken)
+        /// <summary>Whether a store's continuation after its <see cref="Yield"/> ran on the thread that called it.</summary>
+        public bool StoredOnConsumingThread { get; private set; }
+
+        public async Task StoreAsync(IReadOnlyList<LogEvent> events, string? apiKey, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Calls);
-            while (FullTimes > 0)
+            if (Yield)
             {
-                FullTimes--;
-                await (waitForRoom ?? (_ => Task.CompletedTask))(cancellationToken);
+                var caller = Environment.CurrentManagedThreadId;
+                await Task.Delay(20, cancellationToken);
+                StoredOnConsumingThread |= Environment.CurrentManagedThreadId == caller;
             }
 
             if (Gate is not null)
@@ -437,8 +624,6 @@ public sealed class KafkaConsumerTests
 /// </summary>
 public sealed class KafkaIngestTests : IAsyncDisposable
 {
-    private const string Group = "telltail-tests";
-
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private readonly List<TellTailFactory> _servers = [];
@@ -471,7 +656,6 @@ public sealed class KafkaIngestTests : IAsyncDisposable
             ["Ingest:Kafka:Consumers:0:Name"] = "clef",
             ["Ingest:Kafka:Consumers:0:BootstrapServers"] = brokers,
             ["Ingest:Kafka:Consumers:0:Topics"] = "clef-logs",
-            ["Ingest:Kafka:Consumers:0:GroupId"] = Group,
             ["Ingest:Kafka:Consumers:0:Format"] = "Clef",
             ["Ingest:Kafka:Consumers:0:StartOffset"] = "Earliest",
             ["Ingest:Kafka:Consumers:0:MaxBatchDelay"] = "00:00:00.100",
@@ -479,7 +663,6 @@ public sealed class KafkaIngestTests : IAsyncDisposable
             ["Ingest:Kafka:Consumers:1:Name"] = "otlp",
             ["Ingest:Kafka:Consumers:1:BootstrapServers"] = brokers,
             ["Ingest:Kafka:Consumers:1:Topics"] = "otlp-logs",
-            ["Ingest:Kafka:Consumers:1:GroupId"] = Group,
             ["Ingest:Kafka:Consumers:1:Format"] = "OtlpProtobuf",
             ["Ingest:Kafka:Consumers:1:StartOffset"] = "Earliest",
             ["Ingest:Kafka:Consumers:1:MaxBatchDelay"] = "00:00:00.100",
@@ -502,8 +685,9 @@ public sealed class KafkaIngestTests : IAsyncDisposable
         Assert.Equal(10, events.Count(e => e.Attributes.TryGetValue("source", out var s) && s.GetString() == "kafka"));
         Assert.Contains(events, e => e.Message == $"otlp two {run}" && e.Service == "checkout");
 
-        // Committed: the bad message too (it never holds up its partition).
-        await WaitForCommittedAsync(brokers, ("clef-logs", 11), ("otlp-logs", 1));
+        // Committed, each consumer in its own group (telltail-<Name>): the bad message too (it never holds up its partition).
+        await WaitForCommittedAsync(brokers, "telltail-clef", ("clef-logs", 11));
+        await WaitForCommittedAsync(brokers, "telltail-otlp", ("otlp-logs", 1));
     }
 
     [Fact]
@@ -517,7 +701,6 @@ public sealed class KafkaIngestTests : IAsyncDisposable
             ["Ingest:Kafka:Consumers:0:Name"] = "shared",
             ["Ingest:Kafka:Consumers:0:BootstrapServers"] = brokers,
             ["Ingest:Kafka:Consumers:0:Topics"] = "shared-logs",
-            ["Ingest:Kafka:Consumers:0:GroupId"] = Group,
             ["Ingest:Kafka:Consumers:0:Format"] = "Json",
             ["Ingest:Kafka:Consumers:0:StartOffset"] = "Earliest",
             ["Ingest:Kafka:Consumers:0:MaxBatchDelay"] = "00:00:00.100",
@@ -529,7 +712,7 @@ public sealed class KafkaIngestTests : IAsyncDisposable
         using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = brokers }).Build();
         await Until(async () =>
         {
-            var group = (await admin.DescribeConsumerGroupsAsync([Group])).ConsumerGroupDescriptions.Single();
+            var group = (await admin.DescribeConsumerGroupsAsync(["telltail-shared"])).ConsumerGroupDescriptions.Single();
             return group.State == ConsumerGroupState.Stable && group.Members.Count == 2 && group.Members.All(m => m.Assignment.TopicPartitions.Count == 1);
         });
 
@@ -542,7 +725,7 @@ public sealed class KafkaIngestTests : IAsyncDisposable
             }
         }
 
-        await WaitForCommittedAsync(brokers, ("shared-logs", 20));
+        await WaitForCommittedAsync(brokers, "telltail-shared", ("shared-logs", 20));
         var onFirst = await WaitForEventsAsync(first, run, 10);
         var onSecond = await WaitForEventsAsync(second, run, 10);
         Assert.Equal(10, onFirst.Count);
@@ -601,12 +784,12 @@ public sealed class KafkaIngestTests : IAsyncDisposable
     }
 
     /// <summary>Waits until the group's committed offsets add up to <c>Total</c> for each topic.</summary>
-    private static async Task WaitForCommittedAsync(string brokers, params (string Topic, long Total)[] expected)
+    private static async Task WaitForCommittedAsync(string brokers, string group, params (string Topic, long Total)[] expected)
     {
         using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = brokers }).Build();
         await Until(async () =>
         {
-            var offsets = (await admin.ListConsumerGroupOffsetsAsync([new ConsumerGroupTopicPartitions(Group, null)])).Single().Partitions;
+            var offsets = (await admin.ListConsumerGroupOffsetsAsync([new ConsumerGroupTopicPartitions(group, null)])).Single().Partitions;
             return expected.All(e => offsets.Where(o => o.Topic == e.Topic && o.Offset >= 0).Sum(o => o.Offset.Value) == e.Total);
         });
     }

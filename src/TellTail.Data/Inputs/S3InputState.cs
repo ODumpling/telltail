@@ -36,6 +36,7 @@ public sealed class S3InputObject
     /// <summary>S3 keys are at most 1024 bytes of UTF-8.</summary>
     public const int MaxKeyLength = 1024;
     public const int MaxETagLength = 200;
+    public const int MaxErrorLength = 1000;
 
     /// <summary>The input's name (<see cref="S3InputState.Name"/>).</summary>
     public required string Input { get; set; }
@@ -48,11 +49,29 @@ public sealed class S3InputObject
     /// <summary>Lines of the object already stored (read past, not stored again, when the object is resumed).</summary>
     public long Lines { get; set; }
 
+    /// <summary>
+    /// For an object read uncompressed: its bytes up to the end of the last line stored, so resuming downloads only the
+    /// rest (a range request). 0 for a compressed one, resumed by reading it again and skipping <see cref="Lines"/>.
+    /// </summary>
+    public long Offset { get; set; }
+
     /// <summary>Read to its end (or given up as unreadable).</summary>
     public bool Completed { get; set; }
 
-    /// <summary>Given up as unreadable (not gzip, corrupt): never deleted or moved after reading.</summary>
+    /// <summary>
+    /// Given up as unreadable (not gzip, corrupt, too large, access denied, archived, or failing too often): not read
+    /// again until it changes, and never deleted or moved.
+    /// </summary>
     public bool Unreadable { get; set; }
+
+    /// <summary>Downloads or reads of this version that failed in a row (reset by one that gets to its end).</summary>
+    public int Failures { get; set; }
+
+    /// <summary>After a failure: not tried again before this (backing off as <see cref="Failures"/> grow).</summary>
+    public DateTimeOffset? RetryAt { get; set; }
+
+    /// <summary>Why the last download or read failed, or why the object was given up.</summary>
+    public string? Error { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
 }

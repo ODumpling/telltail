@@ -49,6 +49,7 @@ The credentials need `s3:ListBucket` on the bucket and `s3:GetObject` on the pre
 - A line longer than `MaxLineBytes` (1 MiB by default) is cut to that length and the rest of it is skipped. A cut `Text` line is kept and marked `log.truncated = true`; a cut JSON or CLEF line can't be parsed, so it is skipped.
 - A line that can't be read is counted (`telltail.ingest.s3.records.malformed`) and skipped.
 - A file that can't be decompressed (corrupt, or not gzip after all) is given up. What was read of it before the error is kept, the failure is logged and counted, and the file isn't read again until it changes. It is never deleted or moved.
+- A file is read up to `MaxObjectBytes` (10 GiB by default, decompressed): the lines up to there are stored and the file is given up the same way, so a runaway or malicious compressed file can't keep the input busy forever.
 - Each event records where it came from in `log.file.path` (`s3://<bucket>/<key>`), like the [agent](/ingest/agent)'s file inputs. Keys ending in `/` (folder markers) are skipped.
 
 Files are streamed a line at a time: a file of any size is never held in memory.
@@ -63,21 +64,26 @@ Every `PollInterval` (1 minute), the input lists the objects under its prefix an
 
 `StartFrom` decides what happens to what the bucket already holds when the input first starts:
 
-- `Now` (the default) skips every object last modified before that moment, so pointing an input at a large existing bucket doesn't ingest its history by accident. Note that a multipart upload's last-modified time is when the upload started: a large object whose upload started before the input did is skipped too.
+- `Now` (the default) skips every object last modified before that moment, so pointing an input at a large existing bucket doesn't ingest its history by accident. Note that a multipart upload's last-modified time is when the upload started: a large object whose upload started before the input did is skipped too. "That moment" is the service's time, taken from the `Date` of a listing, since objects' last-modified times are by its clock: a server clock that is off doesn't skip new objects or read old ones. A service that sends no `Date` gets the server's time less 5 minutes, so objects written in the 5 minutes before the input started are read too.
 - `Beginning` reads every object under the prefix.
 
 `StartFrom` applies once, when the input starts, and again only if it starts over. Changing the input's `Bucket`, `Prefix` or `ServiceUrl` starts it over: everything it recorded is forgotten. The input's `Name` identifies its saved progress, so renaming it starts it over too.
 
 `AfterRead` keeps read objects (`Keep`, the default), deletes them (`Delete`), or moves them to `MoveToPrefix` (`Move`: copied, keeping the rest of the key, then deleted). `MoveToPrefix` must be outside `Prefix`, or moved objects would be read again. If a delete or move fails, it is tried again on the next poll.
 
+The copy and the delete are conditional on the version read (its ETag: `x-amz-copy-source-if-match`, `If-Match`), so an object written again between being read and being deleted or moved is left alone and read again on the next poll. AWS S3 takes conditional deletes; a service that answers that it doesn't (`501 Not Implemented`) gets plain deletes from then on, and one that ignores the condition deletes whatever is there. On those, an object written again in that moment is deleted (or moved) unread, so don't let writers overwrite keys an input deletes or moves.
+
+Two inputs on one bucket (the same `ServiceUrl` and `Bucket`) can't have overlapping prefixes, where one starts with the other: both would read, and store, the same objects, and one deleting or moving them would take them from the other. Nor can one input move objects under another's prefix. Startup refuses both, whatever `AfterRead` is.
+
 Each poll lists every object under the prefix, so its cost grows with the number of objects there, and so does the progress the input keeps (one row per object). Keep the prefix small: use `AfterRead=Delete` or `Move`, or a lifecycle rule that expires old objects. Rows of objects that disappear are dropped on the next poll.
 
 ## Delivery
 
-Progress is saved in the metadata store: after each batch of lines is stored (5000 lines or 16 MiB), how many lines of the object are stored; after the last batch, that the object is finished. Reading is **at least once**:
+Progress is saved in the metadata store: after each batch is stored (5000 events, or 16 MiB of lines; blank lines don't count), how many lines of the object are stored, and for an uncompressed object how many bytes they take; after the last batch, that the object is finished. Reading is **at least once**:
 
-- If reading stops part-way (a dropped connection, a failed store, a restart, a new leader), the object is read again from its start, but the lines already stored are skipped. Only the batch that was being stored when it stopped can be stored twice.
-- A failure (listing, downloading, storing) ends the poll; the next poll tries again from where it stopped. The `inputs` health check is `Degraded` until a poll succeeds.
+- If reading stops part-way (a dropped connection, a failed store, a restart, a new leader), an uncompressed object is downloaded again from the end of the last line stored (an HTTP range request); a compressed one is read again from its start, skipping the lines already stored. Only the batch that was being stored when it stopped can be stored twice. When leadership moves, or the server stops, the batch being stored gets up to 10 seconds to be stored and its progress saved, so it isn't stored again by the next leader.
+- An object that can't be downloaded or read doesn't hold up the others. The failure is saved on its progress (with how many times in a row it failed and why), the next objects are read, and it is tried again after a back-off: on the next poll after one `PollInterval`, then two, four, and so on up to an hour. After 5 failures in a row it is given up. It is given up at once when trying again won't help: access denied (a KMS key the credentials may not use), archived (`InvalidObjectState`: Glacier and Deep Archive objects must be restored first), or not found though it was listed. A given-up object is logged, counted (`telltail.ingest.s3.objects.failed`), kept (never deleted or moved), and not read again until it changes.
+- Only a failure to list the bucket, store events (an unusable `ApiKey` too) or save progress ends the poll; the next poll tries again from where it stopped. The `inputs` health check is `Degraded` until a poll succeeds, and after a poll in which an object failed or was given up.
 - An object that changes while it is being read (a new ETag) is read again in full on the next poll.
 
 The progress isn't in [backups](/operations/backup): restoring an older backup would read, and store again, every object finished since. A restore leaves the progress as it is. [Migrating the metadata store](/operations/migration) copies it.
@@ -99,9 +105,9 @@ Meter `TellTail.Ingest`, each metric tagged `input` (the input's `Name`):
 | Metric | Meaning |
 | --- | --- |
 | `telltail.ingest.s3.objects.read` | Objects read to their end |
-| `telltail.ingest.s3.objects.failed` | Objects given up as unreadable |
+| `telltail.ingest.s3.objects.failed` | Objects given up as unreadable, by `reason`: `corrupt` (not gzip, or corrupt), `too_large` (over `MaxObjectBytes`), `refused` (access denied, archived, not found though listed) or `failures` (failing 5 times in a row) |
 | `telltail.ingest.s3.bytes` | Bytes of the objects read, as stored (compressed when they are) |
 | `telltail.ingest.s3.records.malformed` | Lines skipped, by `reason`: `invalid` or `too_long` |
 | `telltail.ingest.s3.events` | Events read from objects and stored (before [ingest filters](/ingest/filters)) |
-| `telltail.ingest.s3.failures` | Failures, tried again, by `operation`: `list`, `read` or `store` |
+| `telltail.ingest.s3.failures` | Failures, by `operation`: `list`, `read` (downloading or reading an object, or deleting or moving it) or `store` |
 | `telltail.ingest.s3.objects.pending` | Objects the last poll found to read and not yet read (on the leader) |

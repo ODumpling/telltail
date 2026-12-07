@@ -35,8 +35,12 @@ namespace TellTail.Data.Migrations.Postgres
                     Key = table.Column<string>(type: "character varying(1024)", maxLength: 1024, nullable: false),
                     ETag = table.Column<string>(type: "character varying(200)", maxLength: 200, nullable: false),
                     Lines = table.Column<long>(type: "bigint", nullable: false),
+                    Offset = table.Column<long>(type: "bigint", nullable: false),
                     Completed = table.Column<bool>(type: "boolean", nullable: false),
                     Unreadable = table.Column<bool>(type: "boolean", nullable: false),
+                    Failures = table.Column<int>(type: "integer", nullable: false),
+                    RetryAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: true),
+                    Error = table.Column<string>(type: "character varying(1000)", maxLength: 1000, nullable: true),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
                 },
                 constraints: table =>

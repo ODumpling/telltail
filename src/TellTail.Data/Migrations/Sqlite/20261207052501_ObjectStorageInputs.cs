@@ -35,8 +35,12 @@ namespace TellTail.Data.Migrations.Sqlite
                     Key = table.Column<string>(type: "TEXT", maxLength: 1024, nullable: false),
                     ETag = table.Column<string>(type: "TEXT", maxLength: 200, nullable: false),
                     Lines = table.Column<long>(type: "INTEGER", nullable: false),
+                    Offset = table.Column<long>(type: "INTEGER", nullable: false),
                     Completed = table.Column<bool>(type: "INTEGER", nullable: false),
                     Unreadable = table.Column<bool>(type: "INTEGER", nullable: false),
+                    Failures = table.Column<int>(type: "INTEGER", nullable: false),
+                    RetryAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: true),
+                    Error = table.Column<string>(type: "TEXT", maxLength: 1000, nullable: true),
                     UpdatedAt = table.Column<DateTimeOffset>(type: "TEXT", nullable: false)
                 },
                 constraints: table =>

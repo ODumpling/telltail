@@ -10,6 +10,8 @@ using DotNet.Testcontainers.Builders;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 using DotNet.Testcontainers.Containers;
 using TellTail.Core.Cluster;
 using TellTail.Data;
@@ -89,7 +91,7 @@ public sealed class S3InputTests : IAsyncDisposable
     public async Task An_object_cut_off_part_way_is_resumed_after_the_lines_already_stored()
     {
         // Two batches' worth; the first download breaks after the first batch was stored.
-        var lines = Enumerable.Range(1, S3BucketReader.BatchLines + 1000).Select(i => $"line {i}").ToArray();
+        var lines = Enumerable.Range(1, S3BucketReader.BatchLines * 2).Select(i => $"line {i}").ToArray();
         var content = Lines(lines);
         _bucket.Put("app/big.json", content);
         _bucket.BreakFirstReadAfter = content.Length * 3 / 4;
@@ -99,6 +101,184 @@ public sealed class S3InputTests : IAsyncDisposable
         Assert.Equal(lines.Length, events.Count);
         Assert.Equal(lines.Length, events.Select(e => e.Message).Distinct().Count());
         Assert.Equal(2, _bucket.Reads);
+
+        // Resumed by a range request from the end of the last line stored, not downloaded again whole.
+        var stored = Encoding.UTF8.GetByteCount(string.Concat(lines.Take(S3BucketReader.BatchLines).Select(m => $"{{\"message\":\"{m} {_run}\"}}\n")));
+        Assert.Equal([0L, stored], _bucket.Offsets);
+        var row = Assert.Single(await ObjectsAsync(server));
+        Assert.Equal((lines.Length, content.Length, true, 0), (row.Lines, row.Offset, row.Completed, row.Failures));
+    }
+
+    [Fact]
+    public async Task A_compressed_object_cut_off_part_way_is_read_again_skipping_the_lines_already_stored()
+    {
+        var lines = Enumerable.Range(1, S3BucketReader.BatchLines * 3).Select(i => $"line {i} {Guid.NewGuid():N}").ToArray();
+        var content = Gzip(Lines(lines));
+        _bucket.Put("app/big.json.gz", content);
+        _bucket.BreakFirstReadAfter = content.Length * 3 / 4;
+        var server = Start(Settings());
+
+        var events = await WaitForEventsAsync(server, lines.Length);
+        Assert.Equal(lines.Length, events.Count);
+        Assert.Equal(lines.Length, events.Select(e => e.Message).Distinct().Count());
+        Assert.Equal([0L, 0L], _bucket.Offsets);
+        Assert.Equal(0, Assert.Single(await ObjectsAsync(server)).Offset);
+    }
+
+    [Fact]
+    public async Task An_object_that_cant_be_downloaded_does_not_hold_up_newer_ones()
+    {
+        // Oldest first: archived (or denied), it is given up at once and the newer one read.
+        _bucket.Put("app/archived.json", Lines("archived"), lastModified: DateTimeOffset.UtcNow.AddMinutes(-10));
+        _bucket.Put("app/new.json", Lines("new"));
+        _bucket.Fail("app/archived.json", _ => new ObjectUnreadableException("app/archived.json", "InvalidObjectState: The operation is not valid for the object's storage class"));
+        var server = Start(Settings());
+
+        Assert.Equal(["new"], Messages(await WaitForEventsAsync(server, 1)));
+        await PollsAsync(2);
+        Assert.Equal(1, _bucket.OpensOf("app/archived.json"));
+        var archived = (await ObjectsAsync(server)).Single(o => o.Key == "app/archived.json");
+        Assert.Equal((true, true, 1, null), (archived.Completed, archived.Unreadable, archived.Failures, archived.RetryAt));
+        Assert.Contains("InvalidObjectState", archived.Error, StringComparison.Ordinal);
+        var status = server.Services.GetRequiredService<InputStatuses>().Get("s3", "archive");
+        Assert.Null(status.LastError);
+
+        // Written again (a new ETag): read again.
+        _bucket.Fail("app/archived.json", null);
+        _bucket.Put("app/archived.json", Lines("restored"));
+        Assert.Equal(["new", "restored"], Messages(await WaitForEventsAsync(server, 2)));
+    }
+
+    [Fact]
+    public async Task A_failing_object_is_tried_again_later_while_newer_ones_are_read()
+    {
+        _bucket.Put("app/flaky.json", Lines("flaky"), lastModified: DateTimeOffset.UtcNow.AddMinutes(-10));
+        _bucket.Put("app/new.json", Lines("new"));
+        _bucket.Fail("app/flaky.json", attempt => attempt <= 2 ? new IOException("The connection was reset.") : null);
+        var server = Start(Settings());
+
+        Assert.Contains("new", Messages(await WaitForEventsAsync(server, 1)));
+        var flaky = await UntilAsync(async () => (await ObjectsAsync(server)).SingleOrDefault(o => o.Key == "app/flaky.json" && o.Failures > 0));
+        Assert.False(flaky.Completed);
+        Assert.NotNull(flaky.RetryAt);
+        Assert.Contains("connection was reset", flaky.Error, StringComparison.Ordinal);
+
+        // Backing off (a poll interval, then two), then read.
+        Assert.Equal(["flaky", "new"], Messages(await WaitForEventsAsync(server, 2)));
+        flaky = (await ObjectsAsync(server)).Single(o => o.Key == "app/flaky.json");
+        Assert.Equal((true, false, 0, null, null), (flaky.Completed, flaky.Unreadable, flaky.Failures, flaky.RetryAt, flaky.Error));
+        Assert.Equal(3, _bucket.OpensOf("app/flaky.json"));
+    }
+
+    [Fact]
+    public async Task An_object_failing_too_often_is_given_up_until_it_changes()
+    {
+        _bucket.Put("app/broken.json", Lines("broken"));
+        _bucket.Fail("app/broken.json", _ => new IOException("The connection was reset."));
+        var server = Start(Settings());
+
+        // Tried after 1, 2, 4 and 8 poll intervals (of 1 s).
+        var broken = await UntilAsync(async () => (await ObjectsAsync(server)).SingleOrDefault(o => o.Unreadable), TimeSpan.FromSeconds(40));
+        Assert.Equal((true, S3BucketReader.MaxFailures, null), (broken.Completed, broken.Failures, broken.RetryAt));
+        await PollsAsync(2);
+        Assert.Equal(S3BucketReader.MaxFailures, _bucket.OpensOf("app/broken.json"));
+    }
+
+    [Fact]
+    public async Task An_object_over_max_object_bytes_is_read_up_to_there_and_given_up()
+    {
+        _bucket.Put("app/huge.json", Lines("one", "two", "three", "four"));
+        var line = Encoding.UTF8.GetByteCount($"{{\"message\":\"one {_run}\"}}\n");
+        var server = Start(Settings(("MaxObjectBytes", (line * 2).ToString(System.Globalization.CultureInfo.InvariantCulture))));
+
+        Assert.Equal(["one", "two"], Messages(await WaitForEventsAsync(server, 2)));
+        var row = Assert.Single(await ObjectsAsync(server));
+        Assert.Equal((true, true), (row.Completed, row.Unreadable));
+        Assert.Contains("MaxObjectBytes", row.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Blank_lines_dont_save_progress_only_stored_events_do()
+    {
+        var sink = new RecordingSink();
+        _bucket.Put("app/blank.json", Encoding.UTF8.GetBytes(new string('\n', S3BucketReader.BatchLines * 3) + $"{{\"message\":\"last {_run}\"}}\n"));
+        var server = Start(Settings(), s => s.AddSingleton<IInputSink>(sink));
+
+        await Until(async () => (await ObjectsAsync(server)).SingleOrDefault()?.Completed == true);
+        Assert.Equal([1], sink.Batches);
+    }
+
+    [Fact]
+    public async Task An_object_written_again_after_it_was_read_is_not_deleted_unread()
+    {
+        _bucket.Put("app/a.json", Lines("first"));
+        _bucket.BeforeFirstDelete = () => _bucket.Put("app/a.json", Lines("second"));
+        var server = Start(Settings(("AfterRead", "Delete")));
+
+        Assert.Equal(["first", "second"], Messages(await WaitForEventsAsync(server, 2)));
+        await Until(() => _bucket.Keys.Count == 0);
+    }
+
+    [Fact]
+    public async Task A_batch_being_stored_when_the_term_ends_is_finished_and_not_stored_again()
+    {
+        var leadership = new FakeLeadership();
+        var sink = new RecordingSink { Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        _bucket.Put("app/a.json", Lines("a"));
+        var server = Start(Settings(), s =>
+        {
+            s.AddSingleton<ILeaderElection>(leadership);
+            s.AddSingleton<IInputSink>(sink);
+        });
+
+        leadership.Lead();
+        await Until(() => sink.Calls == 1);
+        leadership.Step_down();
+        await Task.Delay(300, Ct);
+        sink.Gate.SetResult();
+        await Until(async () => (await ObjectsAsync(server)).SingleOrDefault()?.Completed == true);
+
+        leadership.Lead();
+        await PollsAsync(2);
+        Assert.Equal([1], sink.Batches);
+    }
+
+    [Fact]
+    public void The_inputs_stop_before_the_batch_writer_so_the_batches_they_drain_are_stored()
+    {
+        // Hosted services stop in reverse order: the writer must still run while the inputs finish their last batches.
+        var server = Start(Settings());
+        var services = server.Services.GetServices<IHostedService>().Select(s => s.GetType()).ToList();
+        var writer = services.IndexOf(typeof(BatchWriter));
+        Assert.True(writer >= 0);
+        Assert.True(services.IndexOf(typeof(KafkaInputs)) > writer);
+        Assert.True(services.IndexOf(typeof(S3Inputs)) > writer);
+        Assert.True(server.Services.GetRequiredService<IOptions<HostOptions>>().Value.ShutdownTimeout > KafkaConsumer.DefaultDrainTimeout + S3BucketReader.DrainTimeout);
+    }
+
+    [Fact]
+    public async Task Starting_from_now_is_the_services_time_not_the_servers()
+    {
+        // The service's clock an hour behind this server's.
+        _bucket.ServiceTime = DateTimeOffset.UtcNow.AddHours(-1);
+        _bucket.Put("app/old.json", Lines("old"), lastModified: DateTimeOffset.UtcNow.AddHours(-1).AddMinutes(-10));
+        var server = Start(Settings(("StartFrom", "Now")));
+        await PollsAsync(2);
+
+        _bucket.Put("app/new.json", Lines("new"), lastModified: DateTimeOffset.UtcNow.AddHours(-1).AddSeconds(1));
+        Assert.Equal(["new"], Messages(await WaitForEventsAsync(server, 1)));
+    }
+
+    [Fact]
+    public async Task Starting_from_now_without_the_services_time_allows_for_a_clock_ahead()
+    {
+        var before = DateTimeOffset.UtcNow;
+        var server = Start(Settings(("StartFrom", "Now")));
+        await PollsAsync(1);
+
+        using var scope = server.Services.CreateScope();
+        var since = (await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().S3Inputs.SingleAsync(Ct)).Since!.Value;
+        Assert.InRange(since, before - S3BucketReader.ClockMargin - TimeSpan.FromSeconds(1), DateTimeOffset.UtcNow - S3BucketReader.ClockMargin);
     }
 
     [Fact]
@@ -309,6 +489,22 @@ public sealed class S3InputTests : IAsyncDisposable
 
     private static async Task Until(Func<bool> condition) => await Until(() => Task.FromResult(condition()));
 
+    private static async Task<T> UntilAsync<T>(Func<Task<T?>> value, TimeSpan? timeout = null)
+        where T : class
+    {
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(20));
+        while (true)
+        {
+            if (await value() is { } result)
+            {
+                return result;
+            }
+
+            Assert.True(DateTime.UtcNow < deadline, "timed out waiting");
+            await Task.Delay(100, Ct);
+        }
+    }
+
     private static async Task Until(Func<Task<bool>> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(20);
@@ -319,10 +515,13 @@ public sealed class S3InputTests : IAsyncDisposable
         }
     }
 
-    /// <summary>One in-memory bucket; can break its first download part-way.</summary>
+    /// <summary>One in-memory bucket; can break its first download part-way, or fail an object's downloads.</summary>
     private sealed class FakeBucket : IObjectStoreFactory, IObjectStore
     {
         private readonly ConcurrentDictionary<string, (byte[] Content, string ETag, DateTimeOffset LastModified, string? ContentEncoding)> _objects = new();
+        private readonly ConcurrentDictionary<string, Func<int, Exception?>> _failures = new();
+        private readonly ConcurrentDictionary<string, int> _opens = new();
+        private readonly ConcurrentQueue<long> _offsets = new();
         private int _version;
         private int _lists;
         private int _reads;
@@ -331,8 +530,32 @@ public sealed class S3InputTests : IAsyncDisposable
 
         public int Reads => _reads;
 
+        /// <summary>The offsets downloads asked for, in order.</summary>
+        public List<long> Offsets => [.. _offsets];
+
         /// <summary>The first download throws after this many bytes.</summary>
         public int? BreakFirstReadAfter { get; set; }
+
+        /// <summary>What <see cref="ServiceTimeAsync"/> says (null: the service gives no time).</summary>
+        public DateTimeOffset? ServiceTime { get; set; }
+
+        /// <summary>Runs before the first delete (to write the object again, say).</summary>
+        public Action? BeforeFirstDelete { get; set; }
+
+        public int OpensOf(string key) => _opens.GetValueOrDefault(key);
+
+        /// <summary>Downloads of <paramref name="key"/> throw what <paramref name="failure"/> gives for the attempt (1, 2, ...), if anything.</summary>
+        public void Fail(string key, Func<int, Exception?>? failure)
+        {
+            if (failure is null)
+            {
+                _failures.TryRemove(key, out _);
+            }
+            else
+            {
+                _failures[key] = failure;
+            }
+        }
 
         public List<string> Keys => [.. _objects.Keys.Order(StringComparer.Ordinal)];
 
@@ -351,31 +574,56 @@ public sealed class S3InputTests : IAsyncDisposable
             }
         }
 
-        public Task<ObjectContent> OpenAsync(string key, string etag, CancellationToken cancellationToken)
+        public Task<DateTimeOffset?> ServiceTimeAsync(string prefix, CancellationToken cancellationToken) => Task.FromResult(ServiceTime);
+
+        public Task<ObjectContent> OpenAsync(string key, string etag, long offset, CancellationToken cancellationToken)
         {
+            var attempt = _opens.AddOrUpdate(key, 1, (_, n) => n + 1);
+            if (_failures.TryGetValue(key, out var fail) && fail(attempt) is { } failure)
+            {
+                throw failure;
+            }
+
             if (!_objects.TryGetValue(key, out var o) || o.ETag != etag)
             {
                 throw new ObjectGoneException(key);
             }
 
-            Stream stream = new MemoryStream(o.Content);
+            _offsets.Enqueue(offset);
+            Stream stream = new MemoryStream(o.Content, (int)offset, o.Content.Length - (int)offset);
             if (Interlocked.Increment(ref _reads) == 1 && BreakFirstReadAfter is { } after)
             {
                 stream = new BreakingStream(stream, after);
             }
 
-            return Task.FromResult(new ObjectContent(stream, o.ContentEncoding, null));
+            return Task.FromResult(new ObjectContent(stream, o.ContentEncoding, null, offset));
         }
 
-        public Task DeleteAsync(string key, CancellationToken cancellationToken)
+        public Task DeleteAsync(string key, string etag, CancellationToken cancellationToken)
         {
+            if (BeforeFirstDelete is { } before)
+            {
+                BeforeFirstDelete = null;
+                before();
+            }
+
+            if (_objects.TryGetValue(key, out var o) && o.ETag != etag)
+            {
+                throw new ObjectGoneException(key);
+            }
+
             _objects.TryRemove(key, out _);
             return Task.CompletedTask;
         }
 
-        public Task MoveAsync(string key, string destinationKey, CancellationToken cancellationToken)
+        public Task MoveAsync(string key, string etag, string destinationKey, CancellationToken cancellationToken)
         {
-            if (_objects.TryRemove(key, out var o))
+            if (_objects.TryGetValue(key, out var o) && o.ETag != etag)
+            {
+                throw new ObjectGoneException(key);
+            }
+
+            if (_objects.TryRemove(key, out o))
             {
                 _objects[destinationKey] = o;
             }
@@ -385,6 +633,30 @@ public sealed class S3InputTests : IAsyncDisposable
 
         public void Dispose()
         {
+        }
+    }
+
+    /// <summary>Records the size of each batch it's given (empty ones too) and stores nothing; can hold the stores (<see cref="Gate"/>).</summary>
+    private sealed class RecordingSink : IInputSink
+    {
+        private readonly ConcurrentQueue<int> _batches = new();
+        private int _calls;
+
+        public TaskCompletionSource? Gate { get; init; }
+
+        public int Calls => _calls;
+
+        public List<int> Batches => [.. _batches];
+
+        public async Task StoreAsync(IReadOnlyList<TellTail.Core.Events.LogEvent> events, string? apiKey, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            if (Gate is not null)
+            {
+                await Gate.Task.WaitAsync(cancellationToken);
+            }
+
+            _batches.Enqueue(events.Count);
         }
     }
 

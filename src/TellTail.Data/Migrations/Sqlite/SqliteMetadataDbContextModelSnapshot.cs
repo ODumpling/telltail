@@ -882,8 +882,21 @@ namespace TellTail.Data.Migrations.Sqlite
                         .HasMaxLength(200)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("Error")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Failures")
+                        .HasColumnType("INTEGER");
+
                     b.Property<long>("Lines")
                         .HasColumnType("INTEGER");
+
+                    b.Property<long>("Offset")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTimeOffset?>("RetryAt")
+                        .HasColumnType("TEXT");
 
                     b.Property<bool>("Unreadable")
                         .HasColumnType("INTEGER");

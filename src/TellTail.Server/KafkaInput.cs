@@ -27,6 +27,14 @@ public static class KafkaIngest
 /// The configured Kafka consumers (<see cref="KafkaInputOptions"/>), one <see cref="KafkaConsumer"/> each. Every node
 /// runs them: the consumer group spreads the topics' partitions over the nodes, and over again when one joins or leaves.
 /// </summary>
+/// <summary>
+/// The configured Kafka consumers (<see cref="KafkaInputOptions"/>), one <see cref="KafkaConsumer"/> each. Every node
+/// runs them: the consumer group spreads the topics' partitions over the nodes, and over again when one joins or leaves.
+/// </summary>
+/// <remarks>
+/// Stopping, each consumer gets up to <see cref="KafkaConsumer.DefaultDrainTimeout"/> to finish storing the batch it is
+/// storing and commit it: registered after the <see cref="BatchWriter"/>, this stops first, while the writer still runs.
+/// </remarks>
 internal sealed class KafkaInputs(
     IOptions<KafkaInputOptions> options,
     IOptions<ClusterOptions> cluster,
@@ -40,11 +48,8 @@ internal sealed class KafkaInputs(
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var clientId = $"telltail-{cluster.Value.Node}";
-        var consumers = options.Value.Consumers.Select(o => new KafkaConsumer(
-            o, clients, sink, metrics.Kafka, statuses.Get("kafka", o.Name!), clientId, time, loggers.CreateLogger<KafkaConsumer>()));
-        // Their own threads: Consume blocks.
-        return Task.WhenAll(consumers.Select(c => Task.Factory.StartNew(
-            () => c.RunAsync(stoppingToken), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap()));
+        return Task.WhenAll(options.Value.Consumers.Select(o => new KafkaConsumer(
+            o, clients, sink, metrics.Kafka, statuses.Get("kafka", o.Name!), clientId, time, loggers.CreateLogger<KafkaConsumer>()).Start(stoppingToken)));
     }
 }
 
@@ -94,15 +99,22 @@ internal interface IKafkaClientFactory
 /// </summary>
 /// <remarks>
 /// <list type="bullet">
+/// <item>It runs on a thread of its own (<see cref="Start"/>), not the thread pool's: the client's calls block, and so does
+/// waiting for a batch to be stored.</item>
 /// <item>Messages that can't be read (and those over <see cref="KafkaConsumerOptions.MaxMessageBytes"/>) are counted and
 /// committed with the batch: they never hold up their partition.</item>
 /// <item>A batch that can't be stored (the store failed, the API key is revoked) isn't committed: its partitions are read
-/// again from its first messages after a back-off (1 s, doubling to 30 s).</item>
-/// <item>While the ingest queue is full, the assigned partitions are paused and the client is still polled (so the
-/// group keeps this member); a partition assigned meanwhile is paused too.</item>
+/// again from its first messages after a back-off (1 s, doubling to 30 s). One the store keeps refusing is read again
+/// until it takes it, holding up its partitions (the <c>inputs</c> health check says why).</item>
+/// <item>While a batch is being stored for longer than <see cref="PauseAfter"/> (the ingest queue is full, or the store is
+/// slow), the assigned partitions are paused and the client is still polled, so the group keeps this member however long
+/// the store takes; a partition assigned meanwhile is paused too.</item>
 /// <item>Partitions revoked before their messages were stored are dropped from the batch (their next owner reads them);
-/// those revoked while it was being stored aren't committed, so their next owner stores them again: a rebalance, or a
-/// node stopping, can store messages twice. So can a commit that fails.</item>
+/// those revoked while it was being stored aren't committed, so their next owner stores them again: a rebalance can store
+/// messages twice. So can a commit that fails, or a node that stops while storing a batch for longer than
+/// <see cref="DrainTimeout"/>.</item>
+/// <item>Stopping, the batch being stored gets up to <see cref="DrainTimeout"/> to be stored and committed; then the client
+/// leaves the group (<see cref="IKafkaClient.Close"/>), so its partitions go to the other members at once.</item>
 /// <item>A client failure (a fatal error, a broker refusing the group) closes the client and starts it again after the
 /// back-off.</item>
 /// </list>
@@ -123,18 +135,61 @@ internal sealed partial class KafkaConsumer(
     internal static readonly TimeSpan PollTimeout = TimeSpan.FromMilliseconds(500);
     internal static readonly TimeSpan MinBackOff = TimeSpan.FromSeconds(1);
     internal static readonly TimeSpan MaxBackOff = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>An error is cleared once this old with no new one while the client is idle (it recovered, or has nothing to read).</summary>
+    internal static readonly TimeSpan RecoveredAfter = TimeSpan.FromMinutes(1);
+
     private static readonly TimeSpan WarningInterval = TimeSpan.FromMinutes(1);
-    private static readonly TimeSpan RoomPoll = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan PausedPoll = TimeSpan.FromMilliseconds(100);
 
     private readonly string _name = options.Name!;
     private readonly List<(string Name, System.Text.Json.JsonElement Value)> _properties = InputPayloads.Properties(options.Properties);
     private readonly List<TopicPartition> _paused = [];
+    private readonly HashSet<TopicPartition> _revokedWhileStoring = [];
     private TimeSpan _backOff = MinBackOff;
     private string? _fatal;
     private DateTimeOffset _warnedAt = DateTimeOffset.MinValue;
 
+    /// <summary>Stopping, how long the batch being stored may take before it is given up (not committed).</summary>
+    internal TimeSpan DrainTimeout { get; init; } = DefaultDrainTimeout;
+
+    /// <summary>How long a batch is waited for before the partitions are paused and the client polled while it's stored.</summary>
+    internal TimeSpan PauseAfter { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>Runs <see cref="Run"/> on a thread of its own; the task completes when it returns.</summary>
+    public Task Start(CancellationToken stoppingToken) => OnOwnThread($"kafka-{_name}", () => Run(stoppingToken));
+
+    /// <summary>Runs <paramref name="action"/> on a new (background) thread; the task completes, faults or is cancelled with it.</summary>
+    internal static Task OnOwnThread(string name, Action action)
+    {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+                done.SetResult();
+            }
+            catch (OperationCanceledException ex)
+            {
+                done.SetCanceled(ex.CancellationToken);
+            }
+            catch (Exception ex)
+            {
+                done.SetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = name,
+        };
+        thread.Start();
+        return done.Task;
+    }
+
     /// <summary>Runs until <paramref name="stoppingToken"/> fires, starting the client again after a failure.</summary>
-    public async Task RunAsync(CancellationToken stoppingToken)
+    public void Run(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -144,8 +199,8 @@ internal sealed partial class KafkaConsumer(
                 _fatal = null;
                 client = clients.Create(options, clientId, OnClientError);
                 client.Subscribe(options.TopicList);
-                LogStarted(_name, string.Join(", ", options.TopicList), options.GroupId);
-                await ConsumeAsync(client, stoppingToken);
+                LogStarted(_name, string.Join(", ", options.TopicList), options.EffectiveGroupId);
+                Consume(client, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -155,11 +210,13 @@ internal sealed partial class KafkaConsumer(
                 metrics.Failed(_name, "client");
                 status.Failed(time.GetUtcNow(), $"The Kafka client failed: {ex.Message}");
                 LogClientFailed(ex, _name, _backOff);
-                await BackOffAsync(stoppingToken);
+                BackOff(stoppingToken);
             }
             finally
             {
                 Close(client);
+                _paused.Clear();
+                _revokedWhileStoring.Clear();
             }
         }
     }
@@ -184,7 +241,7 @@ internal sealed partial class KafkaConsumer(
     }
 
     /// <summary>Consumes until stopped (throws <see cref="OperationCanceledException"/>) or the client fails.</summary>
-    internal async Task ConsumeAsync(IKafkaClient client, CancellationToken cancellationToken)
+    internal void Consume(IKafkaClient client, CancellationToken cancellationToken)
     {
         var pending = new List<KafkaRecord>();
         long bytes = 0;
@@ -195,11 +252,7 @@ internal sealed partial class KafkaConsumer(
             var now = time.GetUtcNow();
             var wait = pending.Count == 0 ? PollTimeout : Clamp(deadline - now);
             var record = client.Consume(wait);
-            if (_fatal is { } fatal)
-            {
-                throw new KafkaException(new Error(ErrorCode.Local_Fatal, fatal, isFatal: true));
-            }
-
+            ThrowIfFatal();
             DropRevoked(client, pending);
             if (record is not null)
             {
@@ -214,28 +267,34 @@ internal sealed partial class KafkaConsumer(
 
             if (pending.Count > 0 && (pending.Count >= options.MaxBatchMessages || bytes >= MaxBatchBytes || time.GetUtcNow() >= deadline))
             {
-                await FlushAsync(client, pending, bytes, cancellationToken);
-
-                // Off the thread that completed the store (its continuation may run inline): this loop only yields here.
-                await Task.Yield();
+                Flush(client, pending, bytes, cancellationToken);
                 pending.Clear();
                 bytes = 0;
                 deadline = DateTimeOffset.MaxValue;
             }
 
             status.Backlog = client.Lag() ?? -1;
-            if (record is null && client.Assignment.Count > 0)
+            if (record is null)
             {
-                // Idle and still assigned partitions a while after an error: the client recovered from it.
-                status.Recovered(time.GetUtcNow(), WarningInterval);
+                // Idle a while after an error, with no new one: the client recovered from it (or, assigned no partition,
+                // has nothing to read and nothing failing).
+                status.Recovered(time.GetUtcNow(), RecoveredAfter);
             }
         }
     }
 
     private static TimeSpan Clamp(TimeSpan wait) => wait <= TimeSpan.Zero ? TimeSpan.Zero : wait > PollTimeout ? PollTimeout : wait;
 
+    private void ThrowIfFatal()
+    {
+        if (_fatal is { } fatal)
+        {
+            throw new KafkaException(new Error(ErrorCode.Local_Fatal, fatal, isFatal: true));
+        }
+    }
+
     /// <summary>Stores <paramref name="batch"/>, then commits its offsets; on failure, rewinds its partitions to read it again.</summary>
-    private async Task FlushAsync(IKafkaClient client, List<KafkaRecord> batch, long bytes, CancellationToken cancellationToken)
+    private void Flush(IKafkaClient client, List<KafkaRecord> batch, long bytes, CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
         var events = new List<LogEvent>();
@@ -256,34 +315,51 @@ internal sealed partial class KafkaConsumer(
             malformed += InputPayloads.DecodeMessage(value, options.Format, now, events);
         }
 
-        try
+        // Stopping doesn't cancel the store at once: it gets DrainTimeout to finish, so its offsets can be committed.
+        using var storing = new CancellationTokenSource();
+        using (cancellationToken.Register(() => storing.CancelAfter(DrainTimeout)))
         {
-            await sink.StoreAsync(InputPayloads.WithProperties(events, _properties), options.ApiKey, c => WaitForRoom(client, c), cancellationToken);
-        }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            metrics.Failed(_name, "store");
-            status.Failed(time.GetUtcNow(), ex is InputKeyException ? ex.Message : $"Storing a batch failed: {ex.Message}");
-            LogStoreFailed(ex, _name, batch.Count, _backOff);
-            DropRevoked(client, batch);
-            var assigned = client.Assignment.ToHashSet();
-            foreach (var first in batch.GroupBy(r => r.Partition).Select(g => new TopicPartitionOffset(g.Key, g.Min(r => r.Offset))))
+            var store = sink.StoreAsync(InputPayloads.WithProperties(events, _properties), options.ApiKey, storing.Token);
+            WaitWhilePolling(client, store);
+            try
             {
-                if (assigned.Contains(first.TopicPartition))
-                {
-                    client.Seek(first);
-                }
+                store.GetAwaiter().GetResult();
             }
+            catch (OperationCanceledException) when (storing.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+            {
+                // Stopping, and the batch wasn't stored in time (or the queue no longer takes any): not committed, its next
+                // owner reads it again.
+                ResumePaused(client);
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                metrics.Failed(_name, "store");
+                status.Failed(time.GetUtcNow(), ex is InputKeyException ? ex.Message : $"Storing a batch failed: {ex.Message}");
+                LogStoreFailed(ex, _name, batch.Count, _backOff);
+                DropRevoked(client, batch);
+                var assigned = client.Assignment.ToHashSet();
+                foreach (var first in batch.GroupBy(r => r.Partition).Select(g => new TopicPartitionOffset(g.Key, g.Min(r => r.Offset))))
+                {
+                    if (assigned.Contains(first.TopicPartition))
+                    {
+                        client.Seek(first);
+                    }
+                }
 
-            ResumePaused(client);
-            await BackOffAsync(cancellationToken);
-            return;
+                ResumePaused(client);
+                BackOff(cancellationToken);
+                return;
+            }
         }
-
-        ResumePaused(client);
 
         // Revoked while being stored: no longer this member's to commit (their next owner reads them again).
         DropRevoked(client, batch);
+        ResumePaused(client);
+        metrics.Consumed(_name, batch.Count, bytes);
+        metrics.Malformed(_name, malformed, "invalid");
+        metrics.Malformed(_name, tooLarge, "too_large");
+        metrics.Stored(_name, events.Count);
         var offsets = batch.GroupBy(r => r.Partition).Select(g => new TopicPartitionOffset(g.Key, g.Max(r => r.Offset) + 1)).ToList();
         if (offsets.Count > 0)
         {
@@ -293,7 +369,7 @@ internal sealed partial class KafkaConsumer(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Stored: the next owner of these partitions may read (and store) them again.
+                // Stored (and counted): the next owner of these partitions may read (and store) them again.
                 metrics.Failed(_name, "commit");
                 status.Failed(time.GetUtcNow(), $"Committing offsets failed: {ex.Message}");
                 LogCommitFailed(ex, _name);
@@ -301,39 +377,44 @@ internal sealed partial class KafkaConsumer(
             }
         }
 
-        metrics.Consumed(_name, batch.Count, bytes);
-        metrics.Malformed(_name, malformed, "invalid");
-        metrics.Malformed(_name, tooLarge, "too_large");
-        metrics.Stored(_name, events.Count);
         status.Succeeded(time.GetUtcNow());
         _backOff = MinBackOff;
     }
 
     /// <summary>
-    /// The ingest queue is full: pause the assigned partitions and poll the client a moment (it stays in its group). A
-    /// message from a partition assigned since is put back (read again from it) and its partition paused too.
+    /// Waits for <paramref name="store"/>; after <see cref="PauseAfter"/>, pauses the assigned partitions and polls the
+    /// client while it waits, so the group keeps this member (a slow store would otherwise outlast
+    /// <c>max.poll.interval.ms</c>). A message from a partition assigned since is put back (read again from it) and its
+    /// partition paused too.
     /// </summary>
-    private Task WaitForRoom(IKafkaClient client, CancellationToken cancellationToken)
+    private void WaitWhilePolling(IKafkaClient client, Task store)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var unpaused = client.Assignment.Except(_paused).ToList();
+        if (Task.WaitAny([store], PauseAfter) >= 0)
+        {
+            return;
+        }
+
+        while (!store.IsCompleted)
+        {
+            Pause(client, client.Assignment);
+            if (client.Consume(PausedPoll) is { } record)
+            {
+                client.Seek(new TopicPartitionOffset(record.Partition, record.Offset));
+                Pause(client, [record.Partition]);
+            }
+
+            PruneRevoked(client.TakeRevoked(), keep: true);
+        }
+    }
+
+    private void Pause(IKafkaClient client, IReadOnlyList<TopicPartition> partitions)
+    {
+        var unpaused = partitions.Except(_paused).ToList();
         if (unpaused.Count > 0)
         {
             client.Pause(unpaused);
             _paused.AddRange(unpaused);
         }
-
-        if (client.Consume(RoomPoll) is { } record)
-        {
-            client.Seek(new TopicPartitionOffset(record.Partition, record.Offset));
-            if (!_paused.Contains(record.Partition))
-            {
-                client.Pause([record.Partition]);
-                _paused.Add(record.Partition);
-            }
-        }
-
-        return Task.CompletedTask;
     }
 
     private void ResumePaused(IKafkaClient client)
@@ -352,23 +433,46 @@ internal sealed partial class KafkaConsumer(
         }
     }
 
-    private static void DropRevoked(IKafkaClient client, List<KafkaRecord> batch)
+    /// <summary>Drops the messages of the partitions revoked since the last call from <paramref name="batch"/>.</summary>
+    private void DropRevoked(IKafkaClient client, List<KafkaRecord> batch)
     {
-        var revoked = client.TakeRevoked();
+        var revoked = PruneRevoked(client.TakeRevoked(), keep: false);
         if (revoked.Count > 0)
         {
-            var set = revoked.ToHashSet();
-            batch.RemoveAll(r => set.Contains(r.Partition));
+            batch.RemoveAll(r => revoked.Contains(r.Partition));
         }
     }
 
-    private async Task BackOffAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Forgets that revoked partitions are paused (they're no longer this member's to resume). With
+    /// <paramref name="keep"/> (while a batch is stored), remembers them for the next <see cref="DropRevoked"/>; else
+    /// returns them with those remembered.
+    /// </summary>
+    private HashSet<TopicPartition> PruneRevoked(IReadOnlyList<TopicPartition> revoked, bool keep)
+    {
+        _revokedWhileStoring.UnionWith(revoked);
+        if (_revokedWhileStoring.Count > 0)
+        {
+            _paused.RemoveAll(_revokedWhileStoring.Contains);
+        }
+
+        if (keep)
+        {
+            return [];
+        }
+
+        var all = _revokedWhileStoring.ToHashSet();
+        _revokedWhileStoring.Clear();
+        return all;
+    }
+
+    private void BackOff(CancellationToken cancellationToken)
     {
         var delay = _backOff;
         _backOff = _backOff * 2 > MaxBackOff ? MaxBackOff : _backOff * 2;
         try
         {
-            await Task.Delay(delay, time, cancellationToken);
+            Task.Delay(delay, time, cancellationToken).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -419,18 +523,27 @@ internal sealed partial class ConfluentKafkaClientFactory(IHostEnvironment envir
 
     /// <summary>
     /// The client settings: <see cref="KafkaConsumerOptions.Settings"/>, then the consumer's own (which win): offsets are
-    /// committed by the consumer only, after storing.
+    /// committed by the consumer only, after storing. <c>receive.message.max.bytes</c>, unless set, is raised to fit a
+    /// message of <see cref="KafkaConsumerOptions.MaxMessageBytes"/> (one larger than it can't be fetched at all, so would
+    /// stop its partition rather than be skipped).
     /// </summary>
     internal static ConsumerConfig Config(KafkaConsumerOptions options, string clientId, string contentRoot)
     {
-        var config = new ConsumerConfig { PartitionAssignmentStrategy = PartitionAssignmentStrategy.CooperativeSticky };
+        var config = new ConsumerConfig();
         foreach (var (name, value) in options.Settings)
         {
             config.Set(name.Trim(), value);
         }
 
+        if (!options.Settings.Keys.Any(k => string.Equals(k.Trim(), KafkaInputOptionsValidator.ReceiveMessageMaxBytes, StringComparison.OrdinalIgnoreCase)))
+        {
+            config.ReceiveMessageMaxBytes = Math.Max(
+                KafkaInputOptionsValidator.DefaultReceiveMessageMaxBytes, options.MaxMessageBytes + KafkaInputOptionsValidator.ReceiveOverheadBytes);
+        }
+
+        config.PartitionAssignmentStrategy = PartitionAssignmentStrategy.CooperativeSticky;
         config.BootstrapServers = options.BootstrapServers!.Trim();
-        config.GroupId = options.GroupId.Trim();
+        config.GroupId = options.EffectiveGroupId;
         config.ClientId = clientId;
         config.EnableAutoCommit = false;
         config.EnableAutoOffsetStore = false;
