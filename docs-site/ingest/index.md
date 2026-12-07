@@ -1,13 +1,14 @@
 # Sending data
 
-TellTail accepts structured log events, trace spans and metrics over these endpoints:
+TellTail accepts structured log events, trace spans, metrics and profiles over these endpoints:
 
 | Format | Endpoint | Signals |
 | --- | --- | --- |
 | [CLEF](/ingest/http#clef) (newline-delimited compact JSON) | `POST /ingest/clef`, `POST /api/events/raw` | Logs |
 | [Generic JSON](/ingest/http#generic-json) | `POST /api/ingest/json` | Logs |
-| [OTLP over HTTP](/ingest/otlp#otlp-http) (protobuf or JSON) | `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics` | Logs, traces, metrics |
-| [OTLP over gRPC](/ingest/otlp#otlp-grpc) | port `4317` | Logs, traces, metrics |
+| [OTLP over HTTP](/ingest/otlp#otlp-http) (protobuf or JSON) | `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics`, `POST /v1development/profiles` | Logs, traces, metrics, profiles |
+| [OTLP over gRPC](/ingest/otlp#otlp-grpc) | port `4317` | Logs, traces, metrics, profiles |
+| [pprof](/features/profiles#sending-pprof) (`profile.proto`, gzipped or not) | `POST /ingest/pprof` | Profiles |
 | [Syslog](/ingest/syslog) (RFC 5424, RFC 3164) | UDP, TCP or TLS ports you configure (off by default; no API key) | Logs |
 | [GELF](/ingest/gelf) (GELF 1.1 JSON) | `POST /ingest/gelf`; UDP (compressed, chunked), TCP or TLS ports you configure (off by default; no API key) | Logs |
 

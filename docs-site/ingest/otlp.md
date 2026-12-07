@@ -1,10 +1,10 @@
 # OpenTelemetry (OTLP)
 
-TellTail is an OTLP endpoint for **logs**, **traces** and **metrics**. Point an OpenTelemetry SDK or Collector at it over HTTP or gRPC and send the API key as a header.
+TellTail is an OTLP endpoint for **logs**, **traces**, **metrics** and (in development upstream) **profiles**. Point an OpenTelemetry SDK or Collector at it over HTTP or gRPC and send the API key as a header.
 
 ## OTLP/HTTP
 
-- `POST /v1/logs`, `POST /v1/traces` and `POST /v1/metrics` on the main port (`5341`).
+- `POST /v1/logs`, `POST /v1/traces` and `POST /v1/metrics` on the main port (`5341`). Profiles go to `POST /v1development/profiles`, the path OTLP/HTTP exporters use while the signal is in development.
 - Binary protobuf (`Content-Type: application/x-protobuf`) or OTLP/JSON (`application/json`), optionally `Content-Encoding: gzip`.
 - Responses follow the OTLP/HTTP spec in the request's encoding: `200` with an export response (with `partial_success` when some records were rejected), or an error with a `google.rpc.Status` body: `400` malformed, `413` too large, `415` unsupported content type or encoding, `429`/`503` + `Retry-After` when the ingest queue is full or the server is stopping.
 
@@ -32,7 +32,7 @@ curl -X POST http://localhost:5341/v1/logs \
 ## OTLP/gRPC
 
 - Port `4317`, plaintext HTTP/2 (put a gRPC-capable TLS proxy in front for TLS, or use an `https` URL with a configured certificate). With `Kestrel:Endpoints` configured, the listener is added to those endpoints.
-- The logs, trace and metrics `Export` methods; gzip compression is supported.
+- The logs, trace, metrics and profiles `Export` methods; gzip compression is supported.
 - The API key goes in the `authorization` metadata (`Bearer tt_...`).
 - `Ingest:OtlpGrpcUrl` sets the listener (default `http://*:4317`); an empty value turns gRPC ingest off. Docker images must publish the port (`-p 4317:4317`).
 
@@ -72,7 +72,7 @@ service:
       exporters: [otlphttp/telltail]
 ```
 
-For gRPC use the `otlp` exporter with `endpoint: telltail:4317` and `tls: { insecure: true }`.
+For gRPC use the `otlp` exporter with `endpoint: telltail:4317` and `tls: { insecure: true }`. For a profiles pipeline see [Profiles](/features/profiles#from-an-opentelemetry-collector).
 
 ## How OTLP maps to events
 
@@ -104,6 +104,28 @@ Each data point is stored with its metric's name, description, unit and type, it
 Integer values are stored as doubles (exact up to 2^53). A point without a time is stored at the time received; one without a start time has an unknown start (cumulative resets are then only detected by a monotonic value dropping). Points flagged as having no recorded value are skipped. Rejected and counted in `partial_success`: points without a value, with a value (or histogram sum, min or max) that isn't a finite number, histograms whose bucket counts don't match their bounds or whose bounds aren't finite and increasing, histograms with more than 1024 buckets, histograms whose count, or bucket counts added up, are over 2^63 - 1, histograms whose bucket counts (with an exponential histogram's zero count) don't add up to their count, and exponential histograms whose zero threshold is negative or not a finite number, or with a bucket that starts past the largest double (the error names the bucket).
 
 Metric data points share the ingest queue, request limits, [API key settings](/ingest/#api-keys) (applied properties and the key id; a key's minimum level doesn't apply) and [redaction](/ingest/redaction) with logs and spans. [Parsing pipelines](/ingest/pipelines) and [ingest filters](/ingest/filters) are for events only.
+
+## How OTLP maps to profiles
+
+Profiles use the request's shared dictionary (strings, functions, locations, stacks, links, attributes): every sample is resolved through it into a stack of function names, stored as described in [How samples are stored](/features/profiles#how-samples-are-stored).
+
+| OTLP | TellTail |
+| --- | --- |
+| Profile `sample_type` (type and unit) | The profile type, e.g. `cpu` `nanoseconds`. A profile without one is rejected |
+| Sample `stack_index` → locations → lines | The stack, root first: each line's function name (inlined functions are frames of their own); a location without lines is its mapping's file name and address |
+| Sample values | Added up; a sample with timestamps and no values counts one per timestamp |
+| Sample `link_index` | The sample's trace and span ids (for [View profile](/features/profiles#from-a-trace)) |
+| Profile and sample attributes | Labels (a sample's win); `trace_id`/`span_id` attributes link like a link |
+| `time_unix_nano`, `duration_nano` | When the profile started and how long it ran; no time: the time received |
+| `profile_id` | Kept to count profiles; generated when empty |
+| `original_payload` with `original_payload_format` `pprof` | Read as pprof when the profile has no samples of its own |
+| Resource attributes | `service.name` → service, `deployment.environment.name` (or `deployment.environment`) → environment, the rest kept with each sample |
+
+A profile with a reference past the end of a dictionary table, or a malformed `original_payload`, is rejected whole and counted in `partial_success` (`rejected_profiles`); the request's other profiles are kept. OTLP/JSON requests follow the same rules as for logs and traces (ids in hex).
+
+### Protocol versions
+
+The profiles protocol is still in development upstream (`v1development`): its messages change between releases, and the path moves to `/v1/profiles` once it is stable. TellTail implements one version at a time, currently that of opentelemetry-proto 1.11.1, and says in the [changelog](https://github.com/ODumpling/telltail/blob/main/CHANGELOG.md) when it moves to another. A client built on another version may send fields TellTail reads differently or not at all, so keep the Collector or profiler on a release that uses the same version (or send pprof, which doesn't change).
 
 ## Limits
 
