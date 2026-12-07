@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 
@@ -8,6 +9,9 @@ public static class ComputedFieldStore
 {
     /// <summary>Postgres advisory lock key of <see cref="LockComputedFieldsAsync"/> (see Cluster's list of keys).</summary>
     public const long LockKey = 0x5454_4C45_4144_0006;
+
+    // The transactions that hold the lock, so taking it again inside one does nothing.
+    private static readonly ConditionalWeakTable<IDbContextTransaction, object> Holders = [];
 
     /// <summary>
     /// Every computed field, for parsing a query (<see cref="TellTail.Query.TqlParser.Parse"/>). Read for each query
@@ -32,11 +36,19 @@ public static class ComputedFieldStore
     /// <see cref="ComputedFieldLock.CommitAsync"/>. It opens the transaction the change runs in, which holds a
     /// database-wide lock until it ends (Postgres: a transaction-scoped advisory lock; SQLite: <c>BEGIN IMMEDIATE</c>,
     /// the write lock). Inside a transaction already open (a template import), it joins that one: the lock is then held,
-    /// and the change committed, with it.
+    /// and the change committed, with it. Taking it again inside a transaction that holds it does nothing: a template
+    /// import takes it before its first write, and the saves it makes join it (taken only at the first save that uses
+    /// <c>$name</c>, with row locks from earlier saves held, it could deadlock with a change holding it that waits for
+    /// one of those rows).
     /// </summary>
     public static async Task<ComputedFieldLock> LockComputedFieldsAsync(this MetadataDbContext db, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(db);
+        if (db.HoldsComputedFieldLock())
+        {
+            return new ComputedFieldLock(null);
+        }
+
         var transaction = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(cancellationToken) : null;
         try
         {
@@ -55,6 +67,7 @@ public static class ComputedFieldStore
                 }
             }
 
+            Holders.AddOrUpdate(db.Database.CurrentTransaction!, new());
             return new ComputedFieldLock(transaction);
         }
         catch
@@ -66,6 +79,13 @@ public static class ComputedFieldStore
 
             throw;
         }
+    }
+
+    /// <summary>Whether <paramref name="db"/>'s open transaction holds <see cref="LockComputedFieldsAsync"/>.</summary>
+    public static bool HoldsComputedFieldLock(this MetadataDbContext db)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        return db.Database.CurrentTransaction is { } current && Holders.TryGetValue(current, out _);
     }
 }
 

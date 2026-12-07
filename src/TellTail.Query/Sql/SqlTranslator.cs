@@ -521,7 +521,7 @@ public static partial class SqlTranslator
                 case TqlFunction.Extract:
                     {
                         var pattern = ((StringLiteral)arguments[1]).Value;
-                        var groups = TqlRegex.Compile(pattern).Groups;
+                        var groups = TqlRegex.CompileExtract(pattern).Groups;
                         return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), groups);
                     }
                 default:

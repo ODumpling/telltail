@@ -147,7 +147,7 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
         return new(field);
     }
 
-    // A unique name taken meanwhile (by another request) is a name error, as if it had been taken before.
+    // No other change can take the name meanwhile: the lock is held from the name check to the commit.
     private async Task<ComputedFieldChange> SaveAsync(ComputedField field, ComputedField? before, ComputedFieldLock locked, CancellationToken cancellationToken)
     {
         try
@@ -159,16 +159,6 @@ public sealed class ComputedFieldService(MetadataDbContext db, TimeProvider time
         {
             db.ChangeTracker.Clear();
             return new(null);
-        }
-        catch (DbUpdateException)
-        {
-            db.ChangeTracker.Clear();
-            if (await NameTakenAsync(field.NormalizedName, field.Id, cancellationToken))
-            {
-                return new(null, Errors: new() { ["name"] = [Taken(field.Name)] });
-            }
-
-            throw;
         }
 
         return new(field, before);

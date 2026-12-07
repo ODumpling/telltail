@@ -29,7 +29,7 @@ The docs' examples use these fields:
 | `$route` | Expression | `Http.Route` |
 | `$outcome` | Expression | `if StatusCode >= 500 then 'error' else 'ok'` |
 
-A regular expression field is the expression `extract(source, 'pattern')` (see [`extract()`](/query/reference#functions)), so the two kinds behave alike: the pattern has the syntax of `matches`, and a capturing group that can match empty text can't be repeated (`([a-z]*)+`; see [`extract()`](/query/reference#functions)). Errors point at the part of the pattern or expression that is wrong.
+A regular expression field is the expression `extract(source, 'pattern')` (see [`extract()`](/query/reference#functions)), so the two kinds behave alike: the pattern has the syntax of `matches`, and a capturing group that can match empty text can't be inside a repeat that can match empty text and run more than once (`([a-z]*)+`; see [`extract()`](/query/reference#functions)). Errors point at the part of the pattern or expression that is wrong.
 
 Computed fields work at query time, on events as stored. To store fields on events as they arrive instead (and query them as ordinary properties), use an `extract` processor in a [parsing pipeline](/ingest/pipelines): it takes named groups and named patterns such as `%{int:status}`, and applies only to events ingested after it is set up.
 
@@ -56,7 +56,7 @@ What uses a field reads its definition every time it runs. So that an edit can't
 - can't be deleted or renamed (changing only the case of its name is fine);
 - can't be redefined so that any of them stops being a valid query (for example, from text to a number while a signal compares it with text).
 
-The refusal names what uses it; change those first. These checks run one at a time with saves of signals, alert rules and dashboards that use computed fields, also across the nodes of a scaled deployment, so a signal saved at the same moment as a field is deleted either is refused (the field is gone) or blocks the delete. Saved workspace queries and query history aren't checked: like any query, one that names a field that no longer exists fails with an error saying so.
+The refusal names what uses it; change those first. These checks run one at a time with saves of signals, alert rules and dashboards that use computed fields and with template imports, also across the nodes of a scaled deployment, so a signal saved at the same moment as a field is deleted either is refused (the field is gone) or blocks the delete. Saved workspace queries and query history aren't checked: like any query, one that names a field that no longer exists fails with an error saying so.
 
 ## Limits
 

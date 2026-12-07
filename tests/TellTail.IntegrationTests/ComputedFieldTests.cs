@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -6,12 +7,17 @@ using System.Threading.Channels;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Alerts;
+using TellTail.Core.Events;
 using TellTail.Data;
 using TellTail.Data.Computed;
+using TellTail.Data.Dashboards;
 using TellTail.Data.Signals;
 using TellTail.Data.Users;
+using TellTail.Query;
 using TellTail.Server;
 using static TellTail.Server.ComputedFieldEndpoints;
 
@@ -221,6 +227,95 @@ public sealed class ComputedFieldTests : IAsyncDisposable
         }
 
         return await waiting;
+    }
+
+    [Fact]
+    public async Task Taking_the_lock_again_in_the_transaction_holding_it_does_nothing()
+    {
+        await using var scope = _server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+        Assert.False(db.HoldsComputedFieldLock());
+
+        await using (var locked = await db.LockComputedFieldsAsync(Ct))
+        {
+            var transaction = db.Database.CurrentTransaction;
+            Assert.True(db.HoldsComputedFieldLock());
+            await using (var again = await db.LockComputedFieldsAsync(Ct))
+            {
+                Assert.Same(transaction, db.Database.CurrentTransaction);
+                await again.CommitAsync(Ct);
+            }
+
+            // Neither committing nor releasing the inner one ended the transaction.
+            Assert.Same(transaction, db.Database.CurrentTransaction);
+            Assert.True(db.HoldsComputedFieldLock());
+            await locked.CommitAsync(Ct);
+        }
+
+        Assert.Null(db.Database.CurrentTransaction);
+        Assert.False(db.HoldsComputedFieldLock());
+    }
+
+    [Fact]
+    public async Task A_template_import_holds_the_lock_from_before_its_first_write()
+    {
+        // Every save in an import (signals without $name too) holds the lock: taken only at the first save using
+        // $name, with rows saved before locked, it could deadlock with a save holding it (on Postgres).
+        var saves = new LockedOnSave();
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["Alerts:Enabled"] = "false" },
+            services => services.ConfigureDbContext<SqliteMetadataDbContext>(o => o.AddInterceptors(saves)));
+        var editor = server.CreateAuthenticatedClient(Role.Editor);
+        await CreateAsync(editor, User);
+        await SignalTests.CreateAsync(editor, "Plain", "a = 1");
+        saves.Held.Clear();
+
+        var response = await editor.PostAsync(
+            "/api/templates/import",
+            new StringContent(
+                """
+                {"kind":"Bundle","version":1,
+                 "signals":[{"title":"Plain","filter":"a = 2"},{"title":"Alice","filter":"$user = 'alice'"}],
+                 "dashboards":[{"title":"Users","panels":[{"title":"By user","query":"select count(*) group by $user","visualization":"table","width":12,"height":2}]}]}
+                """,
+                Encoding.UTF8,
+                "application/json"),
+            Ct);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.NotEmpty(saves.Held);
+        Assert.All(saves.Held, Assert.True);
+    }
+
+    // Whether each save (in the metadata store) happened while its transaction held the computed field lock.
+    private sealed class LockedOnSave : SaveChangesInterceptor
+    {
+        public ConcurrentQueue<bool> Held { get; } = new();
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context is MetadataDbContext db && db.ChangeTracker.Entries().Any(e => e.Entity is Signal or Dashboard))
+            {
+                Held.Enqueue(db.HoldsComputedFieldLock());
+            }
+
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public void Live_tail_refuses_an_extract_pattern_in_a_filter_built_without_the_parser()
+    {
+        var parsed = (ValueComparison)TqlParser.Parse("extract(@Message, 'user=(\\w+)') = 'bob'");
+        var call = (FunctionCall)parsed.Left;
+        var tampered = parsed with { Left = call with { Arguments = [call.Arguments[0], new StringLiteral("(a?)+", call.Arguments[1].Span)] } };
+
+        Assert.NotNull(EventPredicate.Compile(parsed));
+        var error = Assert.Throws<TqlException>(() => EventPredicate.Compile(tampered));
+        Assert.Contains("A capturing group that can match empty text can't be repeated", error.Message, StringComparison.Ordinal);
     }
 
     private static ComputedField Field(string name) => new()

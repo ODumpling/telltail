@@ -404,7 +404,7 @@ public sealed class EventPredicate
                 return Text(c.Value);
             case FunctionCall { Function: TqlFunction.Extract } f:
                 {
-                    var (text, regex) = (Text(f.Arguments[0]), TqlRegex.Compile(((StringLiteral)f.Arguments[1]).Value));
+                    var (text, regex) = (Text(f.Arguments[0]), TqlRegex.CompileExtract(((StringLiteral)f.Arguments[1]).Value));
                     return e => text(e) is { } t ? regex.Extract(t) : null;
                 }
 

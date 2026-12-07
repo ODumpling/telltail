@@ -313,6 +313,21 @@ public sealed class ComputedFieldTests
     }
 
     [Fact]
+    public void Refuses_an_extract_pattern_in_a_filter_built_without_the_parser()
+    {
+        var parsed = (ValueComparison)TqlParser.Parse("extract(@Message, 'user=(\\w+)') = 'bob'");
+        var call = (FunctionCall)parsed.Left;
+        var tampered = parsed with { Left = call with { Arguments = [call.Arguments[0], new StringLiteral("(a?)+", call.Arguments[1].Span)] } };
+
+        foreach (ISqlDialect dialect in new ISqlDialect[] { DuckDbDialect.Instance, ClickHouseDialect.Instance })
+        {
+            Assert.NotEmpty(SqlTranslator.Translate(parsed, dialect).Sql);
+            var error = Assert.Throws<TqlException>(() => SqlTranslator.Translate(tampered, dialect));
+            Assert.Contains("A capturing group that can match empty text can't be repeated", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void Translates_aggregates_over_references()
     {
         var query = TqlParser.ParseAggregate("select sum($kb) group by $user", Fields);
