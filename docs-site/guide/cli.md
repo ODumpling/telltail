@@ -1,7 +1,8 @@
 # Command-line client
 
 `telltail` is the command-line client: search, live tail and aggregate queries from a terminal or script, sending log
-files and command output, and managing signals, dashboards, alerts and API keys. It talks to the [HTTP API](/reference/api)
+files and command output, managing signals, dashboards, alerts and API keys, and exporting and importing them as
+[templates](#templates). It talks to the [HTTP API](/reference/api)
 with a personal [access token](/operations/security#access-tokens) (or an API key) and prints text, JSON, CSV or CLEF.
 
 ## Install
@@ -173,6 +174,30 @@ telltail apikeys revoke 12
 `apikeys create` takes options (`--title`, `--permission ingest|read` repeatable, `--minimum-level`, `--property`) or
 `-f` with the JSON, and prints the new key with its token: the only time the token is shown. `get <id>` and `list` never
 show tokens.
+
+## Templates
+
+[Config as code](/features/templates): export signals, dashboards, notification channels and alert rules as JSON
+templates (no secrets, references by name), keep them in git, and import them into any server. Both need the Editor
+role.
+
+```sh
+telltail templates export --dir templates            # one file per object: templates/signals/checkout-errors.json, ...
+telltail templates export --kind signals -f signals.json
+telltail templates import templates --dry-run        # what would change, field by field; saves nothing
+telltail templates import templates                  # create or update each object by name, all or nothing
+```
+
+- `export` writes a bundle to standard output, to a file (`--file`, `-f`) or, with `--dir` (`-d`), one file per object
+  under `signals/`, `dashboards/`, `channels/` and `alerts/`. `--dir` also removes `*.json` files left in those folders
+  by an earlier export (objects since deleted or renamed), so the directory mirrors the server. `--kind` (repeatable)
+  exports only `signals`, `dashboards`, `channels` or `alerts`.
+- `import` takes files, directories (every `*.json` under them) and `-` for standard input, checks them before sending
+  anything (errors name the file and path), and imports them all at once. It prints a table of what it did or would do
+  (`create`, `update`, `unchanged`, `skip` or `invalid`, with the changed fields), then the warnings (a channel that
+  needs its secret entered) and errors, and a line with the counts; `--output json` prints the server's result.
+  `--dry-run` saves nothing; `--create-only` leaves objects that exist alone. If any object is invalid, nothing is
+  saved and the exit code is 5.
 
 ## Backups
 

@@ -164,6 +164,7 @@ public static class AlertChannelEndpoints
         editor ? channel.Username : null,
         editor ? channel.TitleTemplate : null,
         editor ? channel.BodyTemplate : null,
+        editor ? NotificationChannelService.MissingSecret(channel) : null,
         [.. channel.Rules.Select(r => r.Id).Order()],
         channel.CreatedAt,
         channel.UpdatedAt);
@@ -184,6 +185,10 @@ public static class AlertChannelEndpoints
     /// <param name="Username">Jira account email (basic authentication); null for Viewers.</param>
     /// <param name="TitleTemplate">Paging and issue kinds; null for the default (and for Viewers).</param>
     /// <param name="BodyTemplate">Paging and issue kinds; null for the default (and for Viewers).</param>
+    /// <param name="NeedsSecret">
+    /// The secret the channel still needs before it can deliver (<c>url</c> or <c>token</c>): imported from a template,
+    /// which never carries secrets; null if none (and for Viewers).
+    /// </param>
     /// <param name="RuleIds">Rules that notify this channel.</param>
     public sealed record ChannelDto(
         int Id,
@@ -201,6 +206,7 @@ public static class AlertChannelEndpoints
         string? Username,
         string? TitleTemplate,
         string? BodyTemplate,
+        string? NeedsSecret,
         int[] RuleIds,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt);

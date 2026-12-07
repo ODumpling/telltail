@@ -281,6 +281,54 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task Templates_export_to_a_directory_and_import_back_with_a_dry_run_first()
+    {
+        var token = await AccessTokenAsync();
+        (await _admin.PostAsJsonAsync("/api/signals", new { title = "CLI template", filter = "@Level = 'Error'" }, Ct)).EnsureSuccessStatusCode();
+        var dir = Path.Combine(_folder, "templates");
+        Directory.CreateDirectory(Path.Combine(dir, "signals"));
+        await File.WriteAllTextAsync(Path.Combine(dir, "signals", "deleted-since.json"), "{}", Ct);
+
+        var export = await RunAsync(["templates", "export", "--dir", dir, "--kind", "signals", "--token", token]);
+        Assert.Equal(0, export.Code);
+        var file = Path.Combine(dir, "signals", "cli-template.json");
+        Assert.Contains("\"kind\": \"Signal\"", await File.ReadAllTextAsync(file, Ct), StringComparison.Ordinal);
+        Assert.False(File.Exists(Path.Combine(dir, "signals", "deleted-since.json")));
+        Assert.False(Directory.Exists(Path.Combine(dir, "dashboards")));
+
+        var bundle = await RunAsync(["templates", "export", "--token", token]);
+        Assert.StartsWith("{\n  \"kind\": \"Bundle\",", bundle.Out, StringComparison.Ordinal);
+
+        await File.WriteAllTextAsync(file, (await File.ReadAllTextAsync(file, Ct)).Replace("@Level = 'Error'", "@Level = 'Fatal'", StringComparison.Ordinal), Ct);
+        var plan = await RunAsync(["templates", "import", dir, "--dry-run", "--token", token]);
+        Assert.Equal(0, plan.Code);
+        Assert.Matches(@"update\s+signal\s+CLI template\s+filter", plan.Out);
+        Assert.Contains("Dry run: 0 to create, 1 to update", plan.Error, StringComparison.Ordinal);
+        Assert.Contains(await Signals(), s => s is { Title: "CLI template", Filter: "@Level = 'Error'" });
+
+        var applied = await RunAsync(["templates", "import", file, "--token", token]);
+        Assert.Equal(0, applied.Code);
+        Assert.Contains("Applied: 0 created, 1 updated", applied.Error, StringComparison.Ordinal);
+        Assert.Contains(await Signals(), s => s is { Title: "CLI template", Filter: "@Level = 'Fatal'" });
+
+        // Problems are reported before anything is sent (naming the file), or by the server for each object (nothing saved).
+        var broken = Path.Combine(_folder, "broken.json");
+        await File.WriteAllTextAsync(broken, """{"kind":"Signal","version":1,"spec":{"title":"No filter"}}""", Ct);
+        var invalid = await RunAsync(["templates", "import", broken, "--token", token]);
+        Assert.Equal(ExitCodes.Invalid, invalid.Code);
+        Assert.Contains("broken.json", invalid.Error, StringComparison.Ordinal);
+
+        var refused = await RunAsync(
+            ["templates", "import", "-", "--token", token],
+            stdin: """{"kind":"AlertRule","version":1,"spec":{"title":"CLI rule","query":"count","operator":">","threshold":1,"window":"5m","interval":"1m","channels":["No such channel"]}}""");
+        Assert.Equal(ExitCodes.Invalid, refused.Code);
+        Assert.Contains("error: alert \"CLI rule\": channels: No channel named", refused.Error, StringComparison.Ordinal);
+        Assert.Contains("Not applied: 1 invalid. Nothing was saved.", refused.Error, StringComparison.Ordinal);
+
+        async Task<List<SignalEndpoints.SignalDto>> Signals() => (await _admin.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!;
+    }
+
+    [Fact]
     public async Task Api_keys_are_created_from_options_listed_and_revoked()
     {
         var token = await AccessTokenAsync();
