@@ -582,6 +582,7 @@ public sealed class EventPredicate
         BuiltIn.SpanId => e => e.Event.SpanId,
         BuiltIn.Service => e => e.Event.Service,
         BuiltIn.Environment => e => e.Event.Environment,
+        BuiltIn.ErrorGroup => e => e.Event.ErrorGroup,
         BuiltIn.Pattern => e => e.Event.Pattern,
         _ => throw new ArgumentOutOfRangeException(nameof(field), field, null),
     };

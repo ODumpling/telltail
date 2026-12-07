@@ -156,9 +156,24 @@ public static class ClickHouseSchema
             SETTINGS materialize_ttl_recalculate_only = 1
             """);
 
+        // Error groups: the fingerprint ingest gives an event with an exception or a span with status Error (null for rows
+        // stored before). The bloom filters let a group's lookups (its events, a sample, alert queries) skip granules.
+        yield return (5,
+            """
+            ALTER TABLE events
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
+        yield return (6,
+            """
+            ALTER TABLE spans
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
+
         // Log patterns: the key ingest gives every event (null for rows stored before). The bloom filter lets a pattern's
         // lookups (filter or exclude it, its trend) skip granules.
-        yield return (5,
+        yield return (7,
             """
             ALTER TABLE events
                 ADD COLUMN IF NOT EXISTS pattern Nullable(String),

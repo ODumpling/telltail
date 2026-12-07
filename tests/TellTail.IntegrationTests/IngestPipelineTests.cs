@@ -127,10 +127,10 @@ public sealed class IngestPipelineTests
         var options = Options.Create(new IngestOptions { BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
         using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
         var metrics = new IngestMetrics(meters.GetRequiredService<IMeterFactory>());
-        var queue = new IngestQueue(options, metrics);
+        var queue = new IngestQueue(options, metrics, NullLogger<IngestQueue>.Instance, TimeProvider.System);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         var committed = Enumerable.Range(0, 5).Select(i =>
@@ -156,10 +156,10 @@ public sealed class IngestPipelineTests
         var options = Options.Create(new IngestOptions { QueueCapacity = 3, BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
         using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
         var metrics = new IngestMetrics(meters.GetRequiredService<IMeterFactory>());
-        var queue = new IngestQueue(options, metrics);
+        var queue = new IngestQueue(options, metrics, NullLogger<IngestQueue>.Instance, TimeProvider.System);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
@@ -182,10 +182,10 @@ public sealed class IngestPipelineTests
         var options = Options.Create(new IngestOptions { QueueCapacity = 3, BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
         using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
         var metrics = new IngestMetrics(meters.GetRequiredService<IMeterFactory>());
-        var queue = new IngestQueue(options, metrics);
+        var queue = new IngestQueue(options, metrics, NullLogger<IngestQueue>.Instance, TimeProvider.System);
         var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
         using var writer = new BatchWriter(
-            queue, store, store, store, [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+            queue, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
         await writer.StartAsync(Ct);
 
         Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("e")], out var events));
@@ -198,6 +198,59 @@ public sealed class IngestPipelineTests
 
         Assert.Equal(["e"], store.Committed.Select(e => e.Message));
         Assert.Equal(["m1", "m2"], Assert.Single(store.MetricBatches).Select(p => p.Name));
+        Assert.Equal(0, queue.Depth);
+    }
+
+    [Fact]
+    public async Task A_record_whose_fingerprint_throws_is_stored_without_a_group_and_counted()
+    {
+        var store = new FakeStore();
+        var options = Options.Create(new IngestOptions { BatchSize = 100, BatchDelay = TimeSpan.FromMinutes(1) });
+        using var meters = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var scope = meters.GetRequiredService<IMeterFactory>();
+        var failed = new ConcurrentDictionary<string, long>();
+        using var listener = new MeterListener
+        {
+            InstrumentPublished = (instrument, l) =>
+            {
+                if (instrument.Meter.Scope == scope && instrument.Name == "telltail.ingest.fingerprint.failed")
+                {
+                    l.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        listener.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                failed.AddOrUpdate((string)tag.Value!, value, (_, total) => total + value);
+            }
+        });
+        listener.Start();
+
+        var metrics = new IngestMetrics(scope);
+        var queue = new IngestQueue(options, metrics, NullLogger<IngestQueue>.Instance, TimeProvider.System);
+        var lifetime = new ApplicationLifetime(NullLogger<ApplicationLifetime>.Instance);
+        using var writer = new BatchWriter(
+            queue, store, store, store, [], [], metrics, options, TimeProvider.System, lifetime, NullLogger<BatchWriter>.Instance);
+        await writer.StartAsync(Ct);
+
+        // Reading the exception's attributes (or the span's events) throws: a fingerprinting bug must not fail the request.
+        const string stale = "0123456789abcdef";
+        var bad = Event("bad") with { Exception = "System.Exception: boom", Attributes = new ThrowingAttributes(), ErrorGroup = stale };
+        var badSpan = Span("bad span") with { Status = SpanStatuses.Error, Events = new ThrowingEvents(), ErrorGroup = stale };
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([Event("ok"), bad], out var events));
+        Assert.Equal(EnqueueResult.Accepted, queue.TryEnqueue([badSpan], out var spans));
+
+        lifetime.StopApplication();
+        await Task.WhenAll(events, spans).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await writer.StopAsync(Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        Assert.Equal(["ok", "bad"], store.Committed.Select(e => e.Message));
+        Assert.All(store.Committed, e => Assert.Null(e.ErrorGroup));
+        Assert.Null(Assert.Single(Assert.Single(store.SpanBatches)).ErrorGroup);
+        Assert.Equal(1, failed.GetValueOrDefault("logs"));
+        Assert.Equal(1, failed.GetValueOrDefault("traces"));
         Assert.Equal(0, queue.Depth);
     }
 
@@ -291,6 +344,38 @@ public sealed class IngestPipelineTests
         Status = SpanStatuses.Unset,
         IngestedAt = DateTimeOffset.UtcNow,
     };
+
+    // Attributes whose every read throws, as a fingerprinting bug would.
+    private sealed class ThrowingAttributes : IReadOnlyDictionary<string, System.Text.Json.JsonElement>
+    {
+        public System.Text.Json.JsonElement this[string key] => throw new InvalidOperationException("read");
+
+        public IEnumerable<string> Keys => throw new InvalidOperationException("read");
+
+        public IEnumerable<System.Text.Json.JsonElement> Values => throw new InvalidOperationException("read");
+
+        public int Count => 0;
+
+        public bool ContainsKey(string key) => throw new InvalidOperationException("read");
+
+        public bool TryGetValue(string key, out System.Text.Json.JsonElement value) => throw new InvalidOperationException("read");
+
+        public IEnumerator<KeyValuePair<string, System.Text.Json.JsonElement>> GetEnumerator() => throw new InvalidOperationException("read");
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    // Span events whose every read throws.
+    private sealed class ThrowingEvents : IReadOnlyList<SpanEvent>
+    {
+        public SpanEvent this[int index] => throw new InvalidOperationException("read");
+
+        public int Count => throw new InvalidOperationException("read");
+
+        public IEnumerator<SpanEvent> GetEnumerator() => throw new InvalidOperationException("read");
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 
     private sealed class FakeStore : IEventStore, ISpanStore, IMetricStore
     {

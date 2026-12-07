@@ -319,7 +319,10 @@ public sealed partial class TemplateService(
         AlertDuration.Format(rule.SuppressFor),
         rule.Muted,
         rule.Signals.Count == 0 ? null : [.. rule.Signals.Select(s => s.Title).Order(TemplateDocuments.NameComparer)],
-        rule.Channels.Count == 0 ? null : [.. rule.Channels.Select(c => c.Name).Order(TemplateDocuments.NameComparer)]);
+        rule.Channels.Count == 0 ? null : [.. rule.Channels.Select(c => c.Name).Order(TemplateDocuments.NameComparer)],
+        rule.Kind == AlertRuleKind.ErrorGroups ? "errorGroups" : null,
+        rule.ErrorGroupService,
+        rule.ErrorGroupEnvironment);
 
     /// <summary>
     /// The fields that differ between two templates of one object (<paramref name="before"/> null: a create, every field
@@ -798,7 +801,10 @@ public sealed partial class TemplateService(
                 template.SuppressFor ?? "0s",
                 match?.Muted ?? template.Muted,
                 channelIds,
-                signalIds);
+                signalIds,
+                template.Kind,
+                template.Service,
+                template.Environment);
             return await ApplyAsync<AlertRuleTemplate>(
                 AlertItem,
                 template.Title,

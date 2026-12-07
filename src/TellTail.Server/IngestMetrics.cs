@@ -25,6 +25,8 @@ public sealed class IngestMetrics
     private readonly Histogram<double> _processorDuration;
     private readonly Counter<long> _processorTimeouts;
     private readonly Counter<long> _pipelineOutOfTime;
+    private readonly Counter<long> _fingerprintFailed;
+    private readonly Counter<long> _patternFailed;
 
     public IngestMetrics(IMeterFactory meterFactory)
     {
@@ -54,6 +56,10 @@ public sealed class IngestMetrics
             "telltail.ingest.pipeline.processor.timeouts", "{event}", "Events on which a parsing pipeline processor's pattern took too long (counted as failures too).");
         _pipelineOutOfTime = _meter.CreateCounter<long>(
             "telltail.ingest.pipeline.budget_exceeded", "{event}", "Events whose parsing pipeline time budget ran out: the processors left didn't run on them.");
+        _fingerprintFailed = _meter.CreateCounter<long>(
+            "telltail.ingest.fingerprint.failed", "{record}", "Events or spans stored without an error group because working out their fingerprint failed.");
+        _patternFailed = _meter.CreateCounter<long>(
+            "telltail.ingest.pattern.failed", "{event}", "Events stored without a log pattern because working out their pattern failed.");
     }
 
     /// <param name="scope"><c>global</c> or <c>key</c> (the list that dropped them), recorded as the <c>scope</c> tag.</param>
@@ -159,6 +165,11 @@ public sealed class IngestMetrics
     internal void Failed(string signal, int records) => _failed.Add(records, new KeyValuePair<string, object?>("signal", signal));
 
     internal void Rejected() => _rejected.Add(1);
+
+    /// <param name="signal"><c>logs</c> or <c>traces</c>, recorded as the <c>signal</c> tag.</param>
+    internal void FingerprintFailed(string signal) => _fingerprintFailed.Add(1, new KeyValuePair<string, object?>("signal", signal));
+
+    internal void PatternFailed() => _patternFailed.Add(1);
 }
 
 /// <summary>

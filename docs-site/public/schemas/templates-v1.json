@@ -147,7 +147,10 @@
         "suppressFor": { "oneOf": [{ "$ref": "#/$defs/duration" }, { "type": "null" }], "description": "Least time between firing notifications; none: 0s." },
         "muted": { "type": "boolean", "description": "Whether a rule the import creates is muted; an update keeps the server's." },
         "signals": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Signals that narrow the query, by title." },
-        "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Channels to notify, by name." }
+        "channels": { "oneOf": [{ "$ref": "#/$defs/nameList" }, { "type": "null" }], "description": "Channels to notify, by name." },
+        "kind": { "oneOf": [{ "enum": ["query", "errorGroups"] }, { "type": "null" }], "description": "query (the default) or errorGroups: fires for new or regressed error groups; its query, operator, threshold, window, suppressFor and signals are not used." },
+        "service": { "type": ["string", "null"], "maxLength": 200, "description": "An errorGroups rule: only groups with occurrences from this service." },
+        "environment": { "type": ["string", "null"], "maxLength": 200, "description": "An errorGroups rule: only groups with occurrences from this environment." }
       }
     }
   }

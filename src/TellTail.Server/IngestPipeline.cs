@@ -46,6 +46,10 @@ public static class IngestPipeline
         builder.Services.AddHealthChecks().AddCheck<InputHealthCheck>("inputs");
         builder.Services.AddScoped<PipelineEnrichment>();
         builder.AddEventForwarding();
+        builder.Services.AddSingleton<ErrorGroupTracker>();
+        builder.Services.AddSingleton<ICommittedEventsListener>(sp => sp.GetRequiredService<ErrorGroupTracker>());
+        builder.Services.AddSingleton<ICommittedSpansListener>(sp => sp.GetRequiredService<ErrorGroupTracker>());
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<ErrorGroupTracker>());
         builder.Services.AddHostedService<BatchWriter>();
         builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics.AddMeter(IngestMetrics.MeterName));
         return builder;

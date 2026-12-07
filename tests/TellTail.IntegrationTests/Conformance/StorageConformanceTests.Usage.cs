@@ -15,7 +15,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         UsageEvent("2026-12-04T10:00:00Z", "Information", "Hello {Name}", "Hello Ann", 1, """{"Name":"Ann"}""", service: "api",
             resource: new Dictionary<string, string> { ["host.name"] = "hé" }),
         UsageEvent("2026-12-04T10:20:00Z", "Error", "Failed {Code}", "Failed 42", 2, """{"Code":42,"Ok":false}""", service: "api",
-            exception: "System.Exception: boom"),
+            exception: "System.Exception: boom", errorGroup: "0123456789abcdef"),
         UsageEvent("2026-12-04T11:05:00Z", "Information", "Hello {Name}", "Hello Bob", 1, """{"Name":"Bob","Tags":["a","b"]}""", service: "web",
             environment: "prod"),
         UsageEvent("2026-12-04T11:30:00Z", "Warning", "Slow", "Slow", 3, "{}",
@@ -203,7 +203,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     {
         static long Utf8(string? text) => text is null ? 0 : Encoding.UTF8.GetByteCount(text);
         return SqlTranslator.FixedEventBytes + Utf8(e.Level) + Utf8(e.MessageTemplate) + Utf8(e.Message) + Utf8(e.Exception)
-            + Utf8(e.Service) + Utf8(e.Environment) + Utf8(e.TraceId) + Utf8(e.SpanId) + Utf8(JsonSerializer.Serialize(e.Attributes))
+            + Utf8(e.Service) + Utf8(e.Environment) + Utf8(e.TraceId) + Utf8(e.SpanId) + Utf8(e.ErrorGroup) + Utf8(JsonSerializer.Serialize(e.Attributes))
             + e.Resource.Sum(p => Utf8(p.Key) + Utf8(p.Value));
     }
 
@@ -227,7 +227,7 @@ public abstract partial class StorageConformanceTests<TBackend>
     private static LogEvent UsageEvent(
         string timestamp, string level, string template, string message, uint templateHash, string attributes, string? service = null,
         string? environment = null, string? exception = null, string? traceId = null, string? spanId = null,
-        Dictionary<string, string>? resource = null)
+        Dictionary<string, string>? resource = null, string? errorGroup = null)
     {
         var time = DateTimeOffset.Parse(timestamp, System.Globalization.CultureInfo.InvariantCulture);
         using var json = JsonDocument.Parse(attributes);
@@ -245,6 +245,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             Environment = environment,
             TraceId = traceId,
             SpanId = spanId,
+            ErrorGroup = errorGroup,
             Attributes = json.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone(), StringComparer.Ordinal),
             Resource = resource ?? [],
         };

@@ -33,6 +33,7 @@ Built-ins start with `@` and map to fixed fields of every event, span or metric 
 | `@SpanId` | text | events, spans | Span id (lowercase hex); may be missing |
 | `@Service` | text | all | Emitting service; may be missing |
 | `@Environment` | text | all | Deployment environment; may be missing |
+| `@ErrorGroup` | text | events, spans | [Error group](/features/error-groups) fingerprint (16 lowercase hex): events with an exception, spans with status `Error`; missing otherwise and on data stored before error grouping |
 | `@Name` | text | spans, metrics | Span name; metric name |
 | `@Kind` | text | spans | `Unspecified`, `Internal`, `Server`, `Client`, `Producer` or `Consumer` |
 | `@Status` | text | spans | `Unset`, `Ok` or `Error` |

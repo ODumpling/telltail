@@ -59,15 +59,30 @@ public static class EventPatterns
         return Of(e.MessageTemplate, e.Message);
     }
 
-    /// <summary><paramref name="events"/> with their <see cref="LogEvent.Pattern"/> set (a new list; the events are copies).</summary>
-    public static IReadOnlyList<LogEvent> Assign(IReadOnlyList<LogEvent> events)
+    /// <summary>
+    /// <paramref name="events"/> with their <see cref="LogEvent.Pattern"/> set (a new list; the events are copies). An event
+    /// whose pattern can't be worked out (a bug: it would throw) gets none and is passed to <paramref name="failed"/>: a
+    /// bug here must cost an event its pattern, never the request that carried it (which a client would retry for good).
+    /// </summary>
+    public static IReadOnlyList<LogEvent> Assign(IReadOnlyList<LogEvent> events, Action<Exception>? failed = null)
     {
         ArgumentNullException.ThrowIfNull(events);
         var assigned = new LogEvent[events.Count];
         for (var i = 0; i < assigned.Length; i++)
         {
             var e = events[i];
-            assigned[i] = e with { Pattern = Of(e).Key };
+            string? pattern;
+            try
+            {
+                pattern = Of(e).Key;
+            }
+            catch (Exception ex)
+            {
+                failed?.Invoke(ex);
+                pattern = null;
+            }
+
+            assigned[i] = e with { Pattern = pattern };
         }
 
         return assigned;

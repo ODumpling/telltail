@@ -8,8 +8,9 @@ using TellTail.Storage.Embedded;
 namespace TellTail.IntegrationTests;
 
 /// <summary>
-/// Embedded event segments written before log patterns (format 0, no <c>pattern</c> column) next to current ones: the
-/// catalog upgrade, reads, shredded reads, compaction and per-filter retention.
+/// Embedded event segments written before log patterns (format 0, before error groups too, and format 1, with
+/// <c>error_group</c>: neither has a <c>pattern</c> column) next to current ones: the catalog upgrade, reads, shredded
+/// reads, compaction and per-filter retention.
 /// </summary>
 public sealed class PatternSegmentTests : IDisposable
 {
@@ -63,32 +64,39 @@ public sealed class PatternSegmentTests : IDisposable
     }
 
     [Fact]
-    public async Task Compaction_merges_both_formats_into_the_current_one()
+    public async Task Compaction_merges_every_format_into_the_current_one()
     {
         using var store = DuckDbEventStore.Open(_dataPath);
         store.WriteFormat = 0;
-        await store.AppendAsync([Event(T0, "old"), Event(T0.AddMinutes(1), "old")], Ct);
+        await store.AppendAsync([Event(T0, "v0"), Event(T0.AddMinutes(1), "v0")], Ct);
         await store.SealAsync(Ct);
+        store.WriteFormat = 1;
+        await store.AppendAsync([Event(T0.AddMinutes(2), "v1")], Ct);
+        var v1 = await store.SealAsync(Ct);
+        Assert.Contains("error_group", await ColumnsAsync(v1!.Path));
+        Assert.DoesNotContain("pattern", await ColumnsAsync(v1.Path));
         store.WriteFormat = SegmentInfo.CurrentFormat;
-        await store.AppendAsync([Event(T0.AddMinutes(2), "new")], Ct);
+        await store.AppendAsync([Event(T0.AddMinutes(3), "new")], Ct);
         await store.SealAsync(Ct);
 
         var result = await store.CompactAsync(RetentionPolicy.KeepForever, Now, maxRows: 1000, Ct);
 
-        Assert.Equal(2, result.SegmentsMerged);
+        Assert.Equal(3, result.SegmentsMerged);
         var merged = Assert.Single(await store.ListSegmentsAsync(Ct));
         Assert.Equal(SegmentInfo.CurrentFormat, merged.Format);
         Assert.Contains("pattern", await ColumnsAsync(merged.Path));
         Assert.Equal(
-            ["new|p-new", "old|", "old|"],
-            (await store.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, Ct)).Select(e => $"{e.Service}|{e.Pattern}"));
+            ["new|g-new|p-new", "v1|g-v1|", "v0||", "v0||"],
+            (await store.SearchAsync(new EventSearch { Limit = EventSearch.MaxLimit }, Ct)).Select(e => $"{e.Service}|{e.ErrorGroup}|{e.Pattern}"));
     }
 
-    [Fact]
-    public async Task Retention_rules_rewrite_a_segment_written_before_patterns()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Retention_rules_rewrite_a_segment_written_before_patterns(int format)
     {
         using var store = DuckDbEventStore.Open(_dataPath);
-        store.WriteFormat = 0;
+        store.WriteFormat = format;
         await store.AppendAsync([Event(T0, "old", LogLevels.Error), Event(T0.AddMinutes(1), "old")], Ct);
         await store.SealAsync(Ct);
         store.WriteFormat = SegmentInfo.CurrentFormat;
@@ -141,7 +149,8 @@ public sealed class PatternSegmentTests : IDisposable
         await command.ExecuteNonQueryAsync(Ct);
     }
 
-    // Events of the old segments are given a pattern too: a format 0 file can't hold it, so it reads back null.
+    // Events of the old segments are given a pattern (and error group) too: a file of a format before it can't hold it, so
+    // it reads back null.
     private static LogEvent Event(DateTimeOffset timestamp, string service, string level = LogLevels.Information) => new()
     {
         Id = Guid.CreateVersion7(timestamp),
@@ -153,6 +162,7 @@ public sealed class PatternSegmentTests : IDisposable
         TemplateHash = 42,
         Service = service,
         Attributes = new Dictionary<string, JsonElement> { ["Code"] = JsonSerializer.SerializeToElement(500) },
+        ErrorGroup = "g-" + service,
         Pattern = "p-" + service,
     };
 }

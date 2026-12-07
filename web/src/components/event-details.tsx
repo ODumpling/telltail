@@ -132,6 +132,11 @@ export function EventBody({ event, onFilter }: { event: LogEvent; onFilter: OnFi
           <pre className="overflow-x-auto rounded-md bg-muted/50 p-2 font-mono text-xs whitespace-pre text-destructive">
             {event.exception}
           </pre>
+          {event.errorGroup && (
+            <Link to="/errors/$fingerprint" params={{ fingerprint: event.errorGroup }} className="mt-1 inline-block text-xs hover:underline">
+              Open its error group
+            </Link>
+          )}
         </Section>
       )}
       <Section title="Properties">

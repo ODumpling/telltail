@@ -50,6 +50,8 @@ public sealed class MetricQueryTests
     [InlineData("metric rate(x) limit 5", "Metric queries end after group by")]
     [InlineData("metric rate(x) where @Level = 'Error'", "@Level")]
     [InlineData("metric rate(x) where @Duration > 5", "@Duration")]
+    [InlineData("metric rate(x) where @ErrorGroup = '0123456789abcdef'", "@ErrorGroup")]
+    [InlineData("metric rate(x) group by @ErrorGroup", "@ErrorGroup")]
     [InlineData("metric rate(x) where @Pattern = '0123456789abcdef'", "@Pattern")]
     [InlineData("metric rate(x) group by @Pattern", "@Pattern")]
     [InlineData("metric rate(x) group by time(1m), time(5m)", "time")]

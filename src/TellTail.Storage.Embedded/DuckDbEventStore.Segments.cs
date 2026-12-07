@@ -72,7 +72,7 @@ public sealed partial class DuckDbEventStore
             bloom     VARCHAR
         );
         ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS format INTEGER;
-        UPDATE metric_segments SET format = 0 WHERE format IS NULL;
+        UPDATE metric_segments SET format = 1 WHERE format IS NULL;
         """;
 
     /// <summary>
@@ -103,15 +103,19 @@ public sealed partial class DuckDbEventStore
         private IEnumerable<string> ColumnList => Columns.Split(", ");
     }
 
-    // Format 1 added the event's log pattern.
+    // Format 1 added the error group (events and spans), format 2 the event's log pattern. Metric segments have the same
+    // columns in every format.
     private static readonly Signal EventSignal =
         new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)")
         {
-            Added = [("pattern", "VARCHAR", 1)],
+            Added = [("error_group", "VARCHAR", 1), ("pattern", "VARCHAR", 2)],
         };
 
     private static readonly Signal SpanSignal =
-        new("spans", SpanSegmentsFolder, "span_segments", SpanColumns, "start", "trace_id, start", "[]::VARCHAR[]");
+        new("spans", SpanSegmentsFolder, "span_segments", SpanColumns, "start", "trace_id, start", "[]::VARCHAR[]")
+        {
+            Added = [("error_group", "VARCHAR", 1)],
+        };
 
     private static readonly Signal MetricSignal =
         new("metric_points", MetricSegmentsFolder, "metric_segments", MetricColumns, "timestamp", "name, series_id, timestamp", "[]::VARCHAR[]");
@@ -409,14 +413,15 @@ public sealed partial class DuckDbEventStore
     /// <summary>
     /// The rows of segment files of <paramref name="signal"/> as one relation (parenthesized) with the signal's columns:
     /// files of an older format read NULL for the columns they predate, so files of each format are read apart.
-    /// <paramref name="filename"/> adds the file's full path as <c>filename</c>.
+    /// <paramref name="extra"/> is selected from each file as it is (shredded columns); <paramref name="filename"/> adds
+    /// the file's full path as <c>filename</c>.
     /// </summary>
-    private string SegmentRows(Signal signal, IEnumerable<(string Path, int Format)> files, bool filename = false) =>
+    private string SegmentRows(Signal signal, IEnumerable<(string Path, int Format)> files, string extra = "", bool filename = false) =>
         "(" + string.Join(" UNION ALL ", files
             .GroupBy(f => Math.Min(f.Format, SegmentInfo.CurrentFormat))
             .OrderBy(g => g.Key)
             .Select(g =>
-                $"SELECT {signal.ReadColumns(g.Key)}{(filename ? ", filename" : "")} " +
+                $"SELECT {signal.ReadColumns(g.Key)}{extra}{(filename ? ", filename" : "")} " +
                 $"FROM read_parquet([{string.Join(", ", g.Select(f => Literal(FullPath(f.Path))))}]{(filename ? ", filename = true" : "")})")) + ")";
 
     private static void AddTimeParameters(DuckDBCommand command, DateTimeOffset? from, DateTimeOffset? to)

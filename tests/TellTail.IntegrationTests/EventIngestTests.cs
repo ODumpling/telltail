@@ -176,4 +176,5 @@ internal sealed record EventDto(
     string? SpanId,
     Dictionary<string, JsonElement> Attributes,
     Dictionary<string, string> Resource,
-    uint? ApiKeyId);
+    uint? ApiKeyId,
+    string? ErrorGroup = null);

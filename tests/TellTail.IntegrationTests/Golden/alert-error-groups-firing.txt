@@ -1,0 +1,202 @@
+== slack ==
+{
+  "text": "[FIRING] Checkout &lt;errors&gt; &amp; timeouts: 3 new or regressed error groups in service checkout: System.InvalidOperationException: Order &lt;b&gt;|*1*&lt;/b&gt; has no lines; PaymentDeclined: card declined",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "\uD83D\uDD34 Firing: Checkout <errors> & timeouts"
+      }
+    },
+    {
+      "type": "section",
+      "fields": [
+        {
+          "type": "mrkdwn",
+          "text": "*Value*\nerror groups = 3"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Condition*\nnew or regressed error groups in service checkout"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Time*\n2026-12-03 12:00:00 UTC"
+        },
+        {
+          "type": "mrkdwn",
+          "text": "*Firing since*\n2026-12-03 12:00:00 UTC"
+        }
+      ]
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Error groups*\n• <https://logs.example.com/telltail/errors/0123456789abcdef|System.InvalidOperationException: Order &lt;b&gt;ǀ*1*&lt;/b&gt; has no lines> (new)\n• <https://logs.example.com/telltail/errors/fedcba9876543210|PaymentDeclined: card declined> (regressed)\n…and 1 more"
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Open errors"
+          },
+          "url": "https://logs.example.com/telltail/errors?service=checkout"
+        }
+      ]
+    }
+  ]
+}
+== teams ==
+{
+  "type": "message",
+  "summary": "[FIRING] Checkout <errors> & timeouts: 3 new or regressed error groups in service checkout: System.InvalidOperationException: Order <b>|*1*</b> has no lines; PaymentDeclined: card declined",
+  "attachments": [
+    {
+      "contentType": "application/vnd.microsoft.card.adaptive",
+      "content": {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "msteams": {
+          "width": "Full"
+        },
+        "body": [
+          {
+            "type": "TextBlock",
+            "text": "Firing: Checkout \\<errors> & timeouts",
+            "size": "Large",
+            "weight": "Bolder",
+            "color": "Attention",
+            "wrap": true
+          },
+          {
+            "type": "FactSet",
+            "facts": [
+              {
+                "title": "Value",
+                "value": "error groups = 3"
+              },
+              {
+                "title": "Condition",
+                "value": "new or regressed error groups in service checkout"
+              },
+              {
+                "title": "Time",
+                "value": "2026-12-03 12:00:00 UTC"
+              },
+              {
+                "title": "Firing since",
+                "value": "2026-12-03 12:00:00 UTC"
+              }
+            ]
+          },
+          {
+            "type": "TextBlock",
+            "text": "**Error groups**\n- [System.InvalidOperationException: Order \\<b>|\\*1\\*\\</b> has no lines](https://logs.example.com/telltail/errors/0123456789abcdef) (new)\n- [PaymentDeclined: card declined](https://logs.example.com/telltail/errors/fedcba9876543210) (regressed)\n- …and 1 more",
+            "wrap": true
+          }
+        ],
+        "actions": [
+          {
+            "type": "Action.OpenUrl",
+            "title": "Open errors",
+            "url": "https://logs.example.com/telltail/errors?service=checkout"
+          }
+        ]
+      }
+    }
+  ]
+}
+== webhook ==
+{
+  "status": "firing",
+  "reminder": false,
+  "text": "[FIRING] Checkout <errors> & timeouts: 3 new or regressed error groups in service checkout: System.InvalidOperationException: Order <b>|*1*</b> has no lines; PaymentDeclined: card declined",
+  "rule": {
+    "id": 7,
+    "title": "Checkout <errors> & timeouts",
+    "kind": "errorGroups",
+    "query": "",
+    "condition": "new or regressed error groups in service checkout",
+    "signals": [],
+    "service": "checkout",
+    "environment": null
+  },
+  "group": null,
+  "value": 3,
+  "operator": ">=",
+  "threshold": 250,
+  "window": "1m",
+  "firingSince": "2026-12-03T12:00:00+00:00",
+  "at": "2026-12-03T12:00:00+00:00",
+  "url": "https://logs.example.com/telltail/errors?service=checkout",
+  "errorGroups": [
+    {
+      "fingerprint": "0123456789abcdef",
+      "title": "System.InvalidOperationException: Order <b>|*1*</b> has no lines",
+      "status": "new",
+      "url": "https://logs.example.com/telltail/errors/0123456789abcdef"
+    },
+    {
+      "fingerprint": "fedcba9876543210",
+      "title": "PaymentDeclined: card declined",
+      "status": "regressed",
+      "url": "https://logs.example.com/telltail/errors/fedcba9876543210"
+    }
+  ],
+  "errorGroupsFound": 3
+}
+== email subject ==
+[FIRING] Checkout <errors> & timeouts: 3 new or regressed error groups in service checkout: System.InvalidOperationException: Order <b>|*1*</b> has no lines; PaymentDeclined: card declined
+== email text ==
+Checkout <errors> & timeouts is firing.
+
+Value: error groups = 3
+Condition: new or regressed error groups in service checkout
+Time: 2026-12-03 12:00:00 UTC
+Firing since: 2026-12-03 12:00:00 UTC
+
+Error groups:
+- System.InvalidOperationException: Order <b>|*1*</b> has no lines (new): https://logs.example.com/telltail/errors/0123456789abcdef
+- PaymentDeclined: card declined (regressed): https://logs.example.com/telltail/errors/fedcba9876543210
+- …and 1 more
+
+Open errors: https://logs.example.com/telltail/errors?service=checkout
+
+-- 
+Sent by TellTail
+== email html ==
+<!DOCTYPE html>
+<html><body style="font-family: system-ui, sans-serif; font-size: 14px; color: #111;">
+<h2 style="margin: 0 0 12px; color: #b91c1c;">Firing: Checkout &lt;errors&gt; &amp; timeouts</h2>
+<table style="border-collapse: collapse;">
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Value</th><td>error groups = 3</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Condition</th><td>new or regressed error groups in service checkout</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Time</th><td>2026-12-03 12:00:00 UTC</td></tr>
+<tr><th style="text-align: left; padding: 2px 16px 2px 0; color: #555;">Firing since</th><td>2026-12-03 12:00:00 UTC</td></tr>
+</table>
+<p style="margin: 12px 0 4px; color: #555;"><b>Error groups</b></p>
+<ul style="margin: 0; padding-left: 20px;">
+<li><a href="https://logs.example.com/telltail/errors/0123456789abcdef">System.InvalidOperationException: Order &lt;b&gt;|*1*&lt;/b&gt; has no lines</a> (new)</li>
+<li><a href="https://logs.example.com/telltail/errors/fedcba9876543210">PaymentDeclined: card declined</a> (regressed)</li>
+<li>…and 1 more</li>
+</ul>
+<p><a href="https://logs.example.com/telltail/errors?service=checkout">Open errors</a></p>
+<p style="color: #777; font-size: 12px;">Sent by TellTail</p>
+</body></html>
+== default body template ==
+Firing: Checkout <errors> & timeouts
+Value: 3
+Condition: new or regressed error groups in service checkout
+Firing since: 2026-12-03 12:00:00 UTC
+Error groups: 
+- System.InvalidOperationException: Order <b>|*1*</b> has no lines (new): https://logs.example.com/telltail/errors/0123456789abcdef
+- PaymentDeclined: card declined (regressed): https://logs.example.com/telltail/errors/fedcba9876543210
+- …and 1 more
+Events: https://logs.example.com/telltail/errors?service=checkout

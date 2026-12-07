@@ -109,6 +109,8 @@ public sealed class DuckDbTranslatorTests
         { "@Service = 'api'", "coalesce(service = $tql0, false)", ["api"] },
         { "@Environment != 'prod'", "(NOT coalesce(environment = $tql0, false))", ["prod"] },
         { "@SpanId = null", "(span_id IS NULL)", [] },
+        { "@ErrorGroup = '0123456789abcdef'", "coalesce(error_group = $tql0, false)", ["0123456789abcdef"] },
+        { "has(@ErrorGroup)", "(NOT (error_group IS NULL))", [] },
         { "@Pattern = '0123456789abcdef'", "coalesce(pattern = $tql0, false)", ["0123456789abcdef"] },
         { "@Pattern in ['0123456789abcdef', 'fedcba9876543210']", "coalesce(pattern IN ($tql0, $tql1), false)", ["0123456789abcdef", "fedcba9876543210"] },
         { "@Pattern = null", "(pattern IS NULL)", [] },

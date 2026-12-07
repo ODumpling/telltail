@@ -31,14 +31,14 @@ public static partial class SqlTranslator
 
     // Text columns that are never NULL, then nullable ones.
     private static readonly string[] SizedColumns = ["level", "message_template", "message"];
-    private static readonly string[] NullableSizedColumns = ["exception", "service", "environment", "trace_id", "span_id", "pattern"];
+    private static readonly string[] NullableSizedColumns = ["exception", "service", "environment", "trace_id", "span_id", "error_group", "pattern"];
 
     // A count-only breakdown's bytes: no column read.
     private const string NoBytes = "CAST(0 AS BIGINT)";
 
     /// <summary>
     /// SQL expression: an event's estimated stored size in bytes, as a 64-bit integer: its text uncompressed (as UTF-8:
-    /// level, message template, message, exception, service, environment, trace and span ids, pattern, the attributes' JSON text,
+    /// level, message template, message, exception, service, environment, trace and span ids, error group, pattern, the attributes' JSON text,
     /// and the keys and values of its resource attributes) plus <see cref="FixedEventBytes"/>. Compression on disk makes
     /// the real share smaller, but the same for every backend: it ranks what fills the store, it doesn't measure files.
     /// </summary>

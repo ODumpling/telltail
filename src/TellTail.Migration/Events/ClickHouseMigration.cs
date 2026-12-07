@@ -89,15 +89,16 @@ public sealed class ClickHouseMigration : IDisposable
             "timestamp",
             "id",
             "toString(id)",
-            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id, pattern",
+            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group, pattern",
             "timestamp DateTime64(6, 'UTC'), ingested_at DateTime64(6, 'UTC'), id FixedString(16), level String, message_template String, " +
             "message String, template_hash UInt32, exception Nullable(String), service Nullable(String), environment Nullable(String), " +
             "trace_id Nullable(String), span_id Nullable(String), attributes String, resource Map(String, String), api_key_id Nullable(UInt32), " +
-            "pattern Nullable(String)",
+            "error_group Nullable(String), pattern Nullable(String)",
             // DuckDB writes a UUID as its 16 bytes (Parquet UUID type), which ClickHouse doesn't convert by itself.
             new Dictionary<string, string> { ["id"] = "toUUID(UUIDNumToString(id))" },
-            // Segments written before log patterns (SegmentInfo.Format 0) don't have it.
-            ["pattern"]),
+            // Segments written before error grouping (SegmentInfo.Format 0) have neither error_group nor pattern; those
+            // written before log patterns (format 1) have no pattern.
+            ["error_group", "pattern"]),
         new(
             "spans",
             DuckDbEventStore.SpanSegmentsFolder,
@@ -105,12 +106,13 @@ public sealed class ClickHouseMigration : IDisposable
             // A span sent twice (client retry) is stored twice, ingested at different times; reads show it once.
             "(trace_id, span_id, ingested_at)",
             "concat(trace_id, '/', span_id, '/', toString(ingested_at))",
-            "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id",
+            "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id, error_group",
             "trace_id String, span_id String, parent_span_id Nullable(String), name String, kind String, start DateTime64(6, 'UTC'), " +
             "duration_ns Int64, status String, status_message Nullable(String), attributes String, events String, links String, " +
-            "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
+            "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32), " +
+            "error_group Nullable(String)",
             new Dictionary<string, string>(),
-            []),
+            ["error_group"]),
         new(
             "metric_points",
             DuckDbEventStore.MetricSegmentsFolder,

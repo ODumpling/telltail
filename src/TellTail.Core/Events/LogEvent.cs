@@ -48,6 +48,12 @@ public sealed record LogEvent
     public uint? ApiKeyId { get; init; }
 
     /// <summary>
+    /// The error group (fingerprint, 16 lowercase hex digits) of the event's exception, set at ingest; null without an exception,
+    /// and for events stored before error grouping.
+    /// </summary>
+    public string? ErrorGroup { get; init; }
+
+    /// <summary>
     /// The event's log pattern (16 lowercase hex digits), set at ingest: from its message template, or for an event without
     /// one from its message with what varies masked (<c>TellTail.Ingest.Text.EventPatterns</c>). Null for events stored
     /// before patterns.

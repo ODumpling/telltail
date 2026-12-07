@@ -337,6 +337,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `apikey.pipeline_update`, `pipeline.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals, computed fields: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.group_mute`, `alert.group_unmute`, `alert.group_delete`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`, `computed_field.create`, `computed_field.update`, `computed_field.delete`
 - Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)
+- Error groups: `error_group.status` (the group's exception type and fingerprint and the new status, with an ignore's end; never the error's message)
 - Query history: `query_history.clear` (how many queries and of which kinds; not the queries). Running a query and recording it in your history aren't audited.
 - Storage migration: `storage.migration_test`, `storage.migration_start`, `storage.migration_pause`, `storage.migration_resume`, `storage.cutover`
 - Event forwarding: `forwarding.create`, `forwarding.update`, `forwarding.delete`, `forwarding.test` (the output's name, kind and which settings changed; never its URL, API key or filter)
