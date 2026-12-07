@@ -1,3 +1,4 @@
+using System.Globalization;
 using DuckDB.NET.Data;
 using TellTail.Core.Errors;
 using TellTail.Core.Events;
@@ -127,8 +128,21 @@ public sealed partial class DuckDbEventStore : IErrorGroupQuery
 
         if (fingerprints is not null)
         {
-            conditions.Add("list_contains($fingerprints, error_group)");
-            command.Parameters.Add(new DuckDBParameter("fingerprints", fingerprints.ToList()));
+            // `=` or `IN` (each bound), not list_contains: comparisons let Parquet statistics skip row groups.
+            var names = new List<string>(fingerprints.Count);
+            foreach (var fingerprint in fingerprints.Distinct(StringComparer.Ordinal))
+            {
+                var name = "fp" + names.Count.ToString(CultureInfo.InvariantCulture);
+                names.Add("$" + name);
+                command.Parameters.Add(new DuckDBParameter(name, fingerprint));
+            }
+
+            conditions.Add(names.Count switch
+            {
+                0 => "FALSE",
+                1 => $"error_group = {names[0]}",
+                _ => $"error_group IN ({string.Join(", ", names)})",
+            });
         }
 
         AddTimeParameters(command, from, to);

@@ -30,8 +30,11 @@ public sealed class ErrorGroupAlerts(MetadataDbContext db, IErrorGroupQuery stor
     /// <summary>Most groups one notification lists (all are counted).</summary>
     public const int MaxListed = 50;
 
-    /// <summary>How long before now an evaluation reads to: rows committed late are read next time.</summary>
-    public static readonly TimeSpan Settle = TimeSpan.FromSeconds(30);
+    /// <summary>
+    /// How long before now an evaluation reads to: rows committed late (their times taken just before they are saved, on
+    /// whichever node saved them) are read next time. Nodes' clocks must agree to well within this (NTP).
+    /// </summary>
+    public static readonly TimeSpan Settle = TimeSpan.FromMinutes(2);
 
     /// <summary>How far back a service or environment filter looks for a group's occurrences.</summary>
     public static readonly TimeSpan MaxMatchRange = TimeSpan.FromDays(7);
@@ -63,7 +66,8 @@ public sealed class ErrorGroupAlerts(MetadataDbContext db, IErrorGroupQuery stor
         if (found.Count > 0 && (rule.ErrorGroupService is not null || rule.ErrorGroupEnvironment is not null))
         {
             var from = found.Min(f => f.Regressed ? f.Row.RegressedAt!.Value : f.Row.FirstSeenAt);
-            from = from < now - MaxMatchRange ? now - MaxMatchRange : from;
+            // An occurrence timestamped in the future, or long ago, doesn't push the range past what is searched.
+            from = from > now ? now : from < now - MaxMatchRange ? now - MaxMatchRange : from;
             var matching = new HashSet<string>(StringComparer.Ordinal);
             foreach (var chunk in found.Select(f => f.Row.Fingerprint).Chunk(Chunk))
             {

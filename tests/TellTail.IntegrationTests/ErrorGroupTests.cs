@@ -55,7 +55,7 @@ public sealed class ErrorGroupTests : IAsyncDisposable
         Assert.Equal(new Dictionary<string, int> { ["unresolved"] = 2, ["resolved"] = 0, ["ignored"] = 0 }, page.Counts);
         Assert.Equal(150, page.BucketSeconds);
         var (placing, timeout) = (page.Groups[0], page.Groups[1]);
-        Assert.Equal(("System.InvalidOperationException: Order 1 has no lines", "System.InvalidOperationException", "Orders.OrderService.PlaceAsync"), (placing.Title, placing.Type, placing.Culprit));
+        Assert.Equal(("System.InvalidOperationException: Order <n> has no lines", "System.InvalidOperationException", "Orders.OrderService.PlaceAsync"), (placing.Title, placing.Type, placing.Culprit));
         Assert.Equal(("event", "unresolved", false), (placing.Source, placing.Status, placing.Regressed));
         Assert.Equal((3L, 3L, 0L), (placing.Count, placing.Events, placing.Spans));
         Assert.Equal(["billing", "orders"], placing.Services);
@@ -64,7 +64,7 @@ public sealed class ErrorGroupTests : IAsyncDisposable
         Assert.Equal(1, placing.Trend[4]);
         Assert.Equal(now.AddMinutes(-10), placing.LastSeen!.Value, TimeSpan.FromMilliseconds(1));
         Assert.Equal(now.AddMinutes(-50), placing.FirstSeen, TimeSpan.FromMilliseconds(1));
-        Assert.Equal("System.TimeoutException: Request 7 timed out after 30s", timeout.Title);
+        Assert.Equal("System.TimeoutException: Request <n> timed out after <n>s", timeout.Title);
 
         // The group is a TQL field: its events are one filter away, and the sample is the latest.
         var events = (await admin.GetFromJsonAsync<EventPageDto>($"/api/events?filter={Uri.EscapeDataString($"@ErrorGroup = '{placing.Fingerprint}'")}", Ct))!.Events;
@@ -108,7 +108,7 @@ public sealed class ErrorGroupTests : IAsyncDisposable
 
         var group = Assert.Single((await ListAsync(admin, "")).Groups);
 
-        Assert.Equal(("PaymentDeclined: card 4242 declined", "POST /pay", "span"), (group.Title, group.Culprit, group.Source));
+        Assert.Equal(("PaymentDeclined: card <n> declined", "POST /pay", "span"), (group.Title, group.Culprit, group.Source));
         Assert.Equal((1L, 0L, 1L), (group.Count, group.Events, group.Spans));
         Assert.Equal(("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"), (group.SampleTraceId, group.SampleSpanId));
         Assert.Null(group.SampleEventId);
@@ -234,7 +234,7 @@ public sealed class ErrorGroupTests : IAsyncDisposable
         await using (var scope = _server.Services.CreateAsyncScope())
         {
             var row = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().ErrorGroups.SingleAsync(Ct);
-            Assert.Equal((fingerprint, "System.InvalidOperationException: Order {0} has no lines", ErrorGroupStatus.Resolved), (row.Fingerprint, row.Title, row.Status));
+            Assert.Equal((fingerprint, "System.InvalidOperationException: Order {<n>} has no lines", ErrorGroupStatus.Resolved), (row.Fingerprint, row.Title, row.Status));
             Assert.Equal(at, row.FirstSeenAt, TimeSpan.FromMilliseconds(1));
         }
 
@@ -271,8 +271,31 @@ public sealed class ErrorGroupTests : IAsyncDisposable
 
         await using var scope = _server.Services.CreateAsyncScope();
         var group = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().ErrorGroups.SingleAsync(Ct);
-        Assert.Equal(("System.InvalidOperationException: Order 9 has no lines", ErrorGroupSource.Event, ErrorGroupStatus.Unresolved), (group.Title, group.Source, group.Status));
+        Assert.Equal(("System.InvalidOperationException: Order <n> has no lines", ErrorGroupSource.Event, ErrorGroupStatus.Unresolved), (group.Title, group.Source, group.Status));
         Assert.Equal(first, group.FirstSeenAt, TimeSpan.FromMilliseconds(1));
+    }
+
+    [Fact]
+    public void A_read_begun_before_a_status_change_on_this_node_does_not_undo_it()
+    {
+        const string Fingerprint = "00000000000000aa";
+        var resolvedAt = DateTimeOffset.UtcNow;
+        var readAt = Tracker.Version;
+
+        // Resolved here while a read (that found it unresolved) was under way: the read's answer is older.
+        Tracker.StatusChanged(new ErrorGroup { Fingerprint = Fingerprint, Title = "x", Status = ErrorGroupStatus.Resolved, ResolvedAt = resolvedAt });
+        Tracker.Remember(Fingerprint, ErrorGroupStatus.Unresolved, null, readAt);
+        Assert.Equal(resolvedAt, Tracker.KnownResolvedAt(Fingerprint));
+
+        // A read begun after it is newer.
+        Tracker.Remember(Fingerprint, ErrorGroupStatus.Unresolved, null, Tracker.Version);
+        Assert.Null(Tracker.KnownResolvedAt(Fingerprint));
+
+        // A refresh only updates groups the node remembers.
+        Tracker.Remember("00000000000000bb", ErrorGroupStatus.Resolved, resolvedAt, Tracker.Version, onlyKnown: true);
+        Assert.Null(Tracker.KnownResolvedAt("00000000000000bb"));
+        Tracker.Remember(Fingerprint, ErrorGroupStatus.Resolved, resolvedAt, Tracker.Version, onlyKnown: true);
+        Assert.Equal(resolvedAt, Tracker.KnownResolvedAt(Fingerprint));
     }
 
     private ErrorGroupTracker Tracker => _server.Services.GetRequiredService<ErrorGroupTracker>();

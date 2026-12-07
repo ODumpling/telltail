@@ -24,7 +24,8 @@ namespace TellTail.Server;
 /// <see cref="ErrorGroup.StatusChangedAt"/>, with <see cref="RefreshOverlap"/> for commits in flight and clocks a little
 /// apart) and updates those it remembers, so a group resolved on another node is learnt within that; a regression an
 /// occurrence on this node causes meanwhile is caught by the next occurrence after that. Regressing is conditional on the
-/// group still being resolved as of the time read, so a concurrent resolve or reopen wins. While one occurrence of a group
+/// group still being resolved as of the time read, so a concurrent resolve or reopen wins; and a status this node sets
+/// (<see cref="StatusChanged"/>) isn't overwritten by what a read begun before it found. While one occurrence of a group
 /// waits in the queue, later ones only move its time forward, so the newest decides a regression.
 /// </remarks>
 public sealed partial class ErrorGroupTracker(
@@ -48,14 +49,18 @@ public sealed partial class ErrorGroupTracker(
     private readonly Channel<Occurrence> _queue = Channel.CreateBounded<Occurrence>(
         new BoundedChannelOptions(QueueCapacity) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
 
-    // Fingerprint -> when it was resolved (null when not resolved), as this node last read it.
-    private readonly ConcurrentDictionary<string, DateTimeOffset?> _known = new(StringComparer.Ordinal);
+    // Fingerprint -> when it was resolved (null when not resolved), as this node last read or set it.
+    private readonly ConcurrentDictionary<string, Known> _known = new(StringComparer.Ordinal);
 
     // Fingerprints queued and not taken for writing yet -> the oldest and newest occurrence times (UTC ticks) seen meanwhile:
     // one queued occurrence each is enough. The oldest is a new group's first sighting, the newest decides a regression.
     private readonly ConcurrentDictionary<string, (long First, long Last)> _queued = new(StringComparer.Ordinal);
 
     private long _generation = -1;
+
+    // Bumped by each status this node sets (StatusChanged): a read begun before it doesn't overwrite it.
+    private long _version;
+
     private long _queueFullLoggedAt;
     private long _observed;
     private int _idle = 1;
@@ -85,7 +90,8 @@ public sealed partial class ErrorGroupTracker(
     }
 
     /// <summary>A status this node just set: what regresses the group from now on.</summary>
-    public void StatusChanged(ErrorGroup group) => _known[group.Fingerprint] = group.Status == ErrorGroupStatus.Resolved ? group.ResolvedAt : null;
+    public void StatusChanged(ErrorGroup group) =>
+        _known[group.Fingerprint] = new Known(ResolvedAt(group.Status, group.ResolvedAt), Interlocked.Increment(ref _version));
 
     /// <summary>For tests: occurrences (events and spans with an error group) this node has been told were committed.</summary>
     internal long Observed => Interlocked.Read(ref _observed);
@@ -128,7 +134,7 @@ public sealed partial class ErrorGroupTracker(
 
     private void Enqueue(Occurrence occurrence)
     {
-        if (_known.TryGetValue(occurrence.Fingerprint, out var resolvedAt) && (resolvedAt is not { } at || occurrence.At <= at))
+        if (_known.TryGetValue(occurrence.Fingerprint, out var known) && (known.ResolvedAt is not { } at || occurrence.At <= at))
         {
             return;
         }
@@ -179,8 +185,16 @@ public sealed partial class ErrorGroupTracker(
             {
                 if (time.GetUtcNow() - refreshed >= RefreshInterval)
                 {
-                    await RefreshAsync(stoppingToken);
+                    // Tried again a refresh interval later, failed or not: a failing store isn't read in a loop.
                     refreshed = time.GetUtcNow();
+                    try
+                    {
+                        await RefreshAsync(stoppingToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+                    {
+                        LogRefreshFailed(ex);
+                    }
                 }
 
                 using (var wait = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
@@ -248,6 +262,7 @@ public sealed partial class ErrorGroupTracker(
         if (_refreshedFrom is { } from && !_known.IsEmpty)
         {
             var since = from - RefreshOverlap;
+            var readAt = Interlocked.Read(ref _version);
             using var scope = scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
             var changed = await db.ErrorGroups.AsNoTracking()
@@ -256,10 +271,7 @@ public sealed partial class ErrorGroupTracker(
                 .ToListAsync(cancellationToken);
             foreach (var group in changed)
             {
-                if (_known.ContainsKey(group.Fingerprint))
-                {
-                    _known[group.Fingerprint] = group.Status == ErrorGroupStatus.Resolved ? group.ResolvedAt : null;
-                }
+                Remember(group.Fingerprint, group.Status, group.ResolvedAt, readAt, onlyKnown: true);
             }
         }
 
@@ -287,6 +299,7 @@ public sealed partial class ErrorGroupTracker(
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
         var fingerprints = batch.Select(o => o.Fingerprint).Distinct().ToList();
+        var readAt = Interlocked.Read(ref _version);
         var existing = await db.ErrorGroups.AsNoTracking()
             .Where(g => fingerprints.Contains(g.Fingerprint))
             .ToDictionaryAsync(g => g.Fingerprint, StringComparer.Ordinal, cancellationToken);
@@ -298,7 +311,6 @@ public sealed partial class ErrorGroupTracker(
             return;
         }
 
-        var now = time.GetUtcNow();
         var added = new List<ErrorGroup>();
         foreach (var occurrence in batch)
         {
@@ -307,14 +319,14 @@ public sealed partial class ErrorGroupTracker(
                 if (group.Status == ErrorGroupStatus.Resolved && group.ResolvedAt is { } resolvedAt && occurrence.At > resolvedAt)
                 {
                     // When it came back: the oldest occurrence after the resolve, as far as the batch tells.
-                    await RegressAsync(db, group, occurrence.First > resolvedAt ? occurrence.First : occurrence.At, now, cancellationToken);
+                    await RegressAsync(db, group, occurrence.First > resolvedAt ? occurrence.First : occurrence.At, cancellationToken);
                 }
                 else
                 {
-                    _known[group.Fingerprint] = group.Status == ErrorGroupStatus.Resolved ? group.ResolvedAt : null;
+                    Remember(group.Fingerprint, group.Status, group.ResolvedAt, readAt);
                 }
             }
-            else if (New(occurrence, now) is { } created)
+            else if (New(occurrence) is { } created)
             {
                 added.Add(created);
             }
@@ -327,9 +339,13 @@ public sealed partial class ErrorGroupTracker(
     }
 
     // Only if it is still resolved as read: a resolve or reopen since wins.
-    private async Task RegressAsync(MetadataDbContext db, ErrorGroup group, DateTimeOffset at, DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task RegressAsync(MetadataDbContext db, ErrorGroup group, DateTimeOffset at, CancellationToken cancellationToken)
     {
         var resolvedAt = group.ResolvedAt;
+        var before = Interlocked.Read(ref _version);
+
+        // Taken just before the update: alerts read regressions up to a settle window before now.
+        var now = time.GetUtcNow();
         var changed = await db.ErrorGroups
             .Where(g => g.Fingerprint == group.Fingerprint && g.Status == ErrorGroupStatus.Resolved && g.ResolvedAt == resolvedAt)
             .ExecuteUpdateAsync(
@@ -341,7 +357,7 @@ public sealed partial class ErrorGroupTracker(
         if (changed > 0)
         {
             LogRegressed(group.Fingerprint, group.Title);
-            _known[group.Fingerprint] = null;
+            Remember(group.Fingerprint, ErrorGroupStatus.Unresolved, null, before);
         }
         else
         {
@@ -355,13 +371,21 @@ public sealed partial class ErrorGroupTracker(
     // next occurrence.
     private async Task AddAsync(MetadataDbContext db, List<ErrorGroup> added, CancellationToken cancellationToken)
     {
+        // Made now, just before they're saved: alerts read new groups up to a settle window before now.
+        var created = time.GetUtcNow();
+        foreach (var group in added)
+        {
+            group.CreatedAt = created;
+        }
+
         db.ErrorGroups.AddRange(added);
         try
         {
+            var readAt = Interlocked.Read(ref _version);
             await db.SaveChangesAsync(cancellationToken);
             foreach (var group in added)
             {
-                _known.TryAdd(group.Fingerprint, null);
+                _known.TryAdd(group.Fingerprint, new Known(null, readAt));
             }
 
             return;
@@ -370,13 +394,14 @@ public sealed partial class ErrorGroupTracker(
         {
             db.ChangeTracker.Clear();
             var fingerprints = added.Select(g => g.Fingerprint).ToList();
+            var readAt = Interlocked.Read(ref _version);
             var stored = await db.ErrorGroups.AsNoTracking()
                 .Where(g => fingerprints.Contains(g.Fingerprint))
                 .Select(g => new { g.Fingerprint, g.Status, g.ResolvedAt })
                 .ToListAsync(cancellationToken);
             foreach (var group in stored)
             {
-                _known[group.Fingerprint] = group.Status == ErrorGroupStatus.Resolved ? group.ResolvedAt : null;
+                Remember(group.Fingerprint, group.Status, group.ResolvedAt, readAt);
             }
 
             var missing = added.Where(g => stored.All(s => s.Fingerprint != g.Fingerprint)).ToList();
@@ -395,11 +420,13 @@ public sealed partial class ErrorGroupTracker(
             // Some rows were made meanwhile: the others again, each on its own so one bad row doesn't keep out the rest.
             foreach (var group in missing)
             {
+                group.CreatedAt = time.GetUtcNow();
                 db.ErrorGroups.Add(group);
                 try
                 {
+                    var before = Interlocked.Read(ref _version);
                     await db.SaveChangesAsync(cancellationToken);
-                    _known.TryAdd(group.Fingerprint, null);
+                    _known.TryAdd(group.Fingerprint, new Known(null, before));
                 }
                 catch (DbUpdateException retry)
                 {
@@ -411,11 +438,44 @@ public sealed partial class ErrorGroupTracker(
         }
     }
 
-    private static ErrorGroup? New(Occurrence occurrence, DateTimeOffset now)
+    // CreatedAt is set when it's saved.
+    private static ErrorGroup? New(Occurrence occurrence)
     {
         var signature = occurrence.Event is { } e ? ErrorFingerprints.Of(e) : ErrorFingerprints.Of(occurrence.Span!);
-        return signature is null || signature.Fingerprint != occurrence.Fingerprint ? null : Row(signature, occurrence.First, now);
+        return signature is null || signature.Fingerprint != occurrence.Fingerprint ? null : Row(signature, occurrence.First, default);
     }
+
+    /// <summary>
+    /// What a read begun at <paramref name="readAt"/> (<see cref="Version"/> then) found, remembered unless this node set a
+    /// status since (that is newer); with <paramref name="onlyKnown"/>, only for a group already remembered.
+    /// </summary>
+    internal void Remember(string fingerprint, ErrorGroupStatus status, DateTimeOffset? resolvedAt, long readAt, bool onlyKnown = false)
+    {
+        var value = new Known(ResolvedAt(status, resolvedAt), readAt);
+        while (true)
+        {
+            if (!_known.TryGetValue(fingerprint, out var old))
+            {
+                if (onlyKnown || _known.TryAdd(fingerprint, value))
+                {
+                    return;
+                }
+            }
+            else if (old.Version > readAt || _known.TryUpdate(fingerprint, value, old))
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>For tests and reads: the version a read starts at (see <see cref="Remember"/>).</summary>
+    internal long Version => Interlocked.Read(ref _version);
+
+    /// <summary>For tests: when this node takes the group to be resolved (null: not resolved, or not remembered).</summary>
+    internal DateTimeOffset? KnownResolvedAt(string fingerprint) => _known.TryGetValue(fingerprint, out var known) ? known.ResolvedAt : null;
+
+    private static DateTimeOffset? ResolvedAt(ErrorGroupStatus status, DateTimeOffset? resolvedAt) =>
+        status == ErrorGroupStatus.Resolved ? resolvedAt : null;
 
     /// <summary>A group's new row, from an occurrence's signature: unresolved, first seen at <paramref name="firstSeen"/>.</summary>
     internal static ErrorGroup Row(ErrorSignature signature, DateTimeOffset firstSeen, DateTimeOffset now) => new()
@@ -436,6 +496,9 @@ public sealed partial class ErrorGroupTracker(
     /// One occurrence of a group: the event or span it is, and its time (<see cref="At"/>); once taken for writing,
     /// <see cref="First"/> and <see cref="At"/> span every occurrence of the group seen while it was queued.
     /// </summary>
+    // A remembered group: when it was resolved (null when not), and the version of the read or status change that said so.
+    private readonly record struct Known(DateTimeOffset? ResolvedAt, long Version);
+
     private sealed record Occurrence(string Fingerprint, DateTimeOffset At, LogEvent? Event, Span? Span)
     {
         public DateTimeOffset First { get; init; } = At;
@@ -443,6 +506,9 @@ public sealed partial class ErrorGroupTracker(
 
     [LoggerMessage(LogLevel.Warning, "The error group queue is full; groups seen meanwhile are recorded with their next occurrence")]
     private partial void LogQueueFull();
+
+    [LoggerMessage(LogLevel.Warning, "Reading error group status changes failed; they are read again at the next refresh")]
+    private partial void LogRefreshFailed(Exception exception);
 
     [LoggerMessage(LogLevel.Warning, "Recording {Count} error group occurrences failed; they are retried with the next occurrences")]
     private partial void LogWriteFailed(Exception exception, int count);

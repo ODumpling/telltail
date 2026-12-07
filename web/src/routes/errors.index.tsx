@@ -9,8 +9,11 @@ export type ErrorsSearch = { status?: ErrorGroupStatusFilter; sort?: ErrorGroupS
 const statuses: readonly ErrorGroupStatusFilter[] = ['resolved', 'ignored', 'all']
 const sorts: readonly ErrorGroupSort[] = ['firstSeen', 'count']
 
-const text = (value: unknown) =>
-  (typeof value === 'string' && value.trim()) || typeof value === 'number' ? String(value) : undefined
+/** The trimmed value (a number as text), or undefined when blank. */
+const text = (value: unknown) => {
+  const s = typeof value === 'string' ? value.trim() : typeof value === 'number' ? String(value) : ''
+  return s || undefined
+}
 
 export const Route = createFileRoute('/errors/')({
   // Every key is set, even to undefined: the router passes unvalidated raw values through otherwise.

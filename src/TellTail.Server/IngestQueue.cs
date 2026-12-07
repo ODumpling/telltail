@@ -51,18 +51,19 @@ public sealed class IngestQueue
     /// <summary>
     /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed.
     /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed. Every ingest path
-    /// comes through here, so this is where events get their error group (<see cref="ErrorFingerprints"/>).
+    /// comes through here, so this is where events get their error group (<see cref="ErrorFingerprints"/>): once they are
+    /// accepted, so a request retried while the queue is full isn't fingerprinted again each time.
     /// </summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<LogEvent> events, out Task committed) =>
-        TryEnqueue(new PendingEvents(ErrorFingerprints.Assign(events)), out committed);
+        TryEnqueue(events.Count, () => new PendingEvents(ErrorFingerprints.Assign(events)), out committed);
 
     /// <summary>Queues <paramref name="spans"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>.</summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<Span> spans, out Task committed) =>
-        TryEnqueue(new PendingSpans(ErrorFingerprints.Assign(spans)), out committed);
+        TryEnqueue(spans.Count, () => new PendingSpans(ErrorFingerprints.Assign(spans)), out committed);
 
-    private EnqueueResult TryEnqueue(PendingIngest pending, out Task committed)
+    // The records are made (fingerprinted) only once their room in the queue is taken.
+    private EnqueueResult TryEnqueue(int count, Func<PendingIngest> records, out Task committed)
     {
-        var count = pending.Count;
         ArgumentOutOfRangeException.ThrowIfZero(count);
         committed = Task.CompletedTask;
         if (count > _capacity)
@@ -74,6 +75,17 @@ public sealed class IngestQueue
         {
             Interlocked.Add(ref _depth, -count);
             return EnqueueResult.Full;
+        }
+
+        PendingIngest pending;
+        try
+        {
+            pending = records();
+        }
+        catch
+        {
+            Interlocked.Add(ref _depth, -count);
+            throw;
         }
 
         if (!_channel.Writer.TryWrite(pending))

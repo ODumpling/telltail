@@ -89,7 +89,7 @@ A rule of the kind **New or regressed error groups** has no query, condition, wi
 
 - One notification per check lists the groups (title, `new` or `regressed`, and a link to the group's page), at most 50, with how many were found; its value is that count. Its link opens the one group, or the Errors page (of the rule's service) when there are several.
 - There are no reminders and no resolve notification: the rule shows **Firing** after a check that found groups and **OK** after one that found none.
-- A check reads up to 30 seconds before it runs, so a group recorded at that moment is read by the next check. A check that couldn't deliver to any channel reads the same groups again next time, with any new ones; when some channels got it, the others aren't sent it again. Muted, or without channels, the groups are recorded in the history and passed over.
+- A check reads up to 2 minutes before it runs, so a group recorded at that moment is read by the next check. Groups are timed by the clock of the node that records them, so with several nodes keep their clocks in agreement (NTP). A check that couldn't deliver to any channel reads the same groups again next time, with any new ones; when some channels got it, the others aren't sent it again. Muted, or without channels, the groups are recorded in the history and passed over.
 - A rule made (or turned into this kind) reads from then on: groups that appeared before don't fire.
 
 A query rule on `@ErrorGroup` (`select count(*) where has(@ErrorGroup) group by @ErrorGroup`) counts occurrences per group but doesn't know a group's status: it fires for resolved and ignored groups too, and can't tell a new group from an old one.

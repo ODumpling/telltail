@@ -18,7 +18,8 @@ public enum ErrorSource
 }
 
 /// <summary>
-/// What an error groups by (<see cref="Fingerprint"/>) and how its group reads: <see cref="Title"/> (type and message),
+/// What an error groups by (<see cref="Fingerprint"/>) and how its group reads: <see cref="Title"/> (type and normalized
+/// message: what varies, and may be personal, masked as <see cref="ErrorFingerprints.NormalizeMessage"/> does),
 /// <see cref="Culprit"/> (for an event the first frame of the application's own code, else the top frame; for a span its
 /// name).
 /// </summary>
@@ -51,8 +52,9 @@ public sealed record ParsedError(string? Type, string Message, IReadOnlyList<str
 /// service doesn't count: the same error in two services is one group.
 /// </para>
 /// <para>
-/// A span with status Error groups by its service, its name (normalized as a message is) and the type of its first
-/// <c>exception</c> span event, if it has one.
+/// A span with status Error groups by its service, its name (with GUIDs, long hex and numbers masked: span names are meant
+/// to be low-cardinality, so a route template or path stays as it is) and the type of its first <c>exception</c> span event,
+/// if it has one.
 /// </para>
 /// <para>
 /// Pure and deterministic: a change to how fingerprints are computed splits existing groups, so the inputs are versioned.
@@ -88,6 +90,9 @@ public static partial class ErrorFingerprints
 
     // Frames read per exception (top ones and the application frames searched below them).
     private const int MaxFrames = 256;
+
+    // `Caused by:` parts of a chain kept, innermost (closest to the root cause) last: the outer ones only wrap it.
+    private const int MaxSections = 32;
 
     // Bumped when the inputs change, so a new scheme never collides with an old one.
     private const string Version = "v1";
@@ -172,7 +177,7 @@ public static partial class ErrorFingerprints
             }
         }
 
-        var name = NormalizeMessage(span.Name);
+        var name = NormalizeSpanName(span.Name);
         var key = string.Join('\n', Version, "span", span.Service ?? "", name, type ?? "");
         var title = type is not null || !string.IsNullOrWhiteSpace(message)
             ? Title(type, message ?? "", fallback: span.StatusMessage)
@@ -256,19 +261,37 @@ public static partial class ErrorFingerprints
     }
 
     /// <summary>
-    /// A message with what varies between occurrences replaced: GUIDs, quoted text, e-mail addresses, URL paths, file
-    /// paths, hex and numbers become <c>&lt;guid&gt;</c>, <c>&lt;str&gt;</c>, <c>&lt;email&gt;</c>, <c>&lt;path&gt;</c>,
+    /// A message with what varies between occurrences replaced: JWTs, GUIDs, quoted text, e-mail addresses, URL paths, file
+    /// paths, Kubernetes pod name suffixes (<c>payments-7d9f8c6b5-x2k4p</c>), hex and numbers become <c>&lt;jwt&gt;</c>,
+    /// <c>&lt;guid&gt;</c>, <c>&lt;str&gt;</c>, <c>&lt;email&gt;</c>, <c>&lt;path&gt;</c>, <c>payments-&lt;pod&gt;</c>,
     /// <c>&lt;hex&gt;</c> and <c>&lt;n&gt;</c>; runs of whitespace one space.
     /// </summary>
     public static string NormalizeMessage(string message)
     {
         var text = Cut(message, MaxLineLength * 4);
+        text = JwtPattern().Replace(text, "<jwt>");
         text = GuidPattern().Replace(text, "<guid>");
         text = QuotedPattern().Replace(text, "<str>");
         text = EmailPattern().Replace(text, "<email>");
         text = UrlPattern().Replace(text, m => m.Groups["path"].Length > 0 ? m.Groups["origin"].Value + "/<path>" : m.Value);
         text = UnixPathPattern().Replace(text, "<path>");
         text = WindowsPathPattern().Replace(text, "<path>");
+        text = PodPattern().Replace(text, "-<pod>");
+        text = HexPattern().Replace(text, "<hex>");
+        text = NumberPattern().Replace(text, "<n>");
+        text = WhitespacePattern().Replace(text, " ").Trim();
+        return Cut(text, MaxNormalizedMessageLength);
+    }
+
+    /// <summary>
+    /// A span name with GUIDs, hex and numbers replaced (<c>&lt;guid&gt;</c>, <c>&lt;hex&gt;</c>, <c>&lt;n&gt;</c>); runs of
+    /// whitespace one space. Unlike <see cref="NormalizeMessage"/>, paths and quoted text stay: span names are meant to be
+    /// low-cardinality (<c>GET /api/users/{id}</c>), so two routes are two names.
+    /// </summary>
+    public static string NormalizeSpanName(string name)
+    {
+        var text = Cut(name, MaxLineLength * 4);
+        text = GuidPattern().Replace(text, "<guid>");
         text = HexPattern().Replace(text, "<hex>");
         text = NumberPattern().Replace(text, "<n>");
         text = WhitespacePattern().Replace(text, " ").Trim();
@@ -296,12 +319,14 @@ public static partial class ErrorFingerprints
         return Convert.ToHexStringLower(hash[..(FingerprintLength / 2)]);
     }
 
+    // The type and the message's first line, normalized: a group's title outlives its occurrences (retention), so what
+    // varies, and may be personal (e-mail addresses, paths, ids, tokens), isn't kept.
     private static string Title(string? type, string message, string? fallback)
     {
-        var first = FirstLine(message);
+        var first = NormalizeMessage(FirstLine(message));
         if (first.Length == 0 && type is null)
         {
-            first = FirstLine(fallback ?? "");
+            first = NormalizeMessage(FirstLine(fallback ?? ""));
         }
 
         var title = type is null ? first : first.Length == 0 ? type : $"{type}: {first}";
@@ -378,7 +403,8 @@ public static partial class ErrorFingerprints
     /// <summary>
     /// A stack trace in any of the formats read but Python's: split at Java's <c>Caused by:</c> lines; the root cause is the
     /// last part (with the frames its <c>... N more</c> shares with the one before), or for .NET the innermost
-    /// <c>---&gt;</c> inner exception named before the first frame (whose frames .NET lists first).
+    /// <c>---&gt;</c> inner exception named before the first frame (whose frames .NET lists first). Of a long chain only the
+    /// innermost <see cref="MaxSections"/> parts are kept, each with at most <see cref="MaxFrames"/> frames.
     /// </summary>
     private static Parsed ParseStack(List<string> lines)
     {
@@ -388,13 +414,14 @@ public static partial class ErrorFingerprints
         var more = 0;
         var suppressed = -1;
         var dotNetHeader = new List<string>();
-        var total = 0;
+        var chained = false;
         for (var i = 0; i < lines.Count; i++)
         {
             var line = lines[i];
             if (line.StartsWith(JavaCause, StringComparison.Ordinal))
             {
-                sections.Add((header, frames, more));
+                AddSection(sections, (header, frames, more));
+                chained = true;
                 (header, frames, more, suppressed) = (line[JavaCause.Length..].Trim(), [], 0, -1);
                 continue;
             }
@@ -420,19 +447,18 @@ public static partial class ErrorFingerprints
                 continue;
             }
 
-            if (total < MaxFrames && ReadFrame(lines, i) is { } frame)
+            if (frames.Count < MaxFrames && ReadFrame(lines, i) is { } frame)
             {
                 frames.Add(frame);
-                total++;
             }
-            else if (sections.Count == 0 && frames.Count == 0)
+            else if (!chained && frames.Count == 0)
             {
                 dotNetHeader.Add(line);
             }
         }
 
-        sections.Add((header, frames, more));
-        if (sections.Count == 1)
+        AddSection(sections, (header, frames, more));
+        if (!chained)
         {
             // .NET: `Outer: m ---> Inner: m` (on one line, or ` ---> Inner: m` on the next).
             var inner = dotNetHeader.LastOrDefault(l => l.Contains(DotNetInner, StringComparison.Ordinal));
@@ -470,6 +496,17 @@ public static partial class ErrorFingerprints
 
         var (rootType, rootMessage) = ParseHeader(sections[^1].Header);
         return new Parsed(rootType, rootMessage, search, Chained: true);
+    }
+
+    // A chain part, dropping the outermost once past MaxSections (the root cause is the last part).
+    private static void AddSection(List<(string Header, List<Frame> Frames, int More)> sections, (string Header, List<Frame> Frames, int More) section)
+    {
+        if (sections.Count == MaxSections)
+        {
+            sections.RemoveAt(0);
+        }
+
+        sections.Add(section);
     }
 
     // The frame a line is in any of the formats read (Go's on the line before its file), or null.
@@ -880,6 +917,16 @@ public static partial class ErrorFingerprints
 
     [GeneratedRegex(@"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")]
     private static partial Regex GuidPattern();
+
+    // A JWT: three base64url parts, the first (the header, a JSON object) starting `eyJ`; only at the start of a run of
+    // token characters, so each run is read once.
+    [GeneratedRegex(@"(?<![A-Za-z0-9_.-])eyJ(?>[A-Za-z0-9_-]{1,8000})\.(?>[A-Za-z0-9_-]{1,8000})\.(?>[A-Za-z0-9_-]{0,8000})")]
+    private static partial Regex JwtPattern();
+
+    // A Kubernetes Deployment's pod name after its deployment: `-<pod-template-hash>-<suffix>`, both in the alphabet
+    // Kubernetes generates them from (no vowels, no 0, 1 or 3), with a digit among them.
+    [GeneratedRegex(@"(?<=[a-z0-9])-(?=[bcdfghjklmnpqrstvwxz2456789-]{0,16}[2456789])[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}(?![A-Za-z0-9_-])")]
+    private static partial Regex PodPattern();
 
     [GeneratedRegex(@"'[^'\r\n]{0,500}'|""[^""\r\n]{0,500}""|`[^`\r\n]{0,500}`|‘[^‘’\r\n]{0,500}’|“[^“”\r\n]{0,500}”")]
     private static partial Regex QuotedPattern();

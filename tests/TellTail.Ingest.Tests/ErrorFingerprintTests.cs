@@ -314,6 +314,48 @@ public sealed class ErrorFingerprintTests
     }
 
     [Fact]
+    public void Pod_names_and_jwts_are_masked_whole()
+    {
+        Assert.Equal("pod payments-<pod> evicted", ErrorFingerprints.NormalizeMessage("pod payments-7d9f8c6b5-x2k4p evicted"));
+        Assert.Equal("pod order-api-<pod>: OOMKilled", ErrorFingerprints.NormalizeMessage("pod order-api-5b8c9d7f4-q9wzr: OOMKilled"));
+        Assert.Equal(
+            "token <jwt> expired",
+            ErrorFingerprints.NormalizeMessage("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U expired"));
+        Assert.Equal("Bearer <jwt>", ErrorFingerprints.NormalizeMessage("Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0."));
+
+        // Words with dashes, and dotted names, aren't pods or tokens.
+        Assert.Equal("connection-pool-timeout in order-service", ErrorFingerprints.NormalizeMessage("connection-pool-timeout in order-service"));
+        Assert.Equal("eyJ.a.b", ErrorFingerprints.NormalizeMessage("eyJ.a.b"));
+    }
+
+    [Fact]
+    public void Titles_are_normalized_so_they_keep_nothing_personal()
+    {
+        var signature = ErrorFingerprints.Of(Event("System.Exception: No user alice@example.com at /home/alice/data.json (session 3f2504e0-4f89-11d3-9a0c-0305e82c3301)\nsecond line"))!;
+        Assert.Equal("System.Exception: No user <email> at <path> (session <guid>)", signature.Title);
+
+        var span = ErrorFingerprints.Of(Span("GET /", "web", null, null) with { StatusMessage = "user bob@example.com denied" })!;
+        Assert.Equal("user <email> denied", span.Title);
+    }
+
+    [Fact]
+    public void A_long_chain_groups_by_its_root_cause()
+    {
+        var text = new System.Text.StringBuilder("java.lang.RuntimeException: outer\n\tat com.acme.Api.handle(Api.java:10)\n");
+        for (var i = 0; i < 369; i++)
+        {
+            text.Append("Caused by: java.lang.IllegalStateException: wrap ").Append(i).Append("\n\t... 1 more\n");
+        }
+
+        text.Append("Caused by: java.sql.SQLException: root\n\tat org.postgresql.Driver.connect(Driver.java:5)\n\tat com.acme.Repo.load(Repo.java:3)\n");
+        var parsed = ErrorFingerprints.Parse(text.ToString());
+
+        Assert.Equal("java.sql.SQLException", parsed.Type);
+        Assert.Equal("root", parsed.Message);
+        Assert.Equal(["org.postgresql.Driver.connect", "com.acme.Repo.load"], parsed.Frames);
+    }
+
+    [Fact]
     public void Cut_never_splits_a_surrogate_pair()
     {
         Assert.Equal("ab", ErrorFingerprints.Cut("ab😀c", 3));
@@ -421,7 +463,8 @@ public sealed class ErrorFingerprintTests
         var signature = ErrorFingerprints.Of(Event(DotNet, service: "orders"))!;
 
         Assert.Equal(ErrorSource.Event, signature.Source);
-        Assert.Equal("System.InvalidOperationException: Order 42 has no lines", signature.Title);
+        // The title is normalized: it outlives the occurrences.
+        Assert.Equal("System.InvalidOperationException: Order <n> has no lines", signature.Title);
         Assert.Equal("Orders.OrderService.PlaceAsync", signature.Culprit);
         Assert.True(ErrorFingerprints.IsFingerprint(signature.Fingerprint));
         Assert.Equal(signature.Fingerprint, ErrorFingerprints.Of(Event(DotNet, service: "billing"))!.Fingerprint);
@@ -451,7 +494,7 @@ public sealed class ErrorFingerprintTests
         var signature = ErrorFingerprints.Of(span)!;
 
         Assert.Equal(ErrorSource.Span, signature.Source);
-        Assert.Equal("InvalidOperationException: Order 42 missing", signature.Title);
+        Assert.Equal("InvalidOperationException: Order <n> missing", signature.Title);
         Assert.Equal("GET /orders/{id}", signature.Culprit);
         Assert.Equal(signature.Fingerprint, ErrorFingerprints.Of(Span("GET /orders/{id}", "orders", "InvalidOperationException", "Order 7 missing"))!.Fingerprint);
         Assert.NotEqual(signature.Fingerprint, ErrorFingerprints.Of(Span("GET /orders/{id}", "billing", "InvalidOperationException", "x"))!.Fingerprint);
@@ -460,6 +503,14 @@ public sealed class ErrorFingerprintTests
         Assert.Equal(
             ErrorFingerprints.Of(Span("GET /orders/17", "orders", null, null))!.Fingerprint,
             ErrorFingerprints.Of(Span("GET /orders/18", "orders", null, null))!.Fingerprint);
+        Assert.Equal(SpanFingerprint("GET /users/123"), SpanFingerprint("GET /users/456"));
+        Assert.Equal(SpanFingerprint("GET /jobs/3f2504e0-4f89-11d3-9a0c-0305e82c3301"), SpanFingerprint("GET /jobs/6ba7b810-9dad-11d1-80b4-00c04fd430c8"));
+
+        // Two routes, or two operations, are two groups: a span name's path isn't masked.
+        Assert.NotEqual(SpanFingerprint("GET /api/users/{id}"), SpanFingerprint("GET /api/orders/{id}"));
+        Assert.NotEqual(SpanFingerprint("GET /users/123"), SpanFingerprint("POST /checkout/cart"));
+        Assert.NotEqual(SpanFingerprint("SELECT 'orders'"), SpanFingerprint("SELECT 'users'"));
+        Assert.Equal("GET /api/users/{id} <n>", ErrorFingerprints.NormalizeSpanName("GET  /api/users/{id} 42"));
 
         // Status Error alone: titled by the status message.
         Assert.Equal("upstream reset", ErrorFingerprints.Of(Span("GET /", "web", null, null) with { StatusMessage = "upstream reset" })!.Title);
@@ -499,6 +550,14 @@ public sealed class ErrorFingerprintTests
         { "message url", "System.Exception: " + string.Concat(Enumerable.Repeat("a://", 2000)) },
         { "message paths", "System.Exception: " + string.Concat(Enumerable.Repeat("/a", 4000)) + " " + string.Concat(Enumerable.Repeat(@"C:\a", 2000)) },
         { "message hex", "System.Exception: " + string.Concat(Enumerable.Repeat("0123456789abcdef", 500)) + "g" },
+        { "message jwt", "System.Exception: " + string.Concat(Enumerable.Repeat("eyJa-", 1600)) },
+        { "message pods", "System.Exception: " + string.Concat(Enumerable.Repeat("a-bcdfgh2-", 800)) },
+        {
+            "caused by chain",
+            "java.lang.RuntimeException: outer\n"
+            + string.Concat(Enumerable.Range(0, 250).Select(i => $"\tat com.acme.A.f{i}(A.java:1)\n"))
+            + string.Concat(Enumerable.Repeat("Caused by: java.lang.IllegalStateException: wrap\n\t... 256 more\n", 370))
+        },
     };
 
     [Theory]
@@ -521,6 +580,8 @@ public sealed class ErrorFingerprintTests
     }
 
     private static string Fingerprint(string exception) => ErrorFingerprints.Of(Event(exception))!.Fingerprint;
+
+    private static string SpanFingerprint(string name) => ErrorFingerprints.Of(Span(name, "orders", null, null))!.Fingerprint;
 
     private static LogEvent Event(string? exception, string? service = null) => new()
     {

@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { renderApp, signedIn, signedInAs } from '@/test/render-app'
 import type { ErrorGroup, ErrorGroupDetail, ErrorGroupPage, Role } from '@/lib/api'
+import { Route as ErrorsRoute, type ErrorsSearch } from '@/routes/errors.index'
 
 const group: ErrorGroup = {
   fingerprint: '0123456789abcdef',
@@ -200,5 +201,13 @@ describe('Error group page', () => {
     renderApp('/errors/aaaaaaaaaaaaaaaa')
 
     expect(await screen.findByRole('alert')).toHaveTextContent('No error group aaaaaaaaaaaaaaaa')
+  })
+})
+
+describe('errors search', () => {
+  it('trims text and drops blank values', () => {
+    const validate = ErrorsRoute.options.validateSearch as (search: Record<string, unknown>) => ErrorsSearch
+    expect(validate({ q: '  timeout  ', service: '   ' })).toMatchObject({ q: 'timeout', service: undefined })
+    expect(validate({ q: 42 }).q).toBe('42')
   })
 })

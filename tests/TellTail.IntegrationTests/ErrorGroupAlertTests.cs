@@ -111,6 +111,73 @@ public sealed class ErrorGroupAlertTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_service_and_an_environment_narrow_together()
+    {
+        var id = await CreateAsync(new { title = "Prod billing", kind = "errorGroups", interval = "1m", service = "billing", environment = "prod", channelIds = new[] { _hook } });
+        await FailAsync("InvalidOperationException", "billing", environment: "staging");
+        await FailAsync("ArgumentException", "orders", environment: "prod");
+        var prod = await FailAsync("TimeoutException", "billing", environment: "prod");
+
+        await Runner.EvaluateAsync(id, Now(), Ct);
+
+        var fired = Assert.Single(_receiver.Deliveries).Json;
+        Assert.Equal([(prod, "new", $"https://logs.example.com/errors/{prod}")], Groups(fired));
+        Assert.Equal(1L, fired.GetProperty("errorGroupsFound").GetInt64());
+    }
+
+    [Fact]
+    public async Task Groups_no_channel_got_are_sent_again_once_one_does()
+    {
+        var id = await CreateAsync(new { title = "New errors", kind = "errorGroups", interval = "1m", channelIds = new[] { _hook } });
+        var placing = await FailAsync("InvalidOperationException", "orders");
+        _receiver.OnDelivery = _ => Task.FromResult<HttpStatusCode?>(HttpStatusCode.BadRequest);
+
+        await Runner.EvaluateAsync(id, Now(), Ct);
+
+        Assert.All(_receiver.Deliveries, d => Assert.Equal([placing], Groups(d.Json).Select(g => g.Item1)));
+        var tried = _receiver.Deliveries.Count;
+        Assert.True(tried > 0);
+
+        // Delivered again: the same group, with the one new since.
+        _receiver.OnDelivery = null;
+        var timeout = await FailAsync("TimeoutException", "gateway");
+        await Runner.EvaluateAsync(id, Now(), Ct);
+
+        Assert.Equal(tried + 1, _receiver.Deliveries.Count);
+        Assert.Equal(new[] { placing, timeout }.Order(), Groups(_receiver.Deliveries.Last().Json).Select(g => g.Item1).Order());
+
+        // Sent: not again.
+        await Runner.EvaluateAsync(id, Now(), Ct);
+        Assert.Equal(tried + 1, _receiver.Deliveries.Count);
+    }
+
+    [Fact]
+    public async Task Groups_one_channel_got_are_not_sent_again_to_any()
+    {
+        var broken = await AlertTests.CreateChannel(_client, "Broken", "webhook", _receiver.Url + "/broken");
+        var id = await CreateAsync(new { title = "New errors", kind = "errorGroups", interval = "1m", channelIds = new[] { _hook, broken } });
+        var placing = await FailAsync("InvalidOperationException", "orders");
+        _receiver.OnDelivery = d => Task.FromResult<HttpStatusCode?>(d.Path == "/broken" ? HttpStatusCode.BadRequest : null);
+
+        await Runner.EvaluateAsync(id, Now(), Ct);
+
+        Assert.Equal([placing], Groups(Assert.Single(_receiver.Deliveries, d => d.Path == "/hook").Json).Select(g => g.Item1));
+        Assert.Contains(_receiver.Deliveries, d => d.Path == "/broken");
+        var sent = _receiver.Deliveries.Count;
+
+        // The broken channel works again: neither channel is sent the group again, and a new group goes to both.
+        _receiver.OnDelivery = null;
+        await Runner.EvaluateAsync(id, Now(), Ct);
+        Assert.Equal(sent, _receiver.Deliveries.Count);
+
+        var timeout = await FailAsync("TimeoutException", "gateway");
+        await Runner.EvaluateAsync(id, Now(), Ct);
+        var next = _receiver.Deliveries.Skip(sent).ToList();
+        Assert.Equal(["/broken", "/hook"], next.Select(d => d.Path).Order());
+        Assert.All(next, d => Assert.Equal([timeout], Groups(d.Json).Select(g => g.Item1)));
+    }
+
+    [Fact]
     public async Task Rules_are_validated_and_read_back_with_their_kind()
     {
         var bad = await _client.PostAsJsonAsync(
@@ -148,11 +215,17 @@ public sealed class ErrorGroupAlertTests : IAsyncLifetime
         (await _client.PutAsJsonAsync($"/api/errors/{fingerprint}/status", status, Ct)).EnsureSuccessStatusCode();
 
     /// <summary>Ingests one <c>System.{type}</c> exception from <paramref name="service"/>, written once the tracker has it; returns its group.</summary>
-    private async Task<string> FailAsync(string type, string service, DateTimeOffset? at = null)
+    private async Task<string> FailAsync(string type, string service, DateTimeOffset? at = null, string? environment = null)
     {
         var observed = Tracker.Observed;
         var exception = $"System.{type}: Request failed\n   at Shop.Handler.Run() in /src/Shop/Handler.cs:line 7";
-        var events = new[] { new { message = "Failed", level = "Error", exception, timestamp = at ?? DateTimeOffset.UtcNow.AddSeconds(-5), service } };
+        var e = new Dictionary<string, object> { ["message"] = "Failed", ["level"] = "Error", ["exception"] = exception, ["timestamp"] = at ?? DateTimeOffset.UtcNow.AddSeconds(-5), ["service"] = service };
+        if (environment is not null)
+        {
+            e["environment"] = environment;
+        }
+
+        var events = new[] { e };
         (await _client.PostAsJsonAsync("/api/ingest/json", events, Ct)).EnsureSuccessStatusCode();
         await Tracker.WhenObservedAsync(observed + 1, Ct).WaitAsync(TimeSpan.FromSeconds(10), Ct);
         var page = await _client.GetFromJsonAsync<JsonElement>(

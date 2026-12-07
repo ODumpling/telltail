@@ -262,7 +262,7 @@ public static class ErrorEndpoints
         }
 
         var group = await db.ErrorGroups.SingleOrDefaultAsync(g => g.Fingerprint == fingerprint, cancellationToken)
-            ?? await MakeRowAsync(fingerprint, db, store, events, traces, limits.Value, now, cancellationToken);
+            ?? await MakeRowAsync(fingerprint, db, store, events, traces, limits.Value, now, time, cancellationToken);
         if (group is null)
         {
             return TypedResults.NotFound();
@@ -272,7 +272,9 @@ public static class ErrorEndpoints
         group.ResolvedAt = status == ErrorGroupStatus.Resolved ? now : group.ResolvedAt;
         group.IgnoredUntil = status == ErrorGroupStatus.Ignored ? input.IgnoredUntil : null;
         group.RegressedAt = null;
-        group.StatusChangedAt = now;
+
+        // Changed now, after any storage reads: other nodes read status changes by this time.
+        group.StatusChangedAt = time.GetUtcNow();
         group.StatusChangedBy = http.User.GetRole() is not null ? Cut(http.User.Identity?.Name, ErrorGroup.MaxNameLength) : null;
 
         // The status and its audit entry are saved together.
@@ -293,7 +295,7 @@ public static class ErrorEndpoints
     /// </summary>
     private static async Task<ErrorGroup?> MakeRowAsync(
         string fingerprint, MetadataDbContext db, IErrorGroupQuery store, IEventQuery events, ITraceQuery traces, QueryLimitOptions limits,
-        DateTimeOffset now, CancellationToken cancellationToken)
+        DateTimeOffset now, TimeProvider time, CancellationToken cancellationToken)
     {
         var search = new ErrorGroupSearch
         {
@@ -308,6 +310,9 @@ public static class ErrorEndpoints
         }
 
         var row = StandIn(stats, await SampleSignatureAsync(events, traces, stats, cancellationToken), now);
+
+        // Made now, after the storage reads: alerts read new groups up to a settle window before now.
+        row.CreatedAt = time.GetUtcNow();
         db.ErrorGroups.Add(row);
         try
         {
