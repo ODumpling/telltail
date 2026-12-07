@@ -85,7 +85,7 @@ public static class ProfileEndpoints
         }
 
         var stacks = await profiles.ReadStacksAsync(filter, limits.Value.CapRows(FlameGraph.MaxStacks), FlameGraph.MaxStackSize, cancellationToken);
-        return TypedResults.Ok(FlameGraph.Build(stacks, maxNodes ?? FlameGraph.DefaultMaxNodes));
+        return TypedResults.Ok(FlameGraph.Build(stacks, maxNodes ?? FlameGraph.DefaultMaxNodes, cancellationToken: cancellationToken));
     }
 
     /// <summary>

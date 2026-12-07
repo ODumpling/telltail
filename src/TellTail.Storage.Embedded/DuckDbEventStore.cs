@@ -99,7 +99,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     private bool _disposed;
 
     private DuckDbEventStore(
-        string dataPath, string connectionString, DuckDBConnection keepAlive, FileStream @lock, long hotRows, long hotSpanRows, long hotMetricRows, long hotProfileRows)
+        string dataPath, string connectionString, DuckDBConnection keepAlive, FileStream @lock, long hotRows, long hotSpanRows, long hotMetricRows, long hotProfileRows,
+        long hotProfileStackBytes)
     {
         _dataPath = dataPath;
         _connectionString = connectionString;
@@ -110,6 +111,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         _hotSpanRows = hotSpanRows;
         _hotMetricRows = hotMetricRows;
         _hotProfileRows = hotProfileRows;
+        _hotProfileStackBytes = hotProfileStackBytes;
     }
 
     /// <summary>Approximate number of events in the hot table (not yet sealed).</summary>
@@ -165,7 +167,9 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             var hotMetricRows = Convert.ToInt64(command.ExecuteScalar());
             command.CommandText = "SELECT count(*) FROM profile_samples";
             var hotProfileRows = Convert.ToInt64(command.ExecuteScalar());
-            return new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows, hotMetricRows, hotProfileRows);
+            command.CommandText = "SELECT coalesce(sum(stack_size), 0)::BIGINT FROM profile_samples";
+            var hotProfileStackBytes = Convert.ToInt64(command.ExecuteScalar());
+            return new DuckDbEventStore(dataPath, connectionString, keepAlive, @lock, hotRows, hotSpanRows, hotMetricRows, hotProfileRows, hotProfileStackBytes);
         }
         catch
         {

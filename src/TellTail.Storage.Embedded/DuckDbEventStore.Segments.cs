@@ -272,11 +272,14 @@ public sealed partial class DuckDbEventStore
         // appends after it are invisible: neither copied nor deleted, so they wait for the next seal.
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
-        long rows;
+        long rows, stackBytes;
         await using (var count = connection.CreateCommand())
         {
-            count.CommandText = $"SELECT count(*) FROM {signal.Table}";
-            rows = Convert.ToInt64(await count.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+            count.CommandText = $"SELECT count(*), {(signal == ProfileSignal ? "coalesce(sum(stack_size), 0)::BIGINT" : "0::BIGINT")} FROM {signal.Table}";
+            await using var reader = await count.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            rows = reader.GetInt64(0);
+            stackBytes = reader.GetInt64(1);
         }
 
         if (rows == 0)
@@ -317,6 +320,7 @@ public sealed partial class DuckDbEventStore
         }
 
         Interlocked.Add(ref HotRows(signal), -rows);
+        Interlocked.Add(ref _hotProfileStackBytes, -stackBytes);
         return (await ReadSegmentsAsync(connection, signal, id, CancellationToken.None)).Single();
     }
 

@@ -411,6 +411,45 @@ public sealed class SegmentSealerTests : IDisposable
         Assert.Equal(["overdue"], await Messages(server.CreateAuthenticatedClient()));
     }
 
+    // A seal sorts the whole hot table: a 27 KB gzip pprof can store 512 rows of 128 KiB stacks, so a seal of 16,384 of
+    // them (under 1 MB sent) took 6.7 GB, far below the row trigger. Profiles also seal once their stacks' sizes sum to
+    // Storage:Seal:MaxProfileStackBytes; the sum survives a restart.
+    [Fact]
+    public async Task Profiles_seal_once_their_stacks_sizes_pass_the_limit()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var samples = new[] { "main;parse", "main;render;html", "main;gc" }.Select(stack => new Core.Profiles.ProfileSample
+        {
+            Timestamp = now,
+            EndTime = now,
+            Service = "checkout",
+            Type = "cpu",
+            Unit = "nanoseconds",
+            Stack = stack.Split(';'),
+            Value = 1,
+            ProfileId = "p",
+            IngestedAt = now,
+        }).ToArray();
+        var size = samples.Sum(s => (long)s.StackSize);
+        using (var store = DuckDbEventStore.Open(_dataPath))
+        {
+            await store.AppendAsync(samples, Ct);
+            Assert.Equal(size, store.ProfileHotStackBytes);
+        }
+
+        var settings = new Dictionary<string, string> { ["Storage:Seal:Interval"] = "00:10:00", ["Storage:Seal:MaxProfileStackBytes"] = $"{size}" };
+        await using var server = TellTailFactory.WithDataPath(_dataPath, settings);
+        var sealedStore = Store(server);
+
+        for (var i = 0; i < 100 && (await sealedStore.ListProfileSegmentsAsync(Ct)).Count == 0; i++)
+        {
+            await Task.Delay(100, Ct);
+        }
+
+        Assert.Equal(3, Assert.Single(await sealedStore.ListProfileSegmentsAsync(Ct)).Rows);
+        Assert.Equal((0L, 0L), (sealedStore.ProfileHotRowCount, sealedStore.ProfileHotStackBytes));
+    }
+
     private static DuckDbEventStore Store(TellTailFactory server) => server.Services.GetRequiredService<DuckDbEventStore>();
 
     private static async Task WaitForSegment(TellTailFactory server)

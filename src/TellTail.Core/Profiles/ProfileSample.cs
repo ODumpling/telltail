@@ -71,8 +71,8 @@ public sealed record ProfileSample
 
     /// <summary>
     /// The <see cref="StackSize"/> of <paramref name="stack"/>: its frames' UTF-8 bytes (a lone surrogate counts as the
-    /// replacement character's 3) plus <see cref="FlameGraph.FrameOverhead"/> each. Ingest keeps at most 1024 frames of
-    /// 512 characters, so it is under 2 MiB.
+    /// replacement character's 3) plus <see cref="FlameGraph.FrameOverhead"/> each. Ingest cuts a stack (from the root)
+    /// before the frame that would take it past 128 KiB, or past 1024 frames.
     /// </summary>
     public static uint SizeOf(IReadOnlyList<string> stack)
     {

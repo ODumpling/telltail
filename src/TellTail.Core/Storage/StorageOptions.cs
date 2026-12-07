@@ -43,6 +43,12 @@ public sealed class SealOptions
 
     /// <summary>Seal once the hot table holds at least this many events.</summary>
     public long MaxRows { get; set; } = 1_000_000;
+
+    /// <summary>
+    /// Seal profile samples once their stacks' sizes (frame names' UTF-8 bytes plus 32 a frame) sum to at least this: a
+    /// seal sorts the whole hot table, and a few small requests can store many large stacks. 1 GiB.
+    /// </summary>
+    public long MaxProfileStackBytes { get; set; } = 1L << 30;
 }
 
 /// <summary>Retention schedule; the policy itself is edited in Settings › Retention.</summary>

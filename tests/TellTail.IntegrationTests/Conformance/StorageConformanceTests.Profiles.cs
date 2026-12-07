@@ -91,7 +91,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal((127L, 4L), (stacks.Total, stacks.StackCount));
         Assert.Equal(["main;handle;parse 65", "main;handle;render 37"], stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
-        var graph = FlameGraph.Build(stacks);
+        var graph = FlameGraph.Build(stacks, cancellationToken: Ct);
         Assert.True(graph.Truncated);
         Assert.Equal((127L, 25L), (graph.Nodes[0].Total, graph.Nodes[0].Self));
     }
@@ -113,7 +113,7 @@ public abstract partial class StorageConformanceTests<TBackend>
 
         Assert.Equal((127L, 4L), (stacks.Total, stacks.StackCount));
         Assert.Equal(expected, stacks.Stacks.Select(s => $"{string.Join(";", s.Stack)} {s.Value}"));
-        var graph = FlameGraph.Build(stacks);
+        var graph = FlameGraph.Build(stacks, cancellationToken: Ct);
         Assert.True(graph.Truncated);
         Assert.Equal(127L - stacks.Stacks.Sum(s => s.Value), graph.Nodes[0].Self);
     }
@@ -264,11 +264,44 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal((int)(budget / size), stacks.Stacks.Count);
         Assert.Equal(Enumerable.Range(0, stacks.Stacks.Count).Select(i => 1000L - i), stacks.Stacks.Select(s => s.Value));
         Assert.Equal((48L, Enumerable.Range(0, 48).Sum(i => 1000L - i)), (stacks.StackCount, stacks.Total));
-        Assert.True(FlameGraph.Build(stacks).Truncated);
+        Assert.True(FlameGraph.Build(stacks, cancellationToken: Ct).Truncated);
         // Each name read is one string, however many stacks hold it.
         Assert.Equal(stacks.Stacks.Count + 1023, stacks.Stacks.SelectMany(s => s.Stack).Distinct(ReferenceEqualityComparer.Instance).Count());
         // The stacks read are 7 × 512 Ki characters; the 41 others were never read.
         Assert.True(allocated < 48L * 1024 * 1024, $"Allocated {allocated / 1024 / 1024} MB.");
+    }
+
+    // Past the call tree's node limit a stack stops at its last node (FlameGraphTests has the probe): every backend
+    // returns the stacks in the same order, so the same stacks are cut.
+    [Fact]
+    public async Task The_call_tree_limit_cuts_the_same_stacks_on_every_backend()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(
+            data,
+            new[] { Sample("x", Pr0, 40, "a;b;c"), Sample("x", Pr0, 30, "d;e;f"), Sample("x", Pr0, 25, "g;h") },
+            new[] { Sample("y", Pr0, 20, "a;b;z"), Sample("y", Pr0, 10, "a;q") });
+        var filter = new ProfileFilter { Type = "cpu", Unit = "nanoseconds", From = Pr0.AddHours(-1), To = Pr0.AddHours(1) };
+
+        var stacks = await data.Profiles.ReadStacksAsync(filter, 10, FlameGraph.MaxStackSize, Ct);
+        var graph = FlameGraph.Build(stacks, maxTreeNodes: 7, cancellationToken: Ct);
+
+        // total, a, b, c, d, e and f: g;h is cut before its root, a;b;z after b and a;q after a.
+        Assert.Equal(
+            "total 125/0; -a 70/0; --b 60/0; ---c 40/40; -d 30/0; --e 30/0; ---f 30/30",
+            string.Join("; ", graph.Nodes.Select(n => $"{new string('-', Depth(graph, n))}{graph.Names[n.Name]} {n.Total}/{n.Self}")));
+        Assert.True(graph.Truncated);
+    }
+
+    private static int Depth(FlameGraph graph, FlameNode node)
+    {
+        var depth = 0;
+        for (var p = node.Parent; p >= 0; p = graph.Nodes[p].Parent)
+        {
+            depth++;
+        }
+
+        return depth;
     }
 
     // A stack's size counts UTF-8 bytes (é 2, the emoji 4), as stored with it: every store cuts at the same stack. Rows of

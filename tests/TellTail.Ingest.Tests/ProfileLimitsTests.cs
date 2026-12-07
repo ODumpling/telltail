@@ -625,6 +625,52 @@ public sealed class ProfileLimitsTests
         Assert.NotNull(parsed);
     }
 
+    // The probe: 29,000 samples of 1000 location ids differing only in their first two (other addresses of one function),
+    // every frame the same name, 216 KB of gzip: one row, but 5.4 s and 1.17 GB, each sequence's stack rebuilt, its
+    // ids copied and every frame's name hashed again. A location's frame hashes and sizes are now worked out once, a
+    // sequence is the sample's own, and a stack of the same frames as one built is that one, never copied.
+    [Fact]
+    public void Location_sequences_with_the_same_frames_are_hashed_from_their_locations_and_never_copied()
+    {
+        var profile = Pprof(out var s);
+        profile.Function.Add(new Function { Id = 1, Name = s("f") });
+        for (var i = 1; i <= 1100; i++)
+        {
+            profile.Location.Add(new Location { Id = (ulong)i, Address = (ulong)i, Line = { new Line { FunctionId = 1, Line_ = i } } });
+        }
+
+        var shared = Enumerable.Range(101, 998).Select(i => (ulong)i).ToArray();
+        for (var i = 0; i < 4000; i++)
+        {
+            profile.Sample.Add(new Sample { Value = { 1 }, LocationId = { (ulong)(i % 100) + 1, (ulong)(i / 100) + 1001, shared } });
+        }
+
+        var bytes = profile.ToByteArray();
+        var parse = Measure(() => Perftools.Profiles.Profile.Parser.ParseFrom(bytes)).Allocated;
+
+        var (batch, allocated) = Measure(() => PprofParser.Parse(bytes, new PprofOptions(), IngestedAt));
+
+        var row = Assert.Single(batch.Samples);
+        Assert.Equal((4000L, 1000), (row.Value, row.Stack.Count));
+        // Beyond parsing the protobuf: no copy of each sequence's ids (8 KB) nor of its frames (16 KB).
+        Assert.True(allocated - parse < 4 * Megabyte, $"Allocated {(allocated - parse) / Megabyte} MB beyond the {parse / Megabyte} MB parse.");
+    }
+
+    // A frame name or label value is cut at 512 or 1024 characters, one fewer rather than split a surrogate pair.
+    [Fact]
+    public void A_cut_never_splits_a_surrogate_pair()
+    {
+        var profile = Pprof(out var s);
+        profile.Function.Add(new Function { Id = 1, Name = s(new string('f', 511) + "\U0001F600" + "tail") });
+        profile.Location.Add(new Location { Id = 1, Line = { new Line { FunctionId = 1 } } });
+        profile.Sample.Add(new Sample { LocationId = { 1 }, Value = { 1 }, Label = { new Label { Key = s("k"), Str = s(new string('v', 1023) + "\U0001F600") } } });
+
+        var row = Assert.Single(PprofParser.Parse(profile.ToByteArray(), new PprofOptions(), IngestedAt).Samples);
+
+        Assert.Equal(new string('f', 511), Assert.Single(row.Stack));
+        Assert.Equal(new string('v', 1023), row.Labels["k"]);
+    }
+
     // 600,000 one-sample profiles in 17.6 KB of gzip built 476,000 rows (467 MB) before the queue refused them. A
     // request is now refused at the first row past the queue's capacity, the whole of it.
     [Fact]

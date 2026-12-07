@@ -129,7 +129,7 @@ public static class OtlpProfileNormalizer
 
         foreach (var sample in profile.Samples)
         {
-            var stack = tables.Stack(sample.StackIndex);
+            tables.CheckStack(sample.StackIndex);
             string? traceId = null, spanId = null;
             if (sample.LinkIndex != 0)
             {
@@ -140,11 +140,14 @@ public static class OtlpProfileNormalizer
 
             var sampleAttributes = tables.Attributes(sample.AttributeIndices);
             var value = Value(sample);
-            if (value == 0)
+            if (!ProfileSampleBuilder.Counts(value))
             {
-                continue; // adds nothing: its references are checked, its labels never built
+                // Adds nothing (as in pprof): its references are checked and its value dropped, its stack and labels never built.
+                builder.Drop([value]);
+                continue;
             }
 
+            var stack = tables.Stack(sample.StackIndex);
             var sampleLabels = new Dictionary<string, string>(profileLabels, StringComparer.Ordinal);
             foreach (var (key, text) in sampleAttributes)
             {
@@ -200,7 +203,9 @@ public static class OtlpProfileNormalizer
     {
         private readonly Dictionary<int, string> _functions = [];
         private readonly Dictionary<int, string[]> _locations = [];
+        private readonly Dictionary<int, FrameRun> _runs = [];
         private readonly Dictionary<int, ProfileStack> _stacks = [];
+        private readonly HashSet<int> _checkedStacks = [];
         private readonly Dictionary<int, (string Key, string Value)?> _attributes = [];
 
         // Each string is checked for NUL once, however many profiles and references use it.
@@ -230,17 +235,28 @@ public static class OtlpProfileNormalizer
             return text;
         }
 
+        /// <summary>Checks stack <paramref name="index"/>'s references (its locations, their functions and mappings) without building it.</summary>
+        public void CheckStack(int index)
+        {
+            if (_checkedStacks.Contains(index))
+            {
+                return;
+            }
+
+            foreach (var location in At(dictionary.StackTable, index, "stack_index").LocationIndices)
+            {
+                Location(location);
+            }
+
+            _checkedStacks.Add(index);
+        }
+
         public ProfileStack Stack(int index)
         {
             if (!_stacks.TryGetValue(index, out var stack))
             {
-                var locations = At(dictionary.StackTable, index, "stack_index").LocationIndices;
-                foreach (var location in locations)
-                {
-                    Location(location);
-                }
-
-                stack = ProfileStack.FromLeafFirst(locations, Location, budget);
+                CheckStack(index);
+                stack = ProfileStack.FromLeafFirst(At(dictionary.StackTable, index, "stack_index").LocationIndices, Run, budget);
                 _stacks[index] = stack;
             }
 
@@ -284,6 +300,18 @@ public static class OtlpProfileNormalizer
 
             _locations[index] = frames;
             return frames;
+        }
+
+        // A location's frames with their hashes and sizes, worked out when a stack first holds it.
+        private FrameRun Run(int index)
+        {
+            if (!_runs.TryGetValue(index, out var run))
+            {
+                run = new FrameRun(Location(index), budget);
+                _runs[index] = run;
+            }
+
+            return run;
         }
 
         private string Function(int index)

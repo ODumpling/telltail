@@ -208,51 +208,117 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
 /// </summary>
 internal sealed class ProfileStack
 {
-    private ProfileStack(string[] frames, ProfileBudget budget)
+    private ProfileStack(string[] frames, UInt128 hash, long cost)
     {
         Frames = frames;
-        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
-        ProfileSample.HashStack(frames, hash, budget.HashText);
-        Hash = BinaryPrimitives.ReadUInt128LittleEndian(hash);
-        Cost = frames.Sum(f => (long)f.Length + ProfileBudget.ItemOverhead);
+        Hash = hash;
+        Cost = cost;
     }
 
     public string[] Frames { get; }
 
-    /// <summary>The first 128 bits of the stack's hash (the first 64 are its <see cref="ProfileSample.StackId"/>).</summary>
+    /// <summary>
+    /// The first 128 bits of the stack's hash, as <see cref="ProfileSample.HashStack(IReadOnlyList{string}, Span{byte}, Func{string, UInt128})"/>
+    /// gives it (the first 64 are its <see cref="ProfileSample.StackId"/>).
+    /// </summary>
     public UInt128 Hash { get; }
 
     /// <summary>Its frames' characters plus <see cref="ProfileBudget.ItemOverhead"/> each.</summary>
     public long Cost { get; }
 
     /// <summary>
-    /// The stack of <paramref name="locations"/> given leaf first, each a run of frames leaf first
-    /// (<paramref name="framesOf"/>, already cut to <see cref="ProfileSampleBuilder.MaxFrameLength"/>): read from the
-    /// root end and stopped at <see cref="ProfileSampleBuilder.MaxFrames"/>, or before the frame that would take its
-    /// <see cref="ProfileSample.StackSize"/> past <see cref="ProfileSampleBuilder.MaxStackSize"/>, so a deep or
-    /// repetitive stack costs no more than the frames kept.
+    /// The stack of <paramref name="locations"/> given leaf first, each a run of frames leaf first (<paramref name="runOf"/>):
+    /// read from the root end and stopped at <see cref="ProfileSampleBuilder.MaxFrames"/>, or before the frame that would
+    /// take its <see cref="ProfileSample.StackSize"/> past <see cref="ProfileSampleBuilder.MaxStackSize"/>, so a deep or
+    /// repetitive stack costs no more than the frames kept. Each frame's hash and size come from its run, worked out once
+    /// per location, so a stack costs one SHA-256 over 16 bytes a frame; a stack with the same frames as one the request
+    /// built before is that one (<see cref="ProfileBudget"/>), not a copy.
     /// </summary>
-    public static ProfileStack FromLeafFirst<T>(IReadOnlyList<T> locations, Func<T, IReadOnlyList<string>> framesOf, ProfileBudget budget)
+    public static ProfileStack FromLeafFirst<T>(IReadOnlyList<T> locations, Func<T, FrameRun> runOf, ProfileBudget budget)
     {
-        var frames = new List<string>(Math.Min(locations.Count, ProfileSampleBuilder.MaxFrames));
-        long size = 0;
-        for (var i = locations.Count - 1; i >= 0 && frames.Count < ProfileSampleBuilder.MaxFrames; i--)
+        var frames = budget.Frames;
+        var hashes = budget.FrameHashes;
+        frames.Clear();
+        long size = 0, cost = 0;
+        for (var i = locations.Count - 1; i >= 0; i--)
         {
-            var lines = framesOf(locations[i]);
-            for (var j = lines.Count - 1; j >= 0 && frames.Count < ProfileSampleBuilder.MaxFrames; j--)
+            var run = runOf(locations[i]);
+            if (frames.Count + run.Frames.Length <= ProfileSampleBuilder.MaxFrames && size + run.Size <= ProfileSampleBuilder.MaxStackSize)
             {
-                size += Encoding.UTF8.GetByteCount(lines[j]) + FlameGraph.FrameOverhead;
-                if (size > ProfileSampleBuilder.MaxStackSize)
+                run.Hashes.CopyTo(hashes.AsSpan(frames.Count * FrameRun.HashSize));
+                for (var j = run.Frames.Length - 1; j >= 0; j--)
                 {
-                    return new ProfileStack([.. frames], budget);
+                    frames.Add(run.Frames[j]);
                 }
 
-                frames.Add(lines[j]);
+                size += run.Size;
+                cost += run.Cost;
+                continue;
             }
+
+            // The run doesn't fit whole: its frames up to the one that doesn't, root end first, and no more.
+            for (var j = run.Frames.Length - 1; j >= 0; j--)
+            {
+                var frameSize = run.Sizes[j];
+                if (frames.Count == ProfileSampleBuilder.MaxFrames || size + frameSize > ProfileSampleBuilder.MaxStackSize)
+                {
+                    break;
+                }
+
+                run.Hashes.AsSpan((run.Frames.Length - 1 - j) * FrameRun.HashSize, FrameRun.HashSize).CopyTo(hashes.AsSpan(frames.Count * FrameRun.HashSize));
+                frames.Add(run.Frames[j]);
+                size += frameSize;
+                cost += run.Frames[j].Length + ProfileBudget.ItemOverhead;
+            }
+
+            break;
         }
 
-        return new ProfileStack([.. frames], budget);
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(hashes.AsSpan(0, frames.Count * FrameRun.HashSize), hash);
+        var id = BinaryPrimitives.ReadUInt128LittleEndian(hash);
+        return budget.Stacks.TryGetValue(id, out var same) ? same : budget.Stacks[id] = new ProfileStack([.. frames], id, cost);
     }
+}
+
+/// <summary>
+/// A location's frames, leaf first as pprof and OTLP list them (already cut to <see cref="ProfileSampleBuilder.MaxFrameLength"/>),
+/// with what a stack needs of each: its <see cref="ProfileSample.HashText"/> and its share of
+/// <see cref="ProfileSample.StackSize"/>. Worked out once per location, however many stacks hold it.
+/// </summary>
+internal sealed class FrameRun
+{
+    public const int HashSize = 16;
+
+    public FrameRun(string[] frames, ProfileBudget budget)
+    {
+        Frames = frames;
+        Hashes = new byte[frames.Length * HashSize];
+        Sizes = new int[frames.Length];
+        for (var j = 0; j < frames.Length; j++)
+        {
+            Sizes[j] = Encoding.UTF8.GetByteCount(frames[j]) + FlameGraph.FrameOverhead;
+            Size += Sizes[j];
+            Cost += frames[j].Length + ProfileBudget.ItemOverhead;
+
+            // Root end first, the order a stack hashes them in.
+            BinaryPrimitives.WriteUInt128LittleEndian(Hashes.AsSpan((frames.Length - 1 - j) * HashSize), budget.HashFrame(frames[j]));
+        }
+    }
+
+    /// <summary>Leaf first.</summary>
+    public string[] Frames { get; }
+
+    /// <summary>Each frame's <see cref="ProfileSample.HashText"/>, root end first.</summary>
+    public byte[] Hashes { get; }
+
+    /// <summary>Each frame's UTF-8 bytes plus <see cref="FlameGraph.FrameOverhead"/>, leaf first.</summary>
+    public int[] Sizes { get; }
+
+    public long Size { get; }
+
+    /// <summary>The frames' characters plus <see cref="ProfileBudget.ItemOverhead"/> each.</summary>
+    public long Cost { get; }
 }
 
 /// <summary>
@@ -346,6 +412,33 @@ public sealed class ProfileBudget(long maxDecompressedBytes, long requestBytes, 
 
     internal void Decompressed(long bytes) => _decompressed += bytes;
 
+    /// <summary>
+    /// The stacks the request has built, by hash: a stack of the same frames as one built before is that one, however
+    /// different the locations it came from (the addresses or lines of one function).
+    /// </summary>
+    internal Dictionary<UInt128, ProfileStack> Stacks { get; } = [];
+
+    /// <summary>Where <see cref="ProfileStack.FromLeafFirst"/> gathers a stack's frames.</summary>
+    internal List<string> Frames { get; } = new(ProfileSampleBuilder.MaxFrames);
+
+    /// <summary>Where <see cref="ProfileStack.FromLeafFirst"/> gathers a stack's frame hashes.</summary>
+    internal byte[] FrameHashes { get; } = new byte[ProfileSampleBuilder.MaxFrames * FrameRun.HashSize];
+
+    /// <summary>
+    /// <see cref="ProfileSample.HashText"/> of a frame name, remembered (by reference) however short: frame names come
+    /// from the request's string tables, so there are no more of them than it sent.
+    /// </summary>
+    internal UInt128 HashFrame(string frame)
+    {
+        if (!_hashes.TryGetValue(frame, out var hash))
+        {
+            hash = ProfileSample.HashText(frame);
+            _hashes[frame] = hash;
+        }
+
+        return hash;
+    }
+
     /// <summary><see cref="ProfileSample.HashText"/>, remembered for long strings.</summary>
     internal UInt128 HashText(string text)
     {
@@ -363,7 +456,10 @@ public sealed class ProfileBudget(long maxDecompressedBytes, long requestBytes, 
         return hash;
     }
 
-    /// <summary><paramref name="text"/> cut to <paramref name="max"/> characters, the same copy each time it is cut.</summary>
+    /// <summary>
+    /// <paramref name="text"/> cut to <paramref name="max"/> characters (one fewer rather than split a surrogate pair), the
+    /// same copy each time it is cut.
+    /// </summary>
     internal string Truncate(string text, int max)
     {
         if (text.Length <= max)
@@ -373,7 +469,7 @@ public sealed class ProfileBudget(long maxDecompressedBytes, long requestBytes, 
 
         if (!_cut.TryGetValue((text, max), out var cut))
         {
-            cut = text[..max];
+            cut = text[..(max > 0 && char.IsHighSurrogate(text[max - 1]) ? max - 1 : max)];
             _cut[(text, max)] = cut;
         }
 

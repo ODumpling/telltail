@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using Google.Protobuf;
+using Google.Protobuf.Collections;
 using Perftools.Profiles;
 using TellTail.Core.Profiles;
 using TellTail.Ingest.Profiles;
@@ -215,10 +216,14 @@ public static class PprofParser
             new ProfileSampleBuilder.Profile(start, start + duration, options.Service, options.Environment, options.Resource, ProfileSampleBuilder.NewProfileId(), ingestedAt),
             budget);
 
-        // Each distinct location sequence is checked and its stack built (and hashed) once, however many samples have it.
-        var stacks = new Dictionary<ulong[], ProfileStack?>(LocationsComparer.Instance);
+        // Each location's frame hashes and sizes are worked out once, when a stack first holds it.
+        var runs = new Dictionary<ulong, FrameRun>();
+        FrameRun Run(ulong id) => runs.TryGetValue(id, out var run) ? run : runs[id] = new FrameRun(locations[id], budget);
+
+        // Each distinct location sequence is checked and its stack built (and hashed) once, however many samples have it;
+        // the sequence is the sample's own (no copy is kept).
+        var stacks = new Dictionary<RepeatedField<ulong>, ProfileStack?>(new LocationsComparer());
         var known = stacks.GetAlternateLookup<ReadOnlySpan<ulong>>();
-        var byHash = new Dictionary<UInt128, ProfileStack>();
         var ids = new ulong[16];
         foreach (var sample in profile.Sample)
         {
@@ -244,7 +249,7 @@ public static class PprofParser
                     }
                 }
 
-                known[sequence] = null;
+                stacks[sample.LocationId] = null;
             }
 
             // A sample without a value that counts (only zero, negative or past 2^53) adds nothing: its references are
@@ -265,10 +270,9 @@ public static class PprofParser
 
             if (stack is null)
             {
-                // Two location sequences with the same frames share one stack: only distinct stacks are kept.
-                stack = ProfileStack.FromLeafFirst(sample.LocationId, id => locations[id], budget);
-                stack = byHash.TryGetValue(stack.Hash, out var same) ? same : byHash[stack.Hash] = stack;
-                known[sequence] = stack;
+                // Two location sequences with the same frames share one stack (the budget keeps the request's stacks).
+                stack = ProfileStack.FromLeafFirst(sample.LocationId, Run, budget);
+                stacks[sample.LocationId] = stack;
             }
 
             var labels = new Dictionary<string, string>(profileLabels, StringComparer.Ordinal);
@@ -289,16 +293,44 @@ public static class PprofParser
         return builder;
     }
 
-    /// <summary>Location id sequences by value: the hash over their bytes (seeded per process), looked up by span.</summary>
-    private sealed class LocationsComparer : IEqualityComparer<ulong[]>, IAlternateEqualityComparer<ReadOnlySpan<ulong>, ulong[]>
+    /// <summary>
+    /// Location id sequences (the samples' own fields) by value: the hash over their bytes (seeded per process), looked up
+    /// by span. Keys are added as fields, never made from a span.
+    /// </summary>
+    private sealed class LocationsComparer : IEqualityComparer<RepeatedField<ulong>>, IAlternateEqualityComparer<ReadOnlySpan<ulong>, RepeatedField<ulong>>
     {
-        public static readonly LocationsComparer Instance = new();
+        private ulong[] _ids = new ulong[16];
 
-        public bool Equals(ulong[]? x, ulong[]? y) => ReferenceEquals(x, y) || (x is not null && y is not null && x.AsSpan().SequenceEqual(y));
+        public bool Equals(RepeatedField<ulong>? x, RepeatedField<ulong>? y) => ReferenceEquals(x, y) || (x is not null && y is not null && x.SequenceEqual(y));
 
-        public int GetHashCode(ulong[] obj) => GetHashCode((ReadOnlySpan<ulong>)obj);
+        public int GetHashCode(RepeatedField<ulong> obj)
+        {
+            if (_ids.Length < obj.Count)
+            {
+                _ids = new ulong[Math.Max(obj.Count, _ids.Length * 2)];
+            }
 
-        public bool Equals(ReadOnlySpan<ulong> alternate, ulong[] other) => alternate.SequenceEqual(other);
+            obj.CopyTo(_ids, 0);
+            return GetHashCode(_ids.AsSpan(0, obj.Count));
+        }
+
+        public bool Equals(ReadOnlySpan<ulong> alternate, RepeatedField<ulong> other)
+        {
+            if (alternate.Length != other.Count)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < alternate.Length; i++)
+            {
+                if (alternate[i] != other[i])
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
 
         public int GetHashCode(ReadOnlySpan<ulong> alternate)
         {
@@ -307,6 +339,6 @@ public static class PprofParser
             return hash.ToHashCode();
         }
 
-        public ulong[] Create(ReadOnlySpan<ulong> alternate) => alternate.ToArray();
+        public RepeatedField<ulong> Create(ReadOnlySpan<ulong> alternate) => throw new NotSupportedException();
     }
 }

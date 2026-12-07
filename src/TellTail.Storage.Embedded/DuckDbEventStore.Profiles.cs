@@ -74,9 +74,16 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         """;
 
     private long _hotProfileRows;
+    private long _hotProfileStackBytes;
 
     /// <summary>Approximate number of profile samples in the hot table (not yet sealed).</summary>
     public long ProfileHotRowCount => Interlocked.Read(ref _hotProfileRows);
+
+    /// <summary>
+    /// Approximate sum of the hot profile samples' <see cref="ProfileSample.StackSize"/>: what a seal of them sorts, besides
+    /// their other columns.
+    /// </summary>
+    public long ProfileHotStackBytes => Interlocked.Read(ref _hotProfileStackBytes);
 
     public async Task AppendAsync(IReadOnlyList<ProfileSample> samples, CancellationToken cancellationToken = default)
     {
@@ -90,11 +97,14 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
 
         await ExecuteAsync(connection, ProfileStagingSchema, cancellationToken);
 
+        long stackBytes = 0;
         using (var appender = connection.CreateAppender("profile_samples_staging"))
         {
             foreach (var s in samples)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                var size = s.StackSize;
+                stackBytes += size;
                 appender.CreateRow()
                     .AppendValue(s.Timestamp)
                     .AppendValue(s.EndTime)
@@ -104,7 +114,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
                     .AppendValue(s.Unit)
                     .AppendValue(s.StackId)
                     .AppendValue(s.Stack.ToList())
-                    .AppendValue(s.StackSize)
+                    .AppendValue(size)
                     .AppendValue(s.Value)
                     .AppendValue(s.TraceId)
                     .AppendValue(s.SpanId)
@@ -121,6 +131,7 @@ public sealed partial class DuckDbEventStore : IProfileStore, IProfileQuery
         await ExecuteAsync(connection, MoveStagedProfiles, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         Interlocked.Add(ref _hotProfileRows, samples.Count);
+        Interlocked.Add(ref _hotProfileStackBytes, stackBytes);
     }
 
     /// <inheritdoc />
