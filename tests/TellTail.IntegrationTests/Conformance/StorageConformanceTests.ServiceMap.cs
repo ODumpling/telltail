@@ -60,7 +60,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         var checkout = map.Nodes[0].Stats!;
         Assert.Equal((60e6, 114e6), (checkout.P50Ns, checkout.P95Ns), new TupleTolerance(1));
 
-        // ClickHouse: the same map when the deduplicating aggregation and the window's sort spill to disk.
+        // ClickHouse: the same map when the aggregations and the window's sort spill to disk.
         if (data.Traces is ClickHouseEventStore clickHouse)
         {
             var spillBytes = clickHouse.ServiceMapSpillBytes;
@@ -188,6 +188,51 @@ public abstract partial class StorageConformanceTests<TBackend>
             map.Edges.Select(e => $"{e.Source} -> {e.TargetKind}:{e.Target} {e.Stats.Requests} {e.Stats.P50Ns / 1e6}"));
         Assert.Equal(
             ["service:orders 2", "service:shop 2", "messaging:rabbitmq 1", "service:stripe 1", "service:web 1"],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
+    }
+
+    [Fact]
+    public async Task The_service_map_counts_nested_calls_once_by_the_name_they_call()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                // A client span naming payments with an internal child and a database client child: a call to redis only.
+                Span(TraceC, "0000000000000001", T0.AddSeconds(10), 100, service: "s1", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceC, "0000000000000002", T0.AddSeconds(10), 50, parent: "0000000000000001", service: "s1", kind: SpanKinds.Client), ("peer.service", "payments")),
+                Span(TraceC, "0000000000000003", T0.AddSeconds(10), 5, parent: "0000000000000002", service: "s1", kind: SpanKinds.Internal),
+                WithAttributes(Span(TraceC, "0000000000000004", T0.AddSeconds(10), 20, parent: "0000000000000002", service: "s1", kind: SpanKinds.Client), ("db.system", "redis")),
+                // A producer naming kafka around another that a worker consumes: one call, to the worker.
+                Span(TraceD, "0000000000000005", T0.AddSeconds(11), 100, service: "s2", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceD, "0000000000000006", T0.AddSeconds(11), 30, parent: "0000000000000005", service: "s2", kind: SpanKinds.Producer), ("messaging.system", "kafka")),
+            },
+            new[]
+            {
+                WithAttributes(Span(TraceD, "0000000000000007", T0.AddSeconds(11), 25, parent: "0000000000000006", service: "s2", kind: SpanKinds.Producer), ("messaging.system", "kafka")),
+                Span(TraceD, "0000000000000008", T0.AddSeconds(11), 15, parent: "0000000000000007", service: "worker", kind: SpanKinds.Consumer),
+                // A client span naming billing with a child without a service (a DNS lookup): a call to billing, not to
+                // the spans without a service.
+                Span(TraceE, "0000000000000009", T0.AddSeconds(12), 100, service: "s3", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceE, "000000000000000a", T0.AddSeconds(12), 40, parent: "0000000000000009", service: "s3", kind: SpanKinds.Client), ("peer.service", "billing")),
+                Span(TraceE, "000000000000000b", T0.AddSeconds(12), 3, parent: "000000000000000a", service: null, kind: SpanKinds.Internal),
+                // A client span naming orders around one naming only its address, and orders sends no spans: one call to
+                // orders (the service), measured by the inner span.
+                Span(TraceF, "000000000000000c", T0.AddSeconds(13), 100, service: "web", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceF, "000000000000000d", T0.AddSeconds(13), 60, parent: "000000000000000c", service: "web", kind: SpanKinds.Client), ("peer.service", "orders")),
+                WithAttributes(Span(TraceF, "000000000000000e", T0.AddSeconds(13), 50, parent: "000000000000000d", service: "web", kind: SpanKinds.Client), ("server.address", "orders.internal")),
+            });
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.Equal(
+            ["s1 -> database:redis 1 20", "s3 -> service:billing 1 40", "web -> service:orders 1 50", "s2 -> service:worker 1 15"],
+            map.Edges.Select(e => $"{e.Source} -> {e.TargetKind}:{e.Target} {e.Stats.Requests} {e.Stats.P50Ns / 1e6}"));
+        Assert.Equal(
+            [
+                "database:redis 1", "service:billing 1", "service:orders 1", "service:s1 1", "service:s2 1", "service:s3 1",
+                "service:web 1", "service:worker 1",
+            ],
             map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
     }
 

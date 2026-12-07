@@ -43,7 +43,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         var clickHouse = data.Server.Services.GetService<ClickHouseEventStore>() is not null;
         foreach (var (name, request) in reads)
         {
-            // On ClickHouse the service map's server time (each attempt's) is reported: about 110 ms over no spans on CI.
+            // On ClickHouse the service map's server time (each attempt's) is reported: 130–195 ms over no spans on CI, so
+            // the 503 retry is load-bearing.
             var since = clickHouse && name == "service map" ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
             HttpStatusCode status;
             var attempts = 0;

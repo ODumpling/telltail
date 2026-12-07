@@ -5,7 +5,7 @@
 ## How calls are found
 
 - **Between services**: a span whose parent is in another service is a call from the parent's service to the span's. Its requests, errors and latency are the child span's: on a usual client span → server span pair, the server's view of the call.
-- **Within a service**: a `Server` or `Consumer` span whose parent is a `Client` or `Producer` span of the same service is a call from the service to itself, drawn as a loop on its node.
+- **Within a service**: a `Server` or `Consumer` span whose parent is a `Client` or `Producer` span of the same service is a call from the service to itself, drawn as a loop on its node. So a producer whose consumer is in the same service shows as a loop too, and the messaging system between them isn't drawn.
 - **To something that sends no spans** (a database, a queue, a third-party API, a service without tracing): a `Client` or `Producer` span is a call to the first of these attributes it has, as text, unless one of its children shows who answered:
 
 | Attribute | Node |
@@ -15,15 +15,15 @@
 | `messaging.system` | A messaging system, e.g. `kafka` |
 | `server.address`, then `net.peer.name` | An external host |
 
-  Those calls are measured by the client span. A child in another service, a `Server` or `Consumer` child, or a `Client` or `Producer` child that names a target itself (one of the attributes above) hides the call: the service that answered it is counted by the rules above, and of nested client spans (an HTTP client span inside an SDK's client span, say) the innermost that names a target counts. `Internal` or unspecified children in the client's own service, such as connection or DNS lookup spans, and client or producer children in its own service that name no target leave the call standing. A client span with none of the attributes isn't shown.
+  Those calls are measured by the client span. A child in another service, a `Server` or `Consumer` child, or a `Client` or `Producer` child that names a target itself (one of the attributes above) hides the call: the service that answered it is counted by the rules above, and of nested client or producer spans (an HTTP client span inside an SDK's client span, say) the innermost that names a target counts. One that names only an address (`server.address` or `net.peer.name`) inside a client or producer span naming `peer.service` is a call to that service, measured by the inner span. `Internal` or unspecified children in the client's own service or without a service, such as connection or DNS lookup spans, don't hide the call, and nor do client or producer children in its own service that name no target. A client span with none of the attributes isn't shown.
 
   A few shapes still count one call twice, once by the outer client span and once by what is inside it:
 
   - a client span inside an internal span (a retry, say) inside another client span;
   - a server span of another service inside an internal span inside a client span;
-  - a server span inside a client span that names no target, inside a client span that names one.
+  - a server or consumer span inside a client or producer span that names no target, inside one that names one.
 
-A **node's** numbers are the requests it handled: for a service, its entry spans (spans with no parent, a parent that isn't stored, a parent in another service, or a client or producer parent calling the service itself); for something that sends no spans, the calls to it. A service that only called others in the range shows without numbers. Spans without a service are one node, **unknown**.
+A **node's** numbers are the requests it handled: for a service, its entry spans (spans with no parent, a parent that isn't stored, a parent in another service, or a client or producer parent calling the service itself); for something that sends no spans, the calls to it. A service that only called others in the range shows without numbers. Spans without a service are one node, **unknown**; a span without a service under a span of a service is a call into it only when it is a `Server` or `Consumer` span.
 
 Requests and errors are counts in the range (an error is a span with status `Error`); the rate is requests per second over the range. Latency is the 50th, 95th and 99th percentile duration, interpolated between the closest values.
 

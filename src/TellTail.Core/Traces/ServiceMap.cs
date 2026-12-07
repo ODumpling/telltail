@@ -18,16 +18,19 @@ namespace TellTail.Core.Traces;
 /// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span none of whose stored children answers a
 /// call (a server or consumer span), makes one to a target it names (a client or producer span with one of the
 /// attributes below) or belongs to another service is a call to something that sends no spans: internal (or
-/// unspecified) children in its own service, such as a connection or DNS lookup, and client or producer children
-/// naming no target leave the call standing, and of nested client spans the innermost that names a target counts.
-/// Some shapes still count one call twice, by the outer client span and by what is inside it: a client span under an
-/// internal span under a client span (a retry); a server span of another service under an internal span under a
-/// client span; and a server span under a client span naming no target under one naming a target. It is named by the
+/// unspecified) children in its own service or without a service, such as a connection or DNS lookup, and client or
+/// producer children naming no target leave the call standing, and of nested client or producer spans the innermost
+/// that names a target counts (a span without a service is in another service only as a server or consumer span, and
+/// is otherwise no entry either). Some shapes still count one call twice, by the outer client span and by what is
+/// inside it: a client span under an internal span under a client span (a retry); a server span of another service
+/// under an internal span under a client span; and a server or consumer span under a client or producer span naming
+/// no target under one naming a target. It is named by the
 /// first string attribute it has of <c>peer.service</c> (a
 /// <see cref="ServiceMapNodeKinds.Service"/>), <c>db.system.name</c> or <c>db.system</c> (a
 /// <see cref="ServiceMapNodeKinds.Database"/>), <c>messaging.system</c> (<see cref="ServiceMapNodeKinds.Messaging"/>),
-/// then <c>server.address</c> or <c>net.peer.name</c> (<see cref="ServiceMapNodeKinds.External"/>). Those calls are
-/// measured by the client span, and are the target node's own numbers when it sends no spans.
+/// then <c>server.address</c> or <c>net.peer.name</c> (<see cref="ServiceMapNodeKinds.External"/>); one named only
+/// by an address whose parent is a client or producer span naming <c>peer.service</c> is a call to that service. Those
+/// calls are measured by the client span, and are the target node's own numbers when it sends no spans.
 /// </para>
 /// <para>
 /// Parents and children are looked up <see cref="Margin"/> either side of the range (a call starting just before the

@@ -271,6 +271,57 @@ describe('Service map page', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('wider than 30 minutes')
   })
 
+  it('keeps the map and its details when a refetch fails, saying why', async () => {
+    let fail = false
+    stubApi(() =>
+      fail
+        ? Response.json(
+            { code: 'query_timeout', detail: 'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again.' },
+            { status: 503 },
+          )
+        : Response.json(map),
+    )
+    const user = userEvent.setup()
+    const { queryClient } = renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+    await user.click(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ }))
+    within(screen.getByRole('complementary', { name: 'Details' })).getByRole('button', { name: 'Close details' }).focus()
+
+    fail = true
+    await queryClient.refetchQueries({ queryKey: ['traces', 'service-map'] })
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The query ran longer than 30 seconds and was stopped. Narrow the time range or the filter, then try again. Showing the map loaded before.',
+    )
+    expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toBeInTheDocument()
+    const details = screen.getByRole('complementary', { name: 'Details' })
+    expect(within(details).getByRole('heading', { name: 'checkout' })).toBeInTheDocument()
+    expect(within(details).getByRole('button', { name: 'Close details' })).toHaveFocus()
+  })
+
+  it('closes the details when a refetch drops what they show, returning focus to the map', async () => {
+    let body = map
+    stubApi(() => Response.json(body))
+    const user = userEvent.setup()
+    const { queryClient } = renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+    await user.click(within(canvas).getByRole('button', { name: /^postgresql \(Database\)/ }))
+    within(screen.getByRole('complementary', { name: 'Details' })).getByRole('button', { name: 'Close details' }).focus()
+
+    body = { ...map, nodes: map.nodes.filter((n) => n.name !== 'postgresql'), edges: map.edges.slice(0, 1) }
+    await queryClient.refetchQueries({ queryKey: ['traces', 'service-map'] })
+
+    await waitFor(() => expect(within(canvas).queryByRole('button', { name: /^postgresql/ })).toBeNull())
+    expect(screen.queryByRole('complementary', { name: 'Details' })).toBeNull()
+    expect(within(canvas).getByRole('button', { name: /^frontend \(Service\)/ })).toHaveFocus()
+
+    // Cleared, not hidden: the node coming back doesn't reopen them.
+    body = map
+    await queryClient.refetchQueries({ queryKey: ['traces', 'service-map'] })
+    expect(await within(canvas).findByRole('button', { name: /^postgresql \(Database\)/ })).toBeInTheDocument()
+    expect(screen.queryByRole('complementary', { name: 'Details' })).toBeNull()
+  })
+
   it('says when there are no spans', async () => {
     stubApi(() => Response.json({ ...map, nodes: [], edges: [] }))
     renderApp('/service-map')

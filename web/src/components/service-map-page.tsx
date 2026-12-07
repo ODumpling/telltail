@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { RefreshCw, X } from 'lucide-react'
@@ -56,11 +56,15 @@ export function ServiceMapPage() {
     setSelected(null)
     void navigate({ search: { range: next.range, from: next.from, to: next.to } })
   }
-  // Closing the details moves focus in them back to the map's tab stop (rather than to the page, as they go).
-  const closeDetails = () => {
-    const inDetails = page.current?.querySelector('aside')?.contains(document.activeElement) ?? false
-    setSelected(null)
-    if (inDetails) page.current?.querySelector<SVGGElement>('svg [tabindex="0"]')?.focus()
+  // The details return focus in them to the map as they close (DetailsPanel).
+  const closeDetails = () => setSelected(null)
+  // A refetch that drops the node or call shown closes its details (rather than hiding them until it comes back).
+  const [selectedIn, setSelectedIn] = useState(layout)
+  if (layout !== selectedIn) {
+    setSelectedIn(layout)
+    if (selected && layout && !(selected.type === 'node' ? layout.nodes : layout.edges).some((item) => item.key === selected.key)) {
+      setSelected(null)
+    }
   }
   // Escape closes the details.
   const keyDown = (e: KeyboardEvent) => {
@@ -95,9 +99,16 @@ export function ServiceMapPage() {
       </div>
       <div className="flex min-h-0 flex-1 gap-4">
         <div className="min-w-0 flex-1 overflow-auto rounded-md border">
+          {/* A refetch that fails keeps the map loaded before (and the details open on it), saying why. */}
+          {data && error && (
+            <p role="alert" className="border-b p-4 text-sm text-destructive">
+              {queryErrorMessage(error, 'Couldn’t refresh the service map. Check that the server is running, then refresh.')} Showing
+              the map loaded before.
+            </p>
+          )}
           {isPending ? (
             <p className="p-4 text-sm text-muted-foreground">Loading the service map…</p>
-          ) : error ? (
+          ) : !data ? (
             <p role="alert" className="p-4 text-sm text-destructive">
               {queryErrorMessage(error, 'Couldn’t load the service map. Check that the server is running, then refresh.')}
             </p>
@@ -365,6 +376,18 @@ function DetailsPanel({
   useEffect(() => {
     if (!document.activeElement || document.activeElement === document.body) heading.current?.focus()
   }, [shown])
+  // However they close (Escape, Close details, a new range, a refetch dropping what they show), focus in them moves to
+  // the map's tab stop rather than to the page as they go: a layout effect's cleanup runs while they are on the page
+  // still, and focuses the tab stop once the map has updated too (a refetch may drop the node that was it).
+  const panel = useRef<HTMLElement>(null)
+  useLayoutEffect(() => {
+    const aside = panel.current
+    return () => {
+      if (!aside?.contains(document.activeElement)) return
+      const around = aside.parentElement
+      queueMicrotask(() => around?.querySelector<SVGGElement>('svg [tabindex="0"]')?.focus())
+    }
+  }, [])
 
   const node = selection.type === 'node' ? nodes.find((n) => n.key === selection.key) : undefined
   const edge = selection.type === 'edge' ? edges.find((e) => e.key === selection.key) : undefined
@@ -379,7 +402,7 @@ function DetailsPanel({
   const incoming = node ? edges.filter((e) => e.to.key === node.key) : []
 
   return (
-    <aside aria-label="Details" className="flex w-80 shrink-0 flex-col gap-4 overflow-auto rounded-md border p-4">
+    <aside ref={panel} aria-label="Details" className="flex w-80 shrink-0 flex-col gap-4 overflow-auto rounded-md border p-4">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 ref={heading} tabIndex={-1} className="truncate font-semibold outline-none" title={title}>

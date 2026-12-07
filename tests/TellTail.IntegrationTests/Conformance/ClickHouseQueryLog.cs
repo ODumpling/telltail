@@ -67,10 +67,12 @@ internal static class ClickHouseQueryLog
 
     /// <summary>
     /// Writes the server-side time of the service maps that finished on <paramref name="data"/> since
-    /// <paramref name="since"/>, as <see cref="ReportAsync"/> does, under <paramref name="label"/>.
+    /// <paramref name="since"/>, as <see cref="ReportAsync"/> does, under <paramref name="label"/> after the backend's name
+    /// (ClickHouse, or Migrated on data migrated to it).
     /// </summary>
     public static async Task ReportServiceMapAsync(Dataset data, long since, string label, CancellationToken cancellationToken)
     {
+        label = $"{(ConfiguredConnectionString(data) is null ? "Migrated" : "ClickHouse")}, {label}";
         var line = await ReadAsync(data, since, @"%AS call\_child%", cancellationToken);
         TestContext.Current.TestOutputHelper?.WriteLine($"ClickHouse service map: {label}: {line}");
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
@@ -204,7 +206,10 @@ internal static class ClickHouseQueryLog
 
     // The server's ClickHouse: the configured one or, on migrated data, the one the event migration cut over to.
     private static ClickHouseClient Client(Dataset data) =>
-        new(data.Server.Services.GetRequiredService<IConfiguration>()["Storage:ClickHouse:ConnectionString"]
+        new(ConfiguredConnectionString(data)
             ?? EventMigrationState.Read(data.Server.DataPath)?.ConnectionString
             ?? throw new InvalidOperationException("The server has no ClickHouse connection string."));
+
+    private static string? ConfiguredConnectionString(Dataset data) =>
+        data.Server.Services.GetRequiredService<IConfiguration>()["Storage:ClickHouse:ConnectionString"];
 }
