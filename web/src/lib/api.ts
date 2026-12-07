@@ -158,6 +158,8 @@ export type LogEvent = {
   attributes: Record<string, unknown>
   resource: Record<string, string>
   apiKeyId: number | null
+  /** The error group fingerprint (`@ErrorGroup`); null without an exception, or stored before error grouping. */
+  errorGroup?: string | null
 }
 
 /** `next` is the cursor for the following page; null when there is none. */
@@ -1410,6 +1412,8 @@ export type Span = {
   links: SpanLink[]
   resource: Record<string, string>
   apiKeyId: number | null
+  /** The error group fingerprint of a span with status Error (`@ErrorGroup`). */
+  errorGroup?: string | null
 }
 
 /** Spans ordered by start; `truncated` when the trace has more spans than the server returns. */
@@ -2185,3 +2189,123 @@ export async function importTemplates(
   const problem = (await response.json().catch(() => null)) as { title?: string; errors?: Record<string, string[]> } | null
   throw new ApiError(`POST ${path} failed: ${response.status}`, problem?.errors, problem?.title, response.status)
 }
+
+export type ErrorGroupStatus = 'unresolved' | 'resolved' | 'ignored'
+
+/** The list's status tab; `unresolved` includes regressed groups and ignores that ran out. */
+export type ErrorGroupStatusFilter = ErrorGroupStatus | 'all'
+
+export type ErrorGroupSort = 'lastSeen' | 'firstSeen' | 'count'
+
+/** An error group: exceptions (or span errors) with one fingerprint, with its occurrences in the range. */
+export type ErrorGroup = {
+  fingerprint: string
+  title: string
+  type: string | null
+  /** The top frame (events) or span name (spans). */
+  culprit: string | null
+  source: 'event' | 'span'
+  status: ErrorGroupStatus
+  /** Unresolved because it occurred again after it was resolved. */
+  regressed: boolean
+  count: number
+  events: number
+  spans: number
+  firstSeen: string
+  /** Null when it has no occurrence in the range. */
+  lastSeen: string | null
+  services: string[]
+  sampleEventId: string | null
+  sampleTraceId: string | null
+  sampleSpanId: string | null
+  /** Occurrences per bucket over the range, oldest first. */
+  trend: number[]
+  resolvedAt: string | null
+  ignoredUntil: string | null
+  regressedAt: string | null
+  statusChangedAt: string | null
+  statusChangedBy: string | null
+}
+
+export type ErrorGroupPage = {
+  groups: ErrorGroup[]
+  from: string
+  to: string
+  bucketSeconds: number
+  /** Groups matching the status and text, before the limit. */
+  total: number
+  /** Groups in the range by status. */
+  counts: Record<ErrorGroupStatus, number>
+  /** More groups had occurrences than one list reads; these are of the most recently seen. */
+  truncated: boolean
+}
+
+export type ErrorGroupDetail = {
+  group: ErrorGroup
+  from: string
+  to: string
+  bucketSeconds: number
+  sampleEvent: LogEvent | null
+  sampleSpan: Span | null
+}
+
+export type ErrorGroupsRequest = {
+  status?: ErrorGroupStatusFilter
+  sort?: ErrorGroupSort
+  q?: string
+  service?: string
+  range?: TimeRange
+}
+
+/** Default range of the Errors page (the server's too). */
+export const defaultErrorRange: RangePreset = '24h'
+
+/** Server's list limit (`ErrorEndpoints.DefaultLimit`). */
+export const errorGroupLimit = 50
+
+const errorBounds = (range: TimeRange = {}) => {
+  const bounds = resolveTimeRange(range.range || range.from || range.to ? range : { range: defaultErrorRange })
+  const params = new URLSearchParams()
+  if (bounds.from) params.set('from', bounds.from)
+  if (bounds.to) params.set('to', bounds.to)
+  return params
+}
+
+/** Error groups with occurrences in the range, as the Errors page lists them. A relative range resolves when it runs. */
+export const errorGroupsQuery = ({ status = 'unresolved', sort = 'lastSeen', q = '', service = '', range = {} }: ErrorGroupsRequest) =>
+  queryOptions({
+    queryKey: ['errors', 'list', { status, sort, q, service, ...range }],
+    queryFn: () => {
+      const params = errorBounds(range)
+      params.set('status', status)
+      params.set('sort', sort)
+      params.set('limit', String(errorGroupLimit))
+      if (q.trim()) params.set('q', q.trim())
+      if (service.trim()) params.set('service', service.trim())
+      return getJson<ErrorGroupPage>(`/api/errors?${params}`)
+    },
+    placeholderData: keepPreviousData,
+  })
+
+/** One group with its latest event (or span); fails with {@link NotFoundError} for a group never stored. */
+export const errorGroupQuery = (fingerprint: string, range: TimeRange = {}) =>
+  queryOptions({
+    queryKey: ['errors', fingerprint, { ...range }],
+    queryFn: async () => parseJson<ErrorGroupDetail>(await getText(`/api/errors/${encodeURIComponent(fingerprint)}?${errorBounds(range)}`)),
+    structuralSharing: false,
+  })
+
+/** Resolves, ignores (for good or until `ignoredUntil`) or reopens a group; Editors only. */
+export async function setErrorGroupStatus(
+  fingerprint: string,
+  status: ErrorGroupStatus,
+  ignoredUntil?: string,
+): Promise<Pick<ErrorGroup, 'fingerprint' | 'status' | 'regressed' | 'resolvedAt' | 'ignoredUntil' | 'regressedAt' | 'statusChangedAt' | 'statusChangedBy'>> {
+  const response = await send('PUT', `/api/errors/${encodeURIComponent(fingerprint)}/status`, { status, ignoredUntil: ignoredUntil ?? null })
+  return (await response.json()) as Awaited<ReturnType<typeof setErrorGroupStatus>>
+}
+
+export const isErrorFingerprint = (value: string) => /^[0-9a-f]{16}$/.test(value)
+
+/** The TQL filter for a group's occurrences (events, or spans on the Traces page). */
+export const errorGroupFilter = (fingerprint: string) => `@ErrorGroup = '${fingerprint}'`
