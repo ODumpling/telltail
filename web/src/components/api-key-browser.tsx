@@ -43,7 +43,8 @@ export function BrowserFields({
         />
         <p id={`${id}-origins-hint`} className="text-sm text-muted-foreground">
           One per line: the pages that may use the key, as <code className="font-mono">scheme://host[:port]</code>.{' '}
-          <code className="font-mono">https://*.example.com</code> allows any subdomain.
+          <code className="font-mono">https://*.example.com</code> allows any subdomain of a
+          domain you own all of (not a shared host such as <code className="font-mono">github.io</code>).
         </p>
         {fieldError('allowedOrigins')}
       </div>

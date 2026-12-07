@@ -173,7 +173,8 @@ telltail apikeys revoke 12
 ```
 
 `apikeys create` takes options (`--title`, `--permission ingest|read` repeatable, `--minimum-level`, `--property`, and
-`--origin` repeatable, which makes a [public (browser) key](/ingest/browser) allowed from those origins) or `-f` with the JSON, and prints the new key with its token: the only time the token is shown. `get <id>` and `list` never
+`--origin` repeatable, which makes a [public (browser) key](/ingest/browser) allowed from those origins, with its own
+`--requests-per-minute` and `--client-requests-per-minute` limits if you like) or `-f` with the JSON, and prints the new key with its token: the only time the token is shown. `get <id>` and `list` never
 show tokens.
 
 ## Templates

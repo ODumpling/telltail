@@ -35,6 +35,9 @@ public static class BrowserIngest
     /// <summary>The request headers a preflight allows: what OTLP/HTTP, CLEF and JSON clients send.</summary>
     public const string AllowedHeaders = "Authorization, Content-Type, Content-Encoding, " + ApiKeyAuthentication.CompatHeader;
 
+    /// <summary>The <see cref="HttpContext.Items"/> key of a public key's body cap (<see cref="PublicKeyBodyCap"/>).</summary>
+    public const string BodyLimitKey = "TellTail.BrowserIngest.BodyLimit";
+
     public static IHostApplicationBuilder AddBrowserIngest(this IHostApplicationBuilder builder)
     {
         builder.Services.AddOptions<BrowserIngestOptions>()
@@ -116,6 +119,11 @@ public static class BrowserIngest
             return Refuse(StatusCodes.Status403Forbidden, "A public key only sends events.", "Public (browser) keys can't read or manage anything.");
         }
 
+        if (endpoint?.Metadata.GetMetadata<RefusesPublicKeys>() is not null)
+        {
+            return Refuse(StatusCodes.Status403Forbidden, "A public key only sends logs and traces.", "Use a secret key for this endpoint.");
+        }
+
         if (endpoint?.Metadata.GetMetadata<GrpcMethodMetadata>() is not null)
         {
             return Refuse(StatusCodes.Status403Forbidden, "A public key only sends events over HTTP.", "Use OTLP/HTTP (/v1/logs, /v1/traces) from the browser.");
@@ -160,29 +168,111 @@ public static class BrowserIngest
             return Refuse(StatusCodes.Status413PayloadTooLarge, "Request body is too large.", $"A public key sends at most {options.MaxBodyBytes} bytes a request.");
         }
 
-        // Also bounds a body without a length (chunked), and what an OTLP body decompresses to.
+        // Also bounds a body without a length (chunked), on any host: the server's own limit where it has one (Kestrel),
+        // and the body stream itself, as other hosts (the test server, ...) have none. The endpoints that decompress
+        // bound what the body decompresses to by it too (BodyLimit).
+        http.Items[BodyLimitKey] = options.MaxBodyBytes;
         if (http.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit
             && (limit.MaxRequestBodySize is null || limit.MaxRequestBodySize > options.MaxBodyBytes))
         {
             limit.MaxRequestBodySize = options.MaxBodyBytes;
         }
 
+        http.Request.Body = new CappedBodyStream(http.Request.Body, options.MaxBodyBytes);
         return null;
     }
+
+    /// <summary>
+    /// The most bytes an ingest endpoint reads from the request body, raw or decompressed: the server's request body
+    /// limit, lowered for a public key to its cap (<see cref="PublicKeyBodyCap"/>); null when neither applies.
+    /// </summary>
+    public static long? BodyLimit(HttpContext http)
+    {
+        var server = http.Features.Get<IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize;
+        return PublicKeyBodyCap(http) is { } cap ? Math.Min(cap, server ?? long.MaxValue) : server;
+    }
+
+    /// <summary>
+    /// A public key's body cap for this request (<see cref="BrowserIngestOptions.MaxBodyBytes"/>, raw and decompressed),
+    /// or null for other requests.
+    /// </summary>
+    public static long? PublicKeyBodyCap(HttpContext http) =>
+        http.Items.TryGetValue(BodyLimitKey, out var value) && value is long cap ? cap : null;
 
     private static IResult Refuse(int status, string title, string detail) =>
         TypedResults.Problem(statusCode: status, title: title, detail: detail);
 
-    /// <summary>The paths of the HTTP ingest endpoints (those requiring the ingest policy, not gRPC's).</summary>
+    /// <summary>An ingest endpoint public keys can't send to (<c>403</c>, and no preflight answer): OTLP metrics.</summary>
+    public static TBuilder RefusePublicKeys<TBuilder>(this TBuilder builder)
+        where TBuilder : IEndpointConventionBuilder =>
+        builder.WithMetadata(RefusesPublicKeys.Instance);
+
+    /// <summary>
+    /// The paths of the HTTP ingest endpoints public keys send to (those requiring the ingest policy, not gRPC's, not
+    /// <see cref="RefusePublicKeys{TBuilder}"/>).
+    /// </summary>
     private static FrozenSet<string> IngestPaths(EndpointDataSource endpoints) =>
         endpoints.Endpoints.OfType<RouteEndpoint>()
             .Where(e => e.Metadata.GetOrderedMetadata<IAuthorizeData>().Any(a => a.Policy == ApiKeyAuthentication.IngestPolicy)
                 && e.Metadata.GetMetadata<GrpcMethodMetadata>() is null
+                && e.Metadata.GetMetadata<RefusesPublicKeys>() is null
                 && e.RoutePattern.Parameters.Count == 0)
             .Select(e => TrimSlash("/" + e.RoutePattern.RawText!.TrimStart('/')))
             .ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static string TrimSlash(string? path) => path is { Length: > 1 } && path.EndsWith('/') ? path[..^1] : path ?? "";
+
+    private sealed class RefusesPublicKeys
+    {
+        public static readonly RefusesPublicKeys Instance = new();
+    }
+
+    /// <summary>
+    /// The request body, throwing <see cref="BadHttpRequestException"/> (413, as Kestrel's own limit does) once more than
+    /// <paramref name="max"/> bytes were read. Leaves the body it wraps (the server's) open.
+    /// </summary>
+    private sealed class CappedBodyStream(Stream inner, long max) : Stream
+    {
+        private long _read;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count) => Count(inner.Read(buffer, offset, count));
+
+        public override int Read(Span<byte> buffer) => Count(inner.Read(buffer));
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Count(await inner.ReadAsync(buffer, cancellationToken));
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        private int Count(int read)
+        {
+            _read += read;
+            return _read > max
+                ? throw new BadHttpRequestException("Request body too large.", StatusCodes.Status413PayloadTooLarge)
+                : read;
+        }
+    }
 }
 
 /// <summary>
@@ -190,33 +280,60 @@ public static class BrowserIngest
 /// <see cref="Lifetime"/>; a key change on this node drops the cache at once (<see cref="Invalidate"/>), one on another
 /// node shows within <see cref="Lifetime"/>.
 /// </summary>
-public sealed class PublicKeyOrigins(IServiceScopeFactory scopes, TimeProvider time)
+public sealed class PublicKeyOrigins(IServiceScopeFactory scopes, TimeProvider time) : IDisposable
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(15);
 
+    // One request reloads an expired cache; the others wait for it rather than each querying the store.
+    private readonly SemaphoreSlim _reload = new(1, 1);
     private Snapshot? _snapshot;
     private long _generation;
 
     /// <summary>Whether any active public key allows <paramref name="origin"/>.</summary>
     public async Task<bool> AnyAllowsAsync(string origin, CancellationToken cancellationToken)
     {
-        var generation = Interlocked.Read(ref _generation);
-        var snapshot = Volatile.Read(ref _snapshot);
-        if (snapshot is null || snapshot.Generation != generation || time.GetElapsedTime(snapshot.At) > Lifetime)
-        {
-            await using var scope = scopes.CreateAsyncScope();
-            var origins = await scope.ServiceProvider.GetRequiredService<ApiKeyService>().ListPublicOriginsAsync(cancellationToken);
-            snapshot = new Snapshot(origins, time.GetTimestamp(), generation);
-            Volatile.Write(ref _snapshot, snapshot);
-        }
-
-        return AllowedOrigins.Allows(snapshot.Origins, origin);
+        var snapshot = Current() ?? await ReloadAsync(cancellationToken);
+        return snapshot.Origins.Allows(origin);
     }
 
     /// <summary>Drops the cache: after a public key was created, changed or revoked here.</summary>
     public void Invalidate() => Interlocked.Increment(ref _generation);
 
-    private sealed record Snapshot(IReadOnlyList<string> Origins, long At, long Generation);
+    public void Dispose() => _reload.Dispose();
+
+    private Snapshot? Current()
+    {
+        var generation = Interlocked.Read(ref _generation);
+        var snapshot = Volatile.Read(ref _snapshot);
+        return snapshot is not null && snapshot.Generation == generation && time.GetElapsedTime(snapshot.At) <= Lifetime ? snapshot : null;
+    }
+
+    private async Task<Snapshot> ReloadAsync(CancellationToken cancellationToken)
+    {
+        await _reload.WaitAsync(cancellationToken);
+        try
+        {
+            // Reloaded by another request while this one waited.
+            if (Current() is { } current)
+            {
+                return current;
+            }
+
+            // Read first: a key changed during the load leaves this snapshot stale, so the next request reloads.
+            var generation = Interlocked.Read(ref _generation);
+            await using var scope = scopes.CreateAsyncScope();
+            var origins = await scope.ServiceProvider.GetRequiredService<ApiKeyService>().ListPublicOriginsAsync(cancellationToken);
+            var snapshot = new Snapshot(AllowedOrigins.Matcher.Create(origins), time.GetTimestamp(), generation);
+            Volatile.Write(ref _snapshot, snapshot);
+            return snapshot;
+        }
+        finally
+        {
+            _reload.Release();
+        }
+    }
+
+    private sealed record Snapshot(AllowedOrigins.Matcher Origins, long At, long Generation);
 }
 
 /// <summary>

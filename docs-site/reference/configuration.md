@@ -56,7 +56,7 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | --- | --- | --- |
 | `Ingest:Browser:RequestsPerMinute` | `6000` | Requests a minute one public key takes from all clients together (1 to 1000000). Over it: `429` + `Retry-After` |
 | `Ingest:Browser:ClientRequestsPerMinute` | `120` | Requests a minute one public key takes from one client address, an IPv6 client's whole /64 (1 to 1000000). Over it: `429` + `Retry-After` |
-| `Ingest:Browser:MaxBodyBytes` | `1048576` | Largest request body a public key may send, in bytes (at least 1024); a larger one gets `413`. Also bounds what a compressed OTLP body expands to |
+| `Ingest:Browser:MaxBodyBytes` | `1048576` | Largest request body a public key may send, in bytes (at least 1024); a larger one gets `413`. Also bounds a body without a `Content-Length` and what a compressed (OTLP or GELF) body expands to |
 | `Ingest:Browser:PreflightMaxAge` | `00:10:00` | How long browsers may cache a preflight answer (`Access-Control-Max-Age`, whole seconds; at most 1 day) |
 
 ### Syslog

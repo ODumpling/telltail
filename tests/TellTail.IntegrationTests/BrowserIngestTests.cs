@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -22,6 +23,7 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
 {
     private const string Page = "https://shop.example.com";
     private const string ClientHeader = "X-Test-Client";
+    private const string NoLengthHeader = "X-Test-No-Length";
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -48,6 +50,7 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
     [InlineData("""{"title":"x","public":true,"allowedOrigins":["null"]}""", "allowedOrigins")]
     [InlineData("""{"title":"x","public":true,"allowedOrigins":["https://*.com"]}""", "allowedOrigins")]
     [InlineData("""{"title":"x","public":true,"allowedOrigins":["https://*.10.0.0.1"]}""", "allowedOrigins")]
+    [InlineData("""{"title":"x","public":true,"allowedOrigins":["https://*.github.io"]}""", "allowedOrigins")]
     [InlineData("""{"title":"x","public":true,"allowedOrigins":["https://shop.example.com/app"]}""", "allowedOrigins")]
     [InlineData("""{"title":"x","public":true,"allowedOrigins":["ftp://shop.example.com"]}""", "allowedOrigins")]
     [InlineData("""{"title":"x","public":true,"allowedOrigins":["shop.example.com"]}""", "allowedOrigins")]
@@ -220,6 +223,29 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
         Assert.Equal(matches, AllowedOrigins.Allows([normalized], origin));
     }
 
+    // Subdomains of shared hosting and public suffixes belong to different owners: no wildcard directly on one.
+    [Theory]
+    [InlineData("https://*.github.io", false)]
+    [InlineData("https://*.GitHub.io", false)]
+    [InlineData("https://*.vercel.app", false)]
+    [InlineData("https://*.ngrok-free.app", false)]
+    [InlineData("https://*.azurewebsites.net:8443", false)]
+    [InlineData("https://*.co.uk", false)]
+    [InlineData("http://*.com.au", false)]
+    [InlineData("https://shop.github.io", true)]
+    [InlineData("https://*.shop.github.io", true)]
+    [InlineData("https://shop.co.uk", true)]
+    [InlineData("https://*.shop.co.uk", true)]
+    [InlineData("https://*.notgithub.io", true)]
+    public void Wildcards_on_shared_hosts_are_refused(string pattern, bool valid)
+    {
+        Assert.Equal(valid, AllowedOrigins.TryNormalize(pattern, out _, out var error));
+        if (!valid)
+        {
+            Assert.Contains("shared", error);
+        }
+    }
+
     [Fact]
     public async Task A_public_key_without_an_origin_is_refused()
     {
@@ -246,6 +272,20 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
 
         Assert.Equal(expected, response.StatusCode);
         Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
+    }
+
+    [Fact]
+    public async Task A_public_key_sends_no_metrics()
+    {
+        var (_, token) = await CreatePublicKey([Page]);
+
+        var response = await SendTo("/v1/metrics", token, new StringContent("{}", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Null(Header(response, "Access-Control-Allow-Origin"));
+        var preflight = await Preflight("/v1/metrics", Page, "content-type");
+        Assert.NotEqual(HttpStatusCode.NoContent, preflight.StatusCode);
+        Assert.Null(Header(preflight, "Access-Control-Allow-Origin"));
     }
 
     [Fact]
@@ -363,6 +403,67 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
         Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
     }
 
+    // A small compressed body that decompresses past the cap (4096 bytes here) is refused too, whatever the host: the test
+    // server has no request body size feature. 200 KB is under the server's own limits (OTLP 30 MB, GELF 1 MB).
+    [Theory]
+    [InlineData("/v1/logs", "application/json")]
+    [InlineData("/ingest/gelf", "application/json")]
+    public async Task A_public_key_body_decompressing_past_the_cap_is_413(string path, string contentType)
+    {
+        var (_, token) = await CreatePublicKey([Page]);
+        var json = $$"""{"version":"1.1","host":"web","short_message":"{{new string('x', 200_000)}}","resourceLogs":[]}""";
+        using var compressed = new MemoryStream();
+        await using (var gzip = new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen: true))
+        {
+            await gzip.WriteAsync(Encoding.UTF8.GetBytes(json), Ct);
+        }
+
+        Assert.True(compressed.Length < 4096, $"{compressed.Length} bytes compressed");
+        var content = new ByteArrayContent(compressed.ToArray());
+        content.Headers.ContentType = new(contentType);
+        content.Headers.ContentEncoding.Add("gzip");
+
+        var response = await SendTo(path, token, content);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
+    }
+
+    // Without a Content-Length (chunked; here the server drops it) the length can't be checked up front: reading past the
+    // cap is refused.
+    [Theory]
+    [InlineData("/v1/logs", "application/json")]
+    [InlineData("/ingest/gelf", "application/json")]
+    [InlineData("/ingest/clef", "application/vnd.serilog.clef")]
+    [InlineData("/api/ingest/json", "application/json")]
+    public async Task A_public_key_body_without_a_length_over_the_cap_is_413(string path, string contentType)
+    {
+        var (_, token) = await CreatePublicKey([Page]);
+        var content = new StringContent($$"""[{"@m":"{{new string('x', 5000)}}"}]""");
+        content.Headers.Add(NoLengthHeader, "1");
+        content.Headers.ContentType = new(contentType);
+
+        var response = await SendTo(path, token, content);
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
+    }
+
+    // The cap is a public key's: a secret key sends the same bodies.
+    [Fact]
+    public async Task A_secret_key_body_isnt_capped()
+    {
+        var created = await _admin.PostAsJsonAsync("/api/apikeys", new { title = "server" }, Ct);
+        var token = (await created.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!.Token;
+        var content = new StringContent($$"""{"@t":"2026-01-01T00:00:00Z","@m":"{{new string('x', 5000)}}"}""");
+        content.Headers.Add(NoLengthHeader, "1");
+        content.Headers.ContentType = new("application/vnd.serilog.clef");
+
+        var response = await SendTo("/ingest/clef", token, content);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
     [Fact]
     public async Task Secret_keys_are_unaffected_and_get_no_cors_headers()
     {
@@ -472,6 +573,14 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
         return (http ?? _client).SendAsync(request, Ct);
     }
 
+    private Task<HttpResponseMessage> SendTo(string path, string token, HttpContent content)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = content };
+        request.Headers.Authorization = new("Bearer", token);
+        request.Headers.Add("Origin", Page);
+        return _client.SendAsync(request, Ct);
+    }
+
     private Task<HttpResponseMessage> Preflight(string path, string origin, string headers, string method = "POST")
     {
         var request = new HttpRequestMessage(HttpMethod.Options, path);
@@ -494,7 +603,11 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
     [GeneratedRegex(@"\{[^}]*\}")]
     private static partial Regex RouteValue();
 
-    /// <summary>Takes the client address from <see cref="ClientHeader"/>, so tests can be different clients.</summary>
+
+    /// <summary>
+    /// Takes the client address from <see cref="ClientHeader"/>, so tests can be different clients, and drops the
+    /// Content-Length of a request with <see cref="NoLengthHeader"/> (as a chunked body has none).
+    /// </summary>
     private sealed class ClientFromHeader : IStartupFilter
     {
         public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
@@ -504,6 +617,11 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
                 if (http.Request.Headers[ClientHeader].ToString() is { Length: > 0 } address)
                 {
                     http.Connection.RemoteIpAddress = IPAddress.Parse(address);
+                }
+
+                if (http.Request.Headers.ContainsKey(NoLengthHeader))
+                {
+                    http.Request.ContentLength = null;
                 }
 
                 return nextMiddleware(http);

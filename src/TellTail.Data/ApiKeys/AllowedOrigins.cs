@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
@@ -8,7 +9,8 @@ namespace TellTail.Data.ApiKeys;
 
 /// <summary>
 /// The browser origins a public API key may be used from: <c>scheme://host[:port]</c> (http or https), the host exact or
-/// <c>*.</c> and a domain of two or more labels for any subdomain of it (at any depth, not the domain itself). Stored
+/// <c>*.</c> and a domain of two or more labels for any subdomain of it (at any depth, not the domain itself; not a
+/// domain shared by different owners, such as <c>github.io</c> or <c>co.uk</c>). Stored
 /// normalized: lower case, the host in its ASCII (punycode) form, no default port, no trailing slash. Never a bare
 /// <c>*</c>, a path, a query or <c>null</c>.
 /// </summary>
@@ -23,6 +25,18 @@ public static class AllowedOrigins
     private const string WildcardPrefix = "*.";
 
     private static readonly IdnMapping Idn = new() { UseStd3AsciiRules = true };
+
+    /// <summary>
+    /// Domains whose subdomains belong to different owners: well-known shared hosting, and common two-label public
+    /// suffixes. A wildcard directly on one is refused (an exact origin on it is fine). Not exhaustive.
+    /// </summary>
+    private static readonly FrozenSet<string> SharedSuffixes = FrozenSet.Create(
+        StringComparer.Ordinal,
+        "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com",
+        "appspot.com", "herokuapp.com", "azurewebsites.net", "azurestaticapps.net", "cloudfront.net", "onrender.com",
+        "fly.dev", "amplifyapp.com", "glitch.me", "ngrok.io", "ngrok-free.app",
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "com.cn", "co.in",
+        "co.za");
 
     /// <summary>
     /// <paramref name="pattern"/> normalized, or why it isn't an allowed origin. A single trailing slash is dropped (a
@@ -61,6 +75,12 @@ public static class AllowedOrigins
             return false;
         }
 
+        if (origin.Wildcard && SharedSuffixes.Contains(origin.Host))
+        {
+            error = $"'{text}': {origin.Host} is shared by sites of different owners, so a wildcard on it would let any of them use the key. Name the page's exact origin, such as {origin.Scheme}://yours.{origin.Host}.";
+            return false;
+        }
+
         normalized = origin.ToString();
         if (normalized.Length > MaxLength)
         {
@@ -78,23 +98,7 @@ public static class AllowedOrigins
     /// <paramref name="allowed"/> (normalized patterns). An opaque origin (<c>null</c>) or anything else that isn't
     /// <c>scheme://host[:port]</c> never is.
     /// </summary>
-    public static bool Allows(IEnumerable<string> allowed, string? origin)
-    {
-        if (string.IsNullOrEmpty(origin) || !TryParse(origin.Trim(), allowWildcard: false, out var request))
-        {
-            return false;
-        }
-
-        foreach (var pattern in allowed)
-        {
-            if (TryParse(pattern, allowWildcard: true, out var p) && Matches(p, request))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    public static bool Allows(IEnumerable<string> allowed, string? origin) => Matcher.Create(allowed).Allows(origin);
 
     // A wildcard matches a subdomain: a host ending with ".<domain>" (so evil-example.com never matches *.example.com, nor
     // does example.com itself).
@@ -235,6 +239,37 @@ public static class AllowedOrigins
 
         normalized = host;
         return true;
+    }
+
+    /// <summary>Normalized patterns parsed once, to check many request origins against (<see cref="AllowedOrigins.Allows"/>).</summary>
+    public sealed class Matcher
+    {
+        private readonly Origin[] _patterns;
+
+        private Matcher(Origin[] patterns) => _patterns = patterns;
+
+        /// <summary>A matcher for <paramref name="allowed"/> (normalized patterns; any that don't parse match nothing).</summary>
+        public static Matcher Create(IEnumerable<string> allowed) =>
+            new([.. allowed.Select(p => TryParse(p, allowWildcard: true, out var o) ? (Origin?)o : null).OfType<Origin>()]);
+
+        /// <summary>Whether the request origin <paramref name="origin"/> matches one of the patterns.</summary>
+        public bool Allows(string? origin)
+        {
+            if (string.IsNullOrEmpty(origin) || !TryParse(origin.Trim(), allowWildcard: false, out var request))
+            {
+                return false;
+            }
+
+            foreach (var pattern in _patterns)
+            {
+                if (Matches(pattern, request))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
     }
 
     private readonly record struct Origin(string Scheme, bool Wildcard, string Host, int Port, bool DefaultPort)
