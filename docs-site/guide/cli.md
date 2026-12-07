@@ -167,12 +167,14 @@ API keys (Admin):
 
 ```sh
 telltail apikeys create --title "build agents" --permission ingest --property team=ci
+telltail apikeys create --title "web shop" --origin https://shop.example.com --origin https://*.shop.example.com
 telltail apikeys list
 telltail apikeys revoke 12
 ```
 
-`apikeys create` takes options (`--title`, `--permission ingest|read` repeatable, `--minimum-level`, `--property`) or
-`-f` with the JSON, and prints the new key with its token: the only time the token is shown. `get <id>` and `list` never
+`apikeys create` takes options (`--title`, `--permission ingest|read` repeatable, `--minimum-level`, `--property`, and
+`--origin` repeatable, which makes a [public (browser) key](/ingest/browser) allowed from those origins, with its own
+`--requests-per-minute` and `--client-requests-per-minute` limits if you like) or `-f` with the JSON, and prints the new key with its token: the only time the token is shown. `get <id>` and `list` never
 show tokens.
 
 ## Templates

@@ -554,6 +554,14 @@ export type ApiKey = {
   minimumLevel: string | null
   appliedProperties: Record<string, string>
   permissions: ApiKeyPermission[]
+  /** A public (browser) key: ingest only, used from `allowedOrigins`, rate limited. Fixed at creation. */
+  public: boolean
+  /** A public key's allowed origins (normalized by the server); empty for secret keys. */
+  allowedOrigins: string[]
+  /** A public key's requests a minute from all clients; null follows the server default. */
+  requestsPerMinute: number | null
+  /** A public key's requests a minute per client address; null follows the server default. */
+  clientRequestsPerMinute: number | null
   /** This key's redaction rules; they override the default rules for the names they match. */
   redactionRules: RedactionRule[]
   /** This key's ingest filters, tested after the global ones on events sent with it. */
@@ -569,6 +577,10 @@ export type CreateApiKeyRequest = {
   minimumLevel: string | null
   appliedProperties: Record<string, string>
   permissions: ApiKeyPermission[]
+  public?: boolean
+  allowedOrigins?: string[]
+  requestsPerMinute?: number | null
+  clientRequestsPerMinute?: number | null
 }
 
 /** The token is only ever returned here, once. */
@@ -626,6 +638,17 @@ export async function createApiKey(request: CreateApiKeyRequest): Promise<Create
 
 export async function revokeApiKey(id: number): Promise<void> {
   await send('DELETE', `/api/apikeys/${id}`)
+}
+
+/** A public key's browser settings, replacing what it had. */
+export type BrowserAccess = {
+  allowedOrigins: string[]
+  requestsPerMinute: number | null
+  clientRequestsPerMinute: number | null
+}
+
+export async function saveApiKeyBrowserAccess(id: number, access: BrowserAccess): Promise<ApiKey> {
+  return (await (await send('PUT', `/api/apikeys/${id}/browser`, access)).json()) as ApiKey
 }
 
 /** A personal access token (`Authorization: Bearer ttu_…`); the token itself is returned only on creation. */

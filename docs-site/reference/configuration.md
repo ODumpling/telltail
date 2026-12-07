@@ -48,6 +48,17 @@ Durations use .NET `TimeSpan` format: `00:00:30` is 30 seconds, `01:00:00` one h
 | `Ingest:BatchDelay` | `00:00:00.05` | Longest the writer waits for more records before committing a smaller batch (at most 1 minute) |
 | `Ingest:RetryAfter` | `00:00:01` | `Retry-After` sent when the queue is full (whole seconds, at least 1) |
 
+### Browser ingest
+
+[Public API keys](/ingest/browser) used from web pages. The rate limits are the defaults; a key can set its own. Limits are counted on each node, so with several nodes behind a load balancer a key gets up to that many times as much.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Ingest:Browser:RequestsPerMinute` | `6000` | Requests a minute one public key takes from all clients together (1 to 1000000). Over it: `429` + `Retry-After` |
+| `Ingest:Browser:ClientRequestsPerMinute` | `120` | Requests a minute one public key takes from one client address, an IPv6 client's whole /64 (1 to 1000000). Over it: `429` + `Retry-After` |
+| `Ingest:Browser:MaxBodyBytes` | `1048576` | Largest request body a public key may send, in bytes (at least 1024); a larger one gets `413`. Also bounds a body without a `Content-Length` and what a compressed (OTLP or GELF) body expands to |
+| `Ingest:Browser:PreflightMaxAge` | `00:10:00` | How long browsers may cache a preflight answer (`Access-Control-Max-Age`, whole seconds; at most 1 day) |
+
 ### Syslog
 
 [Syslog](/ingest/syslog) listeners, none by default. Each is `Ingest:Syslog:Listeners:<n>` (`0`, `1`, ...); read at startup. Syslog carries no API key: keep the ports internal.

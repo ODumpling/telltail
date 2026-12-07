@@ -426,6 +426,13 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         apiKey.Property(k => k.RedactionRules).HasConversion(RulesConverter, RulesComparer).HasDefaultValue(new List<RedactionRule>());
         apiKey.Property(k => k.IngestFilters).HasConversion(FiltersConverter, FiltersComparer).HasDefaultValue(new List<IngestFilter>());
         apiKey.Property(k => k.Pipeline).HasConversion(PipelineConverter, PipelineComparer).HasDefaultValue(new List<PipelineProcessor>());
+        apiKey.Property(k => k.AllowedOrigins)
+            .HasConversion(
+                v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+                v => JsonSerializer.Deserialize<List<string>>(v, (JsonSerializerOptions?)null) ?? new(),
+                new ValueComparer<List<string>>(
+                    (a, b) => a!.SequenceEqual(b!), v => v.Aggregate(0, (hash, s) => HashCode.Combine(hash, s)), v => v.ToList()))
+            .HasDefaultValue(new List<string>());
     }
 
     // Rule lists are stored as one JSON text column: [{"Pattern":"*password*","Action":"Mask"}, ...].

@@ -121,6 +121,31 @@ public sealed class BackupTests : IDisposable
         Assert.True((await dashboard.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32() > sample.DashboardId);
     }
 
+    // Preflights answer from cached origins: a restore drops them on this node, so a public key it removes stops at once.
+    [Fact]
+    public async Task A_restore_drops_the_cached_preflight_origins()
+    {
+        await using var server = BackupServer(_dataPath);
+        var admin = server.CreateAuthenticatedClient();
+        var archive = await CreateAsync(admin);
+        var key = await admin.PostAsJsonAsync("/api/apikeys", new { title = "web shop", @public = true, allowedOrigins = new[] { "https://shop.example.com" } }, Ct);
+        Assert.Equal(HttpStatusCode.Created, key.StatusCode);
+        var client = server.CreateClient();
+        Assert.Equal(HttpStatusCode.NoContent, (await PreflightAsync(client)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.OK, (await RestoreAsync(admin, archive)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await PreflightAsync(client)).StatusCode);
+
+        static Task<HttpResponseMessage> PreflightAsync(HttpClient client)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Options, "/v1/logs");
+            request.Headers.Add("Origin", "https://shop.example.com");
+            request.Headers.Add("Access-Control-Request-Method", "POST");
+            return client.SendAsync(request, Ct);
+        }
+    }
+
     [Fact]
     public async Task A_backup_restored_into_another_server_replaces_its_users_and_signs_them_out()
     {

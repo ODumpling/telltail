@@ -20,11 +20,15 @@ public static class GelfEndpoints
 
     /// <summary>
     /// Stores the message (unless below the key's minimum level): 202. 400 when it is invalid, 413 larger than
-    /// <see cref="GelfOptions.HttpMaxMessageSize"/>, 415 for another Content-Encoding; 429 and 503 as for all ingest.
+    /// <see cref="GelfOptions.HttpMaxMessageSize"/> (raw or decompressed; with a public key, also its body cap), 415 for
+    /// another Content-Encoding; 429 and 503 as for all ingest.
     /// </summary>
     private static async Task<IResult> Ingest(HttpContext http, IOptions<GelfOptions> options, CancellationToken cancellationToken)
     {
-        var max = options.Value.HttpMaxMessageSize;
+        // A public key caps the body, raw and decompressed, at its own (lower) limit.
+        var cap = BrowserIngest.PublicKeyBodyCap(http);
+        var max = (int)Math.Min(options.Value.HttpMaxMessageSize, cap ?? int.MaxValue);
+        var setting = cap < options.Value.HttpMaxMessageSize ? "Ingest:Browser:MaxBodyBytes" : "Ingest:Gelf:HttpMaxMessageSize";
         var contentEncoding = http.Request.Headers.ContentEncoding.ToString().Trim();
         Stream body;
         switch (contentEncoding.ToLowerInvariant())
@@ -51,13 +55,13 @@ public static class GelfEndpoints
             {
                 if (await ReadAsync(body, max, cancellationToken) is not { } payload)
                 {
-                    return TooLarge(max);
+                    return TooLarge(max, setting);
                 }
 
                 switch (GelfPayload.TryDecode(payload, max, out json))
                 {
                     case GelfPayloadError.TooLarge:
-                        return TooLarge(max);
+                        return TooLarge(max, setting);
                     case GelfPayloadError.Invalid:
                         return Invalid("The body is not valid GZIP or ZLIB data.");
                 }
@@ -68,7 +72,7 @@ public static class GelfEndpoints
             }
             catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
             {
-                return TooLarge(max);
+                return TooLarge(max, setting);
             }
         }
 
@@ -109,8 +113,8 @@ public static class GelfEndpoints
         }
     }
 
-    private static IResult TooLarge(int max) =>
-        TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: $"The message is larger than {max} bytes (Ingest:Gelf:HttpMaxMessageSize).");
+    private static IResult TooLarge(int max, string setting) =>
+        TypedResults.Problem(statusCode: StatusCodes.Status413PayloadTooLarge, title: $"The message is larger than {max} bytes ({setting}).");
 
     private static IResult Invalid(string title) => TypedResults.Problem(statusCode: StatusCodes.Status400BadRequest, title: title);
 }
