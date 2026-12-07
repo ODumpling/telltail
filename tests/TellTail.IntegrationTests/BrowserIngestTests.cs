@@ -10,6 +10,8 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using TellTail.Data.ApiKeys;
 using TellTail.Server;
 
@@ -236,7 +238,18 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
     [InlineData("https://*.shop.github.io", true)]
     [InlineData("https://shop.co.uk", true)]
     [InlineData("https://*.shop.co.uk", true)]
+    [InlineData("https://*.s3.amazonaws.com", false)]
+    [InlineData("https://*.app.github.dev", false)]
+    [InlineData("https://*.r2.dev", false)]
+    [InlineData("https://*.web.core.windows.net", false)]
+    [InlineData("https://*.myshopify.com", false)]
+    [InlineData("https://*.replit.app", false)]
+    [InlineData("https://*.com.mx", false)]
+    [InlineData("https://*.co.kr", false)]
+    [InlineData("https://*.co.il", false)]
     [InlineData("https://*.notgithub.io", true)]
+    [InlineData("https://*.mybucket.s3.amazonaws.com", true)]
+    [InlineData("https://*.shop.com.mx", true)]
     public void Wildcards_on_shared_hosts_are_refused(string pattern, bool valid)
     {
         Assert.Equal(valid, AllowedOrigins.TryNormalize(pattern, out _, out var error));
@@ -449,6 +462,37 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
         Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
     }
 
+    // Development throws a bound body's errors past the endpoint (RouteHandlerOptions.ThrowOnBadRequest), where they lose
+    // the CORS headers: the JSON endpoint reads its own body, so a page sees its 400 or 413 in every environment.
+    [Theory]
+    [InlineData(5000, HttpStatusCode.RequestEntityTooLarge)]
+    [InlineData(-1, HttpStatusCode.BadRequest)]
+    public async Task A_public_key_json_error_keeps_cors_when_bad_requests_throw(int padding, HttpStatusCode expected)
+    {
+        await using var server = TellTailFactory.With(
+            new Dictionary<string, string> { ["Ingest:RequireApiKey"] = "true", ["Ingest:Browser:MaxBodyBytes"] = "4096" },
+            services =>
+            {
+                services.AddSingleton<IStartupFilter>(new ClientFromHeader());
+                services.Configure<RouteHandlerOptions>(o => o.ThrowOnBadRequest = true);
+            });
+        var admin = server.CreateAuthenticatedClient();
+        var created = await admin.PostAsJsonAsync("/api/apikeys", new { title = "web shop", @public = true, allowedOrigins = new[] { Page } }, Ct);
+        var token = (await created.Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!.Token;
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/ingest/json")
+        {
+            Content = new StringContent(padding < 0 ? """[{"message":""" : $$"""[{"message":"{{new string('x', padding)}}"}]""", Encoding.UTF8, "application/json"),
+        };
+        request.Content.Headers.Add(NoLengthHeader, "1");
+        request.Headers.Authorization = new("Bearer", token);
+        request.Headers.Add("Origin", Page);
+
+        var response = await server.CreateClient().SendAsync(request, Ct);
+
+        Assert.Equal(expected, response.StatusCode);
+        Assert.Equal(Page, Header(response, "Access-Control-Allow-Origin"));
+    }
+
     // The cap is a public key's: a secret key sends the same bodies.
     [Fact]
     public async Task A_secret_key_body_isnt_capped()
@@ -540,6 +584,116 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
     }
 
+    // A key's own origins are parsed once, and again when they change (the key is read from the store each request).
+    [Fact]
+    public void A_key_s_origins_are_parsed_again_when_they_change()
+    {
+        var origins = new PublicKeyOrigins(_ => Task.FromResult<IReadOnlyList<string>>([]), TimeProvider.System, NullLogger.Instance);
+        var key = new ApiKey { Id = 7, Title = "web shop", TokenHash = "", TokenPrefix = "", IsPublic = true, AllowedOrigins = [Page] };
+
+        Assert.True(origins.KeyAllows(key, Page));
+        Assert.False(origins.KeyAllows(key, "https://other.example.com"));
+
+        key = new ApiKey { Id = 7, Title = "web shop", TokenHash = "", TokenPrefix = "", IsPublic = true, AllowedOrigins = ["https://other.example.com"] };
+        Assert.False(origins.KeyAllows(key, Page));
+        Assert.True(origins.KeyAllows(key, "https://other.example.com"));
+    }
+
+    [Fact]
+    public async Task Preflight_origins_wait_for_the_first_load_which_fails_without_any_to_keep()
+    {
+        var (origins, load, _, _) = Origins();
+        load.Fail = true;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => origins.AnyAllowsAsync(Page, Ct));
+
+        load.Fail = false;
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+        Assert.Equal(2, load.Calls);
+    }
+
+    [Fact]
+    public async Task Expired_preflight_origins_answer_at_once_while_one_request_reloads_them()
+    {
+        var (origins, load, time, _) = Origins();
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+
+        time.Advance(PublicKeyOrigins.Lifetime + TimeSpan.FromSeconds(1));
+        load.Origins = [Other];
+        load.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+        await Eventually(() => Task.FromResult(load.Calls == 2));
+
+        load.Gate.SetResult();
+        await Eventually(async () => await origins.AnyAllowsAsync(Other, Ct));
+        Assert.False(await origins.AnyAllowsAsync(Page, Ct));
+        Assert.Equal(2, load.Calls);
+    }
+
+    [Fact]
+    public async Task A_failed_reload_keeps_the_last_origins_and_is_tried_again_once_they_expire()
+    {
+        var (origins, load, time, warnings) = Origins();
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+
+        time.Advance(PublicKeyOrigins.Lifetime + TimeSpan.FromSeconds(1));
+        load.Fail = true;
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+        await Eventually(() => Task.FromResult(warnings.Count == 1));
+
+        // Kept, and not read again before they expire, even once the store is back.
+        load.Fail = false;
+        load.Origins = [Other];
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+        Assert.Equal(2, load.Calls);
+
+        time.Advance(PublicKeyOrigins.Lifetime + TimeSpan.FromSeconds(1));
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+        await Eventually(async () => await origins.AnyAllowsAsync(Other, Ct));
+        Assert.Equal(3, load.Calls);
+    }
+
+    [Fact]
+    public async Task A_key_change_here_reads_the_origins_before_answering_keeping_the_last_if_that_fails()
+    {
+        var (origins, load, _, warnings) = Origins();
+        Assert.True(await origins.AnyAllowsAsync(Page, Ct));
+
+        load.Origins = [Other];
+        origins.Invalidate();
+        Assert.False(await origins.AnyAllowsAsync(Page, Ct));
+        Assert.True(await origins.AnyAllowsAsync(Other, Ct));
+        Assert.Equal(2, load.Calls);
+
+        load.Fail = true;
+        origins.Invalidate();
+        Assert.True(await origins.AnyAllowsAsync(Other, Ct));
+        Assert.True(await origins.AnyAllowsAsync(Other, Ct));
+        Assert.Equal(3, load.Calls);
+        Assert.Equal(1, warnings.Count);
+    }
+
+    private const string Other = "https://other.example.com";
+
+    private static (PublicKeyOrigins Origins, OriginStore Load, ManualClock Time, WarningCounter Warnings) Origins()
+    {
+        var load = new OriginStore();
+        var time = new ManualClock();
+        var warnings = new WarningCounter();
+        return (new PublicKeyOrigins(load.LoadAsync, time, warnings), load, time, warnings);
+    }
+
+    private static async Task Eventually(Func<Task<bool>> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (!await condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Timed out.");
+            await Task.Delay(10, Ct);
+        }
+    }
+
     private async Task<(ApiKeyEndpoints.ApiKeyDto Key, string Token)> CreatePublicKey(
         string[] origins, int? requestsPerMinute = null, int? clientRequestsPerMinute = null)
     {
@@ -603,6 +757,62 @@ public sealed partial class BrowserIngestTests : IAsyncDisposable
     [GeneratedRegex(@"\{[^}]*\}")]
     private static partial Regex RouteValue();
 
+
+    /// <summary>The public keys' origins as the store holds them, for <see cref="PublicKeyOrigins"/>: can fail, or wait.</summary>
+    private sealed class OriginStore
+    {
+        private int _calls;
+
+        public volatile bool Fail;
+
+        public volatile string[] Origins = [Page];
+
+        public volatile TaskCompletionSource? Gate;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public async Task<IReadOnlyList<string>> LoadAsync(CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            if (Gate is { } gate)
+            {
+                await gate.Task;
+            }
+
+            return Fail ? throw new InvalidOperationException("The store is down.") : Origins;
+        }
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _ticks);
+
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
+    }
+
+    private sealed class WarningCounter : ILogger
+    {
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                Interlocked.Increment(ref _count);
+            }
+        }
+    }
 
     /// <summary>
     /// Takes the client address from <see cref="ClientHeader"/>, so tests can be different clients, and drops the

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Globalization;
 using System.Threading.RateLimiting;
@@ -34,9 +35,6 @@ public static class BrowserIngest
 {
     /// <summary>The request headers a preflight allows: what OTLP/HTTP, CLEF and JSON clients send.</summary>
     public const string AllowedHeaders = "Authorization, Content-Type, Content-Encoding, " + ApiKeyAuthentication.CompatHeader;
-
-    /// <summary>The <see cref="HttpContext.Items"/> key of a public key's body cap (<see cref="PublicKeyBodyCap"/>).</summary>
-    public const string BodyLimitKey = "TellTail.BrowserIngest.BodyLimit";
 
     public static IHostApplicationBuilder AddBrowserIngest(this IHostApplicationBuilder builder)
     {
@@ -138,7 +136,7 @@ public static class BrowserIngest
                 "The request has no Origin header. Public keys are for browsers; use a secret key from servers and scripts.");
         }
 
-        if (!AllowedOrigins.Allows(key.AllowedOrigins, origin))
+        if (!http.RequestServices.GetRequiredService<PublicKeyOrigins>().KeyAllows(key, origin))
         {
             return Refuse(StatusCodes.Status403Forbidden, "This origin isn't allowed for the key.", "Add the page's origin to the key's allowed origins.");
         }
@@ -171,7 +169,7 @@ public static class BrowserIngest
         // Also bounds a body without a length (chunked), on any host: the server's own limit where it has one (Kestrel),
         // and the body stream itself, as other hosts (the test server, ...) have none. The endpoints that decompress
         // bound what the body decompresses to by it too (BodyLimit).
-        http.Items[BodyLimitKey] = options.MaxBodyBytes;
+        http.Features.Set<IPublicKeyBodyCap>(new BodyCap(options.MaxBodyBytes));
         if (http.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit
             && (limit.MaxRequestBodySize is null || limit.MaxRequestBodySize > options.MaxBodyBytes))
         {
@@ -196,8 +194,7 @@ public static class BrowserIngest
     /// A public key's body cap for this request (<see cref="BrowserIngestOptions.MaxBodyBytes"/>, raw and decompressed),
     /// or null for other requests.
     /// </summary>
-    public static long? PublicKeyBodyCap(HttpContext http) =>
-        http.Items.TryGetValue(BodyLimitKey, out var value) && value is long cap ? cap : null;
+    public static long? PublicKeyBodyCap(HttpContext http) => http.Features.Get<IPublicKeyBodyCap>()?.MaxBodyBytes;
 
     private static IResult Refuse(int status, string title, string detail) =>
         TypedResults.Problem(statusCode: status, title: title, detail: detail);
@@ -221,6 +218,8 @@ public static class BrowserIngest
             .ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static string TrimSlash(string? path) => path is { Length: > 1 } && path.EndsWith('/') ? path[..^1] : path ?? "";
+
+    private sealed record BodyCap(long MaxBodyBytes) : IPublicKeyBodyCap;
 
     private sealed class RefusesPublicKeys
     {
@@ -276,56 +275,126 @@ public static class BrowserIngest
 }
 
 /// <summary>
-/// The allowed origins of all active public keys, for preflights (which carry no key). Cached for
-/// <see cref="Lifetime"/>; a key change on this node drops the cache at once (<see cref="Invalidate"/>), one on another
-/// node shows within <see cref="Lifetime"/>.
+/// A request feature carrying a public key's body cap (<see cref="BrowserIngestOptions.MaxBodyBytes"/>), set by
+/// <see cref="BrowserIngest.UsePublicApiKeys"/> on its requests only; read with <see cref="BrowserIngest.PublicKeyBodyCap"/>.
 /// </summary>
-public sealed class PublicKeyOrigins(IServiceScopeFactory scopes, TimeProvider time) : IDisposable
+public interface IPublicKeyBodyCap
+{
+    long MaxBodyBytes { get; }
+}
+
+/// <summary>
+/// The allowed origins of all active public keys, for preflights (which carry no key), and each key's own origins parsed
+/// once (<see cref="KeyAllows"/>).
+/// </summary>
+/// <remarks>
+/// Cached for <see cref="Lifetime"/>. Past it, the cache still answers while one request's background reload reads the
+/// store; a reload that fails keeps the last origins (logged) and is tried again once <see cref="Lifetime"/> has passed
+/// again. A key change on this node drops the cache at once (<see cref="Invalidate"/>): the next preflight reads the store
+/// before answering (keeping the last origins only if that read fails). One on another node shows within
+/// <see cref="Lifetime"/>. The very first load, with nothing to answer from yet, is always waited for.
+/// </remarks>
+public sealed class PublicKeyOrigins
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(15);
 
-    // One request reloads an expired cache; the others wait for it rather than each querying the store.
+    private readonly Func<CancellationToken, Task<IReadOnlyList<string>>> _load;
+    private readonly TimeProvider _time;
+    private readonly ILogger _logger;
+
+    // One load at a time; requests that need one wait for it rather than each querying the store. Never disposed: it
+    // holds no unmanaged resources (no AvailableWaitHandle), and a background reload may still release it at shutdown.
     private readonly SemaphoreSlim _reload = new(1, 1);
+
+    // Each key's origins parsed, for its requests: by key id, the matcher remembering the stored list it was made from.
+    private readonly ConcurrentDictionary<int, KeyMatcher> _keys = new();
     private Snapshot? _snapshot;
     private long _generation;
+
+    public PublicKeyOrigins(IServiceScopeFactory scopes, TimeProvider time, ILogger<PublicKeyOrigins> logger)
+        : this(
+            async cancellationToken =>
+            {
+                await using var scope = scopes.CreateAsyncScope();
+                return await scope.ServiceProvider.GetRequiredService<ApiKeyService>().ListPublicOriginsAsync(cancellationToken);
+            },
+            time,
+            logger)
+    {
+    }
+
+    /// <summary>For tests: origins read by <paramref name="load"/>.</summary>
+    internal PublicKeyOrigins(Func<CancellationToken, Task<IReadOnlyList<string>>> load, TimeProvider time, ILogger logger)
+    {
+        _load = load;
+        _time = time;
+        _logger = logger;
+    }
 
     /// <summary>Whether any active public key allows <paramref name="origin"/>.</summary>
     public async Task<bool> AnyAllowsAsync(string origin, CancellationToken cancellationToken)
     {
-        var snapshot = Current() ?? await ReloadAsync(cancellationToken);
+        var snapshot = Volatile.Read(ref _snapshot);
+        if (snapshot is null || snapshot.Generation != Interlocked.Read(ref _generation))
+        {
+            // Nothing loaded yet, or a key changed here: read the store before answering.
+            snapshot = await LoadAsync(cancellationToken);
+        }
+        else if (_time.GetElapsedTime(snapshot.At) > Lifetime && _reload.Wait(0))
+        {
+            // Expired: answer from it while one request reloads in the background.
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await ReloadAsync();
+                }
+                finally
+                {
+                    _reload.Release();
+                }
+            });
+        }
+
         return snapshot.Origins.Allows(origin);
     }
 
-    /// <summary>Drops the cache: after a public key was created, changed or revoked here.</summary>
-    public void Invalidate() => Interlocked.Increment(ref _generation);
-
-    public void Dispose() => _reload.Dispose();
-
-    private Snapshot? Current()
+    /// <summary>
+    /// Whether <paramref name="key"/>'s own origins allow <paramref name="origin"/>; parsed once per key and list of
+    /// origins.
+    /// </summary>
+    public bool KeyAllows(ApiKey key, string origin)
     {
-        var generation = Interlocked.Read(ref _generation);
-        var snapshot = Volatile.Read(ref _snapshot);
-        return snapshot is not null && snapshot.Generation == generation && time.GetElapsedTime(snapshot.At) <= Lifetime ? snapshot : null;
+        var origins = key.AllowedOrigins;
+        if (!_keys.TryGetValue(key.Id, out var cached) || !cached.Origins.SequenceEqual(origins, StringComparer.Ordinal))
+        {
+            cached = new KeyMatcher([.. origins], AllowedOrigins.Matcher.Create(origins));
+            _keys[key.Id] = cached;
+        }
+
+        return cached.Matcher.Allows(origin);
     }
 
-    private async Task<Snapshot> ReloadAsync(CancellationToken cancellationToken)
+    /// <summary>Drops the cache: after a public key was created, changed or revoked here, or the metadata restored.</summary>
+    public void Invalidate()
+    {
+        Interlocked.Increment(ref _generation);
+        _keys.Clear();
+    }
+
+    private async Task<Snapshot> LoadAsync(CancellationToken cancellationToken)
     {
         await _reload.WaitAsync(cancellationToken);
         try
         {
-            // Reloaded by another request while this one waited.
-            if (Current() is { } current)
+            // Loaded by another request (or kept after its load failed) while this one waited.
+            var current = Volatile.Read(ref _snapshot);
+            if (current is not null && current.Generation == Interlocked.Read(ref _generation))
             {
                 return current;
             }
 
-            // Read first: a key changed during the load leaves this snapshot stale, so the next request reloads.
-            var generation = Interlocked.Read(ref _generation);
-            await using var scope = scopes.CreateAsyncScope();
-            var origins = await scope.ServiceProvider.GetRequiredService<ApiKeyService>().ListPublicOriginsAsync(cancellationToken);
-            var snapshot = new Snapshot(AllowedOrigins.Matcher.Create(origins), time.GetTimestamp(), generation);
-            Volatile.Write(ref _snapshot, snapshot);
-            return snapshot;
+            return await ReloadAsync();
         }
         finally
         {
@@ -333,7 +402,34 @@ public sealed class PublicKeyOrigins(IServiceScopeFactory scopes, TimeProvider t
         }
     }
 
+    /// <summary>
+    /// Reads the store (under <see cref="_reload"/>). On failure keeps the last origins, stamped now so the store is tried
+    /// again once they expire; throws only when there are none to keep.
+    /// </summary>
+    private async Task<Snapshot> ReloadAsync()
+    {
+        // Read first: a key changed during the load leaves this snapshot stale, so the next request reloads.
+        var generation = Interlocked.Read(ref _generation);
+        Snapshot snapshot;
+        try
+        {
+            // Not the request's token: the load is shared, so one request going away mustn't fail it for the others.
+            var origins = await _load(CancellationToken.None);
+            snapshot = new Snapshot(AllowedOrigins.Matcher.Create(origins), _time.GetTimestamp(), generation);
+        }
+        catch (Exception ex) when (Volatile.Read(ref _snapshot) is { } last)
+        {
+            _logger.LogWarning(ex, "Couldn't read the public API keys' origins; preflights use the last ones read, tried again in {Lifetime}.", Lifetime);
+            snapshot = last with { At = _time.GetTimestamp(), Generation = generation };
+        }
+
+        Volatile.Write(ref _snapshot, snapshot);
+        return snapshot;
+    }
+
     private sealed record Snapshot(AllowedOrigins.Matcher Origins, long At, long Generation);
+
+    private sealed record KeyMatcher(string[] Origins, AllowedOrigins.Matcher Matcher);
 }
 
 /// <summary>

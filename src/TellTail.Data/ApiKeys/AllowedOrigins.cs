@@ -34,9 +34,11 @@ public static class AllowedOrigins
         StringComparer.Ordinal,
         "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com",
         "appspot.com", "herokuapp.com", "azurewebsites.net", "azurestaticapps.net", "cloudfront.net", "onrender.com",
-        "fly.dev", "amplifyapp.com", "glitch.me", "ngrok.io", "ngrok-free.app",
+        "fly.dev", "amplifyapp.com", "glitch.me", "ngrok.io", "ngrok-free.app", "s3.amazonaws.com", "blogspot.com",
+        "app.github.dev", "r2.dev", "trycloudflare.com", "azureedge.net", "web.core.windows.net", "surge.sh", "myshopify.com",
+        "wixsite.com", "webflow.io", "replit.app",
         "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "com.br", "com.cn", "co.in",
-        "co.za");
+        "co.za", "com.mx", "com.sg", "com.hk", "com.tw", "com.tr", "co.kr", "co.il");
 
     /// <summary>
     /// <paramref name="pattern"/> normalized, or why it isn't an allowed origin. A single trailing slash is dropped (a
