@@ -90,10 +90,12 @@ public static class UserAuthentication
         if (options.Enabled)
         {
             authentication.AddOidc(builder.Configuration, builder.Services);
+            builder.AddLdap();
         }
         else
         {
             builder.Services.AddSingleton(Options.Create(new OidcOptions()));
+            builder.Services.AddSingleton(Options.Create(new LdapOptions()));
         }
 
         builder.Services.ConfigureApplicationCookie(cookie =>

@@ -65,13 +65,14 @@ export type AuthUser = { userName: string; role: Role | null }
 
 /**
  * `enabled: false` means sign-in is turned off (local dev): no setup, no login. `oidc` is set when single sign-on is
- * configured.
+ * configured, `ldap` when directory accounts sign in with the user name and password form.
  */
 export type AuthState = {
   enabled: boolean
   setupRequired: boolean
   user: AuthUser | null
   oidc?: { displayName: string } | null
+  ldap?: { displayName: string } | null
 }
 
 /** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
@@ -1133,8 +1134,8 @@ export async function restoreBackup(archive: File, passphrase: string): Promise<
   return (await (await send('POST', '/api/admin/backup/restore', form)).json()) as RestoredBackup
 }
 
-/** `sso`: signs in through the single sign-on provider. */
-export type User = { id: string; userName: string; role: Role | null; disabled: boolean; sso?: boolean }
+/** `sso`: signs in through the single sign-on provider; `ldap`: with a directory account. */
+export type User = { id: string; userName: string; role: Role | null; disabled: boolean; sso?: boolean; ldap?: boolean }
 
 export const usersQuery = queryOptions({
   queryKey: ['users'],
