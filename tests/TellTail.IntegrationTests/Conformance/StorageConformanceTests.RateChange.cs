@@ -407,7 +407,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     {
         // The spike's pods each live 2 minutes, a short stretch of its sample, and outnumber the baseline's 3; each window
         // is judged on its own, so Pod is compared (before, the pods pooled from both windows were confined and it wasn't).
-        // A crash-looping pod is one of many that came and went, so its change isn't significant.
+        // The baseline's pods ran throughout, so the crash-looping is the change itself and each crash-looping pod is
+        // significant (before, they were one of many that came and went, may be chance).
         var data = await RateChangeRepeatsDatasetAsync();
 
         var result = await RateChangeAsync(data, "from=2026-12-14T12:00:00Z&to=2026-12-14T13:00:00Z");
@@ -417,8 +418,9 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(
             ["Pod=p0 0/1000 -0.333", "Pod=p1 0/1000 -0.333", "Pod=p2 0/1000 -0.333", "@Level=Information 2100/3000 -0.3", "@Level=Error 900/0 +0.3"],
             changes.Take(5));
-        Assert.StartsWith("Pod=c", changes[5], StringComparison.Ordinal);
-        Assert.Equal(5, result.GetProperty("changes").EnumerateArray().Count(c => c.GetProperty("significant").GetBoolean()));
+        Assert.Equal(12, changes.Length);
+        Assert.All(changes.Skip(5), c => Assert.StartsWith("Pod=c", c, StringComparison.Ordinal));
+        Assert.All(result.GetProperty("changes").EnumerateArray(), c => Assert.True(c.GetProperty("significant").GetBoolean()));
     }
 
     [Fact]
@@ -531,25 +533,100 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
-    public async Task Rate_change_labels_hotfix_versions_that_each_came_and_went_alike()
+    public async Task Rate_change_marks_hotfix_versions_after_one_that_ran_through_the_baseline_significant()
     {
-        // Six versions of 10 minutes each in the spike, v1 through the baseline: v1's going is significant, and each
-        // hotfix is one of many that came and went, of the same size, whichever of them the sample saw more of (before,
-        // only the one the sample saw most of was significant).
+        // Six versions of 10 minutes each in the spike, v1 through the baseline: the baseline was steady, so the turnover
+        // is the change itself and every version is significant, alike (before r8 only the one the sample saw most of
+        // was; in r8 none of the hotfixes, as one of many that came and went).
         var data = await RateChangeChurnDatasetAsync();
 
         var result = await RateChangeAsync(data, "from=2026-12-17T12:00:00Z&to=2026-12-17T13:00:00Z");
 
         Assert.Equal(5, result.GetProperty("properties").GetInt32());
-        var changes = result.GetProperty("changes").EnumerateArray().ToDictionary(
-            c => $"{c.GetProperty("property").GetProperty("name").GetString()}={c.GetProperty("value").GetString()} {c.GetProperty("events").GetInt64()}/{c.GetProperty("baselineEvents").GetInt64()}",
-            c => c.GetProperty("significant").GetBoolean());
         Assert.Equal(
-            [
-                ("Version=v1 0/3000", true), ("@Level=Information 2700/3000", true), ("@Level=Error 300/0", true),
-                .. Enumerable.Range(2, 6).Select(v => ($"Version=v{v} 500/0", false)),
-            ],
-            changes.Select(c => (c.Key, c.Value)));
+            ["Version=v1 0/3000 -1", .. Enumerable.Range(2, 6).Select(v => $"Version=v{v} 500/0 +0.167"), "@Level=Information 2700/3000 -0.1", "@Level=Error 300/0 +0.1"],
+            Changes(result));
+        Assert.All(result.GetProperty("changes").EnumerateArray(), c => Assert.True(c.GetProperty("significant").GetBoolean()));
+    }
+
+    // Five analyses on five days, each 3000 requests an hour over 11:00-13:00. 20-23 December: each request from its own
+    // ClientIp, and bots in the spike hour only, on top: 6.6.6.0 then 6.6.6.1 taking turns over 12:10-12:30, 300 requests
+    // each (20 December); 6.6.6.6 and 6.6.7.7 at once over 12:20-12:30, 150 each (21) or 60 each (22); 6.6.6.0 to
+    // 6.6.6.3 in turn, 15 minutes and 300 requests each (23). 24 December: jobs of 150 lines over 3 minutes, one after
+    // another, and in the spike hour a runaway job's 400 lines over 12:20-12:38 on top.
+    private Task<Dataset> RateChangeBotsDatasetAsync()
+    {
+        static string Event(DateTimeOffset at, string extra) =>
+            $$"""{ "timestamp": "{{at.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)}}", "service": "api", "messageTemplate": "Handled request", "message": "Handled request"{{extra}} }""";
+
+        // 1.2 s apart: 3000 an hour.
+        static DateTimeOffset Steady(DateTimeOffset start, int i) => start.AddTicks(i * 12 * TimeSpan.TicksPerSecond / 10);
+
+        // count lines from start, evenly over minutes, a little after the others' times.
+        static IEnumerable<DateTimeOffset> Spread(DateTimeOffset start, int minutes, int count) =>
+            Enumerable.Range(0, count).Select(i => start.AddTicks((i * minutes * TimeSpan.TicksPerMinute / count) + (3 * TimeSpan.TicksPerSecond / 10)));
+
+        (int Day, (string Ip, int Minute, int Minutes, int Requests)[] Bots)[] days =
+        [
+            (20, [("6.6.6.0", 10, 10, 300), ("6.6.6.1", 20, 10, 300)]),
+            (21, [("6.6.6.6", 20, 10, 150), ("6.6.7.7", 20, 10, 150)]),
+            (22, [("6.6.6.6", 20, 10, 60), ("6.6.7.7", 20, 10, 60)]),
+            (23, [.. Enumerable.Range(0, 4).Select(k => ($"6.6.6.{k}", 15 * k, 15, 300))]),
+        ];
+        List<string> baseline = [];
+        List<string> spike = [];
+        foreach (var (day, bots) in days)
+        {
+            var start = new DateTimeOffset(2026, 12, day, 11, 0, 0, TimeSpan.Zero);
+            baseline.AddRange(Enumerable.Range(0, 3000).Select(i => Event(Steady(start, i), $", \"ClientIp\": \"10.1.{i / 250}.{i % 250}\"")));
+            spike.AddRange(Enumerable.Range(0, 3000).Select(i => Event(Steady(start.AddHours(1), i), $", \"ClientIp\": \"10.2.{i / 250}.{i % 250}\"")));
+            spike.AddRange(bots.SelectMany(b => Spread(start.AddHours(1).AddMinutes(b.Minute), b.Minutes, b.Requests).Select(at => Event(at, $", \"ClientIp\": \"{b.Ip}\""))));
+        }
+
+        var jobs = new DateTimeOffset(2026, 12, 24, 11, 0, 0, TimeSpan.Zero);
+        baseline.AddRange(Enumerable.Range(0, 3000).Select(i => Event(Steady(jobs, i), $", \"Job\": \"j{i / 150}\"")));
+        spike.AddRange(Enumerable.Range(3000, 3000).Select(i => Event(Steady(jobs, i), $", \"Job\": \"j{i / 150}\"")));
+        spike.AddRange(Spread(jobs.AddHours(1).AddMinutes(20), 18, 400).Select(at => Event(at, """, "Job": "runaway" """)));
+
+        return Backend.DatasetAsync("rate-change-bots", "[" + string.Join(",", baseline) + "]", "[" + string.Join(",", spike) + "]");
+    }
+
+    [Theory]
+    [InlineData(20, 3600, "ClientIp=6.6.6.0 300/0 +0.083", "ClientIp=6.6.6.1 300/0 +0.083")]
+    [InlineData(21, 3300, "ClientIp=6.6.6.6 150/0 +0.045", "ClientIp=6.6.7.7 150/0 +0.045")]
+    [InlineData(22, 3120, "ClientIp=6.6.6.6 60/0 +0.019", "ClientIp=6.6.7.7 60/0 +0.019")]
+    [InlineData(23, 4200, "ClientIp=6.6.6.0 300/0 +0.071", "ClientIp=6.6.6.1 300/0 +0.071", "ClientIp=6.6.6.2 300/0 +0.071", "ClientIp=6.6.6.3 300/0 +0.071")]
+    public async Task Rate_change_finds_bots_taking_turns_or_at_once_among_addresses_each_on_one_request(int day, int events, params string[] bots)
+    {
+        // Two bots in turn, two at once, or four in turn: each is confined to a few tenths of the spike, among addresses
+        // that each come and go with their request, but the baseline's addresses are measured against, not the other bots
+        // (before, each bot was ordinary next to the others, may be chance: 300/0 z 16.2, 150/0 z 11.8, 60/0 z 7.6,
+        // 300/0 z 15.0).
+        var data = await RateChangeBotsDatasetAsync();
+
+        var date = $"2026-12-{day.ToString(CultureInfo.InvariantCulture)}";
+        var result = await RateChangeAsync(data, $"from={date}T12:00:00Z&to={date}T13:00:00Z");
+
+        Assert.Equal((events, 3000, 5), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        Assert.Equal(bots, Changes(result));
+        Assert.All(result.GetProperty("changes").EnumerateArray(), c => Assert.True(c.GetProperty("significant").GetBoolean()));
+    }
+
+    [Fact]
+    public async Task Rate_change_compares_jobs_when_one_runs_away_for_a_stretch_of_the_spike()
+    {
+        // Each job's lines are in a 3-minute stretch, none on many more sampled events than the others, so Job looks like
+        // a request id; but the runaway's lines span 18 minutes of the spike's sample, so it is compared and the runaway
+        // is significant (before, Job was left out). The jobs the baseline had come and go, so their going may be chance.
+        var data = await RateChangeBotsDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2026-12-24T12:00:00Z&to=2026-12-24T13:00:00Z");
+
+        Assert.Equal((3400, 3000, 5), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        Assert.Equal("Job=runaway 400/0 +0.118", Changes(result)[0]);
+        Assert.Equal(
+            [true, .. Enumerable.Repeat(false, result.GetProperty("changes").GetArrayLength() - 1)],
+            result.GetProperty("changes").EnumerateArray().Select(c => c.GetProperty("significant").GetBoolean()));
     }
 
     [Theory]

@@ -32,7 +32,7 @@ namespace TellTail.Server;
 /// didn't shift at all and the ones whose values are each seen only in a short stretch of each sample, none repeating
 /// (request ids). A change's significance allows for every property compared (that the windows have) and every value
 /// of its own, the samples' estimate of those the per-property query didn't keep; a value only one window has that is
-/// one of many coming and going, by its own counts (<see cref="Ordinary"/>), isn't significant. At most
+/// one of many coming and going in both windows, by its own counts (<see cref="Ordinary"/>), isn't significant. At most
 /// <see cref="RateChangeGate.Analyses"/> analyses run at once across requests, each at most
 /// <see cref="RateChangeGate.QueriesPerAnalysis"/> store queries at a time.
 /// </remarks>
@@ -328,8 +328,8 @@ public static class RateChangeEndpoints
         // shared equally among the properties compared that the windows have (one with no values, such as an
         // @Environment nothing sets, compares nothing), then among each one's values, so a property with many values
         // (a client address) needs a larger z-score for its own changes and not for others'. A value only one window
-        // has that is ordinary for its property (Ordinary: one more session or request of the many that start and end)
-        // isn't significant, however large its change.
+        // has that is ordinary for its property (Ordinary: one more session of the many that start and end in both
+        // windows) isn't significant, however large its change.
         var present = Math.Max(found.Count(f => f.Present), 1);
         var significant = found.Select((f, i) =>
         {
@@ -359,31 +359,36 @@ public static class RateChangeEndpoints
     /// <summary>
     /// Whether <paramref name="value"/>, of an attribute or resource key whose sampled values are <paramref name="tally"/>
     /// and whose kept values are <paramref name="kept"/>, is a value only one window has that is ordinary for it: one
-    /// more of many values that each come and go there, such as a session, a crash-looping pod or a hotfix version. So
-    /// when the property churns in that window (<see cref="Tally.Churns"/>, from the samples), and, from the value's own
-    /// counts, whether the samples saw it or not: its events are in at most <see cref="ConfinedParts"/> adjacent parts
-    /// of the window (<see cref="SpanParts"/>), and they are at most <see cref="RepeatMultiple"/> times as many as an
-    /// ordinary value's (<see cref="OrdinaryEvents"/>). Not: a client sending all along or a burst of requests from one
-    /// client among clients that each send one, a new version beside one both windows have, a host that replaced
-    /// another (seen across its window). Built-ins are compared whatever the samples show, so their values are never
-    /// ordinary (they have no parts).
+    /// more of many values that each come and go in both windows, such as a session among sessions. So when the
+    /// property churns in that window (<see cref="Tally.Churns"/>, from the samples) and isn't steady in the other
+    /// (<see cref="Tally.Steady"/>: when a version or pods ran through the other window, their turnover is the change
+    /// itself), and, from the value's own counts, whether the samples saw it or not: its events are in at most
+    /// <see cref="ConfinedParts"/> adjacent parts of the window (<see cref="SpanParts"/>), and they are at most
+    /// <see cref="RepeatMultiple"/> times as many as an ordinary value's (<see cref="OrdinaryEvents"/>). Not: a client
+    /// sending all along, or a burst of requests from one client (or two at once, or several in turn) among clients that
+    /// each send one; hotfix versions or crash-looping pods after a version or pods that ran through the other window; a
+    /// new version beside one both windows have; a host that replaced another (seen across its window). Built-ins are
+    /// compared whatever the samples show, so their values are never ordinary (they have no parts).
     /// </summary>
     private static bool Ordinary(Tally tally, Counted value, IReadOnlyList<Counted> kept) =>
         value.Window is { } window
         && Confined(value.Parts)
         && tally.Churns(window)
-        && value.Count <= RepeatMultiple * OrdinaryEvents(tally, window, value, kept);
+        && !tally.Steady(1 - window)
+        && value.Count <= RepeatMultiple * OrdinaryEvents(tally, window, kept);
 
     /// <summary>
     /// About how many events an ordinary value only <paramref name="window"/> has is on: the most events of
     /// <paramref name="window"/>'s sample on one of the property's values that doesn't repeat there
-    /// (<see cref="Tally.MostSampled"/>), or the median of the other kept values only that window has, confined
-    /// (<see cref="Confined"/>), when more: they are the ones that changed most, as large as the value's peers come.
+    /// (<see cref="Tally.MostSampled"/>), or the median of the kept values only the other window has, confined
+    /// (<see cref="Confined"/>), when more: the ones that came and went there, as large as the property's churn comes.
+    /// Not the kept values only <paramref name="window"/> has: they are the ones that changed most there, so similar
+    /// anomalies (two bots) would be each other's measure.
     /// </summary>
-    private static double OrdinaryEvents(Tally tally, int window, Counted value, IReadOnlyList<Counted> kept)
+    private static double OrdinaryEvents(Tally tally, int window, IReadOnlyList<Counted> kept)
     {
-        List<double> peers = [.. kept.Where(k => !ReferenceEquals(k, value) && k.Window == window && Confined(k.Parts)).Select(k => (double)k.Count)];
-        return Math.Max(tally.MostSampled(window), peers.Count > 0 ? Median(peers) : 0);
+        List<double> churn = [.. kept.Where(k => k.Window == 1 - window && Confined(k.Parts)).Select(k => (double)k.Count)];
+        return Math.Max(tally.MostSampled(window), churn.Count > 0 ? Median(churn) : 0);
     }
 
     /// <summary>
@@ -595,12 +600,12 @@ public static class RateChangeEndpoints
                 () => events.SearchAsync(
                     new EventSearch { Filter = filter, From = range.From, To = range.To, Limit = parts.PerRange, Order = order, Now = now }, cancellationToken),
                 cancellationToken);
-            // All of the range when it had fewer events than a search takes; otherwise from the end it was searched from
-            // to its last event found.
+            // All of the range (its end excluded) when it had fewer events than a search takes; otherwise from the end it
+            // was searched from to just before its last event found: events on that event's tick may have been cut.
             covered.Add(
-                found.Count < parts.PerRange ? (range.From.UtcTicks, range.To.UtcTicks)
-                : order == EventOrder.OldestFirst ? (range.From.UtcTicks, found.Max(e => e.Timestamp.UtcTicks))
-                : (found.Min(e => e.Timestamp.UtcTicks), range.To.UtcTicks));
+                found.Count < parts.PerRange ? (range.From.UtcTicks, range.To.UtcTicks - 1)
+                : order == EventOrder.OldestFirst ? (range.From.UtcTicks, found.Max(e => e.Timestamp.UtcTicks) - 1)
+                : (found.Min(e => e.Timestamp.UtcTicks) + 1, range.To.UtcTicks - 1));
             return found;
         }
 
@@ -792,8 +797,8 @@ public static class RateChangeEndpoints
 
     /// <summary>
     /// The time a window's searches covered, each event in it sampled: a search's range when it returned fewer events
-    /// than it takes, otherwise from the end of the range it was searched from to its last event found. Spans (UTC ticks, both ends included) merged
-    /// where they meet or overlap.
+    /// than it takes, otherwise from the end of the range it was searched from to the tick before its last event found
+    /// (others on that tick may have been cut). Spans (UTC ticks, both ends included) merged where they meet or overlap.
     /// </summary>
     private sealed class Coverage
     {
@@ -801,9 +806,9 @@ public static class RateChangeEndpoints
 
         public Coverage(IEnumerable<(long From, long To)> spans)
         {
-            foreach (var span in spans.OrderBy(s => s.From))
+            foreach (var span in spans.Where(s => s.From <= s.To).OrderBy(s => s.From))
             {
-                if (_spans.Count > 0 && span.From <= _spans[^1].To)
+                if (_spans.Count > 0 && span.From <= _spans[^1].To + 1)
                 {
                     _spans[^1] = (_spans[^1].From, Math.Max(_spans[^1].To, span.To));
                 }
@@ -814,8 +819,9 @@ public static class RateChangeEndpoints
             }
         }
 
-        /// <summary>Whether every event from <paramref name="stretch"/>'s first time to its last was sampled.</summary>
-        public bool Covers(Stretch stretch) => _spans.Any(s => s.From <= stretch.First && stretch.Last <= s.To);
+        /// <summary>Whether every event after <paramref name="after"/> and before <paramref name="before"/> (UTC ticks) was sampled.</summary>
+        public bool Between(long after, long before) =>
+            after + 1 > before - 1 || _spans.Any(s => s.From <= after + 1 && before - 1 <= s.To);
     }
 
     // The first and last of some times (UTC ticks) or places, when there are any.
@@ -854,10 +860,10 @@ public static class RateChangeEndpoints
 
         /// <summary>
         /// Whether it looks like a request id, its events at least <see cref="RepeatEvents"/>: its values confined
-        /// (<see cref="Confined"/>), none repeating (<see cref="Repeats"/>), and those seen more than once many or few
-        /// of its events (<see cref="ManyRepeated"/>).
+        /// (<see cref="Confined"/>), none repeating (<see cref="Repeats"/>) nor spread out (<see cref="Spreads"/>), and
+        /// those seen more than once many or few of its events (<see cref="ManyRepeated"/>).
         /// </summary>
-        public bool NearlyUnique => Events >= RepeatEvents && Confined() && !Repeats() && ManyRepeated();
+        public bool NearlyUnique => Events >= RepeatEvents && Confined() && !Repeats() && !Spreads() && ManyRepeated();
 
         /// <summary>Whether one of its values is in one window's sample and not the other's.</summary>
         public bool OneWindow => _values.Values.Any(v => (v.Counts[0] == 0) != (v.Counts[1] == 0));
@@ -990,11 +996,12 @@ public static class RateChangeEndpoints
                 return false;
             }
 
+            // Every event between the sampled ones either side (or the window's start, included, and end) was sampled.
             var layout = layouts[window];
             var (first, last) = (seen.Ranks[window].First, seen.Ranks[window].Last);
-            var before = first > 0 ? layout.Times[first - 1] : layout.From;
+            var before = first > 0 ? layout.Times[first - 1] : layout.From - 1;
             var after = last < layout.Times.Length - 1 ? layout.Times[last + 1] : layout.To;
-            return layout.Covered.Covers(new Stretch(before, after, Any: true));
+            return layout.Covered.Between(before, after);
         }
 
         /// <summary>
@@ -1014,6 +1021,20 @@ public static class RateChangeEndpoints
             _valuesIn ??= [.. Enumerable.Range(0, 2).Select(w => _values.Values.Count(v => v.Counts[w] > 0))];
             return _valuesIn[window];
         }
+
+        /// <summary>
+        /// Whether one of its values, on at least <see cref="RepeatEvents"/> events of a window's sample, spans
+        /// <see cref="ConfinedSpan"/> or more of the time the property spans there (<see cref="Span"/>, so not a run): a
+        /// job running away for a stretch of the window among jobs that each run a few minutes, sampled about as often
+        /// as they are. A request's lines are each in a short stretch, or a run.
+        /// </summary>
+        private bool Spreads() => Enumerable.Range(0, 2).Any(w => _values.Values.Any(v => v.Counts[w] >= RepeatEvents && Span(v, w) >= ConfinedSpan));
+
+        /// <summary>
+        /// Whether its values were seen across a window's sample: one is on 2 or more of its events, and they aren't
+        /// each in a short stretch of it (<see cref="ConfinedIn"/>), as a version or pods running throughout.
+        /// </summary>
+        public bool Steady(int window) => _values.Values.Any(v => v.Counts[window] >= 2) && !ConfinedIn(window);
 
         /// <summary>
         /// Whether one of its values is in both windows' samples and seen across one of them (a version both have, a
