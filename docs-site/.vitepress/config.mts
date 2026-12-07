@@ -44,6 +44,7 @@ export default defineConfig({
           { text: 'Log shipping agent', link: '/ingest/agent' },
           { text: 'Logging library setups', link: '/ingest/examples' },
           { text: 'Redaction', link: '/ingest/redaction' },
+          { text: 'Parsing pipelines', link: '/ingest/pipelines' },
           { text: 'Ingest filters', link: '/ingest/filters' },
         ],
       },

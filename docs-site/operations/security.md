@@ -19,7 +19,7 @@ Each user has exactly one role. Admins manage users under **Settings › Users**
 | Search events and traces, run queries, live tail | ✓ | ✓ | ✓ |
 | View signals, dashboards, alert rules and channel names, pinned events; storage usage | ✓ | ✓ | ✓ |
 | Create, edit and delete signals, dashboards, alert rules and channels; pin and unpin events |  | ✓ | ✓ |
-| Users, API keys, redaction, ingest filters, event forwarding, retention, storage migration, audit log |  |  | ✓ |
+| Users, API keys, redaction, parsing pipelines, ingest filters, event forwarding, retention, storage migration, audit log |  |  | ✓ |
 
 The UI hides what a role can't do, and the server enforces it. Admins can't change their own role or disable or delete themselves, and at least one enabled Admin always remains.
 
@@ -113,7 +113,7 @@ Every change is recorded in an append-only audit log: who (a user; anonymous for
 - Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user), `auth.logout`
 - Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity linked to a user)
 - Access tokens: `access_token.create`, `access_token.revoke` (the token's name and expiry; never the token)
-- API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `retention.update`, `retention.run`
+- API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `apikey.pipeline_update`, `pipeline.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.group_mute`, `alert.group_unmute`, `alert.group_delete`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`
 - Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)
 - Query history: `query_history.clear` (how many queries and of which kinds; not the queries). Running a query and recording it in your history aren't audited.

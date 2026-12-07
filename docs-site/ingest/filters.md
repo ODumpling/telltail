@@ -24,10 +24,11 @@ Spans are never filtered, only log events.
 
 1. The key's or listener's **minimum level** drops events below it.
 2. The key's or listener's **applied properties** are added, so filters can test them.
-3. **Ingest filters**, global then key.
-4. [**Redaction**](/ingest/redaction) masks or drops properties of the events left.
+3. [**Parsing pipelines**](/ingest/pipelines), global then key, so filters can test the fields they extract.
+4. **Ingest filters**, global then key.
+5. [**Redaction**](/ingest/redaction) masks or drops properties of the events left.
 
-Filters see the event as sent, before redaction. A dropped event is never stored, redacted, shown in live tail, [forwarded](/operations/forwarding) or counted by alerts. Filtered events still count as accepted: the request gets its usual success response (CLEF's `Ingested` count includes them), so senders don't retry them.
+Filters see the event as parsed, before redaction. A dropped event is never stored, redacted, shown in live tail, [forwarded](/operations/forwarding) or counted by alerts. Filtered events still count as accepted: the request gets its usual success response (CLEF's `Ingested` count includes them), so senders don't retry them.
 
 ## Examples
 
