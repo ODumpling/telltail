@@ -1,3 +1,4 @@
+using System.Text;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -73,8 +74,8 @@ public sealed class LdapOptions
 
     /// <summary>
     /// Link a local user (one without single sign-on or LDAP, and not an Admin) whose user name equals the directory
-    /// account's <see cref="UserNameAttribute"/> as is (ignoring case) the first time that account signs in; the TellTail
-    /// password is removed. Off: such a user keeps signing in with their password.
+    /// account's only <see cref="UserNameAttribute"/> value as is (ignoring case; ASCII only) the first time that account
+    /// signs in; the TellTail password is removed. Off: such a user keeps signing in with their password.
     /// </summary>
     public bool LinkLocalUsers { get; set; }
 
@@ -151,11 +152,21 @@ public static class LdapAuthentication
             .Where(m => Role.Normalize(m.Key) == role)
             .Any(m => m.Value.Any(group => !string.IsNullOrWhiteSpace(group) && !LdapFilter.IsDn(group))))];
 
-    /// <summary>Logs, at startup, the settings that work but are risky.</summary>
+    /// <summary>At startup, sets libldap's timeouts (Linux) and logs the settings that work but are risky.</summary>
     private sealed class SettingsWarnings(IOptions<LdapOptions> options, ILogger<SettingsWarnings> logger) : IHostedService
     {
         public Task StartAsync(CancellationToken cancellationToken)
         {
+            if (LdapClientTimeouts.Apply(options.Value.Timeout) is { } problem)
+            {
+                logger.LogWarning(
+                    "Can't set the LDAP client library's timeouts ({Problem}): connecting, StartTLS and binds aren't bounded by {Setting}"
+                    + " (a sign-in still answers 503 after three times it, but its thread may wait longer). Set the LDAPNETWORK_TIMEOUT and"
+                    + " LDAPTIMEOUT environment variables (seconds) instead",
+                    problem,
+                    $"{LdapOptions.SectionName}:Timeout");
+            }
+
             var byName = RolesMappedByName(options.Value);
             if (byName.Count > 0)
             {
@@ -200,6 +211,9 @@ public static class LdapAuthentication
             throw new InvalidOperationException($"{section}:SearchBase is required when {section}:Url is set.");
         }
 
+        // Trimmed here so the filters sent are the ones checked.
+        options.UserFilter = options.UserFilter.Trim();
+        options.GroupFilter = options.GroupFilter.Trim();
         if (!options.UserFilter.Contains("{0}", StringComparison.Ordinal))
         {
             throw new InvalidOperationException($"{section}:UserFilter must contain {{0}}, the user name.");
@@ -343,9 +357,28 @@ public static class LdapAuthentication
 
             // The client library ends a password at its first NUL: "\0x" would be an empty password, which a directory
             // takes as an anonymous bind (a success) under the user's DN. Such a password is simply wrong.
-            var result = password.Contains('\0', StringComparison.Ordinal)
+            var holdsNul = password.Contains('\0', StringComparison.Ordinal);
+            var result = holdsNul
                 ? new LdapResult(LdapOutcome.WrongPassword)
                 : await directory.AuthenticateAsync(userName, password, cancellationToken);
+
+            // The user the entry is linked to, which another of its names (mail, ...) than the one typed may have found:
+            // checked like the typed name's user above, whatever the directory said of the password, so the answer for a
+            // disabled or locked-out user doesn't tell a right password from a wrong one.
+            var mapped = result.Id is { } id ? await users.FindByLoginAsync(LoginProvider, id) : null;
+            if (mapped is not null && mapped.Id != local?.Id)
+            {
+                if (!await signIn.CanSignInAsync(mapped))
+                {
+                    return await RefuseAsync(new Refusal(mapped, "the user is disabled", InvalidCredentials()), userName, cancellationToken);
+                }
+
+                if (await users.IsLockedOutAsync(mapped))
+                {
+                    return await RefuseAsync(new Refusal(mapped, "locked out after too many failed attempts", LockedOut()), userName, cancellationToken);
+                }
+            }
+
             if (result is { Outcome: LdapOutcome.Success, Entry: { } entry })
             {
                 var (signedIn, refusal) = await CompleteAsync(userName, entry, cancellationToken);
@@ -367,6 +400,7 @@ public static class LdapAuthentication
 
             var reason = result.Outcome switch
             {
+                _ when holdsNul => "password holds a NUL character",
                 LdapOutcome.UnknownUser => "unknown user",
                 LdapOutcome.Ambiguous => "several directory entries match the user name",
                 _ => "wrong password",
@@ -374,12 +408,12 @@ public static class LdapAuthentication
 
             // Failed attempts lock a linked user out as they would a local one (before the directory locks its account):
             // the user the entry is linked to, whichever of its names (uid, mail, ...) was typed.
-            var failing = result.Id is { } id ? await users.FindByLoginAsync(LoginProvider, id) ?? (linked ? local : null) : linked ? local : null;
+            var failing = mapped ?? (linked ? local : null);
             if (failing is not null)
             {
                 if (!await users.IsLockedOutAsync(failing))
                 {
-                    await users.AccessFailedAsync(failing);
+                    ExternalSignIn.Succeeded(logger, "LDAP", await users.AccessFailedAsync(failing), "count a failed attempt of");
                 }
 
                 if (await users.IsLockedOutAsync(failing))
@@ -413,8 +447,7 @@ public static class LdapAuthentication
                 user = await users.FindByNameAsync(name);
                 if (user is not null)
                 {
-                    if (!string.Equals(entry.UserName, user.UserName, StringComparison.OrdinalIgnoreCase)
-                        || !await IsLinkableAsync(user, await users.GetLoginsAsync(user)))
+                    if (!NamesMatch(entry, user) || !await IsLinkableAsync(user, await users.GetLoginsAsync(user)))
                     {
                         logger.LogWarning(
                             "LDAP sign-in refused for {Dn} ({DirectoryUserName}): TellTail user {UserName} exists and isn't linked to that directory account"
@@ -455,10 +488,15 @@ public static class LdapAuthentication
                 }
             }
 
-            // The user the directory account maps to may not be the one the typed name found (and checked) before.
-            if (!await signIn.CanSignInAsync(user) || await users.IsLockedOutAsync(user))
+            // Checked before (as the typed name's user or the entry's), unless it changed since.
+            if (!await signIn.CanSignInAsync(user))
             {
-                return (null, new Refusal(user, "the user is disabled or locked out", InvalidCredentials()));
+                return (null, new Refusal(user, "the user is disabled", InvalidCredentials()));
+            }
+
+            if (await users.IsLockedOutAsync(user))
+            {
+                return (null, new Refusal(user, "locked out after too many failed attempts", LockedOut()));
             }
 
             if (Options.Roles.Count > 0)
@@ -486,6 +524,20 @@ public static class LdapAuthentication
             await signIn.SignInAsync(user, isPersistent: false, authenticationMethod: Scheme);
             var current = Role.All.FirstOrDefault((await users.GetRolesAsync(user)).Contains);
             return (TypedResults.Ok(new AuthEndpoints.UserDto(user.UserName!, current)), null);
+        }
+
+        /// <summary>
+        /// Whether the directory account's user name is the local user's, for linking: its only value of
+        /// <see cref="LdapOptions.UserNameAttribute"/> (an entry with <c>uid: alice</c> and <c>uid: mallory</c> is neither),
+        /// untrimmed, equal ignoring case.
+        /// </summary>
+        private static bool NamesMatch(LdapEntry entry, TellTailUser user)
+        {
+            // ASCII only: ignoring case folds some other letters onto ASCII ones (the dotless ı upper-cases to I), so
+            // "admın" would match "admin" whatever characters user names may otherwise hold.
+            return entry.UserNameValues is [var only]
+                && Ascii.IsValid(only)
+                && string.Equals(only, user.UserName, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>

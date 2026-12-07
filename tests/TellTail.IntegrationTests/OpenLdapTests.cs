@@ -5,6 +5,7 @@ using Docker.DotNet.Models;
 using DotNet.Testcontainers.Builders;
 using DotNet.Testcontainers.Containers;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using TellTail.Server;
 
 namespace TellTail.IntegrationTests;
@@ -69,23 +70,24 @@ public sealed class OpenLdapTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task StartTls_checks_the_server_certificate()
+    public async Task StartTls_reaches_the_configured_server_and_checks_its_certificate()
     {
         // The image offers StartTLS with a certificate from its own CA, which this machine doesn't trust.
         var url = await StartOpenLdapAsync();
         await SeedAsync(url);
-        _server = TellTailFactory.With(new Dictionary<string, string>
-        {
-            ["Auth:Ldap:Url"] = url,
-            ["Auth:Ldap:StartTls"] = "true",
-            ["Auth:Ldap:BindDn"] = AdminDn,
-            ["Auth:Ldap:BindPassword"] = AdminPassword,
-            ["Auth:Ldap:SearchBase"] = $"ou=people,{BaseDn}",
-            ["Auth:Ldap:AutoProvision"] = "true",
-        });
-        _server.CreateAuthenticatedClient();
+        var options = new LdapOptions { Url = url, StartTls = true, BindDn = AdminDn, BindPassword = AdminPassword, SearchBase = $"ou=people,{BaseDn}" };
+        LdapAuthentication.Validate(options, AppContext.BaseDirectory);
+        var logs = new ListLoggerProvider();
+        using var loggers = LoggerFactory.Create(b => b.AddProvider(logs));
+        var directory = new LdapDirectory(Microsoft.Extensions.Options.Options.Create(options), loggers.CreateLogger<LdapDirectory>());
 
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await LoginAsync("dana", "dana-password-1")).StatusCode);
+        Assert.Equal(LdapOutcome.Unavailable, (await directory.AuthenticateAsync("dana", "dana-password-1", Ct)).Outcome);
+
+        // Given up at StartTLS, which went to this server (slapd logs the request: the StartTLS extended operation's OID),
+        // not to libldap's default one.
+        Assert.Contains(logs.Messages, m => m.Text.Contains($"failed to start TLS at {options.Server.Authority}", StringComparison.Ordinal));
+        var (stdout, stderr) = await _openLdap!.GetLogsAsync(ct: Ct);
+        Assert.Contains("oid=1.3.6.1.4.1.1466.20037", stdout + stderr, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -103,6 +105,7 @@ public sealed class OpenLdapTests : IAsyncDisposable
                 .WithEnvironment("LDAP_DOMAIN", "example.org")
                 .WithEnvironment("LDAP_ADMIN_PASSWORD", AdminPassword)
                 .WithEnvironment("LDAP_TLS_VERIFY_CLIENT", "never")
+                .WithEnvironment("LDAP_LOG_LEVEL", "256") // stats: each operation, with extended operations' OIDs
                 .WithCreateParameterModifier(p => (p.HostConfig ??= new HostConfig()).Ulimits = [new Ulimit { Name = "nofile", Soft = 1024, Hard = 1024 }])
                 .WithPortBinding(389, assignRandomHostPort: true)
                 .WithWaitStrategy(Wait.ForUnixContainer().UntilInternalTcpPortIsAvailable(389))

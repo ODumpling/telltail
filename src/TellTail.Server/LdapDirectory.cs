@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.DirectoryServices.Protocols;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Extensions.Options;
 
@@ -45,9 +47,14 @@ public enum LdapOutcome
 /// <summary>
 /// A directory account that signed in. <see cref="Id"/> is stable across renames where the directory has one
 /// (<c>objectGUID:</c>, <c>entryUUID:</c>), else the normalized DN (<c>dn:</c>); it keys the user's link.
+/// <see cref="UserName"/> is the first value of <see cref="LdapOptions.UserNameAttribute"/>, trimmed (a new user's name);
+/// <see cref="UserNameValues"/> are all its values as the directory holds them (linking needs exactly one).
 /// <see cref="Groups"/> are group DNs.
 /// </summary>
-public sealed record LdapEntry(string DistinguishedName, string Id, string? UserName, string? Email, IReadOnlyList<string> Groups);
+public sealed record LdapEntry(string DistinguishedName, string Id, string? UserName, string? Email, IReadOnlyList<string> Groups)
+{
+    public IReadOnlyList<string> UserNameValues { get; init; } = UserName is null ? [] : [UserName];
+}
 
 /// <summary>
 /// What the directory said: <see cref="Entry"/> on success, and <see cref="Id"/> (the entry's <see cref="LdapEntry.Id"/>)
@@ -61,17 +68,15 @@ public sealed record LdapResult(LdapOutcome Outcome, LdapEntry? Entry = null, st
 /// <summary>
 /// <see cref="ILdapDirectory"/> over <c>System.DirectoryServices.Protocols</c> (Windows LDAP on Windows, OpenLDAP's
 /// <c>libldap</c> elsewhere): <c>ldaps://</c> or StartTLS with the platform's certificate validation, simple binds, one
-/// connection per sign-in. The client library is synchronous (and on Windows a bind isn't bounded by
-/// <see cref="LdapConnection.Timeout"/>), so each sign-in runs on a thread-pool thread, the request stops waiting for it
-/// after <see cref="LdapOptions.SignInTimeout"/>, and at most <see cref="LdapOptions.MaxConcurrentSignIns"/> such threads
-/// wait for the directory at once: while they all do, further sign-ins are unavailable at once rather than queued.
+/// connection per sign-in. The client library is synchronous, and <see cref="LdapConnection.Timeout"/> doesn't bound
+/// every step (on Windows not a bind; on Linux only searches, so <see cref="LdapClientTimeouts"/> sets libldap's own), so
+/// each sign-in runs on a thread-pool thread, the request stops waiting for it after
+/// <see cref="LdapOptions.SignInTimeout"/>, and at most <see cref="LdapOptions.MaxConcurrentSignIns"/> such threads wait
+/// for the directory at once: while they all do, further sign-ins are unavailable at once rather than queued.
 /// </summary>
 internal sealed class LdapDirectory : ILdapDirectory
 {
     private const int InvalidCredentials = 49;
-
-    /// <summary>Codes from 80 up are the client library's (server down, timeout, connect error, ...), not a server's answer.</summary>
-    private const int FirstClientErrorCode = 80;
 
     private readonly IOptions<LdapOptions> _options;
     private readonly ILogger<LdapDirectory> _logger;
@@ -104,6 +109,7 @@ internal sealed class LdapDirectory : ILdapDirectory
             return new LdapResult(LdapOutcome.Unavailable);
         }
 
+        var started = Stopwatch.GetTimestamp();
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         bounded.CancelAfter(Options.SignInTimeout);
         var token = bounded.Token;
@@ -129,17 +135,80 @@ internal sealed class LdapDirectory : ILdapDirectory
         {
             _logger.LogWarning(
                 "LDAP sign-in gave up after {Timeout}: the directory at {Server} didn't answer in time", Options.SignInTimeout, Options.Server.Authority);
+            _ = WatchOverrunAsync(work, started);
             return new LdapResult(LdapOutcome.Unavailable);
+        }
+        catch (OperationCanceledException)
+        {
+            _ = WatchOverrunAsync(work, started);
+            throw;
         }
     }
 
-    /// <summary>A connection configured from <paramref name="options"/>, not yet connected (connecting happens on the first bind or StartTLS).</summary>
+    /// <summary>
+    /// What a failed bind as the user means. The directory's own answer is an <see cref="LdapException"/> with code 49
+    /// (a wrong password) or, for its other result codes, a <see cref="DirectoryOperationException"/> (constraint
+    /// violation, unwilling to perform, ...: account policies, such as a locked or expired directory account): both are a
+    /// wrong password. Every other <see cref="LdapException"/> is the client library's (server down, timeout, connect
+    /// error, ...: 81 and up on Windows, libldap's negative codes on Linux) and says nothing about the password.
+    /// </summary>
+    internal static LdapOutcome UserBindFailure(DirectoryException e) => e switch
+    {
+        LdapException { ErrorCode: InvalidCredentials } => LdapOutcome.WrongPassword,
+        DirectoryOperationException => LdapOutcome.WrongPassword,
+        _ => LdapOutcome.Unavailable,
+    };
+
+    /// <summary>
+    /// Logs an error when a directory call the request stopped waiting for is still running after twice
+    /// <see cref="LdapOptions.SignInTimeout"/>: it holds one of the <see cref="LdapOptions.MaxConcurrentSignIns"/> slots,
+    /// and once they are all held every sign-in is a 503.
+    /// </summary>
+    private async Task WatchOverrunAsync(Task<LdapResult> work, long started)
+    {
+        var limit = Options.SignInTimeout * 2;
+        try
+        {
+            var remaining = limit - Stopwatch.GetElapsedTime(started);
+            if (remaining > TimeSpan.Zero)
+            {
+                await work.WaitAsync(remaining);
+            }
+
+            if (work.IsCompleted)
+            {
+                return;
+            }
+        }
+        catch (TimeoutException)
+        {
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "LDAP sign-in failed after the request stopped waiting for it");
+            return;
+        }
+
+        _logger.LogError(
+            "An LDAP directory call to {Server} is still running after {Elapsed} (twice the sign-in timeout); {Held} of {Max} sign-in slots ({Setting}) are held",
+            Options.Server.Authority,
+            limit,
+            Options.MaxConcurrentSignIns - _signIns.CurrentCount,
+            Options.MaxConcurrentSignIns,
+            $"{LdapOptions.SectionName}:MaxConcurrentSignIns");
+    }
+
+    /// <summary>
+    /// A connection configured from <paramref name="options"/>, not yet connected (connecting happens on the first bind or
+    /// request, never on StartTLS: see <see cref="Connect"/>). It never binds by itself: every bind is explicit.
+    /// </summary>
     internal static LdapConnection Create(LdapOptions options)
     {
         var server = options.Server;
         var connection = new LdapConnection(new LdapDirectoryIdentifier(server.DnsSafeHost, LdapOptions.PortOf(server), fullyQualifiedDnsHostName: true, connectionless: false))
         {
             AuthType = AuthType.Basic,
+            AutoBind = false,
             Timeout = options.Timeout,
         };
         connection.SessionOptions.ProtocolVersion = 3;
@@ -158,9 +227,11 @@ internal sealed class LdapDirectory : ILdapDirectory
         var step = "connect";
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var connection = Create(o);
             if (o.StartTls)
             {
+                Connect(connection, o);
                 step = "start TLS";
                 connection.SessionOptions.StartTransportLayerSecurity(null);
             }
@@ -196,7 +267,8 @@ internal sealed class LdapDirectory : ILdapDirectory
 
             cancellationToken.ThrowIfCancellationRequested();
             var id = IdOf(found);
-            var name = Single(found, o.UserNameAttribute);
+            var names = Strings(found, o.UserNameAttribute);
+            var name = names is [var first, ..] && !string.IsNullOrWhiteSpace(first) ? first.Trim() : null;
             IReadOnlyList<string> groups;
             if (string.IsNullOrEmpty(o.GroupSearchBase))
             {
@@ -215,24 +287,19 @@ internal sealed class LdapDirectory : ILdapDirectory
             {
                 connection.Bind(new NetworkCredential(found.DistinguishedName, password));
             }
-            catch (LdapException e) when (e.ErrorCode < FirstClientErrorCode)
+            catch (DirectoryException e) when (UserBindFailure(e) == LdapOutcome.WrongPassword)
             {
-                // The directory answered and turned the bind down: 49 is a wrong password; others (unwilling to perform,
-                // constraint violation, ...) are account policies, such as a locked or expired directory account.
-                if (e.ErrorCode != InvalidCredentials)
+                // The client library's failures fall through to unavailable, below.
+                if (e is DirectoryOperationException)
                 {
-                    _logger.LogInformation(
-                        "LDAP sign-in refused for {Dn}: the directory turned the bind down with {Code} {Message} {ServerMessage}",
-                        found.DistinguishedName,
-                        e.ErrorCode,
-                        e.Message,
-                        e.ServerErrorMessage);
+                    _logger.LogInformation("LDAP sign-in refused for {Dn}: the directory turned the bind down: {Message}", found.DistinguishedName, e.Message);
                 }
 
                 return new LdapResult(LdapOutcome.WrongPassword, Id: id);
             }
 
-            return LdapResult.Succeeded(new LdapEntry(found.DistinguishedName, id, name, Single(found, o.EmailAttribute), groups));
+            return LdapResult.Succeeded(
+                new LdapEntry(found.DistinguishedName, id, name, Single(found, o.EmailAttribute), groups) { UserNameValues = names });
         }
         catch (OperationCanceledException)
         {
@@ -265,6 +332,25 @@ internal sealed class LdapDirectory : ILdapDirectory
             // The bind password file couldn't be read.
             _logger.LogError("LDAP sign-in failed to {Step}: can't read the service account's password file: {Message}", step, e.Message);
             return new LdapResult(LdapOutcome.Unavailable);
+        }
+    }
+
+    /// <summary>
+    /// Connects to the configured server, without credentials, by reading its root DSE. StartTLS needs this first: on
+    /// Linux the client creates its handle without a server (<c>ldap_initialize(&amp;ld, NULL)</c>) and sets the URL only
+    /// when a bind or request connects, which StartTLS doesn't, so <c>ldap_start_tls_s</c> would go to libldap's default
+    /// server (<c>ldap.conf</c> <c>URI</c>, <c>LDAPURI</c> or <c>ldap://localhost</c>) and later binds would reuse that
+    /// connection. Whatever the directory answers (some refuse anonymous reads), the connection is then open.
+    /// </summary>
+    private static void Connect(LdapConnection connection, LdapOptions o)
+    {
+        try
+        {
+            connection.SendRequest(new SearchRequest("", "(objectClass=*)", SearchScope.Base, "1.1") { TimeLimit = TimeLimitOf(o) }, o.Timeout);
+        }
+        catch (DirectoryOperationException)
+        {
+            // The directory answered: connected.
         }
     }
 
@@ -346,6 +432,8 @@ internal sealed class LdapDirectory : ILdapDirectory
 /// <summary>LDAP filter escaping (RFC 4515), filter checks, and the DN comparisons group mapping uses.</summary>
 public static class LdapFilter
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     /// <summary>
     /// Fills <c>{0}</c>, <c>{1}</c>, ... in <paramref name="template"/> with <paramref name="values"/>, each escaped, in one
     /// pass (a value containing <c>{1}</c> is never filled in again). Other braces are kept as written.
@@ -496,13 +584,27 @@ public static class LdapFilter
         return -1;
     }
 
-    /// <summary>Trims spaces, keeping an escaped trailing space (<c>\ </c>).</summary>
-    private static string TrimValue(string value)
+    /// <summary>
+    /// Trims spaces, keeping an escaped trailing space: one after an odd number of backslashes (<c>\ </c>), not after an
+    /// escaped backslash (<c>\\ </c>).
+    /// </summary>
+    internal static string TrimValue(string value)
     {
         var trimmed = value.TrimStart();
         var end = trimmed.Length;
-        while (end > 0 && trimmed[end - 1] == ' ' && !(end > 1 && trimmed[end - 2] == '\\'))
+        while (end > 0 && trimmed[end - 1] == ' ')
         {
+            var backslashes = 0;
+            while (end - 2 - backslashes >= 0 && trimmed[end - 2 - backslashes] == '\\')
+            {
+                backslashes++;
+            }
+
+            if (backslashes % 2 == 1)
+            {
+                break;
+            }
+
             end--;
         }
 
@@ -511,17 +613,20 @@ public static class LdapFilter
 
     /// <summary>
     /// An attribute value as written in a DN, unescaped (RFC 4514): <c>\,</c> → <c>,</c>, and hex escapes (<c>\2C</c>,
-    /// <c>\C3\A9</c>) as UTF-8 bytes.
+    /// <c>\C3\A9</c>) as UTF-8 bytes. A run of hex escapes that isn't valid UTF-8 is kept as written rather than decoded
+    /// to U+FFFD, which would make different invalid values compare equal.
     /// </summary>
-    private static string Decode(string value)
+    internal static string Decode(string value)
     {
         var plain = new StringBuilder(value.Length);
         var bytes = new List<byte>();
+        var escapes = new StringBuilder();
         for (var i = 0; i < value.Length; i++)
         {
             if (value[i] == '\\' && i + 2 < value.Length && Uri.IsHexDigit(value[i + 1]) && Uri.IsHexDigit(value[i + 2]))
             {
                 bytes.Add(Convert.ToByte(value.Substring(i + 1, 2), 16));
+                escapes.Append(value, i, 3);
                 i += 2;
                 continue;
             }
@@ -542,8 +647,17 @@ public static class LdapFilter
         {
             if (bytes.Count > 0)
             {
-                plain.Append(Encoding.UTF8.GetString([.. bytes]));
+                try
+                {
+                    plain.Append(StrictUtf8.GetString([.. bytes]));
+                }
+                catch (DecoderFallbackException)
+                {
+                    plain.Append(escapes);
+                }
+
                 bytes.Clear();
+                escapes.Clear();
             }
         }
     }
@@ -564,5 +678,86 @@ public static class LdapFilter
         }
 
         return escaped.ToString();
+    }
+}
+
+/// <summary>
+/// libldap's process-wide timeouts, on Linux. There the client applies <see cref="LdapConnection.Timeout"/> to searches
+/// only: connecting, StartTLS and binds wait as long as libldap does, by default forever, each holding a sign-in slot.
+/// Setting <c>LDAP_OPT_NETWORK_TIMEOUT</c> (connecting, the TLS handshake) and <c>LDAP_OPT_TIMEOUT</c> (each synchronous
+/// operation: binds, StartTLS) on libldap's global options, which every new handle copies, bounds them. Without it (it
+/// failed: logged), <c>LDAPNETWORK_TIMEOUT</c> and <c>LDAPTIMEOUT</c> in the environment, or <c>ldap.conf</c>, do the same.
+/// </summary>
+internal static class LdapClientTimeouts
+{
+    private const int NetworkTimeoutOption = 0x5005;
+    private const int TimeoutOption = 0x5002;
+
+    private static readonly Lock Gate = new();
+    private static TimeSpan? applied;
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int SetTimeValOption(nint ld, int option, ref TimeVal value);
+
+    /// <summary>
+    /// Sets both timeouts to <paramref name="timeout"/> (or keeps a shorter one already set: several servers in one
+    /// process, as in tests, share libldap). Null when done or not needed (not Linux); else why not.
+    /// </summary>
+    public static string? Apply(TimeSpan timeout)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return null;
+        }
+
+        lock (Gate)
+        {
+            if (applied <= timeout)
+            {
+                return null;
+            }
+
+            // struct timeval is two longs on the 64-bit platforms TellTail ships for.
+            if (!Environment.Is64BitProcess)
+            {
+                return "not a 64-bit process";
+            }
+
+            // The library the client loads: libldap.so.2 first, then the names its resolver falls back to.
+            nint library = 0;
+            if (!new[] { "libldap.so.2", "libldap-2.6.so.0", "libldap-2.5.so.0", "libldap-2.4.so.2" }.Any(name => NativeLibrary.TryLoad(name, out library)))
+            {
+                return "libldap not found";
+            }
+
+            if (!NativeLibrary.TryGetExport(library, "ldap_set_option", out var export))
+            {
+                return "libldap has no ldap_set_option";
+            }
+
+            var set = Marshal.GetDelegateForFunctionPointer<SetTimeValOption>(export);
+            var value = new TimeVal
+            {
+                Seconds = timeout.Ticks / TimeSpan.TicksPerSecond,
+                Microseconds = timeout.Ticks % TimeSpan.TicksPerSecond / TimeSpan.TicksPerMicrosecond,
+            };
+            foreach (var option in (int[])[NetworkTimeoutOption, TimeoutOption])
+            {
+                if (set(0, option, ref value) is var code and not 0)
+                {
+                    return $"ldap_set_option(0x{option:x}) returned {code}";
+                }
+            }
+
+            applied = timeout;
+            return null;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TimeVal
+    {
+        public long Seconds;
+        public long Microseconds;
     }
 }
