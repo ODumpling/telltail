@@ -60,8 +60,6 @@ public sealed class ErrorFingerprintTests
             	at java.base/java.util.ArrayList.forEach(ArrayList.java:1541)
             	at com.example.Foo$1.run(Foo.java:30) ~[app.jar:1.0]
             	at com.example.Foo.main(Foo.java:8)
-            Caused by: java.io.IOException: disk
-            	... 5 more
             """);
 
         Assert.Equal("java.lang.IllegalStateException", parsed.Type);
@@ -69,6 +67,259 @@ public sealed class ErrorFingerprintTests
         Assert.Equal(
             ["com.example.Foo.bar", "com.example.Foo$$Lambda.accept", "com.example.Foo.lambda$main", "java.util.ArrayList.forEach", "com.example.Foo$.run"],
             parsed.Frames);
+        Assert.Empty(parsed.CallSite);
+    }
+
+    [Fact]
+    public void Java_groups_by_the_root_cause_with_the_frames_it_shares()
+    {
+        var parsed = ErrorFingerprints.Parse(
+            """
+            org.springframework.web.util.NestedServletException: Request processing failed; nested exception is x
+            	at org.springframework.web.servlet.FrameworkServlet.processRequest(FrameworkServlet.java:1014)
+            	at com.example.web.OrderController.place(OrderController.java:40)
+            	at com.example.Main.main(Main.java:8)
+            	Suppressed: java.lang.IllegalStateException: cleanup
+            		at com.example.Cleanup.run(Cleanup.java:3)
+            		... 2 more
+            Caused by: java.io.IOException: disk 3 full
+            	at com.example.Store.write(Store.java:12)
+            	... 2 more
+            """);
+
+        Assert.Equal("java.io.IOException", parsed.Type);
+        Assert.Equal("disk 3 full", parsed.Message);
+        Assert.Equal(["com.example.Store.write", "com.example.web.OrderController.place", "com.example.Main.main", "org.springframework.web.servlet.FrameworkServlet.processRequest"], parsed.Frames);
+
+        // A chain's root cause wins over the outermost exception's OTLP attributes.
+        var e = Event(
+            """
+            java.lang.RuntimeException: wrapped
+            	at com.example.A.a(A.java:1)
+            Caused by: java.sql.SQLException: locked
+            	at com.example.B.b(B.java:2)
+            """) with
+        {
+            Attributes = new Dictionary<string, JsonElement> { ["exception.type"] = JsonSerializer.SerializeToElement("java.lang.RuntimeException") },
+        };
+        Assert.Equal("java.sql.SQLException: locked", ErrorFingerprints.Of(e)!.Title);
+    }
+
+    [Fact]
+    public void A_wrapper_with_different_causes_is_two_groups()
+    {
+        const string Wrapper =
+            """
+            org.springframework.dao.DataIntegrityViolationException: could not execute statement
+            	at org.springframework.orm.jpa.vendor.HibernateJpaDialect.convertHibernateAccessException(HibernateJpaDialect.java:276)
+            	at org.springframework.orm.jpa.EntityManagerFactoryUtils.convert(EntityManagerFactoryUtils.java:233)
+            	at org.springframework.dao.support.PersistenceExceptionTranslationInterceptor.invoke(PersistenceExceptionTranslationInterceptor.java:137)
+            	at org.springframework.aop.framework.ReflectiveMethodInvocation.proceed(ReflectiveMethodInvocation.java:184)
+            	at org.springframework.aop.framework.JdkDynamicAopProxy.invoke(JdkDynamicAopProxy.java:215)
+            	at jdk.proxy2.$Proxy143.save(Unknown Source)
+            	at com.example.orders.OrderService.place(OrderService.java:42)
+            Caused by: CAUSE
+            	at org.postgresql.core.v3.QueryExecutorImpl.receiveErrorResponse(QueryExecutorImpl.java:2713)
+            	... 7 more
+            """;
+        var unique = Wrapper.Replace("CAUSE", "org.postgresql.util.PSQLException: ERROR: duplicate key value violates unique constraint \"orders_pkey\"", StringComparison.Ordinal);
+        var notNull = Wrapper.Replace("CAUSE", "org.hibernate.exception.ConstraintViolationException: null value in column \"total\"", StringComparison.Ordinal);
+
+        Assert.NotEqual(Fingerprint(unique), Fingerprint(notNull));
+        Assert.Equal(Fingerprint(unique), Fingerprint(unique.Replace("$Proxy143", "$Proxy87", StringComparison.Ordinal).Replace("2713", "2720", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void A_library_exception_is_grouped_by_its_call_site_in_the_application()
+    {
+        // .NET with symbols: the library's frames have no path, or SourceLink's `/_/` one.
+        const string Npgsql =
+            """
+            Npgsql.PostgresException (0x80004005): 23505: duplicate key value violates unique constraint "users_pkey"
+               at Npgsql.Internal.NpgsqlConnector.ReadMessageLong(Boolean async, DataRowLoadingMode dataRowLoadingMode, Boolean readingNotifications, Boolean isReadingPrependedMessage) in /_/src/Npgsql/Internal/NpgsqlConnector.cs:line 1386
+               at System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder`1.StateMachineBox`1.System.Threading.Tasks.Sources.IValueTaskSource<TResult>.GetResult(Int16 token)
+               at Npgsql.NpgsqlDataReader.NextResult(Boolean async, Boolean isConsuming, CancellationToken cancellationToken) in /_/src/Npgsql/NpgsqlDataReader.cs:line 505
+               at Npgsql.NpgsqlCommand.ExecuteReader(Boolean async, CommandBehavior behavior, CancellationToken cancellationToken) in /_/src/Npgsql/NpgsqlCommand.cs:line 1527
+               at Npgsql.NpgsqlCommand.ExecuteNonQuery(Boolean async, CancellationToken cancellationToken) in /_/src/Npgsql/NpgsqlCommand.cs:line 1192
+               at Dapper.SqlMapper.ExecuteImplAsync(IDbConnection cnn, CommandDefinition command, Object param)
+               at Shop.Data.Users.Insert(User user) in /src/Shop/Data/Users.cs:line 31
+               at Shop.Api.UsersEndpoint.Create(User user) in /src/Shop/Api/UsersEndpoint.cs:line 12
+            """;
+        var users = ErrorFingerprints.Parse(Npgsql);
+        Assert.Equal("Npgsql.PostgresException", users.Type);
+        Assert.Equal("23505: duplicate key value violates unique constraint \"users_pkey\"", users.Message);
+        Assert.Equal(["Shop.Data.Users.Insert", "Shop.Api.UsersEndpoint.Create"], users.CallSite);
+        Assert.Equal("Shop.Data.Users.Insert", ErrorFingerprints.Of(Event(Npgsql))!.Culprit);
+        var orders = Npgsql.Replace("Shop.Data.Users.Insert(User user) in /src/Shop/Data/Users.cs:line 31", "Shop.Data.Orders.Update(Order order) in /src/Shop/Data/Orders.cs:line 88", StringComparison.Ordinal)
+            .Replace("UsersEndpoint", "OrdersEndpoint", StringComparison.Ordinal);
+        Assert.NotEqual(Fingerprint(Npgsql), Fingerprint(orders));
+        Assert.Equal(Fingerprint(Npgsql), Fingerprint(Npgsql.Replace("line 31", "line 40", StringComparison.Ordinal).Replace("users_pkey", "users_email_key", StringComparison.Ordinal)));
+
+        // .NET without symbols: told by namespace.
+        const string Http =
+            """
+            System.Net.Http.HttpRequestException: Connection refused (orders:80)
+             ---> System.Net.Sockets.SocketException (111): Connection refused
+               at System.Net.Sockets.Socket.AwaitableSocketAsyncEventArgs.ThrowException(SocketError error, CancellationToken cancellationToken)
+               at System.Net.Sockets.Socket.AwaitableSocketAsyncEventArgs.System.Threading.Tasks.Sources.IValueTaskSource.GetResult(Int16 token)
+               at System.Net.Http.HttpConnectionPool.ConnectToTcpHostAsync(String host, Int32 port, HttpRequestMessage initialRequest, Boolean async, CancellationToken cancellationToken)
+               --- End of inner exception stack trace ---
+               at System.Net.Http.HttpConnectionPool.ConnectToTcpHostAsync(String host, Int32 port, HttpRequestMessage initialRequest, Boolean async, CancellationToken cancellationToken)
+               at System.Net.Http.HttpConnectionPool.ConnectAsync(HttpRequestMessage request, Boolean async, CancellationToken cancellationToken)
+               at System.Net.Http.HttpClient.<SendAsync>g__Core|83_0(HttpRequestMessage request, HttpCompletionOption completionOption, CancellationTokenSource cts, Boolean disposeCts, CancellationTokenSource pendingRequestsCts, CancellationToken originalCancellationToken)
+               at Shop.Clients.OrdersClient.GetAsync(Int32 id)
+               at Shop.Api.Checkout.Run()
+            """;
+        var http = ErrorFingerprints.Parse(Http);
+        Assert.Equal("System.Net.Sockets.SocketException", http.Type);
+        Assert.Equal(["Shop.Clients.OrdersClient.GetAsync", "Shop.Api.Checkout.Run"], http.CallSite);
+        Assert.NotEqual(Fingerprint(Http), Fingerprint(Http.Replace("OrdersClient", "PaymentsClient", StringComparison.Ordinal)));
+
+        // Python: installed packages and the standard library are libraries; a `raise ... from` chain groups by its root
+        // cause, its call site searched for in the tracebacks it caused.
+        const string Requests =
+            """
+            Traceback (most recent call last):
+              File "/usr/lib/python3.12/site-packages/urllib3/connection.py", line 198, in _new_conn
+                sock = connection.create_connection(
+              File "/usr/lib/python3.12/socket.py", line 829, in create_connection
+                raise err
+            ConnectionRefusedError: [Errno 111] Connection refused
+
+            The above exception was the direct cause of the following exception:
+
+            Traceback (most recent call last):
+              File "/app/billing.py", line 12, in charge
+                requests.post(url, json=payload)
+              File "/usr/lib/python3.12/site-packages/requests/api.py", line 115, in post
+                return request("post", url, data=data, json=json, **kwargs)
+              File "/usr/lib/python3.12/site-packages/requests/adapters.py", line 700, in send
+                raise ConnectionError(e, request=request)
+            requests.exceptions.ConnectionError: HTTPConnectionPool(host='payments', port=80): Max retries exceeded
+            """;
+        var python = ErrorFingerprints.Parse(Requests);
+        Assert.Equal("ConnectionRefusedError", python.Type);
+        Assert.Equal(
+            ["python3.12.socket.create_connection", "urllib3.connection._new_conn", "requests.adapters.send", "requests.api.post", "app.billing.charge"],
+            python.Frames);
+        Assert.NotEqual(Fingerprint(Requests), Fingerprint(Requests.Replace("/app/billing.py\", line 12, in charge", "/app/shipping.py\", line 30, in ship", StringComparison.Ordinal)));
+
+        // JavaScript: `node_modules` and Node's own modules.
+        const string Node =
+            """
+            Error: connect ECONNREFUSED 127.0.0.1:5432
+                at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1555:16)
+                at Client._connectionCallback (/app/node_modules/pg/lib/client.js:132:24)
+                at Connection.emit (node:events:517:28)
+                at Socket.<anonymous> (/app/node_modules/pg/lib/connection.js:62:12)
+                at Socket.emit (node:events:517:28)
+                at Pool.connect (/app/node_modules/pg-pool/index.js:45:11)
+                at OrderRepo.save (/app/dist/orders/repo.js:20:5)
+            """;
+        Assert.Equal(["repo:OrderRepo.save"], ErrorFingerprints.Parse(Node).CallSite);
+        Assert.NotEqual(Fingerprint(Node), Fingerprint(Node.Replace("OrderRepo.save (/app/dist/orders/repo.js", "UserRepo.save (/app/dist/users/repo.js", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void Dotnet_groups_by_the_innermost_exception()
+    {
+        var parsed = ErrorFingerprints.Parse(
+            """
+            Microsoft.EntityFrameworkCore.DbUpdateException: An error occurred while saving the entity changes. See the inner exception for details. ---> Npgsql.PostgresException: 23505: duplicate key
+               at Npgsql.NpgsqlCommand.ExecuteReader()
+               --- End of inner exception stack trace ---
+               at Shop.Data.Orders.Save() in /src/Shop/Data/Orders.cs:line 3
+            """,
+            typeHint: "Microsoft.EntityFrameworkCore.DbUpdateException");
+
+        Assert.Equal("Npgsql.PostgresException", parsed.Type);
+        Assert.Equal("23505: duplicate key", parsed.Message);
+        Assert.Equal(["Npgsql.NpgsqlCommand.ExecuteReader", "Shop.Data.Orders.Save"], parsed.Frames);
+    }
+
+    [Fact]
+    public void Runtime_generated_names_are_normalized()
+    {
+        Assert.Equal(
+            ["lambda_method", "Shop.Api.Run"],
+            ErrorFingerprints.Parse("System.Exception: x\n   at lambda_method12(Closure, Object, Object[])\n   at Shop.Api.Run()").Frames);
+        Assert.Equal(
+            [
+                "com.example.Repo$$Lambda.get", "jdk.internal.reflect.GeneratedMethodAccessor.invoke", "jdk.proxy.$Proxy.save",
+                "com.sun.proxy.$Proxy.find", "com.example.User$HibernateProxy.getName",
+            ],
+            ErrorFingerprints.Parse(
+                """
+                java.lang.IllegalStateException: x
+                	at com.example.Repo$$Lambda/0x000001b8a1003a00.get(Unknown Source)
+                	at jdk.internal.reflect.GeneratedMethodAccessor12.invoke(Unknown Source)
+                	at jdk.proxy2.$Proxy143.save(Unknown Source)
+                	at com.sun.proxy.$Proxy12.find(Unknown Source)
+                	at com.example.User$HibernateProxy$Ab12Cd34.getName(User.java)
+                """).Frames);
+        Assert.Equal(
+            ["com.example.OrderService$$SpringCGLIB.place", "com.example.OrderService$$EnhancerBySpringCGLIB.place"],
+            ErrorFingerprints.Parse(
+                """
+                java.lang.IllegalStateException: x
+                	at com.example.OrderService$$SpringCGLIB$$0.place(<generated>)
+                	at com.example.OrderService$$EnhancerBySpringCGLIB$$3f2a1b9c.place(<generated>)
+                """.Replace("<generated>", "OrderService.java", StringComparison.Ordinal)).Frames);
+    }
+
+    [Theory]
+    [InlineData("https://shop.example.com/assets/index-DiwrgTda.js:1:2345", "index")]
+    [InlineData("https://shop.example.com/assets/index-B-x2_9Qz.js:1:2345", "index")]
+    [InlineData("https://shop.example.com/assets/chunk-4KQ7ZT2M.js:1:9", "chunk")]
+    [InlineData("https://shop.example.com/static/js/main.3f2a1b9c.chunk.js:2:10", "main.chunk")]
+    [InlineData("https://shop.example.com/_next/static/chunks/pages/checkout-0b1c2d3e4f5a6b7c.js:1:1", "checkout")]
+    [InlineData("https://shop.example.com/assets/admin-settings.js:1:1", "admin-settings")]
+    [InlineData("https://shop.example.com/assets/date-fns.js:1:1", "date-fns")]
+    [InlineData("https://shop.example.com/assets/facade.js:1:1", "facade")]
+    [InlineData("https://shop.example.com/assets/user-decade.js:1:1", "user-decade")]
+    [InlineData("https://shop.example.com/assets/react-dom.production.min.js:1:1", "react-dom.production.min")]
+    public void Javascript_bundle_hashes_are_dropped_from_module_names(string location, string module) =>
+        Assert.Equal([$"{module}:place"], ErrorFingerprints.Parse($"Error: x\n    at place ({location})").Frames);
+
+    [Fact]
+    public void Python_exception_groups_and_go_frames_without_arguments_are_read()
+    {
+        var group = ErrorFingerprints.Parse(
+            """
+              + Exception Group Traceback (most recent call last):
+              |   File "/app/main.py", line 10, in <module>
+              |     asyncio.run(main())
+              | ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception)
+              +-+---------------- 1 ----------------
+                | Traceback (most recent call last):
+                |   File "/app/worker.py", line 5, in work
+                |     raise ValueError("boom")
+                | ValueError: boom
+                +------------------------------------
+            """);
+        Assert.Equal("ValueError", group.Type);
+        Assert.Equal(["app.worker.work"], group.Frames);
+
+        var go = ErrorFingerprints.Parse("open config.yaml: no such file\nmain.load\n\t/app/main.go:12\nmain.main\n\t/app/main.go:30\nruntime.main\n\t/usr/local/go/src/runtime/proc.go:271");
+        Assert.Equal(["main.load", "main.main"], go.Frames);
+    }
+
+    [Fact]
+    public void Frameless_messages_mask_emails_paths_and_urls()
+    {
+        Assert.Equal(
+            "No user <email>; read <path> and <path> from https://api.example.com/<path> at http://localhost:<n>",
+            ErrorFingerprints.NormalizeMessage(@"No user alice.smith+x@example.co.uk; read /var/data/users/17.json and C:\data\users\17.json from https://api.example.com/v1/users/17?full=1 at http://localhost:8080"));
+        Assert.Equal("a/b and <n>/<n>/<n> stay", ErrorFingerprints.NormalizeMessage("a/b and 2026/12/07 stay"));
+    }
+
+    [Fact]
+    public void Cut_never_splits_a_surrogate_pair()
+    {
+        Assert.Equal("ab", ErrorFingerprints.Cut("ab😀c", 3));
+        Assert.Equal("ab😀", ErrorFingerprints.Cut("ab😀c", 4));
+        var title = ErrorFingerprints.Of(Event("System.Exception: " + new string('a', ErrorFingerprints.MaxTitleLength - 19) + "😀😀"))!.Title;
+        Assert.False(char.IsHighSurrogate(title[^1]));
     }
 
     [Fact]
@@ -232,15 +483,41 @@ public sealed class ErrorFingerprintTests
         Assert.Null(spans[1].ErrorGroup);
     }
 
-    [Fact]
-    public void Huge_and_hostile_text_is_read_in_bounded_time()
+    public static TheoryData<string, string> Hostile => new()
     {
-        var text = "System.Exception: " + new string('a', 200_000) + "\n" + string.Concat(Enumerable.Repeat("   at " + new string('(', 5000) + "\n", 2000));
-        var started = System.Diagnostics.Stopwatch.StartNew();
+        { "huge", "System.Exception: " + new string('a', 200_000) + "\n" + string.Concat(Enumerable.Repeat("   at " + new string('(', 5000) + "\n", 2000)) },
+        { "v8 line and column", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f (" + string.Concat(Enumerable.Repeat(":1", 900)) + "x)\n", 30)) },
+        { "v8 bare location", "Error: x\n" + string.Concat(Enumerable.Repeat("    at " + string.Concat(Enumerable.Repeat(":1", 900)) + "x\n", 30)) },
+        { "padded function", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f" + new string(' ', 1800) + " [as g] (/a.js:1:1)\n", 30)) },
+        { "padded address", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f" + new string(' ', 1800) + "x (/a.js:1:1)\n", 30)) },
+        { "aliases", "Error: x\n" + string.Concat(Enumerable.Repeat("    at f " + string.Concat(Enumerable.Repeat("[as ", 450)) + " (/a.js:1:1)\n", 30)) },
+        { "dotnet brackets", "System.Exception: x\n" + string.Concat(Enumerable.Repeat("   at a" + new string('[', 1990) + "\n", 30)) },
+        { "go parentheses", "panic: x\n" + string.Concat(Enumerable.Repeat("a" + new string('(', 1990) + "\n\t/a.go:1\n", 30)) },
+        { "java", "java.lang.Exception: x\n" + string.Concat(Enumerable.Repeat("\tat " + new string('a', 1990) + "(\n", 30)) },
+        { "message quotes", "System.Exception: " + string.Concat(Enumerable.Repeat("‘a", 4000)) },
+        { "message email", "System.Exception: " + string.Concat(Enumerable.Repeat("a.", 4000)) + "@" },
+        { "message url", "System.Exception: " + string.Concat(Enumerable.Repeat("a://", 2000)) },
+        { "message paths", "System.Exception: " + string.Concat(Enumerable.Repeat("/a", 4000)) + " " + string.Concat(Enumerable.Repeat(@"C:\a", 2000)) },
+        { "message hex", "System.Exception: " + string.Concat(Enumerable.Repeat("0123456789abcdef", 500)) + "g" },
+    };
 
-        Assert.NotNull(ErrorFingerprints.Of(Event(text)));
-        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5));
-        Assert.True(ErrorFingerprints.Of(Event(text))!.Title.Length <= ErrorFingerprints.MaxTitleLength);
+    [Theory]
+    [MemberData(nameof(Hostile))]
+    public void Huge_and_hostile_text_is_read_in_bounded_time(string name, string text)
+    {
+        var signature = ErrorFingerprints.Of(Event(text));
+        Assert.NotNull(signature);
+        Assert.True(signature.Title.Length <= ErrorFingerprints.MaxTitleLength);
+
+        const int Runs = 20;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < Runs; i++)
+        {
+            ErrorFingerprints.Of(Event(text));
+        }
+
+        var perEvent = started.Elapsed / Runs;
+        Assert.True(perEvent < TimeSpan.FromMilliseconds(20), $"{name}: {perEvent.TotalMilliseconds:F2} ms per event");
     }
 
     private static string Fingerprint(string exception) => ErrorFingerprints.Of(Event(exception))!.Fingerprint;
