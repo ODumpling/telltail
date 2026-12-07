@@ -13,7 +13,7 @@ import {
 } from '@/lib/service-map'
 
 const stats = (requests: number, errors = 0): ServiceMapStats => ({ requests, errors, p50Ns: 1e6, p95Ns: 2e6, p99Ns: 3e6 })
-const service = (name: string | null, requests = 1): ServiceMapNode => ({ name, kind: 'service', stats: stats(requests) })
+const service = (name: string | null, requests = 1): ServiceMapNode => ({ name, kind: 'service', stats: stats(requests), truncated: false })
 const call = (source: string | null, target: string | null, requests = 1, targetKind: ServiceMapEdge['targetKind'] = 'service'): ServiceMapEdge => ({
   source,
   target,
@@ -27,7 +27,7 @@ const columns = (nodes: ReturnType<typeof layoutServiceMap>['nodes']) =>
 describe('layoutServiceMap', () => {
   it('puts each node one column right of its deepest caller', () => {
     const layout = layoutServiceMap({
-      nodes: [service('frontend'), service('checkout'), service('payments'), { name: 'postgresql', kind: 'database', stats: stats(1) }],
+      nodes: [service('frontend'), service('checkout'), service('payments'), { name: 'postgresql', kind: 'database', stats: stats(1), truncated: false }],
       edges: [
         call('frontend', 'checkout'),
         call('checkout', 'payments'),
@@ -52,6 +52,21 @@ describe('layoutServiceMap', () => {
     // The call back to a goes around below.
     const back = layout.edges.find((e) => e.edge.source === 'b' && e.edge.target === 'a')!
     expect(edgePath(back.from, back.to)).toMatch(/^M \S+ \S+ C /)
+  })
+
+  it('draws a call from a service to itself as a loop on its corner', () => {
+    const layout = layoutServiceMap({ nodes: [service('a'), service('b')], edges: [call('a', 'b'), call('b', 'b')] })
+    const self = layout.edges.find((e) => e.edge.source === 'b' && e.edge.target === 'b')!
+    const { x, y } = self.to
+
+    const numbers = edgePath(self.from, self.to).match(/-?\d+(\.\d+)?/g)!.map(Number)
+    const [start, end] = [numbers.slice(0, 2), numbers.slice(-2)]
+    // Out of the top edge and back into the right side: two distinct points, with the curve bulging up and right.
+    expect(start).toEqual([x + 184 - 28, y])
+    expect(end).toEqual([x + 184, y + 20])
+    const controls = numbers.slice(2, -2)
+    expect(Math.min(...controls.filter((_, i) => i % 2 === 1))).toBeLessThan(y)
+    expect(Math.max(...controls.filter((_, i) => i % 2 === 0))).toBeGreaterThan(x + 184)
   })
 
   it('orders a column by its callers, then the busiest first', () => {

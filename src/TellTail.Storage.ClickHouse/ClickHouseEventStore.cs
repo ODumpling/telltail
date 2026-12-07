@@ -480,7 +480,8 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
     // each one is a long JSON walk in SQL: about 1.8 MB of SQL at worst (a % a % ... = b), twice
     // that in a trace search (which writes the filter twice). So reads allow far more query text and syntax tree than
     // ClickHouse's defaults, and parser backtracking as headroom for long chains (a % a % ... = b) and the doubled
-    // trace search filter (#210). A new dictionary per query: the client may keep or change the one it is given.
+    // trace search filter (#210). A new dictionary per query: the client may keep or change the one it is given. A
+    // query's own settings (extra) are added, and override these where they set the same one.
     private static Dictionary<string, object> ReadSettings(IReadOnlyDictionary<string, object>? extra = null)
     {
         var settings = new Dictionary<string, object>
@@ -490,9 +491,12 @@ public sealed partial class ClickHouseEventStore : IEventStore, IEventQuery, IDi
             ["max_expanded_ast_elements"] = 50_000_000,
             ["max_parser_backtracks"] = 20_000_000,
         };
-        foreach (var (name, value) in extra ?? new Dictionary<string, object>())
+        if (extra is not null)
         {
-            settings[name] = value;
+            foreach (var (name, value) in extra)
+            {
+                settings[name] = value;
+            }
         }
 
         return settings;

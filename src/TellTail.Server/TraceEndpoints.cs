@@ -87,7 +87,7 @@ public static class TraceEndpoints
     /// <summary>
     /// The services with spans starting in <c>from</c> (inclusive) to <c>to</c> (exclusive) and the calls between them
     /// (<see cref="ServiceMapQuery"/>). <c>to</c> defaults to now and <c>from</c> to <see cref="ServiceMapQuery.DefaultRange"/>
-    /// before it; 400 unless <c>from</c> is before <c>to</c>, or (<c>range_too_large</c>) past <c>Query:MaxRange</c>. At most
+    /// (or <c>Query:MaxRange</c> when shorter) before it; 400 unless <c>from</c> is before <c>to</c>, or (<c>range_too_large</c>) past <c>Query:MaxRange</c>. At most
     /// <see cref="ServiceMapQuery.DefaultLimit"/> (and <c>Query:MaxRows</c>) nodes and edges, <c>truncated</c> when there are more.
     /// </summary>
     private static async Task<IResult> GetServiceMap(
@@ -95,7 +95,8 @@ public static class TraceEndpoints
         IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
     {
         var end = to ?? time.GetUtcNow();
-        var start = from ?? (end - DateTimeOffset.MinValue > ServiceMapQuery.DefaultRange ? end - ServiceMapQuery.DefaultRange : DateTimeOffset.MinValue);
+        var span = limits.Value.MaxRange is { } max && max < ServiceMapQuery.DefaultRange ? max : ServiceMapQuery.DefaultRange;
+        var start = from ?? (end - DateTimeOffset.MinValue > span ? end - span : DateTimeOffset.MinValue);
         if (start >= end)
         {
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["from"] = ["From must be before to."] });

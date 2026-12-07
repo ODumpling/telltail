@@ -118,7 +118,7 @@ public abstract partial class StorageConformanceTests<TBackend>
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
             if (query.Contains("from=", StringComparison.Ordinal))
             {
-                // The service map defaults to the hour before to.
+                // The service map defaults to the hour before to (Query:MaxRange when shorter).
                 await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces/service-map" + query, Ct));
                 // Usage defaults to the last 24 hours, or Query:MaxRange when shorter.
                 await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/admin/storage/usage?by=time&" + query.TrimStart('?'), Ct));

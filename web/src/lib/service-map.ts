@@ -121,8 +121,16 @@ export function layoutServiceMap(map: Pick<ServiceMap, 'nodes' | 'edges'>): Layo
   }
 }
 
-/** SVG path of a call: a curve from the caller's right side to the callee's left, or around below when it goes back. */
+/**
+ * SVG path of a call: a curve from the caller's right side to the callee's left, around below when it goes back, or a
+ * loop out of the top right corner and back into the right side when a service calls itself.
+ */
 export function edgePath(from: LaidOutNode, to: LaidOutNode): string {
+  if (from.key === to.key) {
+    // Small enough to stay clear of the node above (rowGap) and the next column (columnGap).
+    const [x1, y1, x2, y2] = [from.x + nodeWidth - 28, from.y, from.x + nodeWidth, from.y + 20]
+    return `M ${x1} ${y1} C ${x1} ${y1 - 36}, ${x2 + 36} ${y2}, ${x2} ${y2}`
+  }
   if (to.column > from.column) {
     const [x1, y1, x2, y2] = [from.x + nodeWidth, from.y + nodeHeight / 2, to.x, to.y + nodeHeight / 2]
     const bend = (x2 - x1) / 2

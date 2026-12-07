@@ -5,7 +5,8 @@
 ## How calls are found
 
 - **Between services**: a span whose parent is in another service is a call from the parent's service to the span's. Its requests, errors and latency are the child span's: on a usual client span → server span pair, the server's view of the call.
-- **To something that sends no spans** (a database, a queue, a third-party API, a service without tracing): a `Client` or `Producer` span with no child span stored is a call to the first of these attributes it has, as text:
+- **Within a service**: a `Server` or `Consumer` span whose parent is a `Client` or `Producer` span of the same service is a call from the service to itself, drawn as a loop on its node.
+- **To something that sends no spans** (a database, a queue, a third-party API, a service without tracing): a `Client` or `Producer` span with no child stored that is in another service or is a `Server` or `Consumer` span is a call to the first of these attributes it has, as text (its own children in its service, such as connection or DNS lookup spans, don't change that):
 
 | Attribute | Node |
 | --- | --- |
@@ -14,13 +15,13 @@
 | `messaging.system` | A messaging system, e.g. `kafka` |
 | `server.address`, then `net.peer.name` | An external host |
 
-  Those calls are measured by the client span. A client span with a child stored is answered by a service that sends spans, which the first rule already counts; one with none of the attributes isn't shown.
+  Those calls are measured by the client span. A client span with such a child is answered by a service that sends spans, which the rules above already count; one with none of the attributes isn't shown.
 
-A **node's** numbers are the requests it handled: for a service, its entry spans (spans with no parent, a parent that isn't stored, or a parent in another service); for something that sends no spans, the calls to it. A service that only called others in the range shows without numbers. Spans without a service are one node, **unknown**.
+A **node's** numbers are the requests it handled: for a service, its entry spans (spans with no parent, a parent that isn't stored, a parent in another service, or a client or producer parent calling the service itself); for something that sends no spans, the calls to it. A service that only called others in the range shows without numbers. Spans without a service are one node, **unknown**.
 
 Requests and errors are counts in the range (an error is a span with status `Error`); the rate is requests per second over the range. Latency is the 50th, 95th and 99th percentile duration, interpolated between the closest values.
 
-Calls that start just before the range are still attributed to their caller, and a call at the end of the range is still matched with a child that starts just after it: parents and children are looked up 5 minutes either side of the range. A span sent more than once counts once, as its first stored copy.
+Calls that start just before the range are still attributed to their caller, and a call at the end of the range is still matched with a child that starts just after it: parents and children are looked up 5 minutes either side of the range. A span sent more than once counts once, as its first stored copy among the copies starting in that lookup window. A span that names itself as its parent counts as one without a parent.
 
 ## The map
 
@@ -31,19 +32,21 @@ Services are laid out left to right by call depth: callers to the left of what t
 - a call to something that sends no spans: traces with the caller's client or producer spans naming it (`` @Service = 'checkout' and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql') ``);
 - with **View failed traces**, only traces where one of those spans failed (`... and @Status = 'Error'`).
 
-The map shows the 1000 busiest nodes and the 1000 busiest edges (or `Query:MaxRows`, if lower) and says when it left others out. Like other queries it stops at `Query:Timeout` and can't cover more than `Query:MaxRange`; if it times out, pick a shorter range.
+From the keyboard, Tab to the map and move between nodes with the arrow keys (Home and End for the first and last); Enter opens a node's details, which list its calls to open in turn. Large maps scroll; there's no zoom yet.
+
+The map shows the 1000 busiest nodes, plus the other ends of the kept edges, and the 1000 busiest edges (or `Query:MaxRows`, if lower), and says when it left others out. An end added that way that isn't among the busiest nodes shows **Not among the busiest**, without numbers. Like other queries it stops at `Query:Timeout` and can't cover more than `Query:MaxRange`; if it times out, pick a shorter range.
 
 ## API
 
-`GET /api/traces/service-map?from=&to=` (a signed-in user or a read API key). `to` defaults to now and `from` to an hour before `to`; `from` must be before `to`.
+`GET /api/traces/service-map?from=&to=` (a signed-in user or a read API key). `to` defaults to now and `from` to an hour before `to` (or `Query:MaxRange` before it, when that's shorter); `from` must be before `to`.
 
 ```json
 {
   "from": "2026-12-03T12:00:00+00:00",
   "to": "2026-12-03T13:00:00+00:00",
   "nodes": [
-    { "name": "checkout", "kind": "service", "stats": { "requests": 1200, "errors": 3, "p50Ns": 41000000, "p95Ns": 180000000, "p99Ns": 420000000 } },
-    { "name": "postgresql", "kind": "database", "stats": { "requests": 3400, "errors": 0, "p50Ns": 900000, "p95Ns": 5200000, "p99Ns": 11000000 } }
+    { "name": "checkout", "kind": "service", "stats": { "requests": 1200, "errors": 3, "p50Ns": 41000000, "p95Ns": 180000000, "p99Ns": 420000000 }, "truncated": false },
+    { "name": "postgresql", "kind": "database", "stats": { "requests": 3400, "errors": 0, "p50Ns": 900000, "p95Ns": 5200000, "p99Ns": 11000000 }, "truncated": false }
   ],
   "edges": [
     { "source": "checkout", "target": "postgresql", "targetKind": "database", "stats": { "requests": 3400, "errors": 0, "p50Ns": 900000, "p95Ns": 5200000, "p99Ns": 11000000 } }
@@ -52,4 +55,4 @@ The map shows the 1000 busiest nodes and the 1000 busiest edges (or `Query:MaxRo
 }
 ```
 
-`kind` and `targetKind` are `service`, `database`, `messaging` or `external`; `source` is always a service. A `name`, `source` or `target` of `null` is the service of spans without one. A node without calls of its own in the range has `stats: null`. Nodes and edges are busiest first; durations are in nanoseconds.
+`kind` and `targetKind` are `service`, `database`, `messaging` or `external`; `source` is always a service. A `name`, `source` or `target` of `null` is the service of spans without one. A node added only as the other end of a kept edge has `stats: null`: with `truncated: true` when the map has more nodes than the limit and it isn't among the busiest (any calls it has are left out), otherwise because it has no calls of its own in the range (it only calls others). Nodes and edges are busiest first; durations are in nanoseconds.

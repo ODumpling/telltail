@@ -1,10 +1,11 @@
-import { useMemo, useState, type KeyboardEvent } from 'react'
+import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { RefreshCw, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TimeRangePicker } from '@/components/time-range-picker'
 import { queryErrorMessage, serviceMapQuery, type ServiceMap, type ServiceMapStats } from '@/lib/api'
+import { formatDateTime } from '@/lib/format'
 import {
   edgeFilter,
   edgePath,
@@ -57,9 +58,15 @@ export function ServiceMapPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Service map</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Services and the calls between them, from trace spans. Click a service or call for its numbers and traces.
+            Services and the calls between them, from trace spans. Click a service or call for its numbers and traces; move
+            between services with the arrow keys.
             {data?.truncated && <span> Showing the busiest services and calls only.</span>}
           </p>
+          {data && (
+            <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+              Spans starting {formatDateTime(data.from)} to {formatDateTime(data.to)}
+            </p>
+          )}
         </div>
         <div className="flex shrink-0 gap-2">
           <TimeRangePicker value={range} onChange={applyRange} allTime={false} />
@@ -137,11 +144,33 @@ function MapCanvas({
   }, [focus, edges])
   const dim = (key: string) => (lit && !lit.has(key) ? 'opacity-25' : undefined)
   const busiest = Math.max(1, ...edges.map((e) => e.edge.stats.requests))
-  const activate = (selection: Selection) => (e: KeyboardEvent) => {
+
+  // One tab stop for the map: the nodes in reading order (columns left to right, each top to bottom), moved through
+  // with the arrow keys, Home and End. Calls are reached from a node's details.
+  const order = useMemo(() => [...nodes].sort((a, b) => a.x - b.x || a.y - b.y).map((n) => n.key), [nodes])
+  const [active, setActive] = useState<string | null>(null)
+  const current = active !== null && order.includes(active) ? active : order[0]
+  const elements = useRef(new Map<string, SVGGElement>())
+  const keyDown = (key: string) => (e: KeyboardEvent) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
-      onSelect(selection)
+      onSelect({ type: 'node', key })
+      return
     }
+    const at = order.indexOf(key)
+    const next = {
+      ArrowRight: at + 1,
+      ArrowDown: at + 1,
+      ArrowLeft: at - 1,
+      ArrowUp: at - 1,
+      Home: 0,
+      End: order.length - 1,
+    }[e.key]
+    if (next === undefined) return
+    e.preventDefault()
+    const target = order[Math.min(Math.max(next, 0), order.length - 1)]
+    setActive(target)
+    elements.current.get(target)?.focus()
   }
 
   return (
@@ -168,12 +197,11 @@ function MapCanvas({
           <g
             key={key}
             role="button"
-            tabIndex={0}
+            tabIndex={-1}
             aria-label={label}
             aria-pressed={selected?.type === 'edge' && selected.key === key}
-            className={`cursor-pointer outline-none ${dim(key) ?? ''}`}
+            className={`group cursor-pointer outline-none ${dim(key) ?? ''}`}
             onClick={() => onSelect(selection)}
-            onKeyDown={activate(selection)}
             onMouseEnter={() => onHover(selection)}
             onMouseLeave={() => onHover(null)}
             onFocus={() => onHover(selection)}
@@ -186,7 +214,7 @@ function MapCanvas({
               fill="none"
               markerEnd="url(#service-map-arrow)"
               strokeWidth={1.5 + 3 * Math.sqrt(edge.stats.requests / busiest)}
-              className={failing ? 'stroke-destructive/70' : 'stroke-muted-foreground/60'}
+              className={`${failing ? 'stroke-destructive/70' : 'stroke-muted-foreground/60'} group-focus-visible:stroke-ring`}
             />
           </g>
         )
@@ -200,20 +228,41 @@ function MapCanvas({
         return (
           <g
             key={key}
+            ref={(element) => {
+              if (element) elements.current.set(key, element)
+              else elements.current.delete(key)
+            }}
             role="button"
-            tabIndex={0}
+            tabIndex={key === current ? 0 : -1}
             aria-label={`${name} (${kindLabels[node.kind]})`}
             aria-pressed={isSelected}
             transform={`translate(${x} ${y})`}
-            className={`cursor-pointer outline-none ${dim(key) ?? ''}`}
-            onClick={() => onSelect(selection)}
-            onKeyDown={activate(selection)}
+            className={`group cursor-pointer outline-none ${dim(key) ?? ''}`}
+            onClick={() => {
+              setActive(key)
+              onSelect(selection)
+            }}
+            onKeyDown={keyDown(key)}
             onMouseEnter={() => onHover(selection)}
             onMouseLeave={() => onHover(null)}
-            onFocus={() => onHover(selection)}
+            onFocus={() => {
+              setActive(key)
+              onHover(selection)
+            }}
             onBlur={() => onHover(null)}
           >
             <title>{name}</title>
+            {/* The keyboard focus ring, just outside the box. */}
+            <rect
+              x={-4}
+              y={-4}
+              width={nodeWidth + 8}
+              height={nodeHeight + 8}
+              rx={11}
+              fill="none"
+              strokeWidth={2}
+              className="hidden stroke-ring group-focus-visible:block"
+            />
             <rect
               width={nodeWidth}
               height={nodeHeight}
@@ -228,9 +277,11 @@ function MapCanvas({
             <text x={12} y={44} className="fill-muted-foreground text-xs tabular-nums">
               {stats
                 ? `${formatRate(ratePerSecond(stats, map))} · ${formatPercent(errorRate(stats))} err · p95 ${formatDuration(stats.p95Ns)}`
-                : node.kind === 'service'
-                  ? 'Calls out only'
-                  : kindLabels[node.kind]}
+                : node.truncated
+                  ? 'Not among the busiest'
+                  : node.kind === 'service'
+                    ? 'Calls out only'
+                    : kindLabels[node.kind]}
             </text>
           </g>
         )
@@ -261,6 +312,7 @@ function DetailsPanel({
   const title = node ? nodeLabel(node.node.name) : `${nodeLabel(edge!.edge.source)} → ${nodeLabel(edge!.edge.target)}`
   const subtitle = node ? kindLabels[node.node.kind] : `Calls to ${kindLabels[edge!.edge.targetKind].toLowerCase()}`
   const stats = node ? node.node.stats : edge!.edge.stats
+  const truncated = node?.node.truncated ?? false
   const filter = node ? nodeFilter(node.node) : edgeFilter(edge!.edge)
   const outgoing = node ? edges.filter((e) => e.from.key === node.key) : []
   const incoming = node ? edges.filter((e) => e.to.key === node.key) : []
@@ -281,7 +333,9 @@ function DetailsPanel({
       {stats ? (
         <StatsList stats={stats} map={map} />
       ) : (
-        <p className="text-sm text-muted-foreground">No calls to it in this range; it only calls others.</p>
+        <p className="text-sm text-muted-foreground">
+          {truncated ? 'Not among the busiest nodes; stats omitted.' : 'No calls to it in this range; it only calls others.'}
+        </p>
       )}
       {filter && (
         <div className="flex flex-col gap-1 text-sm">

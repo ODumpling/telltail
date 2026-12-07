@@ -6,14 +6,18 @@ namespace TellTail.Core.Traces;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A span is an <em>entry</em> into its service when it has no parent, its parent isn't stored, or its parent belongs to
-/// another service. A service node counts its entry spans; an entry span whose parent is in another service is also a
-/// call on the edge parent service → child service. Requests, errors and latency are the entry span's (on a typical
-/// client → server pair, the server span's).
+/// A span is an <em>entry</em> into its service when it has no parent (or names itself as its parent), its parent isn't
+/// stored, its parent belongs to another service, or it is a <see cref="SpanKinds.Server"/> or
+/// <see cref="SpanKinds.Consumer"/> span whose parent is a <see cref="SpanKinds.Client"/> or
+/// <see cref="SpanKinds.Producer"/> span (a service calling itself). A service node counts its entry spans; an entry
+/// span whose parent is stored is also a call on the edge parent service → child service (an edge from a service to
+/// itself for a call within it). Requests, errors and latency are the entry span's (on a typical client → server pair,
+/// the server span's).
 /// </para>
 /// <para>
-/// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span with no child span stored is a call to
-/// something that sends no spans, named by the first string attribute it has of <c>peer.service</c> (a
+/// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span with no child entry span stored (none in
+/// another service, and no server or consumer child) is a call to something that sends no spans, named by the first
+/// string attribute it has of <c>peer.service</c> (a
 /// <see cref="ServiceMapNodeKinds.Service"/>), <c>db.system.name</c> or <c>db.system</c> (a
 /// <see cref="ServiceMapNodeKinds.Database"/>), <c>messaging.system</c> (<see cref="ServiceMapNodeKinds.Messaging"/>),
 /// then <c>server.address</c> or <c>net.peer.name</c> (<see cref="ServiceMapNodeKinds.External"/>). Those calls are
@@ -21,7 +25,8 @@ namespace TellTail.Core.Traces;
 /// </para>
 /// <para>
 /// Parents and children are looked up <see cref="Margin"/> either side of the range (a call starting just before the
-/// range, a child starting just after it); a span sent more than once counts once, as its first stored copy among those.
+/// range, a child starting just after it); a span sent more than once counts once, as its first stored copy among the
+/// copies starting in that lookup window.
 /// </para>
 /// </remarks>
 public sealed record ServiceMapQuery
@@ -71,10 +76,12 @@ public static class ServiceMapNodeKinds
 public sealed record ServiceMapStats(long Requests, long Errors, double P50Ns, double P95Ns, double P99Ns);
 
 /// <summary>
-/// A node: a service (<paramref name="Name"/> null for spans without one) or something its calls reach. A node with no
-/// calls of its own in the range (only calling others) has null <paramref name="Stats"/>.
+/// A node: a service (<paramref name="Name"/> null for spans without one) or something its calls reach. A node added
+/// for an end of a kept edge has null <paramref name="Stats"/>: when <paramref name="Truncated"/>, the map has more
+/// nodes than its limit and this one isn't among the busiest (its calls, if any, are left out); otherwise it has no
+/// calls of its own in the range (it only calls others).
 /// </summary>
-public sealed record ServiceMapNode(string? Name, string Kind, ServiceMapStats? Stats);
+public sealed record ServiceMapNode(string? Name, string Kind, ServiceMapStats? Stats, bool Truncated = false);
 
 /// <summary>Calls from service <paramref name="Source"/> to node (<paramref name="TargetKind"/>, <paramref name="Target"/>).</summary>
 public sealed record ServiceMapEdge(string? Source, string? Target, string TargetKind, ServiceMapStats Stats);
@@ -88,13 +95,15 @@ public sealed record ServiceMap(IReadOnlyList<ServiceMapNode> Nodes, IReadOnlyLi
     /// <summary>
     /// The map of the first <paramref name="limit"/> of <paramref name="nodes"/> (those with calls, busiest first) and of
     /// <paramref name="edges"/> (busiest first), truncated when either has more; plus, after the nodes, one without
-    /// <see cref="ServiceMapNode.Stats"/> for every end of a kept edge that isn't among them (a service that only called
-    /// others in the range, or a node the limit left out).
+    /// <see cref="ServiceMapNode.Stats"/> for every end of a kept edge that isn't among them: a service that only called
+    /// others in the range, or, when there are more nodes than the limit, possibly a node the limit left out
+    /// (<see cref="ServiceMapNode.Truncated"/>; the stores return one node past the limit, so which isn't known).
     /// </summary>
     public static ServiceMap Create(IReadOnlyList<ServiceMapNode> nodes, IReadOnlyList<ServiceMapEdge> edges, int limit)
     {
         var keptEdges = edges.Take(limit).ToList();
         var all = nodes.Take(limit).ToList();
+        var nodesTruncated = nodes.Count > limit;
         var known = all.Select(n => (n.Kind, n.Name)).ToHashSet();
         foreach (var edge in keptEdges)
         {
@@ -102,7 +111,7 @@ public sealed record ServiceMap(IReadOnlyList<ServiceMapNode> Nodes, IReadOnlyLi
             {
                 if (known.Add((kind, name)))
                 {
-                    all.Add(new ServiceMapNode(name, kind, null));
+                    all.Add(new ServiceMapNode(name, kind, null, nodesTruncated));
                 }
             }
         }

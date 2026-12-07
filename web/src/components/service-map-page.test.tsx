@@ -8,9 +8,9 @@ const map: ServiceMap = {
   from: '2026-12-03T12:00:00Z',
   to: '2026-12-03T13:00:00Z',
   nodes: [
-    { name: 'checkout', kind: 'service', stats: { requests: 7200, errors: 72, p50Ns: 40e6, p95Ns: 180e6, p99Ns: 1.5e9 } },
-    { name: 'postgresql', kind: 'database', stats: { requests: 3600, errors: 0, p50Ns: 900e3, p95Ns: 5e6, p99Ns: 11e6 } },
-    { name: 'frontend', kind: 'service', stats: null },
+    { name: 'checkout', kind: 'service', stats: { requests: 7200, errors: 72, p50Ns: 40e6, p95Ns: 180e6, p99Ns: 1.5e9 }, truncated: false },
+    { name: 'postgresql', kind: 'database', stats: { requests: 3600, errors: 0, p50Ns: 900e3, p95Ns: 5e6, p99Ns: 11e6 }, truncated: false },
+    { name: 'frontend', kind: 'service', stats: null, truncated: false },
   ],
   edges: [
     { source: 'frontend', target: 'checkout', targetKind: 'service', stats: { requests: 7200, errors: 72, p50Ns: 40e6, p95Ns: 180e6, p99Ns: 1.5e9 } },
@@ -120,6 +120,65 @@ describe('Service map page', () => {
       const url = mapUrls(fetchMock).at(-1)!
       expect(Date.parse(url.searchParams.get('to')!) - Date.parse(url.searchParams.get('from')!)).toBe(7 * 24 * 60 * 60_000)
     })
+  })
+
+  it('is one tab stop, moved through the services with the arrow keys', async () => {
+    stubApi(() => Response.json(map))
+    const user = userEvent.setup()
+    renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+    const node = (name: string) => within(canvas).getByRole('button', { name })
+
+    // Reading order: frontend, then checkout, then postgresql; calls are reached from the details instead.
+    expect(within(canvas).getAllByRole('button').filter((b) => b.getAttribute('tabindex') === '0')).toEqual([node('frontend (Service)')])
+    expect(within(canvas).getByRole('button', { name: 'Calls from frontend to checkout' })).toHaveAttribute('tabindex', '-1')
+    node('frontend (Service)').focus()
+
+    await user.keyboard('{ArrowRight}')
+    expect(node('checkout (Service)')).toHaveFocus()
+    expect(node('checkout (Service)')).toHaveAttribute('tabindex', '0')
+    expect(node('frontend (Service)')).toHaveAttribute('tabindex', '-1')
+    await user.keyboard('{End}')
+    expect(node('postgresql (Database)')).toHaveFocus()
+    await user.keyboard('{ArrowDown}')
+    expect(node('postgresql (Database)')).toHaveFocus()
+    await user.keyboard('{Home}{ArrowRight}{Enter}')
+
+    const details = screen.getByRole('complementary', { name: 'Details' })
+    expect(within(details).getByRole('heading', { name: 'checkout' })).toBeInTheDocument()
+    await user.click(within(details).getByRole('button', { name: /postgresql/ }))
+    expect(within(details).getByRole('heading', { name: 'checkout → postgresql' })).toBeInTheDocument()
+    // A visible ring when focused from the keyboard.
+    expect(node('checkout (Service)').querySelector('rect')).toHaveClass('group-focus-visible:block')
+  })
+
+  it('says when a node was left out by the limit, and shows the range mapped', async () => {
+    stubApi(() =>
+      Response.json({ ...map, nodes: [...map.nodes.slice(0, 2), { ...map.nodes[2], truncated: true }], truncated: true }),
+    )
+    const user = userEvent.setup()
+    renderApp('/service-map?to=2026-12-03T13:00:00Z')
+
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+    expect(screen.getByText(/Showing the busiest services and calls only/)).toBeInTheDocument()
+    expect(screen.getByText(/^Spans starting/)).toHaveTextContent(
+      `Spans starting ${new Date(map.from).toLocaleString()} to ${new Date(map.to).toLocaleString()}`,
+    )
+    expect(within(canvas).getByRole('button', { name: 'frontend (Service)' })).toHaveTextContent('Not among the busiest')
+
+    await user.click(within(canvas).getByRole('button', { name: 'frontend (Service)' }))
+    expect(screen.getByRole('complementary', { name: 'Details' })).toHaveTextContent('Not among the busiest nodes; stats omitted.')
+  })
+
+  it('shows the server’s reason when the range is wider than it allows', async () => {
+    stubApi(() =>
+      Response.json(
+        { code: 'range_too_large', detail: 'The time range is wider than 30 minutes, the most this server searches. Narrow it, then try again.' },
+        { status: 400 },
+      ),
+    )
+    renderApp('/service-map')
+    expect(await screen.findByRole('alert')).toHaveTextContent('wider than 30 minutes')
   })
 
   it('says when there are no spans', async () => {

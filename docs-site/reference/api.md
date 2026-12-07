@@ -53,7 +53,7 @@ See [Sending data](/ingest/).
 | `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default the query's own `limit`, else 1000; max 10000; `signals` narrow the `where` as in [Signals](#signals)) → `{ columns, rows, truncated }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
 | `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |
-| `GET` | `/api/traces/service-map` | Read | [Service map](/features/service-map): services and the calls between them from spans starting in `from` (default an hour before `to`) to `to` (default now) → `{ from, to, nodes, edges, truncated }` (at most 1000 nodes and 1000 edges) |
+| `GET` | `/api/traces/service-map` | Read | [Service map](/features/service-map): services and the calls between them from spans starting in `from` (default an hour before `to`, or `Query:MaxRange` when shorter) to `to` (default now) → `{ from, to, nodes, edges, truncated }` (the 1000 busiest nodes, plus the other ends of the kept edges, and the 1000 busiest edges) |
 | `GET` | `/api/traces/{traceId}` | Read | One trace's spans → `{ traceId, spans, truncated }` |
 
 ## Live tail

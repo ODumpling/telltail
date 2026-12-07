@@ -9,12 +9,16 @@ namespace TellTail.Storage.Embedded;
 // The service map: one pass over the spans of the lookup window, no join (see GetServiceMapAsync).
 public sealed partial class DuckDbEventStore
 {
+    // The kinds of span that make a call, and that answer one.
+    private const string Calling = $"'{SpanKinds.Client}', '{SpanKinds.Producer}'";
+    private const string Receiving = $"'{SpanKinds.Server}', '{SpanKinds.Consumer}'";
+
     /// <inheritdoc />
     /// <remarks>
     /// Hot spans plus the span segments that overlap the lookup window, each span once (the first copy, as
     /// <see cref="GetTraceAsync"/>). Instead of joining spans to their parents, each span is read twice, keyed by its own
-    /// id and by its parent's, and a window over (trace, key) gives a child its parent's service and a span whether it has
-    /// a child: one sort, which DuckDB spills to disk, however many spans the window holds.
+    /// id and by its parent's, and a window over (trace, key) gives a child its parent's service and kind, and a span what
+    /// its children are: one sort, which DuckDB spills to disk, however many spans the window holds.
     /// </remarks>
     public async Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default)
     {
@@ -41,12 +45,13 @@ public sealed partial class DuckDbEventStore
 
         // Of a client or producer span: what it calls when nothing it calls sends spans (ServiceMapQuery).
         string Outgoing(params string[] names) =>
-            $"CASE WHEN kind IN ('{SpanKinds.Client}', '{SpanKinds.Producer}') THEN coalesce({string.Join(", ", names.Select(Attribute))}) END";
+            $"CASE WHEN kind IN ({Calling}) THEN coalesce({string.Join(", ", names.Select(Attribute))}) END";
 
         command.CommandText =
             $"""
             WITH copies AS (
-                SELECT trace_id, span_id, parent_span_id, service, duration_ns, status,
+                -- A span that names itself as its parent has none.
+                SELECT trace_id, span_id, nullif(parent_span_id, span_id) AS parent_id, kind, service, duration_ns, status,
                        start >= $from AND start < $to AS in_range,
                        {Outgoing("peer.service")} AS peer,
                        {Outgoing("db.system.name", "db.system")} AS db,
@@ -60,11 +65,17 @@ public sealed partial class DuckDbEventStore
                 SELECT *,
                        max(CASE WHEN is_child = 0 THEN 1 ELSE 0 END) OVER w AS parent_found,
                        max(CASE WHEN is_child = 0 THEN service END) OVER w AS parent_service,
-                       max(is_child) OVER w AS has_child
+                       max(CASE WHEN is_child = 0 THEN kind END) OVER w AS parent_kind,
+                       -- Of a span's children: whether one is a server or consumer span; and their least and greatest
+                       -- service and whether one has none, which tell in the same sort whether one is in another service.
+                       max(CASE WHEN is_child = 1 AND kind IN ({Receiving}) THEN 1 ELSE 0 END) OVER w AS server_child,
+                       min(CASE WHEN is_child = 1 THEN service END) OVER w AS child_service_min,
+                       max(CASE WHEN is_child = 1 THEN service END) OVER w AS child_service_max,
+                       max(CASE WHEN is_child = 1 AND service IS NULL THEN 1 ELSE 0 END) OVER w AS child_without_service
                 FROM (
-                    SELECT c.*, r.is_child, CASE WHEN r.is_child = 1 THEN c.parent_span_id ELSE c.span_id END AS link_id
+                    SELECT c.*, r.is_child, CASE WHEN r.is_child = 1 THEN c.parent_id ELSE c.span_id END AS link_id
                     FROM copies c CROSS JOIN (VALUES (0), (1)) r(is_child)
-                    WHERE r.is_child = 0 OR c.parent_span_id IS NOT NULL
+                    WHERE r.is_child = 0 OR c.parent_id IS NOT NULL
                 )
                 WINDOW w AS (PARTITION BY trace_id, link_id)
             ),
@@ -79,11 +90,17 @@ public sealed partial class DuckDbEventStore
                        l.duration_ns, l.status
                 FROM linked l CROSS JOIN (VALUES (0), (1)) k(part)
                 WHERE l.in_range AND CASE
-                    -- An entry span: a root, or a child whose parent isn't stored or is in another service.
+                    -- An entry span: a root; or a child whose parent isn't stored, is in another service, or is the client
+                    -- or producer span calling this server or consumer span (a call within the service).
                     WHEN k.part = 0 THEN CASE WHEN l.is_child = 1 THEN l.parent_found = 0 OR l.parent_service IS DISTINCT FROM l.service
-                                              ELSE l.parent_span_id IS NULL END
-                    -- A call to something that sends no spans: a client or producer span without a child.
-                    ELSE l.is_child = 0 AND l.has_child = 0 AND coalesce(l.peer, l.db, l.messaging, l.address) IS NOT NULL
+                                                                       OR (l.kind IN ({Receiving}) AND l.parent_kind IN ({Calling}))
+                                              ELSE l.parent_id IS NULL END
+                    -- A call to something that sends no spans: a client or producer span without a child entry span (no
+                    -- server or consumer child, and none in another service).
+                    ELSE l.is_child = 0 AND coalesce(l.peer, l.db, l.messaging, l.address) IS NOT NULL AND l.server_child = 0
+                         AND NOT coalesce(CASE WHEN l.service IS NULL THEN l.child_service_min IS NOT NULL
+                                               ELSE l.child_without_service = 1 OR l.child_service_min <> l.service OR l.child_service_max <> l.service END,
+                                          false)
                 END
             )
             SELECT g.is_edge, CASE WHEN g.is_edge THEN c.source END AS edge_source, c.target, c.target_kind,

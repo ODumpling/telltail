@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using TellTail.Core.Traces;
 using TellTail.Server;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -57,6 +58,66 @@ public abstract partial class StorageConformanceTests<TBackend>
         // A node's: its entry spans (10, 40, 60, 90, 120 ms), whether or not their parent is stored.
         var checkout = map.Nodes[0].Stats!;
         Assert.Equal((60e6, 114e6), (checkout.P50Ns, checkout.P95Ns), new TupleTolerance(1));
+
+        // ClickHouse: the same map when the deduplicating aggregation and the window's sort spill to disk.
+        if (data.Traces is ClickHouseEventStore clickHouse)
+        {
+            var spillBytes = clickHouse.ServiceMapSpillBytes;
+            clickHouse.ServiceMapSpillBytes = 1;
+            try
+            {
+                Assert.Equal(JsonSerializer.Serialize(map), JsonSerializer.Serialize(await ServiceMapAsync(data, MapRange)));
+            }
+            finally
+            {
+                clickHouse.ServiceMapSpillBytes = spillBytes;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task The_service_map_counts_calls_within_a_service_and_calls_out_past_internal_children()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                Span(TraceC, "0000000000000001", T0.AddSeconds(10), 100, service: "shop", kind: SpanKinds.Server),
+                // A call to payments, which sends no spans, with internal children of its own (connecting, resolving).
+                WithAttributes(Span(TraceC, "0000000000000002", T0.AddSeconds(10), 50, parent: "0000000000000001", service: "shop", kind: SpanKinds.Client), ("peer.service", "payments")),
+                Span(TraceC, "0000000000000003", T0.AddSeconds(10), 5, parent: "0000000000000002", service: "shop", kind: SpanKinds.Internal),
+            },
+            new[]
+            {
+                // Shop calling itself: a client span whose child is a server span in the same service.
+                WithAttributes(Span(TraceC, "0000000000000004", T0.AddSeconds(11), 30, parent: "0000000000000001", service: "shop", kind: SpanKinds.Client), ("server.address", "shop.internal")),
+                Span(TraceC, "0000000000000005", T0.AddSeconds(11), 20, parent: "0000000000000004", service: "shop", kind: SpanKinds.Server),
+                Span(TraceC, "0000000000000006", T0.AddSeconds(11), 2, parent: "0000000000000005", service: "shop", kind: SpanKinds.Internal),
+                // A span that names itself as its parent is a root.
+                Span(TraceD, "0000000000000007", T0.AddSeconds(12), 10, parent: "0000000000000007", service: "loner", kind: SpanKinds.Server),
+            });
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.Equal(
+            ["shop -> service:payments 1 50", "shop -> service:shop 1 20"],
+            map.Edges.Select(e => $"{e.Source} -> {e.TargetKind}:{e.Target} {e.Stats.Requests} {e.Stats.P50Ns / 1e6}"));
+        // Shop's root and the server span of its call to itself.
+        Assert.Equal(
+            ["service:shop 2", "service:loner 1", "service:payments 1"],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
+    }
+
+    [Fact]
+    public async Task The_service_map_defaults_to_the_maximum_range_when_shorter_than_an_hour()
+    {
+        var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRange"] = "00:30:00" });
+
+        var map = await ServiceMapAsync(data, $"to={Uri.EscapeDataString(T0.AddHours(1).ToString("O"))}");
+
+        Assert.Equal((T0.AddMinutes(30), T0.AddHours(1)), (map.From, map.To));
+        var now = await ServiceMapAsync(data, "");
+        Assert.Equal(TimeSpan.FromMinutes(30), now.To - now.From);
     }
 
     [Fact]
@@ -86,6 +147,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(("frontend", "checkout", ServiceMapNodeKinds.Service, 1L), (edge.Source, edge.Target, edge.TargetKind, edge.Stats.Requests));
         // Frontend has no entry span in the range (no numbers); checkout has the call and the root at the end.
         Assert.Equal(["service:checkout 2", "service:frontend "], map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
+        // Every node with calls is in the map, so frontend isn't one the limit left out.
+        Assert.DoesNotContain(map.Nodes, n => n.Truncated);
     }
 
     [Fact]
@@ -99,7 +162,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.True(map.Truncated);
         // The busiest edge and node, and the edge's other end without numbers.
         Assert.Equal([("frontend", "checkout")], map.Edges.Select(e => (e.Source, e.Target)));
-        Assert.Equal([("checkout", true), ("frontend", false)], map.Nodes.Select(n => (n.Name, n.Stats is not null)));
+        Assert.Equal([("checkout", true, false), ("frontend", false, true)], map.Nodes.Select(n => (n.Name, n.Stats is not null, n.Truncated)));
 
         // No from: the hour before to (or now).
         var hour = await ServiceMapAsync(data, $"to={Uri.EscapeDataString(T0.AddHours(1).ToString("O"))}");

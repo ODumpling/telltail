@@ -1471,8 +1471,12 @@ export type ServiceMapNodeKind = 'service' | 'database' | 'messaging' | 'externa
 /** Calls in the range; percentile durations in nanoseconds. */
 export type ServiceMapStats = { requests: number; errors: number; p50Ns: number; p95Ns: number; p99Ns: number }
 
-/** A node; `name` null is the service of spans without one; `stats` null when it has no calls of its own in the range. */
-export type ServiceMapNode = { name: string | null; kind: ServiceMapNodeKind; stats: ServiceMapStats | null }
+/**
+ * A node; `name` null is the service of spans without one. `stats` is null for a node added as the end of a call:
+ * `truncated` when the map has more nodes than its limit and this one isn't among the busiest, else it has no calls of
+ * its own in the range (it only calls others).
+ */
+export type ServiceMapNode = { name: string | null; kind: ServiceMapNodeKind; stats: ServiceMapStats | null; truncated: boolean }
 
 /** Calls from service `source` to the node (`targetKind`, `target`). */
 export type ServiceMapEdge = { source: string | null; target: string | null; targetKind: ServiceMapNodeKind; stats: ServiceMapStats }
