@@ -1,0 +1,66 @@
+# Service map
+
+**Service map** (in the sidebar, or from the Traces page, for its time range) draws the services that sent [spans](/features/traces) in a time range and the calls between them, from the spans' parent and child links. No setup: it works on the spans you already send, on both storage backends.
+
+## How calls are found
+
+- **Between services**: a span whose parent is in another service is a call from the parent's service to the span's. Its requests, errors and latency are the child span's: on a usual client span → server span pair, the server's view of the call.
+- **Within a service**: a `Server` or `Consumer` span whose parent is a `Client` or `Producer` span of the same service is a call from the service to itself, drawn as a loop on its node. So a producer whose consumer is in the same service shows as a loop too, and the messaging system between them isn't drawn.
+- **To something that sends no spans** (a database, a queue, a third-party API, a service without tracing): a `Client` or `Producer` span is a call to the first of these attributes it has, as text, unless one of its children shows who answered:
+
+| Attribute | Node |
+| --- | --- |
+| `peer.service` | A service of that name (the same node as the service, if it sends spans too) |
+| `db.system.name`, then `db.system` | A database, e.g. `postgresql` |
+| `messaging.system` | A messaging system, e.g. `kafka` |
+| `server.address`, then `net.peer.name` | An external host |
+
+  Those calls are measured by the client span. A child in another service, a `Server` or `Consumer` child, or a `Client` or `Producer` child that names a target itself (one of the attributes above) hides the call: the service that answered it is counted by the rules above, and of nested client or producer spans (an HTTP client span inside an SDK's client span, say) the innermost that names a target counts. One that names only an address (`server.address` or `net.peer.name`) inside a client or producer span naming `peer.service` is a call to that service, measured by the inner span, when it is in that span's service or has none (a span of another service makes its own call). One without a service is a call from the service of the span around it. `Internal` or unspecified children in the client's own service or without a service, such as connection or DNS lookup spans, don't hide the call, and nor do client or producer children in its own service that name no target. A client span with none of the attributes isn't shown.
+
+  A few shapes still count one call twice, once by the outer client span and once by what is inside it:
+
+  - a client span inside an internal span (a retry, say) inside another client span;
+  - a server span of another service inside an internal span inside a client span;
+  - a server or consumer span inside a client or producer span that names no target, inside one that names one.
+
+  A client or producer span without a service takes the service of the span around it only as a call to something that sends no spans. Under a span of `s1`, a server span of `s2` inside a client span without a service is a call from **unknown** to `s2`; and a span of `s1` inside a client span without a service (one that answers no call) hides that span's call and is a call from **unknown** to `s1`.
+
+A **node's** numbers are the requests it handled: for a service, its entry spans (spans with no parent, a parent that isn't stored, a parent in another service, or a client or producer parent calling the service itself); for something that sends no spans, the calls to it. A service that only called others in the range shows without numbers. These aren't the requests on **Services** ([service performance](/features/service-performance#what-counts-as-a-request)), which counts every `Server` or `Consumer` span and every root without looking at parents: an internal or client span whose parent is in another service counts here only, and a server or consumer span whose parent is another span of its own service (not a client or producer span) counts there only. Spans without a service are one node, **unknown**; a span without a service under a span of a service is a call into it only when it is a `Server` or `Consumer` span.
+
+Requests and errors are counts in the range (an error is a span with status `Error`); the rate is requests per second over the range. Latency is the 50th, 95th and 99th percentile duration, interpolated between the closest values.
+
+Calls that start just before the range are still attributed to their caller, and a call at the end of the range is still matched with a child that starts just after it: parents and children are looked up 5 minutes either side of the range. A span sent more than once counts once, as its first stored copy among the copies starting in that lookup window. A span that names itself as its parent counts as one without a parent.
+
+## The map
+
+Services are laid out left to right by call depth: callers to the left of what they call. Hover a node or edge to highlight it; click it to see its requests, rate, errors and latency, with links to the matching traces in the same time range:
+
+- a service: traces with a span in it, or a client span naming it in `peer.service` (`` @Service = 'checkout' or `peer.service` = 'checkout' ``);
+- a call between services: traces with a span of the called service, or a client span of the caller (or without a service) naming it in `peer.service` (trace search matches one span at a time, so it can't ask for a caller span and a callee span together);
+- a call to something that sends no spans: traces with the caller's client or producer spans naming it, or such spans without a service, which the map counts as the caller's (`` (@Service = 'checkout' or not has(@Service)) and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql') ``);
+- with **View failed traces**, only traces where one of those spans failed (`... and @Status = 'Error'`).
+
+From the keyboard, Tab to the map and move between nodes with the arrow keys (Home and End for the first and last); Enter opens a node's details, which list its calls to open in turn (focus moves to the call's details), and Escape or **Close details** closes them, returning focus to the map. Each node's name, read out, includes its requests, error rate and p95 latency. Large maps scroll; there's no zoom yet.
+
+The map shows the 1000 busiest nodes, plus the other ends of the kept edges, and the 1000 busiest edges (or `Query:MaxRows`, if lower), and says when it left others out. An end added that way that isn't among the busiest nodes shows **Not among the busiest**, without numbers (unless it is the next busiest, whose numbers the server has). Until you pick a range (also when opened from the Traces page set to **All time**), the page maps the last hour (or `Query:MaxRange`, when that's shorter) and shows the times it covered. Like other queries it stops at `Query:Timeout` and can't cover more than `Query:MaxRange`; if it times out, pick a shorter range.
+
+## API
+
+`GET /api/traces/service-map?from=&to=` (a signed-in user or a read API key). `to` defaults to now and `from` to an hour before `to` (or `Query:MaxRange` before it, when that's shorter); `from` must be before `to`.
+
+```json
+{
+  "from": "2026-12-03T12:00:00+00:00",
+  "to": "2026-12-03T13:00:00+00:00",
+  "nodes": [
+    { "name": "checkout", "kind": "service", "stats": { "requests": 1200, "errors": 3, "p50Ns": 41000000, "p95Ns": 180000000, "p99Ns": 420000000 }, "truncated": false },
+    { "name": "postgresql", "kind": "database", "stats": { "requests": 3400, "errors": 0, "p50Ns": 900000, "p95Ns": 5200000, "p99Ns": 11000000 }, "truncated": false }
+  ],
+  "edges": [
+    { "source": "checkout", "target": "postgresql", "targetKind": "database", "stats": { "requests": 3400, "errors": 0, "p50Ns": 900000, "p95Ns": 5200000, "p99Ns": 11000000 } }
+  ],
+  "truncated": false
+}
+```
+
+`kind` and `targetKind` are `service`, `database`, `messaging` or `external`; `source` is always a service. A `name`, `source` or `target` of `null` is the service of spans without one. A node added only as the other end of a kept edge has `stats: null` (unless it is the next busiest node past the limit, which keeps its `stats`): with `truncated: true` when the map has more nodes than the limit and it isn't among the busiest (any calls it has are left out), otherwise because it has no calls of its own in the range (it only calls others). Nodes and edges are busiest first; durations are in nanoseconds.

@@ -36,6 +36,10 @@ A trace with more than 10000 spans shows the earliest 10000.
 
 **Services** shows request rate, errors and latency per service and operation, compared with the previous period, with a latency histogram whose bars open the matching traces. See [Service performance](/features/service-performance).
 
+## Service map
+
+**Service map** draws the services in a time range and the calls between them, with request rate, error rate and latency per service and call. See [Service map](/features/service-map).
+
 ## How spans are stored
 
 | OTLP | Stored as |
@@ -54,3 +58,4 @@ An API key's applied properties are added to span attributes too; its minimum le
 - `GET /api/traces?filter=&from=&to=&sort=start|duration&limit=` → `{ traces, truncated }`
 - `GET /api/traces/{traceId}` → `{ traceId, spans, truncated }` (400 unless 32 hex digits, 404 if unknown)
 - `GET /api/traces/services` and `/api/traces/services/{service}/operations|latency|series` (see [Service performance](/features/service-performance#api))
+- `GET /api/traces/service-map?from=&to=` → `{ from, to, nodes, edges, truncated }` (see [Service map](/features/service-map))

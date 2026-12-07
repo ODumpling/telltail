@@ -45,6 +45,20 @@ public interface ISqlDialect
     string JsonValue(string column, string path, SqlType type);
 
     /// <summary>
+    /// The value to bind (as a <see cref="SqlType.String"/> parameter, never inlined) for the top-level member named
+    /// <paramref name="key"/> of a JSON object, read with <see cref="JsonMemberString"/>.
+    /// </summary>
+    string JsonMember(string key);
+
+    /// <summary>
+    /// SQL expression for the string value of a top-level member of the JSON object in <paramref name="column"/>
+    /// (<paramref name="member"/> a placeholder bound to <see cref="JsonMember"/>'s value); NULL when the member is
+    /// missing or isn't a JSON string. The same as <see cref="JsonValue"/> as a <see cref="SqlType.String"/> at the path
+    /// of that one key, without the walk a path of any length takes: far less to plan where many are read in one query.
+    /// </summary>
+    string JsonMemberString(string column, string member);
+
+    /// <summary>
     /// SQL expression: the text value of <paramref name="key"/> (a placeholder bound to a <see cref="SqlType.String"/>)
     /// in the text-to-text map <paramref name="column"/>; NULL when the key is missing.
     /// </summary>

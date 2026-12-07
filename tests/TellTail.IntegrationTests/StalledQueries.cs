@@ -72,6 +72,9 @@ public sealed class StalledQueries(IEventQuery events, ITraceQuery traces, IServ
     public Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default) =>
         RunAsync(ct => traces.ListTracesAsync(search, ct), cancellationToken);
 
+    public Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default) =>
+        RunAsync(ct => traces.GetServiceMapAsync(query, ct), cancellationToken);
+
     private async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> query, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _started);
