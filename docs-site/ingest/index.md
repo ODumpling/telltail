@@ -31,6 +31,7 @@ For applications that only write log files, and for the systemd journal and the 
 | Message | `@Message` | The rendered message |
 | Message template | `@MessageTemplate` | The template before rendering (`User {UserId} signed in`); the message itself when none is sent |
 | Event type | `@EventType` | A 32-bit hash of the template, so all events from one log statement share it |
+| Pattern | `@Pattern` | The event's [log pattern](/features/log-patterns): its template, or its message with what varies masked, as a key |
 | Exception | `@Exception` | Exception text, if any |
 | Service, environment | `@Service`, `@Environment` | Which service emitted it, and where |
 | Trace and span ids | `@TraceId`, `@SpanId` | Link the event to a [trace](/features/traces) |

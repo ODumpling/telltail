@@ -85,7 +85,7 @@ public sealed class SegmentTests : IDisposable
         await duck.OpenAsync(Ct);
         Assert.Equal(
             ["timestamp", "ingested_at", "id", "level", "message_template", "message", "template_hash", "exception",
-             "service", "environment", "trace_id", "span_id", "attributes", "resource", "api_key_id"],
+             "service", "environment", "trace_id", "span_id", "attributes", "resource", "api_key_id", "pattern"],
             await Strings(duck, $"SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('{file}'))"));
         Assert.Equal(["ZSTD"], await Strings(duck, $"SELECT DISTINCT compression FROM parquet_metadata('{file}')"));
         Assert.Equal(

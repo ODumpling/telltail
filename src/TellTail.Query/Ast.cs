@@ -326,6 +326,12 @@ public enum BuiltIn
 
     /// <summary>Span duration in milliseconds, compared with a number (spans only).</summary>
     Duration,
+
+    /// <summary>
+    /// Log pattern: 16 lowercase hex digits naming what the event says, its message template or its message with what
+    /// varies masked; set at ingest (text, missing for events stored before patterns; events only).
+    /// </summary>
+    Pattern,
 }
 
 /// <summary>What a filter runs against: each target has its own built-ins (see <see cref="BuiltInExtensions.AppliesTo"/>).</summary>

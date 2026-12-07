@@ -12,7 +12,7 @@ The breakdown counts events only, not spans or metrics, and works on both embedd
 
 Compressed files can't be split by service or level, so the breakdown estimates each event's size the same way on every store: its text **uncompressed**, as UTF-8 bytes, plus 36 bytes for its fixed-size fields:
 
-- level, message template, message, exception, service, environment, trace id and span id;
+- level, message template, message, exception, service, environment, trace id, span id and [pattern](/features/log-patterns);
 - the properties, as the JSON text the store keeps;
 - the keys and values of its resource attributes;
 - 36 bytes for its id (16), timestamp and ingest time (8 each) and event type (4).

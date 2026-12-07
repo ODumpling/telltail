@@ -40,6 +40,8 @@ public sealed partial class DuckDbEventStore
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR);
         UPDATE segments SET shredded = MAP {} WHERE shredded IS NULL;
         ALTER TABLE segments ADD COLUMN IF NOT EXISTS bloom VARCHAR;
+        ALTER TABLE segments ADD COLUMN IF NOT EXISTS format INTEGER;
+        UPDATE segments SET format = 0 WHERE format IS NULL;
         CREATE TABLE IF NOT EXISTS span_segments (
             id        UUID PRIMARY KEY,
             path      VARCHAR NOT NULL,
@@ -54,6 +56,8 @@ public sealed partial class DuckDbEventStore
         ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS shredded MAP(VARCHAR, VARCHAR);
         UPDATE span_segments SET shredded = MAP {} WHERE shredded IS NULL;
         ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS bloom VARCHAR;
+        ALTER TABLE span_segments ADD COLUMN IF NOT EXISTS format INTEGER;
+        UPDATE span_segments SET format = 0 WHERE format IS NULL;
         CREATE TABLE IF NOT EXISTS metric_segments (
             id        UUID PRIMARY KEY,
             path      VARCHAR NOT NULL,
@@ -67,16 +71,44 @@ public sealed partial class DuckDbEventStore
             shredded  MAP(VARCHAR, VARCHAR),
             bloom     VARCHAR
         );
+        ALTER TABLE metric_segments ADD COLUMN IF NOT EXISTS format INTEGER;
+        UPDATE metric_segments SET format = 0 WHERE format IS NULL;
         """;
 
     /// <summary>
     /// A signal's hot table, segment folder and catalog table. Span segments are sorted by trace id so a
     /// trace lookup reads one row group per file; their catalog <c>levels</c> are always empty.
     /// </summary>
-    private sealed record Signal(string Table, string Folder, string Catalog, string Columns, string Time, string SortKey, string Levels);
+    private sealed record Signal(string Table, string Folder, string Catalog, string Columns, string Time, string SortKey, string Levels)
+    {
+        /// <summary>
+        /// Columns segment files of older formats (<see cref="SegmentInfo.Format"/>) don't have: each one's name, DuckDB
+        /// type, and the format its files first hold it in.
+        /// </summary>
+        public IReadOnlyList<(string Name, string Type, int Since)> Added { get; init; } = [];
 
+        /// <summary>The columns a segment file of <paramref name="format"/> holds, in <see cref="Columns"/> order.</summary>
+        public string FileColumns(int format) =>
+            Added.All(a => a.Since <= format) ? Columns : string.Join(", ", ColumnList.Where(c => !Added.Any(a => a.Name == c && a.Since > format)));
+
+        /// <summary>
+        /// What a read selects from a segment file of <paramref name="format"/>: <see cref="Columns"/>, the ones the format
+        /// predates as NULL.
+        /// </summary>
+        public string ReadColumns(int format) =>
+            Added.All(a => a.Since <= format)
+                ? Columns
+                : string.Join(", ", ColumnList.Select(c => Added.FirstOrDefault(a => a.Name == c && a.Since > format) is { Name: not null } a ? $"NULL::{a.Type} AS {c}" : c));
+
+        private IEnumerable<string> ColumnList => Columns.Split(", ");
+    }
+
+    // Format 1 added the event's log pattern.
     private static readonly Signal EventSignal =
-        new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)");
+        new("events", SegmentsFolder, "segments", Columns, "timestamp", "service, timestamp", "list(DISTINCT level ORDER BY level)")
+        {
+            Added = [("pattern", "VARCHAR", 1)],
+        };
 
     private static readonly Signal SpanSignal =
         new("spans", SpanSegmentsFolder, "span_segments", SpanColumns, "start", "trace_id, start", "[]::VARCHAR[]");
@@ -86,7 +118,7 @@ public sealed partial class DuckDbEventStore
 
     private static readonly Signal[] Signals = [EventSignal, SpanSignal, MetricSignal];
 
-    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded, bloom";
+    private const string SegmentColumns = "id, path, min_ts, max_ts, rows, bytes, services, levels, sealed_at, shredded, bloom, format";
 
     private readonly SemaphoreSlim _sealLock = new(1, 1);
 
@@ -212,7 +244,8 @@ public sealed partial class DuckDbEventStore
                 reader.GetFieldValue<List<string>>(7),
                 reader.GetFieldValue<DateTimeOffset>(8),
                 ReadShredded(reader.IsDBNull(9) ? null : reader.GetFieldValue<Dictionary<string, string>>(9)),
-                GetNullableString(reader, 10)));
+                GetNullableString(reader, 10),
+                reader.IsDBNull(11) ? 0 : reader.GetInt32(11)));
         }
 
         return segments;
@@ -245,13 +278,13 @@ public sealed partial class DuckDbEventStore
         var commitStarted = false;
         try
         {
-            (relativePath, var bytes, var shredded, bloom) = await WriteSegmentFileAsync(
+            (relativePath, var bytes, var shredded, bloom, var format) = await WriteSegmentFileAsync(
                 connection, signal, signal.Table, where: null, [], id, sealedAt, cancellationToken);
 
             await using (var register = connection.CreateCommand())
             {
                 register.CommandText = RegisterSegmentSql(signal, signal.Table) + $"; DELETE FROM {signal.Table};";
-                AddRegisterParameters(register, id, relativePath, bytes, sealedAt, shredded, bloom);
+                AddRegisterParameters(register, id, relativePath, bytes, sealedAt, shredded, bloom, format);
                 await register.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -349,7 +382,7 @@ public sealed partial class DuckDbEventStore
             command.Parameters.Add(new DuckDBParameter("after_ts", after.Timestamp));
         }
 
-        command.CommandText = $"SELECT path, min_ts, max_ts, shredded FROM {catalog}"
+        command.CommandText = $"SELECT path, min_ts, max_ts, shredded, format FROM {catalog}"
             + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
             + (oldestFirst ? " ORDER BY min_ts, id" : " ORDER BY max_ts DESC, id DESC");
         AddTimeParameters(command, search.From, search.To);
@@ -362,15 +395,29 @@ public sealed partial class DuckDbEventStore
                 reader.GetString(0),
                 reader.GetFieldValue<DateTimeOffset>(1),
                 reader.GetFieldValue<DateTimeOffset>(2),
-                ReadShredded(reader.IsDBNull(3) ? null : reader.GetFieldValue<Dictionary<string, string>>(3))));
+                ReadShredded(reader.IsDBNull(3) ? null : reader.GetFieldValue<Dictionary<string, string>>(3)),
+                reader.IsDBNull(4) ? 0 : reader.GetInt32(4)));
         }
 
         return segments;
     }
 
-    /// <summary>A segment file a query reads, and the attributes it shreds.</summary>
+    /// <summary>A segment file a query reads, the attributes it shreds and its format (<see cref="SegmentInfo.Format"/>).</summary>
     private sealed record SegmentFile(
-        string Path, DateTimeOffset MinTimestamp, DateTimeOffset MaxTimestamp, IReadOnlyList<ShreddedProperty> Shredded);
+        string Path, DateTimeOffset MinTimestamp, DateTimeOffset MaxTimestamp, IReadOnlyList<ShreddedProperty> Shredded, int Format);
+
+    /// <summary>
+    /// The rows of segment files of <paramref name="signal"/> as one relation (parenthesized) with the signal's columns:
+    /// files of an older format read NULL for the columns they predate, so files of each format are read apart.
+    /// <paramref name="filename"/> adds the file's full path as <c>filename</c>.
+    /// </summary>
+    private string SegmentRows(Signal signal, IEnumerable<(string Path, int Format)> files, bool filename = false) =>
+        "(" + string.Join(" UNION ALL ", files
+            .GroupBy(f => Math.Min(f.Format, SegmentInfo.CurrentFormat))
+            .OrderBy(g => g.Key)
+            .Select(g =>
+                $"SELECT {signal.ReadColumns(g.Key)}{(filename ? ", filename" : "")} " +
+                $"FROM read_parquet([{string.Join(", ", g.Select(f => Literal(FullPath(f.Path))))}]{(filename ? ", filename = true" : "")})")) + ")";
 
     private static void AddTimeParameters(DuckDBCommand command, DateTimeOffset? from, DateTimeOffset? to)
     {

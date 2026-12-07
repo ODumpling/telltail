@@ -47,6 +47,13 @@ public sealed record LogEvent
     /// <summary>API key the event was ingested with, if any.</summary>
     public uint? ApiKeyId { get; init; }
 
+    /// <summary>
+    /// The event's log pattern (16 lowercase hex digits), set at ingest: from its message template, or for an event without
+    /// one from its message with what varies masked (<c>TellTail.Ingest.Text.EventPatterns</c>). Null for events stored
+    /// before patterns.
+    /// </summary>
+    public string? Pattern { get; init; }
+
     private static readonly IReadOnlyDictionary<string, JsonElement> EmptyAttributes = new Dictionary<string, JsonElement>();
     private static readonly IReadOnlyDictionary<string, string> EmptyResource = new Dictionary<string, string>();
 }

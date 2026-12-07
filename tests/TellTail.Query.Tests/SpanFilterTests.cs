@@ -32,6 +32,7 @@ public sealed class SpanFilterTests
     [Theory]
     [InlineData("@Level = 'Error'", TqlTarget.Spans, "Unknown span property @Level; use one of @Timestamp, @TraceId, @SpanId, @Service, @Environment, @Name, @Kind, @Status, @Duration")]
     [InlineData("@Message = 'x'", TqlTarget.Spans, "Unknown span property @Message")]
+    [InlineData("@Pattern = '0123456789abcdef'", TqlTarget.Spans, "Unknown span property @Pattern")]
     [InlineData("@Duration > 5", TqlTarget.Events, "Unknown built-in property @Duration")]
     [InlineData("@Status = 'Error'", TqlTarget.Events, "Unknown built-in property @Status")]
     [InlineData("@Duration > '5'", TqlTarget.Spans, "@Duration is in milliseconds")]

@@ -4,6 +4,11 @@ namespace TellTail.Storage.Embedded;
 /// <param name="Path">File path relative to the data folder, with forward slashes.</param>
 /// <param name="Shredded">Top-level attributes the file also stores as typed columns, by name.</param>
 /// <param name="Bloom">Its token bloom sidecar, relative like <paramref name="Path"/>; <c>null</c> when it has none.</param>
+/// <param name="Format">
+/// Which columns the file holds: <see cref="CurrentFormat"/>, or an older format, whose missing columns read NULL
+/// (0: written before log patterns, an event segment without <c>pattern</c>). Span and metric segments have the same
+/// columns in every format.
+/// </param>
 public sealed record SegmentInfo(
     Guid Id,
     string Path,
@@ -15,4 +20,9 @@ public sealed record SegmentInfo(
     IReadOnlyList<string> Levels,
     DateTimeOffset SealedAt,
     IReadOnlyList<ShreddedProperty> Shredded,
-    string? Bloom = null);
+    string? Bloom = null,
+    int Format = SegmentInfo.CurrentFormat)
+{
+    /// <summary>The format segment files are written in: 1, with the event's <c>pattern</c>.</summary>
+    public const int CurrentFormat = 1;
+}

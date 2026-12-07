@@ -179,7 +179,7 @@ public sealed partial class DuckDbEventStore
         await using (var count = connection.CreateCommand())
         {
             count.CommandText =
-                $"SELECT DISTINCT filename FROM read_parquet([{string.Join(", ", candidates.Keys.Select(Literal))}], filename = true) WHERE {expiry.Sql}";
+                $"SELECT DISTINCT filename FROM {SegmentRows(EventSignal, candidates.Values.Select(s => (s.Path, s.Format)), filename: true)} WHERE {expiry.Sql}";
             foreach (var parameter in expiry.Parameters)
             {
                 count.Parameters.Add(new DuckDBParameter(parameter.Name, parameter.Value));

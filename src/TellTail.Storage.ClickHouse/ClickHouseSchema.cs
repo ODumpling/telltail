@@ -155,7 +155,19 @@ public static class ClickHouseSchema
             ORDER BY (name, series_id, timestamp)
             SETTINGS materialize_ttl_recalculate_only = 1
             """);
+
+        // Log patterns: the key ingest gives every event (null for rows stored before). The bloom filter lets a pattern's
+        // lookups (filter or exclude it, its trend) skip granules.
+        yield return (5,
+            """
+            ALTER TABLE events
+                ADD COLUMN IF NOT EXISTS pattern Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_pattern pattern TYPE bloom_filter GRANULARITY 4
+            """);
     }
+
+    /// <summary>Every step's version, in order: a database migrated to the latest has these in <see cref="MigrationsTable"/>.</summary>
+    public static IReadOnlyList<int> Versions => [.. Steps().Select(s => s.Version)];
 
     private static string Identifier(string name) => "`" + name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("`", "\\`", StringComparison.Ordinal) + "`";
 }
