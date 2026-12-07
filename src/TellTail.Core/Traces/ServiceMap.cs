@@ -1,0 +1,112 @@
+namespace TellTail.Core.Traces;
+
+/// <summary>
+/// Parameters for <see cref="ITraceQuery.GetServiceMapAsync"/>: the services that handled spans starting in
+/// [<see cref="From"/>, <see cref="To"/>), and the calls between them.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A span is an <em>entry</em> into its service when it has no parent, its parent isn't stored, or its parent belongs to
+/// another service. A service node counts its entry spans; an entry span whose parent is in another service is also a
+/// call on the edge parent service → child service. Requests, errors and latency are the entry span's (on a typical
+/// client → server pair, the server span's).
+/// </para>
+/// <para>
+/// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span with no child span stored is a call to
+/// something that sends no spans, named by the first string attribute it has of <c>peer.service</c> (a
+/// <see cref="ServiceMapNodeKinds.Service"/>), <c>db.system.name</c> or <c>db.system</c> (a
+/// <see cref="ServiceMapNodeKinds.Database"/>), <c>messaging.system</c> (<see cref="ServiceMapNodeKinds.Messaging"/>),
+/// then <c>server.address</c> or <c>net.peer.name</c> (<see cref="ServiceMapNodeKinds.External"/>). Those calls are
+/// measured by the client span, and are the target node's own numbers when it sends no spans.
+/// </para>
+/// <para>
+/// Parents and children are looked up <see cref="Margin"/> either side of the range (a call starting just before the
+/// range, a child starting just after it); a span sent more than once counts once, as its first stored copy among those.
+/// </para>
+/// </remarks>
+public sealed record ServiceMapQuery
+{
+    /// <summary>Most nodes, and most edges, a map returns (the API takes at most <c>Query:MaxRows</c>).</summary>
+    public const int DefaultLimit = 1000;
+
+    /// <summary>The range the API maps when the request gives no <c>from</c>: this long before <c>to</c>.</summary>
+    public static readonly TimeSpan DefaultRange = TimeSpan.FromHours(1);
+
+    /// <summary>How far either side of the range parents and children are looked up.</summary>
+    public static readonly TimeSpan Margin = TimeSpan.FromMinutes(5);
+
+    public required DateTimeOffset From { get; init; }
+
+    public required DateTimeOffset To { get; init; }
+
+    /// <summary>Most nodes and most edges, the busiest first.</summary>
+    public int Limit { get; init; } = DefaultLimit;
+
+    /// <summary>Where parents and children are looked up: the range widened by <see cref="Margin"/>, within the representable times.</summary>
+    public (DateTimeOffset From, DateTimeOffset To) LookupWindow =>
+        (From - DateTimeOffset.MinValue > Margin ? From - Margin : DateTimeOffset.MinValue,
+         DateTimeOffset.MaxValue - To > Margin ? To + Margin : DateTimeOffset.MaxValue);
+}
+
+/// <summary>What a service map node stands for.</summary>
+public static class ServiceMapNodeKinds
+{
+    /// <summary>A service: one that sends spans (<c>service.name</c>), or one named by its callers' <c>peer.service</c>.</summary>
+    public const string Service = "service";
+
+    /// <summary>A database named by its callers' <c>db.system.name</c> / <c>db.system</c>.</summary>
+    public const string Database = "database";
+
+    /// <summary>A messaging system named by its producers' <c>messaging.system</c>.</summary>
+    public const string Messaging = "messaging";
+
+    /// <summary>A host named by its callers' <c>server.address</c> / <c>net.peer.name</c>.</summary>
+    public const string External = "external";
+}
+
+/// <summary>
+/// Calls in the range: how many, how many failed (status <see cref="SpanStatuses.Error"/>), and the 50th, 95th and 99th
+/// percentile durations in nanoseconds (interpolated linearly between the closest ranks).
+/// </summary>
+public sealed record ServiceMapStats(long Requests, long Errors, double P50Ns, double P95Ns, double P99Ns);
+
+/// <summary>
+/// A node: a service (<paramref name="Name"/> null for spans without one) or something its calls reach. A node with no
+/// calls of its own in the range (only calling others) has null <paramref name="Stats"/>.
+/// </summary>
+public sealed record ServiceMapNode(string? Name, string Kind, ServiceMapStats? Stats);
+
+/// <summary>Calls from service <paramref name="Source"/> to node (<paramref name="TargetKind"/>, <paramref name="Target"/>).</summary>
+public sealed record ServiceMapEdge(string? Source, string? Target, string TargetKind, ServiceMapStats Stats);
+
+/// <summary>
+/// A service map: nodes and edges, each busiest first. <paramref name="Truncated"/> when the limit left out nodes or
+/// edges with calls.
+/// </summary>
+public sealed record ServiceMap(IReadOnlyList<ServiceMapNode> Nodes, IReadOnlyList<ServiceMapEdge> Edges, bool Truncated)
+{
+    /// <summary>
+    /// The map of the first <paramref name="limit"/> of <paramref name="nodes"/> (those with calls, busiest first) and of
+    /// <paramref name="edges"/> (busiest first), truncated when either has more; plus, after the nodes, one without
+    /// <see cref="ServiceMapNode.Stats"/> for every end of a kept edge that isn't among them (a service that only called
+    /// others in the range, or a node the limit left out).
+    /// </summary>
+    public static ServiceMap Create(IReadOnlyList<ServiceMapNode> nodes, IReadOnlyList<ServiceMapEdge> edges, int limit)
+    {
+        var keptEdges = edges.Take(limit).ToList();
+        var all = nodes.Take(limit).ToList();
+        var known = all.Select(n => (n.Kind, n.Name)).ToHashSet();
+        foreach (var edge in keptEdges)
+        {
+            foreach (var (kind, name) in new[] { (ServiceMapNodeKinds.Service, edge.Source), (edge.TargetKind, edge.Target) })
+            {
+                if (known.Add((kind, name)))
+                {
+                    all.Add(new ServiceMapNode(name, kind, null));
+                }
+            }
+        }
+
+        return new ServiceMap(all, keptEdges, nodes.Count > limit || edges.Count > limit);
+    }
+}

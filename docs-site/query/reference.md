@@ -448,6 +448,7 @@ A word like `select`, `where`, `group`, `by`, `time`, `having`, `order` or `limi
 | Aggregate rows (`POST /api/query` `limit`) | default the query's `limit`, else 1000; max 10000 |
 | Traces per list (`GET /api/traces` `limit`) | default 100, max 1000 |
 | Spans per trace | 10000 |
+| Service map nodes and edges (`GET /api/traces/service-map`) | 1000 each |
 
 The server can lower these and add a timeout and a maximum time range with the `Query:*` [settings](/reference/configuration#query).
 

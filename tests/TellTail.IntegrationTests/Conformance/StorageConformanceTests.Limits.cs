@@ -108,6 +108,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         const string wider = "from=2026-12-03T10:00:00Z&to=2026-12-03T11:00:01Z";
 
         Assert.Equal(2, (await data.PageAsync("?" + within)).Events.Count);
+        Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync("/api/traces/service-map?" + within, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync("/api/traces/service-map", Ct)).StatusCode);
         foreach (var query in new[] { "", "?" + wider, "?to=2026-12-03T11:00:00Z", "?from=2026-01-01T00:00:00Z" })
         {
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events" + query, Ct));
@@ -116,6 +118,8 @@ public abstract partial class StorageConformanceTests<TBackend>
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
             if (query.Contains("from=", StringComparison.Ordinal))
             {
+                // The service map defaults to the hour before to.
+                await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces/service-map" + query, Ct));
                 // Usage defaults to the last 24 hours, or Query:MaxRange when shorter.
                 await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/admin/storage/usage?by=time&" + query.TrimStart('?'), Ct));
             }
@@ -175,6 +179,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("properties", () => new HttpRequestMessage(HttpMethod.Get, "/api/properties")),
         ("traces list", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces")),
         ("traces detail", () => new HttpRequestMessage(HttpMethod.Get, $"/api/traces/{TraceId}")),
+        ("service map", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/service-map")),
         ("storage usage", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=service")),
         ("storage usage by signal", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=signal")),
     ];

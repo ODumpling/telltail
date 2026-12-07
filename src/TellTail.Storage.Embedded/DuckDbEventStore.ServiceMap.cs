@@ -1,0 +1,125 @@
+using DuckDB.NET.Data;
+using TellTail.Core.Events;
+using TellTail.Core.Traces;
+using TellTail.Query;
+using TellTail.Query.Sql;
+
+namespace TellTail.Storage.Embedded;
+
+// The service map: one pass over the spans of the lookup window, no join (see GetServiceMapAsync).
+public sealed partial class DuckDbEventStore
+{
+    /// <inheritdoc />
+    /// <remarks>
+    /// Hot spans plus the span segments that overlap the lookup window, each span once (the first copy, as
+    /// <see cref="GetTraceAsync"/>). Instead of joining spans to their parents, each span is read twice, keyed by its own
+    /// id and by its parent's, and a window over (trace, key) gives a child its parent's service and a span whether it has
+    /// a child: one sort, which DuckDB spills to disk, however many spans the window holds.
+    /// </remarks>
+    public async Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default)
+    {
+        using var lease = _reaper.Enter();
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+
+        var (windowFrom, windowTo) = query.LookupWindow;
+        var segments = await ListSegmentsToSearchAsync(
+            connection, new EventSearch { From = windowFrom, To = windowTo }, cancellationToken, SpanSignal.Catalog);
+        const string Columns = "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, attributes, service, ingested_at";
+        var source = segments.Count == 0
+            ? $"SELECT {Columns} FROM spans"
+            : $"SELECT {Columns} FROM spans UNION ALL SELECT {Columns} FROM read_parquet([{string.Join(", ", segments.Select(f => Literal(FullPath(f.Path))))}])";
+
+        await using var command = connection.CreateCommand();
+        var dialect = DuckDbDialect.Instance;
+        string Attribute(string name)
+        {
+            var parameter = "attr_" + command.Parameters.Count;
+            command.Parameters.Add(new DuckDBParameter(parameter, dialect.JsonPath([name])));
+            return $"nullif({dialect.JsonValue("attributes", dialect.Parameter(parameter, SqlType.String), SqlType.String)}, '')";
+        }
+
+        // Of a client or producer span: what it calls when nothing it calls sends spans (ServiceMapQuery).
+        string Outgoing(params string[] names) =>
+            $"CASE WHEN kind IN ('{SpanKinds.Client}', '{SpanKinds.Producer}') THEN coalesce({string.Join(", ", names.Select(Attribute))}) END";
+
+        command.CommandText =
+            $"""
+            WITH copies AS (
+                SELECT trace_id, span_id, parent_span_id, service, duration_ns, status,
+                       start >= $from AND start < $to AS in_range,
+                       {Outgoing("peer.service")} AS peer,
+                       {Outgoing("db.system.name", "db.system")} AS db,
+                       {Outgoing("messaging.system")} AS messaging,
+                       {Outgoing("server.address", "net.peer.name")} AS address
+                FROM ({source})
+                WHERE start >= $window_from AND start < $window_to
+                QUALIFY row_number() OVER (PARTITION BY trace_id, span_id ORDER BY {FirstCopyOrder}) = 1
+            ),
+            linked AS (
+                SELECT *,
+                       max(CASE WHEN is_child = 0 THEN 1 ELSE 0 END) OVER w AS parent_found,
+                       max(CASE WHEN is_child = 0 THEN service END) OVER w AS parent_service,
+                       max(is_child) OVER w AS has_child
+                FROM (
+                    SELECT c.*, r.is_child, CASE WHEN r.is_child = 1 THEN c.parent_span_id ELSE c.span_id END AS link_id
+                    FROM copies c CROSS JOIN (VALUES (0), (1)) r(is_child)
+                    WHERE r.is_child = 0 OR c.parent_span_id IS NOT NULL
+                )
+                WINDOW w AS (PARTITION BY trace_id, link_id)
+            ),
+            calls AS (
+                SELECT CASE WHEN k.part = 0 THEN l.is_child = 1 AND l.parent_found = 1 ELSE true END AS has_source,
+                       CASE WHEN k.part = 0 THEN l.parent_service ELSE l.service END AS source,
+                       CASE WHEN k.part = 0 THEN l.service ELSE coalesce(l.peer, l.db, l.messaging, l.address) END AS target,
+                       CASE WHEN k.part = 0 OR l.peer IS NOT NULL THEN '{ServiceMapNodeKinds.Service}'
+                            WHEN l.db IS NOT NULL THEN '{ServiceMapNodeKinds.Database}'
+                            WHEN l.messaging IS NOT NULL THEN '{ServiceMapNodeKinds.Messaging}'
+                            ELSE '{ServiceMapNodeKinds.External}' END AS target_kind,
+                       l.duration_ns, l.status
+                FROM linked l CROSS JOIN (VALUES (0), (1)) k(part)
+                WHERE l.in_range AND CASE
+                    -- An entry span: a root, or a child whose parent isn't stored or is in another service.
+                    WHEN k.part = 0 THEN CASE WHEN l.is_child = 1 THEN l.parent_found = 0 OR l.parent_service IS DISTINCT FROM l.service
+                                              ELSE l.parent_span_id IS NULL END
+                    -- A call to something that sends no spans: a client or producer span without a child.
+                    ELSE l.is_child = 0 AND l.has_child = 0 AND coalesce(l.peer, l.db, l.messaging, l.address) IS NOT NULL
+                END
+            )
+            SELECT g.is_edge, CASE WHEN g.is_edge THEN c.source END AS edge_source, c.target, c.target_kind,
+                   count(*) AS requests,
+                   count(*) FILTER (WHERE c.status = '{SpanStatuses.Error}') AS errors,
+                   quantile_cont(CAST(c.duration_ns AS DOUBLE), [0.5, 0.95, 0.99]) AS latency
+            FROM calls c CROSS JOIN (VALUES (false), (true)) g(is_edge)
+            WHERE NOT g.is_edge OR c.has_source
+            GROUP BY g.is_edge, edge_source, c.target, c.target_kind
+            QUALIFY row_number() OVER (PARTITION BY g.is_edge ORDER BY count(*) DESC, c.target_kind, c.target NULLS FIRST, edge_source NULLS FIRST) <= $limit
+            ORDER BY g.is_edge, requests DESC, c.target_kind, c.target NULLS FIRST, edge_source NULLS FIRST
+            """;
+        command.Parameters.Add(new DuckDBParameter("from", query.From));
+        command.Parameters.Add(new DuckDBParameter("to", query.To));
+        command.Parameters.Add(new DuckDBParameter("window_from", windowFrom));
+        command.Parameters.Add(new DuckDBParameter("window_to", windowTo));
+        command.Parameters.Add(new DuckDBParameter("limit", query.Limit + 1));
+
+        var nodes = new List<ServiceMapNode>();
+        var edges = new List<ServiceMapEdge>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var latency = reader.GetFieldValue<List<double>>(6);
+            var stats = new ServiceMapStats(reader.GetInt64(4), reader.GetInt64(5), latency[0], latency[1], latency[2]);
+            var (target, kind) = (GetNullableString(reader, 2), reader.GetString(3));
+            if (reader.GetBoolean(0))
+            {
+                edges.Add(new ServiceMapEdge(GetNullableString(reader, 1), target, kind, stats));
+            }
+            else
+            {
+                nodes.Add(new ServiceMapNode(target, kind, stats));
+            }
+        }
+
+        return ServiceMap.Create(nodes, edges, query.Limit);
+    }
+}

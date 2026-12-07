@@ -1,0 +1,180 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using TellTail.Core.Traces;
+using TellTail.Server;
+
+namespace TellTail.IntegrationTests;
+
+/// <summary>The service map (<c>GET /api/traces/service-map</c>): edges, nodes and their numbers from stored spans.</summary>
+public abstract partial class StorageConformanceTests<TBackend>
+{
+    private const string TraceC = "11111111111111111111111111111111";
+    private const string TraceD = "22222222222222222222222222222222";
+    private const string TraceE = "33333333333333333333333333333333";
+    private const string TraceF = "44444444444444444444444444444444";
+
+    private static string MapRange => $"from={Uri.EscapeDataString(T0.ToString("O"))}&to={Uri.EscapeDataString(T0.AddHours(1).ToString("O"))}";
+
+    [Fact]
+    public async Task The_service_map_derives_edges_and_nodes_from_parent_and_child_spans()
+    {
+        var data = await ServiceMapDatasetAsync();
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.False(map.Truncated);
+        Assert.Equal((T0, T0.AddHours(1)), (map.From, map.To));
+        Assert.Equal(
+            [
+                "frontend -> service:checkout 3/1",
+                "checkout -> database:postgresql 1/0",
+                "checkout -> external:api.example.com 1/1",
+                "checkout -> messaging:kafka 1/0",
+                "(none) -> service:checkout 1/0",
+                "frontend -> service:payments 1/0",
+            ],
+            map.Edges.Select(e => $"{e.Source ?? "(none)"} -> {e.TargetKind}:{e.Target} {e.Stats.Requests}/{e.Stats.Errors}"));
+        Assert.Equal(
+            [
+                "service:checkout 5/1",
+                "service:frontend 2/0",
+                "database:postgresql 1/0",
+                "external:api.example.com 1/1",
+                "messaging:kafka 1/0",
+                "service:(none) 1/0",
+                "service:payments 1/0",
+            ],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name ?? "(none)"} {n.Stats?.Requests}/{n.Stats?.Errors}"));
+
+        // Latency is the entry (server) span's: 60, 90 and 120 ms on frontend -> checkout, interpolated between ranks.
+        var call = map.Edges[0].Stats;
+        Assert.Equal(90e6, call.P50Ns, 1);
+        Assert.Equal(117e6, call.P95Ns, 1);
+        Assert.Equal(119.4e6, call.P99Ns, 1);
+        // Of a call to something that sends no spans, the client span's.
+        Assert.Equal(20e6, map.Edges[1].Stats.P50Ns, 1);
+        // A node's: its entry spans (10, 40, 60, 90, 120 ms), whether or not their parent is stored.
+        var checkout = map.Nodes[0].Stats!;
+        Assert.Equal((60e6, 114e6), (checkout.P50Ns, checkout.P95Ns), new TupleTolerance(1));
+    }
+
+    [Fact]
+    public async Task The_service_map_looks_up_parents_and_children_just_outside_the_range()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                // A long request that starts before the range: its call into the range still counts, from frontend.
+                Span(TraceC, "0000000000000001", T0.AddMinutes(-2), 300_000, service: "frontend"),
+                Span(TraceC, "0000000000000002", T0.AddMinutes(-2), 300_000, parent: "0000000000000001", service: "frontend", kind: SpanKinds.Client),
+            },
+            new[]
+            {
+                Span(TraceC, "0000000000000003", T0.AddSeconds(30), 90, parent: "0000000000000002", service: "checkout"),
+                // A call at the end of the range whose server span starts after it: answered by a service that sends
+                // spans, so not a call to inventory as an uninstrumented peer, and the call itself is outside the range.
+                Span(TraceD, "0000000000000004", T0.AddHours(1).AddSeconds(-2), 10, service: "checkout"),
+                WithAttributes(Span(TraceD, "0000000000000005", T0.AddHours(1).AddSeconds(-1), 5_000, parent: "0000000000000004", service: "checkout", kind: SpanKinds.Client), ("peer.service", "inventory")),
+                Span(TraceD, "0000000000000006", T0.AddHours(1).AddSeconds(1), 3_000, parent: "0000000000000005", service: "inventory"),
+            });
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        var edge = Assert.Single(map.Edges);
+        Assert.Equal(("frontend", "checkout", ServiceMapNodeKinds.Service, 1L), (edge.Source, edge.Target, edge.TargetKind, edge.Stats.Requests));
+        // Frontend has no entry span in the range (no numbers); checkout has the call and the root at the end.
+        Assert.Equal(["service:checkout 2", "service:frontend "], map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
+    }
+
+    [Fact]
+    public async Task The_service_map_caps_nodes_and_edges_and_defaults_to_the_last_hour()
+    {
+        var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRows"] = "1" });
+        await Backend.SeedAsync(data, ServiceMapSpans().ToArray());
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.True(map.Truncated);
+        // The busiest edge and node, and the edge's other end without numbers.
+        Assert.Equal([("frontend", "checkout")], map.Edges.Select(e => (e.Source, e.Target)));
+        Assert.Equal([("checkout", true), ("frontend", false)], map.Nodes.Select(n => (n.Name, n.Stats is not null)));
+
+        // No from: the hour before to (or now).
+        var hour = await ServiceMapAsync(data, $"to={Uri.EscapeDataString(T0.AddHours(1).ToString("O"))}");
+        Assert.Equal((T0, T0.AddHours(1)), (hour.From, hour.To));
+        var now = await ServiceMapAsync(data, "");
+        Assert.Equal(TimeSpan.FromHours(1), now.To - now.From);
+        Assert.Empty(now.Edges);
+
+        var backwards = await data.Client.GetAsync($"/api/traces/service-map?from={Uri.EscapeDataString(T0.ToString("O"))}&to={Uri.EscapeDataString(T0.ToString("O"))}", Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, backwards.StatusCode);
+        Assert.True((await backwards.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("from", out _));
+    }
+
+    private Task<Dataset> ServiceMapDatasetAsync()
+    {
+        var spans = ServiceMapSpans().ToList();
+        // Batches split parents from children, so edges join hot spans with segments (embedded).
+        return Backend.DatasetAsync("service-map", spans[..5].ToArray(), spans[5..12].ToArray(), spans[12..].ToArray());
+    }
+
+    /// <summary>
+    /// frontend → checkout (3 calls, 1 failed), checkout → postgresql (a client span with db.system and no child),
+    /// frontend → payments (peer.service), checkout → kafka (a producer), checkout → api.example.com (server.address,
+    /// failed), a service-less root → checkout, and spans the map leaves out.
+    /// </summary>
+    private static IEnumerable<Span> ServiceMapSpans()
+    {
+        // Trace A: frontend → checkout → postgresql; an internal checkout span is no call.
+        yield return Span(TraceA, "000000000000000a", T0, 100, service: "frontend");
+        yield return Span(TraceA, "000000000000000b", T0.AddMilliseconds(1), 80, parent: "000000000000000a", service: "frontend", kind: SpanKinds.Client);
+        // Outside the range and the margin.
+        yield return Span(TraceE, "00000000000000e1", T0.AddMinutes(-10), 50, service: "frontend");
+        yield return Span(TraceE, "00000000000000e2", T0.AddMinutes(-10), 50, parent: "00000000000000e1", service: "checkout");
+        // A client span calling payments, which sends no spans.
+        yield return WithAttributes(Span(TraceB, "000000000000001b", T0.AddSeconds(1), 150, parent: "000000000000001a", service: "frontend", kind: SpanKinds.Client), ("peer.service", "payments"), ("server.address", "payments.internal"));
+
+        yield return Span(TraceA, "000000000000000c", T0.AddMilliseconds(2), 60, parent: "000000000000000b", service: "checkout");
+        yield return WithAttributes(Span(TraceA, "000000000000000d", T0.AddMilliseconds(3), 20, parent: "000000000000000c", service: "checkout", kind: SpanKinds.Client), ("db.system", "postgresql"), ("server.address", "db.internal"));
+        yield return Span(TraceA, "000000000000000e", T0.AddMilliseconds(4), 5, parent: "000000000000000c", service: "checkout", kind: SpanKinds.Internal);
+        // Trace B: frontend → checkout (failed).
+        yield return Span(TraceB, "000000000000001a", T0.AddSeconds(1), 200, service: "frontend");
+        yield return Span(TraceB, "000000000000001c", T0.AddSeconds(1), 130, parent: "000000000000001a", service: "frontend", kind: SpanKinds.Client);
+        yield return Span(TraceB, "000000000000001d", T0.AddSeconds(1), 120, parent: "000000000000001c", service: "checkout", status: SpanStatuses.Error);
+        // Trace C: checkout called by something that sends no spans; a producer and two client spans.
+        yield return Span(TraceC, "000000000000002a", T0.AddSeconds(2), 40, parent: "00000000000000ff", service: "checkout");
+
+        yield return WithAttributes(Span(TraceC, "000000000000002b", T0.AddSeconds(2), 5, parent: "000000000000002a", service: "checkout", kind: SpanKinds.Producer), ("messaging.system", "kafka"));
+        yield return WithAttributes(Span(TraceC, "000000000000002c", T0.AddSeconds(2), 30, parent: "000000000000002a", service: "checkout", kind: SpanKinds.Client, status: SpanStatuses.Error), ("server.address", "api.example.com"), ("db.system", ""));
+        // Nothing names what it calls.
+        yield return WithAttributes(Span(TraceC, "000000000000002d", T0.AddSeconds(2), 30, parent: "000000000000002a", service: "checkout", kind: SpanKinds.Client), ("server.port", "443"));
+        // Trace D: a root without a service calls checkout.
+        yield return Span(TraceD, "000000000000003a", T0.AddSeconds(3), 10, service: null);
+        yield return Span(TraceD, "000000000000003b", T0.AddSeconds(3), 10, parent: "000000000000003a", service: "checkout");
+        // Trace F: a long frontend request from before the range calls checkout in the range.
+        yield return Span(TraceF, "000000000000004a", T0.AddMinutes(-2), 300_000, service: "frontend");
+        yield return Span(TraceF, "000000000000004b", T0.AddSeconds(5), 90, parent: "000000000000004a", service: "checkout");
+        // Resent with another service, status and duration: counts once, as first stored.
+        yield return Span(TraceB, "000000000000001d", T0.AddSeconds(1), 1, parent: "000000000000001c", service: "other") with { IngestedAt = T0.AddMinutes(1) };
+    }
+
+    private static Span WithAttributes(Span span, params (string Key, string Value)[] attributes) =>
+        span with { Attributes = attributes.ToDictionary(a => a.Key, a => JsonSerializer.SerializeToElement(a.Value)) };
+
+    private static async Task<TraceEndpoints.ServiceMapDto> ServiceMapAsync(Dataset data, string query)
+    {
+        var response = await data.Client.GetAsync($"/api/traces/service-map?{query}", Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<TraceEndpoints.ServiceMapDto>(Ct))!;
+    }
+
+    private sealed class TupleTolerance(double tolerance) : IEqualityComparer<(double, double)>
+    {
+        public bool Equals((double, double) x, (double, double) y) =>
+            Math.Abs(x.Item1 - y.Item1) <= tolerance && Math.Abs(x.Item2 - y.Item2) <= tolerance;
+
+        public int GetHashCode((double, double) obj) => 0;
+    }
+}

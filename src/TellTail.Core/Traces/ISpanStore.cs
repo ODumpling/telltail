@@ -26,6 +26,13 @@ public interface ITraceQuery
     /// in <see cref="TraceSearch.Sort"/> order; at most <see cref="TraceSearch.Limit"/>.
     /// </summary>
     Task<IReadOnlyList<TraceSummary>> ListTracesAsync(TraceSearch search, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The services with spans starting in the range and the calls between them (see <see cref="ServiceMapQuery"/>): at
+    /// most <see cref="ServiceMapQuery.Limit"/> nodes with calls and as many edges, the busiest first, plus a node for
+    /// every other end of those edges; truncated when there are more (<see cref="ServiceMap.Create"/>).
+    /// </summary>
+    Task<ServiceMap> GetServiceMapAsync(ServiceMapQuery query, CancellationToken cancellationToken = default);
 }
 
 /// <summary>Trace list order.</summary>

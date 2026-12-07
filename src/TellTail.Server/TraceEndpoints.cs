@@ -13,6 +13,7 @@ public static class TraceEndpoints
     public static RouteGroupBuilder MapTraceEndpoints(this RouteGroupBuilder api)
     {
         api.MapGet("/traces", List).WithName("ListTraces").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
+        api.MapGet("/traces/service-map", GetServiceMap).WithName("GetServiceMap").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         api.MapGet("/traces/{traceId}", GetTrace).WithName("GetTrace").RequireAuthorization(UserAuthentication.ReadPolicy).WithQueryLimits();
         return api;
     }
@@ -82,6 +83,37 @@ public static class TraceEndpoints
             ? TypedResults.NotFound()
             : TypedResults.Ok(new TraceDto(traceId, truncated ? spans.Take(max).ToList() : spans, truncated));
     }
+
+    /// <summary>
+    /// The services with spans starting in <c>from</c> (inclusive) to <c>to</c> (exclusive) and the calls between them
+    /// (<see cref="ServiceMapQuery"/>). <c>to</c> defaults to now and <c>from</c> to <see cref="ServiceMapQuery.DefaultRange"/>
+    /// before it; 400 unless <c>from</c> is before <c>to</c>, or (<c>range_too_large</c>) past <c>Query:MaxRange</c>. At most
+    /// <see cref="ServiceMapQuery.DefaultLimit"/> (and <c>Query:MaxRows</c>) nodes and edges, <c>truncated</c> when there are more.
+    /// </summary>
+    private static async Task<IResult> GetServiceMap(
+        ITraceQuery query, DateTimeOffset? from, DateTimeOffset? to,
+        IOptions<QueryLimitOptions> limits, TimeProvider time, CancellationToken cancellationToken)
+    {
+        var end = to ?? time.GetUtcNow();
+        var start = from ?? (end - DateTimeOffset.MinValue > ServiceMapQuery.DefaultRange ? end - ServiceMapQuery.DefaultRange : DateTimeOffset.MinValue);
+        if (start >= end)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["from"] = ["From must be before to."] });
+        }
+
+        if (limits.Value.CheckRange(start, end, time) is { } tooWide)
+        {
+            return tooWide;
+        }
+
+        var map = await query.GetServiceMapAsync(
+            new ServiceMapQuery { From = start, To = end, Limit = limits.Value.CapRows(ServiceMapQuery.DefaultLimit) }, cancellationToken);
+        return TypedResults.Ok(new ServiceMapDto(start, end, map.Nodes, map.Edges, map.Truncated));
+    }
+
+    /// <summary>A service map over [<paramref name="From"/>, <paramref name="To"/>).</summary>
+    public sealed record ServiceMapDto(
+        DateTimeOffset From, DateTimeOffset To, IReadOnlyList<ServiceMapNode> Nodes, IReadOnlyList<ServiceMapEdge> Edges, bool Truncated);
 
     public sealed record TraceListDto(IReadOnlyList<TraceSummary> Traces, bool Truncated);
 
