@@ -63,6 +63,7 @@ export default defineConfig({
         items: [
           { text: 'Traces', link: '/features/traces' },
           { text: 'Error groups', link: '/features/error-groups' },
+          { text: 'Service performance', link: '/features/service-performance' },
           { text: 'Metrics', link: '/features/metrics' },
           { text: 'Live tail and signals', link: '/features/live-tail-signals' },
           { text: 'Computed fields', link: '/features/computed-fields' },

@@ -493,6 +493,7 @@ Rows are ordered by time bucket, then the other keys; there is no `having`, `ord
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
 | Aggregate rows (`POST /api/query` `limit`) | default the query's `limit`, else 1000; max 10000 |
 | Traces per list (`GET /api/traces` `limit`) | default 100, max 1000 |
+| Services or operations per list (`GET /api/traces/services` `limit`) | default and max 1000 |
 | Spans per trace | 10000 |
 
 The server can lower these and add a timeout and a maximum time range with the `Query:*` [settings](/reference/configuration#query).

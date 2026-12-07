@@ -46,6 +46,7 @@ public static class EventStorage
             builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddSingleton<IErrorGroupQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
+            builder.Services.AddSingleton<IServicePerformanceQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddSingleton<IMetricStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<IMetricQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddHostedService<SegmentSealer>();
@@ -122,6 +123,7 @@ public static class EventStorage
         builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IErrorGroupQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
+        builder.Services.AddSingleton<IServicePerformanceQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IMetricStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IMetricQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
     }
