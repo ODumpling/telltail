@@ -212,13 +212,17 @@ public static class PipelineEndpoints
             ExtractProcessor.TypeName => new ExtractProcessor { Field = dto.Field ?? PipelineFields.Message, Pattern = dto.Pattern ?? "" },
             SplitProcessor.TypeName => new SplitProcessor
             {
-                Field = dto.Field ?? PipelineFields.Message, Delimiter = dto.Delimiter ?? "", Columns = [.. (dto.Columns ?? []).Select(c => c ?? "")],
+                Field = dto.Field ?? PipelineFields.Message,
+                Delimiter = dto.Delimiter ?? "",
+                Columns = [.. (dto.Columns ?? []).Select(c => c ?? "")],
                 Trim = dto.Trim ?? true,
             },
             JsonParseProcessor.TypeName => new JsonParseProcessor { Field = dto.Field ?? PipelineFields.Message, Target = Blank(dto.Target) },
             KeyValueProcessor.TypeName => new KeyValueProcessor
             {
-                Field = dto.Field ?? PipelineFields.Message, PairSeparator = dto.PairSeparator ?? "", ValueSeparator = dto.ValueSeparator ?? "=",
+                Field = dto.Field ?? PipelineFields.Message,
+                PairSeparator = dto.PairSeparator ?? "",
+                ValueSeparator = dto.ValueSeparator ?? "=",
                 Prefix = dto.Prefix ?? "",
             },
             RenameProcessor.TypeName => new RenameProcessor { Field = dto.Field ?? "", To = dto.To ?? "" },
@@ -226,7 +230,9 @@ public static class PipelineEndpoints
             SetProcessor.TypeName => new SetProcessor { Field = dto.Field ?? "", Value = dto.Value, CopyFrom = Blank(dto.CopyFrom) },
             TimestampProcessor.TypeName => new TimestampProcessor
             {
-                Field = dto.Field ?? "", Formats = [.. (dto.Formats ?? ["iso8601"]).Select(f => f ?? "")], TimeZone = Blank(dto.TimeZone),
+                Field = dto.Field ?? "",
+                Formats = [.. (dto.Formats ?? ["iso8601"]).Select(f => f ?? "")],
+                TimeZone = Blank(dto.TimeZone),
             },
             LevelProcessor.TypeName => new LevelProcessor
             {
