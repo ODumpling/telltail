@@ -53,6 +53,12 @@ public sealed record Span
     /// <summary>API key the span was ingested with, if any.</summary>
     public uint? ApiKeyId { get; init; }
 
+    /// <summary>
+    /// The error group (fingerprint, 16 lowercase hex digits) of a span with status Error, set at ingest; null otherwise, and
+    /// for spans stored before error grouping.
+    /// </summary>
+    public string? ErrorGroup { get; init; }
+
     private static readonly IReadOnlyDictionary<string, JsonElement> EmptyAttributes = new Dictionary<string, JsonElement>();
     private static readonly IReadOnlyDictionary<string, string> EmptyResource = new Dictionary<string, string>();
 }

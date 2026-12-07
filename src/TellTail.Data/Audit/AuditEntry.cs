@@ -117,6 +117,7 @@ public static class AuditActions
     public const string WorkspaceSetDefault = "workspace.set_default";
     public const string EventPin = "event.pin";
     public const string EventUnpin = "event.unpin";
+    public const string ErrorGroupStatus = "error_group.status";
     public const string QueryHistoryClear = "query_history.clear";
     public const string ChannelCreate = "channel.create";
     public const string ChannelUpdate = "channel.update";
@@ -156,6 +157,7 @@ public static class AuditTargets
     public const string Templates = "templates";
     public const string Workspace = "workspace";
     public const string Event = "event";
+    public const string ErrorGroup = "error_group";
     public const string Channel = "channel";
     public const string Storage = "storage";
     public const string ForwardingOutput = "forwarding_output";

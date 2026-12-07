@@ -280,7 +280,8 @@ internal sealed record SpanDto(
     List<SpanEventDto> Events,
     List<SpanLinkDto> Links,
     Dictionary<string, string> Resource,
-    uint? ApiKeyId);
+    uint? ApiKeyId,
+    string? ErrorGroup = null);
 
 internal sealed record SpanEventDto(string Name, DateTimeOffset Timestamp, Dictionary<string, JsonElement> Attributes);
 

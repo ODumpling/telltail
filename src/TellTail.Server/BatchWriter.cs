@@ -10,7 +10,8 @@ namespace TellTail.Server;
 /// Single consumer of the <see cref="IngestQueue"/>: groups queued requests into one commit per signal
 /// (<see cref="IEventStore.AppendAsync"/>, <see cref="ISpanStore.AppendAsync"/>, <see cref="IMetricStore.AppendAsync"/>) once it holds
 /// <see cref="IngestOptions.BatchSize"/> records or the first waited <see cref="IngestOptions.BatchDelay"/>,
-/// then completes each request (ack after commit) and notifies <see cref="ICommittedEventsListener"/>s of events.
+/// then completes each request (ack after commit) and notifies <see cref="ICommittedEventsListener"/>s of events and
+/// <see cref="ICommittedSpansListener"/>s of spans.
 /// Admission closes as soon as the app starts stopping, so partial batches flush while in-flight requests wait;
 /// the writer stops once the queue is drained.
 /// </summary>
@@ -20,6 +21,7 @@ public sealed partial class BatchWriter(
     ISpanStore spanStore,
     IMetricStore metricStore,
     IEnumerable<ICommittedEventsListener> listeners,
+    IEnumerable<ICommittedSpansListener> spanListeners,
     IngestMetrics metrics,
     IOptions<IngestOptions> options,
     TimeProvider time,
@@ -27,6 +29,7 @@ public sealed partial class BatchWriter(
     ILogger<BatchWriter> logger) : BackgroundService
 {
     private readonly ICommittedEventsListener[] _listeners = listeners.ToArray();
+    private readonly ICommittedSpansListener[] _spanListeners = spanListeners.ToArray();
 
     // Runs until the queue is completed and empty; ignores the stopping token so a shutdown drains instead of dropping.
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -114,7 +117,7 @@ public sealed partial class BatchWriter(
 
         if (batch.OfType<PendingSpans>().ToList() is { Count: > 0 } spans)
         {
-            await CommitAsync(spans, p => p.Spans, spanStore.AppendAsync, null, "traces");
+            await CommitAsync(spans, p => p.Spans, spanStore.AppendAsync, NotifySpans, "traces");
         }
 
         if (batch.OfType<PendingMetrics>().ToList() is { Count: > 0 } metrics)
@@ -218,6 +221,21 @@ public sealed partial class BatchWriter(
             try
             {
                 listener.OnCommitted(events);
+            }
+            catch (Exception ex)
+            {
+                LogListenerFailed(ex, listener.GetType().Name);
+            }
+        }
+    }
+
+    private void NotifySpans(IReadOnlyList<Span> spans)
+    {
+        foreach (var listener in _spanListeners)
+        {
+            try
+            {
+                listener.OnCommitted(spans);
             }
             catch (Exception ex)
             {

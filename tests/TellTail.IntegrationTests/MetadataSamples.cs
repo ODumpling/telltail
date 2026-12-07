@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.DependencyInjection;
 using TellTail.Data;
 using TellTail.Data.Alerts;
+using TellTail.Data.Errors;
 using TellTail.Data.Inputs;
 using TellTail.Data.Users;
 
@@ -88,6 +89,9 @@ internal static class MetadataSamples
         var alert = await admin.PostAsJsonAsync("/api/alerts", Alert(channelId), Ct);
         Assert.Equal(HttpStatusCode.Created, alert.StatusCode);
         var alertId = (await alert.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();
+        // An error-group rule: its kind, filters and read cursor.
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync(
+            "/api/alerts", new { title = "New errors", kind = "errorGroups", interval = "1m", service = "billing", environment = "prod", channelIds = new[] { channelId } }, Ct)).StatusCode);
         dashboardId = await CreateDashboard(admin, "Ops");
         var signal = await admin.PostAsJsonAsync("/api/signals", new { title = "Errors", filter = "@Level = 'Error'" }, Ct);
         Assert.Equal(HttpStatusCode.Created, signal.StatusCode);
@@ -157,6 +161,23 @@ internal static class MetadataSamples
             FiringNotified = true,
             Muted = true,
             Channels = [new AlertGroupChannel { ChannelId = channelId, Revision = 7, FiringNotified = true, LastNotifiedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero) }],
+        });
+        // An error group (the sample ingests no exception), with every status column set.
+        db.ErrorGroups.Add(new ErrorGroup
+        {
+            Fingerprint = "0123456789abcdef",
+            Source = ErrorGroupSource.Span,
+            Title = "PaymentDeclined: card declined",
+            Type = "PaymentDeclined",
+            Culprit = "POST /pay",
+            FirstSeenAt = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.FromHours(2)),
+            CreatedAt = new DateTimeOffset(2026, 12, 1, 10, 0, 5, TimeSpan.Zero),
+            Status = ErrorGroupStatus.Ignored,
+            ResolvedAt = new DateTimeOffset(2026, 12, 1, 11, 0, 0, TimeSpan.Zero),
+            IgnoredUntil = new DateTimeOffset(2026, 12, 31, 0, 0, 0, TimeSpan.Zero),
+            RegressedAt = new DateTimeOffset(2026, 12, 1, 11, 30, 0, TimeSpan.Zero),
+            StatusChangedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero),
+            StatusChangedBy = TellTailFactory.AdminUserName,
         });
         db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
         db.UsedSamlMessages.Add(new UsedSamlMessage { Id = new string('a', UsedSamlMessage.IdLength), ExpiresAt = new DateTimeOffset(2026, 12, 1, 12, 5, 0, TimeSpan.Zero) });

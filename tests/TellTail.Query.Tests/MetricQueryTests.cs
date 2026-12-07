@@ -50,6 +50,8 @@ public sealed class MetricQueryTests
     [InlineData("metric rate(x) limit 5", "Metric queries end after group by")]
     [InlineData("metric rate(x) where @Level = 'Error'", "@Level")]
     [InlineData("metric rate(x) where @Duration > 5", "@Duration")]
+    [InlineData("metric rate(x) where @ErrorGroup = '0123456789abcdef'", "@ErrorGroup")]
+    [InlineData("metric rate(x) group by @ErrorGroup", "@ErrorGroup")]
     [InlineData("metric rate(x) group by time(1m), time(5m)", "time")]
     public void Invalid_metric_queries_say_why(string tql, string message) =>
         Assert.Contains(message, Assert.Throws<TqlException>(() => TqlParser.ParseMetric(tql)).Message, StringComparison.Ordinal);

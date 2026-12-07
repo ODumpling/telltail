@@ -308,7 +308,13 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
 
             Assert.Equal("Ops", (await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{dashboardId}", Ct)).GetProperty("title").GetString());
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
-            var migratedAlert = Assert.Single((await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray());
+            var migratedAlerts = (await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray().ToList();
+            Assert.Equal(2, migratedAlerts.Count);
+            var migratedAlert = Assert.Single(migratedAlerts, a => a.GetProperty("title").GetString() == "Errors");
+            var errorGroupRule = Assert.Single(migratedAlerts, a => a.GetProperty("title").GetString() == "New errors");
+            Assert.Equal(
+                ("errorGroups", "billing", "prod"),
+                (errorGroupRule.GetProperty("kind").GetString(), errorGroupRule.GetProperty("service").GetString(), errorGroupRule.GetProperty("environment").GetString()));
             Assert.Equal(1, migratedAlert.GetProperty("signalIds").GetArrayLength());
             var migratedGroup = Assert.Single((await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{migratedAlert.GetProperty("id").GetInt32()}/groups", Ct)).EnumerateArray());
             Assert.Equal(
@@ -318,6 +324,9 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             {
                 var stored = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertGroups.AsNoTracking().SingleAsync(Ct);
                 Assert.Equal(["@Service"], stored.Shortened);
+                var errorGroupsRule = await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.AsNoTracking()
+                    .SingleAsync(r => r.Title == "New errors", Ct);
+                Assert.NotNull(errorGroupsRule.ErrorGroupsCheckedUntil);
             }
 
             Assert.Equal("Errors", (await admin.GetFromJsonAsync<JsonElement>("/api/signals", Ct))[0].GetProperty("title").GetString());

@@ -311,12 +311,13 @@ export const builtIns = [
   'SpanId',
   'Service',
   'Environment',
+  'ErrorGroup',
   'EventType',
   'Id',
 ] as const
 
 /** Span built-ins (trace list filters), as TQL names. */
-export const spanBuiltIns = ['Timestamp', 'TraceId', 'SpanId', 'Service', 'Environment', 'Name', 'Kind', 'Status', 'Duration'] as const
+export const spanBuiltIns = ['Timestamp', 'TraceId', 'SpanId', 'Service', 'Environment', 'ErrorGroup', 'Name', 'Kind', 'Status', 'Duration'] as const
 
 export const spanStatuses = ['Unset', 'Ok', 'Error'] as const
 export const spanKinds = ['Unspecified', 'Internal', 'Server', 'Client', 'Producer', 'Consumer'] as const

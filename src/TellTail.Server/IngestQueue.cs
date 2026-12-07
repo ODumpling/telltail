@@ -1,8 +1,10 @@
 using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
+using TellTail.Ingest.Errors;
 
 namespace TellTail.Server;
 
@@ -26,17 +28,31 @@ public enum EnqueueResult
 /// records (events, spans and metric data points; not requests) and covers them until their batch is committed, so memory stays bounded
 /// however clients behave.
 /// </summary>
-public sealed class IngestQueue
+public sealed partial class IngestQueue
 {
+    // A fingerprint failure is logged at most this often (each one is counted).
+    private static readonly TimeSpan FingerprintLogInterval = TimeSpan.FromMinutes(1);
+
     private readonly Channel<PendingIngest> _channel =
         Channel.CreateUnbounded<PendingIngest>(new UnboundedChannelOptions { SingleReader = true });
 
     private readonly int _capacity;
+    private readonly IngestMetrics _metrics;
+    private readonly ILogger<IngestQueue> _logger;
+    private readonly TimeProvider _time;
+    private readonly Action<Exception> _eventFingerprintFailed;
+    private readonly Action<Exception> _spanFingerprintFailed;
     private long _depth;
+    private long _nextFingerprintLog = long.MinValue;
 
-    public IngestQueue(IOptions<IngestOptions> options, IngestMetrics metrics)
+    public IngestQueue(IOptions<IngestOptions> options, IngestMetrics metrics, ILogger<IngestQueue> logger, TimeProvider time)
     {
         _capacity = options.Value.QueueCapacity;
+        _metrics = metrics;
+        _logger = logger;
+        _time = time;
+        _eventFingerprintFailed = ex => FingerprintFailed("logs", ex);
+        _spanFingerprintFailed = ex => FingerprintFailed("traces", ex);
         metrics.ObserveQueueDepth(() => Depth);
     }
 
@@ -50,22 +66,25 @@ public sealed class IngestQueue
 
     /// <summary>
     /// Queues <paramref name="events"/> (stored together, all or none) unless the queue is full or closed.
-    /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed.
+    /// <paramref name="committed"/> completes once they are durably stored, or faults if storing failed. Every ingest path
+    /// comes through here, so this is where events get their error group (<see cref="ErrorFingerprints"/>): once they are
+    /// accepted, so a request retried while the queue is full isn't fingerprinted again each time. An event whose
+    /// fingerprint can't be worked out is stored without a group (counted as <c>telltail.ingest.fingerprint.failed</c>).
     /// </summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<LogEvent> events, out Task committed) =>
-        TryEnqueue(new PendingEvents(events), out committed);
+        TryEnqueue(events.Count, () => new PendingEvents(ErrorFingerprints.Assign(events, _eventFingerprintFailed)), out committed);
 
     /// <summary>Queues <paramref name="spans"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>.</summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<Span> spans, out Task committed) =>
-        TryEnqueue(new PendingSpans(spans), out committed);
+        TryEnqueue(spans.Count, () => new PendingSpans(ErrorFingerprints.Assign(spans, _spanFingerprintFailed)), out committed);
 
     /// <summary>Queues metric data <paramref name="points"/> like <see cref="TryEnqueue(IReadOnlyList{LogEvent}, out Task)"/>.</summary>
     public EnqueueResult TryEnqueue(IReadOnlyList<MetricPoint> points, out Task committed) =>
-        TryEnqueue(new PendingMetrics(points), out committed);
+        TryEnqueue(points.Count, () => new PendingMetrics(points), out committed);
 
-    private EnqueueResult TryEnqueue(PendingIngest pending, out Task committed)
+    // The records are made (fingerprinted) only once their room in the queue is taken.
+    private EnqueueResult TryEnqueue(int count, Func<PendingIngest> records, out Task committed)
     {
-        var count = pending.Count;
         ArgumentOutOfRangeException.ThrowIfZero(count);
         committed = Task.CompletedTask;
         if (count > _capacity)
@@ -77,6 +96,17 @@ public sealed class IngestQueue
         {
             Interlocked.Add(ref _depth, -count);
             return EnqueueResult.Full;
+        }
+
+        PendingIngest pending;
+        try
+        {
+            pending = records();
+        }
+        catch
+        {
+            Interlocked.Add(ref _depth, -count);
+            throw;
         }
 
         if (!_channel.Writer.TryWrite(pending))
@@ -94,6 +124,22 @@ public sealed class IngestQueue
 
     /// <summary>Called by the writer once a batch's events are done with (stored or failed).</summary>
     internal void Release(int events) => Interlocked.Add(ref _depth, -events);
+
+    // Counted every time, logged at most once per FingerprintLogInterval (a bad record type could fail on every one).
+    private void FingerprintFailed(string signal, Exception exception)
+    {
+        _metrics.FingerprintFailed(signal);
+        var now = _time.GetTimestamp();
+        var next = Interlocked.Read(ref _nextFingerprintLog);
+        if (now >= next
+            && Interlocked.CompareExchange(ref _nextFingerprintLog, now + (long)(FingerprintLogInterval.TotalSeconds * _time.TimestampFrequency), next) == next)
+        {
+            LogFingerprintFailed(_logger, exception, signal);
+        }
+    }
+
+    [LoggerMessage(LogLevel.Warning, "Working out an error fingerprint failed: the {Signal} record is stored without an error group (logged at most once a minute; telltail.ingest.fingerprint.failed counts them)")]
+    private static partial void LogFingerprintFailed(ILogger logger, Exception exception, string signal);
 }
 
 /// <summary>One request's records (events, spans or metric data points) and the completion its response awaits.</summary>

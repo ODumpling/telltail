@@ -68,19 +68,21 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
                     ["wrap"] = true,
                 },
                 new JsonObject { ["type"] = "FactSet", ["facts"] = facts },
-                new JsonObject
-                {
-                    ["type"] = "TextBlock",
-                    ["text"] = m.Query.Length == 0 ? "(all events)" : Escape(m.Query),
-                    ["fontType"] = "Monospace",
-                    ["isSubtle"] = true,
-                    ["wrap"] = true,
-                },
+                m.ErrorGroups is { } groups
+                    ? new JsonObject { ["type"] = "TextBlock", ["text"] = ErrorGroupsText(groups, m.ErrorGroupsFound), ["wrap"] = true }
+                    : new JsonObject
+                    {
+                        ["type"] = "TextBlock",
+                        ["text"] = m.Query.Length == 0 ? "(all events)" : Escape(m.Query),
+                        ["fontType"] = "Monospace",
+                        ["isSubtle"] = true,
+                        ["wrap"] = true,
+                    },
             },
         };
         if (m.Link is { } link)
         {
-            card["actions"] = new JsonArray { new JsonObject { ["type"] = "Action.OpenUrl", ["title"] = "Open events", ["url"] = link } };
+            card["actions"] = new JsonArray { new JsonObject { ["type"] = "Action.OpenUrl", ["title"] = m.LinkLabel, ["url"] = link } };
         }
 
         return new JsonObject
@@ -95,6 +97,21 @@ public sealed class TeamsNotifier(AlertHttpSender http) : IAlertNotifier
     }
 
     private static JsonObject Fact(string title, string value) => new() { ["title"] = title, ["value"] = value };
+
+    // A markdown list: `- [title](link) (new)`, the title escaped (the link's own `(` and `)` encoded so they can't end it).
+    private static string ErrorGroupsText(IReadOnlyList<AlertMessageErrorGroup> groups, long found)
+    {
+        if (groups.Count == 0)
+        {
+            return "**Error groups**\n(none: a test lists none)";
+        }
+
+        var lines = groups.Select(g => g.Link is { } link
+            ? $"- [{Escape(g.Title)}]({link.Replace("(", "%28").Replace(")", "%29")}) ({g.Status})"
+            : $"- {Escape(g.Title)} ({g.Status}, {g.Fingerprint})");
+        var more = found > groups.Count ? $"\n- …and {found - groups.Count} more" : "";
+        return "**Error groups**\n" + string.Join('\n', lines) + more;
+    }
 
     /// <summary>
     /// <paramref name="text"/> as literal Adaptive Card markdown: a backslash before each character that can start
