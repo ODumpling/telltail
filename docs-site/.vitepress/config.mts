@@ -60,6 +60,7 @@ export default defineConfig({
         text: 'Features',
         items: [
           { text: 'Traces', link: '/features/traces' },
+          { text: 'Service map', link: '/features/service-map' },
           { text: 'Live tail and signals', link: '/features/live-tail-signals' },
           { text: 'Computed fields', link: '/features/computed-fields' },
           { text: 'Dashboards and alerts', link: '/features/dashboards-alerts' },
