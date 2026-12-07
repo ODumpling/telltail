@@ -254,6 +254,25 @@ public sealed class TemplateTests : IAsyncDisposable
         Assert.Empty((await client.GetFromJsonAsync<List<SignalEndpoints.SignalDto>>("/api/signals", Ct))!);
     }
 
+    /// <summary>A threshold with no value or colour is reported against it, never imported as 0 or no colour.</summary>
+    [Fact]
+    public async Task A_threshold_without_a_value_or_colour_is_reported()
+    {
+        var client = Server().CreateAuthenticatedClient();
+        var response = await client.PostAsync(
+            "/api/templates/import",
+            Content("""
+                {"kind": "Dashboard", "version": 1, "spec": {"title": "Board", "panels": [
+                  {"title": "Gauge", "query": "select count(*)", "visualization": "gauge", "width": 3, "height": 1,
+                   "options": {"thresholds": [{"value": null, "color": "red"}, {"value": 5, "color": null}]}}]}}
+                """),
+            Ct);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var errors = Item((await response.Content.ReadFromJsonAsync<TemplateImportResult>(Json, Ct))!, "dashboard", "Board").Errors;
+        Assert.Equal(["panels[0].options.thresholds[0].value", "panels[0].options.thresholds[1].color"], errors.Keys.Order(StringComparer.Ordinal));
+        Assert.Empty((await client.GetFromJsonAsync<List<JsonElement>>("/api/dashboards", Ct))!);
+    }
+
     [Fact]
     public async Task Malformed_documents_are_refused_with_where_and_why()
     {

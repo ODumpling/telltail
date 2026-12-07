@@ -12,22 +12,10 @@ import {
   type PanelThreshold,
   type PanelVisualization,
 } from '@/lib/api'
-import { compactOptions, cssColor, defaultLimit } from '@/lib/panels'
+import { compactOptions, cssColor, defaultLimit, panelSettings } from '@/lib/panels'
 
 const selectClass =
   'h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 dark:bg-input/30'
-
-/** Which settings each visualization reads. `colors`: several (one per series), or `color`: only the first. */
-const settings: Record<PanelVisualization, readonly string[]> = {
-  chart: ['colors'],
-  table: [],
-  value: ['unit', 'thresholds'],
-  pie: ['donut', 'limit', 'colors'],
-  bar: ['orientation', 'limit', 'color', 'thresholds'],
-  heatmap: ['color'],
-  gauge: ['min', 'max', 'unit', 'color', 'thresholds'],
-  map: ['color'],
-}
 
 /** Default colours for new threshold steps, in order. */
 const stepColors = ['green', 'yellow', 'red', 'orange', 'purple']
@@ -35,7 +23,8 @@ const stepColors = ['green', 'yellow', 'red', 'orange', 'purple']
 /**
  * The drawing options a panel's visualization reads (colours, thresholds, a gauge's range, ...). Every setting is
  * kept when the visualization changes, so switching back restores them. `errors` are keyed like the server's, under
- * the panel's `options` (`limit`, `thresholds[1].value`).
+ * the panel's `options` (`limit`, `thresholds[1].value`). A number that's half typed (`-`, `1e`), or a threshold's
+ * value left empty, is held as NaN, which the form refuses to save (`checkNumbers`).
  */
 export function PanelOptionsEditor({
   visualization,
@@ -52,7 +41,7 @@ export function PanelOptionsEditor({
   panel: string
 }) {
   const id = useId()
-  const uses = settings[visualization]
+  const uses = panelSettings[visualization]
   if (uses.length === 0) return null
   const set = (changes: Partial<PanelOptions>) => onChange(compactOptions({ ...options, ...changes }))
   const colors = options?.colors ?? []
@@ -64,14 +53,18 @@ export function PanelOptionsEditor({
       </p>
     ) : null
   const describedBy = (field: string) => (errors[field] ? `${id}-${field}-error` : undefined)
-  const listErrors = (prefix: string) =>
+  // Errors for a list as a whole, or for its items not shown with an item of their own.
+  const listErrors = (prefix: string, shown: (key: string) => boolean = () => false) =>
     Object.entries(errors)
-      .filter(([key]) => key === prefix || key.startsWith(`${prefix}[`))
+      .filter(([key]) => (key === prefix || key.startsWith(`${prefix}[`)) && !shown(key))
       .map(([key, message]) => (
         <p key={key} className="text-xs text-destructive">
           {message}
         </p>
       ))
+  // A threshold row's own errors: its value's and its colour's, named by the row.
+  const thresholdKey = (i: number, field: 'value' | 'color') => `thresholds[${i}].${field}`
+  const isRowError = (key: string) => /^thresholds\[\d+\]\.(value|color)$/.test(key) && Number(/\d+/.exec(key)![0]) < thresholds.length
 
   return (
     <fieldset className="flex flex-col gap-2 rounded-md border border-dashed p-2">
@@ -133,12 +126,13 @@ export function PanelOptionsEditor({
         )}
         {uses.includes('color') && (
           <Field id={`${id}-color`} label="Colour">
+            {/* Default only clears the one colour: with several (kept from a chart's series), it would shift the rest up. */}
             <ColorPicker
               id={`${id}-color`}
               label={`${panel} colour`}
               value={colors[0] ?? null}
-              allowDefault
-              onChange={(color) => set({ colors: color ? [color, ...colors.slice(1)] : colors.slice(1) })}
+              allowDefault={colors.length <= 1}
+              onChange={(color) => set({ colors: color ? [color, ...colors.slice(1)] : [] })}
             />
           </Field>
         )}
@@ -193,34 +187,51 @@ export function PanelOptionsEditor({
         <div className="flex flex-col gap-1.5">
           <span className="text-xs font-medium">Thresholds</span>
           {thresholds.length === 0 && <p className="text-xs text-muted-foreground">None: values take the panel’s colour.</p>}
-          {thresholds.map((threshold, i) => (
-            <div key={i} className="flex flex-wrap items-center gap-2">
-              <span aria-hidden className="text-xs font-medium">
-                From
-              </span>
-              <NumberInput
-                id={`${id}-threshold-${i}`}
-                label={`${panel} threshold ${i + 1} value`}
-                value={threshold.value}
-                onChange={(value) => set({ thresholds: replace(thresholds, i, { ...threshold, value: value ?? 0 }) })}
-              />
-              <ColorPicker
-                id={`${id}-threshold-${i}-color`}
-                label={`${panel} threshold ${i + 1} colour`}
-                value={threshold.color}
-                onChange={(color) => set({ thresholds: replace(thresholds, i, { ...threshold, color: color! }) })}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={`Remove threshold ${i + 1}`}
-                onClick={() => set({ thresholds: thresholds.filter((_, j) => j !== i) })}
-              >
-                <Trash2 aria-hidden />
-              </Button>
-            </div>
-          ))}
+          {thresholds.map((threshold, i) => {
+            const rowErrors = (['value', 'color'] as const).flatMap((field) => {
+              const message = errors[thresholdKey(i, field)]
+              return message ? [{ field, message, id: `${id}-${thresholdKey(i, field)}-error` }] : []
+            })
+            const errorOf = (field: 'value' | 'color') => rowErrors.find((e) => e.field === field)?.id
+            return (
+              <div key={i} className="flex flex-col gap-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span aria-hidden className="text-xs font-medium">
+                    From
+                  </span>
+                  <NumberInput
+                    id={`${id}-threshold-${i}`}
+                    label={`${panel} threshold ${i + 1} value`}
+                    value={threshold.value}
+                    required
+                    onChange={(value) => set({ thresholds: replace(thresholds, i, { ...threshold, value: value ?? Number.NaN }) })}
+                    describedBy={errorOf('value')}
+                  />
+                  <ColorPicker
+                    id={`${id}-threshold-${i}-color`}
+                    label={`${panel} threshold ${i + 1} colour`}
+                    value={threshold.color}
+                    onChange={(color) => set({ thresholds: replace(thresholds, i, { ...threshold, color: color! }) })}
+                    describedBy={errorOf('color')}
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={`Remove threshold ${i + 1}`}
+                    onClick={() => set({ thresholds: thresholds.filter((_, j) => j !== i) })}
+                  >
+                    <Trash2 aria-hidden />
+                  </Button>
+                </div>
+                {rowErrors.map((e) => (
+                  <p key={e.field} id={e.id} className="text-xs text-destructive">
+                    Threshold {i + 1}: {e.message}
+                  </p>
+                ))}
+              </div>
+            )
+          })}
           {thresholds.length < panelMaxThresholds && (
             <Button
               type="button"
@@ -229,7 +240,7 @@ export function PanelOptionsEditor({
               className="self-start"
               onClick={() => {
                 const last = thresholds.at(-1)
-                const value = last ? last.value + Math.max(1, Math.abs(last.value)) : 0
+                const value = last && Number.isFinite(last.value) ? last.value + Math.max(1, Math.abs(last.value)) : 0
                 set({ thresholds: [...thresholds, { value, color: stepColors[thresholds.length % stepColors.length] }] })
               }}
             >
@@ -237,7 +248,7 @@ export function PanelOptionsEditor({
               Add threshold
             </Button>
           )}
-          {listErrors('thresholds')}
+          {listErrors('thresholds', isRowError)}
         </div>
       )}
     </fieldset>
@@ -257,9 +268,15 @@ function Field({ id, label, children }: { id: string; label: string; children: R
   )
 }
 
-const parse = (text: string) => (text.trim() === '' ? null : Number(text))
+/** What's typed as a number: null when empty (NaN when `required`), NaN when it isn't one (yet: `-`, `1e`). */
+const parse = (text: string, required: boolean) => (text.trim() === '' ? (required ? Number.NaN : null) : Number(text))
 
-/** A number field that keeps what's typed (`-`, `1e`) while it isn't a number yet; empty is null. */
+const display = (value: number | null) => (value === null || !Number.isFinite(value) ? '' : String(value))
+
+/**
+ * A number field that keeps what's typed (`-`, `1e`) while it isn't a number yet, reporting it as NaN so the form
+ * won't save it; empty is null, or NaN when `required`. Marked invalid while it isn't a number or has an error.
+ */
 function NumberInput({
   id,
   label,
@@ -267,22 +284,25 @@ function NumberInput({
   onChange,
   placeholder,
   describedBy,
+  required = false,
 }: {
   id: string
   label?: string
   value: number | null
   onChange: (value: number | null) => void
   placeholder?: string
+  /** The field's error, when it has one. */
   describedBy?: string
+  required?: boolean
 }) {
-  const [text, setText] = useState(value === null ? '' : String(value))
+  const [text, setText] = useState(display(value))
   const [shown, setShown] = useState(value)
-  // Changed from outside (a row removed above, a reload): show the new value.
-  if (value !== shown) {
+  // Changed from outside (a row removed above, a reload): show the new value. (Object.is: NaN is NaN.)
+  if (!Object.is(value, shown)) {
     setShown(value)
-    if (parse(text) !== value) setText(value === null ? '' : String(value))
+    if (!Object.is(parse(text, required), value)) setText(display(value))
   }
-  const parsed = parse(text)
+  const parsed = parse(text, required)
   return (
     <Input
       id={id}
@@ -292,16 +312,14 @@ function NumberInput({
       value={text}
       placeholder={placeholder}
       aria-label={label}
-      aria-invalid={parsed !== null && !Number.isFinite(parsed) ? true : undefined}
+      aria-invalid={(parsed !== null && !Number.isFinite(parsed)) || describedBy ? true : undefined}
       aria-describedby={describedBy}
       autoComplete="off"
       onChange={(e) => {
         setText(e.target.value)
-        const next = parse(e.target.value)
-        if (next === null || Number.isFinite(next)) {
-          setShown(next)
-          onChange(next)
-        }
+        const next = parse(e.target.value, required)
+        setShown(next)
+        onChange(next)
       }}
     />
   )
@@ -314,12 +332,15 @@ function ColorPicker({
   value,
   onChange,
   allowDefault = false,
+  describedBy,
 }: {
   id: string
   label: string
   value: string | null
   onChange: (color: string | null) => void
   allowDefault?: boolean
+  /** The colour's error, when it has one. */
+  describedBy?: string
 }) {
   const named = value !== null && (panelColorNames as readonly string[]).includes(value)
   const choice = value === null ? '' : named ? value : 'custom'
@@ -329,6 +350,8 @@ function ColorPicker({
       <select
         id={id}
         aria-label={label}
+        aria-invalid={describedBy ? true : undefined}
+        aria-describedby={describedBy}
         className={selectClass}
         value={choice}
         onChange={(e) => {

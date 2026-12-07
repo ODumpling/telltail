@@ -78,6 +78,20 @@ const results: Record<string, AggregateResult> = {
   'select avg(Elapsed)': one('avg(Elapsed)', 1500),
   'select count(*)': one('count(*)', 42),
   'select count(*) group by time(5m), @Service': { ...latency, columns: [latency.columns[0], { name: '@Service', type: 'string', kind: 'group' }, latency.columns[2]] },
+  'select count(*) group by @Service order by @Service': {
+    ...byService,
+    rows: [
+      ['a', 5],
+      ['b', 0],
+      ['c', 3],
+    ],
+  },
+  'select last(@Message)': { columns: [{ name: 'last(@Message)', type: 'string', kind: 'aggregate' }], rows: [['done']], truncated: false },
+  // 101 buckets, each at its own time 50 minutes apart: with the empty buckets beside each, over 20,000 cells.
+  'select count(*) group by time(5m), Elapsed - Elapsed % 1': {
+    ...latency,
+    rows: Array.from({ length: 101 }, (_, b) => [new Date(Date.parse('2026-12-03T00:00:00Z') + b * 3_000_000).toISOString(), b, 1]),
+  },
 }
 
 const panel = (title: string, query: string, visualization: DashboardPanel['visualization'], options?: DashboardPanel['options']): DashboardPanel => ({
@@ -145,6 +159,17 @@ describe('Panel types', () => {
     expect(within(legend).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['api7 · 70%', 'web2 · 20%', 'Other1 · 10%'])
   })
 
+  it('colours each slice and its legend entry alike, even past a zero group', async () => {
+    show([panel('Ordered', 'select count(*) group by @Service order by @Service', 'pie', { colors: ['blue', 'orange', 'teal'] })])
+
+    const region = await screen.findByRole('region', { name: 'Ordered' })
+    const pie = await within(region).findByRole('img', { name: /^Pie: Ordered/ })
+    const fills = Object.fromEntries([...pie.querySelectorAll('path')].map((p) => [p.getAttribute('data-slice'), p.getAttribute('fill')]))
+    expect(fills).toEqual({ a: 'var(--series-1)', c: 'var(--series-3)' })
+    const legend = within(region).getByRole('list', { name: 'Legend' })
+    expect(within(legend).getAllByRole('listitem').map((li) => li.getAttribute('data-color'))).toEqual(['var(--series-1)', null, 'var(--series-3)'])
+  })
+
   it('draws bars with their values, coloured by threshold, horizontal or vertical', async () => {
     show([
       panel('Across', 'select count(*) group by @Service', 'bar', { thresholds: [{ value: 5, color: 'red' }] }),
@@ -199,7 +224,7 @@ describe('Panel types', () => {
     expect(meter).toHaveAttribute('aria-valuenow', '1500')
     expect(meter).toHaveAttribute('aria-valuetext', '1,500 ms (at or above 1,000 ms)')
     expect(within(meter).getByText('1,500 ms')).toBeInTheDocument()
-    expect(within(meter).getByText(/≥ 1,000/)).toBeInTheDocument()
+    expect(within(meter).getByText(/≥ 1,000 ms/)).toBeInTheDocument()
     // The value's arc is in the threshold's colour.
     expect(meter.querySelector('path[stroke="var(--series-8)"][stroke-width="10"]')).not.toBeNull()
   })
@@ -252,6 +277,19 @@ describe('Panel types', () => {
     expect(await within(map).findByText(/Group by a country code/)).toBeInTheDocument()
   })
 
+  it('says why a heatmap with too many cells, or a gauge without a number, isn’t drawn', async () => {
+    show([
+      panel('Dense', 'select count(*) group by time(5m), Elapsed - Elapsed % 1', 'heatmap'),
+      panel('Last', 'select last(@Message)', 'gauge'),
+    ])
+
+    const dense = await screen.findByRole('region', { name: 'Dense' })
+    expect(await within(dense).findByText(/Too many time buckets × values for a heatmap \(over 20,000 cells\)/)).toBeInTheDocument()
+    const last = screen.getByRole('region', { name: 'Last' })
+    expect(await within(last).findByText('A gauge needs a number aggregate (select avg(Elapsed)); showing the value.')).toBeInTheDocument()
+    expect(within(last).getByText('done')).toBeInTheDocument()
+  })
+
   it('lets the keyboard reach each panel’s result and open it with Enter', async () => {
     const actor = userEvent.setup()
     const { router } = show([panel('Share', 'select count(*) group by @Service', 'pie')])
@@ -260,6 +298,8 @@ describe('Panel types', () => {
     await within(region).findByRole('img', { name: /^Pie: Share/ })
     const result = within(region).getByRole('group', { name: 'Share (pie)' })
     expect(result).toHaveAttribute('tabindex', '0')
+    // Described by the result's summary and how to open it.
+    expect(result).toHaveAccessibleDescription('Pie: Share: api 7 (70%), web 2 (20%), db 1 (10%) Press Enter to open in Events.')
     result.focus()
     expect(result).toHaveFocus()
     await actor.keyboard('{Enter}')
@@ -373,7 +413,60 @@ describe('Panel options editor', () => {
     await actor.click(screen.getByRole('button', { name: 'Save' }))
 
     const options = within(screen.getByRole('group', { name: 'Panel 1' })).getByRole('group', { name: 'Options' })
-    expect(await within(options).findByText('Enter thresholds from lowest to highest, each larger than the one before.')).toBeInTheDocument()
+    // Under its row, naming it, and describing (and marking) the field.
+    const message = 'Threshold 2: Enter thresholds from lowest to highest, each larger than the one before.'
+    expect(await within(options).findByText(message)).toBeInTheDocument()
+    const value = within(options).getByRole('textbox', { name: 'Panel 1 threshold 2 value' })
+    expect(value).toHaveAccessibleDescription(message)
+    expect(value).toHaveAttribute('aria-invalid', 'true')
+    expect(within(options).getByRole('textbox', { name: 'Panel 1 threshold 1 value' })).not.toHaveAttribute('aria-invalid')
     expect(screen.getByText('Fix the highlighted fields, then save.')).toBeInTheDocument()
+  })
+
+  it('won’t save a threshold left empty or half typed', async () => {
+    const actor = userEvent.setup()
+    const initial = board([panel('Slow', 'select avg(Elapsed)', 'gauge', { thresholds: [{ value: 5, color: 'red' }] })])
+    const fetchMock = stubApi('Editor', { 'GET /api/dashboards/7': () => Response.json(initial) })
+
+    renderApp('/dashboards/7')
+    await actor.click(await screen.findByRole('button', { name: 'Edit' }))
+    const options = within(screen.getByRole('group', { name: 'Panel 1' })).getByRole('group', { name: 'Options' })
+    const value = within(options).getByRole('textbox', { name: 'Panel 1 threshold 1 value' })
+
+    // Cleared, it stays empty (not 0) and isn't saved.
+    await actor.clear(value)
+    expect(value).toHaveValue('')
+    expect(value).toHaveAttribute('aria-invalid', 'true')
+    await actor.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await within(options).findByText('Threshold 1: Enter a number.')).toBeInTheDocument()
+    // Half typed, the same.
+    await actor.type(value, '1e')
+    await actor.click(screen.getByRole('button', { name: 'Save' }))
+    expect(within(options).getByText('Threshold 1: Enter a number.')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
+  })
+
+  it('offers Default for a single colour only, so the series colours never shift', async () => {
+    const actor = userEvent.setup()
+    const initial = board([panel('Bars', 'select count(*) group by @Service', 'bar', { colors: ['red', 'green'] })])
+    stubApi('Editor', { 'GET /api/dashboards/7': () => Response.json(initial) })
+
+    renderApp('/dashboards/7')
+    await actor.click(await screen.findByRole('button', { name: 'Edit' }))
+    const first = within(screen.getByRole('form', { name: 'Edit Types' })).getByRole('group', { name: 'Panel 1' })
+    const options = () => within(first).getByRole('group', { name: 'Options' })
+    const colour = () => within(options()).getByRole('combobox', { name: 'Panel 1 colour' })
+    // Two colours (kept from a chart's series): no Default, which would make the bars green.
+    expect(colour()).toHaveValue('red')
+    expect(within(colour()).queryByRole('option', { name: 'Default' })).not.toBeInTheDocument()
+
+    // As a chart, remove the second; back to bars, Default clears the one colour.
+    await actor.selectOptions(within(first).getByLabelText('Show as'), 'chart')
+    await actor.click(within(options()).getByRole('button', { name: 'Remove series 2 colour' }))
+    await actor.selectOptions(within(first).getByLabelText('Show as'), 'bar')
+    await actor.selectOptions(colour(), 'Default')
+    expect(colour()).toHaveValue('')
+    await actor.selectOptions(within(first).getByLabelText('Show as'), 'chart')
+    expect(within(options()).getByText('The default palette, in order.')).toBeInTheDocument()
   })
 })

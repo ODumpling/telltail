@@ -294,15 +294,21 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
         {
             errors[$"{key}.max"] = ["Enter a number."];
         }
-        else if (input.Min is { } low && input.Max is { } high && double.IsFinite(low) && high <= low)
+        // Against the minimum the gauge draws from: 0 when none is set.
+        else if (input.Max is { } high && (input.Min ?? 0) is var low && double.IsFinite(low) && high <= low)
         {
-            errors[$"{key}.max"] = ["Make the maximum larger than the minimum."];
+            errors[$"{key}.max"] = [input.Min is null ? "Make the maximum larger than the minimum (0 when not set)." : "Make the maximum larger than the minimum."];
         }
 
         var unit = input.Unit?.Trim();
-        if (unit is { Length: > PanelOptions.MaxUnitLength } || unit?.Any(char.IsControl) == true)
+        if (unit is { Length: > PanelOptions.MaxUnitLength })
         {
             errors[$"{key}.unit"] = [$"Use at most {PanelOptions.MaxUnitLength} characters."];
+        }
+        // Control characters, and invisible formatting ones (bidirectional overrides) that would reorder the text around it.
+        else if (unit?.Any(c => char.IsControl(c) || char.GetUnicodeCategory(c) == UnicodeCategory.Format) == true)
+        {
+            errors[$"{key}.unit"] = ["Use visible characters only: no control or formatting characters."];
         }
 
         options.Unit = string.IsNullOrEmpty(unit) ? null : unit;

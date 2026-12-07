@@ -96,15 +96,25 @@ export function toCategories(result: AggregateQueryResult, limit: number): Categ
   const shown: Category[] = all.slice(0, limit).map(({ label, value }) => ({ label, value }))
   const rest = all.slice(limit)
   const name = result.columns[aggregate].name
-  const additive = /^(count|sum)\(/.test(name)
+  const additive = isAdditive(name)
   if (rest.length > 0 && additive) shown.push({ label: 'Other', value: rest.reduce((sum, c) => sum + c.value, 0), other: true })
   return { items: shown, aggregate: name, hidden: additive ? 0 : rest.length }
 }
+
+/**
+ * Whether groups of an aggregate add up to the aggregate over their union: `count(…)` and `sum(…)`, but not
+ * `count(distinct …)` (a value in two groups is still one value). Result columns are named by the aggregate itself,
+ * in its canonical form (TQL has no aliases).
+ */
+export const isAdditive = (aggregate: string) => /^(count\((?!distinct\s)|sum\()/i.test(aggregate)
 
 export type HeatmapBucket = { key: string; label: string; number: number | null }
 
 /** Time × bucket counts: `cells[bucket][time]`, null where no group matched. */
 export type Heatmap = { times: number[]; buckets: HeatmapBucket[]; cells: (number | null)[][]; max: number; aggregate: string; bucket: string }
+
+/** The faintest a heatmap cell or map country with a value is drawn, so it still stands out from an empty one. */
+export const minShade = 0.25
 
 /** Cells beyond this many make a heatmap unreadable (and slow): the panel shows a table instead. */
 export const maxHeatmapCells = 20_000
@@ -112,9 +122,9 @@ export const maxHeatmapCells = 20_000
 /**
  * A result grouped by `time()` and one other key (a number bucket such as `Elapsed - Elapsed % 100`, or text) as a
  * heatmap: columns are time buckets (gap-filled like charts), rows the other key's values (numbers ascending, then
- * text, then none). Null without exactly that shape, when truncated, or past {@link maxHeatmapCells}.
+ * text, then none). Null without exactly that shape or when truncated; `'too-large'` past {@link maxHeatmapCells}.
  */
-export function toHeatmap(result: AggregateQueryResult): Heatmap | null {
+export function toHeatmap(result: AggregateQueryResult): Heatmap | 'too-large' | null {
   const timeIndex = result.columns.findIndex((c) => c.type === 'time')
   const groups = result.columns.flatMap((c, i) => (c.kind === 'group' && i !== timeIndex ? [i] : []))
   const aggregate = numberAggregate(result)
@@ -142,7 +152,7 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | null {
     if (a.key === 'null' || b.key === 'null') return a.key === 'null' ? 1 : -1
     return a.label.localeCompare(b.label)
   })
-  if (times.length * sorted.length > maxHeatmapCells) return null
+  if (times.length * sorted.length > maxHeatmapCells) return 'too-large'
   const empty = !result.partial && result.columns[aggregate].name.startsWith('count(') ? 0 : null
   const cells = sorted.map((b) => times.map((t) => values.get(b.key)?.get(t) ?? empty))
   const max = Math.max(0, ...cells.flat().map((v) => v ?? 0))
@@ -150,9 +160,17 @@ export function toHeatmap(result: AggregateQueryResult): Heatmap | null {
 }
 
 export type MapPoint = { lat: number; lon: number; value: number }
+/** `unmatched`: the total of the groups the map can't place (no country, or a location missing or off the map). */
 export type MapData =
   | { kind: 'countries'; values: Map<string, number>; unmatched: number; aggregate: string; max: number }
-  | { kind: 'points'; points: MapPoint[]; aggregate: string; max: number }
+  | { kind: 'points'; points: MapPoint[]; unmatched: number; aggregate: string; max: number }
+
+/** The latitudes the world map shows (Antarctica and the far north left out): points beyond are not on the map. */
+export const mapLatitudes = { north: 86, south: -58 } as const
+
+/** A coordinate: a number, or a non-blank numeric string (as text properties hold them); NaN otherwise. */
+const coordinate = (value: unknown) =>
+  typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN
 
 const isLatitude = (name: string) => /(^|[._@])lat(itude)?$/i.test(name)
 const isLongitude = (name: string) => /(^|[._@])(lon|lng|longitude)$/i.test(name)
@@ -171,13 +189,16 @@ export function toMapData(result: AggregateQueryResult): MapData | null {
   const lat = groups.find((i) => isLatitude(result.columns[i].name))
   const lon = groups.find((i) => isLongitude(result.columns[i].name))
   if (lat !== undefined && lon !== undefined) {
-    const points = result.rows.flatMap((row) => {
-      const [y, x, value] = [Number(row[lat]), Number(row[lon]), row[aggregate]]
-      return row[lat] !== null && row[lon] !== null && Number.isFinite(y) && Number.isFinite(x) && Math.abs(y) <= 90 && Math.abs(x) <= 180 && typeof value === 'number' && value > 0
-        ? [{ lat: y, lon: x, value }]
-        : []
-    })
-    return { kind: 'points', points, aggregate: name, max: Math.max(0, ...points.map((p) => p.value)) }
+    const points: MapPoint[] = []
+    let unmatched = 0
+    for (const row of result.rows) {
+      const [y, x, value] = [coordinate(row[lat]), coordinate(row[lon]), row[aggregate]]
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) continue
+      const onMap = Number.isFinite(y) && Number.isFinite(x) && y >= mapLatitudes.south && y <= mapLatitudes.north && Math.abs(x) <= 180
+      if (onMap) points.push({ lat: y, lon: x, value })
+      else unmatched += value
+    }
+    return { kind: 'points', points, unmatched, aggregate: name, max: Math.max(0, ...points.map((p) => p.value)) }
   }
   if (groups.length !== 1) return null
   const values = new Map<string, number>()
@@ -197,6 +218,47 @@ export function toMapData(result: AggregateQueryResult): MapData | null {
 }
 
 export const countryKey = (value: string) => value.trim().toUpperCase()
+
+/** Which settings each visualization reads. `colors`: several (one per series), or `color`: only the first. */
+export const panelSettings: Record<PanelVisualization, readonly string[]> = {
+  chart: ['colors'],
+  table: [],
+  value: ['unit', 'thresholds'],
+  pie: ['donut', 'limit', 'colors'],
+  bar: ['orientation', 'limit', 'color', 'thresholds'],
+  heatmap: ['color'],
+  gauge: ['min', 'max', 'unit', 'color', 'thresholds'],
+  map: ['color'],
+}
+
+/**
+ * The editor holds NaN where a number is half typed (`-`, `1e`) or a required one (a threshold's value) is empty.
+ * Errors for those the visualization shows, keyed like the server's below `options.`; the others are dropped
+ * (`options`, cleaned), as they can't be fixed where they aren't shown.
+ */
+export function checkNumbers(
+  visualization: PanelVisualization,
+  options: PanelOptions | null | undefined,
+): { errors: Record<string, string>; options: PanelOptions | null | undefined } {
+  if (!options) return { errors: {}, options }
+  const uses = panelSettings[visualization]
+  const errors: Record<string, string> = {}
+  const cleaned: PanelOptions = { ...options }
+  for (const field of ['limit', 'min', 'max'] as const) {
+    const value = options[field]
+    if (value == null || Number.isFinite(value)) continue
+    if (uses.includes(field)) errors[field] = 'Enter a number.'
+    else cleaned[field] = null
+  }
+  if (options.thresholds?.some((t) => !Number.isFinite(t.value))) {
+    if (uses.includes('thresholds'))
+      options.thresholds.forEach((t, i) => {
+        if (!Number.isFinite(t.value)) errors[`thresholds[${i}].value`] = 'Enter a number.'
+      })
+    else cleaned.thresholds = options.thresholds.filter((t) => Number.isFinite(t.value))
+  }
+  return { errors, options: cleaned }
+}
 
 /** Options without the unset ones; null when none is set (the server saves that as none). */
 export function compactOptions(options: PanelOptions | null | undefined): PanelOptions | null {

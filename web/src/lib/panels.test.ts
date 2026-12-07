@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import type { AggregateQueryResult } from '@/lib/api'
-import { compactOptions, cssColor, gaugeScale, niceCeiling, seriesColor, thresholdFor, toCategories, toHeatmap, toMapData } from './panels'
+import {
+  checkNumbers,
+  compactOptions,
+  cssColor,
+  gaugeScale,
+  isAdditive,
+  maxHeatmapCells,
+  niceCeiling,
+  seriesColor,
+  thresholdFor,
+  toCategories,
+  toHeatmap,
+  toMapData,
+  type Heatmap,
+} from './panels'
 
 const byService = (aggregate = 'count(*)', ordered = false): AggregateQueryResult => ({
   columns: [
@@ -37,6 +51,27 @@ describe('toCategories', () => {
     expect(data.hidden).toBe(2)
   })
 
+  it('leaves out the rest of a distinct count: a value in two groups is one value, not two', () => {
+    const result: AggregateQueryResult = {
+      columns: [
+        { name: '@Service', type: 'string', kind: 'group' },
+        { name: 'count(distinct UserId)', type: 'number', kind: 'aggregate' },
+      ],
+      rows: [
+        ['a', 5],
+        ['b', 4],
+        ['c', 3],
+      ],
+      truncated: false,
+    }
+    expect(toCategories(result, 1)).toEqual({ items: [{ label: 'a', value: 5 }], aggregate: 'count(distinct UserId)', hidden: 2 })
+  })
+
+  it('adds up counts and sums only', () => {
+    expect(['count(*)', 'count(UserId)', 'sum(Elapsed)', 'count(`distinct` + 1)'].map(isAdditive)).toEqual([true, true, true, true])
+    expect(['count(distinct UserId)', 'avg(Elapsed)', 'max(Elapsed)', 'percentile(Elapsed, 95)'].map(isAdditive)).toEqual([false, false, false, false])
+  })
+
   it('needs a number aggregate and no time key', () => {
     expect(toCategories({ ...byService(), columns: [{ name: '@Service', type: 'string', kind: 'group' }, { name: 'last(@Message)', type: 'string', kind: 'aggregate' }] }, 5)).toBeNull()
     expect(toCategories({ columns: [{ name: 'time(5m)', type: 'time', kind: 'group' }, { name: 'count(*)', type: 'number', kind: 'aggregate' }], rows: [], truncated: false }, 5)).toBeNull()
@@ -63,7 +98,7 @@ describe('toHeatmap', () => {
   }
 
   it('lays buckets out ascending over gap-filled time, empty count cells being 0', () => {
-    const map = toHeatmap(latency)!
+    const map = toHeatmap(latency) as Heatmap
     expect(map.buckets.map((b) => b.label)).toEqual(['0', '100', '200'])
     expect(map.times).toHaveLength(3)
     expect(map.cells).toEqual([
@@ -89,12 +124,20 @@ describe('toHeatmap', () => {
       ],
       truncated: false,
     }
-    expect(toHeatmap(levels)!.buckets.map((b) => b.label)).toEqual(['Error', 'Warning', '(none)'])
+    expect((toHeatmap(levels) as Heatmap).buckets.map((b) => b.label)).toEqual(['Error', 'Warning', '(none)'])
   })
 
   it('needs time and exactly one other key', () => {
     expect(toHeatmap(byService())).toBeNull()
     expect(toHeatmap({ ...latency, truncated: true })).toBeNull()
+  })
+
+  it('says when there are too many cells to draw', () => {
+    // 101 buckets, each at its own time 50 minutes apart: with the empty buckets between, more cells than a heatmap draws.
+    const start = Date.parse('2026-12-03T00:00:00Z')
+    const rows = Array.from({ length: 101 }, (_, b) => [new Date(start + b * 3_000_000).toISOString(), b * 100, 1])
+    expect(101 * 101 * 3).toBeGreaterThan(maxHeatmapCells)
+    expect(toHeatmap({ ...latency, rows })).toBe('too-large')
   })
 })
 
@@ -116,7 +159,7 @@ describe('toMapData', () => {
     expect(data).toEqual({ kind: 'countries', values: new Map([['GB', 6], ['US', 3]]), unmatched: 2, aggregate: 'count(*)', max: 6 })
   })
 
-  it('plots latitude and longitude keys as points, leaving out ones off the globe', () => {
+  it('plots latitude and longitude keys as points, counting ones it can’t place as not on the map', () => {
     const data = toMapData({
       columns: [
         { name: 'client_geo.latitude', type: 'json', kind: 'group' },
@@ -125,12 +168,27 @@ describe('toMapData', () => {
       ],
       rows: [
         [51.5, -0.1, 4],
+        ['-33.9', '18.4', 2],
         [95, 10, 1],
         [null, null, 3],
+        ['', ' ', 10],
+        [true, false, 20],
+        // Antarctica and the far north are off the drawn map.
+        [-75, 0, 40],
+        [88, 0, 80],
       ],
       truncated: false,
     })
-    expect(data).toEqual({ kind: 'points', points: [{ lat: 51.5, lon: -0.1, value: 4 }], aggregate: 'count(*)', max: 4 })
+    expect(data).toEqual({
+      kind: 'points',
+      points: [
+        { lat: 51.5, lon: -0.1, value: 4 },
+        { lat: -33.9, lon: 18.4, value: 2 },
+      ],
+      unmatched: 1 + 3 + 10 + 20 + 40 + 80,
+      aggregate: 'count(*)',
+      max: 4,
+    })
   })
 
   it('needs a location key', () => {
@@ -165,6 +223,15 @@ describe('colours and thresholds', () => {
     expect(gaugeScale(10, { thresholds: [{ value: 1000, color: 'red' }] })).toEqual({ min: 0, max: 2000 })
     expect(gaugeScale(null, null)).toEqual({ min: 0, max: 1 })
     expect([niceCeiling(0.3), niceCeiling(3), niceCeiling(21), niceCeiling(4800)]).toEqual([0.5, 5, 25, 5000])
+  })
+
+  it('refuses half-typed numbers the visualization shows, and drops the ones it doesn’t', () => {
+    const options = { min: Number.NaN, limit: Number.NaN, thresholds: [{ value: 1, color: 'red' }, { value: Number.NaN, color: 'green' }] }
+    expect(checkNumbers('gauge', options).errors).toEqual({ min: 'Enter a number.', 'thresholds[1].value': 'Enter a number.' })
+    const pie = checkNumbers('pie', options)
+    expect(pie.errors).toEqual({ limit: 'Enter a number.' })
+    expect(pie.options).toEqual({ min: null, limit: Number.NaN, thresholds: [{ value: 1, color: 'red' }] })
+    expect(checkNumbers('gauge', { min: 0, max: null, thresholds: [{ value: 5, color: 'red' }] }).errors).toEqual({})
   })
 
   it('drops unset options, and all of them to none', () => {

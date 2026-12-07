@@ -10,7 +10,7 @@ A dashboard is a grid of panels, each running one [aggregate query](/query/refer
 - Up to 50 panels per dashboard; panel queries up to 4000 characters.
 - **Download** on a panel saves its result as CSV or JSON ([formats](/query/#export)).
 - **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so. Signals filter events, so metric panels ignore them.
-- Click a panel's title or result to open its query in Events over the same time range and with the same signals. A metric panel opens in the [metrics explorer](/features/metrics) instead. From the keyboard, Tab reaches each panel's title and result (its summary is read out), and Enter on either opens it.
+- Click a panel's title or result to open its query in Events over the same time range and with the same signals. A metric panel opens in the [metrics explorer](/features/metrics) instead. From the keyboard, Tab reaches each panel's title and then its result, and Enter on either opens it. The result is described to screen readers by a short summary (its largest values, or its value) and a reminder that Enter opens it; how much of that is read out depends on the screen reader.
 - If someone else saves a dashboard while you edit it, your save is refused rather than overwriting theirs: cancel to see their version, then edit again.
 
 Everyone can view dashboards; Editors and Admins create, edit and delete them.
@@ -39,16 +39,16 @@ Each type needs its query's result in a certain shape. When the result doesn't h
 
 Pie and bar panels show the largest groups first (in the query's order with `order by`), 6 for a pie and 10 for bars unless you choose another number (1 to 50). For `count` and `sum` the rest are added up as **Other**; for other aggregates, adding them up would mean nothing, so the panel says how many it left out. A pie shows only positive values.
 
-A **heatmap** of a number over time needs buckets: group by the value rounded down, as in a latency histogram over time:
+A **heatmap** of a number over time needs buckets: group by the value with its remainder taken off, as in a latency histogram over time:
 
 ```tql
 select count(*) where has(Elapsed) group by time(5m), Elapsed - Elapsed % 100
 select count(*) group by time(1h), @Level
 ```
 
-The first puts each event in a 100 ms wide bucket (`0`, `100`, `200`, ...); see [arithmetic](/query/reference#arithmetic) for `%`. Empty cells of a `count` are zero.
+The first puts each event in a 100 ms wide bucket (`0`, `100`, `200`, ...); see [arithmetic](/query/reference#arithmetic) for `%`. `%` keeps the sign of the value, so this rounds toward zero: `150.5` and `-50` both go in bucket `0`, and `-150` in `-100`. For values that can be negative, `Elapsed - (Elapsed % 100 + 100) % 100` rounds down instead (`-150` in `-200`). A heatmap draws at most 20,000 cells (time buckets × values) and shows a table beyond that. Empty cells of a `count` are zero.
 
-A **map** reads the location the [`geoip` enrichment](/ingest/enrichment#ip-geolocation-geoip) stores. By country, it matches ISO 3166-1 alpha-2 codes (`GB`, `us`) or English country names; values it can't place are counted as "not on the map". By latitude and longitude, the two keys' names must end in `latitude` (or `lat`) and `longitude` (or `lon`, `lng`):
+A **map** reads the location the [`geoip` enrichment](/ingest/enrichment#ip-geolocation-geoip) stores. By country, it matches ISO 3166-1 alpha-2 codes (`GB`, `us`) or Natural Earth's short English names (`United Kingdom`, `Czechia`; also `United States`), whatever their case; values it can't place are counted as "not on the map". That includes small states the 1:110m outline leaves out, such as Singapore, Hong Kong, Malta, Bahrain, Andorra, Monaco and most small island states. By latitude and longitude, points south of 58° S (Antarctica) or north of 86° N are off the drawn map and counted as not on the map too. By latitude and longitude, the two keys' names must end in `latitude` (or `lat`) and `longitude` (or `lon`, `lng`):
 
 ```tql
 select count(*) group by client_geo.country_code
@@ -63,8 +63,8 @@ In edit mode, each panel's **Options** show the settings its type reads. They ar
 
 - **Colours** are a palette name (`blue`, `orange`, `teal`, `yellow`, `pink`, `green`, `purple`, `red`, `gray`), which has a light and a dark theme variant, or a custom `#rrggbb`. Charts and pies take up to 8 series colours, in order, in place of the palette's first ones (the rest of the series keep the palette's). Bars, gauges, heatmaps and maps take one colour: heatmaps and maps shade it from light (low) to dark (high).
 - **Thresholds** (single value, gauge and bar; up to 10) are steps from lowest to highest, each a value and a colour: a value takes the colour of the highest step at or below it, and below the first step the panel's own colour. A single value shows a bar in its step's colour and names the step (`≥ 1,000 ms`), so the colour is never the only sign; a gauge colours its arc and draws the steps around it; bars take their step's colour.
-- **Minimum** and **maximum** (gauge): the scale's ends. Without a maximum, the gauge uses a round number above the value and the highest threshold.
-- **Unit** (single value and gauge): up to 16 characters shown after the number (`ms`, `%`).
+- **Minimum** and **maximum** (gauge): the scale's ends; the maximum must be above the minimum, or above 0 when no minimum is set. Without a maximum, the gauge uses a round number above the value and the highest threshold.
+- **Unit** (single value and gauge): up to 16 visible characters shown after the number (`ms`, `%`).
 - **Categories** (pie and bar), **Donut** (pie) and **Bars** horizontal or vertical (bar).
 
 Every shape has a tooltip with its value, and each panel's result has a text summary for screen readers; pies, maps and gauges also show their largest values or the value as text.

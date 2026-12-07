@@ -250,6 +250,35 @@ public sealed class DashboardTests : IAsyncDisposable
         Assert.Empty(await editor.GetFromJsonAsync<List<DashboardDto>>("/api/dashboards", Ct) ?? []);
     }
 
+    /// <summary>
+    /// A gauge's maximum alone is checked against the minimum it draws from (0), and a unit may hold neither control
+    /// characters nor invisible formatting ones (a bidirectional override), each with its own message.
+    /// </summary>
+    [Fact]
+    public async Task A_maximum_without_a_minimum_and_invisible_unit_characters_are_refused()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        object Gauge(object options) => new { title = "Gauge", query = "select count(*)", visualization = "gauge", width = 3, height = 1, options };
+        var response = await editor.PostAsJsonAsync(
+            "/api/dashboards",
+            Board(panels: [Gauge(new { max = -5.0 }), Gauge(new { max = 0.0 }), Gauge(new { unit = "m\u0007s" }), Gauge(new { unit = "‮ms" }), Gauge(new { unit = new string('u', 17) })]),
+            Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        string Error(string key) => errors.GetProperty(key)[0].GetString()!;
+        Assert.Equal("Make the maximum larger than the minimum (0 when not set).", Error("panels[0].options.max"));
+        Assert.Equal("Make the maximum larger than the minimum (0 when not set).", Error("panels[1].options.max"));
+        Assert.Equal("Use visible characters only: no control or formatting characters.", Error("panels[2].options.unit"));
+        Assert.Equal("Use visible characters only: no control or formatting characters.", Error("panels[3].options.unit"));
+        Assert.Equal("Use at most 16 characters.", Error("panels[4].options.unit"));
+        Assert.Equal(5, errors.EnumerateObject().Count());
+
+        // A negative scale is fine with its minimum set, and a maximum alone above 0.
+        var ok = await editor.PostAsJsonAsync("/api/dashboards", Board(panels: [Gauge(new { min = -10.0, max = -5.0 }), Gauge(new { max = 0.5, unit = "°C" })]), Ct);
+        Assert.Equal(HttpStatusCode.Created, ok.StatusCode);
+    }
+
     /// <summary>Panels saved before panel options (and new types) existed read back unchanged, without options.</summary>
     [Fact]
     public async Task Panels_saved_before_options_existed_still_load()

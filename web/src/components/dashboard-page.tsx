@@ -17,7 +17,7 @@ import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } 
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
 import { ExportMenu } from '@/components/export-menu'
 import { PanelOptionsEditor } from '@/components/panel-options-editor'
-import { BarChart, Gauge, HeatmapChart, PieChart, SingleValue } from '@/components/panel-visualizations'
+import { BarChart, Gauge, HeatmapChart, PieChart, SingleValue, Summary } from '@/components/panel-visualizations'
 import { QueryEditor } from '@/components/query-editor'
 import { SignalPicker } from '@/components/signal-picker'
 import { TimeRangePicker } from '@/components/time-range-picker'
@@ -55,7 +55,9 @@ import { aggregateExportOptions, saveAggregate } from '@/lib/export'
 import { formatSignalIds, maxSelectedSignals, selectSignals, signalIds } from '@/lib/signals'
 import { rangePresets, type RangePreset, type TimeRange } from '@/lib/time-range'
 import {
+  checkNumbers,
   defaultLimit,
+  maxHeatmapCells,
   numberAggregate,
   seriesColor,
   singleNumber,
@@ -258,6 +260,9 @@ function PanelView({
   const router = useRouter()
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.
   const down = useRef<{ x: number; y: number } | null>(null)
+  // The result's summary and the Enter hint describe the focusable result.
+  const summaryId = useId()
+  const hintId = useId()
 
   // Enter on the focused result opens it too (the title link is the other keyboard route).
   function openFromKeyboard(event: KeyboardEvent) {
@@ -300,24 +305,30 @@ function PanelView({
           />
         )}
       </div>
-      {/* Focusable, so keyboard users reach each panel's result and hear its summary (and Enter opens it). */}
+      {/* Focusable, so keyboard users reach each panel's result and hear its summary, and that Enter opens it. */}
       <div
         role="group"
         tabIndex={0}
         aria-label={`${panel.title} (${visualizationLabels[panel.visualization].toLowerCase()})`}
+        aria-describedby={`${summaryId} ${hintId}`}
         className="-m-1 flex min-h-0 flex-1 cursor-pointer flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
         onMouseDown={(e) => (down.current = { x: e.clientX, y: e.clientY })}
         onClick={openEvents}
         onKeyDown={openFromKeyboard}
       >
+        <span id={hintId} className="sr-only">
+          Press Enter to open in {metric ? 'Metrics' : 'Events'}.
+        </span>
         {isPending ? (
-          <p className="text-sm text-muted-foreground">Running query…</p>
+          <p id={summaryId} className="text-sm text-muted-foreground">
+            Running query…
+          </p>
         ) : error ? (
-          <p role="alert" className="text-sm text-destructive">
+          <p id={summaryId} role="alert" className="text-sm text-destructive">
             {error instanceof InvalidFilterError ? error.message : queryErrorMessage(error, 'Couldn’t run the query. Try Refresh.')}
           </p>
         ) : (
-          <PanelResult panel={panel} result={data} chartHeight={height} />
+          <PanelResult panel={panel} result={data} chartHeight={height} summaryId={summaryId} />
         )}
       </div>
     </section>
@@ -347,7 +358,7 @@ function shape(panel: DashboardPanel, result: AggregateQueryResult): Shaped {
     }
     case 'heatmap': {
       const data = toHeatmap(result)
-      return data && { kind: 'heatmap', data }
+      return data && data !== 'too-large' ? { kind: 'heatmap', data } : null
     }
     case 'map': {
       if (result.truncated) return null
@@ -373,6 +384,8 @@ function fallbackNote(visualization: PanelVisualization, result: AggregateQueryR
     case 'bar':
       return 'Bars group by a category, not time(…); showing a table.'
     case 'heatmap':
+      if (toHeatmap(result) === 'too-large')
+        return `Too many time buckets × values for a heatmap (over ${maxHeatmapCells.toLocaleString()} cells): use a longer time(…) or wider buckets; showing a table.`
       return hasTime
         ? 'Group by time(…) and one other key (a bucket such as Elapsed - Elapsed % 100) for a heatmap; showing a table.'
         : 'Group by time(…) and one other key for a heatmap; showing a table.'
@@ -385,7 +398,25 @@ function fallbackNote(visualization: PanelVisualization, result: AggregateQueryR
 
 const GeoMap = lazy(() => import('@/components/geo-map'))
 
-function PanelResult({ panel, result, chartHeight }: { panel: DashboardPanel; result: AggregateQueryResult; chartHeight: number }) {
+/** A chart's lines, named, for screen readers (the drawing itself has no text). */
+function chartSummary(series: TimeSeries): string {
+  const names = series.series.slice(0, 5).map((s) => s.label)
+  const more = series.series.length - names.length
+  return `${series.series.length === 1 ? '1 line' : `${series.series.length} lines`}: ${names.join(', ')}${more > 0 ? ` and ${more} more` : ''}.`
+}
+
+/** What a panel draws; `summaryId` goes on what summarises it (a visualization's label, or a short text), to describe the panel by. */
+function PanelResult({
+  panel,
+  result,
+  chartHeight,
+  summaryId,
+}: {
+  panel: DashboardPanel
+  result: AggregateQueryResult
+  chartHeight: number
+  summaryId: string
+}) {
   const shaped = useMemo(() => shape(panel, result), [panel, result])
   const colors = useMemo(() => panel.options?.colors?.map((_, i) => seriesColor(panel.options, i)), [panel.options])
   const label = `${visualizationLabels[panel.visualization]}: ${panel.title}`
@@ -393,37 +424,62 @@ function PanelResult({ panel, result, chartHeight }: { panel: DashboardPanel; re
   if (panel.visualization === 'value' || panel.visualization === 'gauge') {
     const number = singleNumber(result)
     if (panel.visualization === 'gauge' && number)
-      return <Gauge value={number.value} name={number.name} options={panel.options} label={label} />
+      return <Gauge value={number.value} name={number.name} options={panel.options} label={label} id={summaryId} />
     const index = result.columns.findIndex((c) => c.kind === 'aggregate')
     const value = index >= 0 ? result.rows[0]?.[index] : undefined
     const text = value === null || value === undefined ? '—' : formatValue(value)
     return (
-      <SingleValue
-        value={typeof value === 'number' ? value : null}
-        text={text}
-        name={index >= 0 ? result.columns[index].name : undefined}
-        rows={result.rows.length}
-        options={panel.options}
-      />
+      <div id={summaryId} className="flex min-h-0 flex-1 flex-col">
+        {panel.visualization === 'gauge' && (
+          <p className="mb-1 text-xs text-muted-foreground">A gauge needs a number aggregate (select avg(Elapsed)); showing the value.</p>
+        )}
+        <SingleValue
+          value={typeof value === 'number' ? value : null}
+          text={text}
+          name={index >= 0 ? result.columns[index].name : undefined}
+          rows={result.rows.length}
+          options={panel.options}
+        />
+      </div>
     )
   }
-  if (shaped?.kind === 'chart') return <TimeSeriesChart data={shaped.series} height={chartHeight} label={label} colors={colors} />
+  if (shaped?.kind === 'chart')
+    return (
+      <>
+        <Summary id={summaryId} text={`${label}: ${chartSummary(shaped.series)}`} />
+        <TimeSeriesChart data={shaped.series} height={chartHeight} label={label} colors={colors} />
+      </>
+    )
   if (shaped?.kind === 'categories')
     return panel.visualization === 'pie' ? (
-      <PieChart data={shaped.data} options={panel.options} label={label} />
+      <PieChart data={shaped.data} options={panel.options} label={label} id={summaryId} />
     ) : (
-      <BarChart data={shaped.data} options={panel.options} label={label} />
+      <BarChart data={shaped.data} options={panel.options} label={label} id={summaryId} />
     )
-  if (shaped?.kind === 'heatmap') return <HeatmapChart data={shaped.data} options={panel.options} label={label} />
+  if (shaped?.kind === 'heatmap') return <HeatmapChart data={shaped.data} options={panel.options} label={label} id={summaryId} />
   if (shaped?.kind === 'map')
     return (
-      <Suspense fallback={<p className="text-sm text-muted-foreground">Loading map…</p>}>
-        <GeoMap data={shaped.data} options={panel.options} label={label} />
+      <Suspense
+        fallback={
+          <p id={summaryId} className="text-sm text-muted-foreground">
+            Loading map…
+          </p>
+        }
+      >
+        <GeoMap data={shaped.data} options={panel.options} label={label} id={summaryId} />
       </Suspense>
     )
+  const note = panel.visualization === 'table' ? '' : fallbackNote(panel.visualization, result)
   return (
     <>
-      {panel.visualization !== 'table' && <p className="mb-1 text-xs text-muted-foreground">{fallbackNote(panel.visualization, result)}</p>}
+      {/* Described by why it's a table, or else by its size. */}
+      {note ? (
+        <p id={summaryId} className="mb-1 text-xs text-muted-foreground">
+          {note}
+        </p>
+      ) : (
+        <Summary id={summaryId} text={result.rows.length === 1 ? 'Table, 1 row.' : `Table, ${result.rows.length.toLocaleString()} rows.`} />
+      )}
       <ResultTable result={result} label={panel.title} />
     </>
   )
@@ -471,6 +527,9 @@ function validate(draft: Draft): Record<string, string> {
     if (!panel.title.trim()) errors[`panels[${i}].title`] = 'Enter a title.'
     if (!isAggregateQuery(panel.query) && !isMetricQuery(panel.query))
       errors[`panels[${i}].query`] = 'Enter an aggregate query (select count(*) …) or a metric query (metric rate(…) …).'
+    // Half-typed or empty required numbers, which the server would read as none.
+    for (const [field, message] of Object.entries(checkNumbers(panel.visualization, panel.options).errors))
+      errors[`panels[${i}].options.${field}`] = message
   })
   return errors
 }
@@ -547,8 +606,9 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
       timeRange: draft.timeRange,
       refreshInterval: draft.refreshInterval,
       panels: draft.panels.map(({ key: _key, options, ...panel }) => {
-        // Only the settings that are set; none at all is sent as no options.
-        const set = compactOptions(options)
+        // Only the settings that are set (half-typed numbers the visualization doesn't show dropped); none at all is
+        // sent as no options.
+        const set = compactOptions(checkNumbers(panel.visualization, options).options)
         return { ...panel, title: panel.title.trim(), query: panel.query.trim(), ...(set && { options: set }) }
       }),
     })

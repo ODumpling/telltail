@@ -71,8 +71,11 @@ public sealed record PanelOptionsTemplate(
     IReadOnlyList<string>? Colors = null,
     IReadOnlyList<ThresholdTemplate>? Thresholds = null);
 
-/// <summary>Values from <see cref="Value"/> up take <see cref="Color"/> (a palette name or <c>#rrggbb</c>).</summary>
-public sealed record ThresholdTemplate(double Value, string Color);
+/// <summary>
+/// Values from <see cref="Value"/> up take <see cref="Color"/> (a palette name or <c>#rrggbb</c>). Both are nullable so
+/// a template missing one is reported by validation rather than read as 0 or no colour.
+/// </summary>
+public sealed record ThresholdTemplate(double? Value, string? Color);
 
 /// <summary>
 /// A notification channel without its secrets. <see cref="Secrets"/> names the secret settings the channel had where it

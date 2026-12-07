@@ -2,7 +2,8 @@ import { useMemo } from 'react'
 import type { PanelOptions } from '@/lib/api'
 // Bundled, not fetched: works offline. Natural Earth 1:110m countries (public domain); see countries-110m.mjs.
 import countries from '@/lib/geo/countries-110m.json'
-import { countryKey, formatNumber, seriesColor, type MapData } from '@/lib/panels'
+import { Summary } from '@/components/panel-visualizations'
+import { countryKey, formatNumber, mapLatitudes, minShade, seriesColor, type MapData } from '@/lib/panels'
 
 type Country = { c: string; n: string; d: string }
 
@@ -21,12 +22,12 @@ const topCount = 5
  * colour, or by latitude and longitude, as circles sized by value. Places have tooltips; the largest are also
  * listed as text. Loaded on demand: the outline is ~110 kB.
  */
-export default function GeoMap({ data, options, label }: { data: MapData; options?: PanelOptions | null; label: string }) {
+export default function GeoMap({ data, options, label, id }: { data: MapData; options?: PanelOptions | null; label: string; id?: string }) {
   const color = seriesColor(options, 0)
-  const shade = (value: number) => 0.15 + 0.85 * (data.max > 0 ? value / data.max : 0)
+  const shade = (value: number) => minShade + (1 - minShade) * (data.max > 0 ? value / data.max : 0)
 
   const { matched, unmatched } = useMemo(() => {
-    if (data.kind !== 'countries') return { matched: new Map<Country, number>(), unmatched: 0 }
+    if (data.kind !== 'countries') return { matched: new Map<Country, number>(), unmatched: data.unmatched }
     const found = new Map<Country, number>()
     let missing = data.unmatched
     for (const [key, value] of data.values) {
@@ -46,7 +47,13 @@ export default function GeoMap({ data, options, label }: { data: MapData; option
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1">
-      <svg viewBox="0 4 360 144" role="img" aria-label={summary} className="min-h-0 w-full flex-1">
+      <Summary id={id} text={summary} />
+      <svg
+        viewBox={`0 ${90 - mapLatitudes.north} 360 ${mapLatitudes.north - mapLatitudes.south}`}
+        role="img"
+        aria-label={summary}
+        className="min-h-0 w-full flex-1"
+      >
         {world.map((country, i) => {
           const value = matched.get(country)
           return (

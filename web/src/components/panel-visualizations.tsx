@@ -4,12 +4,25 @@ import {
   cssColor,
   formatNumber,
   gaugeScale,
+  minShade,
   seriesColor,
   thresholdFor,
   type Categories,
   type Category,
   type Heatmap,
 } from '@/lib/panels'
+
+/**
+ * A visualization's summary as hidden text, for the panel to be described by (`aria-describedby` reads hidden
+ * text, where a drawing's own label isn't read reliably); hidden, so it isn't read twice.
+ */
+export function Summary({ id, text }: { id?: string; text: string }) {
+  return id ? (
+    <span id={id} hidden>
+      {text}
+    </span>
+  ) : null
+}
 
 /** Gray for "Other": not a series of its own. */
 const otherColor = 'var(--muted-foreground)'
@@ -38,12 +51,14 @@ function slicePath(start: number, end: number, outer: number, inner: number) {
 
 /**
  * Pie or donut of the categories' shares, largest first, with a legend naming each slice, its value and share.
- * Values must be positive: zero and negative ones are left out (and listed as such).
+ * Values must be positive: zero and negative ones are left out (and listed as such). `id` goes on the labelled
+ * drawing, so the panel can be described by it.
  */
-export function PieChart({ data, options, label }: { data: Categories; options?: PanelOptions | null; label: string }) {
-  const slices = data.items.filter((c) => c.value > 0)
+export function PieChart({ data, options, label, id }: { data: Categories; options?: PanelOptions | null; label: string; id?: string }) {
+  // Each category's colour by its place in the legend, so a slice and its legend entry always match.
+  const colored: (Category & { color: string })[] = data.items.map((c, i) => ({ ...c, color: c.other ? otherColor : seriesColor(options, i) }))
+  const slices = colored.filter((c) => c.value > 0)
   const total = slices.reduce((sum, c) => sum + c.value, 0)
-  const colorOf = (c: Category, i: number) => (c.other ? otherColor : seriesColor(options, i))
   const inner = options?.donut ? 24 : 0
   // Each slice's start and end, as fractions of a turn.
   const ends = slices.map((_, i) => slices.slice(0, i + 1).reduce((sum, c) => sum + c.value, 0) / total)
@@ -51,19 +66,28 @@ export function PieChart({ data, options, label }: { data: Categories; options?:
 
   return (
     <div className="flex min-h-0 flex-1 items-center gap-3">
+      <Summary id={id} text={`${label}: ${summary || 'no values'}`} />
       <svg viewBox="0 0 100 100" role="img" aria-label={`${label}: ${summary || 'no values'}`} className="h-full max-h-full min-h-0 shrink-0 aspect-square">
         {slices.length === 0 ? (
           <circle cx={50} cy={50} r={46} fill="none" stroke="var(--border)" strokeWidth={2} />
         ) : slices.length === 1 ? (
           <g>
-            <circle cx={50} cy={50} r={inner ? (46 + inner) / 2 : 23} fill="none" stroke={colorOf(slices[0], 0)} strokeWidth={inner ? 46 - inner : 46}>
+            <circle cx={50} cy={50} r={inner ? (46 + inner) / 2 : 23} fill="none" stroke={slices[0].color} strokeWidth={inner ? 46 - inner : 46} data-slice={slices[0].label}>
               <title>{`${slices[0].label}: ${formatNumber(slices[0].value)} (100%)`}</title>
             </circle>
           </g>
         ) : (
           slices.map((c, i) => (
             // A surface-coloured edge keeps neighbouring slices apart.
-            <path key={i} d={slicePath(ends[i - 1] ?? 0, ends[i], 46, inner)} fill={colorOf(c, i)} stroke="var(--background)" strokeWidth={1} strokeLinejoin="round">
+            <path
+              key={i}
+              d={slicePath(ends[i - 1] ?? 0, ends[i], 46, inner)}
+              fill={c.color}
+              stroke="var(--background)"
+              strokeWidth={1}
+              strokeLinejoin="round"
+              data-slice={c.label}
+            >
               <title>{`${c.label}: ${formatNumber(c.value)} (${percent(c.value, total)})`}</title>
             </path>
           ))
@@ -75,9 +99,9 @@ export function PieChart({ data, options, label }: { data: Categories; options?:
         )}
       </svg>
       <ul aria-label="Legend" className="flex min-h-0 min-w-0 flex-1 flex-col gap-1 overflow-auto text-xs">
-        {data.items.map((c, i) => (
-          <li key={i} className="flex min-w-0 items-center gap-1.5">
-            <Swatch color={c.value > 0 ? colorOf(c, i) : 'transparent'} className={c.value > 0 ? '' : 'border'} />
+        {colored.map((c, i) => (
+          <li key={i} className="flex min-w-0 items-center gap-1.5" data-color={c.value > 0 ? c.color : undefined}>
+            <Swatch color={c.value > 0 ? c.color : 'transparent'} className={c.value > 0 ? '' : 'border'} />
             <span className="min-w-0 flex-1 truncate" title={c.label}>
               {c.label}
             </span>
@@ -99,7 +123,7 @@ function Hidden({ count }: { count: number }) {
 }
 
 /** Bars from zero, horizontal (labels beside) or vertical (labels below), each with its value; thresholds colour them. */
-export function BarChart({ data, options, label }: { data: Categories; options?: PanelOptions | null; label: string }) {
+export function BarChart({ data, options, label, id }: { data: Categories; options?: PanelOptions | null; label: string; id?: string }) {
   const values = data.items.map((c) => c.value)
   const low = Math.min(0, ...values)
   const high = Math.max(0, ...values)
@@ -118,6 +142,7 @@ export function BarChart({ data, options, label }: { data: Categories; options?:
   if (vertical)
     return (
       <div role="img" aria-label={`${label}: ${summary || 'no values'}`} className="flex min-h-0 flex-1 flex-col">
+        <Summary id={id} text={`${label}: ${summary || 'no values'}`} />
         <div className="flex min-h-0 flex-1 items-stretch gap-1">
           {data.items.map((c, i) => {
             const { start, size } = extent(c.value)
@@ -147,6 +172,7 @@ export function BarChart({ data, options, label }: { data: Categories; options?:
 
   return (
     <div role="img" aria-label={`${label}: ${summary || 'no values'}`} className="flex min-h-0 flex-1 flex-col justify-center gap-1 overflow-auto">
+      <Summary id={id} text={`${label}: ${summary || 'no values'}`} />
       {data.items.map((c, i) => {
         const { start, size } = extent(c.value)
         return (
@@ -172,7 +198,7 @@ const timeLabel = (ms: number) =>
  * Time across, the bucket key up (largest at the top): each cell shaded from light to dark in one colour by its
  * value, with a tooltip; empty cells are left blank.
  */
-export function HeatmapChart({ data, options, label }: { data: Heatmap; options?: PanelOptions | null; label: string }) {
+export function HeatmapChart({ data, options, label, id }: { data: Heatmap; options?: PanelOptions | null; label: string; id?: string }) {
   const color = seriesColor(options, 0)
   const rows = [...data.buckets].reverse()
   const cells = [...data.cells].reverse()
@@ -180,9 +206,11 @@ export function HeatmapChart({ data, options, label }: { data: Heatmap; options?
   const every = Math.max(1, Math.ceil(rows.length / 6))
   const middle = data.times[Math.floor((data.times.length - 1) / 2)]
   const last = data.times[data.times.length - 1]
+  const summary = `${label}: ${data.aggregate} by ${data.bucket} over time, ${rows.length} buckets from ${data.buckets[0].label} to ${data.buckets[data.buckets.length - 1].label}, highest ${formatNumber(data.max)}`
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-1">
+      <Summary id={id} text={summary} />
       <div className="flex min-h-0 flex-1 gap-1">
         <div aria-hidden className="flex w-14 shrink-0 flex-col text-right text-[10px] text-muted-foreground">
           {rows.map((b, i) => (
@@ -195,13 +223,21 @@ export function HeatmapChart({ data, options, label }: { data: Heatmap; options?
           viewBox={`0 0 ${data.times.length} ${rows.length}`}
           preserveAspectRatio="none"
           role="img"
-          aria-label={`${label}: ${data.aggregate} by ${data.bucket} over time, ${rows.length} buckets from ${data.buckets[0].label} to ${data.buckets[data.buckets.length - 1].label}, highest ${formatNumber(data.max)}`}
+          aria-label={summary}
           className="min-h-0 min-w-0 flex-1 rounded-sm bg-muted/40"
         >
           {cells.map((row, r) =>
             row.map((value, t) =>
               value === null || value <= 0 ? null : (
-                <rect key={`${r}-${t}`} x={t} y={r} width={1} height={1} fill={color} fillOpacity={0.12 + 0.88 * (data.max > 0 ? value / data.max : 0)}>
+                <rect
+                  key={`${r}-${t}`}
+                  x={t}
+                  y={r}
+                  width={1}
+                  height={1}
+                  fill={color}
+                  fillOpacity={minShade + (1 - minShade) * (data.max > 0 ? value / data.max : 0)}
+                >
                   <title>{`${timeLabel(data.times[t])} · ${data.bucket} ${rows[r].label}: ${formatNumber(value)}`}</title>
                 </rect>
               ),
@@ -236,7 +272,20 @@ const arcPath = (from: number, to: number, r: number) => `M${onArc(from, r)}A${r
  * A half-circle gauge from min to max: the value's arc in its threshold's colour (else the panel's first colour),
  * the threshold bands around it, and the value, its unit and the step it reached as text.
  */
-export function Gauge({ value, name, options, label }: { value: number | null; name: string; options?: PanelOptions | null; label: string }) {
+export function Gauge({
+  value,
+  name,
+  options,
+  label,
+  id,
+}: {
+  value: number | null
+  name: string
+  options?: PanelOptions | null
+  label: string
+  /** Of a hidden summary (the aggregate, its value and the step reached), for the panel to be described by. */
+  id?: string
+}) {
   const { min, max } = gaugeScale(value, options)
   const fraction = (v: number) => (v - min) / (max - min)
   const base = cssColor(options?.colors?.[0], 'var(--series-1)')
@@ -244,6 +293,8 @@ export function Gauge({ value, name, options, label }: { value: number | null; n
   const color = step ? cssColor(step.color) : base
   const thresholds = (options?.thresholds ?? []).filter((t) => t.value < max)
   const text = value === null ? '—' : formatNumber(value, options?.unit)
+  const stepText = step && formatNumber(step.value, options?.unit)
+  const valueText = stepText ? `${text} (at or above ${stepText})` : text
 
   return (
     <div
@@ -252,9 +303,10 @@ export function Gauge({ value, name, options, label }: { value: number | null; n
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuenow={value === null ? undefined : Math.min(max, Math.max(min, value))}
-      aria-valuetext={step ? `${text} (at or above ${formatNumber(step.value, options?.unit)})` : text}
+      aria-valuetext={valueText}
       className="flex min-h-0 flex-1 flex-col items-center justify-center"
     >
+      <Summary id={id} text={`${label}, ${name}: ${value === null ? 'no value' : valueText}`} />
       <svg viewBox="0 0 100 56" aria-hidden className="min-h-0 w-full max-w-64 flex-1">
         <path d={arcPath(0, 1, 38)} fill="none" stroke="var(--muted)" strokeWidth={10} />
         {thresholds.length > 0 &&
@@ -276,7 +328,7 @@ export function Gauge({ value, name, options, label }: { value: number | null; n
         <span>{formatNumber(min)}</span>
         <span className="truncate font-mono" title={name}>
           {name}
-          {step && ` · ≥ ${formatNumber(step.value)}`}
+          {stepText && ` · ≥ ${stepText}`}
         </span>
         <span>{formatNumber(max)}</span>
       </div>
@@ -291,17 +343,20 @@ export function SingleValue({
   name,
   rows,
   options,
+  id,
 }: {
   value: number | null
   text: string
   name?: string
   rows: number
   options?: PanelOptions | null
+  id?: string
 }) {
   const step = value === null ? undefined : thresholdFor(value, options?.thresholds)
   const shown = value === null ? text : formatNumber(value, options?.unit)
   return (
     <div
+      id={id}
       className={`flex flex-1 flex-col justify-center ${step ? 'border-l-4 pl-3' : ''}`}
       style={step ? { borderLeftColor: cssColor(step.color) } : undefined}
       data-threshold={step?.color}

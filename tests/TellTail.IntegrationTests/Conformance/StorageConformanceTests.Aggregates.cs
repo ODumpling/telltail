@@ -135,6 +135,38 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal(["10:00|0|2", "10:00|200|1", "11:00|200|1", "12:00|400|1", "12:00|null|1"], Rows(result));
     }
 
+    /// <summary>
+    /// Negative and fractional values bucket the same on every store: <c>%</c> keeps the value's sign, so the bucket
+    /// rounds toward zero (and never comes out as -0), and the documented floor form rounds down.
+    /// </summary>
+    [Fact]
+    public async Task Number_buckets_of_negative_and_fractional_values()
+    {
+        var data = await Backend.DatasetAsync("number-buckets", """
+            [
+              { "timestamp": "2026-12-03T10:01:00Z", "message": "a", "Delta": -150 },
+              { "timestamp": "2026-12-03T10:02:00Z", "message": "b", "Delta": 150.5 },
+              { "timestamp": "2026-12-03T10:03:00Z", "message": "c", "Delta": -250 },
+              { "timestamp": "2026-12-03T10:04:00Z", "message": "d", "Delta": -200 },
+              { "timestamp": "2026-12-03T10:05:00Z", "message": "e", "Delta": 350.25 },
+              { "timestamp": "2026-12-03T10:06:00Z", "message": "f", "Delta": -0.5 }
+            ]
+            """);
+
+        async Task<string[]> BucketsAsync(string key)
+        {
+            var response = await data.Client.PostAsJsonAsync("/api/query", new { query = $"select count(*) where has(Delta) group by time(1h), {key}" }, Ct);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            // Groups of equal count in any order.
+            return [.. Rows(await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).Order(StringComparer.Ordinal)];
+        }
+
+        // Toward zero: -150, 150.5 and -0.5 share bucket 0; -250 and -200 are -200; 350.25 is 200.
+        Assert.Equal(["10:00|-200|2", "10:00|0|3", "10:00|200|1"], await BucketsAsync("Delta - Delta % 200"));
+        // Down: -250 is -400; -200, -150 and -0.5 are -200; 150.5 is 0; 350.25 is 200.
+        Assert.Equal(["10:00|-200|3", "10:00|-400|1", "10:00|0|1", "10:00|200|1"], await BucketsAsync("Delta - (Delta % 200 + 200) % 200"));
+    }
+
     [Fact]
     public async Task Groups_by_functions()
     {
