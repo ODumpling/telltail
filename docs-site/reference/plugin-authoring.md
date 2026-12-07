@@ -83,7 +83,7 @@ Check the settings here and answer with an error if they are unusable: the messa
 
 ### `events` (server → output)
 
-A batch of forwarded events, as CLEF objects (`@t`, `@mt`, `@m`, `@l`, `@x`, `@i`, `@tr`, `@sp` and the properties, plus `Service`, `Environment` and `Resource`; see [Formats](/operations/forwarding#formats)):
+A batch of forwarded events, as CLEF objects (`@t`, `@mt`, `@m` (left out for a [message template](/features/log-patterns) that came alone, without its message and properties), `@l`, `@x`, `@i`, `@tr`, `@sp` and the properties, plus `Service`, `Environment` and `Resource`; see [Formats](/operations/forwarding#formats)):
 
 ```json
 {"jsonrpc":"2.0","id":12,"method":"events","params":{"events":[{"@t":"2026-12-06T10:15:00.123Z","@mt":"Order {OrderId} paid","@l":"Information","OrderId":42,"Service":"shop"}]}}

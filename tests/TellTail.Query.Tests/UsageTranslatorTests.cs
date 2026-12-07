@@ -11,6 +11,7 @@ public sealed class UsageTranslatorTests
         + " + coalesce(CAST(strlen(CAST(service AS VARCHAR)) AS BIGINT), 0) + coalesce(CAST(strlen(CAST(environment AS VARCHAR)) AS BIGINT), 0)"
         + " + coalesce(CAST(strlen(CAST(trace_id AS VARCHAR)) AS BIGINT), 0) + coalesce(CAST(strlen(CAST(span_id AS VARCHAR)) AS BIGINT), 0)"
         + " + coalesce(CAST(strlen(CAST(error_group AS VARCHAR)) AS BIGINT), 0)"
+        + " + coalesce(CAST(strlen(CAST(pattern AS VARCHAR)) AS BIGINT), 0)"
         + " + CAST(strlen(CAST(attributes AS VARCHAR)) AS BIGINT)"
         + " + CAST(coalesce(list_sum(list_transform(map_entries(resource), lambda tql_m: strlen(tql_m.key) + strlen(tql_m.value))), 0) AS BIGINT))";
 
@@ -18,6 +19,7 @@ public sealed class UsageTranslatorTests
         "(36 + toInt64(length(level)) + toInt64(length(message_template)) + toInt64(length(message))"
         + " + coalesce(toInt64(length(exception)), 0) + coalesce(toInt64(length(service)), 0) + coalesce(toInt64(length(environment)), 0)"
         + " + coalesce(toInt64(length(trace_id)), 0) + coalesce(toInt64(length(span_id)), 0) + coalesce(toInt64(length(error_group)), 0)"
+        + " + coalesce(toInt64(length(pattern)), 0)"
         + " + toInt64(length(attributes))"
         + " + toInt64(arraySum(tql_k -> length(tql_k), mapKeys(resource)) + arraySum(tql_v -> length(tql_v), mapValues(resource))))";
 

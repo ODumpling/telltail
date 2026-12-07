@@ -174,6 +174,9 @@ public static partial class EventNormalizer
             }
         }
 
+        // A template sent with its rendered message may be plain text sent twice (an export, the agent's CLEF): only one
+        // sent alone is surely a template.
+        var explicitTemplate = template is not null && message is null;
         template ??= message!;
         message ??= NoNul(MessageTemplates.Render(template, attributes, renderings), "message");
         var at = (timestamp ?? ingestedAt).ToUniversalTime();
@@ -186,6 +189,7 @@ public static partial class EventNormalizer
             Level = LogLevels.Normalize(level),
             MessageTemplate = template,
             Message = message,
+            ExplicitTemplate = explicitTemplate,
             TemplateHash = eventType ?? MessageTemplates.Hash(template),
             Exception = exception,
             Service = service,
