@@ -40,8 +40,14 @@ export function LoginPage() {
   const formError =
     mutation.error instanceof AuthError ? mutation.error.message : mutation.error ? 'Could not reach the server.' : null
 
+  // Directory (LDAP) accounts use the same form: the server checks a user name with the directory unless it is a
+  // local user's.
+  const description = auth?.ldap
+    ? `Use your TellTail or ${auth.ldap.displayName} account.`
+    : 'Sign in to TellTail.'
+
   return (
-    <AuthCard title="Sign in" description="Sign in to TellTail.">
+    <AuthCard title="Sign in" description={description}>
       {auth?.oidc && (
         <>
           <Button asChild variant="outline">
@@ -49,7 +55,7 @@ export function LoginPage() {
           </Button>
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <span className="h-px flex-1 bg-border" />
-            or use your TellTail password
+            {auth.ldap ? 'or use your user name and password' : 'or use your TellTail password'}
             <span className="h-px flex-1 bg-border" />
           </div>
         </>

@@ -128,6 +128,8 @@ export function UsersPage() {
                 key={user.id}
                 user={user}
                 self={user.userName === auth?.user?.userName}
+                // The directory checks a linked user's password while LDAP sign-in is on: TellTail can't set one.
+                directoryPassword={Boolean(auth?.ldap && user.ldap)}
                 onResetPassword={() => {
                   setNotice(null)
                   setCreating(false)
@@ -345,11 +347,13 @@ function ResetPasswordForm({ user, onCancel, onDone }: { user: User; onCancel: (
 function UserRow({
   user,
   self,
+  directoryPassword,
   onResetPassword,
   onShowTokens,
 }: {
   user: User
   self: boolean
+  directoryPassword: boolean
   onResetPassword: () => void
   onShowTokens: () => void
 }) {
@@ -376,6 +380,11 @@ function UserRow({
             SSO
           </Badge>
         )}
+        {user.ldap && (
+          <Badge variant="secondary" className="ml-2" title="Signs in with a directory account (LDAP)">
+            LDAP
+          </Badge>
+        )}
       </TableCell>
       <TableCell>
         {self ? (
@@ -400,9 +409,11 @@ function UserRow({
       <TableCell>{user.disabled ? <Badge variant="outline">Disabled</Badge> : 'Active'}</TableCell>
       <TableCell className="text-right">
         <div className="flex justify-end gap-2">
-          <Button variant="outline" size="xs" disabled={busy} aria-label={`Reset password for ${user.userName}`} onClick={onResetPassword}>
-            Reset password
-          </Button>
+          {!directoryPassword && (
+            <Button variant="outline" size="xs" disabled={busy} aria-label={`Reset password for ${user.userName}`} onClick={onResetPassword}>
+              Reset password
+            </Button>
+          )}
           <Button variant="outline" size="xs" aria-label={`Access tokens of ${user.userName}`} onClick={onShowTokens}>
             Tokens
           </Button>
