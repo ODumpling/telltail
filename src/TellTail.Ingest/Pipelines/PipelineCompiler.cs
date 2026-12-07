@@ -72,10 +72,11 @@ public static class PipelineCompiler
 
     /// <summary>
     /// Builds the processor's step (its condition is compiled by the caller). <paramref name="time"/> is the clock a custom
-    /// timestamp format without a year reads the year from (the system clock when null).
+    /// timestamp format without a year reads the year from (the system clock when null); <paramref name="services"/> are
+    /// what enrichment processors look things up in (none when null: they compile, but do nothing).
     /// </summary>
     /// <exception cref="PipelineConfigException">It isn't valid.</exception>
-    public static ProcessorStep Compile(PipelineProcessor processor, TimeProvider? time = null) => processor switch
+    public static ProcessorStep Compile(PipelineProcessor processor, TimeProvider? time = null, PipelineServices? services = null) => processor switch
     {
         ExtractProcessor p => CompileExtract(p),
         SplitProcessor p => CompileSplit(p),
@@ -86,6 +87,9 @@ public static class PipelineCompiler
         SetProcessor p => CompileSet(p),
         TimestampProcessor p => CompileTimestamp(p, time ?? TimeProvider.System),
         LevelProcessor p => CompileLevel(p),
+        GeoIpProcessor p => new GeoIpStep(Source(p.Field), EnrichmentTarget(p.Field, p.Target, GeoIpProcessor.TargetSuffix), services ?? PipelineServices.None),
+        UserAgentProcessor p => new UserAgentStep(Source(p.Field), EnrichmentTarget(p.Field, p.Target, UserAgentProcessor.TargetSuffix), services ?? PipelineServices.None),
+        LookupProcessor p => CompileLookup(p, services ?? PipelineServices.None),
         UnknownProcessor p => throw new PipelineConfigException(
             "type", $"This server {p.Reason}, so it doesn't run here."),
         _ => throw new PipelineConfigException("type", $"Unknown processor type {processor.Type}."),
@@ -376,6 +380,61 @@ public static class PipelineCompiler
         }
 
         return new LevelStep(field, mapping);
+    }
+
+    /// <summary>
+    /// The attribute an enrichment processor stores its object in: <paramref name="target"/>, or the source field's name
+    /// (without its <c>@</c>) and <paramref name="suffix"/>. Never a built-in: they take text.
+    /// </summary>
+    public static string EnrichmentTarget(string? field, string? target, string suffix)
+    {
+        var name = string.IsNullOrWhiteSpace(target) ? (field?.Trim().TrimStart('@') ?? "") + suffix : target;
+        var resolved = Target(name, "target");
+        return PipelineFields.BuiltIn(resolved) is not null
+            ? throw new PipelineConfigException("target", "Store it in an attribute: built-ins such as @Message take text, not an object.")
+            : resolved;
+    }
+
+    private static LookupStep CompileLookup(LookupProcessor p, PipelineServices services)
+    {
+        var field = Source(p.Field);
+        var table = p.Table?.Trim() ?? "";
+        if (!LookupTables.IsValidName(table))
+        {
+            throw new PipelineConfigException(
+                "table", $"Name a lookup table: 1–{LookupTables.MaxNameLength} lower-case letters, digits, _ and -.");
+        }
+
+        var keyColumn = p.KeyColumn?.Trim() ?? "";
+        if (keyColumn.Length == 0 || keyColumn.Length > Pipeline.MaxNameLength || keyColumn.Contains('\0'))
+        {
+            throw new PipelineConfigException("keyColumn", $"Name the key column (1–{Pipeline.MaxNameLength} characters).");
+        }
+
+        if (p.Columns is { Count: > Pipeline.MaxListLength })
+        {
+            throw new PipelineConfigException("columns", $"Name at most {Pipeline.MaxListLength} columns.");
+        }
+
+        var columns = new List<string>();
+        foreach (var column in p.Columns ?? [])
+        {
+            var name = column?.Trim() ?? "";
+            if (name.Length == 0 || name.Length > Pipeline.MaxNameLength || name.Contains('\0'))
+            {
+                throw new PipelineConfigException("columns", $"Each column name must be 1–{Pipeline.MaxNameLength} characters.");
+            }
+
+            columns.Add(name);
+        }
+
+        var prefix = p.Prefix ?? "";
+        if (prefix.Length > Pipeline.MaxNameLength || prefix.Contains('\0') || prefix.StartsWith('@'))
+        {
+            throw new PipelineConfigException("prefix", $"The prefix can be at most {Pipeline.MaxNameLength} characters and can't start with @.");
+        }
+
+        return new LookupStep(field, table, keyColumn, [.. columns.Distinct(StringComparer.Ordinal)], prefix, p.IgnoreCase, services);
     }
 
     /// <summary>A field read as text: a built-in or an attribute (canonical spelling).</summary>
