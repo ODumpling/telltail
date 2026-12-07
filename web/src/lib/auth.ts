@@ -21,3 +21,33 @@ export function hasRole(auth: AuthState | null | undefined, minimum: Role): bool
   const role = auth.user?.role
   return !!role && rank[role] >= rank[minimum]
 }
+
+const signedOutKey = 'telltail.signed-out'
+
+/**
+ * Whether this tab signed out (and hasn't signed in since): the login page then doesn't start Windows sign-in on its own,
+ * which would sign the user straight back in. Storage may be unavailable (private windows, blocked site data): then it
+ * is never set, and signing out may sign straight back in with `autoSignIn`.
+ */
+export const signedOut = {
+  get: (): boolean => {
+    try {
+      return sessionStorage.getItem(signedOutKey) === '1'
+    } catch {
+      return false
+    }
+  },
+  set: (value: boolean): void => {
+    try {
+      if (value) sessionStorage.setItem(signedOutKey, '1')
+      else sessionStorage.removeItem(signedOutKey)
+    } catch {
+      // Nothing to remember it in.
+    }
+  },
+}
+
+/** Full-page navigation (to a sign-in endpoint); an object so tests can replace it. */
+export const browser = {
+  assign: (href: string): void => window.location.assign(href),
+}

@@ -18,6 +18,7 @@ public static class AuthEndpoints
 
     public static IEndpointRouteBuilder MapAuthEndpoints(this IEndpointRouteBuilder app)
     {
+        app.ServiceProvider.GetRequiredService<StandInPassword>().Warm();
         var auth = app.MapGroup(Path).AllowAnonymous();
         auth.MapGet("/state", GetState).WithName("GetAuthState");
         auth.MapPost("/setup", Setup).WithName("Setup").RequireRateLimiting(UserAuthentication.LoginRateLimit);
@@ -33,6 +34,11 @@ public static class AuthEndpoints
             auth.MapSamlEndpoints();
         }
 
+        if (app.ServiceProvider.GetRequiredService<IOptions<WindowsSignInOptions>>().Value.Enabled)
+        {
+            auth.MapWindowsEndpoints();
+        }
+
         return app;
     }
 
@@ -43,19 +49,21 @@ public static class AuthEndpoints
         IOptions<OidcOptions> oidc,
         IOptions<LdapOptions> ldap,
         IOptions<SamlOptions> saml,
+        IOptions<WindowsSignInOptions> windows,
         CancellationToken cancellationToken)
     {
         if (!options.Value.Enabled)
         {
-            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null, Ldap: null, Saml: null));
+            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null, Ldap: null, Saml: null, Windows: null));
         }
 
         var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name, http.User.GetRole()) : null;
         var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
         var provider = oidc.Value.Enabled ? new OidcProvider(oidc.Value.DisplayName) : null;
-        var directory = ldap.Value.Enabled ? new LdapProvider(ldap.Value.DisplayName) : null;
+        var directory = ldap.Value.Enabled && ldap.Value.PasswordSignIn ? new LdapProvider(ldap.Value.DisplayName) : null;
         var samlProvider = saml.Value.Enabled ? new SamlProvider(saml.Value.DisplayName) : null;
-        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider, directory, samlProvider));
+        var windowsProvider = windows.Value.Enabled ? new WindowsProvider(windows.Value.DisplayName, windows.Value.AutoSignIn) : null;
+        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider, directory, samlProvider, windowsProvider));
     }
 
     /// <summary>Starts OIDC sign-in; the provider redirects back to the callback, which signs in and goes to <paramref name="redirect"/>.</summary>
@@ -97,11 +105,12 @@ public static class AuthEndpoints
     }
 
     /// <summary>
-    /// Password sign-in: with the directory (<see cref="LdapAuthentication"/>) when LDAP is on and the user name is a
-    /// directory user's, else with the TellTail password.
+    /// Password sign-in: with the directory (<see cref="LdapAuthentication"/>) when LDAP password sign-in is on and the
+    /// user name is a directory user's, else with the TellTail password.
     /// </summary>
     private static async Task<IResult> Login(
-        Credentials request, HttpContext http, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit, CancellationToken cancellationToken)
+        Credentials request, HttpContext http, SignInManager<TellTailUser> signIn, MetadataDbContext db, IAuditLog audit,
+        StandInPassword standIn, CancellationToken cancellationToken)
     {
         var userName = request.UserName?.Trim() ?? "";
         if (http.RequestServices.GetService<LdapAuthentication.LdapSignIn>() is { } ldap
@@ -111,9 +120,30 @@ public static class AuthEndpoints
         }
 
         var user = userName.Length == 0 ? null : await signIn.UserManager.FindByNameAsync(userName);
-        var result = user is null || string.IsNullOrEmpty(request.Password)
-            ? Microsoft.AspNetCore.Identity.SignInResult.Failed
-            : await signIn.PasswordSignInAsync(user, request.Password, isPersistent: false, lockoutOnFailure: true);
+        var hasPassword = user is not null && await signIn.UserManager.HasPasswordAsync(user);
+        var result = Microsoft.AspNetCore.Identity.SignInResult.Failed;
+        if (!string.IsNullOrEmpty(request.Password))
+        {
+            if (hasPassword)
+            {
+                result = await signIn.PasswordSignInAsync(user!, request.Password, isPersistent: false, lockoutOnFailure: true);
+                if (result.IsNotAllowed || result.IsLockedOut)
+                {
+                    // Refused before the password was hashed: hash one all the same, so a disabled user's answer takes as
+                    // long as a wrong password's.
+                    standIn.Verify(signIn.UserManager.PasswordHasher, request.Password);
+                }
+            }
+            else
+            {
+                // An unknown user, or one without a TellTail password (Windows, single sign-on, directory): no password can
+                // be right, so nothing counts toward the lockout, which would also refuse their own sign-in (anyone could
+                // lock them out). Checked against a stand-in hash all the same, so the answer takes about as long as a
+                // wrong one.
+                standIn.Verify(signIn.UserManager.PasswordHasher, request.Password);
+            }
+        }
+
         var actor = user is null ? new AuditActor(AuditActorType.Anonymous, null, userName.Length == 0 ? null : userName) : UserEndpoints.Actor(user);
         if (result.Succeeded && user is not null)
         {
@@ -124,6 +154,7 @@ public static class AuthEndpoints
 
         var reason = user is null ? "Unknown user name"
             : string.IsNullOrEmpty(request.Password) ? "No password"
+            : !hasPassword ? "The user has no TellTail password"
             : result.IsLockedOut ? "Locked out after too many failed attempts"
             : result.IsNotAllowed ? "The user is disabled"
             : "Wrong password";
@@ -161,8 +192,12 @@ public static class AuthEndpoints
     /// <summary>The signed-in user; <see cref="Role"/> is one of <see cref="Data.Users.Role.All"/>.</summary>
     public sealed record UserDto(string UserName, string? Role);
 
-    /// <summary><see cref="Oidc"/> is set when OIDC sign-in is configured, <see cref="Ldap"/> when LDAP sign-in is, <see cref="Saml"/> when SAML is.</summary>
-    public sealed record AuthState(bool Enabled, bool SetupRequired, UserDto? User, OidcProvider? Oidc, LdapProvider? Ldap, SamlProvider? Saml);
+    /// <summary>
+    /// <see cref="Oidc"/> is set when OIDC sign-in is configured, <see cref="Ldap"/> when LDAP sign-in is, <see cref="Saml"/>
+    /// when SAML is, <see cref="Windows"/> when Windows integrated sign-in is.
+    /// </summary>
+    public sealed record AuthState(
+        bool Enabled, bool SetupRequired, UserDto? User, OidcProvider? Oidc, LdapProvider? Ldap, SamlProvider? Saml, WindowsProvider? Windows);
 
     public sealed record OidcProvider(string DisplayName);
 
@@ -171,4 +206,10 @@ public static class AuthEndpoints
 
     /// <summary>Directory accounts sign in with the same user name and password form.</summary>
     public sealed record LdapProvider(string DisplayName);
+
+    /// <summary>
+    /// Windows sign-in starts at <c>/api/auth/windows/login</c>; with <see cref="AutoSignIn"/> the login page goes there on
+    /// its own (once).
+    /// </summary>
+    public sealed record WindowsProvider(string DisplayName, bool AutoSignIn);
 }

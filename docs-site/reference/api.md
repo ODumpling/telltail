@@ -70,7 +70,7 @@ See [Sending data](/ingest/).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc, ldap, saml }` (`oidc`, `ldap` and `saml`: `{ displayName }` when that sign-in is configured) |
+| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc, ldap, saml, windows }` (`oidc`, `ldap` and `saml`: `{ displayName }` when that sign-in is configured; `windows`: `{ displayName, autoSignIn }`) |
 | `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password }` creates the first Admin and signs in |
 | `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie. With [LDAP](/operations/security#directory-sign-in-ldap) on, directory accounts sign in here too: `403` when the directory accepts the password but TellTail doesn't let the account in, `503` when the directory can't be reached |
 | `POST` | `/api/auth/logout` | Public | Clears the cookie (with an access token: nothing to sign out, `204`) |
@@ -79,6 +79,7 @@ See [Sending data](/ingest/).
 | `POST` | `/api/auth/saml/acs` | Public | Assertion consumer: the identity provider posts `SAMLResponse` here (form, at most 512 KiB). Exempt from the CSRF header; validated, then `303` to `/api/auth/saml/complete` |
 | `GET` | `/api/auth/saml/complete` | Public | Finishes sign-in in the browser that started it (its state cookie), then redirects to `redirect` or `/login?error=…` |
 | `GET` | `/api/auth/saml/metadata` | Public | TellTail's SAML service provider metadata (XML): entity ID, assertion consumer URL, its certificate when `CertificateFile` is set |
+| `GET` | `/api/auth/windows/login` | Public | [Windows integrated sign-in](/operations/security#windows-integrated-sign-in) (`?redirect=`); only when it is on. Without credentials: `401` with `WWW-Authenticate: Negotiate` (and a page leading back to `/login?error=windows`); once the browser answers, sets the sign-in cookie and redirects to `redirect`, or to `/login?error=denied`, `ntlm` or `failed`. Over its rate limit: `303` to `/login?error=busy`. Over HTTP/2 or HTTP/3: the request is reset with `HTTP_1_1_REQUIRED` (`H3_VERSION_FALLBACK`), which browsers retry over HTTP/1.1 |
 
 ## Access tokens
 
@@ -96,7 +97,7 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/users` | Admin | List users: `[{ id, userName, role, disabled, sso, ldap }]` (`sso`: signs in with OIDC; `ldap`: with a directory account) |
+| `GET` | `/api/users` | Admin | List users: `[{ id, userName, role, disabled, sso, ldap, windows }]` (`sso`: signs in with OIDC or SAML; `ldap`: with a directory account; `windows`: with Windows integrated sign-in) |
 | `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters; `403` with an access token |
 | `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens; `403` with an access token for enabling a user or raising a role (demoting and disabling work) |
 | `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token; `409` for a user linked to the directory while LDAP is on |

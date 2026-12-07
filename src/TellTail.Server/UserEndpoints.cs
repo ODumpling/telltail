@@ -73,9 +73,8 @@ public static class UserEndpoints
         var users = await db.Users.AsNoTracking().OrderBy(u => u.NormalizedUserName).ToListAsync(cancellationToken);
         var roles = await RolesByUserAsync(db, cancellationToken);
         var logins = await db.UserLogins.AsNoTracking().Select(l => new { l.UserId, l.LoginProvider }).ToListAsync(cancellationToken);
-        var sso = logins.Where(l => l.LoginProvider != LdapAuthentication.LoginProvider).Select(l => l.UserId).ToHashSet();
-        var ldap = logins.Where(l => l.LoginProvider == LdapAuthentication.LoginProvider).Select(l => l.UserId).ToHashSet();
-        return TypedResults.Ok(users.Select(u => ToDto(u, roles.GetValueOrDefault(u.Id), sso.Contains(u.Id), ldap.Contains(u.Id))));
+        var providers = logins.ToLookup(l => l.UserId, l => l.LoginProvider);
+        return TypedResults.Ok(users.Select(u => ToDto(u, roles.GetValueOrDefault(u.Id), SignInsOf(providers[u.Id]))));
     }
 
     private static async Task<IResult> Create(
@@ -153,15 +152,14 @@ public static class UserEndpoints
             return TypedResults.NotFound();
         }
 
-        var sso = await db.UserLogins.AnyAsync(l => l.UserId == user.Id && l.LoginProvider != LdapAuthentication.LoginProvider, cancellationToken);
-        var ldap = await IsLdapUserAsync(db, user, cancellationToken);
+        var signIns = SignInsOf(await db.UserLogins.Where(l => l.UserId == user.Id).Select(l => l.LoginProvider).ToListAsync(cancellationToken));
         var currentRoles = await users.GetRolesAsync(user);
         var currentRole = Role.All.FirstOrDefault(currentRoles.Contains);
         newRole ??= currentRole;
         var disabled = request.Disabled ?? user.Disabled;
         if (newRole == currentRole && disabled == user.Disabled)
         {
-            return TypedResults.Ok(ToDto(user, currentRole, sso, ldap));
+            return TypedResults.Ok(ToDto(user, currentRole, signIns));
         }
 
         if (id == users.GetUserId(http.User))
@@ -217,7 +215,7 @@ public static class UserEndpoints
         }
 
         await held.CommitAsync(cancellationToken);
-        return TypedResults.Ok(ToDto(user, newRole, sso, ldap));
+        return TypedResults.Ok(ToDto(user, newRole, signIns));
     }
 
     /// <summary>Position in <see cref="Role.All"/> (0 = Admin, the highest); no role ranks below every role.</summary>
@@ -266,8 +264,9 @@ public static class UserEndpoints
             return TypedResults.NotFound();
         }
 
-        // The directory checks this user's password: a TellTail one would never be used (until LDAP sign-in is turned off).
-        if (ldap.Value.Enabled && await IsLdapUserAsync(db, user, cancellationToken))
+        // The directory checks this user's password while LDAP password sign-in is on: a TellTail one would never be used.
+        // With it off (the directory only serves Windows sign-in), a TellTail password is the user's way in besides Windows.
+        if (ldap.Value.Enabled && ldap.Value.PasswordSignIn && await IsLdapUserAsync(db, user, cancellationToken))
         {
             return Conflict($"{user.UserName} signs in with a directory account: change the password in the directory.");
         }
@@ -415,8 +414,27 @@ public static class UserEndpoints
     /// <summary>Audit actor for <paramref name="user"/>, when it isn't (yet) the request's signed-in user.</summary>
     internal static AuditActor Actor(TellTailUser user) => new(AuditActorType.User, user.Id, user.UserName);
 
-    private static UserSummary ToDto(TellTailUser user, string? role, bool sso = false, bool ldap = false) =>
-        new(user.Id, user.UserName!, role, user.Disabled, sso, ldap);
+    private static UserSummary ToDto(TellTailUser user, string? role, SignIns signIns = default) =>
+        new(user.Id, user.UserName!, role, user.Disabled, signIns.Sso, signIns.Ldap, signIns.Windows);
+
+    /// <summary>Which kinds of sign-in a user's external logins (by provider) are.</summary>
+    private static SignIns SignInsOf(IEnumerable<string> providers)
+    {
+        var signIns = default(SignIns);
+        foreach (var provider in providers)
+        {
+            signIns = provider switch
+            {
+                LdapAuthentication.LoginProvider => signIns with { Ldap = true },
+                WindowsAuthentication.LoginProvider => signIns with { Windows = true },
+                _ => signIns with { Sso = true },
+            };
+        }
+
+        return signIns;
+    }
+
+    private readonly record struct SignIns(bool Sso, bool Ldap, bool Windows);
 
     private static Task<bool> IsLdapUserAsync(MetadataDbContext db, TellTailUser user, CancellationToken cancellationToken) =>
         db.UserLogins.AnyAsync(l => l.UserId == user.Id && l.LoginProvider == LdapAuthentication.LoginProvider, cancellationToken);
@@ -431,8 +449,11 @@ public static class UserEndpoints
             .GroupBy(e => e.Code.StartsWith("Password", StringComparison.Ordinal) ? "password" : "userName")
             .ToDictionary(g => g.Key, g => g.Select(e => e.Description).ToArray()));
 
-    /// <summary><see cref="Sso"/>: the user signs in through an OIDC or SAML identity provider; <see cref="Ldap"/>: with a directory account.</summary>
-    public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled, bool Sso, bool Ldap);
+    /// <summary>
+    /// <see cref="Sso"/>: the user signs in through an OIDC or SAML identity provider; <see cref="Ldap"/>: with a directory
+    /// account; <see cref="Windows"/>: with Windows integrated sign-in.
+    /// </summary>
+    public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled, bool Sso, bool Ldap, bool Windows);
 
     public sealed record CreateUserRequest(string? UserName, string? Password, string? Role);
 
