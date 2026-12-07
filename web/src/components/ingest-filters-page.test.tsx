@@ -14,6 +14,7 @@ const key: ApiKey = {
   permissions: ['ingest'],
   redactionRules: [],
   ingestFilters: [{ filter: "Area = 'orders'", mode: 'keep' }],
+  pipeline: [],
   createdAt: '2026-12-01T00:00:00Z',
   revokedAt: null,
 }
