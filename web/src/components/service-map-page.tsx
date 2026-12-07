@@ -56,13 +56,17 @@ export function ServiceMapPage() {
     setSelected(null)
     void navigate({ search: { range: next.range, from: next.from, to: next.to } })
   }
-  // Escape closes the details; focus in them goes back to the map's tab stop.
-  const keyDown = (e: KeyboardEvent) => {
-    // Only from the page itself, not from a popover it opened (in a portal).
-    if (e.key !== 'Escape' || !selected || e.defaultPrevented || !page.current?.contains(e.target as Node)) return
+  // Closing the details moves focus in them back to the map's tab stop (rather than to the page, as they go).
+  const closeDetails = () => {
     const inDetails = page.current?.querySelector('aside')?.contains(document.activeElement) ?? false
     setSelected(null)
     if (inDetails) page.current?.querySelector<SVGGElement>('svg [tabindex="0"]')?.focus()
+  }
+  // Escape closes the details.
+  const keyDown = (e: KeyboardEvent) => {
+    // Only from the page itself, not from a popover it opened (in a portal).
+    if (e.key !== 'Escape' || !selected || e.defaultPrevented || !page.current?.contains(e.target as Node)) return
+    closeDetails()
   }
 
   return (
@@ -116,7 +120,15 @@ export function ServiceMapPage() {
           )}
         </div>
         {data && selected && (
-          <DetailsPanel map={data} edges={layout!.edges} nodes={layout!.nodes} selection={selected} range={linkRange} onSelect={setSelected} />
+          <DetailsPanel
+            map={data}
+            edges={layout!.edges}
+            nodes={layout!.nodes}
+            selection={selected}
+            range={linkRange}
+            onSelect={setSelected}
+            onClose={closeDetails}
+          />
         )}
       </div>
     </div>
@@ -336,6 +348,7 @@ function DetailsPanel({
   selection,
   range,
   onSelect,
+  onClose,
 }: {
   map: ServiceMap
   nodes: LaidOutNode[]
@@ -343,7 +356,16 @@ function DetailsPanel({
   selection: NonNullable<Selection>
   range: TimeRange
   onSelect: (selection: Selection) => void
+  onClose: () => void
 }) {
+  // A call picked in the details replaces the button that had focus: focus moves to the heading of what they now show,
+  // so it stays in the page (and Escape still closes them). Focus left on the map stays there.
+  const heading = useRef<HTMLHeadingElement>(null)
+  const shown = `${selection.type}:${selection.key}`
+  useEffect(() => {
+    if (!document.activeElement || document.activeElement === document.body) heading.current?.focus()
+  }, [shown])
+
   const node = selection.type === 'node' ? nodes.find((n) => n.key === selection.key) : undefined
   const edge = selection.type === 'edge' ? edges.find((e) => e.key === selection.key) : undefined
   if (!node && !edge) return null
@@ -360,12 +382,12 @@ function DetailsPanel({
     <aside aria-label="Details" className="flex w-80 shrink-0 flex-col gap-4 overflow-auto rounded-md border p-4">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="truncate font-semibold" title={title}>
+          <h2 ref={heading} tabIndex={-1} className="truncate font-semibold outline-none" title={title}>
             {title}
           </h2>
           <p className="text-sm text-muted-foreground">{subtitle}</p>
         </div>
-        <Button variant="ghost" size="sm" aria-label="Close details" onClick={() => onSelect(null)}>
+        <Button variant="ghost" size="sm" aria-label="Close details" onClick={onClose}>
           <X aria-hidden />
         </Button>
       </div>

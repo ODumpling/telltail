@@ -1,6 +1,6 @@
 # Service map
 
-**Service map** (in the sidebar, or from the Traces page) draws the services that sent [spans](/features/traces) in a time range and the calls between them, from the spans' parent and child links. No setup: it works on the spans you already send, on both storage backends.
+**Service map** (in the sidebar, or from the Traces page, for its time range) draws the services that sent [spans](/features/traces) in a time range and the calls between them, from the spans' parent and child links. No setup: it works on the spans you already send, on both storage backends.
 
 ## How calls are found
 
@@ -15,7 +15,13 @@
 | `messaging.system` | A messaging system, e.g. `kafka` |
 | `server.address`, then `net.peer.name` | An external host |
 
-  Those calls are measured by the client span. A child in another service, or any `Server`, `Consumer`, `Client` or `Producer` child, hides the call: the service that answered it is counted by the rules above, and of nested client spans (an HTTP client span inside an SDK's client span, say) only the innermost counts. `Internal` or unspecified children in the client's own service, such as connection or DNS lookup spans, leave the call standing. A client span with none of the attributes isn't shown. One case still counts twice: a client span inside an internal span (a retry, say) inside another client span.
+  Those calls are measured by the client span. A child in another service, a `Server` or `Consumer` child, or a `Client` or `Producer` child that names a target itself (one of the attributes above) hides the call: the service that answered it is counted by the rules above, and of nested client spans (an HTTP client span inside an SDK's client span, say) the innermost that names a target counts. `Internal` or unspecified children in the client's own service, such as connection or DNS lookup spans, and client or producer children in its own service that name no target leave the call standing. A client span with none of the attributes isn't shown.
+
+  A few shapes still count one call twice, once by the outer client span and once by what is inside it:
+
+  - a client span inside an internal span (a retry, say) inside another client span;
+  - a server span of another service inside an internal span inside a client span;
+  - a server span inside a client span that names no target, inside a client span that names one.
 
 A **node's** numbers are the requests it handled: for a service, its entry spans (spans with no parent, a parent that isn't stored, a parent in another service, or a client or producer parent calling the service itself); for something that sends no spans, the calls to it. A service that only called others in the range shows without numbers. Spans without a service are one node, **unknown**.
 
@@ -32,9 +38,9 @@ Services are laid out left to right by call depth: callers to the left of what t
 - a call to something that sends no spans: traces with the caller's client or producer spans naming it (`` @Service = 'checkout' and @Kind in ['Client', 'Producer'] and (`db.system.name` = 'postgresql' or `db.system` = 'postgresql') ``);
 - with **View failed traces**, only traces where one of those spans failed (`... and @Status = 'Error'`).
 
-From the keyboard, Tab to the map and move between nodes with the arrow keys (Home and End for the first and last); Enter opens a node's details, which list its calls to open in turn, and Escape closes them. Each node's name, read out, includes its requests, error rate and p95 latency. Large maps scroll; there's no zoom yet.
+From the keyboard, Tab to the map and move between nodes with the arrow keys (Home and End for the first and last); Enter opens a node's details, which list its calls to open in turn (focus moves to the call's details), and Escape or **Close details** closes them, returning focus to the map. Each node's name, read out, includes its requests, error rate and p95 latency. Large maps scroll; there's no zoom yet.
 
-The map shows the 1000 busiest nodes, plus the other ends of the kept edges, and the 1000 busiest edges (or `Query:MaxRows`, if lower), and says when it left others out. An end added that way that isn't among the busiest nodes shows **Not among the busiest**, without numbers (unless it is the next busiest, whose numbers the server has). Until you pick a range, the page maps the last hour (or `Query:MaxRange`, when that's shorter) and shows the times it covered. Like other queries it stops at `Query:Timeout` and can't cover more than `Query:MaxRange`; if it times out, pick a shorter range.
+The map shows the 1000 busiest nodes, plus the other ends of the kept edges, and the 1000 busiest edges (or `Query:MaxRows`, if lower), and says when it left others out. An end added that way that isn't among the busiest nodes shows **Not among the busiest**, without numbers (unless it is the next busiest, whose numbers the server has). Until you pick a range (also when opened from the Traces page set to **All time**), the page maps the last hour (or `Query:MaxRange`, when that's shorter) and shows the times it covered. Like other queries it stops at `Query:Timeout` and can't cover more than `Query:MaxRange`; if it times out, pick a shorter range.
 
 ## API
 

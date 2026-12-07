@@ -156,6 +156,42 @@ public abstract partial class StorageConformanceTests<TBackend>
     }
 
     [Fact]
+    public async Task The_service_map_counts_a_call_around_nested_client_spans_that_name_no_target()
+    {
+        var data = Backend.New();
+        await Backend.SeedAsync(data,
+            new[]
+            {
+                // A client span naming stripe around one in its own service naming nothing (only http.url): a call to stripe.
+                Span(TraceC, "0000000000000001", T0.AddSeconds(10), 100, service: "shop", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceC, "0000000000000002", T0.AddSeconds(10), 50, parent: "0000000000000001", service: "shop", kind: SpanKinds.Client), ("peer.service", "stripe")),
+                WithAttributes(Span(TraceC, "0000000000000003", T0.AddSeconds(10), 45, parent: "0000000000000002", service: "shop", kind: SpanKinds.Client), ("http.url", "https://api.stripe.example/v1/charges")),
+                // A producer naming rabbitmq around a producer with no attributes: a call to rabbitmq.
+                Span(TraceD, "0000000000000004", T0.AddSeconds(11), 100, service: "shop", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceD, "0000000000000005", T0.AddSeconds(11), 30, parent: "0000000000000004", service: "shop", kind: SpanKinds.Producer), ("messaging.system", "rabbitmq")),
+            },
+            new[]
+            {
+                Span(TraceD, "0000000000000006", T0.AddSeconds(11), 20, parent: "0000000000000005", service: "shop", kind: SpanKinds.Producer),
+                // Still counted twice (documented): a client span naming orders around one naming nothing that orders
+                // answers, once by the outer client span (60 ms) and once by orders' server span (40 ms).
+                Span(TraceE, "0000000000000007", T0.AddSeconds(12), 100, service: "web", kind: SpanKinds.Server),
+                WithAttributes(Span(TraceE, "0000000000000008", T0.AddSeconds(12), 60, parent: "0000000000000007", service: "web", kind: SpanKinds.Client), ("peer.service", "orders")),
+                Span(TraceE, "0000000000000009", T0.AddSeconds(12), 50, parent: "0000000000000008", service: "web", kind: SpanKinds.Client),
+                Span(TraceE, "000000000000000a", T0.AddSeconds(12), 40, parent: "0000000000000009", service: "orders", kind: SpanKinds.Server),
+            });
+
+        var map = await ServiceMapAsync(data, MapRange);
+
+        Assert.Equal(
+            ["web -> service:orders 2 50", "shop -> messaging:rabbitmq 1 30", "shop -> service:stripe 1 50"],
+            map.Edges.Select(e => $"{e.Source} -> {e.TargetKind}:{e.Target} {e.Stats.Requests} {e.Stats.P50Ns / 1e6}"));
+        Assert.Equal(
+            ["service:orders 2", "service:shop 2", "messaging:rabbitmq 1", "service:stripe 1", "service:web 1"],
+            map.Nodes.Select(n => $"{n.Kind}:{n.Name} {n.Stats?.Requests}"));
+    }
+
+    [Fact]
     public async Task The_service_map_defaults_to_the_maximum_range_when_shorter_than_an_hour()
     {
         var data = Backend.New(new Dictionary<string, string> { ["Query:MaxRange"] = "00:30:00" });

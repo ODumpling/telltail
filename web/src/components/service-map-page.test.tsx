@@ -89,6 +89,41 @@ describe('Service map page', () => {
     expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toHaveFocus()
   })
 
+  it('moves focus to a call opened from the details, where Escape still closes them', async () => {
+    stubApi(() => Response.json(map))
+    const user = userEvent.setup()
+    renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+
+    within(canvas).getByRole('button', { name: /^checkout \(Service\)/ }).focus()
+    await user.keyboard('{Enter}')
+    const details = screen.getByRole('complementary', { name: 'Details' })
+    // Opening a node leaves focus on the map.
+    expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toHaveFocus()
+    within(details).getByRole('button', { name: /postgresql/ }).focus()
+    await user.keyboard('{Enter}')
+
+    expect(within(details).getByRole('heading', { name: 'checkout → postgresql' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('complementary', { name: 'Details' })).toBeNull()
+    expect(within(canvas).getByRole('button', { name: /^checkout \(Service\)/ })).toHaveFocus()
+  })
+
+  it('returns focus to the map when the details are closed with their button', async () => {
+    stubApi(() => Response.json(map))
+    const user = userEvent.setup()
+    renderApp('/service-map')
+    const canvas = await screen.findByRole('group', { name: 'Service map' })
+
+    await user.click(within(canvas).getByRole('button', { name: 'Calls from checkout to postgresql' }))
+    within(screen.getByRole('complementary', { name: 'Details' })).getByRole('button', { name: 'Close details' }).focus()
+    await user.keyboard('{Enter}')
+
+    expect(screen.queryByRole('complementary', { name: 'Details' })).toBeNull()
+    // The map's tab stop: its first node.
+    expect(within(canvas).getByRole('button', { name: /^frontend \(Service\)/ })).toHaveFocus()
+  })
+
   it('moves focus to the first node when a refetch drops the focused one', async () => {
     let body = map
     stubApi(() => Response.json(body))

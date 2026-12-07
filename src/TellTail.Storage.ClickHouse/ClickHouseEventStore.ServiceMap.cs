@@ -79,10 +79,13 @@ public sealed partial class ClickHouseEventStore
                            max(1 - is_child) OVER w AS parent_found,
                            max(if(is_child = 0, span_service, NULL)) OVER w AS parent_service,
                            max(if(is_child = 0, span_kind, NULL)) OVER w AS parent_kind,
-                           -- Of a span's children: whether one makes or answers a call (a client, producer, server or consumer
-                           -- span); and their least and greatest service and whether one has none, which tell in the same sort
-                           -- whether one is in another service.
-                           max(if(is_child = 1 AND span_kind IN ({{Receiving}}, {{Calling}}), 1, 0)) OVER w AS call_child,
+                           -- Of a span's children: whether one answers a call (a server or consumer span) or makes one to a
+                           -- target it names (a client or producer span naming none hides no call around it); and their least
+                           -- and greatest service and whether one has none, which tell in the same sort whether one is in
+                           -- another service.
+                           max(if(is_child = 1 AND (span_kind IN ({{Receiving}})
+                                                    OR (span_kind IN ({{Calling}}) AND isNotNull(coalesce(peer, db, messaging, address)))),
+                                  1, 0)) OVER w AS call_child,
                            min(if(is_child = 1, span_service, NULL)) OVER w AS child_service_min,
                            max(if(is_child = 1, span_service, NULL)) OVER w AS child_service_max,
                            max(if(is_child = 1 AND isNull(span_service), 1, 0)) OVER w AS child_without_service
@@ -121,9 +124,9 @@ public sealed partial class ClickHouseEventStore
                        parent_found = 0 OR coalesce(parent_service != span_service, isNull(parent_service) != isNull(span_service))
                            OR (span_kind IN ({{Receiving}}) AND ifNull(parent_kind, '') IN ({{Calling}})),
                        parent_id IS NULL),
-                    -- A call to something that sends no spans: a client or producer span none of whose children makes or
-                    -- answers a call or is in another service (internal children in its own service, such as a connection,
-                    -- leave the call standing).
+                    -- A call to something that sends no spans: a client or producer span none of whose children answers a
+                    -- call, makes one to a target it names or is in another service (internal children in its own service,
+                    -- such as a connection, and calls naming no target leave the call standing).
                     is_child = 0 AND coalesce(peer, db, messaging, address) IS NOT NULL AND call_child = 0
                         AND NOT if(isNull(span_service), isNotNull(child_service_min),
                                    child_without_service = 1

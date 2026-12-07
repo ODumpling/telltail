@@ -15,12 +15,15 @@ namespace TellTail.Core.Traces;
 /// the server span's).
 /// </para>
 /// <para>
-/// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span none of whose stored children makes or
-/// answers a call (a client, producer, server or consumer span) or belongs to another service is a call to something
-/// that sends no spans: only internal (or unspecified) children in its own service, such as a connection or DNS
-/// lookup, leave the call standing, and of nested client spans only the innermost counts. (A client span under an
-/// internal span under a client span, such as a retry, still counts twice.) It is named by the first
-/// string attribute it has of <c>peer.service</c> (a
+/// A <see cref="SpanKinds.Client"/> or <see cref="SpanKinds.Producer"/> span none of whose stored children answers a
+/// call (a server or consumer span), makes one to a target it names (a client or producer span with one of the
+/// attributes below) or belongs to another service is a call to something that sends no spans: internal (or
+/// unspecified) children in its own service, such as a connection or DNS lookup, and client or producer children
+/// naming no target leave the call standing, and of nested client spans the innermost that names a target counts.
+/// Some shapes still count one call twice, by the outer client span and by what is inside it: a client span under an
+/// internal span under a client span (a retry); a server span of another service under an internal span under a
+/// client span; and a server span under a client span naming no target under one naming a target. It is named by the
+/// first string attribute it has of <c>peer.service</c> (a
 /// <see cref="ServiceMapNodeKinds.Service"/>), <c>db.system.name</c> or <c>db.system</c> (a
 /// <see cref="ServiceMapNodeKinds.Database"/>), <c>messaging.system</c> (<see cref="ServiceMapNodeKinds.Messaging"/>),
 /// then <c>server.address</c> or <c>net.peer.name</c> (<see cref="ServiceMapNodeKinds.External"/>). Those calls are

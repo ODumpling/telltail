@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
-using TellTail.Core.Traces;
 using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
@@ -41,29 +40,25 @@ public abstract partial class StorageConformanceTests<TBackend>
         // The store refused the cancelled queries and still answers the next ones.
         // A slow runner can take longer than the 200 ms on a cold query, so one that times out is retried.
         stalled.Stalled = false;
+        var clickHouse = data.Server.Services.GetService<ClickHouseEventStore>() is not null;
         foreach (var (name, request) in reads)
         {
-            if (name == "service map" && data.Server.Services.GetService<ClickHouseEventStore>() is not null)
-            {
-                // On ClickHouse the service map (a window over every span of the lookup window, six attributes read per
-                // span) can take longer than 200 ms to plan on a busy CI runner, even over no spans: its server time is
-                // reported instead, and the store, after the cancelled map above, is asked directly without the timeout.
-                var since = await ClickHouseQueryLog.NowAsync(data, Ct);
-                var to = DateTimeOffset.UtcNow;
-                var map = await stalled.GetServiceMapAsync(new ServiceMapQuery { From = to - ServiceMapQuery.DefaultRange, To = to }, Ct);
-                Assert.Empty(map.Edges);
-                await ClickHouseQueryLog.ReportServiceMapAsync(data, since, "no spans, after a cancelled one", Ct);
-                continue;
-            }
-
+            // On ClickHouse the service map's server time (each attempt's) is reported: about 110 ms over no spans on CI.
+            var since = clickHouse && name == "service map" ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
             HttpStatusCode status;
             var attempts = 0;
             do
             {
+                attempts++;
                 using var response = await data.Client.SendAsync(request(), Ct);
                 status = response.StatusCode;
             }
-            while (status == HttpStatusCode.ServiceUnavailable && ++attempts < 5);
+            while (status == HttpStatusCode.ServiceUnavailable && attempts < 5);
+
+            if (since != 0)
+            {
+                await ClickHouseQueryLog.ReportServiceMapAsync(data, since, $"no spans, after a cancelled one ({attempts} attempts, {status})", Ct);
+            }
 
             // No span of the trace looked up is stored (404).
             Assert.True((int)status is >= 200 and < 300 || (name == "traces detail" && status == HttpStatusCode.NotFound), $"{name}: {status}");
