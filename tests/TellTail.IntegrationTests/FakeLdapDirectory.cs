@@ -8,12 +8,19 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
 {
     private readonly ConcurrentDictionary<string, (LdapEntry Entry, string Password)> _accounts = new(StringComparer.OrdinalIgnoreCase);
     private int _calls;
+    private int _binds;
 
     /// <summary>Every sign-in answers <see cref="LdapOutcome.Unavailable"/>.</summary>
     public bool Unavailable { get; set; }
 
+    /// <summary>Every bind as a user is turned down without judging the password (busy, unwilling to perform, ...).</summary>
+    public bool RefuseBinds { get; set; }
+
     /// <summary>How many sign-ins asked the directory.</summary>
     public int Calls => Volatile.Read(ref _calls);
+
+    /// <summary>How many sign-ins got as far as binding as the user, sending their password.</summary>
+    public int Binds => Volatile.Read(ref _binds);
 
     /// <summary>
     /// Adds (or replaces) an account found by <paramref name="userName"/> and, if given, <paramref name="alias"/> (as a
@@ -46,26 +53,38 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
 
     /// <summary>
     /// Like a real directory behind a C client library: the password ends at its first NUL, and an empty one is an
-    /// anonymous bind the directory accepts (under the found entry's DN, so it looks like a success).
+    /// anonymous bind the directory accepts (under the found entry's DN, so it looks like a success). Like
+    /// <see cref="LdapDirectory"/>, it binds only once <c>mayBind</c> allows it.
     /// </summary>
-    public Task<LdapResult> AuthenticateAsync(string userName, string password, CancellationToken cancellationToken)
+    public async Task<LdapResult> AuthenticateAsync(
+        string userName, string password, Func<string, CancellationToken, Task<bool>> mayBind, CancellationToken cancellationToken)
     {
         Assert.NotEmpty(password);
         Interlocked.Increment(ref _calls);
         if (Unavailable)
         {
-            return Task.FromResult(new LdapResult(LdapOutcome.Unavailable));
+            return new LdapResult(LdapOutcome.Unavailable);
         }
 
         if (!_accounts.TryGetValue(userName, out var account))
         {
-            return Task.FromResult(new LdapResult(LdapOutcome.UnknownUser));
+            return new LdapResult(LdapOutcome.UnknownUser);
+        }
+
+        if (!await mayBind(account.Entry.Id, cancellationToken))
+        {
+            return new LdapResult(LdapOutcome.Refused, Id: account.Entry.Id);
+        }
+
+        Interlocked.Increment(ref _binds);
+        if (RefuseBinds)
+        {
+            return new LdapResult(LdapOutcome.Refused, Id: account.Entry.Id);
         }
 
         var sent = password.Split('\0')[0];
-        return Task.FromResult(
-            sent.Length == 0 || account.Password == sent
-                ? LdapResult.Succeeded(account.Entry)
-                : new LdapResult(LdapOutcome.WrongPassword, Id: account.Entry.Id));
+        return sent.Length == 0 || account.Password == sent
+            ? LdapResult.Succeeded(account.Entry)
+            : new LdapResult(LdapOutcome.WrongPassword, Id: account.Entry.Id);
     }
 }

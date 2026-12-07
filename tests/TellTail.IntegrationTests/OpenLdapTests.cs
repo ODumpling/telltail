@@ -81,13 +81,28 @@ public sealed class OpenLdapTests : IAsyncDisposable
         using var loggers = LoggerFactory.Create(b => b.AddProvider(logs));
         var directory = new LdapDirectory(Microsoft.Extensions.Options.Options.Create(options), loggers.CreateLogger<LdapDirectory>());
 
-        Assert.Equal(LdapOutcome.Unavailable, (await directory.AuthenticateAsync("dana", "dana-password-1", Ct)).Outcome);
+        Assert.Equal(LdapOutcome.Unavailable, (await directory.AuthenticateAsync("dana", "dana-password-1", (_, _) => Task.FromResult(true), Ct)).Outcome);
 
         // Given up at StartTLS, which went to this server (slapd logs the request: the StartTLS extended operation's OID),
         // not to libldap's default one.
         Assert.Contains(logs.Messages, m => m.Text.Contains($"failed to start TLS at {options.Server.Authority}", StringComparison.Ordinal));
-        var (stdout, stderr) = await _openLdap!.GetLogsAsync(ct: Ct);
-        Assert.Contains("oid=1.3.6.1.4.1.1466.20037", stdout + stderr, StringComparison.Ordinal);
+        // Docker copies slapd's output to the container log asynchronously: read it until the line shows up.
+        const string startTls = "oid=1.3.6.1.4.1.1466.20037";
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        string log;
+        while (true)
+        {
+            var (stdout, stderr) = await _openLdap!.GetLogsAsync(ct: Ct);
+            log = stdout + stderr;
+            if (log.Contains(startTls, StringComparison.Ordinal) || DateTime.UtcNow >= deadline)
+            {
+                break;
+            }
+
+            await Task.Delay(200, Ct);
+        }
+
+        Assert.Contains(startTls, log, StringComparison.Ordinal);
     }
 
     /// <summary>

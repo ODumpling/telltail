@@ -21,6 +21,9 @@ public sealed class LdapTests : IAsyncDisposable
 {
     private const string Password = "directory password 1";
 
+    /// <summary>A <c>mayBind</c> that lets every entry's password be checked.</summary>
+    private static readonly Func<string, CancellationToken, Task<bool>> AnyEntry = (_, _) => Task.FromResult(true);
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private readonly FakeLdapDirectory _directory = new();
@@ -320,7 +323,7 @@ public sealed class LdapTests : IAsyncDisposable
         var options = Options(("Url", "ldap://127.0.0.1:1"), ("AllowUnencrypted", "true"), ("Timeout", "00:00:05"));
         var directory = new LdapDirectory(Microsoft.Extensions.Options.Options.Create(options), NullLogger<LdapDirectory>.Instance);
 
-        var result = await directory.AuthenticateAsync("dana", Password, Ct);
+        var result = await directory.AuthenticateAsync("dana", Password, AnyEntry, Ct);
 
         Assert.Equal(LdapOutcome.Unavailable, result.Outcome);
     }
@@ -399,7 +402,7 @@ public sealed class LdapTests : IAsyncDisposable
         var options = Options(("Url", $"ldap://127.0.0.1:{((IPEndPoint)silent.LocalEndpoint).Port}"), ("StartTls", "true"), ("Timeout", "00:00:01"));
         var directory = new LdapDirectory(Microsoft.Extensions.Options.Options.Create(options), NullLogger<LdapDirectory>.Instance);
 
-        var signIn = directory.AuthenticateAsync("dana", Password, Ct);
+        var signIn = directory.AuthenticateAsync("dana", Password, AnyEntry, Ct);
 
         using var client = await silent.AcceptTcpClientAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), Ct);
         Assert.Equal(LdapOutcome.Unavailable, (await signIn).Outcome);
@@ -413,12 +416,43 @@ public sealed class LdapTests : IAsyncDisposable
     [InlineData(81, LdapOutcome.Unavailable)] // Windows: server down
     [InlineData(85, LdapOutcome.Unavailable)] // Windows: timeout
     [InlineData(91, LdapOutcome.Unavailable)] // Windows: connect error
-    public void A_failed_user_bind_is_a_wrong_password_only_when_the_directory_answered(int code, LdapOutcome outcome)
+    public void A_failed_user_bind_is_a_wrong_password_only_when_the_directory_says_invalid_credentials(int code, LdapOutcome outcome)
     {
         Assert.Equal(outcome, LdapDirectory.UserBindFailure(new LdapException(code)));
 
-        // The directory's other answers (constraint violation, unwilling to perform, ...) come as this, without a code.
-        Assert.Equal(LdapOutcome.WrongPassword, LdapDirectory.UserBindFailure(new DirectoryOperationException("unwilling to perform")));
+        // The directory's other answers (busy, unavailable, unwilling to perform, ...) come as this, without a code:
+        // refused, without counting toward the lockout.
+        Assert.Equal(LdapOutcome.Refused, LdapDirectory.UserBindFailure(new DirectoryOperationException("busy")));
+    }
+
+    [Fact]
+    public async Task A_bind_the_directory_turns_down_without_judging_the_password_answers_as_wrong_but_never_locks_out()
+    {
+        var server = Server(("AutoProvision", "true"));
+        var admin = server.CreateAuthenticatedClient();
+        _directory.Add("tess", Password, alias: "tess@example.org");
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "tess", Password)).Status);
+        var wrong = await (await LoginRawAsync(server, "tess", "wrong password")).Content.ReadAsStringAsync(Ct);
+
+        // The directory is busy: more refusals than the lockout allows wrong passwords, by either name.
+        _directory.RefuseBinds = true;
+        for (var attempt = 1; attempt <= 6; attempt++)
+        {
+            var refused = await LoginRawAsync(server, attempt % 2 == 0 ? "tess" : "tess@example.org", Password);
+            Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+            Assert.Equal(wrong, await refused.Content.ReadAsStringAsync(Ct));
+        }
+
+        Assert.Equal(("auth.login", "user", "tess", "LDAP: the directory refused the bind"), (await Audit(admin, "outcome=failure"))[0]);
+        using (var scope = server.Services.CreateScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+            Assert.Equal(1, (await users.FindByNameAsync("tess"))!.AccessFailedCount);
+        }
+
+        // Back to normal: not locked out.
+        _directory.RefuseBinds = false;
+        Assert.Equal(HttpStatusCode.OK, (await LoginAsync(server, "tess", Password)).Status);
     }
 
     [Fact]
@@ -437,10 +471,10 @@ public sealed class LdapTests : IAsyncDisposable
                 ("BindPasswordFile", file));
             var directory = new LdapDirectory(Microsoft.Extensions.Options.Options.Create(options), NullLogger<LdapDirectory>.Instance);
 
-            await Assert.ThrowsAsync<ArgumentException>(() => directory.AuthenticateAsync("dana", "\0x", Ct));
+            await Assert.ThrowsAsync<ArgumentException>(() => directory.AuthenticateAsync("dana", "\0x", AnyEntry, Ct));
 
             // An emptied password file would be an anonymous bind: unavailable, without connecting.
-            Assert.Equal(LdapOutcome.Unavailable, (await directory.AuthenticateAsync("dana", Password, Ct)).Outcome);
+            Assert.Equal(LdapOutcome.Unavailable, (await directory.AuthenticateAsync("dana", Password, AnyEntry, Ct)).Outcome);
             Assert.False(silent.Pending());
         }
         finally
@@ -486,10 +520,12 @@ public sealed class LdapTests : IAsyncDisposable
         Assert.Equal(("auth.login", "user", "quinn", "LDAP: wrong password; locked out after too many failed attempts"), failures[1]);
         Assert.Equal(("auth.login", "user", "quinn", "LDAP: wrong password"), failures[2]);
 
-        // The other name is refused too, once the directory has said whose it is, with the same answer whether the
-        // password is right or wrong.
+        // The other name is refused too, once the directory's search has said whose it is, with the same answer whether
+        // the password is right or wrong, and the password is never sent to the directory.
+        var binds = _directory.Binds;
         var right = await LoginRawAsync(server, "quinn@example.org", Password);
         var wrong = await LoginRawAsync(server, "quinn@example.org", "wrong password");
+        Assert.Equal(binds, _directory.Binds);
         Assert.Equal(HttpStatusCode.Unauthorized, right.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
         var body = await right.Content.ReadAsStringAsync(Ct);
@@ -510,9 +546,12 @@ public sealed class LdapTests : IAsyncDisposable
         var id = (await Users(admin)).Single(u => u.UserName == "rae").Id;
         (await admin.PatchAsJsonAsync($"/api/users/{id}", new { disabled = true }, Ct)).EnsureSuccessStatusCode();
 
+        var binds = _directory.Binds;
         var right = await LoginRawAsync(server, "rae@example.org", Password);
         var wrong = await LoginRawAsync(server, "rae@example.org", "wrong password");
 
+        // The password never reached the directory.
+        Assert.Equal(binds, _directory.Binds);
         Assert.Equal(HttpStatusCode.Unauthorized, right.StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
         var body = await right.Content.ReadAsStringAsync(Ct);
@@ -613,7 +652,8 @@ public sealed class LdapTests : IAsyncDisposable
     [InlineData("DefaultRole", "none", "set Auth:Ldap:Roles too")]
     [InlineData("DefaultRole", "Owner", "must be one of")]
     [InlineData("Roles:Owner:0", "owners", "is not a role")]
-    [InlineData("Timeout", "00:00:00", "must be positive")]
+    [InlineData("Timeout", "00:00:00", "must be at least 1 millisecond")]
+    [InlineData("Timeout", "00:00:00.0000001", "must be at least 1 millisecond")]
     [InlineData("MaxConcurrentSignIns", "0", "must be at least 1")]
     [InlineData("UserFilter", "(&(objectClass=user)(sAMAccountName={0})", "has a '(' without its ')'")]
     [InlineData("UserFilter", "sAMAccountName={0}", "must be wrapped in parentheses")]

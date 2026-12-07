@@ -14,11 +14,14 @@ namespace TellTail.Server;
 public interface ILdapDirectory
 {
     /// <summary>
-    /// Finds the one entry for <paramref name="userName"/> (bound as the service account), reads its groups, then binds as
+    /// Finds the one entry for <paramref name="userName"/> (bound as the service account), reads its groups, asks
+    /// <paramref name="mayBind"/> whether the entry (by its <see cref="LdapEntry.Id"/>) may sign in at all, then binds as
     /// that entry with <paramref name="password"/>, which is never empty and never holds a NUL (either would bind
-    /// anonymously: the client library ends the password at the first NUL).
+    /// anonymously: the client library ends the password at the first NUL). When <paramref name="mayBind"/> says no, the
+    /// password is never sent: the outcome is <see cref="LdapOutcome.Refused"/>, with the entry's id.
     /// </summary>
-    Task<LdapResult> AuthenticateAsync(string userName, string password, CancellationToken cancellationToken);
+    Task<LdapResult> AuthenticateAsync(
+        string userName, string password, Func<string, CancellationToken, Task<bool>> mayBind, CancellationToken cancellationToken);
 }
 
 public enum LdapOutcome
@@ -32,10 +35,18 @@ public enum LdapOutcome
     Ambiguous,
 
     /// <summary>
-    /// The entry exists but the directory refused the password (also for an expired, locked or disabled directory
-    /// account); <see cref="LdapResult.Id"/> is the entry's.
+    /// The entry exists and the directory answered invalid credentials (result code 49: a wrong password, and for some
+    /// directories an expired, locked or disabled directory account); <see cref="LdapResult.Id"/> is the entry's. Counts
+    /// toward the lockout.
     /// </summary>
     WrongPassword,
+
+    /// <summary>
+    /// The entry exists but its password wasn't judged: the directory turned the bind down with another result (busy,
+    /// unavailable, unwilling to perform, strong authentication required, ...: logged), or the entry's TellTail user may
+    /// not sign in, so no bind was tried. <see cref="LdapResult.Id"/> is the entry's. Doesn't count toward the lockout.
+    /// </summary>
+    Refused,
 
     /// <summary>
     /// The directory couldn't be reached in time, refused the service account or the search, or too many sign-ins are
@@ -91,7 +102,8 @@ internal sealed class LdapDirectory : ILdapDirectory
 
     private LdapOptions Options => _options.Value;
 
-    public async Task<LdapResult> AuthenticateAsync(string userName, string password, CancellationToken cancellationToken)
+    public async Task<LdapResult> AuthenticateAsync(
+        string userName, string password, Func<string, CancellationToken, Task<bool>> mayBind, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(password);
         if (password.Contains('\0', StringComparison.Ordinal))
@@ -114,12 +126,12 @@ internal sealed class LdapDirectory : ILdapDirectory
         bounded.CancelAfter(Options.SignInTimeout);
         var token = bounded.Token;
         var work = Task.Run(
-            () =>
+            async () =>
             {
                 // Released when the directory call really ends, not when the request stops waiting for it.
                 try
                 {
-                    return Authenticate(userName, password, token);
+                    return await SignInAsync(userName, password, mayBind, token);
                 }
                 finally
                 {
@@ -146,16 +158,17 @@ internal sealed class LdapDirectory : ILdapDirectory
     }
 
     /// <summary>
-    /// What a failed bind as the user means. The directory's own answer is an <see cref="LdapException"/> with code 49
-    /// (a wrong password) or, for its other result codes, a <see cref="DirectoryOperationException"/> (constraint
-    /// violation, unwilling to perform, ...: account policies, such as a locked or expired directory account): both are a
-    /// wrong password. Every other <see cref="LdapException"/> is the client library's (server down, timeout, connect
-    /// error, ...: 81 and up on Windows, libldap's negative codes on Linux) and says nothing about the password.
+    /// What a failed bind as the user means. Only the directory's invalid credentials answer, an
+    /// <see cref="LdapException"/> with code 49, is a wrong password. The directory's other result codes come as a
+    /// <see cref="DirectoryOperationException"/> (busy, unavailable, other, unwilling to perform, strong authentication
+    /// required, constraint violation, ...): refused without saying the password is wrong, so they don't count toward the
+    /// lockout (or a directory incident would lock every user out). Every other <see cref="LdapException"/> is the client
+    /// library's (server down, timeout, connect error, ...: 81 and up on Windows, libldap's negative codes on Linux).
     /// </summary>
     internal static LdapOutcome UserBindFailure(DirectoryException e) => e switch
     {
         LdapException { ErrorCode: InvalidCredentials } => LdapOutcome.WrongPassword,
-        DirectoryOperationException => LdapOutcome.WrongPassword,
+        DirectoryOperationException => LdapOutcome.Refused,
         _ => LdapOutcome.Unavailable,
     };
 
@@ -221,7 +234,8 @@ internal sealed class LdapDirectory : ILdapDirectory
         return connection;
     }
 
-    private LdapResult Authenticate(string userName, string password, CancellationToken cancellationToken)
+    private async Task<LdapResult> SignInAsync(
+        string userName, string password, Func<string, CancellationToken, Task<bool>> mayBind, CancellationToken cancellationToken)
     {
         var o = Options;
         var step = "connect";
@@ -280,6 +294,15 @@ internal sealed class LdapDirectory : ILdapDirectory
                 groups = FindGroups(connection, o, found.DistinguishedName, name ?? userName);
             }
 
+            // Whichever of the entry's names was typed, a disabled or locked-out user's password is never sent to the
+            // directory (and the answer's timing doesn't depend on whether it is right).
+            cancellationToken.ThrowIfCancellationRequested();
+            step = "check the user may sign in";
+            if (!await mayBind(id, cancellationToken))
+            {
+                return new LdapResult(LdapOutcome.Refused, Id: id);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             step = "bind as the user";
             connection.AuthType = AuthType.Basic;
@@ -287,15 +310,15 @@ internal sealed class LdapDirectory : ILdapDirectory
             {
                 connection.Bind(new NetworkCredential(found.DistinguishedName, password));
             }
-            catch (DirectoryException e) when (UserBindFailure(e) == LdapOutcome.WrongPassword)
+            catch (DirectoryException e) when (UserBindFailure(e) is var failure and not LdapOutcome.Unavailable)
             {
                 // The client library's failures fall through to unavailable, below.
-                if (e is DirectoryOperationException)
+                if (failure == LdapOutcome.Refused)
                 {
-                    _logger.LogInformation("LDAP sign-in refused for {Dn}: the directory turned the bind down: {Message}", found.DistinguishedName, e.Message);
+                    _logger.LogWarning("LDAP sign-in refused for {Dn}: the directory turned the bind down: {Message}", found.DistinguishedName, e.Message);
                 }
 
-                return new LdapResult(LdapOutcome.WrongPassword, Id: id);
+                return new LdapResult(failure, Id: id);
             }
 
             return LdapResult.Succeeded(
@@ -346,7 +369,7 @@ internal sealed class LdapDirectory : ILdapDirectory
     {
         try
         {
-            connection.SendRequest(new SearchRequest("", "(objectClass=*)", SearchScope.Base, "1.1") { TimeLimit = TimeLimitOf(o) }, o.Timeout);
+            connection.SendRequest(new SearchRequest("", "(objectClass=*)", SearchScope.Base, "1.1") { SizeLimit = 1, TimeLimit = TimeLimitOf(o) }, o.Timeout);
         }
         catch (DirectoryOperationException)
         {
@@ -701,13 +724,20 @@ internal static class LdapClientTimeouts
 
     /// <summary>
     /// Sets both timeouts to <paramref name="timeout"/> (or keeps a shorter one already set: several servers in one
-    /// process, as in tests, share libldap). Null when done or not needed (not Linux); else why not.
+    /// process, as in tests, share libldap). They are process-wide: the shortest one set applies to every LDAP connection
+    /// in the process, including those of other test classes running in parallel. Null when done or not needed (Windows,
+    /// whose client doesn't use libldap); else why not (also on macOS, whose client uses libldap but isn't handled here).
     /// </summary>
     public static string? Apply(TimeSpan timeout)
     {
-        if (!OperatingSystem.IsLinux())
+        if (OperatingSystem.IsWindows())
         {
             return null;
+        }
+
+        if (!OperatingSystem.IsLinux())
+        {
+            return "only set on Linux";
         }
 
         lock (Gate)
@@ -723,9 +753,12 @@ internal static class LdapClientTimeouts
                 return "not a 64-bit process";
             }
 
-            // The library the client loads: libldap.so.2 first, then the names its resolver falls back to.
+            // The library the client loads: the name its DllImport uses (libldap.so.2), searched for as that DllImport
+            // searches (from the client's assembly), then the names its fallback resolver tries.
             nint library = 0;
-            if (!new[] { "libldap.so.2", "libldap-2.6.so.0", "libldap-2.5.so.0", "libldap-2.4.so.2" }.Any(name => NativeLibrary.TryLoad(name, out library)))
+            var client = typeof(LdapConnection).Assembly;
+            if (!new[] { "libldap.so.2", "libldap-2.6.so.0", "libldap-2.5.so.0", "libldap-2.4.so.2" }
+                .Any(name => NativeLibrary.TryLoad(name, client, null, out library)))
             {
                 return "libldap not found";
             }
@@ -736,6 +769,8 @@ internal static class LdapClientTimeouts
             }
 
             var set = Marshal.GetDelegateForFunctionPointer<SetTimeValOption>(export);
+
+            // Never all zero, which libldap doesn't take as the timeout meant: startup requires a Timeout of at least 1 ms.
             var value = new TimeVal
             {
                 Seconds = timeout.Ticks / TimeSpan.TicksPerSecond,

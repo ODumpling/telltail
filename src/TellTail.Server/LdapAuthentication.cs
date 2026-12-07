@@ -56,8 +56,8 @@ public sealed class LdapOptions
     public string GroupFilter { get; set; } = "(member={0})";
 
     /// <summary>
-    /// Longest connecting and each search may take; a whole sign-in (connect, binds, searches) is given up after
-    /// <see cref="SignInTimeout"/>.
+    /// Longest connecting and each search may take (at least 1 ms); a whole sign-in (connect, binds, searches) is given
+    /// up after <see cref="SignInTimeout"/>.
     /// </summary>
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
 
@@ -262,9 +262,10 @@ public static class LdapAuthentication
             throw new InvalidOperationException($"{section}:BindDn needs {section}:BindPassword or {section}:BindPasswordFile.");
         }
 
-        if (options.Timeout <= TimeSpan.Zero)
+        // At least 1 ms: the client library's timeouts are set in whole microseconds, and a zero one isn't a timeout.
+        if (options.Timeout < TimeSpan.FromMilliseconds(1))
         {
-            throw new InvalidOperationException($"{section}:Timeout must be positive.");
+            throw new InvalidOperationException($"{section}:Timeout must be at least 1 millisecond.");
         }
 
         if (options.MaxConcurrentSignIns < 1)
@@ -313,6 +314,7 @@ public static class LdapAuthentication
         UserAuthentication.UserGate gate,
         IAuditLog audit,
         ILdapDirectory directory,
+        IServiceScopeFactory scopes,
         IOptions<LdapOptions> options,
         ILogger<LdapSignIn> logger)
     {
@@ -360,11 +362,13 @@ public static class LdapAuthentication
             var holdsNul = password.Contains('\0', StringComparison.Ordinal);
             var result = holdsNul
                 ? new LdapResult(LdapOutcome.WrongPassword)
-                : await directory.AuthenticateAsync(userName, password, cancellationToken);
+                : await directory.AuthenticateAsync(userName, password, MayBindAsync, cancellationToken);
 
-            // The user the entry is linked to, which another of its names (mail, ...) than the one typed may have found:
-            // checked like the typed name's user above, whatever the directory said of the password, so the answer for a
-            // disabled or locked-out user doesn't tell a right password from a wrong one.
+            // The user the entry is linked to, which another of its names (mail, ...) than the one typed may have found.
+            // The directory didn't send the password for a disabled or locked-out one (MayBindAsync: Refused); checked
+            // here like the typed name's user above, whatever the outcome, so the answer is the same for a right and a
+            // wrong password. Before the linkable fallback below on purpose: a linkable user's name whose entry is
+            // linked to such a user is refused rather than left to the TellTail password, which fails safe.
             var mapped = result.Id is { } id ? await users.FindByLoginAsync(LoginProvider, id) : null;
             if (mapped is not null && mapped.Id != local?.Id)
             {
@@ -398,6 +402,13 @@ public static class LdapAuthentication
                 return await RefuseAsync(new Refusal(local, "the directory is unavailable", unavailable), userName, cancellationToken);
             }
 
+            // The password wasn't judged (the directory was busy, unwilling, ...): answered as a wrong one, but not counted
+            // toward the lockout, or a directory incident would lock every user out.
+            if (result.Outcome == LdapOutcome.Refused)
+            {
+                return await RefuseAsync(new Refusal(mapped ?? local, "the directory refused the bind", InvalidCredentials()), userName, cancellationToken);
+            }
+
             var reason = result.Outcome switch
             {
                 _ when holdsNul => "password holds a NUL character",
@@ -423,6 +434,21 @@ public static class LdapAuthentication
             }
 
             return await RefuseAsync(new Refusal(failing ?? local, reason, InvalidCredentials()), userName, cancellationToken);
+        }
+
+        /// <summary>
+        /// Whether the directory may check the password of entry <paramref name="id"/>: not when it is linked to a
+        /// disabled or locked-out user. The directory calls this on its own thread, which can outlive the request (after
+        /// a timeout or cancellation), so it uses a scope of its own and never the request's DbContext.
+        /// </summary>
+        private async Task<bool> MayBindAsync(string id, CancellationToken cancellationToken)
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            var scopedUsers = scope.ServiceProvider.GetRequiredService<UserManager<TellTailUser>>();
+            var scopedSignIn = scope.ServiceProvider.GetRequiredService<SignInManager<TellTailUser>>();
+            cancellationToken.ThrowIfCancellationRequested();
+            var user = await scopedUsers.FindByLoginAsync(LoginProvider, id);
+            return user is null || (await scopedSignIn.CanSignInAsync(user) && !await scopedUsers.IsLockedOutAsync(user));
         }
 
         /// <summary>

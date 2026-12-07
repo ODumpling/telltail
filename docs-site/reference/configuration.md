@@ -149,7 +149,7 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | `Auth:Ldap:MemberOfAttribute` | `memberOf` | Attribute on the user's entry listing their groups' DNs (unless `GroupSearchBase` is set) |
 | `Auth:Ldap:GroupSearchBase` | — | Set: find the user's groups by searching here with `GroupFilter` instead |
 | `Auth:Ldap:GroupFilter` | `(member={0})` | Finds the user's groups; `{0}` is the user's DN, `{1}` their user name, both escaped. Checked at startup like `UserFilter` |
-| `Auth:Ldap:Timeout` | `00:00:10` | Longest connecting and each search may take; on Linux each bind and StartTLS too (it sets the OpenLDAP client's timeouts). A whole sign-in (connect, binds, searches) is given up after three times this and answers `503` (on Windows a bind isn't bounded by it otherwise) |
+| `Auth:Ldap:Timeout` | `00:00:10` | Longest connecting and each search may take (at least 1 millisecond); on Linux each bind and StartTLS too (it sets the OpenLDAP client's timeouts). A whole sign-in (connect, binds, searches) is given up after three times this and answers `503` (on Windows a bind isn't bounded by it otherwise) |
 | `Auth:Ldap:MaxConcurrentSignIns` | `16` | Most sign-ins waiting for the directory at once (each holds a thread); further sign-ins answer `503` at once until one ends |
 | `Auth:Ldap:DisplayName` | `directory` | Login page: "Use your TellTail or … account" |
 | `Auth:Ldap:AutoProvision` | `false` | Create unknown users on their first sign-in |
