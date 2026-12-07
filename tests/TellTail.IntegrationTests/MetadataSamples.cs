@@ -141,6 +141,7 @@ internal static class MetadataSamples
             Channels = [new AlertGroupChannel { ChannelId = channelId, Revision = 7, FiringNotified = true, LastNotifiedAt = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero) }],
         });
         db.DataProtectionKeys.Add(new DataProtectionKey { FriendlyName = "key-1", Xml = "<key id=\"1\" />" });
+        db.UsedSamlMessages.Add(new UsedSamlMessage { Id = new string('a', UsedSamlMessage.IdLength), ExpiresAt = new DateTimeOffset(2026, 12, 1, 12, 5, 0, TimeSpan.Zero) });
         await db.SaveChangesAsync(Ct);
         return new Sample(token, dashboardId, checkId, checkRunAt);
     }

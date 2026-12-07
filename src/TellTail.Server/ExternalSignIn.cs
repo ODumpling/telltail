@@ -6,9 +6,9 @@ using TellTail.Data.Users;
 namespace TellTail.Server;
 
 /// <summary>
-/// What OIDC (<see cref="OidcAuthentication"/>) and LDAP (<see cref="LdapAuthentication"/>) sign-in share: role mapping
-/// from the provider's groups, user names for provisioned users, and applying a mapped role. Callers hold the
-/// <see cref="UserAuthentication.UserGate"/>.
+/// What OIDC (<see cref="OidcAuthentication"/>), LDAP (<see cref="LdapAuthentication"/>) and SAML
+/// (<see cref="SamlAuthentication"/>) sign-in share: role mapping from the provider's groups, user names for provisioned
+/// users, and applying a mapped role. Callers hold the <see cref="UserAuthentication.UserGate"/>.
 /// </summary>
 internal static class ExternalSignIn
 {

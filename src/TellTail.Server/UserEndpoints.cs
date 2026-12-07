@@ -431,7 +431,7 @@ public static class UserEndpoints
             .GroupBy(e => e.Code.StartsWith("Password", StringComparison.Ordinal) ? "password" : "userName")
             .ToDictionary(g => g.Key, g => g.Select(e => e.Description).ToArray()));
 
-    /// <summary><see cref="Sso"/>: the user signs in through the OIDC provider; <see cref="Ldap"/>: with a directory account.</summary>
+    /// <summary><see cref="Sso"/>: the user signs in through an OIDC or SAML identity provider; <see cref="Ldap"/>: with a directory account.</summary>
     public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled, bool Sso, bool Ldap);
 
     public sealed record CreateUserRequest(string? UserName, string? Password, string? Role);

@@ -40,7 +40,7 @@ public sealed class BackupTests : IDisposable
         "RetentionSettings", "Signals", "UserAccessTokens", "WorkspaceDashboards", "WorkspaceDefaults", "WorkspaceSignals", "Workspaces",
     ];
 
-    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys"];
+    private static readonly string[] NotBackedUp = ["AuditEntries", "DataProtectionKeys", "UsedSamlMessages"];
 
     private readonly string _dataPath = Directory.CreateTempSubdirectory("telltail-data-").FullName;
 
