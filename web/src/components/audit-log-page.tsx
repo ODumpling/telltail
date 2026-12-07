@@ -45,6 +45,7 @@ const actionLabels: Record<string, string> = {
   'apikey.ingest_filter_update': 'API key ingest filters changed',
   'ingest_filter.update': 'Ingest filters changed',
   'apikey.pipeline_update': 'API key pipeline changed',
+  'apikey.browser_update': 'API key browser settings changed',
   'pipeline.update': 'Parsing pipeline changed',
   'lookup_table.create': 'Lookup table uploaded',
   'lookup_table.update': 'Lookup table replaced',
