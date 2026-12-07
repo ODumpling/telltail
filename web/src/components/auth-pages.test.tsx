@@ -190,6 +190,16 @@ describe('Login', () => {
     expect(screen.queryByRole('link', { name: /Sign in with/ })).not.toBeInTheDocument()
   })
 
+  it('says directory accounts use the same form when LDAP sign-in is configured', async () => {
+    stubApi(() => ({ ...signedOut, oidc: { displayName: 'Acme SSO' }, ldap: { displayName: 'Acme directory' } }))
+
+    renderApp('/login')
+
+    expect(await screen.findByText('Use your TellTail or Acme directory account.')).toBeInTheDocument()
+    expect(screen.getByText('or use your user name and password')).toBeInTheDocument()
+    expect(screen.getByRole('form', { name: 'Sign in' })).toBeInTheDocument()
+  })
+
   it('explains a refused single sign-on', async () => {
     stubApi(() => ({ ...signedOut, oidc: { displayName: 'Acme SSO' } }))
 

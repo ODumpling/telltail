@@ -19,7 +19,7 @@ Each user has exactly one role. Admins manage users under **Settings › Users**
 | Search events and traces, run queries, live tail | ✓ | ✓ | ✓ |
 | View signals, dashboards, alert rules and channel names, pinned events; storage usage | ✓ | ✓ | ✓ |
 | Create, edit and delete signals, dashboards, alert rules and channels; pin and unpin events |  | ✓ | ✓ |
-| Users, API keys, redaction, ingest filters, event forwarding, retention, storage migration, audit log |  |  | ✓ |
+| Users, API keys, redaction, parsing pipelines, ingest filters, event forwarding, retention, storage migration, audit log |  |  | ✓ |
 
 The UI hides what a role can't do, and the server enforces it. Admins can't change their own role or disable or delete themselves, and at least one enabled Admin always remains.
 
@@ -51,7 +51,7 @@ curl -H "Authorization: Bearer $TELLTAIL_TOKEN" http://localhost:5341/api/signal
 - Tokens always expire: 90 days by default, at most 365.
 - Each request reloads the user and their role, so a role change applies at once. Disabling the user, resetting their password or deleting them revokes all their tokens (re-enabling doesn't bring them back). Revoke a single token under **Settings › Access tokens**; Admins see and revoke anyone's under **Settings › Users › Tokens**.
 - A token can't create tokens, create users, set anyone's password (its own user's included), enable a disabled user or raise a user's role (Viewer → Editor → Admin): those need a password or single sign-on sign-in, and the server answers a token with `403`. So a leaked token can't be turned into a longer-lived token, a password or a sign-in cookie, nor give an account whose password the holder may know (a disabled one, or one with a lower role) its sign-in back or more access, and it never gets a cookie back. It can still demote and disable users (to contain an incident). It can create API keys (as an Admin), which can only send or read events. It can revoke itself (`telltail logout`); `POST /api/auth/logout` with a token signs nothing out.
-- Single sign-on users' tokens are checked against TellTail, not the identity provider: removing someone at the provider doesn't end their tokens before they expire. Disable (or delete) the user in TellTail too, which revokes them.
+- Single sign-on and LDAP users' tokens are checked against TellTail, not the identity provider or directory: removing someone there doesn't end their tokens before they expire. Disable (or delete) the user in TellTail too, which revokes them.
 - The audit log records actions taken with a token under the token's user, with the token's name and id in the details (`Via access token 'cli on build-01' (#12)`).
 - A token isn't an ingest key; ingest endpoints refuse it. Use an [API key](/ingest/#api-keys) to send events.
 - On the live tail hub (`/hubs/tail`) only, a token may also come as the `access_token` query parameter, since browsers can't put headers on WebSockets. Elsewhere a token in the URL is ignored.
@@ -106,14 +106,78 @@ As environment variables, replace `:` with `__` (`Auth__Oidc__Authority`). Keep 
 - OIDC is refused until setup has created the first Admin.
 - Behind a TLS proxy, set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` (see [HTTPS](#https)) so the redirect URI uses `https`.
 
+## Directory sign-in (LDAP)
+
+Optional, alongside passwords and OIDC: users of a directory server (Active Directory, OpenLDAP, 389 Directory Server, FreeIPA, ...) sign in on the same form with their directory user name and password. TellTail binds as a service account, searches for the user, then binds as the user's entry with the password they typed (bind and search).
+
+| Setting | Meaning |
+| --- | --- |
+| `Auth:Ldap:Url` | `ldaps://dc1.example.com` (port 636) or `ldap://...` (389) with `StartTls=true`. Setting it turns LDAP on |
+| `Auth:Ldap:BindDn`, `Auth:Ldap:BindPassword` (or `BindPasswordFile`) | Service account that searches for users. Unset: search anonymously |
+| `Auth:Ldap:SearchBase` | Where users are, for example `ou=people,dc=example,dc=com` |
+| `Auth:Ldap:UserFilter`, `Auth:Ldap:UserNameAttribute` | How a user name finds its entry, and the attribute that names a new user (default `(uid={0})` and `uid`) |
+| `Auth:Ldap:AutoProvision` | `true` creates unknown users on their first sign-in; default `false` (only users already linked) |
+| `Auth:Ldap:DefaultRole` | Role for new users, and for mapped users whose groups match nothing: `Viewer` (default), `Editor`, `Admin` or `none` (refused) |
+| `Auth:Ldap:Roles:Admin:0` (`Editor`, `Viewer`; `:1`, ...) | Groups granting that role, as DNs (`cn=telltail-admins,ou=groups,dc=example,dc=com`, recommended) or group names (`telltail-admins`, the value of the group's first RDN). When any are set, the directory owns the roles of users who sign in with it: each sign-in applies the highest match, else `DefaultRole` (the last enabled Admin is never demoted) |
+
+All settings, with their defaults, are in the [configuration reference](/reference/configuration#auth). Typical values:
+
+```sh
+# Active Directory
+Auth__Ldap__Url=ldaps://corp.example.com
+Auth__Ldap__BindDn=CN=svc-telltail,OU=Service Accounts,DC=corp,DC=example,DC=com
+Auth__Ldap__BindPasswordFile=/run/secrets/ldap-bind-password
+Auth__Ldap__SearchBase=DC=corp,DC=example,DC=com
+Auth__Ldap__UserFilter='(&(objectCategory=person)(objectClass=user)(sAMAccountName={0}))'
+Auth__Ldap__UserNameAttribute=sAMAccountName
+Auth__Ldap__Roles__Admin__0='CN=TellTail Admins,OU=Groups,DC=corp,DC=example,DC=com'
+
+# OpenLDAP with groupOfNames groups (no memberOf overlay)
+Auth__Ldap__Url=ldap://ldap.example.com
+Auth__Ldap__StartTls=true
+Auth__Ldap__BindDn=cn=telltail,ou=services,dc=example,dc=com
+Auth__Ldap__BindPassword=...
+Auth__Ldap__SearchBase=ou=people,dc=example,dc=com
+Auth__Ldap__GroupSearchBase=ou=groups,dc=example,dc=com
+Auth__Ldap__Roles__Editor__0=telltail-editors
+```
+
+- **Encryption:** `ldaps://` or StartTLS, with the server certificate checked against the operating system's trusted CAs and the host name. TellTail has no setting to skip the check: for a private CA, add it to the system trust store (Linux: or point `LDAPTLS_CACERT` at it, which the OpenLDAP client reads; in the container image, mount it and set that variable). On Linux and macOS the OpenLDAP client also reads its own configuration, which can weaken the check: the `LDAPTLS_REQCERT` environment variable and `TLS_REQCERT` in `ldap.conf`, `~/.ldaprc` or `./ldaprc` (`never` or `allow` accept any certificate). Keep them unset, or `demand`, on the server. Plain `ldap://` would send every password in clear text, so startup refuses it unless `Auth:Ldap:AllowUnencrypted=true` (testing only).
+- **Groups:** by default from the user entry's `memberOf` attribute (Active Directory, and OpenLDAP with the memberOf overlay). Active Directory's `memberOf` lists neither the user's primary group (usually Domain Users) nor nested groups, and a user in more than 1500 groups gets only part of the list (TellTail doesn't read the rest), so map those through a group search. Otherwise set `Auth:Ldap:GroupSearchBase`: groups are searched for under it with `Auth:Ldap:GroupFilter` (default `(member={0})`, `{0}` = the user's DN; `(uniqueMember={0})` for `groupOfUniqueNames`, `(memberUid={1})` for `posixGroup`, `{1}` = the user name). Active Directory's nested groups: `(member:1.2.840.113556.1.4.1941:={0})` with a group search.
+- **Map roles by DN, at least Admin:** a group name such as `TellTail Admins` matches a group of that name anywhere the user's groups come from (any OU with `memberOf`; under `GroupSearchBase` with a group search), so anyone who can create a group there and join it would get the role. Startup logs a warning for each role mapped by name. DNs are compared ignoring case, spaces around `,` and `=`, and how a character is escaped (`\,` or `\2C`).
+- **Which accounts the directory checks:** a user name that is a local user's (not linked to the directory) keeps signing in with its TellTail password, and the directory isn't asked. Any other user name is checked with the directory.
+- **Name clashes and `LinkLocalUsers`:** a directory account whose user name a local user already has is refused, unless `Auth:Ldap:LinkLocalUsers=true`: then the local user is linked to it on its first sign-in and their TellTail password is removed. Two rules keep that from taking over an account:
+  - The directory's user name (`UserNameAttribute`) must be the entry's only value of that attribute and equal the local user name exactly, ignoring case (ASCII letters only: no spaces trimmed, no other letters folded). Characters TellTail doesn't allow in user names are dropped only to name *new* users, never to find one to link: Active Directory's computer account `ADMIN$` (which any domain user may be able to create) doesn't link to `admin`.
+  - A local Admin is never linked; they keep their TellTail password, and their password is never sent to the directory.
+
+  Until a local user is linked, each of their sign-ins sends the password they type, which is their TellTail password, to the directory first (and a password the directory turns down is then checked as their TellTail password). Wrong passwords there can lock their directory account, and an admin of the directory could see them. Turn it on only when every local user name is the same person's in the directory, and only for the time it takes to move them.
+- **Linking:** each directory account is linked to one TellTail user by its `objectGUID` (Active Directory) or `entryUUID` (OpenLDAP), else its DN; a deleted and recreated directory account is a new one.
+- **Linked users** sign in only through the directory while LDAP is on: an Admin can't set their TellTail password. Users created by LDAP have none; turn LDAP off and set one to make them local users.
+- **Injection and anonymous binds:** the user name is escaped in the filter (RFC 4515), so `*` or `)` can't widen the search, and a user name matching several entries is refused. An empty password, or one holding a NUL character (which the client library would cut short to an empty one), is refused before reaching the directory, since directories accept a DN with an empty password as an anonymous bind. For the same reason an empty service account password (an emptied `BindPasswordFile`) makes sign-in unavailable (`503`, logged) rather than searching anonymously.
+- **Lockout:** sign-ins share the login rate limit (`Auth:LoginAttemptsPerMinute`), and a linked user's wrong passwords count toward the same lockout as a local password (5 failures: 5 minutes), whichever of the account's names (`uid`, `mail`, ... as `UserFilter` allows) is typed. Only the directory's invalid credentials answer (result code 49) is a wrong password. When it turns the bind down for another reason (busy, unavailable, unwilling to perform, strong authentication required, ...: logged), the answer is the same `401`, but nothing is counted, so a directory incident doesn't lock users out. A locked-out or disabled user's password is never sent to the directory, whichever name is typed: the TellTail user is looked up from the entry the search finds, before the bind. If that lookup fails, sign-in answers `503` (logged) without binding. So attempts against TellTail don't lock their directory account, and the answer is the same whether the password is right or wrong. A directory that answers wrong passwords with a code other than 49 is limited only by the login rate limit, not by the lockout.
+- **Disabling:** disable the user in TellTail to end their sessions and tokens at once; removing them in the directory stops new sign-ins only. Deleting the user isn't enough with `AutoProvision=true`: their directory account would create them again at its next sign-in. With `Roles` set, removing them from every mapped group (with `DefaultRole=none`) refuses their next sign-in.
+- **Slow or unreachable directory:** sign-in answers `503` and the reason is logged. `Auth:Ldap:Timeout` bounds connecting and each search, and on Linux each bind and StartTLS too: at startup TellTail sets the OpenLDAP client's own timeouts to it (if it can't, it logs a warning; set the `LDAPNETWORK_TIMEOUT` and `LDAPTIMEOUT` environment variables, in seconds, instead). On macOS, which uses the same client, TellTail doesn't set them: startup warns, and the environment variables do it instead. The whole sign-in (connect, binds, searches) is given up after three times that, since on Windows a bind isn't bounded by it; a directory call still running after twice that is logged as an error. At most `Auth:Ldap:MaxConcurrentSignIns` sign-ins (default 16) wait for the directory at once, each holding a thread; while they do, further sign-ins answer `503` at once.
+- **Name probing:** while the directory is down, a local user's name still gets `401` for a wrong password and other names get `503`, which tells which names are local users.
+- LDAP is refused until setup has created the first Admin.
+- **Client library:** on Linux and macOS the server uses OpenLDAP's `libldap`: it is in the container image; for the Linux service install it (`libldap2` on Ubuntu 24.04 and Debian 13, `libldap-2.5-0` on Debian 12, `openldap` on RHEL). Startup fails with that hint when LDAP is configured and the library is missing. Windows has its own.
+
+## Redaction and parsing pipelines
+
+[Redaction](/ingest/redaction) masks or drops properties by name, after the [parsing pipelines](/ingest/pipelines) run. Two things follow for Admins who edit pipelines:
+
+- Built-ins (`@Message`, `@Exception`, `@Service`, ...) are never redacted by name.
+- A pipeline that renames or copies a property moves its value out of the rules that match its name: renaming `password` to `pw`, or copying `api_token` into `@Message`, stores the secret unredacted.
+
+Saving such a pipeline warns about it (the default rules, and for a key's pipeline the key's rules over them, are checked), but doesn't stop it. See [Pipelines and redaction](/ingest/pipelines#pipelines-and-redaction).
+
 ## Audit log
 
-Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
+Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC and LDAP provisioning, linking and role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:
 
-- Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user), `auth.logout`
-- Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity linked to a user)
+- Sign-in: `auth.setup`, `auth.login` (including failures: wrong password, locked out, disabled, unknown user; LDAP sign-ins say `LDAP` and why one was refused), `auth.logout`
+- Users: `user.create`, `user.role_change`, `user.disable`, `user.enable`, `user.password_reset`, `user.delete`, `user.link` (an OIDC identity or directory account linked to a user)
 - Access tokens: `access_token.create`, `access_token.revoke` (the token's name and expiry; never the token)
-- API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `retention.update`, `retention.run`
+- API keys and settings: `apikey.create`, `apikey.revoke`, `apikey.redaction_update`, `redaction.update`, `apikey.ingest_filter_update`, `ingest_filter.update`, `apikey.pipeline_update`, `pipeline.update`, `retention.update`, `retention.run`
 - Alerts, channels, dashboards, signals, computed fields: `alert.create`, `alert.update`, `alert.mute`, `alert.unmute`, `alert.group_mute`, `alert.group_unmute`, `alert.group_delete`, `alert.delete`, `alert.test`, `channel.create`, `channel.update`, `channel.delete`, `channel.test`, `dashboard.create`, `dashboard.update`, `dashboard.delete`, `signal.create`, `signal.update`, `signal.delete`, `computed_field.create`, `computed_field.update`, `computed_field.delete`
 - Pinned events: `event.pin`, `event.unpin` (the event's id, level and time; not its message or the note)
 - Query history: `query_history.clear` (how many queries and of which kinds; not the queries). Running a query and recording it in your history aren't audited.

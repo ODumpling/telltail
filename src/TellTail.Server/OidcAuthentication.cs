@@ -86,13 +86,7 @@ public static class OidcAuthentication
         }
 
         options.DefaultRole = defaultRole;
-        foreach (var role in options.Roles.Keys)
-        {
-            if (Role.Normalize(role) is null)
-            {
-                throw new InvalidOperationException($"{OidcOptions.SectionName}:Roles:{role} is not a role; use {string.Join(", ", Role.All)}.");
-            }
-        }
+        ExternalSignIn.ValidateRoles(OidcOptions.SectionName, options.Roles);
 
         services.AddScoped<OidcSignIn>();
         var secure = HttpsRequirement.RequiresHttps(configuration) ? CookieSecurePolicy.Always : CookieSecurePolicy.SameAsRequest;
@@ -273,11 +267,7 @@ public static class OidcAuthentication
         private string? MapRole(ClaimsPrincipal principal)
         {
             var values = principal.FindAll(Options.RoleClaim).Select(c => c.Value).ToHashSet(StringComparer.Ordinal);
-            return values.Count == 0
-                ? null
-                : Role.All.FirstOrDefault(role => Options.Roles
-                    .Where(m => Role.Normalize(m.Key) == role)
-                    .Any(m => m.Value.Any(values.Contains)));
+            return values.Count == 0 ? null : ExternalSignIn.HighestRole(Options.Roles, values.Contains);
         }
 
         private static string? VerifiedEmail(ClaimsPrincipal principal) =>
@@ -302,7 +292,7 @@ public static class OidcAuthentication
         private async Task<TellTailUser?> CreateAsync(ClaimsPrincipal principal, UserLoginInfo login, string role)
         {
             var email = VerifiedEmail(principal);
-            var baseName = UserNameFrom(email ?? principal.FindFirst("preferred_username")?.Value ?? login.ProviderKey);
+            var baseName = ExternalSignIn.UserNameFrom(users, email ?? principal.FindFirst("preferred_username")?.Value ?? login.ProviderKey);
             var userName = baseName;
             for (var suffix = 2; await users.FindByNameAsync(userName) is not null; suffix++)
             {
@@ -321,54 +311,9 @@ public static class OidcAuthentication
             return ok ? user : null;
         }
 
-        /// <summary>Keeps only characters Identity accepts in user names, short enough to take a <c>-N</c> suffix.</summary>
-        private string UserNameFrom(string value)
-        {
-            var allowed = users.Options.User.AllowedUserNameCharacters;
-            var name = new string([.. value.Trim().Where(c => string.IsNullOrEmpty(allowed) || allowed.Contains(c))]);
-            name = name[..Math.Min(name.Length, TellTailUser.MaxUserNameLength - 12)];
-            return name.Length > 0 ? name : "user";
-        }
+        private Task<bool> ApplyRoleAsync(TellTailUser user, string role, CancellationToken cancellationToken) =>
+            ExternalSignIn.ApplyRoleAsync(users, db, audit, logger, Mapping, "OIDC", user, role, cancellationToken);
 
-        /// <summary>Applies a mapped role, except a demotion that would leave no enabled Admin (kept, with a warning).</summary>
-        private async Task<bool> ApplyRoleAsync(TellTailUser user, string role, CancellationToken cancellationToken)
-        {
-            var current = await users.GetRolesAsync(user);
-            var currentRole = Role.All.FirstOrDefault(current.Contains);
-            if (currentRole == role)
-            {
-                return true;
-            }
-
-            if (await UserEndpoints.RemovesLastAdminAsync(db, user, currentRole, cancellationToken))
-            {
-                logger.LogWarning("Kept {UserName} as Admin despite the role mapping ({Role}): at least one enabled Admin must remain", user.UserName, role);
-                return true;
-            }
-
-            if (!Succeeded(await users.RemoveFromRolesAsync(user, current), "change role")
-                || !Succeeded(await users.AddToRoleAsync(user, role), "change role"))
-            {
-                return false;
-            }
-
-            await audit.RecordAsync(
-                AuditActions.UserRoleChange,
-                UserEndpoints.Target(user),
-                $"Role: {currentRole ?? "none"} → {role} (role mapping)",
-                actor: Mapping,
-                cancellationToken: cancellationToken);
-            return true;
-        }
-
-        private bool Succeeded(IdentityResult result, string action)
-        {
-            if (!result.Succeeded)
-            {
-                logger.LogWarning("OIDC sign-in failed to {Action} the user: {Errors}", action, string.Join("; ", result.Errors.Select(e => e.Description)));
-            }
-
-            return result.Succeeded;
-        }
+        private bool Succeeded(IdentityResult result, string action) => ExternalSignIn.Succeeded(logger, "OIDC", result, action);
     }
 }

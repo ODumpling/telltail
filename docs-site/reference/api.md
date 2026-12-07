@@ -66,9 +66,9 @@ See [Sending data](/ingest/).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc }` |
+| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc, ldap }` (`oidc` and `ldap`: `{ displayName }` when that sign-in is configured) |
 | `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password }` creates the first Admin and signs in |
-| `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie |
+| `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie. With [LDAP](/operations/security#directory-sign-in-ldap) on, directory accounts sign in here too: `403` when the directory accepts the password but TellTail doesn't let the account in, `503` when the directory can't be reached |
 | `POST` | `/api/auth/logout` | Public | Clears the cookie (with an access token: nothing to sign out, `204`) |
 | `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
 
@@ -88,16 +88,17 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/users` | Admin | List users |
+| `GET` | `/api/users` | Admin | List users: `[{ id, userName, role, disabled, sso, ldap }]` (`sso`: signs in with OIDC; `ldap`: with a directory account) |
 | `POST` | `/api/users` | Admin | `{ userName, password, role }`; user names up to 256 characters; `403` with an access token |
 | `PATCH` | `/api/users/{id}` | Admin | `{ role?, disabled? }`; disabling also revokes the user's access tokens; `403` with an access token for enabling a user or raising a role (demoting and disabling work) |
-| `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token |
+| `POST` | `/api/users/{id}/password` | Admin | `{ password }`: reset; ends the user's sessions and revokes their access tokens; `403` with an access token; `409` for a user linked to the directory while LDAP is on |
 | `DELETE` | `/api/users/{id}` | Admin | Delete a user |
 | `GET` | `/api/apikeys` | Admin | List keys (never the tokens) |
 | `POST` | `/api/apikeys` | Admin | `{ title, permissions: ["ingest","read"], minimumLevel?, appliedProperties? }` → `201 { apiKey, token }` (the only time the token is returned) |
 | `DELETE` | `/api/apikeys/{id}` | Admin | Revoke |
 | `PUT` | `/api/apikeys/{id}/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop`, `keep` |
 | `PUT` | `/api/apikeys/{id}/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep`; see [Ingest filters](/ingest/filters) |
+| `PUT` | `/api/apikeys/{id}/pipeline` | Admin | `{ processors: [{ type, condition, ignoreFailure, ... }] }` → `{ processors, warnings }`; `409` for a revoked key or one without the ingest permission; see [Parsing pipelines](/ingest/pipelines) |
 
 ## Settings
 
@@ -107,6 +108,10 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `PUT` | `/api/redaction` | Admin | `{ rules: [{ pattern, action }] }`, actions `mask`, `drop` |
 | `GET` | `/api/ingest-filters` | Admin | `{ filters }`: the global ingest filters |
 | `PUT` | `/api/ingest-filters` | Admin | `{ filters: [{ filter, mode }] }`, modes `drop`, `keep` |
+| `GET` | `/api/pipelines` | Admin | `{ processors }`: the global parsing pipeline |
+| `PUT` | `/api/pipelines` | Admin | `{ processors: [{ type, condition, ignoreFailure, ... }] }` → `{ processors, warnings }`; see [Parsing pipelines](/ingest/pipelines#api) |
+| `GET` | `/api/pipelines/patterns` | Admin | The named patterns: `[{ name, pattern, type, description }]` |
+| `POST` | `/api/pipelines/test` | Admin | `{ processors, line` or `event, scope, keyId? }` → `{ input, output, steps, warnings }`: runs a draft pipeline on a sample; nothing is saved |
 | `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays, lastRun }` |
 | `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays }` (null = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |

@@ -136,6 +136,26 @@ Read at startup; changes need a restart. See [Security](/operations/security).
 | `Auth:Oidc:DefaultRole` | `Viewer` | Role for new users and for mapped users whose claim matches nothing |
 | `Auth:Oidc:RoleClaim` | `groups` | ID token claim holding groups or roles |
 | `Auth:Oidc:Roles:<Role>` | — | List of claim values granting `Admin`, `Editor` or `Viewer` (`Auth:Oidc:Roles:Admin:0=telltail-admins`). When set, the provider owns the roles of its users |
+| `Auth:Ldap:Url` | — | Directory server, `ldaps://host[:port]` or `ldap://host[:port]`. Setting it turns LDAP sign-in on. See [Directory sign-in](/operations/security#directory-sign-in-ldap) |
+| `Auth:Ldap:StartTls` | `false` | Upgrade an `ldap://` connection with StartTLS before binding |
+| `Auth:Ldap:AllowUnencrypted` | `false` | Allow `ldap://` without StartTLS, which sends passwords in clear text (testing only) |
+| `Auth:Ldap:BindDn` | — | DN of the service account that searches for users. Unset: search anonymously |
+| `Auth:Ldap:BindPassword` | — | The service account's password (or use `BindPasswordFile`) |
+| `Auth:Ldap:BindPasswordFile` | — | File holding the service account's password (relative to the content root), read at each sign-in |
+| `Auth:Ldap:SearchBase` | — | Where users are searched for (required) |
+| `Auth:Ldap:UserFilter` | `(uid={0})` | Finds the user's entry; `{0}` is the typed user name, escaped. Checked at startup to be one filter in balanced parentheses. Active Directory: `(&(objectCategory=person)(objectClass=user)(sAMAccountName={0}))` (without `objectCategory=person`, computer accounts match too) |
+| `Auth:Ldap:UserNameAttribute` | `uid` | Attribute giving a new user's TellTail user name. Active Directory: `sAMAccountName` |
+| `Auth:Ldap:EmailAttribute` | `mail` | Attribute giving a new user's email |
+| `Auth:Ldap:MemberOfAttribute` | `memberOf` | Attribute on the user's entry listing their groups' DNs (unless `GroupSearchBase` is set) |
+| `Auth:Ldap:GroupSearchBase` | — | Set: find the user's groups by searching here with `GroupFilter` instead |
+| `Auth:Ldap:GroupFilter` | `(member={0})` | Finds the user's groups; `{0}` is the user's DN, `{1}` their user name, both escaped. Checked at startup like `UserFilter` |
+| `Auth:Ldap:Timeout` | `00:00:10` | Longest connecting and each search may take (at least 1 millisecond); on Linux each bind and StartTLS too (it sets the OpenLDAP client's timeouts). A whole sign-in (connect, binds, searches) is given up after three times this and answers `503` (on Windows a bind isn't bounded by it otherwise) |
+| `Auth:Ldap:MaxConcurrentSignIns` | `16` | Most sign-ins waiting for the directory at once (each holds a thread); further sign-ins answer `503` at once until one ends |
+| `Auth:Ldap:DisplayName` | `directory` | Login page: "Use your TellTail or … account" |
+| `Auth:Ldap:AutoProvision` | `false` | Create unknown users on their first sign-in |
+| `Auth:Ldap:LinkLocalUsers` | `false` | Link a local user whose user name equals the directory account's only `UserNameAttribute` value exactly (ignoring ASCII case) to that account the first time it signs in (their TellTail password is removed). Never links an Admin. Until linked, their sign-ins send the typed password to the directory first |
+| `Auth:Ldap:DefaultRole` | `Viewer` | Role for new users and for mapped users whose groups match nothing; `none` refuses them |
+| `Auth:Ldap:Roles:<Role>` | — | List of groups (DNs, recommended, or group names) granting `Admin`, `Editor` or `Viewer` (`Auth:Ldap:Roles:Admin:0=cn=telltail-admins,ou=groups,dc=example,dc=com`). A name matches a group of that name in any OU, so startup warns about it. When set, the directory owns the roles of its users |
 | `DataProtection:CertificatePath` | — | PFX file (relative to the content root) whose certificate encrypts new sign-in cookie keys; it must hold the private key |
 | `DataProtection:CertificatePassword` | — | Password of that PFX file |
 
