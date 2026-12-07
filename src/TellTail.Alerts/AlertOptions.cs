@@ -88,6 +88,19 @@ public sealed class AnomalyOptions
     /// </summary>
     public int MaxRows { get; set; } = 50_000;
 
+    /// <summary>
+    /// Most rows one refresh reads in all, whatever its groups (at least <see cref="MaxRows"/>); a preview reads a fifth
+    /// of it. The default covers 100 groups of a 1m window over 28 days. A read also keeps at most twice
+    /// <see cref="AlertOptions.MaxGroupsPerRule"/> series.
+    /// </summary>
+    public int MaxReadRows { get; set; } = 5_000_000;
+
+    /// <summary>
+    /// Most time one rule's refresh takes (at least a second): past it, the rule keeps the baselines it had and the error
+    /// is recorded.
+    /// </summary>
+    public TimeSpan RefreshTimeout { get; set; } = TimeSpan.FromMinutes(10);
+
     public static readonly TimeSpan MinLookback = TimeSpan.FromDays(2);
     public static readonly TimeSpan MaxLookback = TimeSpan.FromDays(56);
 
@@ -99,6 +112,15 @@ public sealed class AnomalyOptions
 
     /// <summary><see cref="MaxRows"/>, at least 1000.</summary>
     public int RowLimit => Math.Max(1000, MaxRows);
+
+    /// <summary><see cref="MaxReadRows"/>, at least <see cref="RowLimit"/>.</summary>
+    public long ReadRowLimit => Math.Max(RowLimit, MaxReadRows);
+
+    /// <summary>Most rows a preview reads: a fifth of <see cref="ReadRowLimit"/>, at least <see cref="RowLimit"/>.</summary>
+    public long PreviewRowLimit => Math.Max(RowLimit, ReadRowLimit / 5);
+
+    /// <summary><see cref="RefreshTimeout"/>, at least a second.</summary>
+    public TimeSpan RefreshLimit => RefreshTimeout < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : RefreshTimeout;
 }
 
 /// <summary>SMTP server for email channels (<c>Alerts:Email:*</c>); email channels need <see cref="Host"/> and <see cref="From"/>.</summary>

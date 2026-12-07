@@ -752,16 +752,16 @@ public sealed partial class AlertEvaluator(
             return false;
         }
 
-        if (rule.BaselineError is not null && !anomaly.Learned(seriesId))
+        if (anomaly.RefreshFailed && !anomaly.Learned(seriesId))
         {
-            reason = "Resolved without a baseline: learning it failed (see the rule's baseline).";
+            reason = evaluation.Reasons[seriesId] = "Resolved without a baseline to judge it by: learning it failed (see the rule's baseline).";
             return false;
         }
 
         var expiry = GroupExpiry(rule.Interval);
         if (now - state.BandlessSince >= expiry)
         {
-            reason = $"Resolved after {AlertDuration.Format(expiry)} without a baseline to judge it by (the rule changed and is being learned again, or the series is no longer learned).";
+            reason = evaluation.Reasons[seriesId] = $"Resolved after {AlertDuration.Format(expiry)} without a baseline to judge it by (the rule changed and is being learned again, or the series is no longer learned).";
             return false;
         }
 
@@ -1054,6 +1054,7 @@ public sealed partial class AlertEvaluator(
             ChannelFiringSince = shown,
             Computed = evaluation.Computed,
             Band = evaluation.Anomaly?.Band(series.Group?.Id ?? ""),
+            Reason = resolve ? evaluation.Reasons.GetValueOrDefault(series.Group?.Id ?? "") : null,
         };
 
         // A group's resolve stays due on a channel that failed (or was skipped): see Unresolved.
@@ -1234,6 +1235,9 @@ public sealed partial class AlertEvaluator(
         /// <summary>The computed fields the rule's query and signals may use.</summary>
         public ComputedFields? Computed { get; init; }
 
+        /// <summary>Why series (by id) resolved without a baseline to judge them by, for their resolve notifications.</summary>
+        public Dictionary<string, string> Reasons { get; } = new(StringComparer.Ordinal);
+
         /// <summary>An anomaly rule's baselines, as they judge this evaluation; null for a threshold rule.</summary>
         public AnomalyJudge? Anomaly { get; init; }
     }
@@ -1246,6 +1250,7 @@ public sealed partial class AlertEvaluator(
     private sealed class AnomalyJudge(
         AlertRule rule, IReadOnlyCollection<AlertBaseline>? baselines, ComputedFields computed, TimeSpan lookback, DateTimeOffset now, bool counts)
     {
+        private readonly string _basis = AnomalyBaselines.Basis(rule, computed);
         private readonly Dictionary<string, AlertBaseline> _baselines = Usable(rule, baselines, computed);
         private readonly TimeSpan _minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
 
@@ -1254,6 +1259,12 @@ public sealed partial class AlertEvaluator(
             _baselines.TryGetValue(seriesId, out var baseline) && AnomalyModel.Ready(baseline, _minHistory)
                 ? AnomalyModel.Band(baseline.Slots, now, rule.Window, rule.AnomalySensitivity, counts)
                 : null;
+
+        /// <summary>
+        /// Whether the last refresh failed for the rule as it is now: not one from before an edit (or a computed field's
+        /// redefinition), which hasn't been learned since.
+        /// </summary>
+        public bool RefreshFailed => rule.BaselineError is not null && rule.BaselineBasis == _basis;
 
         /// <summary>Whether the series has a baseline of the rule's current basis (ready or not).</summary>
         public bool Learned(string seriesId) => _baselines.ContainsKey(seriesId);

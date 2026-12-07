@@ -117,6 +117,7 @@
   },
   "group": null,
   "value": null,
+  "reason": null,
   "expected": null,
   "operator": ">=",
   "threshold": 250,

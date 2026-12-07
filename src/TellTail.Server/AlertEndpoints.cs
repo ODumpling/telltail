@@ -15,9 +15,10 @@ using TellTail.Query;
 namespace TellTail.Server;
 
 /// <summary>
-/// Alert rules: <c>/api/alerts</c>. Viewers read rules, state and history; Editors create, edit, mute, delete and
-/// test-send. Rules notify shared channels (<see cref="AlertChannelEndpoints"/>); delivery errors are only shown to
-/// Editors (they can echo a channel's URL, which often carries credentials).
+/// Alert rules: <c>/api/alerts</c>. Viewers read rules, state and history; Editors create, edit, mute, delete,
+/// test-send and preview anomaly conditions (only they can save the rule a preview is for). Rules notify shared channels
+/// (<see cref="AlertChannelEndpoints"/>); delivery errors are only shown to Editors (they can echo a channel's URL, which
+/// often carries credentials).
 /// </summary>
 public static class AlertEndpoints
 {
@@ -29,7 +30,6 @@ public static class AlertEndpoints
         alerts.MapGet("/{id:int}/history", History).WithName("GetAlertHistory");
         alerts.MapGet("/{id:int}/groups", Groups).WithName("ListAlertGroups");
         alerts.MapGet("/{id:int}/anomaly", Anomaly).WithName("GetAlertAnomaly").WithQueryLimits();
-        alerts.MapPost("/preview", Preview).WithName("PreviewAlert").WithQueryLimits();
 
         var manage = alerts.MapGroup("").RequireAuthorization(UserAuthentication.EditorPolicy);
         manage.MapPost("", Create).WithName("CreateAlert");
@@ -39,6 +39,7 @@ public static class AlertEndpoints
         manage.MapDelete("/{id:int}/groups/{groupId}", DeleteGroup).WithName("DeleteAlertGroup");
         manage.MapDelete("/{id:int}", Delete).WithName("DeleteAlert");
         manage.MapPost("/{id:int}/test", Test).WithName("TestAlert");
+        manage.MapPost("/preview", Preview).WithName("PreviewAlert").WithQueryLimits();
         alerts.MapAlertChannelEndpoints();
         return api;
     }
@@ -448,9 +449,12 @@ public static class AlertEndpoints
         var basis = AnomalyBaselines.Basis(rule, computed);
         var minHistory = AnomalyBaselines.MinHistory(rule.AnomalyMinHistory, lookback);
         var usable = stored.Where(b => b.Basis == basis).ToList();
+
+        // The last refresh's error, if it was for the rule as it is now (not before an edit).
+        var error = rule.BaselineBasis == basis ? rule.BaselineError : null;
         var ready = usable.Count(b => AnomalyModel.Ready(b.ComputedAt, b.HistoryFrom, minHistory));
         var status = usable.Count == 0
-            ? rule.BaselineError is not null ? "error" : rule.BaselineRefreshedAt is null || rule.BaselineBasis != basis ? "pending" : "none"
+            ? error is not null ? "error" : rule.BaselineRefreshedAt is null || rule.BaselineBasis != basis ? "pending" : "none"
             : ready > 0 ? "ready" : "learning";
         return new AlertAnomalyDto(
             rule.AnomalySensitivity,
@@ -460,7 +464,7 @@ public static class AlertEndpoints
             new AnomalyBaselineDto(
                 status,
                 rule.BaselineRefreshedAt,
-                rule.BaselineError,
+                error,
                 usable.Count,
                 ready,
                 ready == 0 && usable.Count > 0 ? usable.Min(b => b.HistoryFrom) + minHistory : null,

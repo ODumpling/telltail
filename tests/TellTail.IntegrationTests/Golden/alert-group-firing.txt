@@ -150,6 +150,7 @@
     "shortened": []
   },
   "value": 312.5,
+  "reason": null,
   "expected": null,
   "operator": ">=",
   "threshold": 250,

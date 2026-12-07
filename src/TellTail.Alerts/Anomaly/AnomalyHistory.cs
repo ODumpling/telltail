@@ -70,26 +70,116 @@ public sealed record AnomalyQuery(AggregateQuery? Events, MetricQuery? Metric)
     }
 }
 
-/// <summary>One series' history: its value per window-wide bucket (by the bucket's start) where it had rows.</summary>
-public sealed class SeriesHistory(AlertGroupKey? key)
+/// <summary>
+/// One series' history: its value per window-wide bucket where it had a row with a value. Kept in pages of buckets from
+/// <see cref="Origin"/> (the start of the read), each made when a row first falls in it, so it takes about 8 bytes per
+/// bucket read, not per bucket of the range.
+/// </summary>
+public sealed class SeriesHistory(AlertGroupKey? key, DateTimeOffset origin, TimeSpan window)
 {
+    private const int PageSize = 1024;
+    private readonly SortedDictionary<long, double[]> _pages = [];
+
     /// <summary>The group; null for an ungrouped query.</summary>
     public AlertGroupKey? Key { get; } = key;
 
     /// <summary><see cref="AlertGroupKey.Id"/>, or empty for an ungrouped query.</summary>
     public string Id => Key?.Id ?? "";
 
-    public Dictionary<DateTimeOffset, double?> Buckets { get; } = [];
+    /// <summary>Where bucket numbers count from: a bucket's start, any one (buckets start at multiples of the window).</summary>
+    public DateTimeOffset Origin { get; } = origin;
+
+    public TimeSpan Window { get; } = window;
+
+    /// <summary>How many buckets have a value.</summary>
+    public int Count { get; private set; }
+
+    /// <summary>The sum of the absolute values (to rank series by size).</summary>
+    public double Size { get; private set; }
+
+    /// <summary>The first bucket with a row (with a value or not); null if none.</summary>
+    public DateTimeOffset? FirstRow { get; private set; }
 
     /// <summary>Where the series' history starts (its first bucket, unless set otherwise).</summary>
     public DateTimeOffset HistoryFrom { get; set; } = DateTimeOffset.MaxValue;
+
+    /// <summary>The value of the bucket starting at <paramref name="start"/>; null if it had no row or no value.</summary>
+    public double? this[DateTimeOffset start]
+    {
+        get
+        {
+            var (number, offset) = Locate(start);
+            return _pages.TryGetValue(number, out var page) && page[offset] is var v && !double.IsNaN(v) ? v : null;
+        }
+    }
+
+    /// <summary>The buckets with a value, oldest first.</summary>
+    public IEnumerable<(DateTimeOffset Start, double Value)> Values
+    {
+        get
+        {
+            foreach (var (number, page) in _pages)
+            {
+                for (var i = 0; i < PageSize; i++)
+                {
+                    if (!double.IsNaN(page[i]))
+                    {
+                        yield return (Origin + (Window * ((number * PageSize) + i)), page[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A row's value for the bucket starting at <paramref name="start"/>: another row for the same bucket (of the same
+    /// group) combines with it as <paramref name="function"/> does (an alert's grouped evaluation).
+    /// </summary>
+    public void Add(DateTimeOffset start, double? value, AggregateFunction function)
+    {
+        FirstRow = FirstRow is { } first && first <= start ? first : start;
+        if (value is not { } v || double.IsNaN(v))
+        {
+            return;
+        }
+
+        var (number, offset) = Locate(start);
+        if (!_pages.TryGetValue(number, out var page))
+        {
+            _pages[number] = page = new double[PageSize];
+            Array.Fill(page, double.NaN);
+        }
+
+        if (double.IsNaN(page[offset]))
+        {
+            Count++;
+        }
+        else
+        {
+            Size -= Math.Abs(page[offset]);
+        }
+
+        page[offset] = AlertEvaluator.Combine(function, AlertOperator.GreaterThan, double.IsNaN(page[offset]) ? null : page[offset], v)!.Value;
+        Size += Math.Abs(page[offset]);
+    }
+
+    // The page a bucket is in, and where in it.
+    private (long Number, int Offset) Locate(DateTimeOffset start)
+    {
+        var index = (start - Origin).Ticks / Window.Ticks;
+        var number = (long)Math.Floor(index / (double)PageSize);
+        return (number, (int)(index - (number * PageSize)));
+    }
 }
 
 /// <summary>What <see cref="AnomalyHistory.ReadAsync"/> read.</summary>
 /// <param name="From">The start of the history read (later than asked if <see cref="Shortened"/>).</param>
 /// <param name="To">The end: the end of the last whole bucket.</param>
 /// <param name="Shortened">The row limit was reached: older history was left out.</param>
-/// <param name="Capped">More groups than one bucket's query could return (the rest of that bucket's groups are missing).</param>
+/// <param name="Capped">
+/// More groups than one bucket's query could return (the rest of that bucket's groups are missing), or than are kept
+/// (twice <c>seriesCap</c>: rows of groups first seen after that many are left out).
+/// </param>
 public sealed record HistoryRead(IReadOnlyList<SeriesHistory> Series, DateTimeOffset From, DateTimeOffset To, bool Shortened, bool Capped);
 
 /// <summary>A series' values over a range with what its baseline expected (null where nothing was), for charts.</summary>
@@ -104,8 +194,9 @@ public sealed record AnomalyPoints(
 /// <summary>
 /// Reads a query's history in window-wide buckets (<c>group by time(window), …</c>), bounded: from the end of the last
 /// whole bucket back, a range at a time, each query at most <c>Query:MaxRows</c> rows under <c>Query:Timeout</c> (a range
-/// whose rows are cut short is read again in halves), and no more than <see cref="AnomalyOptions.MaxRows"/> rows per
-/// series seen so far (up to <c>seriesCap</c> of them; older history is then left out). Buckets start at multiples of
+/// whose rows are cut short is read again in halves), no more than <see cref="AnomalyOptions.MaxRows"/> rows per
+/// series seen so far (up to <c>seriesCap</c> of them) and no more than <c>totalRows</c> in all (older history is then
+/// left out), keeping twice <c>seriesCap</c> series at most (the first seen, so the latest). Buckets start at multiples of
 /// the window since the Unix epoch, as <c>time()</c> does on every store, so ranges cut at those never split one.
 /// </summary>
 public static class AnomalyHistory
@@ -113,7 +204,8 @@ public static class AnomalyHistory
     /// <summary>
     /// The history of <paramref name="query"/> from <paramref name="from"/> to <paramref name="to"/> (both rounded down
     /// to a bucket). <paramref name="groupsHint"/>: how many groups it had last time, to size the first range.
-    /// <paramref name="maxRows"/>: most rows per series, for up to <paramref name="seriesCap"/> series.
+    /// <paramref name="maxRows"/>: most rows per series, for up to <paramref name="seriesCap"/> series, and
+    /// <paramref name="totalRows"/> in all; twice <paramref name="seriesCap"/> series are kept at most.
     /// </summary>
     public static async Task<HistoryRead> ReadAsync(
         IEventQuery events,
@@ -126,6 +218,7 @@ public static class AnomalyHistory
         int queryRows,
         int maxRows,
         int seriesCap,
+        long totalRows,
         TimeSpan timeout,
         int groupsHint,
         CancellationToken cancellationToken)
@@ -134,10 +227,11 @@ public static class AnomalyHistory
         var end = Floor(to, window);
         var series = new Dictionary<string, SeriesHistory>(StringComparer.Ordinal);
         var bucketsPerQuery = Math.Max(1, queryRows / Math.Max(1, groupsHint));
-        var read = 0;
+        var read = 0L;
+        var keep = 2 * Math.Max(1, seriesCap);
         var capped = false;
         var cursor = end;
-        while (cursor > start && read < (long)maxRows * Math.Clamp(series.Count, 1, Math.Max(1, seriesCap)))
+        while (cursor > start && read < Math.Min((long)maxRows * Math.Clamp(series.Count, 1, Math.Max(1, seriesCap)), totalRows))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var span = TimeSpan.FromTicks(window.Ticks * Math.Min(bucketsPerQuery, (cursor - start).Ticks / window.Ticks));
@@ -151,7 +245,7 @@ public static class AnomalyHistory
             }
 
             capped |= result.Truncated;
-            Add(series, result, query.Function);
+            capped |= !Add(series, result, query.Function, start, window, keep);
             read += result.Rows.Count;
             cursor = rangeFrom;
             if (result.Rows.Count < queryRows / 4 && bucketsPerQuery < int.MaxValue / 2)
@@ -162,7 +256,7 @@ public static class AnomalyHistory
 
         foreach (var s in series.Values)
         {
-            s.HistoryFrom = s.Buckets.Count == 0 ? cursor : s.Buckets.Keys.Min();
+            s.HistoryFrom = s.FirstRow ?? cursor;
         }
 
         return new HistoryRead([.. series.Values.OrderBy(s => s.Id, StringComparer.Ordinal)], cursor, end, cursor > start, capped);
@@ -195,11 +289,11 @@ public static class AnomalyHistory
     {
         if (!counts)
         {
-            foreach (var (start, value) in series.Buckets.OrderBy(b => b.Key))
+            foreach (var (start, value) in series.Values)
             {
-                if (value is { } v && start >= from && start + window <= to)
+                if (start >= from && start + window <= to)
                 {
-                    yield return (start, v);
+                    yield return (start, value);
                 }
             }
 
@@ -208,7 +302,7 @@ public static class AnomalyHistory
 
         for (var start = Ceiling(series.HistoryFrom > from ? series.HistoryFrom : from, window); start + window <= to; start += window)
         {
-            yield return (start, series.Buckets.GetValueOrDefault(start) ?? 0);
+            yield return (start, series[start] ?? 0);
         }
     }
 
@@ -230,7 +324,7 @@ public static class AnomalyHistory
         var anomalies = new List<bool>();
         for (var start = Floor(from, window); start + window <= to; start += window)
         {
-            var value = series?.Buckets.GetValueOrDefault(start) ?? (counts && start >= known ? 0 : null);
+            var value = series?[start] ?? (counts && start >= known ? 0 : null);
             var band = slots is null ? null : AnomalyModel.Band(slots, start + window, window, sensitivity, counts);
             times.Add(start);
             values.Add(value);
@@ -268,10 +362,14 @@ public static class AnomalyHistory
         return metrics.RunAsync(metric with { GroupBy = [new TimeBucket(window, metric.Span), .. metric.GroupBy] }, from, to, now, limit, cancellationToken);
     }
 
-    private static void Add(Dictionary<string, SeriesHistory> series, AggregateResult result, AggregateFunction function)
+    // Adds a query's rows to their series; a group first seen once `keep` series are kept is left out. False if any was.
+    private static bool Add(
+        Dictionary<string, SeriesHistory> series, AggregateResult result, AggregateFunction function, DateTimeOffset origin, TimeSpan window, int keep)
     {
         // The time column first, then the group keys, then the value.
         var keys = result.Columns.Skip(1).ToList();
+        var grouped = keys.Any(c => c.Kind == ColumnKind.Group);
+        var all = true;
         foreach (var row in result.Rows)
         {
             if (Time(row[0]) is not { } start)
@@ -279,18 +377,23 @@ public static class AnomalyHistory
                 continue;
             }
 
-            var key = keys.Any(c => c.Kind == ColumnKind.Group) ? AlertGroupKey.From(keys, row[1..]) : null;
+            var key = grouped ? AlertGroupKey.From(keys, row[1..]) : null;
             var id = key?.Id ?? "";
             if (!series.TryGetValue(id, out var history))
             {
-                series[id] = history = new SeriesHistory(key);
+                if (series.Count >= keep)
+                {
+                    all = false;
+                    continue;
+                }
+
+                series[id] = history = new SeriesHistory(key, origin, window);
             }
 
-            var value = row[^1] is { } cell ? Convert.ToDouble(cell, CultureInfo.InvariantCulture) : (double?)null;
-            history.Buckets[start] = history.Buckets.TryGetValue(start, out var existing)
-                ? AlertEvaluator.Combine(function, AlertOperator.GreaterThan, existing, value)
-                : value;
+            history.Add(start, row[^1] is { } cell ? Convert.ToDouble(cell, CultureInfo.InvariantCulture) : null, function);
         }
+
+        return all;
     }
 
     private static DateTimeOffset? Time(object? cell) => cell switch

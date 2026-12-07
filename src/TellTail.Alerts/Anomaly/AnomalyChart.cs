@@ -71,7 +71,7 @@ public static class AnomalyCharts
         this AnomalyBaselines baselines, AnomalyQuery query, TimeSpan window, AnomalySettings settings, string? group, int days, DateTimeOffset now,
         int groupCap, CancellationToken cancellationToken)
     {
-        var learned = await baselines.LearnAsync(query, window, now, groupCap, 1, cancellationToken);
+        var learned = await baselines.LearnAsync(query, window, now, groupCap, 1, cancellationToken, preview: true);
         var options = learned.Series.Select(s => new AnomalySeriesOption(s.History.Id, s.History.Key?.Name)).ToList();
         var chosen = learned.Series.FirstOrDefault(s => s.History.Id == group) ?? learned.Series.FirstOrDefault();
         if (chosen is null)
@@ -106,9 +106,12 @@ public static class AnomalyCharts
             .OrderBy(b => b.Name, StringComparer.Ordinal).ThenBy(b => b.SeriesId, StringComparer.Ordinal)
             .ToList();
         var chosen = stored.FirstOrDefault(b => b.SeriesId == group) ?? stored.FirstOrDefault();
+
+        // The last refresh's error, if it was for the rule as it is now (not before an edit).
+        var error = rule.BaselineBasis == basis ? rule.BaselineError : null;
         if (chosen is null)
         {
-            return rule.BaselineError is { } error
+            return error is not null
                 ? Empty(rule.Window, settings, "error", error)
                 : Empty(rule.Window, settings, rule.BaselineRefreshedAt is null || rule.BaselineBasis != basis ? "pending" : "none",
                     rule.BaselineRefreshedAt is null || rule.BaselineBasis != basis
@@ -136,7 +139,7 @@ public static class AnomalyCharts
         }
         else if (query.Counts)
         {
-            series = new SeriesHistory(null) { HistoryFrom = chosen.HistoryFrom };
+            series = new SeriesHistory(null, read.From, rule.Window) { HistoryFrom = chosen.HistoryFrom };
         }
 
         var minHistory = AnomalyBaselines.MinHistory(settings.MinHistory, baselines.Lookback());
@@ -145,7 +148,7 @@ public static class AnomalyCharts
         var points = Points(series, chosen.Slots, rule.Window, end, read.From, days, query.Counts, settings, ready);
         return new AnomalyChart(
             AlertDuration.Format(rule.Window), settings.Sensitivity, AlertCondition.Name(settings.Direction), settings.MinDeviation,
-            ready ? "ready" : "learning", rule.BaselineError ?? (ready ? null : Learning(readyAt, chosen.Shortened, chosen.ComputedAt - chosen.LearnedFrom, minHistory)),
+            ready ? "ready" : "learning", error ?? (ready ? null : Learning(readyAt, chosen.Shortened, chosen.ComputedAt - chosen.LearnedFrom, minHistory)),
             chosen.HistoryFrom, readyAt, chosen.ComputedAt,
             [.. stored.Select(b => new AnomalySeriesOption(b.SeriesId, b.Name))], chosen.SeriesId, points, chosen.LearnedFrom, chosen.Shortened || read.Shortened);
     }

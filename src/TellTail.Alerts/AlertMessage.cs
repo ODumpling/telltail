@@ -29,6 +29,11 @@ namespace TellTail.Alerts;
 /// <param name="ErrorGroups">
 /// An error-group rule's firing: the groups found, each with its page (null without <c>Alerts:PublicUrl</c>); null otherwise.
 /// </param>
+/// <param name="Reason">
+/// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it by:
+/// <c>Resolved without a baseline to judge it by: learning it failed …</c>); null otherwise. The summary then says
+/// <c>no baseline to judge it by</c>.
+/// </param>
 public sealed record AlertMessage(
     AlertNotification Notification,
     string Title,
@@ -46,7 +51,8 @@ public sealed record AlertMessage(
     string? Group = null,
     string? Expected = null,
     string? Band = null,
-    IReadOnlyList<AlertMessageErrorGroup>? ErrorGroups = null)
+    IReadOnlyList<AlertMessageErrorGroup>? ErrorGroups = null,
+    string? Reason = null)
 {
     public AlertNotificationKind Kind => Notification.Kind;
 
@@ -73,12 +79,13 @@ public sealed record AlertMessage(
         var value = n.Kind == AlertNotificationKind.Test ? null : n.Value?.ToString(CultureInfo.InvariantCulture) ?? "no value";
         var band = n.Kind == AlertNotificationKind.Test ? null : n.Band;
         var expected = band is null ? null : AlertCondition.Number(band.Expected);
+        var reason = n.Kind == AlertNotificationKind.Resolved ? n.Reason : null;
         var measured = expected is null ? $"{valueName} = {value} ({condition})" : $"{valueName} = {value}, expected {expected} ({condition})";
         var (status, summary) = n.Kind switch
         {
             AlertNotificationKind.Firing => (n.Reminder ? "Still firing" : "Firing",
                 $"[FIRING] {title}: {measured}{(n.Reminder ? ", still firing" : "")}"),
-            AlertNotificationKind.Resolved => ("Resolved", $"[RESOLVED] {title}: {measured}"),
+            AlertNotificationKind.Resolved => ("Resolved", reason is null ? $"[RESOLVED] {title}: {measured}" : $"[RESOLVED] {title}: no baseline to judge it by ({measured})"),
             _ => ("Test", $"[TEST] {rule.Title}: test notification from TellTail"),
         };
         return new AlertMessage(
@@ -90,7 +97,8 @@ public sealed record AlertMessage(
             SignalFilter.Describe(rule.Signals),
             n.Group?.Name,
             expected,
-            band is null ? null : $"{AlertCondition.Number(band.Lower)} to {AlertCondition.Number(band.Upper)}");
+            band is null ? null : $"{AlertCondition.Number(band.Lower)} to {AlertCondition.Number(band.Upper)}",
+            Reason: reason);
     }
 
     /// <summary>

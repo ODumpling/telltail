@@ -99,6 +99,7 @@ public sealed class WebhookNotifier(AlertHttpSender http, TimeProvider time) : I
             },
             group = n.Group is { } group ? new { id = group.Id, name = group.Name, values = GroupValues(group), shortened = group.Shortened } : null,
             value = n.Value,
+            reason = m.Reason,
             expected = n.Kind != AlertNotificationKind.Test && n.Band is { } band ? new { value = band.Expected, lower = band.Lower, upper = band.Upper } : null,
             @operator = AlertCondition.Symbol(rule.Operator),
             threshold = rule.Threshold,

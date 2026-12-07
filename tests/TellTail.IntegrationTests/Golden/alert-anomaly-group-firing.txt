@@ -163,6 +163,7 @@
     "shortened": []
   },
   "value": 312.5,
+  "reason": null,
   "expected": {
     "value": 180,
     "lower": 120,

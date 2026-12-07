@@ -1,3 +1,4 @@
+using System.Globalization;
 using TellTail.Alerts.Anomaly;
 using TellTail.Data.Alerts;
 using TellTail.Query;
@@ -359,27 +360,33 @@ public sealed class AnomalyModelTests
     }
 
     [Theory]
-    [InlineData(14)]
-    [InlineData(28)]
-    public void A_past_incident_barely_dulls_its_hours(int days)
+    [InlineData(1, 14)]
+    [InlineData(1, 28)]
+    [InlineData(10, 14)]
+    [InlineData(10, 28)]
+    [InlineData(60, 14)]
+    [InlineData(60, 28)]
+    public void A_past_incident_barely_dulls_its_hours(int windowMinutes, int days)
     {
-        // N(200, 20) in 1h windows, with one 6-hour incident at 10× (Tuesday 10:00–16:00 of the last week learned): those
-        // hours still catch 5 spreads the week after nearly as well as without it (one of two values once set an hour's
-        // expected value and spread halfway to the incident: caught 0–6% of the time).
+        // N(200, 20), with one 6-hour incident at 10× (Tuesday 10:00–16:00 of the last week learned): those hours still
+        // catch 5 spreads the week after nearly as well as without it. One of two values once set a 1h slot's expected
+        // value and spread halfway to the incident (caught 0–6%); and as half of a 1m or 10m slot's values over two weeks
+        // it set them for the whole slot (caught 0%; 45–80% at 28 days), before they were taken week by week.
+        var window = TimeSpan.FromMinutes(windowMinutes);
         double Caught(bool incident)
         {
             var (caught, judged) = (0, 0);
-            for (var seed = 0; seed < 20; seed++)
+            for (var seed = 0; seed < (windowMinutes == 60 ? 20 : windowMinutes == 10 ? 5 : 2); seed++)
             {
-                var random = new Random((seed * 7) + days);
+                var random = new Random((seed * 7) + days + windowMinutes);
                 var from = Sunday.AddDays(days - 5).AddHours(10);
-                var values = Enumerable.Range(0, days * 24).Select(h => Sunday.AddHours(h))
+                var values = Enumerable.Range(0, (int)(TimeSpan.FromDays(days) / window)).Select(i => Sunday + (window * i))
                     .Select(at => (at, incident && at >= from && at < from.AddHours(6) ? 2000 : Normal(random, 200, 20))).ToList();
-                var slots = AnomalyModel.Learn(values, Hour, counts: false);
-                for (var at = Sunday.AddDays(days + 2).AddHours(10); at < Sunday.AddDays(days + 2).AddHours(16); at = at.AddHours(1))
+                var slots = AnomalyModel.Learn(values, window, counts: false);
+                for (var at = Sunday.AddDays(days + 2).AddHours(10); at < Sunday.AddDays(days + 2).AddHours(16); at += window)
                 {
                     judged++;
-                    caught += AnomalyModel.Deviates(AnomalyModel.Band(slots, at + Hour, Hour, 3)!, Normal(random, 300, 20), AnomalyDirection.Both, 0) ? 1 : 0;
+                    caught += AnomalyModel.Deviates(AnomalyModel.Band(slots, at + window, window, 3)!, Normal(random, 300, 20), AnomalyDirection.Both, 0) ? 1 : 0;
                 }
             }
 
@@ -388,6 +395,85 @@ public sealed class AnomalyModelTests
 
         var (with, without) = (Caught(true), Caught(false));
         Assert.True(with >= 0.6 && with >= without - 0.2, $"caught {with:P0} after the incident, {without:P0} without one");
+    }
+
+    [Theory]
+    [InlineData(10, 14, false)]
+    [InlineData(10, 28, false)]
+    [InlineData(60, 14, false)]
+    [InlineData(60, 28, false)]
+    [InlineData(10, 14, true)]
+    [InlineData(60, 14, true)]
+    [InlineData(60, 28, true)]
+    public void Noise_that_changes_with_the_time_of_day_keeps_each_times_own(int windowMinutes, int days, bool mirrored)
+    {
+        // Always about 100, but noisy (σ 40) from 08:00 to 20:59 and calm (σ 5) otherwise, or the other way round. Every
+        // hour is at a similar level, so a 1h slot once pooled its spread from the 15 hours either side, noisy and calm
+        // alike: noisy hours fired on 33–57% of windows, and calm ones caught 5 of their own spreads 1–32% of the time.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        bool Noisy(DateTimeOffset at) => (at.Hour is >= 8 and <= 20) != mirrored;
+        var (fired, noisy, caught, calm) = (0, 0, 0, 0);
+        for (var seed = 0; seed < (windowMinutes == 60 ? 30 : 5); seed++)
+        {
+            var random = new Random((seed * 17) + days + windowMinutes + (mirrored ? 1000 : 0));
+            var start = Sunday.AddDays(seed % 7);
+            var buckets = (int)(TimeSpan.FromDays(days) / window);
+            var values = Enumerable.Range(0, buckets).Select(i => start + (window * i)).Select(at => (at, Normal(random, 100, Noisy(at) ? 40 : 5))).ToList();
+            var slots = AnomalyModel.Learn(values, window, counts: false);
+            for (var i = buckets; i < buckets + (int)(TimeSpan.FromDays(7) / window); i++)
+            {
+                var at = start + (window * i);
+                var band = AnomalyModel.Band(slots, at + window, window, 3)!;
+                if (Noisy(at))
+                {
+                    noisy++;
+                    fired += AnomalyModel.Deviates(band, Normal(random, 100, 40), AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+                else
+                {
+                    calm++;
+                    caught += AnomalyModel.Deviates(band, Normal(random, 125, 5), AnomalyDirection.Both, 0) ? 1 : 0;
+                }
+            }
+        }
+
+        Assert.True(fired < noisy * (windowMinutes == 60 && days == 14 ? 0.02 : 0.01), $"{fired} of {noisy} noisy windows fired");
+        Assert.True(caught >= calm * 0.65, $"{caught} of {calm} calm windows caught +5σ");
+    }
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(60)]
+    public void A_lasting_change_of_level_becomes_the_new_normal(int windowMinutes)
+    {
+        // N(200, 20) for four weeks, then N(300, 20) for good, learned again each day from the last 28 days: it fires while
+        // the change is new, then (once over half of the last week is outside the old band) learns the new level and
+        // fires on what departs from it, rather than firing for a week and flapping for another as the weeks' medians move.
+        var window = TimeSpan.FromMinutes(windowMinutes);
+        var random = new Random(windowMinutes);
+        var step = Sunday.AddDays(28).AddHours(13);
+        var all = new List<(DateTimeOffset At, double Value)>();
+        for (var at = Sunday; at < step.AddDays(15); at += window)
+        {
+            all.Add((at, Normal(random, at >= step ? 300 : 200, 20)));
+        }
+
+        double Fired(int day, double shift = 0)
+        {
+            var to = step.AddDays(day);
+            var slots = AnomalyModel.Learn(all.Where(v => v.At >= to.AddDays(-28) && v.At + window <= to), window, counts: false);
+            var day1 = all.Where(v => v.At >= to && v.At < to.AddDays(1)).ToList();
+            return (double)day1.Count(v => AnomalyModel.Band(slots, v.At + window, window, 3) is { } band && AnomalyModel.Deviates(band, v.Value + shift, AnomalyDirection.Both, 0))
+                / day1.Count;
+        }
+
+        Assert.True(Fired(1) > 0.6, $"{Fired(1):P0} fired the day after the change");
+
+        // Then it rarely fires (a day of 1h windows is 24: one or two of them while the new level has a week of history).
+        var after = Enumerable.Range(6, 8).Select(day => Fired(day)).ToList();
+        Assert.True(after.Max() <= 0.1 && after.Average() < 0.04, $"{string.Join(", ", after.Select(f => f.ToString("P0", CultureInfo.InvariantCulture)))} fired 6–13 days after the change");
+
+        Assert.True(Fired(8, shift: 100) > 0.5, $"{Fired(8, shift: 100):P0} of +5σ from the new level caught 8 days after the change");
     }
 
     [Theory]

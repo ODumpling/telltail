@@ -47,6 +47,12 @@ public sealed record AlertNotification(
     public Anomaly.AnomalyBand? Band { get; init; }
 
     /// <summary>
+    /// A resolve that isn't a recovery: why the series resolved (an anomaly series left without a baseline to judge it
+    /// by), as its history entry says. Null otherwise.
+    /// </summary>
+    public string? Reason { get; init; }
+
+    /// <summary>
     /// An error-group rule's firing: the groups it found new or regressed (at most <see cref="ErrorGroupAlerts.MaxListed"/>;
     /// <see cref="Value"/> counts them all). Null for every other notification.
     /// </summary>

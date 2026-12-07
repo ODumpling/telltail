@@ -133,6 +133,7 @@
   },
   "group": null,
   "value": 280,
+  "reason": null,
   "expected": null,
   "operator": ">=",
   "threshold": 250,

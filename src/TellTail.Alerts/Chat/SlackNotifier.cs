@@ -37,6 +37,11 @@ public sealed class SlackNotifier(AlertHttpSender http) : IAlertNotifier
             fields.Add(Field("Expected", Escape($"{expected} (usual range {m.Band})")));
         }
 
+        if (m.Reason is { } reason)
+        {
+            fields.Add(Field("Resolved because", Escape(reason)));
+        }
+
         fields.Add(Field("Condition", Escape(m.Condition)));
         fields.Add(Field("Time", m.At));
         if (m.FiringSince is { } since && m.Kind != AlertNotificationKind.Test)

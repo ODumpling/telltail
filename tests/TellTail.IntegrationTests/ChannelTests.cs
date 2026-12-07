@@ -211,7 +211,7 @@ public sealed class ChannelTests : IAsyncLifetime
         Assert.Contains("Alerts:Email:Host", (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").GetProperty("kind")[0].GetString());
     }
 
-    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test", "group-firing", "group-resolved", "error-groups-firing", "anomaly-firing", "anomaly-group-firing"];
+    public static TheoryData<string> MessageCases => ["firing", "reminder", "resolved", "test", "group-firing", "group-resolved", "error-groups-firing", "anomaly-firing", "anomaly-group-firing", "anomaly-resolved-without-baseline"];
 
     /// <summary>Each channel's rendering of a notification, against <c>Golden/alert-{case}.txt</c> (set <c>UPDATE_GOLDEN=1</c> to rewrite).</summary>
     [Theory]
@@ -269,6 +269,12 @@ public sealed class ChannelTests : IAsyncLifetime
             "group-resolved" => new AlertNotification(AlertNotificationKind.Resolved, rule, null, T0.AddHours(1), T0, Group: group),
             "anomaly-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0) { Band = Band },
             "anomaly-group-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 312.5, T0, T0, Group: group) { Band = Band },
+
+            // Resolved with no baseline to judge it by: not a recovery, and it says why.
+            "anomaly-resolved-without-baseline" => new AlertNotification(AlertNotificationKind.Resolved, rule, 90, T0.AddDays(1), T0)
+            {
+                Reason = "Resolved after 1d without a baseline to judge it by (the rule changed and is being learned again, or the series is no longer learned).",
+            },
             "error-groups-firing" => new AlertNotification(AlertNotificationKind.Firing, rule, 3, T0, T0)
             {
                 ErrorGroups =

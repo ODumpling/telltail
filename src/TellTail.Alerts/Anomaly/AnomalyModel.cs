@@ -14,8 +14,9 @@ public sealed record AnomalyBand(double Expected, double Spread, double Lower, d
 /// the rule's query, as one evaluation computes it), and each bucket goes to the hour of the week (UTC) its middle falls
 /// in: 168 slots. For each slot:
 /// <list type="bullet">
-/// <item>with values from at least <see cref="MinPeriods"/> different weeks: the median of those values is the expected
-/// value (source <c>w</c>);</item>
+/// <item>with values from at least <see cref="MinPeriods"/> different weeks: the median of each week's median is the
+/// expected value (source <c>w</c>), so one week's incident is one vote however many windows it filled; with up to
+/// <see cref="MaxReferenceWeeks"/> weeks, the daily profile's median counts as one more week;</item>
 /// <item>otherwise, with values from at least <see cref="MinPeriods"/> different days at that hour of the day, on weekdays
 /// for a weekday slot and on weekends (Saturday and Sunday, UTC) for a weekend one: the median of those (a daily profile,
 /// while there is too little history for a weekly one; source <c>d</c>). As it can't tell a weekly pattern from noise
@@ -24,21 +25,27 @@ public sealed record AnomalyBand(double Expected, double Spread, double Lower, d
 /// <item>otherwise nothing is expected there (no anomaly can fire in that hour yet).</item>
 /// </list>
 /// The spread is the slot's values' median absolute deviation × <see cref="MadScale"/> (a standard deviation for
-/// normal data, but not thrown by outliers). A slot of few values (fewer than <see cref="PoolValues"/>: a 1h window has
-/// one per week or day) can't tell its spread well on its own: it takes the deviations (each from its own slot's median)
-/// of the nearest hours of the week whose typical level is within 2× of its own (<see cref="SimilarLevels"/>), until
-/// there are <see cref="PoolValues"/> values, so busy hours' noise doesn't widen quiet ones and the other way round;
-/// if those are too few, also the others', rescaled to this slot's level (a value's deviation in proportion to its
-/// level, a count's to its square root). It uses its own only when they are clearly wider (more than twice the pooled
-/// spread, from at least <see cref="OwnSpreadValues"/> values: fewer can't tell a noisier hour from one outlier). A
-/// weekly slot of 2 or 3 values also counts its daily profile's median as one more value for its expected value, so a
-/// single past incident doesn't move it. As the expected value is itself a median of few values, the spread is widened
-/// by how far that is typically off: × √(1 + π / 2n) for n values (√1.5 for 2). On normally distributed values, about
-/// 0.3% of windows fall outside N = 3 spreads, as for a known mean and deviation.
+/// normal data, but not thrown by outliers; for a weekly slot, the median over its weeks of each one's around the expected
+/// value). A slot of few values (fewer than <see cref="PoolValues"/>: a 1h window has one per week or day) can't tell its
+/// spread well on its own: it takes the deviations (each from its own slot's median) of other slots whose typical level
+/// is within 2× of its own (<see cref="SimilarLevels"/>), the same hour on the nearest days first, then the nearest hours
+/// of the day, until there are <see cref="PoolValues"/> values, so busy hours' noise doesn't widen quiet ones and the
+/// other way round. An hour of the day joins only if its noise (the root mean square of its deviations, the largest
+/// <see cref="NoiseTrim"/> left out, smoothed over the hours either side) is within <see cref="SimilarNoise"/>× of this
+/// hour's: a series at one level that is noisy by day and calm at night keeps each its own. If those are too few, it also
+/// takes the others', rescaled to this slot's level (a value's deviation in proportion to its level, a count's to its
+/// square root). It uses its own only when they are clearly wider (more than twice the pooled spread, from at least
+/// <see cref="OwnSpreadValues"/> values: fewer can't tell a noisier hour from one outlier). As the expected value is
+/// itself a median of few values, the spread is widened by how far that is typically off: × √(1 + π / 2n) for n values
+/// (√1.5 for 2). On normally distributed values, about 0.3% of windows fall outside N = 3 spreads, as for a known mean
+/// and deviation.
 /// The spread is at least a floor, so a flat series doesn't fire on noise: <see cref="RelativeFloor"/> of the expected
 /// value and of the series' typical size (the median of its absolute values over all hours) and, for counts,
 /// √expected (at least 1: the noise of events arriving at random). A value deviates when it is more than N spreads from
 /// the expected value in the rule's direction, and by at least the rule's least deviation.
+/// A lasting change of level (most of the last <see cref="ShiftDays"/> days outside the band learned from before them,
+/// on one side) is learned from where it started (<see cref="ShiftedAt"/>), so it fires for a few days and then becomes
+/// the new normal, rather than firing until the weeks' medians catch up and then flapping.
 /// </summary>
 public static class AnomalyModel
 {
@@ -77,6 +84,24 @@ public static class AnomalyModel
     /// <summary>Pooled deviations past this many pooled spreads (a past incident's) are left out of it.</summary>
     public const double TrimSpreads = 5;
 
+    /// <summary>
+    /// An hour of the day pools with a slot's own only if its noise is within this ratio of that hour's (see <see cref="AnomalyModel"/>):
+    /// a time of day that is noisier (or quieter) than another at the same level keeps its own.
+    /// </summary>
+    public const double SimilarNoise = 2;
+
+    /// <summary>The share of an hour's largest deviations (an incident's) left out when comparing its noise to others'.</summary>
+    public const double NoiseTrim = 0.15;
+
+    /// <summary>A weekly slot with values from this many weeks or fewer counts its daily profile as one more week.</summary>
+    public const int MaxReferenceWeeks = 3;
+
+    /// <summary>The days of history a level shift is looked for in (see <see cref="Learn"/>).</summary>
+    public const int ShiftDays = 7;
+
+    /// <summary>A level shift is looked for only in at least this many values.</summary>
+    public const int MinShiftValues = 24;
+
     /// <summary>The smallest spread at all, so a series of zeros doesn't divide by zero.</summary>
     public const double MinSpread = 1e-9;
 
@@ -93,20 +118,97 @@ public static class AnomalyModel
     /// <summary>
     /// Learns a series' slots from its values: one per window-wide bucket (by the bucket's start), already filled with
     /// 0 for buckets without events where the query counts. <paramref name="counts"/>: the query counts (its spread is
-    /// at least √expected).
+    /// at least √expected). A series whose level has shifted (<see cref="ShiftedAt"/>) learns only from since it did.
     /// </summary>
     public static BaselineSlots Learn(IEnumerable<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts)
+    {
+        var list = values.Where(v => double.IsFinite(v.Value)).OrderBy(v => v.Start).ToList();
+        var slots = LearnAll(list, window, counts);
+        return ShiftedAt(list, slots, window, counts) is { } from ? LearnAll([.. list.Where(v => v.Start >= from)], window, counts) : slots;
+    }
+
+    /// <summary>
+    /// Where the level of a series (<paramref name="values"/>, oldest first; <paramref name="slots"/> learned from them
+    /// all) shifted, if it did in its last <see cref="ShiftDays"/> days: when more than half of those days' values are
+    /// outside (on the same side) the bands (N = 3) learned from the history before them, the start of the stretch of
+    /// them with the most values outside on that side, net of the others. Null if not, or with too little history to
+    /// tell (it must be over <see cref="ShiftDays"/> + 1 days).
+    /// </summary>
+    public static DateTimeOffset? ShiftedAt(List<(DateTimeOffset Start, double Value)> values, BaselineSlots slots, TimeSpan window, bool counts)
+    {
+        if (values.Count == 0)
+        {
+            return null;
+        }
+
+        var recent = values[^1].Start + window - TimeSpan.FromDays(ShiftDays);
+        var first = values.FindIndex(v => v.Start >= recent);
+        if (values[0].Start >= recent - TimeSpan.FromDays(1))
+        {
+            return null;
+        }
+
+        // Cheap first: a shift puts many of them outside the bands learned from all of it too.
+        var (above, below, judged) = Outside(values, first, slots, window, counts, null);
+        if (judged < MinShiftValues || Math.Max(above, below) * 10 < judged)
+        {
+            return null;
+        }
+
+        var before = LearnAll(values[..first], window, counts);
+        var sides = new int?[values.Count - first];
+        (above, below, judged) = Outside(values, first, before, window, counts, sides);
+        if (judged < MinShiftValues || Math.Max(above, below) * 2 <= judged)
+        {
+            return null;
+        }
+
+        var side = above > below ? 1 : -1;
+        var (score, best, at) = (0, int.MinValue, first);
+        for (var i = sides.Length - 1; i >= 0; i--)
+        {
+            if (sides[i] is { } s)
+            {
+                score += s == side ? 1 : -1;
+                if (score > best)
+                {
+                    (best, at) = (score, first + i);
+                }
+            }
+        }
+
+        return values[at].Start;
+    }
+
+    // How many of values[from..] are above and below their bands, of how many judged; with each one's side (+1, -1, 0; null
+    // with no band) into `sides`.
+    private static (int Above, int Below, int Judged) Outside(
+        List<(DateTimeOffset Start, double Value)> values, int from, BaselineSlots slots, TimeSpan window, bool counts, int?[]? sides)
+    {
+        var (above, below, judged) = (0, 0, 0);
+        for (var i = from; i < values.Count; i++)
+        {
+            var (start, value) = values[i];
+            if (Band(slots, start + window, window, 3, counts) is not { } band)
+            {
+                continue;
+            }
+
+            var side = value > band.Upper ? 1 : value < band.Lower ? -1 : 0;
+            (above, below, judged) = (above + (side > 0 ? 1 : 0), below + (side < 0 ? 1 : 0), judged + 1);
+            sides?[i - from] = side;
+        }
+
+        return (above, below, judged);
+    }
+
+    private static BaselineSlots LearnAll(List<(DateTimeOffset Start, double Value)> values, TimeSpan window, bool counts)
     {
         var weekly = new List<(double Value, long Week)>[BaselineSlots.Count];
         var daily = new List<(double Value, long Day)>[DailyGroups];
         var all = new List<double>();
         foreach (var (start, value) in values)
         {
-            if (!double.IsFinite(value))
-            {
-                continue;
-            }
-
             var middle = start + (window / 2);
             var slot = Slot(middle);
             var days = (long)Math.Floor((middle - Epoch).TotalDays);
@@ -137,8 +239,7 @@ public static class AnomalyModel
             if (weekly[slot] is { } week && week.Select(v => v.Week).Distinct().Count() >= MinPeriods)
             {
                 (groupOf[slot], sources[slot]) = (slot, 'w');
-                var reference = week.Count <= 3 ? dailyGroups[Daily(slot)]?.Median : null;
-                groups[slot] = new Group([.. week.Select(v => (v.Value, 0L))], counts, scale, reference);
+                groups[slot] = new Group(week, counts, scale, dailyGroups[Daily(slot)], weekly: true);
             }
             else if (dailyGroups[Daily(slot)] is { } day)
             {
@@ -147,6 +248,7 @@ public static class AnomalyModel
             }
         }
 
+        var noiseCache = new Dictionary<string, double[]>(StringComparer.Ordinal);
         var expected = new double?[BaselineSlots.Count];
         var spread = new double?[BaselineSlots.Count];
         for (var slot = 0; slot < BaselineSlots.Count; slot++)
@@ -165,7 +267,7 @@ public static class AnomalyModel
                 // Too few values to trust their own spread: the spread around their own medians of the nearest hours of the
                 // week at a similar level (then of the others, rescaled), out to at least PoolValues values. Its own only
                 // when clearly wider, from enough values not to be one outlier.
-                (var pooled, level) = Pooled(slot, group, groups, groupOf, counts);
+                (var pooled, level) = Pooled(slot, group, groups, groupOf, counts, noiseCache);
                 estimate = n >= OwnSpreadValues && group.Mad > 2 * pooled ? group.Mad : pooled;
             }
 
@@ -257,36 +359,121 @@ public static class AnomalyModel
     // Whether two levels are within SimilarLevels of each other.
     private static bool Similar(double a, double b) => Math.Max(a, b) <= SimilarLevels * Math.Min(a, b);
 
-    // A slot's pooled spread: the deviations of its own group and of the nearest hours' groups at a similar level, then (if
-    // still under PoolValues values) of the others, rescaled to its level. Also the median expected value of the similar
-    // ones (its own included).
-    private static (double Spread, double Level) Pooled(int slot, Group group, Group?[] groups, int[] groupOf, bool counts)
+    // Whether two spreads are within SimilarNoise of each other.
+    private static bool SimilarSpread(double a, double b) => Math.Max(a, b) <= SimilarNoise * Math.Min(a, b);
+
+    // How widely deviations are spread, to compare hours' noise: their root mean square without the largest NoiseTrim of
+    // them (an incident's). From few values it is off by much less than their median is.
+    private static double Noise(List<double> deviations)
+    {
+        var kept = deviations.Order().Take(deviations.Count - (int)Math.Ceiling(deviations.Count * NoiseTrim)).ToList();
+        return kept.Count == 0 ? double.NaN : Math.Sqrt(kept.Average(d => d * d));
+    }
+
+    // The slots a slot pools with, nearest first: hours of the day by distance from its own (its own first), each hour's
+    // slots by how many days away they are (its own first).
+    private static List<int[]> Hours(int slot)
+    {
+        var (hour, day) = (slot % 24, slot / 24);
+        var days = Enumerable.Range(0, 7).OrderBy(d => Math.Min(Math.Abs(d - day), 7 - Math.Abs(d - day))).ThenBy(d => d < day).ToArray();
+        var hours = new List<int[]>();
+        for (var r = 0; r <= 12; r++)
+        {
+            foreach (var h in r is 0 or 12 ? [(hour + r) % 24] : new[] { (hour + r) % 24, (hour - r + 24) % 24 })
+            {
+                hours.Add([.. days.Select(d => (d * 24) + h)]);
+            }
+        }
+
+        return hours;
+    }
+
+    // A slot's pooled spread: the deviations of its own group, then of the same hour on other days, then of the nearest
+    // hours of the day, at a similar level; then (if still under MinPoolValues values) of the others, rescaled to its level.
+    // An hour of the day whose noise (that of its slots that pool, Noise, as the median of it and its two neighbouring
+    // hours': a step in noise stays where it is, but one hour off by chance doesn't count) is more than SimilarNoise times
+    // as wide or as narrow as the slot's own hour's is left out: a noisier or quieter time of day. Also the median
+    // expected value of the similar ones (its own included).
+    private static (double Spread, double Level) Pooled(
+        int slot, Group group, Group?[] groups, int[] groupOf, bool counts, Dictionary<string, double[]> noiseCache)
     {
         var pool = new List<double>();
         var levels = new List<double>();
         var seen = new HashSet<int>();
         var pooled = 0;
+        var hours = Hours(slot);
+        var reference = double.NaN;
         for (var pass = 0; pass < 2 && pooled < (pass == 0 ? PoolValues : MinPoolValues); pass++)
         {
-            for (var k = 0; k <= BaselineSlots.Count / 2 && pooled < (pass == 0 ? PoolValues : MinPoolValues); k++)
+            // Each hour of the day's groups that pool in this pass (at a similar level in the first, rescaled in the second),
+            // and their noise.
+            var candidates = new List<(int Id, Group Group, double Factor)>[24];
+            foreach (var hour in hours)
             {
-                foreach (var near in k == 0 ? [slot] : new[] { (slot + k) % BaselineSlots.Count, (slot - k + BaselineSlots.Count) % BaselineSlots.Count })
+                var these = candidates[hour[0] % 24] = [];
+                foreach (var near in hour)
                 {
-                    if (groupOf[near] < 0 || groups[groupOf[near]] is not { } other)
+                    if (groupOf[near] >= 0 && groups[groupOf[near]] is { } other && Similar(other.Level, group.Level) == (pass == 0)
+                        && these.All(c => c.Id != groupOf[near]))
+                    {
+                        these.Add((groupOf[near], other, pass == 0 ? 1 : counts ? Math.Sqrt(group.Level / other.Level) : group.Level / other.Level));
+                    }
+                }
+            }
+
+            // The first pass's noise is the same for every slot whose similar slots are the same (often all of them).
+            var key = pass == 0
+                ? new string([.. Enumerable.Range(0, BaselineSlots.Count).Select(s => groupOf[s] >= 0 && Similar(groups[groupOf[s]]!.Level, group.Level) ? '1' : '0')])
+                : null;
+            if (key is null || !noiseCache.TryGetValue(key, out var smoothed))
+            {
+                var noise = new double[24];
+                for (var h = 0; h < 24; h++)
+                {
+                    noise[h] = Noise([.. candidates[h].SelectMany(c => c.Group.Deviations.Select(d => d * c.Factor))]);
+                }
+
+                smoothed = new double[24];
+                for (var h = 0; h < 24; h++)
+                {
+                    var near = new[] { noise[(h + 23) % 24], noise[h], noise[(h + 1) % 24] }.Where(double.IsFinite).ToList();
+                    smoothed[h] = near.Count == 0 ? double.NaN : Median(near);
+                }
+
+                if (key is not null)
+                {
+                    noiseCache[key] = smoothed;
+                }
+            }
+
+            if (pass == 0)
+            {
+                reference = smoothed[slot % 24];
+            }
+
+            foreach (var hour in hours)
+            {
+                var h = hour[0] % 24;
+                if (pooled >= (pass == 0 ? PoolValues : MinPoolValues))
+                {
+                    break;
+                }
+
+                if (double.IsFinite(reference) && double.IsFinite(smoothed[h]) && !SimilarSpread(smoothed[h], reference))
+                {
+                    continue;
+                }
+
+                foreach (var (id, other, factor) in candidates[h])
+                {
+                    if (pooled >= (pass == 0 ? PoolValues : MinPoolValues) || !seen.Add(id))
                     {
                         continue;
                     }
 
-                    var similar = Similar(other.Level, group.Level);
-                    if (similar != (pass == 0) || !seen.Add(groupOf[near]))
-                    {
-                        continue;
-                    }
-
-                    var factor = similar ? 1 : counts ? Math.Sqrt(group.Level / other.Level) : group.Level / other.Level;
                     pool.AddRange(other.Deviations.Select(d => d * factor));
                     pooled += other.Values.Count;
-                    if (similar)
+                    if (pass == 0)
                     {
                         levels.Add(other.Expected);
                     }
@@ -311,20 +498,40 @@ public static class AnomalyModel
     // which hours' noise is alike) and their deviations to pool with other slots' (absolute, from their median, on the
     // scale of one value's: for an odd number the median's own 0 is left out, and for an even number they are widened, as
     // the two middle values sit closer to it than a value does to the true level: × √2 for 2, about × (1 + 1.6 / n) else).
+    // A weekly slot's expected value and own spread are taken week by week (see the constructor), so one week's incident
+    // doesn't move them however many values it has.
     private sealed class Group
     {
         private readonly List<(double Value, long Day)> _days;
 
-        // reference: a weekly slot of 2 or 3 values' daily profile median, counted as one more value for its expected value.
-        public Group(List<(double Value, long Day)> values, bool counts, double scale, double? reference = null)
+        // values: with their day (a daily profile) or week (weekly). daily: a weekly slot's daily profile, counted as one
+        // more week while it has values from MaxReferenceWeeks weeks or fewer.
+        public Group(List<(double Value, long Period)> values, bool counts, double scale, Group? daily = null, bool weekly = false)
         {
             _days = values;
             Values = [.. values.Select(v => v.Value)];
             Median = AnomalyModel.Median([.. Values]);
-            Expected = reference is { } r ? AnomalyModel.Median([.. Values, r]) : Median;
             var median = Median;
             var deviations = Values.Select(v => Math.Abs(v - median)).Order().ToList();
             Mad = MadScale * AnomalyModel.Median([.. deviations]);
+            Expected = Median;
+            if (weekly)
+            {
+                // The median of the weeks' medians (and of the daily profile's, with few weeks), and the median of their
+                // spreads around it: an incident that fills an hour of one week (half the values of two weeks of a 1m
+                // window) is one week of several, not the half that sets the median.
+                var weeks = values.GroupBy(v => v.Period).Select(g => g.Select(v => v.Value).ToList()).ToList();
+                var reference = weeks.Count <= MaxReferenceWeeks ? daily : null;
+                if (reference is not null)
+                {
+                    weeks.Add(reference.Values);
+                }
+
+                var expected = AnomalyModel.Median([.. weeks.Select(w => AnomalyModel.Median([.. w]))]);
+                Expected = expected;
+                Mad = AnomalyModel.Median([.. weeks.Select(w => MadScale * AnomalyModel.Median([.. w.Select(v => Math.Abs(v - expected))]))]);
+            }
+
             Level = counts ? Math.Max(Expected, 1) : Math.Max(Math.Max(Math.Abs(Expected), LevelFloor * Math.Abs(scale)), MinSpread);
             var n = Values.Count;
             if (n >= 2)
@@ -338,7 +545,7 @@ public static class AnomalyModel
 
         public double Median { get; }
 
-        /// <summary>The expected value: <see cref="Median"/>, with a weekly slot's reference counted in.</summary>
+        /// <summary>The expected value: <see cref="Median"/>, or a weekly slot's median of its weeks' (see the constructor).</summary>
         public double Expected { get; }
 
         public double Mad { get; }

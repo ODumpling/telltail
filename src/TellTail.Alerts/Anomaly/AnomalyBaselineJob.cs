@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -48,7 +49,7 @@ public sealed partial class AnomalyBaselineJob(
     /// <summary>
     /// Learns the baselines of every anomaly rule that is due: never learned, learned for another query, window or
     /// signals than it has now (<see cref="AnomalyBaselines.Basis"/>), or last learned <c>Alerts:Anomaly:RefreshInterval</c>
-    /// ago. Which is next is decided again after each one (<see cref="Next"/>), so a rule edited while others are learned
+    /// ago. Which is next is decided again after each one (<see cref="Next(IEnumerable{AlertRule}, ComputedFields, DateTimeOffset, TimeSpan, IReadOnlySet{int})"/>), so a rule edited while others are learned
     /// goes before those merely due by interval rather than waiting for the next pass. Returns how many it refreshed.
     /// </summary>
     public async Task<int> RefreshDueAsync(CancellationToken cancellationToken = default)
@@ -56,6 +57,7 @@ public sealed partial class AnomalyBaselineJob(
         var now = time.GetUtcNow();
         var refresh = options.Value.Anomaly.Refresh;
         var done = new HashSet<int>();
+        var bases = new BasisCache();
         var refreshed = 0;
         while (true)
         {
@@ -66,7 +68,7 @@ public sealed partial class AnomalyBaselineJob(
                 var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
                 var rules = await db.AlertRules.AsNoTracking().Include(r => r.Signals)
                     .Where(r => r.Condition == AlertConditionKind.Anomaly).ToListAsync(cancellationToken);
-                next = Next(rules, await db.LoadComputedFieldsAsync(cancellationToken), now, refresh, done);
+                next = Next(rules, bases.For(await db.LoadComputedFieldsAsync(cancellationToken)), now, refresh, done);
             }
 
             if (next is not { } id)
@@ -93,11 +95,15 @@ public sealed partial class AnomalyBaselineJob(
     }
 
     /// <summary>
-    /// The rule <see cref="RefreshDueAsync"/> learns next: the first of <see cref="Due"/> not <paramref name="done"/>
-    /// in this pass (whose interval counts from the pass's start, <paramref name="now"/>); null if none.
+    /// The rule <see cref="RefreshDueAsync"/> learns next: the first of <see cref="Due(IEnumerable{AlertRule}, Func{AlertRule, string}, DateTimeOffset, TimeSpan)"/>
+    /// not <paramref name="done"/> in this pass (whose interval counts from the pass's start, <paramref name="now"/>); null if none.
     /// </summary>
     public static int? Next(IEnumerable<AlertRule> rules, ComputedFields computed, DateTimeOffset now, TimeSpan refresh, IReadOnlySet<int> done) =>
-        Due(rules, computed, now, refresh).Where(id => !done.Contains(id)).Select(id => (int?)id).FirstOrDefault();
+        Next(rules, r => AnomalyBaselines.Basis(r, computed), now, refresh, done);
+
+    /// <summary><see cref="Next(IEnumerable{AlertRule}, ComputedFields, DateTimeOffset, TimeSpan, IReadOnlySet{int})"/> with each rule's basis from <paramref name="basis"/>.</summary>
+    public static int? Next(IEnumerable<AlertRule> rules, Func<AlertRule, string> basis, DateTimeOffset now, TimeSpan refresh, IReadOnlySet<int> done) =>
+        Due(rules, basis, now, refresh).Where(id => !done.Contains(id)).Select(id => (int?)id).FirstOrDefault();
 
     /// <summary>
     /// Which of <paramref name="rules"/> (anomaly rules, with their signals) are due, in the order they are learned: those
@@ -105,8 +111,12 @@ public sealed partial class AnomalyBaselineJob(
     /// learned.
     /// </summary>
     public static List<int> Due(IEnumerable<AlertRule> rules, ComputedFields computed, DateTimeOffset now, TimeSpan refresh) =>
+        Due(rules, r => AnomalyBaselines.Basis(r, computed), now, refresh);
+
+    /// <summary><see cref="Due(IEnumerable{AlertRule}, ComputedFields, DateTimeOffset, TimeSpan)"/> with each rule's basis from <paramref name="basis"/>.</summary>
+    public static List<int> Due(IEnumerable<AlertRule> rules, Func<AlertRule, string> basis, DateTimeOffset now, TimeSpan refresh) =>
         [.. rules
-            .Select(r => (Rule: r, Stale: r.BaselineRefreshedAt is null || r.BaselineBasis != AnomalyBaselines.Basis(r, computed)))
+            .Select(r => (Rule: r, Stale: r.BaselineRefreshedAt is null || r.BaselineBasis != basis(r)))
             .Where(r => r.Stale || now - r.Rule.BaselineRefreshedAt!.Value >= refresh)
             .OrderBy(r => r.Stale ? 0 : 1).ThenBy(r => r.Rule.BaselineRefreshedAt ?? DateTimeOffset.MinValue).ThenBy(r => r.Rule.Id)
             .Select(r => r.Rule.Id)];
@@ -119,4 +129,31 @@ public sealed partial class AnomalyBaselineJob(
 
     [LoggerMessage(LogLevel.Error, "Saving the baselines of alert rule {RuleId} failed")]
     private partial void LogRefreshFailed(Exception exception, int ruleId);
+
+    /// <summary>
+    /// The rules' bases over one pass (it reloads the rules after each refresh): taken again only for a rule whose query,
+    /// window or signals, or the computed fields, changed since (<see cref="AnomalyBaselines.Basis"/> parses the TQL).
+    /// </summary>
+    private sealed class BasisCache
+    {
+        private readonly Dictionary<int, (string Inputs, string Basis)> _bases = [];
+
+        public Func<AlertRule, string> For(ComputedFields computed)
+        {
+            var fields = string.Join('\u001e', computed.Names.Order(StringComparer.Ordinal).Select(n => n + '\u001f' + computed.Text(n)));
+            return rule =>
+            {
+                var inputs = string.Join(
+                    '\u001e',
+                    [rule.Query, rule.Window.Ticks.ToString(CultureInfo.InvariantCulture), fields,
+                        .. rule.Signals.OrderBy(s => s.Id).Select(s => $"{s.Id}\u001f{s.Filter}\u001f{s.Group}")]);
+                if (!_bases.TryGetValue(rule.Id, out var known) || known.Inputs != inputs)
+                {
+                    _bases[rule.Id] = known = (inputs, AnomalyBaselines.Basis(rule, computed));
+                }
+
+                return known.Basis;
+            };
+        }
+    }
 }

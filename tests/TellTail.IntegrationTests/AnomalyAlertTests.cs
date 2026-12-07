@@ -209,6 +209,10 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
             .First(h => h.GetProperty("kind").GetString() == "resolved");
         Assert.Contains("1d without a baseline", resolved.GetProperty("detail").GetString());
+
+        // Not a recovery: the resolve says so (webhook reason; the summary and other channels too, see ChannelTests).
+        Assert.Contains("1d without a baseline", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+        Assert.Equal(JsonValueKind.Null, _receiver.Deliveries.First().Json.GetProperty("reason").ValueKind);
     }
 
     [Fact]
@@ -239,6 +243,32 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         var resolved = (await _client.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}/history", Ct)).EnumerateArray()
             .First(h => h.GetProperty("kind").GetString() == "resolved");
         Assert.Contains("learning it failed", resolved.GetProperty("detail").GetString());
+        Assert.Contains("learning it failed", _receiver.Deliveries.Last().Json.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task A_refresh_that_failed_before_an_edit_doesnt_resolve_the_edited_rule()
+    {
+        await Seasonal();
+        var id = await Create(Rule(query: "select count(*) group by @Service"));
+        await Learn(id, Day);
+        await Spike("web", 50, Day.AddHours(3).AddMinutes(10));
+        await Runner.EvaluateAsync(id, Day.AddHours(4), Ct);
+        Assert.Equal(["firing @Service = web"], Deliveries());
+
+        // The last refresh failed (its baselines kept), then the window changed: that error was for the rule before the
+        // edit, so the group waits for the edited rule to be learned rather than resolving as if learning it had failed.
+        using (var scope = _server.Services.CreateScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertRules.Where(r => r.Id == id).ExecuteUpdateAsync(
+                set => set.SetProperty(r => r.BaselineError, "The query timed out."), Ct);
+        }
+
+        (await _client.PutAsJsonAsync($"/api/alerts/{id}", Rule(query: "select count(*) group by @Service", window: "30m"), Ct)).EnsureSuccessStatusCode();
+        await Runner.EvaluateAsync(id, Day.AddHours(5), Ct);
+        Assert.Equal(["firing @Service = web"], Deliveries());
+        var baseline = (await Get(id)).GetProperty("anomaly").GetProperty("baseline");
+        Assert.Equal(("pending", JsonValueKind.Null), (baseline.GetProperty("status").GetString(), baseline.GetProperty("error").ValueKind));
     }
 
     [Fact]
@@ -407,9 +437,9 @@ public sealed class AnomalyAlertTests : IAsyncLifetime
         Assert.InRange(peak.GetProperty("expected").GetDouble(), 36, 44);
         Assert.Equal(0, Point(chart, Day.AddDays(2).AddHours(3)).GetProperty("value").GetDouble());
 
-        // Nothing is saved, and Viewers may preview.
+        // Nothing is saved, and only Editors may preview (only they can save the rule).
         var viewer = _server.CreateAuthenticatedClient(Role.Viewer);
-        Assert.Equal(HttpStatusCode.OK, (await viewer.PostAsJsonAsync("/api/alerts/preview", new { query = "@Service = 'api'", window = "1h" }, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await viewer.PostAsJsonAsync("/api/alerts/preview", new { query = "@Service = 'api'", window = "1h" }, Ct)).StatusCode);
         using var scope = _server.Services.CreateScope();
         Assert.False(await scope.ServiceProvider.GetRequiredService<MetadataDbContext>().AlertBaselines.AnyAsync(Ct));
     }

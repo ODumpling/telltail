@@ -117,6 +117,11 @@ public sealed partial class EmailNotifier(IOptions<AlertOptions> options, TimePr
             facts.Add(("Expected", $"{expected} (usual range {m.Band})"));
         }
 
+        if (m.Reason is { } reason)
+        {
+            facts.Add(("Resolved because", reason));
+        }
+
         facts.Add(("Condition", m.Condition));
         facts.Add(("Time", m.At));
         if (m.FiringSince is { } since && m.Kind != AlertNotificationKind.Test)

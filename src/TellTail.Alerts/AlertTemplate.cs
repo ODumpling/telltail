@@ -28,6 +28,7 @@ public static partial class AlertTemplate
         ("threshold", "The rule's threshold"),
         ("expected", "An anomaly rule: the value its baseline expected (120); empty otherwise"),
         ("band", "An anomaly rule: the usual range around the expected value (95 to 145); empty otherwise"),
+        ("reason", "A resolve that isn't a recovery: why it resolved (an anomaly series without a baseline to judge it by); empty otherwise"),
         ("condition", "The condition in words (count(*) > 3 in 1m)"),
         ("window", "The rule's window (1m)"),
         ("firingSince", "When the firing started (2026-12-03 12:00:00 UTC); empty for a test"),
@@ -49,6 +50,7 @@ public static partial class AlertTemplate
         "Value: {{value}}\n" +
         "Condition: {{condition}}\n" +
         "Expected: {{expected}} (usual range {{band}})\n" +
+        "Resolved because: {{reason}}\n" +
         "Group: {{group.name}}\n" +
         "Firing since: {{firingSince}}\n" +
         "Signals: {{signals}}\n" +
@@ -166,6 +168,7 @@ public static partial class AlertTemplate
             "threshold" => n.Rule.Threshold.ToString(CultureInfo.InvariantCulture),
             "expected" => m.Expected ?? "",
             "band" => m.Band ?? "",
+            "reason" => m.Reason ?? "",
             "condition" => m.Condition,
             "window" => m.Window,
             "firingSince" => m.Kind == AlertNotificationKind.Test ? "" : m.FiringSince ?? "",

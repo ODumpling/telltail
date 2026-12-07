@@ -199,4 +199,31 @@ public sealed class AnomalyHistoryTests
         var preview = await client.PostAsJsonAsync("/api/alerts/preview", new { query = "@Service = 'api'", window = "1h" }, Ct);
         Assert.Equal(HttpStatusCode.BadRequest, preview.StatusCode);
     }
+
+    [Fact]
+    public async Task A_group_with_a_value_per_event_keeps_few_series_and_reads_few_rows()
+    {
+        // Grouped by a value new on every event (a request id), an event a minute for two days: 10 groups per 10m bucket,
+        // 2880 in all. A read keeps at most twice Alerts:MaxGroupsPerRule series (the rows of groups first seen after
+        // those are left out) and stops at Alerts:Anomaly:MaxReadRows rows in all, so it holds neither every group nor
+        // every row however many the store has.
+        await using var server = Server(
+            ("Alerts:MaxGroupsPerRule", "3"), ("Alerts:Anomaly:MaxRows", "1000"), ("Alerts:Anomaly:MaxReadRows", "1000"), ("Query:MaxRows", "100"));
+        await Ingest(server, Enumerable.Range(0, 2 * 24 * 60).Select(i => (object)new
+        {
+            timestamp = End.AddDays(-2).AddMinutes(i),
+            message = "request",
+            requestId = $"r{i}",
+        }));
+
+        using var scope = server.Services.CreateScope();
+        var query = AnomalyQuery.Resolve("select count(*) group by requestId", [], Query.ComputedFields.Empty);
+        var learned = await scope.ServiceProvider.GetRequiredService<AnomalyBaselines>().LearnAsync(query, TimeSpan.FromMinutes(10), End, 3, 1, Ct);
+        Assert.InRange(learned.Read.Series.Count, 3, 6);
+        Assert.Equal(3, learned.Series.Count);
+        Assert.True(learned.Read.Capped && learned.Capped && learned.Read.Shortened);
+
+        // About 1000 rows (100 buckets of 10) read: from under a day back, not the two days the store has.
+        Assert.InRange(learned.Read.To - learned.Read.From, TimeSpan.FromHours(12), TimeSpan.FromHours(24));
+    }
 }

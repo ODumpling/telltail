@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -98,32 +99,45 @@ public sealed partial class AnomalyBaselines(
     public static readonly TimeSpan FullHistory = TimeSpan.FromDays(14);
 
     /// <summary>
+    /// A count series of a cut-short read whose first row is this close to the read's start was there before it too
+    /// (its windows without events have no row), and counts as cut short: learned with 0 from the read's start.
+    /// </summary>
+    public static readonly TimeSpan QuietStart = TimeSpan.FromDays(1);
+
+    /// <summary>A refresh that takes this long is logged (with how many series it learned).</summary>
+    public static readonly TimeSpan SlowRefresh = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// <see cref="AnomalyHistory.ReadAsync"/> under this server's limits: <c>Alerts:Anomaly:MaxRows</c> per series, for up
-    /// to <c>Alerts:MaxGroupsPerRule</c> series.
+    /// to <c>Alerts:MaxGroupsPerRule</c> series, and <c>Alerts:Anomaly:MaxReadRows</c> in all (<paramref name="preview"/>: a
+    /// preview's share of it, <see cref="AnomalyOptions.PreviewRowLimit"/>).
     /// </summary>
     public Task<HistoryRead> ReadAsync(
-        AnomalyQuery query, TimeSpan window, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now, int groupsHint, CancellationToken cancellationToken) =>
+        AnomalyQuery query, TimeSpan window, DateTimeOffset from, DateTimeOffset to, DateTimeOffset now, int groupsHint, CancellationToken cancellationToken,
+        bool preview = false) =>
         AnomalyHistory.ReadAsync(
             events, metrics, query, window, from, to, now, Math.Clamp(limits.Value.MaxRows, 1, EventAggregation.MaxLimit), options.Value.Anomaly.RowLimit,
-            options.Value.GroupCap, limits.Value.Timeout, groupsHint, cancellationToken);
+            options.Value.GroupCap, preview ? options.Value.Anomaly.PreviewRowLimit : options.Value.Anomaly.ReadRowLimit, limits.Value.Timeout, groupsHint,
+            cancellationToken);
 
     /// <summary>
     /// Learns <paramref name="query"/>'s baselines from its history up to <paramref name="now"/>: one per series, for
     /// at most <paramref name="groupCap"/> groups (the ones with the most history, then the largest values).
-    /// <paramref name="groupsHint"/>: how many groups it had before, to size the reads.
+    /// <paramref name="groupsHint"/>: how many groups it had before, to size the reads. <paramref name="preview"/>: read
+    /// a preview's share of the rows.
     /// </summary>
     public async Task<Learned> LearnAsync(
-        AnomalyQuery query, TimeSpan window, DateTimeOffset now, int groupCap, int groupsHint, CancellationToken cancellationToken)
+        AnomalyQuery query, TimeSpan window, DateTimeOffset now, int groupCap, int groupsHint, CancellationToken cancellationToken, bool preview = false)
     {
         var limit = limits.Value;
         var lookback = Lookback(options.Value, limit);
-        var read = await ReadAsync(query, window, now - lookback, now, now, groupsHint, cancellationToken);
+        var read = await ReadAsync(query, window, now - lookback, now, now, groupsHint, cancellationToken, preview);
 
         // An ungrouped count is 0 (not unknown) from when the store has events: its history starts then, not at its first.
         if (query.Counts && !query.Grouped && query.Events is not null && !read.Shortened)
         {
             var start = await AnomalyHistory.EventsStartAsync(events, read.From, read.To, now, limit.Timeout, cancellationToken);
-            var series = read.Series.FirstOrDefault() ?? new SeriesHistory(null);
+            var series = read.Series.FirstOrDefault() ?? new SeriesHistory(null, read.From, window);
             if (start is { } first)
             {
                 series.HistoryFrom = first < series.HistoryFrom ? first : series.HistoryFrom;
@@ -133,25 +147,27 @@ public sealed partial class AnomalyBaselines(
 
         var learned = new List<LearnedSeries>();
         var ranked = read.Series
-            .OrderByDescending(s => s.Buckets.Count(b => b.Value is not null))
-            .ThenByDescending(s => s.Buckets.Values.Sum(v => Math.Abs(v ?? 0)))
+            .OrderByDescending(s => s.Count)
+            .ThenByDescending(s => s.Size)
             .ThenBy(s => s.Id, StringComparer.Ordinal)
             .ToList();
         foreach (var series in ranked.Take(groupCap))
         {
-            // Learned only from what was read (a count is 0 in its buckets without a row from its start, but no earlier
-            // than the read's).
-            var samples = AnomalyHistory.Samples(series, window, read.From, read.To, query.Counts).ToList();
-            var learnedFrom = series.HistoryFrom > read.From ? series.HistoryFrom : read.From;
-            var shortened = read.Shortened && series.HistoryFrom < read.From + window;
+            cancellationToken.ThrowIfCancellationRequested();
+            // Present from the start of what was read, with older history left out (a count, whose windows without a row
+            // are 0: with a row in the read's first day, as a quiet one may not have in its first windows).
+            var shortened = read.Shortened && series.HistoryFrom < read.From + (query.Counts ? QuietStart : window);
+            var learnedFrom = shortened || series.HistoryFrom < read.From ? read.From : series.HistoryFrom;
             if (shortened)
             {
-                // Present from the start of what was read, with older history left out: for being ready, it goes back the
-                // lookback if at least two weeks were read (every hour of the week learned from two; its values before
-                // the read's start are still not learned from), else only as far as was read.
+                // For being ready, it goes back the lookback if at least two weeks were read (every hour of the week learned
+                // from two; its values before the read's start are still not learned from), else only as far as was read.
                 series.HistoryFrom = read.To - read.From >= FullHistory ? AnomalyHistory.Floor(now - lookback, window) : read.From;
             }
 
+            // Learned only from what was read (a count is 0 in its buckets without a row from its start, but no earlier
+            // than the read's).
+            var samples = AnomalyHistory.Samples(series, window, read.From, read.To, query.Counts).ToList();
             learned.Add(new LearnedSeries(series, AnomalyModel.Learn(samples, window, query.Counts), samples.Count, learnedFrom, shortened));
         }
 
@@ -175,12 +191,16 @@ public sealed partial class AnomalyBaselines(
         var computed = await db.LoadComputedFieldsAsync(cancellationToken);
         var basis = Basis(rule, computed);
         List<AlertBaseline>? rows = null;
+        var timeout = options.Value.Anomaly.RefreshLimit;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        var started = Stopwatch.GetTimestamp();
         string? error = null;
         try
         {
             var query = AnomalyQuery.Resolve(rule.Query, rule.Signals, computed);
-            var hint = await db.AlertBaselines.CountAsync(b => b.RuleId == ruleId, cancellationToken);
-            var learned = await LearnAsync(query, rule.Window, now, options.Value.GroupCap, hint, cancellationToken);
+            var hint = await db.AlertBaselines.CountAsync(b => b.RuleId == ruleId, deadline.Token);
+            var learned = await LearnAsync(query, rule.Window, now, options.Value.GroupCap, hint, deadline.Token);
             rows = [.. learned.Series.Select(s => new AlertBaseline
             {
                 RuleId = ruleId,
@@ -198,8 +218,17 @@ public sealed partial class AnomalyBaselines(
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            error = Truncate(ex is Query.TqlException ? $"Invalid query: {ex.Message}" : ex.Message);
+            error = Truncate(
+                ex is Query.TqlException ? $"Invalid query: {ex.Message}"
+                : deadline.IsCancellationRequested ? $"Learning took longer than Alerts:Anomaly:RefreshTimeout ({AlertDuration.Format(timeout)}): the baselines learned before are kept."
+                : ex.Message);
             LogRefreshFailed(ex, ruleId);
+        }
+
+        var elapsed = Stopwatch.GetElapsedTime(started);
+        if (elapsed >= SlowRefresh)
+        {
+            LogSlowRefresh(ruleId, (long)elapsed.TotalMilliseconds, rows?.Count ?? 0);
         }
 
         using var hold = await restores.TryEnterAsync(generation, cancellationToken);
@@ -234,4 +263,7 @@ public sealed partial class AnomalyBaselines(
 
     [LoggerMessage(LogLevel.Warning, "Learning the baselines of alert rule {RuleId} failed")]
     private partial void LogRefreshFailed(Exception exception, int ruleId);
+
+    [LoggerMessage(LogLevel.Warning, "Learning the baselines of alert rule {RuleId} took {ElapsedMs} ms ({Series} series learned)")]
+    private partial void LogSlowRefresh(int ruleId, long elapsedMs, int series);
 }
