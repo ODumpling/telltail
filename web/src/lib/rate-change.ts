@@ -56,18 +56,19 @@ const shift = ({ from, to }: TimeWindow, ms: number): TimeWindow => ({
   to: new Date(Date.parse(to) - ms).toISOString(),
 })
 
-// The same local time `days` calendar days earlier: across a daylight saving change that is 23 or 25 hours a day.
-const daysEarlier = (iso: string, days: number) => {
-  const date = new Date(iso)
-  date.setDate(date.getDate() - days)
-  return date.toISOString()
+// The window from the same local time `days` calendar days earlier (across a daylight saving change that is 23 or 25
+// hours a day), as long as `window`. Only the start moves by calendar days: a local time the change skipped (02:50 on
+// the day clocks go forward) becomes an hour later, which could put a moved end before it.
+const shiftDays = ({ from, to }: TimeWindow, days: number): TimeWindow => {
+  const start = new Date(from)
+  start.setDate(start.getDate() - days)
+  return { from: start.toISOString(), to: new Date(start.getTime() + (Date.parse(to) - Date.parse(from))).toISOString() }
 }
 
-const shiftDays = ({ from, to }: TimeWindow, days: number): TimeWindow => ({ from: daysEarlier(from, days), to: daysEarlier(to, days) })
-
 /**
- * The baseline window for `spike`; `range` is the whole span the histogram shows. `day` and `week` are the same local
- * time a day or a week earlier, so a daylight saving change between them doesn't move it by an hour.
+ * The baseline window for `spike`; `range` is the whole span the histogram shows. `day` and `week` start at the same
+ * local time a day or a week earlier, so a daylight saving change between them doesn't move it by an hour, and are as
+ * long as the spike.
  */
 export function baselineWindow(option: BaselineOption, spike: TimeWindow, range: TimeWindow): TimeWindow {
   switch (option) {

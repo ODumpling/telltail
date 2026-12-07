@@ -128,9 +128,28 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     }
 
     [Fact]
+    public async Task A_value_past_the_ten_compared_that_a_filter_cant_name_still_truncates()
+    {
+        // Shard 1-10 on three spike events each, then an object on two and 11 on one; none in the baseline. The value
+        // after the ten compared is the object (not returned), but 11 after it changed enough to report.
+        await using var server = TellTailFactory.With(new Dictionary<string, string>());
+        var client = server.CreateAuthenticatedClient();
+        var shards = Enumerable.Range(0, 30).Select(i => $"{1 + (i / 3)}").Concat(["""{ "a": 1 }""", """{ "a": 1 }""", "11"]).ToList();
+        var events = Enumerable.Range(0, 33).Select(i => Event(11, i, "\"Color\": \"red\""))
+            .Concat(shards.Select((shard, i) => Event(12, i, $"\"Color\": \"red\", \"Shard\": {shard}")));
+        await IngestAsync(client, events);
+
+        var result = await client.GetFromJsonAsync<JsonElement>("/api/events/rate-change?" + Spike, Ct);
+
+        // Ranked equal, so by value as JSON text.
+        Assert.Equal([.. new[] { 1, 10, 2, 3, 4, 5, 6, 7, 8, 9 }.Select(shard => $"Shard={shard} 3/0 +0.091")], Changes(result).Where(c => c.StartsWith("Shard=", StringComparison.Ordinal)).Select(c => c[..c.LastIndexOf(" z", StringComparison.Ordinal)]));
+        Assert.True(result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
     public async Task An_analysis_that_waits_too_long_for_its_turn_is_a_busy_503()
     {
-        // Half of Query:Timeout is the longest an analysis waits for one of the gate's turns.
+        // Half of Query:Timeout (from the start of the request) is the longest an analysis waits for one of the gate's turns.
         await using var server = TellTailFactory.With(new Dictionary<string, string> { ["Query:Timeout"] = "00:00:00.4" });
         var client = server.CreateAuthenticatedClient();
         var gate = server.Services.GetRequiredService<RateChangeGate>();

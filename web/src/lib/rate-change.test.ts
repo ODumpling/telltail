@@ -47,6 +47,11 @@ describe('baselineWindow', () => {
       const sunday = { from: '2026-03-08T14:00:00.000Z', to: '2026-03-08T15:00:00.000Z' }
       expect(baselineWindow('day', sunday, shown)).toEqual({ from: '2026-03-07T15:00:00.000Z', to: '2026-03-07T16:00:00.000Z' })
       expect(baselineWindow('week', sunday, shown)).toEqual({ from: '2026-03-01T15:00:00.000Z', to: '2026-03-01T16:00:00.000Z' })
+      // 02:50-03:10 EDT on 9 March: 02:50 on 8 March was skipped (02:00 became 03:00), so the day before starts at 03:50
+      // EDT and is as long as the spike (not 03:50-03:10, which the server refuses).
+      const monday = { from: '2026-03-09T06:50:00.000Z', to: '2026-03-09T07:10:00.000Z' }
+      expect(baselineWindow('day', monday, shown)).toEqual({ from: '2026-03-08T07:50:00.000Z', to: '2026-03-08T08:10:00.000Z' })
+      expect(baselineWindow('week', monday, shown)).toEqual({ from: '2026-03-02T07:50:00.000Z', to: '2026-03-02T08:10:00.000Z' })
     } finally {
       vi.unstubAllEnvs()
     }

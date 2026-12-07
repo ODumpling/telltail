@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
@@ -19,10 +20,12 @@ namespace TellTail.Server;
 /// <see cref="ValuesPerProperty"/> whose share changed most. A value's share is its events over the window's events.
 /// The sample is the newest <see cref="SlicePerSample"/> events of each of <see cref="SampleSlices"/> equal slices of
 /// the window and of its <see cref="HotBuckets"/> buckets that most outnumber the other window's rate (a burst, wherever
-/// it is). The properties compared are <see cref="BuiltIns"/>, always, then the attributes and resource keys whose
+/// it is), and, when the hottest of those holds more events than that, of the hottest of <see cref="HistogramBuckets"/>
+/// finer buckets in it (a burst behind newer steady events): per window, a histogram, at most 11 searches and one more
+/// histogram. The properties compared are <see cref="BuiltIns"/>, always, then the attributes and resource keys whose
 /// sampled values shifted most between the windows (by the largest two-proportion z-score of any value, or of the
-/// property being there at all), leaving out the ones whose sampled values didn't shift by <see cref="MinChange"/> and
-/// the ones whose every sampled value differs (request ids). At most <see cref="RateChangeGate.Analyses"/> analyses run
+/// property being there at all), leaving out the ones whose sampled values didn't shift at all and the ones with a
+/// different value on nearly every sampled event (request ids). At most <see cref="RateChangeGate.Analyses"/> analyses run
 /// at once across requests, each at most <see cref="RateChangeGate.QueriesPerAnalysis"/> store queries at a time.
 /// </remarks>
 public static class RateChangeEndpoints
@@ -61,8 +64,7 @@ public static class RateChangeEndpoints
     public const int SlicePerSample = 50;
 
     /// <summary>
-    /// The smallest change in share reported (half a percentage point): values that changed less are left out, as are
-    /// properties none of whose sampled values (or presence) changed this much.
+    /// The smallest change in share reported (half a percentage point): values that changed less are left out.
     /// </summary>
     public const double MinChange = 0.005;
 
@@ -71,6 +73,9 @@ public static class RateChangeEndpoints
 
     // Properties sampled fewer times than this are kept even when every value differs (too few to tell).
     private const int MinUniqueSample = 10;
+
+    // Distinct values per sampled event at or past which a property is left out (a request id, a timestamp).
+    private const double NearlyUniqueShare = 0.9;
 
     /// <summary>Built-ins compared, always, in this order.</summary>
     public static readonly IReadOnlyList<BuiltIn> BuiltIns = [BuiltIn.Level, BuiltIn.Service, BuiltIn.Environment, BuiltIn.EventType];
@@ -103,8 +108,9 @@ public static class RateChangeEndpoints
     private static async Task<IResult> Analyze(
         IEventQuery events, DateTimeOffset? from, DateTimeOffset? to, DateTimeOffset? baselineFrom, DateTimeOffset? baselineTo,
         string? filter, string? signals, int? limit, SignalService signalService, RateChangeGate gate, IOptions<QueryLimitOptions> limits,
-        TimeProvider time, HttpContext http, CancellationToken cancellationToken)
+        TimeProvider time, CancellationToken cancellationToken)
     {
+        var started = Stopwatch.GetTimestamp();
         if (from is not { } spikeFrom || to is not { } spikeTo)
         {
             return Invalid("from", "Give the spike window's from and to.");
@@ -151,16 +157,12 @@ public static class RateChangeEndpoints
             return invalid;
         }
 
-        RateChangeGate.Analysis? analysis;
-        try
-        {
-            analysis = await gate.EnterAsync(limits.Value.Timeout, cancellationToken);
-        }
-        catch (OperationCanceledException) when (!http.RequestAborted.IsCancellationRequested)
-        {
-            analysis = null; // Query:Timeout passed while waiting (the filter's signals were slow to read)
-        }
-
+        // Half of Query:Timeout from the start, so the analysis has the rest; a timeout that passes anyway (it is the
+        // endpoint's) is query_timeout, not busy.
+        var timeout = limits.Value.Timeout;
+        var left = (timeout / 2) - Stopwatch.GetElapsedTime(started);
+        var wait = timeout <= TimeSpan.Zero ? Timeout.InfiniteTimeSpan : left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        var analysis = await gate.EnterAsync(wait, cancellationToken);
         if (analysis is null)
         {
             return TypedResults.Problem(
@@ -203,11 +205,12 @@ public static class RateChangeEndpoints
             return TypedResults.Ok(new RateChangeDto(spike.From, spike.To, baseline.From, baseline.To, 0, 0, 0, [], false));
         }
 
+        // Both windows' parts worked out before either is sampled, so nothing can throw while queries run.
         var perSlice = limits.CapRows(SlicePerSample);
-        var spikeSample = SampleAsync(
-            events, gate, filter, SampleRanges(spike, spikeBuckets, Rate(totalBaseline, baseline)), perSlice, now, cancellationToken);
-        var baselineSample = SampleAsync(
-            events, gate, filter, SampleRanges(baseline, baselineBuckets, Rate(total, spike)), perSlice, now, cancellationToken);
+        var spikeParts = new SampleParts(spike, spikeBuckets, Rate(totalBaseline, baseline), perSlice);
+        var baselineParts = new SampleParts(baseline, baselineBuckets, Rate(total, spike), perSlice);
+        var spikeSample = SampleAsync(events, gate, filter, spikeParts, now, cancellationToken);
+        var baselineSample = SampleAsync(events, gate, filter, baselineParts, now, cancellationToken);
         await Task.WhenAll(spikeSample, baselineSample);
 
         var candidates = Candidates(await spikeSample, await baselineSample);
@@ -234,11 +237,14 @@ public static class RateChangeEndpoints
                     Limit = perProperty + 1,
                 },
                 cancellationToken);
-            var rows = result.Rows.Select(r => Row(property, r, total, totalBaseline, labelled)).ToList();
-            // Ordered by the size of the change, so one past the kept ones tells whether any more were large enough. (The
-            // query's own limit is the aggregation's, so the result is never truncated.)
-            var more = rows.Count > perProperty && rows[perProperty] is { } next && Reported(next);
-            return (Rows: rows.Take(perProperty).OfType<RateChangeRowDto>().Where(Reported).ToList(), More: more);
+            var rows = result.Rows;
+            // Ordered by the size of the change, so one past the kept ones tells whether any more were large enough,
+            // whatever its value (one a filter can't name isn't returned, but those after it may be). (The query's own
+            // limit is the aggregation's, so the result is never truncated.)
+            var more = rows.Count > perProperty && Math.Abs(Change(rows[perProperty], total, totalBaseline)) >= MinChange;
+            return (
+                Rows: rows.Take(perProperty).Select(r => Row(property, r, total, totalBaseline, labelled)).OfType<RateChangeRowDto>().Where(Reported).ToList(),
+                More: more);
         }, cancellationToken)));
 
         // Changes are rounded, so ones equal but for floating-point error (1 - 1/3 and 2/3) tie.
@@ -255,7 +261,7 @@ public static class RateChangeEndpoints
             ranked.Count > shown.Count || found.Any(f => f.More)));
     }
 
-    private static bool Reported(RateChangeRowDto? row) => row is not null && Math.Abs(row.Change) >= MinChange;
+    private static bool Reported(RateChangeRowDto row) => Math.Abs(row.Change) >= MinChange;
 
     /// <summary>
     /// The first <paramref name="count"/> of <paramref name="ranked"/>, at most <see cref="ValuesShown"/> per property;
@@ -291,9 +297,9 @@ public static class RateChangeEndpoints
     }
 
     /// <summary>
-    /// <paramref name="window"/>'s events counted in <see cref="HistogramBuckets"/> buckets (one more when they don't line
-    /// up with it: they are whole seconds wide, from the Unix epoch), each cut to the window; buckets without events
-    /// aren't listed.
+    /// <paramref name="window"/>'s events counted in <see cref="HistogramBuckets"/> buckets (<see cref="BucketWidth"/>;
+    /// one more when they don't line up with it: they are whole seconds wide, from the Unix epoch), each cut to the
+    /// window; buckets without events aren't listed.
     /// </summary>
     private static async Task<IReadOnlyList<Bucket>> HistogramAsync(
         IEventQuery events, Predicate? filter, TimeWindow window, DateTimeOffset now, CancellationToken cancellationToken)
@@ -346,25 +352,59 @@ public static class RateChangeEndpoints
         [
             .. Enumerable.Range(0, slices).Select(i => new TimeWindow(Boundary(i), Boundary(i + 1)))
                 .Where(slice => withEvents.Any(b => b.Window.From < slice.To && b.Window.To > slice.From)),
-            .. withEvents.OrderByDescending(b => b.Events - (otherRate * (b.Window.To - b.Window.From).Ticks))
-                .ThenBy(b => b.Window.From)
-                .Take(HotBuckets)
-                .Select(b => b.Window),
+            .. Hottest(withEvents, otherRate).Take(HotBuckets).Select(b => b.Window),
         ];
     }
 
     /// <summary>
-    /// Up to <paramref name="perRange"/> of the newest events in each of <paramref name="ranges"/>, each event once (the
-    /// ranges overlap).
+    /// <paramref name="buckets"/> with events, the ones with the most events over <paramref name="otherRate"/> times
+    /// their length first.
+    /// </summary>
+    private static IEnumerable<Bucket> Hottest(IEnumerable<Bucket> buckets, double otherRate) =>
+        buckets.Where(b => b.Events > 0)
+            .OrderByDescending(b => b.Events - (otherRate * (b.Window.To - b.Window.From).Ticks))
+            .ThenBy(b => b.Window.From);
+
+    /// <summary>
+    /// The bucket to look into for a burst: the hottest (<see cref="Hottest"/>) when it has more events than its sample
+    /// takes and is wider than its own buckets (<see cref="BucketWidth"/>); otherwise null.
+    /// </summary>
+    internal static Bucket? ZoomBucket(IReadOnlyList<Bucket> buckets, double otherRate, int perRange) =>
+        Hottest(buckets, otherRate).Take(1).Where(b => b.Events > perRange && BucketWidth(b.Window) < b.Window.To - b.Window.From)
+            .Select(b => (Bucket?)b).FirstOrDefault();
+
+    /// <summary>
+    /// A window's sample: up to <paramref name="parts"/>' per-range newest events of each of its ranges and, when it has
+    /// a <see cref="SampleParts.Zoom"/> bucket, of that bucket's hottest bucket (its events counted in
+    /// <see cref="HistogramBuckets"/> finer ones: a burst behind newer steady events in its bucket); each event once
+    /// (the ranges overlap).
     /// </summary>
     private static async Task<IReadOnlyList<LogEvent>> SampleAsync(
-        IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, IReadOnlyList<TimeWindow> ranges, int perRange, DateTimeOffset now,
-        CancellationToken cancellationToken)
+        IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, SampleParts parts, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        var samples = await Task.WhenAll(ranges.Select(range => gate.RunAsync(
-            () => events.SearchAsync(new EventSearch { Filter = filter, From = range.From, To = range.To, Limit = perRange, Now = now }, cancellationToken),
-            cancellationToken)));
+        Task<IReadOnlyList<LogEvent>> Search(TimeWindow range) => gate.RunAsync(
+            () => events.SearchAsync(new EventSearch { Filter = filter, From = range.From, To = range.To, Limit = parts.PerRange, Now = now }, cancellationToken),
+            cancellationToken);
+
+        async Task<IReadOnlyList<LogEvent>> ZoomAsync(Bucket bucket)
+        {
+            var finer = await gate.RunAsync(() => HistogramAsync(events, filter, bucket.Window, now, cancellationToken), cancellationToken);
+            return Hottest(finer, parts.OtherRate).Select(b => (Bucket?)b).FirstOrDefault() is { } hottest ? await Search(hottest.Window) : [];
+        }
+
+        var samples = await Task.WhenAll([.. parts.Ranges.Select(Search), .. parts.Zoom is { } zoom ? [ZoomAsync(zoom)] : Array.Empty<Task<IReadOnlyList<LogEvent>>>()]);
         return [.. samples.SelectMany(s => s).DistinctBy(e => e.Id)];
+    }
+
+    /// <summary>
+    /// What to sample of <paramref name="Window"/>: <see cref="Ranges"/> (<see cref="SampleRanges"/>) and the
+    /// <see cref="Zoom"/> bucket (<see cref="ZoomBucket"/>), <paramref name="PerRange"/> events of each.
+    /// </summary>
+    private sealed record SampleParts(TimeWindow Window, IReadOnlyList<Bucket> Buckets, double OtherRate, int PerRange)
+    {
+        public IReadOnlyList<TimeWindow> Ranges { get; } = SampleRanges(Window, Buckets, OtherRate);
+
+        public Bucket? Zoom { get; } = ZoomBucket(Buckets, OtherRate, PerRange);
     }
 
     /// <summary>A time bucket of a window (cut to it) and its events.</summary>
@@ -375,28 +415,33 @@ public static class RateChangeEndpoints
     /// unchanged values aren't reported), then up to <see cref="MaxAttributes"/> attribute paths with a scalar value and
     /// <see cref="MaxResourceKeys"/> resource keys, the ones whose sampled values shifted most between
     /// <paramref name="spike"/> and <paramref name="baseline"/> first. Left out: attributes and keys none of whose values
-    /// (nor whether they are there at all) changed share by <see cref="MinChange"/> in the samples, and those whose every
-    /// sampled value differs (in at least <see cref="MinUniqueSample"/> events).
+    /// (nor whether they are there at all) changed share at all in the samples (the per-property query applies
+    /// <see cref="MinChange"/>: a sample sees a small change a few times, if at all), and those with a different value
+    /// on nearly every sampled event (<see cref="NearlyUniqueShare"/> of them, in at least <see cref="MinUniqueSample"/>;
+    /// each event once: overlapping windows sample some events twice).
     /// </summary>
     internal static IReadOnlyList<Property> Candidates(IReadOnlyList<LogEvent> spike, IReadOnlyList<LogEvent> baseline)
     {
         var attributes = new Dictionary<string, Tally>(StringComparer.Ordinal);
         var resource = new Dictionary<string, Tally>(StringComparer.Ordinal);
+        var inSpikeSample = spike.Select(e => e.Id).ToHashSet();
         foreach (var (sample, inSpike) in new[] { (spike, true), (baseline, false) })
         {
             foreach (var e in sample)
             {
+                // An event in both windows (they overlap) counts in both samples, but its value doesn't repeat.
+                var again = !inSpike && inSpikeSample.Contains(e.Id);
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var (key, value) in e.Attributes)
                 {
-                    Walk([key], value, inSpike, attributes, seen);
+                    Walk([key], value, inSpike, again, attributes, seen);
                 }
 
                 foreach (var (key, value) in e.Resource)
                 {
                     if (!BuiltInResourceKeys.Contains(key))
                     {
-                        Get(resource, key, [key]).Add(inSpike, value);
+                        Get(resource, key, [key]).Add(inSpike, again, value);
                     }
                 }
             }
@@ -411,14 +456,14 @@ public static class RateChangeEndpoints
         ];
     }
 
-    private static void Walk(string[] path, JsonElement value, bool inSpike, Dictionary<string, Tally> attributes, HashSet<string> seen)
+    private static void Walk(string[] path, JsonElement value, bool inSpike, bool again, Dictionary<string, Tally> attributes, HashSet<string> seen)
     {
         switch (value.ValueKind)
         {
             case JsonValueKind.Object when path.Length < PropertyCatalog.MaxDepth:
                 foreach (var property in value.EnumerateObject())
                 {
-                    Walk([.. path, property.Name], property.Value, inSpike, attributes, seen);
+                    Walk([.. path, property.Name], property.Value, inSpike, again, attributes, seen);
                 }
 
                 break;
@@ -426,7 +471,7 @@ public static class RateChangeEndpoints
                 var id = string.Join('\0', path); // keys can't hold NUL
                 if (seen.Add(id))
                 {
-                    Get(attributes, id, path).Add(inSpike, value.ValueKind == JsonValueKind.String ? "s" + value.GetString() : "j" + value.GetRawText());
+                    Get(attributes, id, path).Add(inSpike, again, value.ValueKind == JsonValueKind.String ? "s" + value.GetString() : "j" + value.GetRawText());
                 }
 
                 break;
@@ -444,9 +489,9 @@ public static class RateChangeEndpoints
     }
 
     private static IEnumerable<Tally> Top(IEnumerable<Tally> tallies, int count, (int Spike, int Baseline) sizes) =>
-        tallies.Where(t => !(t.AllDifferent && t.Events >= MinUniqueSample))
+        tallies.Where(t => !t.NearlyUnique)
             .Select(t => (Tally: t, Shift: t.Shift(sizes)))
-            .Where(t => t.Shift.Change >= MinChange)
+            .Where(t => t.Shift.Change > 0)
             .OrderByDescending(t => t.Shift.Z)
             .ThenByDescending(t => t.Shift.Change)
             .ThenByDescending(t => t.Tally.Events)
@@ -454,23 +499,28 @@ public static class RateChangeEndpoints
             .Take(count)
             .Select(t => t.Tally);
 
-    // A property's sampled values: how many events of each window's sample had each, and whether any value repeated.
+    // A property's sampled values: how many events of each window's sample had each, and how many events had it.
     private sealed class Tally(string[] path)
     {
         private readonly Dictionary<string, (int Spike, int Baseline)> _values = new(StringComparer.Ordinal);
 
         public string[] Path { get; } = path;
 
+        /// <summary>Sampled events with the property, each once.</summary>
         public int Events { get; private set; }
 
-        public bool AllDifferent { get; private set; } = true;
+        /// <summary>
+        /// Whether at least <see cref="NearlyUniqueShare"/> of its events had a value no other had (request ids), in at
+        /// least <see cref="MinUniqueSample"/> events.
+        /// </summary>
+        public bool NearlyUnique => Events >= MinUniqueSample && _values.Count >= NearlyUniqueShare * Events;
 
-        public void Add(bool inSpike, string value)
+        /// <summary>Counts <paramref name="value"/> in a window's sample; <paramref name="again"/>: an event already counted in the other.</summary>
+        public void Add(bool inSpike, bool again, string value)
         {
-            Events++;
+            Events += again ? 0 : 1;
             var (spike, baseline) = _values.GetValueOrDefault(value);
             _values[value] = inSpike ? (spike + 1, baseline) : (spike, baseline + 1);
-            AllDifferent &= spike + baseline == 0;
         }
 
         /// <summary>
@@ -541,6 +591,10 @@ public static class RateChangeEndpoints
             PropertyDto(property), value, labelled ? row[3] as string : null, count, baseline, share, baselineShare, share - baselineShare,
             baselineShare > 0 ? share / baselineShare : null, ZScore(count, events, baseline, baselineEvents));
     }
+
+    // A row's change in share: its spike events (column 1) over the spike's, less its baseline events (column 2) over the baseline's.
+    private static double Change(object?[] row, long events, long baselineEvents) =>
+        Share(Count(row[1]), events) - Share(Count(row[2]), baselineEvents);
 
     private static RateChangePropertyDto PropertyDto(Property property) => property switch
     {
@@ -640,11 +694,11 @@ public sealed class RateChangeGate : IDisposable
     private readonly SemaphoreSlim _analyses = new(Analyses);
 
     /// <summary>
-    /// A turn for an analysis once one is free, waiting at most half of <paramref name="timeout"/> (<c>Query:Timeout</c>;
-    /// as long as it takes when that is zero or less) so the analysis has the rest; null when none came free in time.
+    /// A turn for an analysis once one is free, waiting at most <paramref name="wait"/> (<see cref="Timeout.InfiniteTimeSpan"/>:
+    /// as long as it takes); null when none came free in time.
     /// </summary>
-    public async Task<Analysis?> EnterAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
-        await _analyses.WaitAsync(timeout > TimeSpan.Zero ? timeout / 2 : Timeout.InfiniteTimeSpan, cancellationToken) ? new Analysis(_analyses) : null;
+    public async Task<Analysis?> EnterAsync(TimeSpan wait, CancellationToken cancellationToken) =>
+        await _analyses.WaitAsync(wait, cancellationToken) ? new Analysis(_analyses) : null;
 
     public void Dispose() => _analyses.Dispose();
 
