@@ -32,6 +32,10 @@ Click a trace to open its waterfall (`/traces/<trace id>`): every span on a shar
 
 A trace with more than 10000 spans shows the earliest 10000.
 
+## Service performance
+
+**Services** shows request rate, errors and latency per service and operation, compared with the previous period, with a latency histogram whose bars open the matching traces. See [Service performance](/features/service-performance).
+
 ## How spans are stored
 
 | OTLP | Stored as |
@@ -49,3 +53,4 @@ An API key's applied properties are added to span attributes too; its minimum le
 
 - `GET /api/traces?filter=&from=&to=&sort=start|duration&limit=` → `{ traces, truncated }`
 - `GET /api/traces/{traceId}` → `{ traceId, spans, truncated }` (400 unless 32 hex digits, 404 if unknown)
+- `GET /api/traces/services` and `/api/traces/services/{service}/operations|latency|series` (see [Service performance](/features/service-performance#api))

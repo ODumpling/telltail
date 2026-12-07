@@ -1489,6 +1489,151 @@ export const traceQuery = (traceId: string) =>
     queryFn: () => getJson<Trace>(`/api/traces/${encodeURIComponent(traceId)}`),
   })
 
+/**
+ * Requests in a period: `rate` per second, `errorRate` the failed fraction, percentile durations in nanoseconds (the
+ * last two null without requests).
+ */
+export type RequestStats = {
+  requests: number
+  rate: number
+  errors: number
+  errorRate: number | null
+  p50Ns: number | null
+  p95Ns: number | null
+  p99Ns: number | null
+}
+
+/** A service or operation (`name` null: spans without a service) in the range and in the period as long before it. */
+export type PerformanceRow = { name: string | null; current: RequestStats; previous: RequestStats }
+
+/** List order of services and operations, the greatest first (`p95` is the slowest first). */
+export type PerformanceSort = 'requests' | 'errors' | 'errorRate' | 'p50' | 'p95' | 'p99'
+
+export const performanceSorts: readonly PerformanceSort[] = ['requests', 'errors', 'errorRate', 'p50', 'p95', 'p99']
+
+/** Requests over [`from`, `to`), compared with [`previousFrom`, `from`); `truncated` when the server left out rows. */
+export type ServicePerformance = { from: string; to: string; previousFrom: string; services: PerformanceRow[]; truncated: boolean }
+
+/**
+ * A service's operations, the service's own numbers (`total`) and the operation asked for's (`selected`, listed or not;
+ * null when none was asked for or it has no requests in either period).
+ */
+export type ServiceOperations = {
+  from: string
+  to: string
+  previousFrom: string
+  service: string
+  total: PerformanceRow
+  selected: PerformanceRow | null
+  operations: PerformanceRow[]
+  truncated: boolean
+}
+
+/** Requests with a duration in [`minNs`, `maxNs`) (no upper bound when null), in the range and the previous period. */
+export type LatencyBucket = { minNs: number; maxNs: number | null; current: number; previous: number }
+
+export type ServiceLatency = {
+  from: string
+  to: string
+  previousFrom: string
+  service: string
+  operation: string | null
+  buckets: LatencyBucket[]
+}
+
+/** The requests of each step with any, from `start`; the rate is over the part of the step in the range. */
+export type ServiceSeries = {
+  from: string
+  to: string
+  stepSeconds: number
+  service: string
+  operation: string | null
+  points: { start: string; stats: RequestStats }[]
+}
+
+const rangeParams = (range: TimeRange) => {
+  const bounds = resolveTimeRange(range)
+  const params = new URLSearchParams()
+  if (bounds.from) params.set('from', bounds.from)
+  if (bounds.to) params.set('to', bounds.to)
+  return params
+}
+
+// A service in a path: '/' escaped too (the server reads %2F back as '/').
+const servicePath = (service: string) => `/api/traces/services/${encodeURIComponent(service)}`
+
+/**
+ * Request rate, errors and latency per service in the time range and the period before it. Without a range the server
+ * reads the last hour (less when its maximum range is shorter). A relative range is resolved when it runs.
+ */
+export const servicePerformanceQuery = (range: TimeRange, sort: PerformanceSort = 'requests') =>
+  queryOptions({
+    queryKey: ['traces', 'services', { ...range, sort }],
+    queryFn: () => {
+      const params = rangeParams(range)
+      params.set('sort', sort)
+      return getJson<ServicePerformance>(`/api/traces/services?${params}`)
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+
+/**
+ * The key every query of one service's page starts with (its operations, latency and series): resetting it refetches
+ * them all.
+ */
+export const serviceQueriesKey = (service: string) => ['traces', 'services', service] as const
+
+/**
+ * As {@link servicePerformanceQuery}, per operation (span name) of one service; with `operation`, that operation's
+ * numbers as `selected` too (listed or not); at most `limit` operations (the server's default when undefined).
+ */
+export const serviceOperationsQuery = (
+  service: string,
+  range: TimeRange,
+  sort: PerformanceSort = 'requests',
+  operation?: string,
+  limit?: number,
+) =>
+  queryOptions({
+    queryKey: [...serviceQueriesKey(service), 'operations', { ...range, sort, operation, limit }],
+    queryFn: () => {
+      const params = rangeParams(range)
+      params.set('sort', sort)
+      if (operation !== undefined) params.set('operation', operation)
+      if (limit !== undefined) params.set('limit', String(limit))
+      return getJson<ServiceOperations>(`${servicePath(service)}/operations?${params}`)
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+
+/** A service's (or one operation's) latency histogram, in the range and the previous period. */
+export const serviceLatencyQuery = (service: string, operation: string | undefined, range: TimeRange) =>
+  queryOptions({
+    queryKey: [...serviceQueriesKey(service), 'latency', { ...range, operation }],
+    queryFn: () => {
+      const params = rangeParams(range)
+      if (operation !== undefined) params.set('operation', operation)
+      return getJson<ServiceLatency>(`${servicePath(service)}/latency?${params}`)
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+
+/** A service's (or one operation's) requests over time in the range. */
+export const serviceSeriesQuery = (service: string, operation: string | undefined, range: TimeRange) =>
+  queryOptions({
+    queryKey: [...serviceQueriesKey(service), 'series', { ...range, operation }],
+    queryFn: () => {
+      const params = rangeParams(range)
+      if (operation !== undefined) params.set('operation', operation)
+      return getJson<ServiceSeries>(`${servicePath(service)}/series?${params}`)
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+
 export type AlertOperator = '>' | '>=' | '<' | '<='
 
 export const alertOperators: readonly AlertOperator[] = ['>', '>=', '<', '<=']
@@ -2219,14 +2364,6 @@ export type MetricList = { metrics: MetricInfo[]; truncated: boolean }
 
 /** Attribute and resource attribute names on a metric's newest data points. */
 export type MetricAttributes = { attributes: string[]; resource: string[] }
-
-const rangeParams = (range: TimeRange) => {
-  const bounds = resolveTimeRange(range)
-  const params = new URLSearchParams()
-  if (bounds.from) params.set('from', bounds.from)
-  if (bounds.to) params.set('to', bounds.to)
-  return params
-}
 
 /** Metrics with a data point in the range, by name then type (`GET /api/metrics`). */
 export const metricsQuery = (range: TimeRange = {}) =>

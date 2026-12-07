@@ -58,6 +58,10 @@ See [Sending data](/ingest/).
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
 | `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |
 | `GET` | `/api/traces/{traceId}` | Read | One trace's spans → `{ traceId, spans, truncated }` |
+| `GET` | `/api/traces/services` | Read | [Service performance](/features/service-performance): requests, rate, errors, error rate and p50/p95/p99 per service in `from` (default an hour before `to`, or `Query:MaxRange` when shorter) to `to` (default now) and in the period as long before; `sort=requests\|errors\|errorRate\|p50\|p95\|p99`, `limit` (default and max 1000) → `{ from, to, previousFrom, services, truncated }` |
+| `GET` | `/api/traces/services/{service}/operations` | Read | The same per operation (span name) of the service, plus the service's own (`total`) and, given `operation`, that operation's (`selected`, listed or not; null without requests) → `{ from, to, previousFrom, service, total, selected, operations, truncated }` |
+| `GET` | `/api/traces/services/{service}/latency` | Read | The service's (or `operation`'s) latency histogram, log-scale buckets, both periods → `{ from, to, previousFrom, service, operation, buckets }` |
+| `GET` | `/api/traces/services/{service}/series` | Read | The service's (or `operation`'s) requests per step (at most 60) of the range → `{ from, to, stepSeconds, service, operation, points }` |
 
 ## Live tail
 
