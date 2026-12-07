@@ -105,4 +105,25 @@ internal sealed class FakeLdapDirectory : ILdapDirectory
             ? LdapResult.Succeeded(account.Entry)
             : new LdapResult(LdapOutcome.WrongPassword, Id: account.Entry.Id);
     }
+
+    /// <summary>The filters each lookup was given, filled in with its values (escaped).</summary>
+    public ConcurrentQueue<string> Lookups { get; } = new();
+
+    /// <summary>
+    /// Finds the account named by the first value (the account name, as the default Windows filter's
+    /// <c>sAMAccountName={0}</c> would); <paramref name="filter"/>, filled in, is recorded in <see cref="Lookups"/>.
+    /// </summary>
+    public Task<LdapResult> FindAsync(string filter, string[] values, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _calls);
+        Lookups.Enqueue(LdapFilter.Format(filter, values));
+        if (Unavailable)
+        {
+            return Task.FromResult(new LdapResult(LdapOutcome.Unavailable));
+        }
+
+        return Task.FromResult(_accounts.TryGetValue(values[0], out var account)
+            ? LdapResult.Succeeded(account.Entry)
+            : new LdapResult(LdapOutcome.UnknownUser));
+    }
 }
