@@ -31,8 +31,11 @@ namespace TellTail.Ingest.Text;
 /// that holds a message, an error, a reason or a level (<c>msg</c>, <c>*message</c>, <c>error</c>, <c>level</c>, ...) its
 /// text is masked like any other; a value that is only placeholders once masked is those (<c>"10.0.0.1"</c> is
 /// <c>"&lt;ip&gt;"</c>); a short plain word (<c>ok</c>, <c>miss</c>, <c>GET</c>) stays, unless its key names one of many
-/// things (<c>user</c>, <c>host</c>, <c>*_id</c>, ...); anything else (several words, a user agent, a name) varies whole:
-/// <c>&lt;str&gt;</c> when quoted, <c>&lt;*&gt;</c> when not.
+/// things (<c>user</c>, <c>host</c>, <c>*_id</c>, <c>sessionid</c>, <c>user.*</c>, <c>*_ip</c>, <c>*.login</c>,
+/// <c>owner</c>, <c>display_name</c>, ..., read word by word: <c>user.name</c>, <c>user_name</c> and <c>userName</c> alike);
+/// anything else (several words, a user agent, a name) varies whole: <c>&lt;str&gt;</c> when quoted, <c>&lt;*&gt;</c> when
+/// not, and an unquoted person's name with the capitalised words after it (<c>user_name=Alice Smith</c> is
+/// <c>user_name=&lt;*&gt;</c>).
 /// </para>
 /// <para>
 /// Deterministic and linear: one pass over the first <see cref="MaxInputLength"/> characters, where each position is
@@ -65,6 +68,11 @@ public static class MessageMasker
     private const int MaxIpv6Length = 45;
     private const int MaxPlainValueLength = 24;
 
+    // A person's name in an unquoted value (user_name=Alice Smith): at most this many words after the first, each at most
+    // this long (NameWords).
+    private const int MaxNameWords = 2;
+    private const int MaxNameWordLength = 24;
+
     // Longest key a key=value pair's value is told apart by (KeyBefore): longer keys are none of those below.
     private const int MaxKeyLength = 64;
 
@@ -80,10 +88,28 @@ public static class MessageMasker
     private static readonly string[] MessageKeys =
         ["msg", "message", "error", "err", "reason", "description", "detail", "event", "level", "lvl", "severity"];
 
-    // Keys whose value names one of many things (a user, a host, an id), so even a plain word varies: <str> or <*>; also
-    // any key ending in an id (_id, -id, .id, userId).
+    // Keys whose value names one of many things (a user, a host, an id), so even a plain word varies: <str> or <*>. Also
+    // (Kind) a key whose last word is one of IdentityWords or whose first word is one of UserWords, that ends in an id
+    // (user_id, trace-id, span.id, userId; or one of IdWords and "id": sessionid), or a person's name (PersonNameWords).
     private static readonly string[] IdentityKeys =
         ["user", "username", "userid", "uid", "name", "id", "host", "hostname", "ip", "email", "trace", "traceparent", "span", "session", "request"];
+
+    // Last words of a key that name a user, a host or someone: client_ip, service.host, actor.login, owner, account.
+    private static readonly string[] IdentityWords =
+        ["login", "email", "ip", "host", "hostname", "owner", "author", "actor", "account", "customer"];
+
+    // First words of a key about the user: user.name, user_email, userAgent, enduser.id.
+    private static readonly string[] UserWords = ["user", "enduser"];
+
+    // Words that are an id with "id" after them, in one word: sessionid, requestid, traceid.
+    private static readonly string[] IdWords =
+        ["session", "request", "trace", "span", "user", "client", "device", "correlation", "transaction", "account", "customer", "tenant"];
+
+    // Words that make "name" after them a person's name (display_name, firstName, owner.name, or one word: fullname). These
+    // words are listed rather than the names to keep: "name" after any other word says what something is (service.name,
+    // table_name, queue_name, event.name, span.name), and its value is kept when a plain word.
+    private static readonly string[] PersonNameWords =
+        ["user", "display", "first", "last", "middle", "full", "given", "family", "nick", "real", "owner", "customer", "author", "account"];
 
     /// <summary>
     /// <paramref name="message"/> with what varies masked (see <see cref="MessageMasker"/>): at most
@@ -367,15 +393,10 @@ public static class MessageMasker
             var after = i + 1 + token.Length;
             if (token.Length > 0 && (after == end || char.IsWhiteSpace(_text[after]) || (IsValueEnd(_text[after]) && _text[after] != '=')))
             {
-                return new Match(token.Length + 1, "=" + Unquoted(kind, _text[(i + 1)..after], token.Output));
+                return Unquoted(i, after, end, kind, token.Output);
             }
 
-            var stop = i + 1;
-            while (stop < end && !char.IsWhiteSpace(_text[stop]) && !IsValueEnd(_text[stop]))
-            {
-                stop++;
-            }
-
+            var stop = ValueEnd(i + 1, end);
             if (stop == i + 1)
             {
                 return default;
@@ -389,12 +410,97 @@ public static class MessageMasker
                 masked = text.ToString();
             }
 
-            return new Match(stop - i, "=" + Unquoted(kind, _text[(i + 1)..stop], masked));
+            return Unquoted(i, stop, end, kind, masked);
         }
 
-        // An unquoted value as its key says (Keyed): its text masked, or <*> when it varies whole.
-        private static string Unquoted(KeyKind kind, ReadOnlySpan<char> value, string masked) =>
-            kind == KeyKind.Message || IsMasked(masked) || (kind == KeyKind.Other && IsPlainWord(value)) ? masked : "<*>";
+        // Where an unquoted value starting at i ends: at whitespace or a character that ends a value (IsValueEnd), but a
+        // closing bracket whose opening one is in the value is in it too (route=/users/{id}, f=g(x)). Reads up to there.
+        private readonly int ValueEnd(int i, int end)
+        {
+            int parens = 0, squares = 0, braces = 0, angles = 0;
+            for (; i < end && !char.IsWhiteSpace(_text[i]); i++)
+            {
+                switch (_text[i])
+                {
+                    case '(':
+                        parens++;
+                        break;
+                    case '[':
+                        squares++;
+                        break;
+                    case '{':
+                        braces++;
+                        break;
+                    case '<':
+                        angles++;
+                        break;
+                    case ')' when parens > 0:
+                        parens--;
+                        continue;
+                    case ']' when squares > 0:
+                        squares--;
+                        continue;
+                    case '}' when braces > 0:
+                        braces--;
+                        continue;
+                    case '>' when angles > 0:
+                        angles--;
+                        continue;
+                }
+
+                if (IsValueEnd(_text[i]))
+                {
+                    break;
+                }
+            }
+
+            return i;
+        }
+
+        // The unquoted value [i + 1, stop) of the pair whose '=' is at i, masked to masked, as its key says (Keyed): its text
+        // masked, or <*> when it varies whole; for a person's name that varies whole, with the capitalised words after it
+        // (NameWords): user_name=Alice Smith is user_name=<*>.
+        private readonly Match Unquoted(int i, int stop, int end, KeyKind kind, string masked)
+        {
+            var value = kind == KeyKind.Message || IsMasked(masked) || (kind == KeyKind.Other && IsPlainWord(_text[(i + 1)..stop]))
+                ? masked
+                : "<*>";
+            if (kind == KeyKind.PersonName && value == "<*>")
+            {
+                stop = NameWords(stop, end);
+            }
+
+            return new Match(stop - i, "=" + value);
+        }
+
+        // Where the capitalised words of a person's name that go on at i end (the Smith of user_name=Alice Smith): at most
+        // MaxNameWords of them, each after a space or tab, an upper-case letter then letters, ' or - (O'Brien, McKay), not
+        // followed by a digit, '=' (the next pair's key), '_', '@', '/' or '\'. Reads a bounded number of characters.
+        private readonly int NameWords(int i, int end)
+        {
+            for (var words = 0; words < MaxNameWords; words++)
+            {
+                if (i + 1 >= end || _text[i] is not (' ' or '\t') || !char.IsUpper(_text[i + 1]))
+                {
+                    return i;
+                }
+
+                var j = i + 2;
+                while (j < end && j - i <= MaxNameWordLength && (char.IsLetter(_text[j]) || _text[j] is '\'' or '-'))
+                {
+                    j++;
+                }
+
+                if (j < end && (char.IsLetterOrDigit(_text[j]) || _text[j] is '=' or '_' or '@' or '/' or '\\'))
+                {
+                    return i;
+                }
+
+                i = j;
+            }
+
+            return i;
+        }
 
         // The key of a key=value pair whose '=' is at i: the characters before it that can be in one (at most MaxKeyLength
         // of them; a longer key is none of the listed ones, so empty).
@@ -1324,15 +1430,20 @@ public static class MessageMasker
 
     private static bool IsLowerAlphanumeric(char c) => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c);
 
-    // What a key's value is to its key (Keyed): a message, an identity, or anything else.
+    // What a key's value is to its key (Keyed): a message, an identity (a person's name is one, whose unquoted value can
+    // be several words: NameWords), or anything else.
     private enum KeyKind
     {
         Other,
         Message,
         Identity,
+        PersonName,
     }
 
-    // The kind of a key (any case).
+    // The kind of a key (any case). A key is read as words, split at any character not a letter or digit ('.', '_', '-')
+    // and where upper case starts (userName, requestID, HTTPHost): user.name, user_name and userName are the same key.
+    // Only the key itself is read, not the object it is in: {"user":{"login":"ada"}} is told apart by "login", and
+    // {"user":{"plan":"pro"}} keeps "pro".
     private static KeyKind Kind(ReadOnlySpan<char> key)
     {
         foreach (var name in MessageKeys)
@@ -1348,19 +1459,74 @@ public static class MessageMasker
             return KeyKind.Message;
         }
 
-        foreach (var name in IdentityKeys)
+        // The first, next to last and last words.
+        Range first = default, previous = default, last = default;
+        var words = 0;
+        for (var at = 0; at < key.Length;)
         {
-            if (key.Equals(name, StringComparison.OrdinalIgnoreCase))
+            if (!char.IsLetterOrDigit(key[at]))
             {
-                return KeyKind.Identity;
+                at++;
+                continue;
+            }
+
+            var from = at++;
+            while (at < key.Length && char.IsLetterOrDigit(key[at]) && !StartsWord(key, at))
+            {
+                at++;
+            }
+
+            (previous, last) = (last, from..at);
+            if (words++ == 0)
+            {
+                first = last;
             }
         }
 
-        // An id: after a separator (user_id, trace-id, span.id, ID) or a lower-case letter (userId, requestID).
-        return key.Length > 2 && key.EndsWith("id", StringComparison.OrdinalIgnoreCase)
-            && (key[^3] is '_' or '-' or '.' || (char.IsLower(key[^3]) && char.IsUpper(key[^2])))
+        if (words == 0)
+        {
+            return KeyKind.Other;
+        }
+
+        var lastWord = key[last];
+
+        // A person's name: user_name, display_name, firstName, user.name, owner_name, or one word: displayname, fullname.
+        // "name" after any other word says what something is and stays (service.name, table_name, event.name, job_name).
+        if ((words > 1 && lastWord.Equals("name", StringComparison.OrdinalIgnoreCase) && IsAny(key[previous], PersonNameWords))
+            || (lastWord.Length > 4 && lastWord.EndsWith("name", StringComparison.OrdinalIgnoreCase) && IsAny(lastWord[..^4], PersonNameWords)))
+        {
+            return KeyKind.PersonName;
+        }
+
+        // An id: the last of several words (user_id, trace-id, span.id, requestId, requestID), or one word that is an id's
+        // kind and "id" (sessionid, requestid, traceid).
+        var id = lastWord.Equals("id", StringComparison.OrdinalIgnoreCase)
+            ? words > 1
+            : lastWord.Length > 2 && lastWord.EndsWith("id", StringComparison.OrdinalIgnoreCase) && IsAny(lastWord[..^2], IdWords);
+
+        // Or a key about the user (user.email, user_agent, enduser.id), one whose last word names a host, a login or someone
+        // (client_ip, service.host, actor.login, owner, account), or one of the listed keys (name, trace, session).
+        return id || IsAny(key[first], UserWords) || IsAny(lastWord, IdentityWords) || IsAny(key, IdentityKeys)
             ? KeyKind.Identity
             : KeyKind.Other;
+    }
+
+    // Whether a word of a key starts at i (Kind): an upper-case letter after a lower-case one (userName), or before a
+    // lower-case one after another upper-case letter (HTTPHost, requestID).
+    private static bool StartsWord(ReadOnlySpan<char> key, int i) =>
+        char.IsUpper(key[i]) && (char.IsLower(key[i - 1]) || (char.IsUpper(key[i - 1]) && i + 1 < key.Length && char.IsLower(key[i + 1])));
+
+    private static bool IsAny(ReadOnlySpan<char> word, string[] words)
+    {
+        foreach (var name in words)
+        {
+            if (word.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsTokenCharacter(char c) => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-';

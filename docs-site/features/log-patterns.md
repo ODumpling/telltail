@@ -49,8 +49,18 @@ A key's value in JSON (`"key":"value"`, also between single quotes) and in `key=
 
 - Under a key that holds a message, an error, a reason or a level (`msg`, `message` or any key ending in `message`, `error`, `err`, `reason`, `description`, `detail`, `event`, `level`, `lvl`, `severity`; any case), the value is masked like any other text, so `{"msg":"request done"}` and `{"msg":"cache miss"}` are two patterns.
 - A value that is only placeholders once masked is those: `"host":"10.0.0.1:443"` is `"<ip>:<n>"`, `when=2026-12-07T10:00:00Z` is `when=<ts>`.
-- A short plain word (up to 24 letters, with `-` or `_` inside: `ok`, `failed`, `hit`, `miss`, `GET`) stays, so `status=ok` and `{"status":"failed"}` keep what they say; but not under a key that names one of many things: `user`, `username`, `userid`, `uid`, `name`, `id`, any key ending in an id (`user_id`, `trace-id`, `span.id`, `requestId`), `host`, `hostname`, `ip`, `email`, `trace`, `traceparent`, `span`, `session`, `request`.
-- Anything else varies whole: `<str>` when quoted, `<*>` when not. That is several words (`"user":"Alice Smith"`), a token with digits or `/ ( ; . :` (a user agent, `curl/8.4.0`, `main.go`, a URL) and a user's or host's name, so `user=alice` and `user=bob` share a pattern.
+- A short plain word (up to 24 letters, with `-` or `_` inside: `ok`, `failed`, `hit`, `miss`, `GET`) stays, so `status=ok` and `{"status":"failed"}` keep what they say; but not under a key that names one of many things. A key is read word by word, split at `.`, `_`, `-` and where upper case starts, so `user.name`, `user_name` and `userName` are the same key (any case). These keys name one of many things:
+  - `user`, `username`, `userid`, `uid`, `name`, `id`, `host`, `hostname`, `ip`, `email`, `trace`, `traceparent`, `span`, `session`, `request`;
+  - any key whose first word is `user` or `enduser` (`user.email`, `user_agent`, `enduser.id`);
+  - any key ending in an id: `user_id`, `trace-id`, `span.id`, `requestId`, or one word of `session`, `request`, `trace`, `span`, `user`, `client`, `device`, `correlation`, `transaction`, `account`, `customer` or `tenant` and `id` (`sessionid`, `requestid`);
+  - any key whose last word is `login`, `email`, `ip`, `host`, `hostname`, `owner`, `author`, `actor`, `account` or `customer` (`actor.login`, `client_ip`, `service.host`, `owner`);
+  - a person's name: `name` after `user`, `display`, `first`, `last`, `middle`, `full`, `given`, `family`, `nick`, `real`, `owner`, `customer`, `author` or `account` (`display_name`, `firstName`, or as one word, `fullname`). `name` after any other word says what something is and stays: `service.name=checkout`, `table_name=orders`, `queue_name`, `event.name`, `job_name`, `span.name`.
+
+  Only the key itself counts, not the object it is in: `{"user":{"login":"alice"}}` is `{"user":{"login":<str>}}` because of `login`, while `{"user":{"plan":"pro"}}` keeps `"pro"`.
+- Anything else varies whole: `<str>` when quoted, `<*>` when not. That is several words (`"user":"Alice Smith"`, and under any key: `"city":"New York"` is `"city":<str>`), a token with digits or `/ ( ; . :` (a user agent, `curl/8.4.0`, `main.go`, a URL) and a user's or host's name, so `user=alice` and `user=bob` share a pattern. An unquoted person's name takes up to two capitalised words after it, so `user_name=Alice Smith signed in` is `user_name=<*> signed in`.
+- A number is always `<n>`, whatever its key: `status=500` is `status=<n>` and `{"level":3}` is `{"level":<n>}`.
+
+An unquoted value ends at whitespace, a quote or one of `, ; & | ) ] } > =`, but a closing bracket whose opening one is in the value belongs to it: `route=/api/users/{id}` is `route=<*>`. Only `key=value` (and a quoted key followed by `:`) is a pair: `key: value` and `key:value` are plain text, masked like any other, so `user: alice` keeps `alice`.
 
 Runs of whitespace become one space. Only the first 4096 characters of a message are read, and a pattern is at most 500 characters (then `…`); a template longer than that is cut the same way.
 

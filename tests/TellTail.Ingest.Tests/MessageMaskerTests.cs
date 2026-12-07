@@ -102,6 +102,9 @@ public sealed class MessageMaskerTests
     [InlineData("url=https://example.com/a?b=1 ok", "url=<*> ok")]
     [InlineData("when=2026-12-07T10:00:00Z", "when=<ts>")]
     [InlineData("ids=1,2,3 next", "ids=<n> next")]
+    // A closing bracket whose opening one is in the value is in it too.
+    [InlineData("route=/api/users/{id} hit", "route=<*> hit")]
+    [InlineData("f=g(x) list=[a] (k=v) {k=v}", "f=<*> list=<*> (k=v) {k=v}")]
     // Whitespace.
     [InlineData("  Several   spaces\tand\r\nlines  ", "Several spaces and lines")]
     [InlineData("", "")]
@@ -194,6 +197,34 @@ public sealed class MessageMaskerTests
         }
     }
 
+    [Theory]
+    // A person's name, a login, an owner, a user's anything: one pattern for every user, not one each.
+    [InlineData("user_name=Alice Smith signed in", "user_name=<*> signed in")]
+    [InlineData("user_name=Jean-Luc O'Brien Smith Jones, done", "user_name=<*> Jones, done")]
+    [InlineData("user_name=Alice status=ok Bob=1", "user_name=<*> status=ok Bob=<n>")]
+    [InlineData("user.name=alice userName=alice USER_NAME=alice", "user.name=<*> userName=<*> USER_NAME=<*>")]
+    [InlineData("display_name=Alice first_name=Alice lastName=Smith fullname=Alice displayname=Alice", "display_name=<*> first_name=<*> lastName=<*> fullname=<*> displayname=<*>")]
+    [InlineData("{\"user\":{\"login\":\"alice\"}}", "{\"user\":{\"login\":<str>}}")]
+    [InlineData("owner=alice account=alice login=alice actor=alice author=alice customer=acme", "owner=<*> account=<*> login=<*> actor=<*> author=<*> customer=<*>")]
+    [InlineData("actor.login=alice client_ip=local service.host=web repo_owner=alice", "actor.login=<*> client_ip=<*> service.host=<*> repo_owner=<*>")]
+    [InlineData("user.email=alice user_agent=curl enduser.role=admin userRole=admin", "user.email=<*> user_agent=<*> enduser.role=<*> userRole=<*>")]
+    [InlineData("sessionid=abcdef traceid=abc spanid=abc userid=abc clientid=abc deviceid=abc", "sessionid=<*> traceid=<*> spanid=<*> userid=<*> clientid=<*> deviceid=<*>")]
+    [InlineData("{\"requestid\":\"abcxyz\",\"SessionID\":\"abc\",\"x-request-id\":\"abc\"}", "{\"requestid\":<str>,\"SessionID\":<str>,\"x-request-id\":<str>}")]
+    // Names that say what something is stay, as do keys that only end in "id" or "name" letters.
+    [InlineData("service.name=checkout table_name=orders queue_name=emails event.name=click job_name=nightly span.name=GET", "service.name=checkout table_name=orders queue_name=emails event.name=click job_name=nightly span.name=GET")]
+    [InlineData("serviceName=checkout rename=done valid=yes paid=yes android=yes hostile=no", "serviceName=checkout rename=done valid=yes paid=yes android=yes hostile=no")]
+    [InlineData("service.name=Checkout Started", "service.name=Checkout Started")]
+    // Only the key itself is read, not the object it is in.
+    [InlineData("{\"user\":{\"plan\":\"pro\"}}", "{\"user\":{\"plan\":\"pro\"}}")]
+    // A number is <n> under any key, several quoted words <str>; key: value is plain text.
+    [InlineData("{\"level\":3,\"status\":500} status=500", "{\"level\":<n>,\"status\":<n>} status=<n>")]
+    [InlineData("{\"city\":\"New York\"}", "{\"city\":<str>}")]
+    [InlineData("user: alice user:alice", "user: alice user:alice")]
+    public void Keys_are_read_word_by_word(string message, string expected)
+    {
+        Assert.Equal(expected, MessageMasker.Mask(message));
+    }
+
     [Fact]
     public void Masks_real_world_lines()
     {
@@ -276,6 +307,9 @@ public sealed class MessageMaskerTests
         { "pair urls", string.Concat(Enumerable.Repeat("k=a://", 683)) + ":" },
         { "pair windows paths", string.Concat(Enumerable.Repeat("k=C:\a", 683)) + "." },
         { "pair url punctuation", string.Concat(Enumerable.Repeat("k=a://", 300)) + new string('.', 2000) + "x" },
+        { "pair brackets", "k=" + string.Concat(Enumerable.Repeat("({[<", 25_000)) },
+        { "pair closing brackets", string.Concat(Enumerable.Repeat("k=(a)}", 20_000)) },
+        { "name words", string.Concat(Enumerable.Repeat("user_name=Ab Cd Ef Gh ", 5_000)) },
         { "keys", string.Concat(Enumerable.Repeat("{\"a\":", 20_000)) },
         { "keyed values", string.Concat(Enumerable.Repeat("\"a\": \"", 20_000)) },
         { "name digits", string.Concat(Enumerable.Repeat("ab1", 30_000)) },
