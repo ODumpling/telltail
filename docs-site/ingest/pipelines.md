@@ -1,6 +1,6 @@
 # Parsing pipelines
 
-Plain-text messages are opaque: you can search their text, but there are no fields to filter, group or chart on. A parsing pipeline turns them into structured events as they arrive: it extracts fields from the message, parses JSON or `key=value` pairs embedded in it, sets the timestamp and level from what the text says, and renames, removes or sets properties.
+Plain-text messages are opaque: you can search their text, but there are no fields to filter, group or chart on. A parsing pipeline turns them into structured events as they arrive: it extracts fields from the message, parses JSON or `key=value` pairs embedded in it, sets the timestamp and level from what the text says, renames, removes or sets properties, and [enriches](/ingest/enrichment) events with IP locations, parsed user agents and values from lookup tables.
 
 Admins edit pipelines under **Settings › Pipelines**: the global pipeline, or one API key's own pipeline (pick the key in **Pipeline for**). The **Test** pane runs a sample line or event through the pipeline being edited, before you save it, and shows what each processor did.
 
@@ -25,6 +25,9 @@ Processors name the fields they read and write. A field is a built-in, `@Message
 | [`set`](#rename-remove-and-set) | Sets a field to a value, or to another field's value | `field`, `value` or `copyFrom` |
 | [`timestamp`](#timestamp) | Sets `@Timestamp` from a field | `field`, `formats` (default `iso8601`), `timeZone` |
 | [`level`](#level) | Sets `@Level` from a field | `field` (default `@Level`), `mapping` |
+| [`geoip`](/ingest/enrichment#ip-geolocation-geoip) | Looks an IP address up in local GeoIP databases | `field`, `target` |
+| [`useragent`](/ingest/enrichment#user-agents-useragent) | Parses a `User-Agent` header | `field`, `target` |
+| [`lookup`](/ingest/enrichment#lookup-tables-lookup) | Copies columns of an uploaded lookup table's matching row | `field`, `table`, `keyColumn`, `columns`, `prefix`, `ignoreCase` |
 
 A processor whose field is missing (or null) does nothing; that isn't a failure.
 
@@ -119,6 +122,10 @@ Reads `field` (default `@Level` itself) and sets `@Level`: the value is looked u
 { "type": "level", "field": "severity", "mapping": { "notice": "Information", "alert": "Fatal", "50": "Error" } }
 ```
 
+### geoip, useragent and lookup
+
+The enrichment processors add what the event doesn't say itself: an IP address's location and network, a user agent's browser and device, and values from an uploaded table. See [Enrichment](/ingest/enrichment).
+
 ## Global and key pipelines
 
 There are two pipelines, run in turn on each event:
@@ -158,7 +165,7 @@ global[2] extract: the pattern didn't match
 
 Several failures on one event are joined with `; `. Find them with `has(PipelineError)`; later processors' conditions can test it too. Messages never quote the event's values. The attribute only holds this run's failures: a `PipelineError` the event arrived with (sent by a client, or parsed by a `json` processor) is replaced when a processor fails, never added to, so it can't be passed off as part of the pipeline's own; with no failure, it is stored as sent.
 
-What fails: a pattern that doesn't match or times out, fewer parts than columns, no JSON object, no `key=value` pair, a time no format reads, a level that isn't one, and setting a built-in to an object or array. A field that is missing isn't a failure: the processor does nothing.
+What fails: a pattern that doesn't match or times out, fewer parts than columns, no JSON object, no `key=value` pair, a time no format reads, a level that isn't one, text a `geoip` processor can't read as an IP address, and setting a built-in to an object or array. A field that is missing isn't a failure: the processor does nothing.
 
 The pipelines have **250 ms per event** (the global and the key's pipeline together). Once that runs out, the processors left don't run on that event; it is stored as they left it and tagged `global[3]: time budget exceeded, it and later processors didn't run` (and counted in `telltail.ingest.pipeline.budget_exceeded`). With linear-time patterns capped at 64 KiB of text, a pipeline needs many slow processors to get there. The budget is per event, not per request: a batch can spend up to 250 ms × its number of events in the pipelines.
 

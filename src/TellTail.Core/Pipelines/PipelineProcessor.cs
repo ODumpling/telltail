@@ -24,6 +24,9 @@ namespace TellTail.Core.Pipelines;
 [JsonDerivedType(typeof(SetProcessor), SetProcessor.TypeName)]
 [JsonDerivedType(typeof(TimestampProcessor), TimestampProcessor.TypeName)]
 [JsonDerivedType(typeof(LevelProcessor), LevelProcessor.TypeName)]
+[JsonDerivedType(typeof(GeoIpProcessor), GeoIpProcessor.TypeName)]
+[JsonDerivedType(typeof(UserAgentProcessor), UserAgentProcessor.TypeName)]
+[JsonDerivedType(typeof(LookupProcessor), LookupProcessor.TypeName)]
 public abstract record PipelineProcessor
 {
     /// <summary>The type's name, as stored and in the API (<c>extract</c>, <c>split</c>, ...).</summary>
@@ -191,6 +194,79 @@ public sealed record LevelProcessor : PipelineProcessor
 
     /// <summary>Values (text, or numbers as written) to canonical level names.</summary>
     public IReadOnlyDictionary<string, string> Mapping { get; init; } = new Dictionary<string, string>();
+}
+
+/// <summary>
+/// Looks up an IP address (text, optionally with a port: <c>203.0.113.9:443</c>, <c>[2001:db8::1]:443</c>) in the
+/// server's GeoIP databases (MaxMind DB files, see the <c>Enrichment:GeoIp</c> settings) and stores what they know as an
+/// object in <see cref="Target"/>: country, region, city, location, and the network's ASN. Private, loopback and
+/// reserved addresses, and ones the databases don't know, store nothing. Fails when the text isn't an IP address.
+/// </summary>
+public sealed record GeoIpProcessor : PipelineProcessor
+{
+    public const string TypeName = "geoip";
+
+    /// <summary>Put after the source field's name (its <c>@</c> left out) when <see cref="Target"/> isn't set.</summary>
+    public const string TargetSuffix = "_geo";
+
+    [JsonIgnore]
+    public override string Type => TypeName;
+
+    public string Field { get; init; } = "";
+
+    /// <summary>The attribute the object is stored in; null: the field's name with <see cref="TargetSuffix"/>.</summary>
+    public string? Target { get; init; }
+}
+
+/// <summary>
+/// Parses a user agent string into the browser, operating system and device it names, stored as an object in
+/// <see cref="Target"/>. Parts it can't tell are left out; a string it can tell nothing about stores nothing.
+/// </summary>
+public sealed record UserAgentProcessor : PipelineProcessor
+{
+    public const string TypeName = "useragent";
+
+    /// <summary>Put after the source field's name (its <c>@</c> left out) when <see cref="Target"/> isn't set.</summary>
+    public const string TargetSuffix = "_ua";
+
+    [JsonIgnore]
+    public override string Type => TypeName;
+
+    public string Field { get; init; } = "";
+
+    /// <summary>The attribute the object is stored in; null: the field's name with <see cref="TargetSuffix"/>.</summary>
+    public string? Target { get; init; }
+}
+
+/// <summary>
+/// Looks the field's value up in an uploaded lookup table (CSV): the first row whose <see cref="KeyColumn"/> equals it
+/// sets an attribute for each of <see cref="Columns"/> (all the other columns when empty), named
+/// <see cref="Prefix"/> + the column's name. Values are text; empty cells set nothing. A value with no row does nothing.
+/// </summary>
+public sealed record LookupProcessor : PipelineProcessor
+{
+    public const string TypeName = "lookup";
+
+    [JsonIgnore]
+    public override string Type => TypeName;
+
+    /// <summary>The field whose value is the key.</summary>
+    public string Field { get; init; } = "";
+
+    /// <summary>The lookup table's name.</summary>
+    public string Table { get; init; } = "";
+
+    /// <summary>The table's column the key is matched against.</summary>
+    public string KeyColumn { get; init; } = "";
+
+    /// <summary>The columns to copy; empty copies every column but the key column.</summary>
+    public IReadOnlyList<string> Columns { get; init; } = [];
+
+    /// <summary>Put before each column's name to make its attribute name.</summary>
+    public string Prefix { get; init; } = "";
+
+    /// <summary>Whether keys match ignoring case.</summary>
+    public bool IgnoreCase { get; init; }
 }
 
 

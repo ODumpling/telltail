@@ -86,6 +86,9 @@ public static class AuditActions
     public const string IngestFilterUpdate = "ingest_filter.update";
     public const string ApiKeyPipelineUpdate = "apikey.pipeline_update";
     public const string PipelineUpdate = "pipeline.update";
+    public const string LookupTableCreate = "lookup_table.create";
+    public const string LookupTableUpdate = "lookup_table.update";
+    public const string LookupTableDelete = "lookup_table.delete";
     public const string RetentionUpdate = "retention.update";
     public const string RetentionRun = "retention.run";
     public const string AlertCreate = "alert.create";
@@ -157,5 +160,6 @@ public static class AuditTargets
     public const string ForwardingOutput = "forwarding_output";
     public const string HttpCheck = "http_check";
     public const string PluginInstance = "plugin_instance";
+    public const string LookupTable = "lookup_table";
     public const string Metadata = "metadata";
 }
