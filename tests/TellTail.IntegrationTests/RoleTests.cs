@@ -40,6 +40,7 @@ public sealed class RoleTests : IAsyncDisposable
         { "GET", "/api/events/0193a5c2-7d1e-7c3a-8f00-123456789abc", 401, 404, 404, 404 },
         { "POST", "/api/query", 401, 200, 200, 200 },
         { "GET", "/api/admin/storage", 401, 200, 200, 200 },
+        { "GET", "/api/admin/storage/usage?by=service", 401, 403, 403, 200 },
         { "GET", "/api/apikeys", 401, 403, 403, 200 },
         { "POST", "/api/apikeys", 401, 403, 403, 201 },
         { "DELETE", "/api/apikeys/999", 401, 403, 403, 404 },

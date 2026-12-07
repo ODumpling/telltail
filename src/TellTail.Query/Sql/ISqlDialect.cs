@@ -171,6 +171,18 @@ public interface ISqlDialect
     string Length(string text);
 
     /// <summary>
+    /// SQL expression: the size of <paramref name="text"/> in bytes as UTF-8 (a JSON column's text too), as a 64-bit
+    /// integer; NULL for NULL.
+    /// </summary>
+    string ByteLength(string text);
+
+    /// <summary>
+    /// SQL expression: the total size in bytes as UTF-8 of the keys and values of the text-to-text map
+    /// <paramref name="column"/>, as a 64-bit integer; 0 for an empty map.
+    /// </summary>
+    string MapByteLength(string column);
+
+    /// <summary>
     /// SQL expression: the code points of <paramref name="text"/> from <paramref name="start"/> (a placeholder bound to an
     /// <see cref="SqlType.Integer"/> of 1 or more; 1 is the first), at most <paramref name="length"/> of them (an
     /// <see cref="SqlType.Integer"/> placeholder of 0 or more; all the rest when null); empty past the end.

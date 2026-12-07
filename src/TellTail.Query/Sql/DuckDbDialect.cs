@@ -88,6 +88,12 @@ public sealed class DuckDbDialect : ISqlDialect
     // length counts code points (length_grapheme counts what readers see as characters).
     public string Length(string text) => $"CAST(length({text}) AS DOUBLE)";
 
+    // strlen counts bytes; a JSON value (in the hot table or a segment) is measured as its text.
+    public string ByteLength(string text) => $"CAST(strlen(CAST({text} AS VARCHAR)) AS BIGINT)";
+
+    public string MapByteLength(string column) =>
+        $"CAST(coalesce(list_sum(list_transform(map_entries({column}), lambda tql_m: strlen(tql_m.key) + strlen(tql_m.value))), 0) AS BIGINT)";
+
     public string Substring(string text, string start, string? length) =>
         length is null ? $"substring({text}, {start})" : $"substring({text}, {start}, {length})";
 
