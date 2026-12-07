@@ -1,5 +1,6 @@
 using System.Text.Json;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Traces;
 using TellTail.Data.ApiKeys;
 
@@ -36,6 +37,13 @@ public static class ApiKeyIngest
     {
         var applied = AppliedProperties(key);
         return [.. spans.Select(s => s with { Attributes = Merge(s.Attributes, applied), ApiKeyId = (uint)key.Id })];
+    }
+
+    /// <summary>Adds the key's applied properties to each metric data point's attributes and stamps the key id (minimum level doesn't apply).</summary>
+    public static IReadOnlyList<MetricPoint> Apply(IReadOnlyList<MetricPoint> points, ApiKey key)
+    {
+        var applied = AppliedProperties(key);
+        return [.. points.Select(p => p with { Attributes = Merge(p.Attributes, applied), ApiKeyId = (uint)key.Id })];
     }
 
     private static List<(string Key, JsonElement Value)> AppliedProperties(ApiKey key) =>

@@ -28,10 +28,12 @@ export function RetentionRunSummary({ run }: { run: RetentionRun | null }) {
 
   const rewritten = run.segmentsRewritten ?? 0
   const spans = run.spansDeleted ?? 0
-  const events = run.rowsDeleted - spans
+  const points = run.metricPointsDeleted ?? 0
+  const events = run.rowsDeleted - spans - points
   const counts = [
-    ...(events > 0 || spans === 0 ? [`${formatCount(events)} ${events === 1 ? 'event' : 'events'}`] : []),
+    ...(events > 0 || spans + points === 0 ? [`${formatCount(events)} ${events === 1 ? 'event' : 'events'}`] : []),
     ...(spans > 0 ? [`${formatCount(spans)} ${spans === 1 ? 'span' : 'spans'}`] : []),
+    ...(points > 0 ? [`${formatCount(points)} metric ${points === 1 ? 'data point' : 'data points'}`] : []),
     formatBytes(run.bytesDeleted),
   ]
   const segments = (count: number) => `${formatCount(count)} ${count === 1 ? 'segment' : 'segments'}`

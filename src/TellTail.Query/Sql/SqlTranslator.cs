@@ -904,6 +904,9 @@ public static partial class SqlTranslator
             return parameter;
         }
 
+        /// <summary>Binds a value the caller supplies (not query text), returning its placeholder.</summary>
+        public string BindValue(object value, SqlType type) => Bind(value, type);
+
         private string Bind(object value, SqlType type)
         {
             var name = prefix + Parameters.Count;

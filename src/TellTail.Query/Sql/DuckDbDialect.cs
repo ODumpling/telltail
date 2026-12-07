@@ -71,6 +71,33 @@ public sealed class DuckDbDialect : ISqlDialect
     public string FirstValue(string value, string order, bool last) =>
         $"{(last ? "arg_max" : "arg_min")}({value}, {order}) FILTER (WHERE {value} IS NOT NULL)";
 
+    public string Previous(string expression, string partition, string order) =>
+        $"lag({expression}) OVER (PARTITION BY {partition} ORDER BY {order})";
+
+    // Lists are 1-based; past the end an index reads NULL.
+    public string SubtractArrays(string left, string right) =>
+        $"list_transform(range(1, len({left}) + 1), lambda tql_i: {left}[tql_i] - coalesce({right}[tql_i], 0))";
+
+    // No element-wise sum aggregate: each array unnested with its positions (0, a placeholder, so a group whose arrays
+    // are all empty still has a row), summed per group, layout and position, then rebuilt in position order. The layout
+    // (a list) would be hashed and compared in every unnested row as a key, so each group's layouts are numbered first
+    // (tql_id) and only the number is unnested; the layout, min and max are joined back per group and number.
+    public string SumArrays(string source, IReadOnlyList<string> keys, string layout, string array, string min, string max)
+    {
+        var k = string.Concat(keys.Select(key => key + ", "));
+        var partition = keys.Count == 0 ? "" : $"PARTITION BY {string.Join(", ", keys)} ";
+        var join = string.Concat(keys.Select(key => $" AND tql_g.{key} IS NOT DISTINCT FROM tql_l.{key}"));
+        return $"WITH tql_p AS MATERIALIZED (SELECT {k}{layout}, {min} AS tql_lo, {max} AS tql_hi, {array} AS tql_a, "
+            + $"dense_rank() OVER ({partition}ORDER BY {layout}) AS tql_id FROM {source}) "
+            + $"SELECT {string.Concat(keys.Select(key => $"tql_g.{key}, "))}tql_l.{layout}, tql_g.tql_sum, tql_l.tql_min, tql_l.tql_max FROM ("
+            + $"SELECT {k}tql_id, list(coalesce(tql_s, 0) ORDER BY tql_i) FILTER (WHERE tql_i > 0) AS tql_sum FROM ("
+            + $"SELECT {k}tql_id, tql_i, CAST(sum(tql_v) AS DOUBLE) AS tql_s FROM ("
+            + $"SELECT {k}tql_id, unnest(range(len(tql_a) + 1)) AS tql_i, unnest(list_prepend(NULL, tql_a)) AS tql_v FROM tql_p"
+            + $") GROUP BY {k}tql_id, tql_i) GROUP BY {k}tql_id) AS tql_g JOIN ("
+            + $"SELECT {k}tql_id, any_value({layout}) AS {layout}, min(tql_lo) AS tql_min, max(tql_hi) AS tql_max FROM tql_p GROUP BY {k}tql_id"
+            + $") AS tql_l ON tql_g.tql_id = tql_l.tql_id{join}";
+    }
+
     public string JsonTextNumber(string text) => $"TRY_CAST({text} AS DOUBLE)";
 
     public string JsonInteger(string column, string path, IReadOnlyList<string> keys) =>

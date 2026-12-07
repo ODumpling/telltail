@@ -133,6 +133,30 @@ public interface ISqlDialect
     /// </summary>
     string FirstValue(string value, string order, bool last);
 
+    /// <summary>
+    /// SQL window expression: <paramref name="expression"/> in the previous row of the window partitioned by
+    /// <paramref name="partition"/> and ordered by <paramref name="order"/> (column lists). What the first row of a
+    /// partition reads is unspecified (NULL or the type's default): callers tell the first row apart with <c>row_number()</c>.
+    /// </summary>
+    string Previous(string expression, string partition, string order);
+
+    /// <summary>
+    /// SQL expression: integer array <paramref name="left"/> minus <paramref name="right"/> element by element, as long
+    /// as <paramref name="left"/>; an element <paramref name="right"/> doesn't have counts 0. Each side is a column.
+    /// </summary>
+    string SubtractArrays(string left, string right);
+
+    /// <summary>
+    /// SQL query: the rows of relation <paramref name="source"/> grouped by the columns <paramref name="keys"/> and
+    /// <paramref name="layout"/> (a column that can be a long list, such as bucket bounds), selecting the keys and the
+    /// layout, then <c>tql_sum</c>: the element-by-element sum of the integer arrays <paramref name="array"/> (an
+    /// expression of a row's columns; a shorter array counts 0 past its end) as doubles, so no sum overflows, as long as
+    /// the longest (NULL or empty without elements); then <c>tql_min</c> and <c>tql_max</c>, the least of column
+    /// <paramref name="min"/> and the largest of column <paramref name="max"/>. Memory is bounded by the groups and
+    /// their arrays' length, not by the rows.
+    /// </summary>
+    string SumArrays(string source, IReadOnlyList<string> keys, string layout, string array, string min, string max);
+
     /// <summary>SQL expression: JSON <paramref name="text"/> as a number when it is one, else NULL.</summary>
     string JsonTextNumber(string text);
 

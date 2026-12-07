@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TellTail.Core.Events;
+using TellTail.Core.Metrics;
 using TellTail.Core.Redaction;
 using TellTail.Core.Traces;
 
@@ -134,6 +135,58 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
         }
 
         return result ?? spans;
+    }
+
+    public IReadOnlyList<MetricPoint> Apply(IReadOnlyList<MetricPoint> points)
+    {
+        if (IsEmpty)
+        {
+            return points;
+        }
+
+        List<MetricPoint>? result = null;
+        for (var i = 0; i < points.Count; i++)
+        {
+            var redacted = Redact(points[i]);
+            if (result is null && !ReferenceEquals(redacted, points[i]))
+            {
+                result = new List<MetricPoint>(points.Count);
+                for (var j = 0; j < i; j++)
+                {
+                    result.Add(points[j]);
+                }
+            }
+
+            result?.Add(redacted);
+        }
+
+        return result ?? points;
+    }
+
+    /// <summary>A data point's attributes and resource attributes, as a span's (its series follows what is stored).</summary>
+    public MetricPoint Redact(MetricPoint point)
+    {
+        List<string>? secrets = null;
+        var attributes = RedactAttributes(point.Attributes, ref secrets);
+        var resource = RedactResource(point.Resource, ref secrets);
+        if (attributes is null && resource is null)
+        {
+            return point;
+        }
+
+        if (secrets is not null)
+        {
+            attributes = Scrub(attributes ?? new Dictionary<string, JsonElement>(point.Attributes, StringComparer.Ordinal), secrets);
+            resource = Scrub(resource ?? new Dictionary<string, string>(point.Resource, StringComparer.Ordinal), secrets);
+        }
+
+        return point with
+        {
+            Attributes = attributes ?? point.Attributes,
+            Resource = resource ?? point.Resource,
+            Service = Scrub(Derived(point.Service, point.Resource, ServiceKeys), secrets),
+            Environment = Scrub(Derived(point.Environment, point.Resource, EnvironmentKeys), secrets),
+        };
     }
 
     public LogEvent Redact(LogEvent e)

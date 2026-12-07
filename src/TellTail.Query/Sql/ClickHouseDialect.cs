@@ -132,6 +132,22 @@ public sealed class ClickHouseDialect : ISqlDialect
     public string FirstValue(string value, string order, bool last) =>
         $"{(last ? "argMaxIf" : "argMinIf")}(toNullable({value}), {order}, {value} IS NOT NULL)";
 
+    // lagInFrame reads within the frame, so the frame is the partition up to this row.
+    public string Previous(string expression, string partition, string order) =>
+        $"lagInFrame({expression}, 1) OVER (PARTITION BY {partition} ORDER BY {order} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+
+    // Past the end an index reads the type's default, 0.
+    public string SubtractArrays(string left, string right) =>
+        $"arrayMap(tql_i -> {left}[tql_i] - {right}[tql_i], arrayEnumerate({left}))";
+
+    // sumForEach keeps one running array per group; Int64 sums would wrap, so the elements are summed as Float64.
+    public string SumArrays(string source, IReadOnlyList<string> keys, string layout, string array, string min, string max)
+    {
+        var k = string.Concat(keys.Select(key => key + ", "));
+        return $"SELECT {k}{layout}, sumForEach(arrayMap(tql_x -> toFloat64(tql_x), {array})) AS tql_sum, min({min}) AS tql_min, max({max}) AS tql_max "
+            + $"FROM {source} GROUP BY {k}{layout}";
+    }
+
     public string JsonTextNumber(string text) => $"toFloat64OrNull({text})";
 
     // The leaf's type is read from the column itself: JSONExtractRaw writes a whole double as an integer (1.0 → 1),

@@ -61,6 +61,23 @@ const usage: StorageUsage = {
       }),
     ],
   },
+  metrics: {
+    totalRows: 40_000,
+    totalBytes: 256 * 1024,
+    hotRows: 10_000,
+    segmentCount: 1,
+    segmentRows: 30_000,
+    segmentBytes: 128 * 1024,
+    segments: [
+      segment({
+        id: 'm',
+        path: 'segments/metrics/2026/12/03/seg-m.parquet',
+        rows: 30_000,
+        bytes: 128 * 1024,
+        services: ['checkout'],
+      }),
+    ],
+  },
   lastRetentionRun: null,
 }
 
@@ -80,14 +97,18 @@ describe('Settings > Storage', () => {
     expect(stat('Total events')).toHaveTextContent((1_250_000).toLocaleString())
     expect(stat('Total spans')).toHaveTextContent((7_000).toLocaleString())
     expect(stat('On disk')).toHaveTextContent('3.5 MB')
-    expect(stat('Hot table')).toHaveTextContent((252_000).toLocaleString())
+    expect(stat('Metric data points')).toHaveTextContent((40_000).toLocaleString())
+    expect(stat('Metric data points')).toHaveTextContent('Hot table and segments · 256 KB')
+    expect(stat('Hot table')).toHaveTextContent((262_000).toLocaleString())
     expect(stat('Hot table')).toHaveTextContent(
-      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans not yet sealed · 1.0 MB`,
+      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans · ${(10_000).toLocaleString()} metric data points not yet sealed · 1.0 MB`,
     )
     expect(stat('Event segments')).toHaveTextContent(/^Event segments2/)
     expect(stat('Event segments')).toHaveTextContent(`${(1_000_000).toLocaleString()} events · 2.0 MB`)
     expect(stat('Span segments')).toHaveTextContent(/^Span segments1/)
     expect(stat('Span segments')).toHaveTextContent(`${(5_000).toLocaleString()} spans · 512 KB`)
+    expect(stat('Metric segments')).toHaveTextContent(/^Metric segments1/)
+    expect(stat('Metric segments')).toHaveTextContent(`${(30_000).toLocaleString()} data points · 128 KB`)
 
     expect(rows).toHaveLength(3)
     const newest = rows[1]
@@ -107,6 +128,26 @@ describe('Settings > Storage', () => {
     const [spanRow] = within(spanSegments).getAllByRole('row').slice(1)
     expect(within(spanRow).getAllByRole('cell')[1]).toHaveTextContent((5_000).toLocaleString())
     expect(within(spanRow).getAllByRole('cell')[3]).toHaveTextContent('gateway')
+
+    const metricSegments = screen.getByRole('table', { name: 'Metric segments' })
+    expect(within(metricSegments).getByRole('columnheader', { name: 'Data points' })).toBeInTheDocument()
+    const [metricRow] = within(metricSegments).getAllByRole('row').slice(1)
+    expect(within(metricRow).getAllByRole('cell')[1]).toHaveTextContent((30_000).toLocaleString())
+  })
+
+  it('shows zero metric data points when there are none, like spans', async () => {
+    const none = { totalRows: 0, totalBytes: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] }
+    stubStorage({ ...usage, metrics: none })
+
+    renderApp('/settings/storage')
+
+    await screen.findByRole('table', { name: 'Event segments' })
+    expect(stat('Metric data points')).toHaveTextContent(/^Metric data points0/)
+    expect(stat('Hot table')).toHaveTextContent(
+      `${(250_000).toLocaleString()} events · ${(2_000).toLocaleString()} spans · 0 metric data points not yet sealed · 1.0 MB`,
+    )
+    expect(stat('Metric segments')).toHaveTextContent(/^Metric segments0/)
+    expect(screen.getByText('No sealed metric segments yet.')).toBeInTheDocument()
   })
 
   it('shows the last retention run', async () => {
@@ -132,7 +173,7 @@ describe('Settings > Storage', () => {
     expect(screen.getByRole('link', { name: 'Retention settings' })).toHaveAttribute('href', '/settings/retention')
   })
 
-  it('counts deleted spans apart from events, and says when a pass was skipped for a cutover', async () => {
+  it('counts deleted spans and metric data points apart from events, and says when a pass was skipped for a cutover', async () => {
     const run = {
       startedAt: '2026-12-03T11:00:00Z',
       finishedAt: '2026-12-03T11:00:01Z',
@@ -140,6 +181,7 @@ describe('Settings > Storage', () => {
       segmentsDeleted: 2,
       rowsDeleted: 1_500,
       spansDeleted: 400,
+      metricPointsDeleted: 100,
       bytesDeleted: 3 * 1024 * 1024,
       auditEntriesDeleted: 0,
       error: null,
@@ -151,7 +193,7 @@ describe('Settings > Storage', () => {
     renderApp('/settings/storage')
 
     expect(await screen.findByText(/^Last run/)).toHaveTextContent(
-      `deleted 2 segments (${(1_100).toLocaleString()} events, 400 spans, 3.0 MB).`,
+      `deleted 2 segments (${(1_000).toLocaleString()} events, 400 spans, 100 metric data points, 3.0 MB).`,
     )
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
     expect(await screen.findByText(/skipped while a ClickHouse cutover was running/)).toBeInTheDocument()
@@ -168,6 +210,7 @@ describe('Settings > Storage', () => {
       segmentBytes: 0,
       segments: [],
       spans: { ...usage.spans, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
+      metrics: { ...usage.metrics, totalRows: 0, hotRows: 0, segmentCount: 0, segmentRows: 0, segmentBytes: 0, segments: [] },
     }
     const fetchMock = stubStorage(empty, usage)
 
@@ -175,9 +218,10 @@ describe('Settings > Storage', () => {
 
     expect(await screen.findByText('No sealed event segments yet.')).toBeInTheDocument()
     expect(screen.getByText('No sealed span segments yet.')).toBeInTheDocument()
+    expect(screen.getByText('No sealed metric segments yet.')).toBeInTheDocument()
     expect(screen.getByText('Retention hasn’t run since the server started.')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Refresh' }))
-    expect(await screen.findAllByRole('row')).toHaveLength(5)
+    expect(await screen.findAllByRole('row')).toHaveLength(7)
     expect(fetchMock.mock.calls.filter(([input]) => String(input) === '/api/admin/storage')).toHaveLength(2)
   })
 

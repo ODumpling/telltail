@@ -268,7 +268,7 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         var query = input.Query?.Trim() ?? "";
         try
         {
-            AlertQuery.Parse(query, await db.LoadComputedFieldsAsync(cancellationToken));
+            AlertQuery.Validate(query, await db.LoadComputedFieldsAsync(cancellationToken));
         }
         catch (TqlException ex)
         {
@@ -313,6 +313,10 @@ public sealed class AlertRuleService(MetadataDbContext db, TimeProvider time)
         else if (signals.Count != signalIds.Length)
         {
             errors["signalIds"] = [SignalGone];
+        }
+        else if (signalIds.Length > 0 && AlertQuery.IsMetric(query))
+        {
+            errors["signalIds"] = [AlertQuery.MetricSignalsError];
         }
 
         if (errors.Count > 0)

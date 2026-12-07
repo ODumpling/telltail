@@ -1,6 +1,6 @@
 # Redaction
 
-Redaction rules mask or drop properties whose **names** look secret before anything is stored, for every ingest format (CLEF, JSON, OTLP logs and spans). Live tail sees the redacted events too. Rules apply to event and span attributes (span events and links included) and to resource attributes.
+Redaction rules mask or drop properties whose **names** look secret before anything is stored, for every ingest format (CLEF, JSON, OTLP logs, spans and metrics). Live tail sees the redacted events too. Rules apply to event, span and metric data point attributes (span events and links included) and to resource attributes.
 
 Admins edit them under **Settings › Redaction** (default rules) and per API key under **Settings › API keys**.
 

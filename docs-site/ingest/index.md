@@ -1,13 +1,13 @@
 # Sending data
 
-TellTail accepts structured log events and trace spans over these endpoints:
+TellTail accepts structured log events, trace spans and metrics over these endpoints:
 
 | Format | Endpoint | Signals |
 | --- | --- | --- |
 | [CLEF](/ingest/http#clef) (newline-delimited compact JSON) | `POST /ingest/clef`, `POST /api/events/raw` | Logs |
 | [Generic JSON](/ingest/http#generic-json) | `POST /api/ingest/json` | Logs |
-| [OTLP over HTTP](/ingest/otlp#otlp-http) (protobuf or JSON) | `POST /v1/logs`, `POST /v1/traces` | Logs, traces |
-| [OTLP over gRPC](/ingest/otlp#otlp-grpc) | port `4317` | Logs, traces |
+| [OTLP over HTTP](/ingest/otlp#otlp-http) (protobuf or JSON) | `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics` | Logs, traces, metrics |
+| [OTLP over gRPC](/ingest/otlp#otlp-grpc) | port `4317` | Logs, traces, metrics |
 | [Syslog](/ingest/syslog) (RFC 5424, RFC 3164) | UDP, TCP or TLS ports you configure (off by default; no API key) | Logs |
 | [GELF](/ingest/gelf) (GELF 1.1 JSON) | `POST /ingest/gelf`; UDP (compressed, chunked), TCP or TLS ports you configure (off by default; no API key) | Logs |
 
@@ -76,7 +76,7 @@ Each key has:
 
 - **Permissions**: `Ingest events` (send to the ingest endpoints) and/or `Read events` (call `GET /api/events`, `/api/events/{id}`, `/api/query`, `/api/traces` and `/api/properties` without signing in).
 - **Minimum level** (optional): events below it are dropped on arrival. CLEF responses report it as `MinimumLevelAccepted` so clients that support it raise their own level. Doesn't apply to spans.
-- **Applied properties** (optional): name/value pairs added to every event and span sent with the key, overriding properties of the same name.
+- **Applied properties** (optional): name/value pairs added to every event, span and metric data point sent with the key, overriding properties of the same name.
 - **Redaction rules** (optional): see [Redaction](/ingest/redaction).
 - **Parsing pipeline** (optional): processors that extract fields from the key's events, after the global pipeline; see [Parsing pipelines](/ingest/pipelines).
 - **Ingest filters** (optional): TQL filters that drop the key's events, after the global ones; see [Ingest filters](/ingest/filters).

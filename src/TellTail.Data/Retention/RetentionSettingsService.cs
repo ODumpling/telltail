@@ -13,21 +13,22 @@ public sealed class RetentionSettingsService(MetadataDbContext db)
     /// so concurrent saves can't mix their values.
     /// </summary>
     public async Task<RetentionSettings> SaveAsync(
-        int? eventsDays, int? spansDays, int? auditDays, IReadOnlyList<EventRetentionRule>? eventRules = null, CancellationToken cancellationToken = default)
+        int? eventsDays, int? spansDays, int? metricsDays, int? auditDays, IReadOnlyList<EventRetentionRule>? eventRules = null,
+        CancellationToken cancellationToken = default)
     {
         if (eventRules is null)
         {
             await db.RetentionSettings.ExecuteUpdateAsync(
-                set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.AuditDays, auditDays),
+                set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.MetricsDays, metricsDays).SetProperty(r => r.AuditDays, auditDays),
                 cancellationToken);
             return await GetAsync(cancellationToken);
         }
 
         List<EventRetentionRule> rules = [.. eventRules];
         await db.RetentionSettings.ExecuteUpdateAsync(
-            set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.AuditDays, auditDays)
+            set => set.SetProperty(r => r.EventsDays, eventsDays).SetProperty(r => r.SpansDays, spansDays).SetProperty(r => r.MetricsDays, metricsDays).SetProperty(r => r.AuditDays, auditDays)
                 .SetProperty(r => r.EventRules, rules),
             cancellationToken);
-        return new RetentionSettings { EventsDays = eventsDays, SpansDays = spansDays, AuditDays = auditDays, EventRules = rules };
+        return new RetentionSettings { EventsDays = eventsDays, SpansDays = spansDays, MetricsDays = metricsDays, AuditDays = auditDays, EventRules = rules };
     }
 }

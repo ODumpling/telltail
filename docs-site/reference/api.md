@@ -38,8 +38,10 @@ See [Sending data](/ingest/).
 | `POST` | `/api/ingest/json` | Ingest | JSON array of events → `200 { ingested }` |
 | `POST` | `/v1/logs` | Ingest | OTLP/HTTP logs (protobuf or JSON) |
 | `POST` | `/v1/traces` | Ingest | OTLP/HTTP traces (protobuf or JSON) |
+| `POST` | `/v1/metrics` | Ingest | OTLP/HTTP metrics (protobuf or JSON): gauges, sums, histograms ([mapping](/ingest/otlp#how-otlp-maps-to-metrics)) |
 | `POST` | `/opentelemetry.proto.collector.logs.v1.LogsService/Export` | Ingest | OTLP/gRPC logs (on the gRPC port only) |
 | `POST` | `/opentelemetry.proto.collector.trace.v1.TraceService/Export` | Ingest | OTLP/gRPC traces (on the gRPC port only) |
+| `POST` | `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export` | Ingest | OTLP/gRPC metrics (on the gRPC port only) |
 
 ## Events and queries
 
@@ -50,7 +52,9 @@ See [Sending data](/ingest/).
 | `GET` | `/api/events/{id}` | Read | One event by UUID: the [pinned](/features/pinned-events) copy if pinned, else the stored event (`404` if neither) |
 | `GET` | `/api/events/{id}/computed` | Read | Each [computed field](/features/computed-fields)'s value for one event (found as above), sorted by name → `[{ name, value, error }]`: `value` is the property's JSON value, a number or text, or null when it has none; `error` when the definition no longer parses. `[]` when there are no computed fields |
 | `GET` | `/api/events/{id}/context` | Read | [Surrounding events](/query/#surrounding-events): `limit` per side (default 25, max 1000), `same` (`service`, `resource`, `trace`), `direction` (`both`, `older`, `newer`), `after` (cursor, with `older` or `newer`); each side within a day of the event → `{ event, older, newer, from, to }` (`from`/`to`: that window) |
-| `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default the query's own `limit`, else 1000; max 10000; `signals` narrow the `where` as in [Signals](#signals)) → `{ columns, rows, truncated }` |
+| `POST` | `/api/query` | Read | Aggregate: `{ query, from, to, limit, signals }` (limit default the query's own `limit`, else 1000; max 10000; `signals` narrow the `where` as in [Signals](#signals)) → `{ columns, rows, truncated }`. A [metric query](/query/reference#metric-queries) returns the same shape; it takes no `signals` (`400`) |
+| `GET` | `/api/metrics` | Read | Metrics with a data point in `from`/`to`, by name then type → `{ metrics: [{ name, type, unit, description, temporality, monotonic, points, lastSeen }], truncated }` (`type`: `gauge`, `sum` or `histogram`; `temporality` and `monotonic` as of the newest point); `limit` (default 1000, max 10000), `truncated` when more matched |
+| `GET` | `/api/metrics/attributes` | Read | `name` (required), `from`, `to`: the attribute and resource attribute names on that metric's newest 1000 data points → `{ attributes, resource }` |
 | `GET` | `/api/properties` | Read | Attribute names and sample values of recent events (autocomplete) → `{ sampled, attributes, resource }` |
 | `GET` | `/api/traces` | Read | Traces with a span matching `filter` (span TQL): `from`, `to`, `sort=start\|duration`, `limit` (default 100, max 1000) → `{ traces, truncated }` |
 | `GET` | `/api/traces/service-map` | Read | [Service map](/features/service-map): services and the calls between them from spans starting in `from` (default an hour before `to`, or `Query:MaxRange` when shorter) to `to` (default now) → `{ from, to, nodes, edges, truncated }` (the 1000 busiest nodes, plus the other ends of the kept edges, and the 1000 busiest edges) |
@@ -123,11 +127,11 @@ A personal access token signs scripts and the [command-line client](/guide/cli) 
 | `GET` | `/api/lookup-tables/{name}/csv` | Admin | The table's CSV file |
 | `PUT` | `/api/lookup-tables/{name}` | Admin | The CSV file (the body, or the multipart file `file`) → the table: `201` added, `200` replaced; `400` not a valid table, `413` over 10 MiB, `409` over the limits or dropping a column a pipeline uses |
 | `DELETE` | `/api/lookup-tables/{name}` | Admin | `204`; `409` while a pipeline uses it |
-| `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays, lastRun }` |
-| `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, auditDays }` (null = forever) |
+| `GET` | `/api/retention` | Admin | `{ eventsDays, spansDays, metricsDays, auditDays, lastRun }` |
+| `PUT` | `/api/retention` | Admin | `{ eventsDays, spansDays, metricsDays, auditDays }` (null or omitted = forever) |
 | `POST` | `/api/retention/run` | Admin | Run retention now → the run's result |
 | `GET` | `/api/audit` | Admin | `action`, `actor`, `target`, `outcome`, `from`, `to`, `before`, `limit` (default 100, max 500) → `{ entries, next }` |
-| `GET` | `/api/admin/storage` | Viewer | Storage usage (events, and spans under `spans`) and the last retention run |
+| `GET` | `/api/admin/storage` | Viewer | Storage usage (events, spans under `spans`, metric data points under `metrics`) and the last retention run |
 | `GET` | `/api/admin/storage/usage` | Admin | `by` (`service`, `level`, `eventType`, `signal`, `time`), `from`, `to` (default the last 24 hours), `top` (default 10, max 100), `sort` (`bytes`, `events`), `bytes` (`false`: count events only) → `{ by, from, to, total, groups: [{ key, label, events, bytes }], other, bucketMs, skipped }`: events and estimated bytes; see [Storage usage](/operations/storage-usage) |
 
 ## Forwarding
