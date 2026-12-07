@@ -13,6 +13,10 @@ function apiKey(overrides: Partial<ApiKey>): ApiKey {
     minimumLevel: null,
     appliedProperties: {},
     permissions: ['ingest'],
+    public: false,
+    allowedOrigins: [],
+    requestsPerMinute: null,
+    clientRequestsPerMinute: null,
     redactionRules: [],
     ingestFilters: [],
     pipeline: [],
@@ -146,6 +150,102 @@ describe('Settings > API keys', () => {
     await user.clear(within(form).getByLabelText('Applied properties'))
     await user.click(within(form).getByRole('button', { name: 'Create key' }))
     expect(await within(form).findByText('Title is taken.')).toBeInTheDocument()
+  })
+
+  it('creates a public key with its origins and limits and shows the browser setup', async () => {
+    const user = userEvent.setup()
+    let keys: ApiKey[] = []
+    const fetchMock = stubApi({
+      'GET /api/apikeys': () => Response.json(keys),
+      'POST /api/apikeys': (init) => {
+        const body = JSON.parse(String(init?.body)) as { title: string; allowedOrigins: string[] }
+        const created = apiKey({ id: 8, title: body.title, public: true, allowedOrigins: body.allowedOrigins })
+        keys = [created]
+        return Response.json({ apiKey: created, token: 'tt_public-token' }, { status: 201 })
+      },
+    })
+
+    renderApp('/settings/api-keys')
+    await user.click(await screen.findByRole('button', { name: 'Create key' }))
+    const form = screen.getByRole('form', { name: 'Create API key' })
+    await user.type(within(form).getByLabelText('Title'), 'Web shop')
+    await user.click(within(form).getByRole('radio', { name: /^Public/ }))
+    expect(within(form).queryByRole('checkbox', { name: 'Read events' })).not.toBeInTheDocument()
+
+    await user.click(within(form).getByRole('button', { name: 'Create key' }))
+    expect(within(form).getByText(/Enter at least one origin/)).toBeInTheDocument()
+
+    await user.type(within(form).getByLabelText('Allowed origins'), 'https://shop.example.com{enter}{enter}https://*.example.com ')
+    await user.type(within(form).getByLabelText('Per visitor per minute'), 'many')
+    await user.click(within(form).getByRole('button', { name: 'Create key' }))
+    expect(within(form).getByText(/Enter a whole number/)).toBeInTheDocument()
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+
+    await user.clear(within(form).getByLabelText('Per visitor per minute'))
+    await user.type(within(form).getByLabelText('Per visitor per minute'), '30')
+    await user.click(within(form).getByRole('button', { name: 'Create key' }))
+
+    expect(await screen.findByTestId('new-api-key')).toHaveTextContent('tt_public-token')
+    const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
+      title: 'Web shop',
+      minimumLevel: null,
+      appliedProperties: {},
+      permissions: ['ingest'],
+      public: true,
+      allowedOrigins: ['https://shop.example.com', 'https://*.example.com'],
+      requestsPerMinute: null,
+      clientRequestsPerMinute: 30,
+    })
+    const snippet = screen.getByTestId('browser-snippet')
+    expect(snippet).toHaveTextContent('Authorization: "Bearer tt_public-token"')
+    expect(snippet).toHaveTextContent(`const telltail = "${window.location.origin}"`)
+    expect(await screen.findByText('Public')).toBeInTheDocument()
+  })
+
+  it('edits a public key’s origins and limits', async () => {
+    const user = userEvent.setup()
+    let keys = [apiKey({ id: 4, title: 'Web', public: true, allowedOrigins: ['https://shop.example.com'], requestsPerMinute: 600 })]
+    const fetchMock = stubApi({
+      'GET /api/apikeys': () => Response.json(keys),
+      'PUT /api/apikeys/4/browser': (init) => {
+        const body = JSON.parse(String(init?.body)) as Pick<ApiKey, 'allowedOrigins' | 'requestsPerMinute'>
+        if (body.allowedOrigins.includes('*')) {
+          return Response.json({ errors: { allowedOrigins: ['A bare * isn’t allowed.'] } }, { status: 400 })
+        }
+        keys = [{ ...keys[0], ...body }]
+        return Response.json(keys[0])
+      },
+    })
+
+    renderApp('/settings/api-keys')
+    const rows = await screen.findAllByRole('row')
+    expect(within(rows[1]).getByText('Public')).toBeInTheDocument()
+    expect(within(rows[1]).getByText('https://shop.example.com')).toBeInTheDocument()
+
+    await user.click(within(rows[1]).getByRole('button', { name: 'Browser settings for Web' }))
+    const form = screen.getByRole('form', { name: 'Browser settings for Web' })
+    expect(within(form).getByLabelText('Requests per minute')).toHaveValue('600')
+    expect(screen.getByTestId('browser-snippet')).toHaveTextContent('Bearer tt_...')
+
+    const origins = within(form).getByLabelText('Allowed origins')
+    await user.type(origins, '{enter}*')
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+    expect(await within(form).findByText('A bare * isn’t allowed.')).toBeInTheDocument()
+
+    await user.clear(origins)
+    await user.type(origins, 'https://new.example.com')
+    await user.clear(within(form).getByLabelText('Requests per minute'))
+    await user.click(within(form).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(screen.queryByRole('form', { name: 'Browser settings for Web' })).not.toBeInTheDocument())
+    expect(await screen.findByText('https://new.example.com')).toBeInTheDocument()
+    const put = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PUT').at(-1)
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual({
+      allowedOrigins: ['https://new.example.com'],
+      requestsPerMinute: null,
+      clientRequestsPerMinute: null,
+    })
   })
 
   it('revokes a key after confirmation', async () => {

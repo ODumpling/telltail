@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from 'react'
+import { Fragment, useId, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Check, Copy, Plus } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
@@ -18,6 +18,8 @@ import {
   type CreatedApiKey,
 } from '@/lib/api'
 import { parseProperties } from '@/lib/properties'
+import { BrowserFields, BrowserSettings, BrowserSnippet } from '@/components/api-key-browser'
+import { emptyBrowserDraft, isBrowserAccess, parseBrowserDraft } from '@/lib/browser-access'
 
 export function ApiKeysPage() {
   const { data, isPending, isError } = useQuery(apiKeysQuery)
@@ -33,7 +35,7 @@ export function ApiKeysPage() {
           </h2>
           <p className="mt-1 max-w-prose text-sm text-muted-foreground">
             Clients send a key as <code className="font-mono">Authorization: Bearer &lt;key&gt;</code> when ingesting
-            events.
+            events. Public keys are for web pages: they only send events, from the origins they allow.
           </p>
         </div>
         {!creating && (
@@ -111,6 +113,7 @@ function NewKeyNotice({ created, onDismiss }: { created: CreatedApiKey; onDismis
         </Button>
       </div>
       {copy === 'failed' && <p className="text-sm text-destructive">Couldn’t copy. Select the key and copy it manually.</p>}
+      {created.apiKey.public && <BrowserSnippet token={created.token} />}
     </div>
   )
 }
@@ -124,6 +127,8 @@ function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
   const [minimumLevel, setMinimumLevel] = useState(anyLevel)
   const [properties, setProperties] = useState('')
   const [permissions, setPermissions] = useState<Set<ApiKeyPermission>>(new Set(['ingest']))
+  const [isPublic, setIsPublic] = useState(false)
+  const [browser, setBrowser] = useState(emptyBrowserDraft)
   const [errors, setErrors] = useState<Record<string, string>>({})
 
   const create = useMutation({
@@ -148,15 +153,18 @@ function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
     const next: Record<string, string> = {}
     if (!title.trim()) next.title = 'Enter a title.'
     if (typeof parsed === 'string') next.appliedProperties = parsed
-    if (permissions.size === 0) next.permissions = 'Choose at least one permission.'
+    if (!isPublic && permissions.size === 0) next.permissions = 'Choose at least one permission.'
+    const access = isPublic ? parseBrowserDraft(browser) : null
+    if (access && !isBrowserAccess(access)) Object.assign(next, access)
     setErrors(next)
     if (Object.keys(next).length > 0 || typeof parsed === 'string') return
-    create.mutate({
+    const request = {
       title: title.trim(),
       minimumLevel: minimumLevel || null,
       appliedProperties: parsed,
-      permissions: [...permissions],
-    })
+      permissions: isPublic ? (['ingest'] as ApiKeyPermission[]) : [...permissions],
+    }
+    create.mutate(access && isBrowserAccess(access) ? { ...request, public: true, ...access } : request)
   }
 
   function togglePermission(permission: ApiKeyPermission, checked: boolean) {
@@ -237,7 +245,33 @@ function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
         {fieldError('appliedProperties')}
       </div>
 
-      <fieldset className="flex flex-col gap-2" aria-describedby={describedBy('permissions')}>
+      <fieldset className="flex flex-col gap-2">
+        <legend className="mb-2 text-sm font-medium">Kind</legend>
+        <KindRadio
+          id={`${id}-secret`}
+          name={`${id}-kind`}
+          label="Secret: for servers, agents and scripts"
+          checked={!isPublic}
+          onChange={() => setIsPublic(false)}
+        />
+        <KindRadio
+          id={`${id}-public`}
+          name={`${id}-kind`}
+          label="Public: for web pages (ingest only, from allowed origins, rate limited)"
+          checked={isPublic}
+          onChange={() => setIsPublic(true)}
+        />
+        {fieldError('public')}
+      </fieldset>
+
+      {isPublic && <BrowserFields draft={browser} onChange={setBrowser} errors={errors} />}
+
+      <fieldset
+        className="flex flex-col gap-2"
+        aria-describedby={describedBy('permissions')}
+        hidden={isPublic}
+        disabled={isPublic}
+      >
         <legend className="mb-2 text-sm font-medium">Permissions</legend>
         <PermissionCheckbox
           id={`${id}-ingest`}
@@ -269,6 +303,36 @@ function CreateKeyForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
         </Button>
       </div>
     </form>
+  )
+}
+
+function KindRadio({
+  id,
+  name,
+  label,
+  checked,
+  onChange,
+}: {
+  id: string
+  name: string
+  label: string
+  checked: boolean
+  onChange: () => void
+}) {
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        id={id}
+        name={name}
+        type="radio"
+        checked={checked}
+        onChange={onChange}
+        className="size-4 accent-primary focus-visible:outline-2 focus-visible:outline-ring"
+      />
+      <Label htmlFor={id} className="font-normal">
+        {label}
+      </Label>
+    </div>
   )
 }
 
@@ -330,43 +394,76 @@ function ApiKeyRow({ apiKey }: { apiKey: ApiKey }) {
     mutationFn: () => revokeApiKey(apiKey.id),
     onSettled: () => queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey }),
   })
+  const [editing, setEditing] = useState(false)
   const revoked = apiKey.revokedAt !== null
   const properties = Object.entries(apiKey.appliedProperties)
 
   return (
-    <TableRow className={revoked ? 'text-muted-foreground' : undefined}>
-      <TableCell className="font-medium">{apiKey.title}</TableCell>
-      <TableCell className="font-mono text-xs">{apiKey.tokenPrefix}…</TableCell>
-      <TableCell>{apiKey.minimumLevel ?? 'Any'}</TableCell>
-      <TableCell className="font-mono text-xs">
-        {properties.length === 0 ? '—' : properties.map(([name, value]) => `${name}=${value}`).join(', ')}
-      </TableCell>
-      <TableCell>{apiKey.permissions.join(', ')}</TableCell>
-      <TableCell className="text-xs tabular-nums">
-        <time dateTime={apiKey.createdAt}>{new Date(apiKey.createdAt).toLocaleDateString()}</time>
-      </TableCell>
-      <TableCell className="text-right">
-        {revoked ? (
-          <Badge variant="outline">Revoked</Badge>
-        ) : (
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={revoke.isPending}
-            aria-label={`Revoke ${apiKey.title}`}
-            onClick={() => {
-              if (window.confirm(`Revoke “${apiKey.title}”? Clients using it will be rejected.`)) revoke.mutate()
-            }}
-          >
-            Revoke
-          </Button>
-        )}
-        {revoke.isError && (
-          <p role="alert" className="mt-1 text-xs text-destructive">
-            Couldn’t revoke. Try again.
-          </p>
-        )}
-      </TableCell>
-    </TableRow>
+    <Fragment>
+      <TableRow className={revoked ? 'text-muted-foreground' : undefined}>
+        <TableCell className="font-medium">
+          <div className="flex items-center gap-2">
+            {apiKey.title}
+            {apiKey.public && <Badge variant="secondary">Public</Badge>}
+          </div>
+          {apiKey.public && (
+            <div className="mt-1 font-mono text-xs font-normal break-all text-muted-foreground">
+              {apiKey.allowedOrigins.join(', ')}
+            </div>
+          )}
+        </TableCell>
+        <TableCell className="font-mono text-xs">{apiKey.tokenPrefix}…</TableCell>
+        <TableCell>{apiKey.minimumLevel ?? 'Any'}</TableCell>
+        <TableCell className="font-mono text-xs">
+          {properties.length === 0 ? '—' : properties.map(([name, value]) => `${name}=${value}`).join(', ')}
+        </TableCell>
+        <TableCell>{apiKey.permissions.join(', ')}</TableCell>
+        <TableCell className="text-xs tabular-nums">
+          <time dateTime={apiKey.createdAt}>{new Date(apiKey.createdAt).toLocaleDateString()}</time>
+        </TableCell>
+        <TableCell className="text-right">
+          {revoked ? (
+            <Badge variant="outline">Revoked</Badge>
+          ) : (
+            <div className="flex justify-end gap-2">
+              {apiKey.public && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  aria-expanded={editing}
+                  aria-label={`Browser settings for ${apiKey.title}`}
+                  onClick={() => setEditing((open) => !open)}
+                >
+                  Browser settings
+                </Button>
+              )}
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={revoke.isPending}
+                aria-label={`Revoke ${apiKey.title}`}
+                onClick={() => {
+                  if (window.confirm(`Revoke “${apiKey.title}”? Clients using it will be rejected.`)) revoke.mutate()
+                }}
+              >
+                Revoke
+              </Button>
+            </div>
+          )}
+          {revoke.isError && (
+            <p role="alert" className="mt-1 text-xs text-destructive">
+              Couldn’t revoke. Try again.
+            </p>
+          )}
+        </TableCell>
+      </TableRow>
+      {editing && !revoked && (
+        <TableRow>
+          <TableCell colSpan={7} className="whitespace-normal">
+            <BrowserSettings apiKey={apiKey} onClose={() => setEditing(false)} />
+          </TableCell>
+        </TableRow>
+      )}
+    </Fragment>
   )
 }

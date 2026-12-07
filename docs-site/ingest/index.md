@@ -20,6 +20,8 @@ TellTail can also pull logs from where they already are:
 
 Every format ends up as the same event model, so queries, alerts and dashboards don't care how an event arrived.
 
+Web pages send logs and traces straight from the browser with a [public API key](/ingest/browser), bound to the pages' origins and rate limited.
+
 For applications that only write log files, and for the systemd journal and the Windows event log, run the [log shipping agent](/ingest/agent) next to them: it reads them and sends them over OTLP or CLEF.
 
 ## The event model
@@ -82,7 +84,9 @@ Each key has:
 - **Parsing pipeline** (optional): processors that extract fields from the key's events, after the global pipeline; see [Parsing pipelines](/ingest/pipelines).
 - **Ingest filters** (optional): TQL filters that drop the key's events, after the global ones; see [Ingest filters](/ingest/filters).
 
-A missing, unknown or revoked key gets `401`; a key without ingest permission gets `403`. A key that is sent is always checked, even when `Ingest:RequireApiKey` is `false`.
+A key is **secret** (the default: for servers, agents and scripts) or **public**: made for web pages, ingest only, used only from the origins it lists, and rate limited. See [Browser apps](/ingest/browser).
+
+A missing, unknown or revoked key gets `401`; a key without ingest permission gets `403`, and so does a public key from an origin it doesn't allow. A key that is sent is always checked, even when `Ingest:RequireApiKey` is `false`.
 
 ## Delivery and back-pressure
 

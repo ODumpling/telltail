@@ -311,7 +311,7 @@ public static class UserAuthentication
         protected override Task HandleRequirementAsync(AuthorizationHandlerContext context, ReadRequirement requirement)
         {
             var signedIn = HasRole(context.User, Role.Viewer);
-            var readKey = context.Resource is HttpContext http && http.GetApiKey() is { } key && key.Permissions.HasFlag(ApiKeyPermissions.Read);
+            var readKey = context.Resource is HttpContext http && http.GetApiKey() is { CanRead: true };
             if (!options.Value.Enabled || signedIn || readKey)
             {
                 context.Succeed(requirement);

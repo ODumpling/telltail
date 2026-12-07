@@ -45,6 +45,11 @@ internal static class MetadataSamples
         var admin = server.CreateAuthenticatedClient();
         server.CreateAuthenticatedClient(Role.Viewer);
         token = await CreateApiKey(admin);
+        // A public (browser) key, so its origins and rate limits are copied too.
+        Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync(
+            "/api/apikeys",
+            new { title = "web", @public = true, allowedOrigins = new[] { "https://shop.example.com", "https://*.example.org" }, requestsPerMinute = 300, clientRequestsPerMinute = 20 },
+            Ct)).StatusCode);
         (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)).EnsureSuccessStatusCode();
         (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters = new[] { new { filter = "Noise = true", mode = "drop" } } }, Ct)).EnsureSuccessStatusCode();
         // A lookup table, and a pipeline using it (on events the sample doesn't send, so they are stored as sent).
