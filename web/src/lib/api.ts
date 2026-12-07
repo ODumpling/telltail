@@ -1478,6 +1478,40 @@ export const tracesQuery = ({ filter = '', range = {}, sort = 'start' }: { filte
     gcTime: 0,
   })
 
+/** What a service map node stands for: a service, or something its calls reach that sends no spans. */
+export type ServiceMapNodeKind = 'service' | 'database' | 'messaging' | 'external'
+
+/** Calls in the range; percentile durations in nanoseconds. */
+export type ServiceMapStats = { requests: number; errors: number; p50Ns: number; p95Ns: number; p99Ns: number }
+
+/**
+ * A node; `name` null is the service of spans without one. `stats` is null for a node added as the end of a call:
+ * `truncated` when the map has more nodes than its limit and this one isn't among the busiest, else it has no calls of
+ * its own in the range (it only calls others).
+ */
+export type ServiceMapNode = { name: string | null; kind: ServiceMapNodeKind; stats: ServiceMapStats | null; truncated: boolean }
+
+/** Calls from service `source` to the node (`targetKind`, `target`). */
+export type ServiceMapEdge = { source: string | null; target: string | null; targetKind: ServiceMapNodeKind; stats: ServiceMapStats }
+
+/** Nodes and edges busiest first, over [`from`, `to`); `truncated` when the server left out others. */
+export type ServiceMap = { from: string; to: string; nodes: ServiceMapNode[]; edges: ServiceMapEdge[]; truncated: boolean }
+
+/** The services with spans in the time range and the calls between them. A relative range is resolved when it runs. */
+export const serviceMapQuery = (range: TimeRange) =>
+  queryOptions({
+    queryKey: ['traces', 'service-map', range],
+    queryFn: () => {
+      const bounds = resolveTimeRange(range)
+      const params = new URLSearchParams()
+      if (bounds.from) params.set('from', bounds.from)
+      if (bounds.to) params.set('to', bounds.to)
+      return getJson<ServiceMap>(`/api/traces/service-map?${params}`)
+    },
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+
 export const isTraceId = (value: string) => /^[0-9a-f]{32}$/i.test(value)
 
 /**

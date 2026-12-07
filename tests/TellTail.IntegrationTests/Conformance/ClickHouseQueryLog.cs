@@ -5,13 +5,14 @@ using ClickHouse.Driver.ADO.Parameters;
 using ClickHouse.Driver.Utility;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using TellTail.Migration.Events;
 
 namespace TellTail.IntegrationTests;
 
 /// <summary>
 /// Reports, never asserts, how long ClickHouse took over the filter searches of a test (#223: analysis time of filters
-/// at the length limit). Each line goes to the test's output and, in GitHub Actions, to the job summary, since
-/// <c>dotnet test</c> shows no output of tests that pass.
+/// at the length limit) or over its service maps. Each line goes to the test's output and, in GitHub Actions, to the
+/// job summary, since <c>dotnet test</c> shows no output of tests that pass.
 /// </summary>
 internal static class ClickHouseQueryLog
 {
@@ -27,8 +28,9 @@ internal static class ClickHouseQueryLog
 
     /// <summary>
     /// Writes the server-side time of the event searches (<c>SELECT ... FROM events WHERE ...</c>) run on
-    /// <paramref name="data"/> since <paramref name="since"/>: query_duration_ms, the SQL's length and the analysis,
-    /// parsing and planning ProfileEvents that ClickHouse counted. A failure to read them is reported, not thrown.
+    /// <paramref name="data"/> since <paramref name="since"/>: query_duration_ms, the SQL's length, the ProfileEvents
+    /// that ClickHouse counted and how much of the duration the pipeline ran (the rest being parsing, analysis and
+    /// planning). A failure to read them is reported, not thrown.
     /// </summary>
     public static async Task ReportAsync(Dataset data, long since, string filter, CancellationToken cancellationToken)
     {
@@ -39,43 +41,7 @@ internal static class ClickHouseQueryLog
             shape += $" (or ×{terms.Length})";
         }
 
-        string line;
-        try
-        {
-            using var client = Client(data);
-            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
-            var parameters = new ClickHouseParameterCollection();
-            parameters.AddParameter("since", since);
-            using var reader = await client.ExecuteReaderAsync(
-                """
-                SELECT query_duration_ms, length(query), memory_usage,
-                       arrayStringConcat(arrayMap((k, v) -> concat(k, '=', toString(v)), mapKeys(e), mapValues(e)), ', ')
-                FROM (
-                    SELECT query_duration_ms, query, memory_usage,
-                           mapFilter((k, v) -> v > 0 AND match(k, '(?i)analy|pars|plan|optimi'), ProfileEvents) AS e,
-                           event_time_microseconds
-                    FROM system.query_log
-                    WHERE type = 'QueryFinish' AND current_database = currentDatabase()
-                      AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
-                      AND query LIKE 'SELECT % FROM events WHERE %' AND query NOT LIKE '%system.query_log%'
-                )
-                ORDER BY event_time_microseconds
-                """,
-                parameters, null, cancellationToken);
-            var rows = new List<string>();
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                rows.Add($"{reader.GetValue(0)} ms, SQL {Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture) / 1024} KiB, "
-                    + $"memory {Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture) / (1024 * 1024)} MiB | {reader.GetString(3)}");
-            }
-
-            line = rows.Count == 0 ? "no query found in system.query_log" : string.Join(" ; ", rows);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            line = $"query_log not read: {e.GetType().Name}: {e.Message}";
-        }
-
+        var line = await ReadAsync(data, since, "SELECT % FROM events WHERE %", cancellationToken);
         TestContext.Current.TestOutputHelper?.WriteLine($"ClickHouse: {shape}: {line}");
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
         {
@@ -86,7 +52,7 @@ internal static class ClickHouseQueryLog
                 {
                     _headed = true;
                     text.AppendLine().AppendLine("### ClickHouse: filters at the length limit (Expressions_at_the_limits, #223)").AppendLine()
-                        .AppendLine("| Filter (first term) | Length | Server time, SQL size, memory \\| analysis ProfileEvents |")
+                        .AppendLine("| Filter (first term) | Length | Server time, SQL size, memory \\| ProfileEvents \\| pipeline |")
                         .AppendLine("| --- | --- | --- |");
                 }
 
@@ -96,15 +62,155 @@ internal static class ClickHouseQueryLog
         }
 
         // Also a file the CI job uploads as an artifact (job summaries can't be read through the API).
+        AppendArtifact($"{shape}\t{filter.Length}\t{line}");
+    }
+
+    /// <summary>
+    /// Writes the server-side time of the service maps that finished on <paramref name="data"/> since
+    /// <paramref name="since"/>, as <see cref="ReportAsync"/> does, under <paramref name="label"/> after the backend's name
+    /// (ClickHouse, or Migrated on data migrated to it).
+    /// </summary>
+    public static async Task ReportServiceMapAsync(Dataset data, long since, string label, CancellationToken cancellationToken)
+    {
+        label = $"{(ConfiguredConnectionString(data) is null ? "Migrated" : "ClickHouse")}, {label}";
+        var line = await ReadAsync(data, since, @"%AS call\_child%", cancellationToken);
+        TestContext.Current.TestOutputHelper?.WriteLine($"ClickHouse service map: {label}: {line}");
+        if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
+        {
+            lock (Summary)
+            {
+                File.AppendAllText(summary, $"{Environment.NewLine}ClickHouse service map ({label}): {line}{Environment.NewLine}");
+            }
+        }
+
+        AppendArtifact($"service map: {label}\t\t{line}");
+    }
+
+    // The ProfileEvents reported: CPU and waits, compiling, index analysis, what was read and spilled. ClickHouse 25.8
+    // counts no analysis or planning time (QueryParseMicroseconds, QueryAnalysisMicroseconds, QueryPlanBuildMicroseconds
+    // and QueryPlanOptimizeMicroseconds come in later versions, reported when there).
+    private const string Events =
+        "['QueryParseMicroseconds', 'QueryAnalysisMicroseconds', 'QueryPlanBuildMicroseconds', 'QueryPlanOptimizeMicroseconds', "
+        + "'RealTimeMicroseconds', 'UserTimeMicroseconds', 'SystemTimeMicroseconds', 'OSCPUWaitMicroseconds', "
+        + "'ConcurrencyControlWaitMicroseconds', 'ConcurrentQueryWaitMicroseconds', 'ContextLockWaitMicroseconds', "
+        + "'CompileExpressionsMicroseconds', 'FilteringMarksWithPrimaryKeyMicroseconds', 'SelectedParts', 'SelectedMarks', "
+        + "'SelectedRows', 'ExternalSortWritePart', 'ExternalAggregationWritePart']";
+
+    // The queries reported: finished, or failed (a timeout's kill, while running or before it started), in the test's
+    // database since since.
+    private const string Matching =
+        """
+        FROM system.query_log
+        WHERE type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing') AND current_database = currentDatabase()
+          AND toUnixTimestamp64Micro(event_time_microseconds) >= {since:Int64}
+          AND query LIKE {like:String} AND query NOT LIKE '%system.query_log%' AND query NOT LIKE '%processors_profile_log%'
+        """;
+
+    // Of each query matching like that finished or failed since since: query_duration_ms, the SQL's length, memory, the
+    // ProfileEvents above and, from system.processors_profile_log (log_processors_profiles is on by default), how long
+    // the pipeline ran (its longest-lived processor, so what is left of the duration went to parsing, analysis and
+    // planning), the processors' summed busy time and the three busiest; or why they couldn't be read.
+    private static async Task<string> ReadAsync(Dataset data, long since, string like, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var client = Client(data);
+            await client.ExecuteNonQueryAsync("SYSTEM FLUSH LOGS", null, null, cancellationToken);
+            var parameters = new ClickHouseParameterCollection();
+            parameters.AddParameter("since", since);
+            parameters.AddParameter("like", like);
+            var rows = new List<(string Id, long Duration, string Line)>();
+            using (var reader = await client.ExecuteReaderAsync(
+                $$"""
+                SELECT query_id, query_duration_ms, type = 'QueryFinish', length(query), memory_usage,
+                       arrayStringConcat(arrayMap((k, v) -> concat(k, '=', toString(v)), mapKeys(e), mapValues(e)), ', ')
+                FROM (
+                    SELECT query_id, query_duration_ms, type, query, memory_usage, event_time_microseconds,
+                           mapFilter((k, v) -> v > 0 AND has({{Events}}, k), ProfileEvents) AS e
+                    {{Matching}}
+                )
+                ORDER BY event_time_microseconds
+                """,
+                parameters, null, cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var duration = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+                    rows.Add((reader.GetString(0), duration,
+                        $"{(Convert.ToInt32(reader.GetValue(2), CultureInfo.InvariantCulture) == 1 ? "" : "failed after ")}{duration} ms, "
+                        + $"SQL {Convert.ToInt64(reader.GetValue(3), CultureInfo.InvariantCulture) / 1024} KiB, "
+                        + $"memory {Convert.ToInt64(reader.GetValue(4), CultureInfo.InvariantCulture) / (1024 * 1024)} MiB | {reader.GetString(5)}"));
+                }
+            }
+
+            if (rows.Count == 0)
+            {
+                return "no query found in system.query_log";
+            }
+
+            var pipelines = await ReadPipelinesAsync(client, parameters, cancellationToken);
+            return string.Join(" ; ", rows.Select(r => r.Line + (pipelines.TryGetValue(r.Id, out var p)
+                ? $" | pipeline {p.Microseconds / 1000} ms ({r.Duration - (p.Microseconds / 1000)} ms outside it: parsing, analysis, planning), {p.Busy}"
+                : " | no processors_profile_log rows")));
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return $"query_log not read: {e.GetType().Name}: {e.Message}";
+        }
+    }
+
+    // By query id: the longest lifetime (busy plus waiting) of a processor of its pipeline, and the processors' summed
+    // busy time with the three busiest. Empty, not thrown, when the log can't be read.
+    private static async Task<Dictionary<string, (long Microseconds, string Busy)>> ReadPipelinesAsync(
+        ClickHouseClient client, ClickHouseParameterCollection parameters, CancellationToken cancellationToken)
+    {
+        var pipelines = new Dictionary<string, (long, string)>(StringComparer.Ordinal);
+        try
+        {
+            using var reader = await client.ExecuteReaderAsync(
+                $$"""
+                SELECT query_id, max(elapsed_us + input_wait_elapsed_us + output_wait_elapsed_us), sum(elapsed_us),
+                       arrayStringConcat(
+                           arrayMap(p -> concat(tupleElement(p, 1), ' ', toString(intDiv(tupleElement(p, 2), 1000)), ' ms'),
+                                    arraySlice(arrayReverseSort(p -> tupleElement(p, 2), groupArray((toString(name), elapsed_us))), 1, 3)),
+                           ', ')
+                FROM system.processors_profile_log
+                WHERE query_id IN (SELECT query_id {{Matching}})
+                GROUP BY query_id
+                """,
+                parameters, null, cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                pipelines[reader.GetString(0)] = (
+                    Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture),
+                    $"processors busy {Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture) / 1000} ms ({reader.GetString(3)})");
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            TestContext.Current.TestOutputHelper?.WriteLine($"processors_profile_log not read: {e.GetType().Name}: {e.Message}");
+        }
+
+        return pipelines;
+    }
+
+    private static void AppendArtifact(string line)
+    {
         if (Environment.GetEnvironmentVariable("RUNNER_TEMP") is { Length: > 0 } temp)
         {
             lock (Summary)
             {
-                File.AppendAllText(Path.Combine(temp, "clickhouse-limits.txt"), $"{shape}\t{filter.Length}\t{line}{Environment.NewLine}");
+                File.AppendAllText(Path.Combine(temp, "clickhouse-limits.txt"), line + Environment.NewLine);
             }
         }
     }
 
+    // The server's ClickHouse: the configured one or, on migrated data, the one the event migration cut over to.
     private static ClickHouseClient Client(Dataset data) =>
-        new(data.Server.Services.GetRequiredService<IConfiguration>()["Storage:ClickHouse:ConnectionString"]!);
+        new(ConfiguredConnectionString(data)
+            ?? EventMigrationState.Read(data.Server.DataPath)?.ConnectionString
+            ?? throw new InvalidOperationException("The server has no ClickHouse connection string."));
+
+    private static string? ConfiguredConnectionString(Dataset data) =>
+        data.Server.Services.GetRequiredService<IConfiguration>()["Storage:ClickHouse:ConnectionString"];
 }
