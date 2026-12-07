@@ -43,7 +43,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         // RequestId (every value differs).
         Assert.Equal(7, result.GetProperty("properties").GetInt32());
         Assert.False(result.GetProperty("truncated").GetBoolean());
-        // The 0.6 changes are significant (z 3.16, over the 2.91 that a property with 2 values of the 7 compared needs),
+        // The 0.6 changes are significant (z 3.16, over the 2.87 that a property with 2 values of the 6 compared with any
+        // values needs: not @Environment),
         // the 0.4 ones not (z 2.07); significant first, then the largest change, ties by events in the spike, then by
         // name and value.
         Assert.Equal(
@@ -268,7 +269,8 @@ public abstract partial class StorageConformanceTests<TBackend>
     // 11:00-13:00, 12 and 30 to a RequestId. 12 December: 100 requests a minute in the baseline hour and 400 in the
     // spike hour, those in the 29th second of each spike minute with Upstream=payments. 13 December: 3000 requests an
     // hour, 2% failing in the baseline hour and 3.5% in the spike hour, each from its own ClientIp but a seventh of the
-    // spike's from 6.6.6.6.
+    // spike's from 6.6.6.6. 14 December: 3000 requests an hour, from 3 pods in the baseline hour and pods crash-looping
+    // in the spike hour. 15 December: 3000 requests an hour in sessions of 4 minutes, a fifth of the spike's from one.
     private Task<Dataset> RateChangeRepeatsDatasetAsync()
     {
         var id = 0;
@@ -321,10 +323,30 @@ public abstract partial class StorageConformanceTests<TBackend>
         var errorSpike = Enumerable.Range(0, 3000).Select(i =>
             Event(Steady(errors.AddHours(1), i), $", \"ClientIp\": \"{(i % 7 == 3 ? "6.6.6.6" : $"10.4.{i / 250}.{i % 250}")}\"" + ((i * 105) % 3000 < 105 ? """, "level": "Error" """ : "")));
 
+        // Three pods through the baseline hour; in the spike hour pods crash-loop, each living 2 minutes, 3 at a time,
+        // with 3 in 10 requests failing.
+        var pods = new DateTimeOffset(2026, 12, 14, 11, 0, 0, TimeSpan.Zero);
+        var podLines = Enumerable.Range(0, 6000).Select(i =>
+        {
+            var (slot, seconds) = (i % 3, i * 1.2);
+            var pod = seconds < 3600 ? $"p{slot}" : $"c{slot}-{(int)((seconds - 3600 + (slot * 40)) / 120)}";
+            return Event(Steady(pods, i), $", \"Pod\": \"{pod}\"" + (seconds >= 3600 && i % 10 < 3 ? """, "level": "Error" """ : ""));
+        }).ToList();
+
+        // Sessions of 4 minutes, 7 at a time, over 11:00-13:00, and a fifth of the spike hour's requests from session
+        // stuck.
+        var sessionsOf4 = new DateTimeOffset(2026, 12, 15, 11, 0, 0, TimeSpan.Zero);
+        var sessionLines = Enumerable.Range(0, 6000).Select(i =>
+        {
+            var (slot, seconds) = (i % 7, i * 1.2);
+            var session = seconds >= 3600 && i % 5 == 0 ? "stuck" : $"s{(int)((seconds + (slot * 34)) / 240)}-{slot}";
+            return Event(Steady(sessionsOf4, i), $", \"Session\": \"{session}\"");
+        }).ToList();
+
         return Backend.DatasetAsync("rate-change-repeats",
-            "[" + string.Join(",", ipBaseline.Concat(sessionBackground.Take(600)).Concat(steady).Concat(userLines.Take(3000)).Concat(quiet).Concat(botBaseline).Concat(longRequests).Concat(secondBaseline).Concat(errorBaseline)) + "]",
-            "[" + string.Join(",", ipSpike.Concat(sessionBackground.Skip(600)).Concat(userLines.Skip(3000)).Concat(busy.Take(3000)).Concat(botSpike).Concat(secondSpike.Take(12000)).Concat(errorSpike)) + "]",
-            "[" + string.Join(",", stuck.Concat(burst).Concat(busy.Skip(3000)).Concat(secondSpike.Skip(12000))) + "]");
+            "[" + string.Join(",", ipBaseline.Concat(sessionBackground.Take(600)).Concat(steady).Concat(userLines.Take(3000)).Concat(quiet).Concat(botBaseline).Concat(longRequests).Concat(secondBaseline).Concat(errorBaseline).Concat(podLines.Take(3000)).Concat(sessionLines.Take(3000))) + "]",
+            "[" + string.Join(",", ipSpike.Concat(sessionBackground.Skip(600)).Concat(userLines.Skip(3000)).Concat(busy.Take(3000)).Concat(botSpike).Concat(secondSpike.Take(12000)).Concat(errorSpike).Concat(podLines.Skip(3000))) + "]",
+            "[" + string.Join(",", stuck.Concat(burst).Concat(busy.Skip(3000)).Concat(secondSpike.Skip(12000)).Concat(sessionLines.Skip(3000))) + "]");
     }
 
     [Fact]
@@ -357,6 +379,61 @@ public abstract partial class StorageConformanceTests<TBackend>
             Assert.Equal(4, result.GetProperty("properties").GetInt32()); // the built-ins
             Assert.Empty(Changes(result));
         }
+    }
+
+    [Theory]
+    [InlineData(10, "12:00:00", "12:01:00")]
+    [InlineData(10, "12:00:00", "12:00:20")]
+    [InlineData(10, "12:00:17", "12:01:17")]
+    [InlineData(11, "12:00:00", "12:01:00")]
+    public async Task Rate_change_leaves_out_request_ids_on_the_many_lines_of_each_request_in_short_windows(int day, string from, string to)
+    {
+        // 12 and 30 lines to a RequestId in a minute or 20 s: a request spans a fifth or more of the window, but its lines
+        // are an unbroken run of the events sampled, every event between them sampled too, so it is confined to its run
+        // all the same (before, each was compared and its request a significant change: 12/0 z 3.69, 30/0 z 6.55).
+        var data = await RateChangeRepeatsDatasetAsync();
+
+        var date = $"2026-12-{day.ToString(CultureInfo.InvariantCulture)}";
+        var result = await RateChangeAsync(data, $"from={date}T{from}Z&to={date}T{to}Z");
+
+        Assert.Equal(4, result.GetProperty("properties").GetInt32()); // the built-ins
+        Assert.Empty(Changes(result));
+    }
+
+    [Fact]
+    public async Task Rate_change_compares_pods_that_ran_through_the_baseline_beside_ones_crash_looping_in_the_spike()
+    {
+        // The spike's pods each live 2 minutes, a short stretch of its sample, and outnumber the baseline's 3; each window
+        // is judged on its own, so Pod is compared (before, the pods pooled from both windows were confined and it wasn't).
+        // A crash-looping pod is one of many that came and went, so its change isn't significant.
+        var data = await RateChangeRepeatsDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2026-12-14T12:00:00Z&to=2026-12-14T13:00:00Z");
+
+        Assert.Equal((3000, 3000, 5), (result.GetProperty("events").GetInt64(), result.GetProperty("baselineEvents").GetInt64(), result.GetProperty("properties").GetInt32()));
+        var changes = Changes(result);
+        Assert.Equal(
+            ["Pod=p0 0/1000 -0.333", "Pod=p1 0/1000 -0.333", "Pod=p2 0/1000 -0.333", "@Level=Information 2100/3000 -0.3", "@Level=Error 900/0 +0.3"],
+            changes.Take(5));
+        Assert.StartsWith("Pod=c", changes[5], StringComparison.Ordinal);
+        Assert.Equal(5, result.GetProperty("changes").EnumerateArray().Count(c => c.GetProperty("significant").GetBoolean()));
+    }
+
+    [Fact]
+    public async Task Rate_change_marks_values_that_come_and_go_as_chance_beside_one_that_repeats()
+    {
+        // Session is compared for stuck, which repeats; every other session lives 4 minutes in one window, so each changed
+        // by its 29 events (z 5.40), but is one of many that came and went: only stuck is significant (before, every one
+        // was).
+        var data = await RateChangeRepeatsDatasetAsync();
+
+        var result = await RateChangeAsync(data, "from=2026-12-15T12:00:00Z&to=2026-12-15T13:00:00Z");
+
+        Assert.Equal(5, result.GetProperty("properties").GetInt32());
+        var changes = result.GetProperty("changes").EnumerateArray().ToList();
+        Assert.True(changes.Count > 1);
+        Assert.Equal("Session=stuck 600/0 +0.2", Changes(result)[0]);
+        Assert.Equal([true, .. Enumerable.Repeat(false, changes.Count - 1)], changes.Select(c => c.GetProperty("significant").GetBoolean()));
     }
 
     [Fact]

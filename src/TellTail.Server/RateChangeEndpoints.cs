@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
@@ -28,11 +29,12 @@ namespace TellTail.Server;
 /// properties compared are <see cref="BuiltIns"/>, always, then the attributes and resource keys whose sampled values
 /// shifted most between the windows (by the largest two-proportion z-score of any value, or of the property being there
 /// at all; a few places kept for ones with a value only one sample has), leaving out the ones whose sampled values
-/// didn't shift at all and the ones whose values are each seen only in a short stretch of a sample, none repeating
-/// (request ids). A change's significance allows for every property compared and every value of its own, the
-/// samples' estimate of those the per-property query didn't keep. At most <see cref="RateChangeGate.Analyses"/>
-/// analyses run at once across requests, each at most <see cref="RateChangeGate.QueriesPerAnalysis"/> store queries
-/// at a time.
+/// didn't shift at all and the ones whose values are each seen only in a short stretch of each sample, none repeating
+/// (request ids). A change's significance allows for every property compared (that the windows have) and every value
+/// of its own, the samples' estimate of those the per-property query didn't keep; a value only one window has that is
+/// one of many coming and going (<see cref="Tally.Ordinary"/>) isn't significant. At most
+/// <see cref="RateChangeGate.Analyses"/> analyses run at once across requests, each at most
+/// <see cref="RateChangeGate.QueriesPerAnalysis"/> store queries at a time.
 /// </remarks>
 public static class RateChangeEndpoints
 {
@@ -105,6 +107,11 @@ public static class RateChangeEndpoints
     // request id on the 4 or 30 log lines of its request is on about as many as the others, a client sending 1% of the
     // spike several times as many as the others' one.
     private const int RepeatMultiple = 3;
+
+    // The fewest values of a property in the two windows' samples for one on an unbroken run of consecutive events to be
+    // counted as confined (Tally.Run): a request's lines, among others before and after it; not two or three hosts or
+    // error codes that each took over for a while.
+    private const int RunValues = 4;
 
     // The share of the time a property spans in a window's sample under which a value seen more than once there spans
     // (the median value) for its values to be confined: each to a short stretch, as a request id is to its request's
@@ -291,18 +298,31 @@ public static class RateChangeEndpoints
             // The kept values were picked from all the property's values by how much they changed, so all of them count:
             // as many as the samples saw and the estimate of those they missed (Tally.Estimate).
             var compared = Math.Max(Math.Min(rows.Count, perProperty), sampled.Values[i].Estimate(fraction, windowEvents));
-            // Significant against every value of the property, reported or not, and its share of the chance: the 5% is
-            // shared equally among the properties compared, then among each one's values, so a property with many
-            // values (a client address) needs a larger z-score for its own changes and not for others'.
-            var cut = SignificantZ(candidates.Count * Math.Max(compared, 1));
             return (
-                Rows: rows.Take(perProperty).Select(r => Row(property, r, total, totalBaseline, labelled)).OfType<RateChangeRowDto>().Where(Reported)
-                    .Select(r => r with { Significant = IsSignificant(r.Events, r.BaselineEvents, r.ZScore, cut) }).ToList(),
+                Rows: rows.Take(perProperty).Select(r => Row(property, r, total, totalBaseline, labelled)).OfType<RateChangeRowDto>().Where(Reported).ToList(),
+                Compared: compared,
+                Present: rows.Count > 0,
                 More: more);
         }, cancellationToken)));
 
+        // Significant against every value of the property, reported or not, and its share of the chance: the 5% is
+        // shared equally among the properties compared that the windows have (one with no values, such as an
+        // @Environment nothing sets, compares nothing), then among each one's values, so a property with many values
+        // (a client address) needs a larger z-score for its own changes and not for others'. A value only one window
+        // has that is ordinary for its property (Tally.Ordinary: one more session or request of the many that start
+        // and end) isn't significant, however large its change.
+        var present = Math.Max(found.Count(f => f.Present), 1);
+        var significant = found.Select((f, i) =>
+        {
+            var cut = SignificantZ(present * Math.Max(f.Compared, 1));
+            return f.Rows.Select(r => r with
+            {
+                Significant = IsSignificant(r.Events, r.BaselineEvents, r.ZScore, cut) && !Ordinary(candidates[i], sampled.Values[i], r),
+            });
+        });
+
         // Changes are rounded, so ones equal but for floating-point error (1 - 1/3 and 2/3) tie.
-        var ranked = found.SelectMany(f => f.Rows)
+        var ranked = significant.SelectMany(rows => rows)
             .OrderByDescending(r => r.Significant)
             .ThenByDescending(r => Math.Round(Math.Abs(r.Change), 9))
             .ThenByDescending(r => r.Events)
@@ -316,6 +336,35 @@ public static class RateChangeEndpoints
     }
 
     private static bool Reported(RateChangeRowDto row) => Math.Abs(row.Change) >= MinChange;
+
+    /// <summary>
+    /// Whether <paramref name="row"/>, of an attribute or resource key, is a value only one window has that is ordinary
+    /// for <paramref name="property"/> (<see cref="Tally.Ordinary"/>). Built-ins are compared whatever the samples
+    /// show, so their values are never ordinary.
+    /// </summary>
+    private static bool Ordinary(Property property, Tally tally, RateChangeRowDto row) =>
+        (row.Events == 0) != (row.BaselineEvents == 0)
+        && SampleKey(property, row.Value) is { } key
+        && tally.Ordinary(key, inSpike: row.Events > 0);
+
+    // A row's value as its tally counts it (Walk; a resource value is its text), or null for one it can't be.
+    private static string? SampleKey(Property property, object value) => (property, value) switch
+    {
+        (ResourceProperty, string text) => text,
+        (AttributeProperty, JsonElement element) => AttributeKey(element),
+        (AttributeProperty, string text) => "s" + text,
+        (AttributeProperty, double number) => AttributeKey(JsonSerializer.SerializeToElement(number)),
+        (AttributeProperty, bool flag) => flag ? "jtrue" : "jfalse",
+        _ => null,
+    };
+
+    // An attribute's scalar value as a tally key: text, a number by its value (1 and 1.0 are one), or other JSON.
+    private static string AttributeKey(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.String => "s" + value.GetString(),
+        JsonValueKind.Number when value.TryGetDouble(out var number) => "n" + number.ToString("R", CultureInfo.InvariantCulture),
+        _ => "j" + value.GetRawText(),
+    };
 
     /// <summary>
     /// The first <paramref name="count"/> of <paramref name="ranked"/>, at most <see cref="ValuesShown"/> per property;
@@ -467,15 +516,23 @@ public static class RateChangeEndpoints
     /// a <see cref="SampleParts.Zoom"/> bucket, of the hottest bucket in it (its events counted in
     /// <see cref="HistogramBuckets"/> finer ones: a burst behind newer steady events in its bucket); of that finer
     /// bucket when it holds more than a search takes, or of the zoom bucket itself when it can't be split, the oldest
-    /// too (a burst at the start of a busy second). Each event once (the ranges overlap).
+    /// too (a burst at the start of a busy second). Each event once (the ranges overlap), and the time the searches covered.
     /// </summary>
-    private static async Task<IReadOnlyList<LogEvent>> SampleAsync(
+    private static async Task<Sample> SampleAsync(
         IEventQuery events, RateChangeGate.Analysis gate, Predicate? filter, SampleParts parts, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        Task<IReadOnlyList<LogEvent>> Search(TimeWindow range, EventOrder order) => gate.RunAsync(
-            () => events.SearchAsync(
-                new EventSearch { Filter = filter, From = range.From, To = range.To, Limit = parts.PerRange, Order = order, Now = now }, cancellationToken),
-            cancellationToken);
+        var covered = new ConcurrentBag<(long From, long To)>();
+        async Task<IReadOnlyList<LogEvent>> Search(TimeWindow range, EventOrder order)
+        {
+            var found = await gate.RunAsync(
+                () => events.SearchAsync(
+                    new EventSearch { Filter = filter, From = range.From, To = range.To, Limit = parts.PerRange, Order = order, Now = now }, cancellationToken),
+                cancellationToken);
+            covered.Add(found.Count < parts.PerRange
+                ? (range.From.UtcTicks, range.To.UtcTicks)
+                : (found.Min(e => e.Timestamp.UtcTicks), found.Max(e => e.Timestamp.UtcTicks)));
+            return found;
+        }
 
         // The newest events of a zoom bucket that can't be split (a second) are sampled already: it is the window's
         // hottest bucket, under a minute, so sampled newest first.
@@ -502,7 +559,7 @@ public static class RateChangeEndpoints
             .. parts.Ranges.Select(range => Search(range.Window, range.Order)),
             .. parts.Zoom is { } zoom ? [ZoomAsync(zoom)] : Array.Empty<Task<IReadOnlyList<LogEvent>>>(),
         ]);
-        return [.. samples.SelectMany(s => s).DistinctBy(e => e.Id)];
+        return new Sample([.. samples.SelectMany(s => s).DistinctBy(e => e.Id)], new Coverage(covered));
     }
 
     /// <summary>
@@ -536,19 +593,22 @@ public static class RateChangeEndpoints
     /// once sampled <see cref="RepeatEvents"/> times (each event once: overlapping windows sample some events twice).
     /// With each property, its sampled values (<see cref="Tally.Estimate"/>).
     /// </summary>
-    private static SampledProperties Candidates(IReadOnlyList<LogEvent> spike, IReadOnlyList<LogEvent> baseline)
+    private static SampledProperties Candidates(Sample spike, Sample baseline)
     {
-        var builtIns = BuiltIns.ToDictionary(b => b, b => new Tally([b.ToString()]));
+        Coverage[] coverage = [spike.Covered, baseline.Covered];
+        var builtIns = BuiltIns.ToDictionary(b => b, b => new Tally([b.ToString()], coverage));
         var attributes = new Dictionary<string, Tally>(StringComparer.Ordinal);
         var resource = new Dictionary<string, Tally>(StringComparer.Ordinal);
-        var inSpikeSample = spike.Select(e => e.Id).ToHashSet();
-        foreach (var (sample, inSpike) in new[] { (spike, true), (baseline, false) })
+        var inSpikeSample = spike.Events.Select(e => e.Id).ToHashSet();
+        foreach (var (sample, inSpike) in new[] { (spike.Events, true), (baseline.Events, false) })
         {
-            foreach (var e in sample)
+            // Each event's place in its window's sample by time: a value's events next to each other there are a run.
+            var rank = 0;
+            foreach (var e in sample.OrderBy(e => e.Timestamp.UtcTicks).ThenBy(e => e.Id))
             {
                 // An event in both windows (they overlap) counts in both samples, but once in the property's events.
                 var again = !inSpike && inSpikeSample.Contains(e.Id);
-                var at = e.Timestamp.UtcTicks;
+                var at = new Place(e.Timestamp.UtcTicks, rank++);
                 builtIns[BuiltIn.Level].Add(inSpike, again, e.Level, at);
                 builtIns[BuiltIn.EventType].Add(inSpike, again, e.TemplateHash.ToString(CultureInfo.InvariantCulture), at);
                 if (e.Service is { } service)
@@ -564,27 +624,27 @@ public static class RateChangeEndpoints
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var (key, value) in e.Attributes)
                 {
-                    Walk([key], value, inSpike, again, at, attributes, seen);
+                    Walk([key], value, inSpike, again, at, attributes, seen, coverage);
                 }
 
                 foreach (var (key, value) in e.Resource)
                 {
                     if (!BuiltInResourceKeys.Contains(key))
                     {
-                        Get(resource, key, [key]).Add(inSpike, again, value, at);
+                        Get(resource, key, [key], coverage).Add(inSpike, again, value, at);
                     }
                 }
             }
         }
 
-        var sizes = (Spike: spike.Count, Baseline: baseline.Count);
+        var sizes = (Spike: spike.Events.Count, Baseline: baseline.Events.Count);
         (Property, Tally)[] picked =
         [
             .. BuiltIns.Select(b => ((Property)new BuiltInProperty(b, default), builtIns[b])),
             .. Top(attributes.Values, MaxAttributes, OneWindowAttributes, sizes).Select(t => ((Property)new AttributeProperty(t.Path, default), t)),
             .. Top(resource.Values, MaxResourceKeys, OneWindowResourceKeys, sizes).Select(t => ((Property)new ResourceProperty(t.Path[0], default), t)),
         ];
-        return new SampledProperties([.. picked.Select(p => p.Item1)], [.. picked.Select(p => p.Item2)], spike.Count + baseline.Count);
+        return new SampledProperties([.. picked.Select(p => p.Item1)], [.. picked.Select(p => p.Item2)], spike.Events.Count + baseline.Events.Count);
     }
 
     /// <summary>
@@ -593,14 +653,14 @@ public static class RateChangeEndpoints
     /// </summary>
     private sealed record SampledProperties(IReadOnlyList<Property> Properties, IReadOnlyList<Tally> Values, int Events);
 
-    private static void Walk(string[] path, JsonElement value, bool inSpike, bool again, long at, Dictionary<string, Tally> attributes, HashSet<string> seen)
+    private static void Walk(string[] path, JsonElement value, bool inSpike, bool again, Place at, Dictionary<string, Tally> attributes, HashSet<string> seen, Coverage[] coverage)
     {
         switch (value.ValueKind)
         {
             case JsonValueKind.Object when path.Length < PropertyCatalog.MaxDepth:
                 foreach (var property in value.EnumerateObject())
                 {
-                    Walk([.. path, property.Name], property.Value, inSpike, again, at, attributes, seen);
+                    Walk([.. path, property.Name], property.Value, inSpike, again, at, attributes, seen, coverage);
                 }
 
                 break;
@@ -608,18 +668,18 @@ public static class RateChangeEndpoints
                 var id = string.Join('\0', path); // keys can't hold NUL
                 if (seen.Add(id))
                 {
-                    Get(attributes, id, path).Add(inSpike, again, value.ValueKind == JsonValueKind.String ? "s" + value.GetString() : "j" + value.GetRawText(), at);
+                    Get(attributes, id, path, coverage).Add(inSpike, again, AttributeKey(value), at);
                 }
 
                 break;
         }
     }
 
-    private static Tally Get(Dictionary<string, Tally> tallies, string id, string[] path)
+    private static Tally Get(Dictionary<string, Tally> tallies, string id, string[] path, Coverage[] coverage)
     {
         if (!tallies.TryGetValue(id, out var tally))
         {
-            tallies[id] = tally = new Tally(path);
+            tallies[id] = tally = new Tally(path, coverage);
         }
 
         return tally;
@@ -647,14 +707,62 @@ public static class RateChangeEndpoints
         return ranked.Where(picked.Contains);
     }
 
+    /// <summary>A window's sampled events (each once) and the time its searches covered (<see cref="Coverage"/>).</summary>
+    private sealed record Sample(IReadOnlyList<LogEvent> Events, Coverage Covered);
+
+    /// <summary>
+    /// The time a window's searches covered, each event in it sampled: a search's range when it returned fewer events
+    /// than it takes, otherwise from its first event's time to its last's. Spans (UTC ticks, both ends included) merged
+    /// where they meet or overlap.
+    /// </summary>
+    private sealed class Coverage
+    {
+        private readonly List<(long From, long To)> _spans = [];
+
+        public Coverage(IEnumerable<(long From, long To)> spans)
+        {
+            foreach (var span in spans.OrderBy(s => s.From))
+            {
+                if (_spans.Count > 0 && span.From <= _spans[^1].To)
+                {
+                    _spans[^1] = (_spans[^1].From, Math.Max(_spans[^1].To, span.To));
+                }
+                else
+                {
+                    _spans.Add(span);
+                }
+            }
+        }
+
+        /// <summary>Whether every event from <paramref name="stretch"/>'s first time to its last was sampled.</summary>
+        public bool Covers(Stretch stretch) => _spans.Any(s => s.From <= stretch.First && stretch.Last <= s.To);
+    }
+
+    // The first and last of some times (UTC ticks) or places, when there are any.
+    private readonly record struct Stretch(long First, long Last, bool Any)
+    {
+        public long Length => Last - First;
+
+        public Stretch With(long at) => Any ? new(Math.Min(First, at), Math.Max(Last, at), true) : new(at, at, true);
+    }
+
+    // When an event of a window's sample was (UTC ticks) and its place in the sample by time.
+    private readonly record struct Place(long At, int Rank);
+
     // A property's sampled values: how many events of each window's sample had each (and of both, each event once) and
     // when, and how many events had it.
-    private sealed class Tally(string[] path)
+    private sealed class Tally(string[] path, Coverage[] coverage)
     {
         private readonly Dictionary<string, Seen> _values = new(StringComparer.Ordinal);
 
         // When the events of each window's sample with the property were (spike, baseline).
         private readonly Stretch[] _stretches = new Stretch[2];
+
+        // The median events of its values in each window's sample, once counted (RepeatsIn).
+        private double[]? _medianCounts;
+
+        // How many of its values each window's sample has, once counted (ValuesIn).
+        private int[]? _valuesIn;
 
         public string[] Path { get; } = path;
 
@@ -671,22 +779,23 @@ public static class RateChangeEndpoints
         public bool OneWindow => _values.Values.Any(v => (v.Counts[0] == 0) != (v.Counts[1] == 0));
 
         /// <summary>
-        /// Counts <paramref name="value"/> at <paramref name="at"/> (UTC ticks) in a window's sample;
-        /// <paramref name="again"/>: an event already counted in the other.
+        /// Counts <paramref name="value"/> at <paramref name="at"/> in a window's sample; <paramref name="again"/>: an
+        /// event already counted in the other.
         /// </summary>
-        public void Add(bool inSpike, bool again, string value, long at)
+        public void Add(bool inSpike, bool again, string value, Place at)
         {
             var window = inSpike ? 0 : 1;
             var once = again ? 0 : 1;
             Events += once;
-            _stretches[window] = _stretches[window].With(at);
+            _stretches[window] = _stretches[window].With(at.At);
             if (!_values.TryGetValue(value, out var seen))
             {
                 _values[value] = seen = new Seen();
             }
 
             seen.Counts[window]++;
-            seen.Stretches[window] = seen.Stretches[window].With(at);
+            seen.Stretches[window] = seen.Stretches[window].With(at.At);
+            seen.Ranks[window] = seen.Ranks[window].With(at.Rank);
             seen.Once += once;
         }
 
@@ -734,47 +843,109 @@ public static class RateChangeEndpoints
         }
 
         /// <summary>
-        /// Whether its values are each seen in a short stretch of the time it is seen in: of its values on 2 or more
-        /// events of a window's sample, the median spans under <see cref="ConfinedSpan"/> of the time the property spans
-        /// in that sample (a request id on its request's lines; a user or a status code is seen across it); so too when
-        /// none is (every value differs).
+        /// Whether a change of the value <paramref name="key"/>, which only the spike window (<paramref name="inSpike"/>)
+        /// or only the baseline has, is ordinary for it: one more of many values that each come and go, such as a session,
+        /// a crash-looping pod or a long request in a short window. So when none of its values is seen across the windows
+        /// (<see cref="Persists"/>), that window's sample has <see cref="RepeatEvents"/> or more of them, confined
+        /// (<see cref="ConfinedIn"/>), and the
+        /// value isn't in the other window's sample, doesn't repeat (<see cref="RepeatsIn"/>) and isn't seen across that
+        /// window's sample itself; a value the samples didn't see is as ordinary as the rest. Not: a new version beside one
+        /// the baseline has too, a host that replaced another (seen across its window), a client sending many requests.
         /// </summary>
-        private bool Confined()
+        public bool Ordinary(string key, bool inSpike)
         {
-            var spans = new List<double>();
-            for (var window = 0; window < 2; window++)
+            var window = inSpike ? 0 : 1;
+            if (!ManyValues(window) || !ConfinedIn(window) || Persists())
             {
-                var whole = _stretches[window].Length;
-                foreach (var seen in _values.Values.Where(v => v.Counts[window] >= 2))
-                {
-                    spans.Add(whole > 0 ? (double)seen.Stretches[window].Length / whole : 1);
-                }
+                return false;
             }
 
+            if (!_values.TryGetValue(key, out var seen) || seen.Counts[window] == 0)
+            {
+                return true;
+            }
+
+            return seen.Counts[1 - window] == 0 && !RepeatsIn(window, seen.Counts[window]) && (seen.Counts[window] < 2 || Span(seen, window) < ConfinedSpan);
+        }
+
+        /// <summary>
+        /// Whether its values are each seen in a short stretch of the time it is seen in, in each window's sample:
+        /// <see cref="ConfinedIn"/> both.
+        /// </summary>
+        private bool Confined() => ConfinedIn(0) && ConfinedIn(1);
+
+        /// <summary>
+        /// Whether its values are each seen in a short stretch of the time it is seen in, in a window's sample: of its
+        /// values on 2 or more events there, the median spans under <see cref="ConfinedSpan"/> of the time the property
+        /// spans there (<see cref="Span"/>: a request id on its request's lines; a user or a status code is seen across
+        /// it); so too when none is (every value differs). Each window on its own, so pods that each live a few minutes of
+        /// the spike don't outnumber the ones that ran through the baseline.
+        /// </summary>
+        private bool ConfinedIn(int window)
+        {
+            List<double> spans = [.. _values.Values.Where(v => v.Counts[window] >= 2).Select(v => Span(v, window))];
             return spans.Count == 0 || Median(spans) < ConfinedSpan;
         }
+
+        /// <summary>
+        /// The share of the time the property spans in a window's sample that <paramref name="seen"/> spans there (1 when
+        /// the property spans none); none when its events there are a run (<see cref="Run"/>).
+        /// </summary>
+        private double Span(Seen seen, int window)
+        {
+            if (Run(seen, window))
+            {
+                return 0;
+            }
+
+            var whole = _stretches[window].Length;
+            return whole > 0 ? (double)seen.Stretches[window].Length / whole : 1;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="seen"/>'s events in a window's sample are a run: next to each other in the sample, with
+        /// every event between the first and the last sampled (<see cref="Coverage"/>), so the value is on an unbroken run
+        /// of consecutive events, as a request's lines are; while the sample has another of its values and the samples
+        /// have <see cref="RunValues"/>. A request's lines in a window too short for the time to tell (12 lines 1.2 s
+        /// apart span a fifth of a minute), not two or three error codes or hosts in turn.
+        /// </summary>
+        private bool Run(Seen seen, int window) =>
+            _values.Count >= RunValues && ValuesIn(window) >= 2
+            && seen.Ranks[window].Length + 1 == seen.Counts[window] && coverage[window].Covers(seen.Stretches[window]);
+
+        // Whether a window's sample has at least RepeatEvents of its values: enough for one to be one of many.
+        private bool ManyValues(int window) => ValuesIn(window) >= RepeatEvents;
+
+        // How many of its values a window's sample has. Asked once the samples are counted.
+        private int ValuesIn(int window)
+        {
+            _valuesIn ??= [.. Enumerable.Range(0, 2).Select(w => _values.Values.Count(v => v.Counts[w] > 0))];
+            return _valuesIn[window];
+        }
+
+        /// <summary>
+        /// Whether one of its values is in both windows' samples and seen across one of them (a version both have, a
+        /// user, a status code), not only in a short stretch of each (a request across the windows' boundary).
+        /// </summary>
+        private bool Persists() => _values.Values.Any(v =>
+            v.Counts[0] > 0 && v.Counts[1] > 0 && Enumerable.Range(0, 2).Any(w => v.Counts[w] >= 2 && Span(v, w) >= ConfinedSpan));
 
         /// <summary>
         /// Whether one of its values repeats: is on at least <see cref="RepeatEvents"/> events of a window's sample and
         /// <see cref="RepeatMultiple"/> times the median of its values there (a client sending 1% of the spike among
         /// addresses each on one event; a stuck session among ones each on a request's few lines).
         /// </summary>
-        private bool Repeats()
-        {
-            for (var window = 0; window < 2; window++)
-            {
-                List<double> counts = [.. _values.Values.Where(v => v.Counts[window] > 0).Select(v => (double)v.Counts[window])];
-                if (counts.Count > 0)
-                {
-                    var least = Math.Max(RepeatEvents, RepeatMultiple * Median(counts));
-                    if (counts.Any(c => c >= least))
-                    {
-                        return true;
-                    }
-                }
-            }
+        private bool Repeats() => Enumerable.Range(0, 2).Any(w => _values.Values.Any(v => v.Counts[w] > 0 && RepeatsIn(w, v.Counts[w])));
 
-            return false;
+        // Whether a value on count events of a window's sample repeats there (Repeats). Asked once the samples are counted.
+        private bool RepeatsIn(int window, int count)
+        {
+            _medianCounts ??=
+            [
+                .. Enumerable.Range(0, 2).Select(w =>
+                    _values.Values.Where(v => v.Counts[w] > 0).Select(v => (double)v.Counts[w]).ToList() is { Count: > 0 } counts ? Median(counts) : 0),
+            ];
+            return count >= Math.Max(RepeatEvents, RepeatMultiple * _medianCounts[window]);
         }
 
         private static double Median(List<double> values)
@@ -784,22 +955,17 @@ public static class RateChangeEndpoints
             return values.Count % 2 == 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
         }
 
-        // A value's events in each window's sample (spike, baseline) and when they were, and its events in both, each once.
+        // A value's events in each window's sample (spike, baseline), when they were and their places in the sample, and
+        // its events in both, each once.
         private sealed class Seen
         {
             public int[] Counts { get; } = new int[2];
 
             public Stretch[] Stretches { get; } = new Stretch[2];
 
+            public Stretch[] Ranks { get; } = new Stretch[2];
+
             public int Once { get; set; }
-        }
-
-        // The first and last of some times (UTC ticks), when there are any.
-        private readonly record struct Stretch(long First, long Last, bool Any)
-        {
-            public long Length => Last - First;
-
-            public Stretch With(long at) => Any ? new(Math.Min(First, at), Math.Max(Last, at), true) : new(at, at, true);
         }
     }
 
