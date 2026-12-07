@@ -351,6 +351,31 @@ public sealed class CliTests(KeyRequiredFactory factory) : IClassFixture<KeyRequ
     }
 
     [Fact]
+    public async Task Public_api_keys_are_created_with_their_origins_and_rate_limits()
+    {
+        var token = await AccessTokenAsync();
+        var created = await RunAsync(
+        [
+            "apikeys", "create", "--title", "web shop", "--origin", "https://shop.example.com", "--origin", "https://*.shop.example.com",
+            "--requests-per-minute", "600", "--client-requests-per-minute", "30", "--token", token,
+        ]);
+        Assert.Equal(0, created.Code);
+        var key = JsonDocument.Parse(created.Out).RootElement.GetProperty("apiKey");
+        Assert.True(key.GetProperty("public").GetBoolean());
+        Assert.Equal(["https://shop.example.com", "https://*.shop.example.com"], key.GetProperty("allowedOrigins").EnumerateArray().Select(o => o.GetString()));
+        Assert.Equal(600, key.GetProperty("requestsPerMinute").GetInt32());
+        Assert.Equal(30, key.GetProperty("clientRequestsPerMinute").GetInt32());
+
+        var secret = await RunAsync(["apikeys", "create", "--title", "server", "--requests-per-minute", "600", "--token", token]);
+        Assert.Equal(ExitCodes.Usage, secret.Code);
+        Assert.Contains("--origin", secret.Error, StringComparison.Ordinal);
+
+        var shared = await RunAsync(["apikeys", "create", "--title", "pages", "--origin", "https://*.github.io", "--token", token]);
+        Assert.Equal(ExitCodes.Invalid, shared.Code);
+        Assert.Contains("shared", shared.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Exit_codes_tell_usage_auth_and_role_failures_apart()
     {
         Assert.Equal(ExitCodes.Usage, (await RunAsync(["search", "--no-such-option"])).Code);

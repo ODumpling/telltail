@@ -48,6 +48,7 @@ try
     builder.AddTemplates();
     builder.AddMetadataBackups();
     builder.AddApiKeyAuthentication();
+    builder.AddBrowserIngest();
     builder.AddUserAuthentication();
     builder.AddHttpsRequirement();
 
@@ -59,9 +60,11 @@ try
     app.UseHttpsRequirement();
     app.MapDefaultEndpoints();
     app.UseSpaFiles();
+    app.UseBrowserIngestPreflight();
     app.UseCsrfProtection();
     app.UseAuthentication();
     app.UseAuthorization();
+    app.UsePublicApiKeys();
     app.UseRateLimiter();
     app.MapApi();
     app.MapLiveTail();
