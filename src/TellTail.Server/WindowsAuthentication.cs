@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Security;
 using System.Text.Encodings.Web;
-using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.RateLimiting;
@@ -118,8 +117,6 @@ public static class WindowsAuthentication
     /// </summary>
     internal const string RateLimit = "Windows";
 
-    /// <summary>Where a browser over <see cref="RateLimit"/> is sent: the login page says to try again shortly.</summary>
-    internal const string BusyRedirect = "/login?error=busy";
 
     public static void AddWindows(this AuthenticationBuilder authentication, IHostApplicationBuilder builder)
     {
@@ -150,7 +147,7 @@ public static class WindowsAuthentication
 
         var auth = builder.Configuration.GetSection(AuthOptions.SectionName).Get<AuthOptions>() ?? new AuthOptions();
         var perMinute = 3 * Math.Max(1, auth.LoginAttemptsPerMinute);
-        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new SignInRateLimit(perMinute)));
+        builder.Services.Configure<RateLimiterOptions>(limiter => limiter.AddPolicy(RateLimit, new ExternalSignIn.BrowserRateLimit(perMinute)));
     }
 
     /// <summary>Checks the settings, failing startup with what to fix; normalizes <see cref="WindowsSignInOptions.DefaultRole"/>.</summary>
@@ -342,21 +339,6 @@ public static class WindowsAuthentication
 
         internal static bool IsLoginRequest(HttpRequest request) =>
             HttpMethods.IsGet(request.Method) && request.Path.Value?.TrimEnd('/') is { } path && path.Equals(LoginPath, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private sealed class SignInRateLimit(int perMinute) : IRateLimiterPolicy<string>
-    {
-        public Func<OnRejectedContext, CancellationToken, ValueTask>? OnRejected { get; } = (context, _) =>
-        {
-            NoStore(context.HttpContext);
-            context.HttpContext.Response.StatusCode = StatusCodes.Status303SeeOther;
-            context.HttpContext.Response.Headers.Location = BusyRedirect;
-            return ValueTask.CompletedTask;
-        };
-
-        public RateLimitPartition<string> GetPartition(HttpContext httpContext) => RateLimitPartition.GetFixedWindowLimiter(
-            httpContext.Connection.RemoteIpAddress?.ToString() ?? "",
-            _ => new FixedWindowRateLimiterOptions { PermitLimit = perMinute, Window = TimeSpan.FromMinutes(1) });
     }
 
     /// <summary>At startup, logs the settings that work but are risky or can't do what they say on this platform.</summary>

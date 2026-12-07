@@ -28,6 +28,11 @@ public static class AuthEndpoints
             auth.MapGet("/oidc/login", OidcLogin).WithName("OidcLogin");
         }
 
+        if (app.ServiceProvider.GetRequiredService<IOptions<SamlOptions>>().Value.Enabled)
+        {
+            auth.MapSamlEndpoints();
+        }
+
         if (app.ServiceProvider.GetRequiredService<IOptions<WindowsSignInOptions>>().Value.Enabled)
         {
             auth.MapWindowsEndpoints();
@@ -42,20 +47,22 @@ public static class AuthEndpoints
         IOptions<AuthOptions> options,
         IOptions<OidcOptions> oidc,
         IOptions<LdapOptions> ldap,
+        IOptions<SamlOptions> saml,
         IOptions<WindowsSignInOptions> windows,
         CancellationToken cancellationToken)
     {
         if (!options.Value.Enabled)
         {
-            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null, Ldap: null, Windows: null));
+            return TypedResults.Ok(new AuthState(Enabled: false, SetupRequired: false, User: null, Oidc: null, Ldap: null, Saml: null, Windows: null));
         }
 
         var signedIn = http.User.Identity is { IsAuthenticated: true, Name: { } name } ? new UserDto(name, http.User.GetRole()) : null;
         var setupRequired = signedIn is null && !await users.Users.AnyAsync(cancellationToken);
         var provider = oidc.Value.Enabled ? new OidcProvider(oidc.Value.DisplayName) : null;
         var directory = ldap.Value.Enabled ? new LdapProvider(ldap.Value.DisplayName) : null;
+        var samlProvider = saml.Value.Enabled ? new SamlProvider(saml.Value.DisplayName) : null;
         var windowsProvider = windows.Value.Enabled ? new WindowsProvider(windows.Value.DisplayName, windows.Value.AutoSignIn) : null;
-        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider, directory, windowsProvider));
+        return TypedResults.Ok(new AuthState(Enabled: true, setupRequired, signedIn, provider, directory, samlProvider, windowsProvider));
     }
 
     /// <summary>Starts OIDC sign-in; the provider redirects back to the callback, which signs in and goes to <paramref name="redirect"/>.</summary>
@@ -162,12 +169,16 @@ public static class AuthEndpoints
     public sealed record UserDto(string UserName, string? Role);
 
     /// <summary>
-    /// <see cref="Oidc"/> is set when OIDC sign-in is configured, <see cref="Ldap"/> when LDAP sign-in is,
-    /// <see cref="Windows"/> when Windows integrated sign-in is.
+    /// <see cref="Oidc"/> is set when OIDC sign-in is configured, <see cref="Ldap"/> when LDAP sign-in is, <see cref="Saml"/>
+    /// when SAML is, <see cref="Windows"/> when Windows integrated sign-in is.
     /// </summary>
-    public sealed record AuthState(bool Enabled, bool SetupRequired, UserDto? User, OidcProvider? Oidc, LdapProvider? Ldap, WindowsProvider? Windows);
+    public sealed record AuthState(
+        bool Enabled, bool SetupRequired, UserDto? User, OidcProvider? Oidc, LdapProvider? Ldap, SamlProvider? Saml, WindowsProvider? Windows);
 
     public sealed record OidcProvider(string DisplayName);
+
+    /// <summary>SAML sign-in starts at <c>/api/auth/saml/login</c>, like OIDC's button.</summary>
+    public sealed record SamlProvider(string DisplayName);
 
     /// <summary>Directory accounts sign in with the same user name and password form.</summary>
     public sealed record LdapProvider(string DisplayName);

@@ -64,9 +64,9 @@ export const roles: readonly Role[] = ['Admin', 'Editor', 'Viewer']
 export type AuthUser = { userName: string; role: Role | null }
 
 /**
- * `enabled: false` means sign-in is turned off (local dev): no setup, no login. `oidc` is set when single sign-on is
- * configured, `ldap` when directory accounts sign in with the user name and password form, `windows` when Windows
- * integrated sign-in is (`autoSignIn`: the login page tries it on its own, once).
+ * `enabled: false` means sign-in is turned off (local dev): no setup, no login. `oidc` and `saml` are set when that
+ * single sign-on is configured, `ldap` when directory accounts sign in with the user name and password form, `windows`
+ * when Windows integrated sign-in is (`autoSignIn`: the login page tries it on its own, once).
  */
 export type AuthState = {
   enabled: boolean
@@ -74,12 +74,18 @@ export type AuthState = {
   user: AuthUser | null
   oidc?: { displayName: string } | null
   ldap?: { displayName: string } | null
+  saml?: { displayName: string } | null
   windows?: { displayName: string; autoSignIn: boolean } | null
 }
 
 /** Starts single sign-on (a full-page navigation); comes back to `redirect` (a same-app path) once signed in. */
 export function oidcLoginHref(redirect?: string): string {
   return `/api/auth/oidc/login?redirect=${encodeURIComponent(redirect ?? '/events')}`
+}
+
+/** Starts SAML sign-in (a full-page navigation), like {@link oidcLoginHref}. */
+export function samlLoginHref(redirect?: string): string {
+  return `/api/auth/saml/login?redirect=${encodeURIComponent(redirect ?? '/events')}`
 }
 
 /** Starts Windows integrated sign-in (a full-page navigation), like {@link oidcLoginHref}. */

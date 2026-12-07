@@ -1,4 +1,6 @@
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
 using TellTail.Data;
 using TellTail.Data.Audit;
 using TellTail.Data.Users;
@@ -6,9 +8,10 @@ using TellTail.Data.Users;
 namespace TellTail.Server;
 
 /// <summary>
-/// What OIDC (<see cref="OidcAuthentication"/>), LDAP (<see cref="LdapAuthentication"/>) and Windows
-/// (<see cref="WindowsSignIn"/>) sign-in share: role mapping from the provider's groups, user names for provisioned
-/// users, and applying a mapped role. Callers hold the <see cref="UserAuthentication.UserGate"/>.
+/// What OIDC (<see cref="OidcAuthentication"/>), LDAP (<see cref="LdapAuthentication"/>), SAML
+/// (<see cref="SamlAuthentication"/>) and Windows (<see cref="WindowsSignIn"/>) sign-in share: role mapping from the
+/// provider's groups, user names for provisioned users, and applying a mapped role. Callers hold the
+/// <see cref="UserAuthentication.UserGate"/>.
 /// </summary>
 internal static class ExternalSignIn
 {
@@ -96,5 +99,29 @@ internal static class ExternalSignIn
         }
 
         return result.Succeeded;
+    }
+
+    /// <summary>
+    /// The rate limit of a browser sign-in's own endpoints (SAML's, Windows'): a fixed window per client IP, partitioned
+    /// apart from password login (each policy keeps its own), so neither can use up the other. Over it, the browser, which
+    /// got here by a navigation (or an identity provider's form post), is sent to the login page to say so
+    /// (<see cref="BusyRedirect"/>) rather than shown a bare 429.
+    /// </summary>
+    internal sealed class BrowserRateLimit(int perMinute) : IRateLimiterPolicy<string>
+    {
+        /// <summary>Where a browser over the limit is sent: the login page says to try again shortly.</summary>
+        public const string BusyRedirect = "/login?error=busy";
+
+        public Func<OnRejectedContext, CancellationToken, ValueTask>? OnRejected { get; } = (context, _) =>
+        {
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            context.HttpContext.Response.StatusCode = StatusCodes.Status303SeeOther;
+            context.HttpContext.Response.Headers.Location = BusyRedirect;
+            return ValueTask.CompletedTask;
+        };
+
+        public RateLimitPartition<string> GetPartition(HttpContext httpContext) => RateLimitPartition.GetFixedWindowLimiter(
+            httpContext.Connection.RemoteIpAddress?.ToString() ?? "",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = perMinute, Window = TimeSpan.FromMinutes(1) });
     }
 }

@@ -3,8 +3,9 @@ import { LoginPage } from '@/components/auth-pages'
 import { safeRedirect } from '@/lib/auth'
 
 /**
- * `error`: why single sign-on came back without a session: `denied`, `failed`, `busy` (rate limited), `windows` (the
- * browser didn't answer the Windows sign-in challenge) or `ntlm` (it used NTLM, which isn't allowed).
+ * `error`: why single sign-on came back without a session: `denied`, `failed`, `busy` (too many SAML or Windows
+ * sign-ins), `windows` (the browser didn't answer the Windows sign-in challenge) or `ntlm` (it used NTLM, which isn't
+ * allowed).
  */
 export type LoginSearch = { redirect?: string; error?: LoginError }
 

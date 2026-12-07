@@ -14,7 +14,7 @@ Everything the UI does goes through this JSON API, so scripts can do the same. A
 | Read | A signed-in user (cookie or access token), or an API key with read permission |
 | Viewer, Editor, Admin | A signed-in user (cookie or [access token](#access-tokens)) with at least that role |
 
-- **Sign-in** is the `TellTail.Auth` cookie from `POST /api/auth/login`, or for scripts a personal [access token](#access-tokens) (`Authorization: Bearer ttu_…`). Cookie requests with any method but `GET`, `HEAD` and `OPTIONS` (`POST /api/query` included), and every `POST /api/auth/*` without an access token, need the `X-TellTail-Csrf` header; ingest, and access token requests without the cookie, are exempt ([Security](/operations/security#csrf-header)).
+- **Sign-in** is the `TellTail.Auth` cookie from `POST /api/auth/login`, or for scripts a personal [access token](#access-tokens) (`Authorization: Bearer ttu_…`). Cookie requests with any method but `GET`, `HEAD` and `OPTIONS` (`POST /api/query` included), and every `POST /api/auth/*` without an access token, need the `X-TellTail-Csrf` header; ingest, the SAML assertion consumer (`POST /api/auth/saml/acs`), and access token requests without the cookie, are exempt ([Security](/operations/security#csrf-header)).
 - **Errors** with a body are RFC 9457 problem details (`401`, `403` and `404` may have none), except on ingest: CLEF returns its ingest result and OTLP a `google.rpc.Status`. Validation errors are `400` with `errors: { field: [message] }`; an invalid TQL query adds `position` and `length`. Query timeouts are `503` with `code: query_timeout`, and a range wider than `Query:MaxRange` (or no `from` while it is set) is `400` with `code: range_too_large`.
 - **Times** are ISO 8601. `from` is inclusive and `to` exclusive; no `from` means all time.
 
@@ -65,11 +65,15 @@ See [Sending data](/ingest/).
 
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc, ldap }` (`oidc` and `ldap`: `{ displayName }` when that sign-in is configured) |
+| `GET` | `/api/auth/state` | Public | `{ enabled, setupRequired, user, oidc, ldap, saml }` (`oidc`, `ldap` and `saml`: `{ displayName }` when that sign-in is configured) |
 | `POST` | `/api/auth/setup` | Public | First-run: `{ userName, password }` creates the first Admin and signs in |
 | `POST` | `/api/auth/login` | Public | `{ userName, password }` → sets the sign-in cookie. With [LDAP](/operations/security#directory-sign-in-ldap) on, directory accounts sign in here too: `403` when the directory accepts the password but TellTail doesn't let the account in, `503` when the directory can't be reached |
 | `POST` | `/api/auth/logout` | Public | Clears the cookie (with an access token: nothing to sign out, `204`) |
 | `GET` | `/api/auth/oidc/login` | Public | Starts OIDC sign-in (`?redirect=`); only when OIDC is configured |
+| `GET` | `/api/auth/saml/login` | Public | Starts [SAML sign-in](/operations/security#single-sign-on-saml) (`?redirect=`): sets a state cookie and redirects to the identity provider; only when SAML is configured. Over [its rate limit](/operations/security#single-sign-on-saml), here and at the assertion consumer: `303` to `/login?error=busy` |
+| `POST` | `/api/auth/saml/acs` | Public | Assertion consumer: the identity provider posts `SAMLResponse` here (form, at most 512 KiB). Exempt from the CSRF header; validated, then `303` to `/api/auth/saml/complete` |
+| `GET` | `/api/auth/saml/complete` | Public | Finishes sign-in in the browser that started it (its state cookie), then redirects to `redirect` or `/login?error=…` |
+| `GET` | `/api/auth/saml/metadata` | Public | TellTail's SAML service provider metadata (XML): entity ID, assertion consumer URL, its certificate when `CertificateFile` is set |
 
 ## Access tokens
 

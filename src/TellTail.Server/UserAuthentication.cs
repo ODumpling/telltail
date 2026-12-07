@@ -92,12 +92,14 @@ public static class UserAuthentication
             authentication.AddOidc(builder.Configuration, builder.Services);
             builder.AddLdap();
             authentication.AddWindows(builder);
+            builder.AddSaml();
         }
         else
         {
             builder.Services.AddSingleton(Options.Create(new OidcOptions()));
             builder.Services.AddSingleton(Options.Create(new LdapOptions()));
             builder.Services.AddSingleton(Options.Create(new WindowsSignInOptions()));
+            builder.Services.AddSingleton(Options.Create(new SamlOptions()));
         }
 
         builder.Services.ConfigureApplicationCookie(cookie =>
@@ -163,7 +165,9 @@ public static class UserAuthentication
     /// <summary>
     /// Rejects state-changing requests that carry the sign-in cookie, or target <c>/api/auth</c> without an access token,
     /// without <see cref="CsrfHeader"/>. Ingest endpoints are exempt: they never authenticate by cookie. So are requests
-    /// with an access token and no cookie: a browser can't add the <c>Authorization</c> header cross-origin either.
+    /// with an access token and no cookie: a browser can't add the <c>Authorization</c> header cross-origin either. And so
+    /// is the SAML assertion consumer (<see cref="SamlAuthentication.IsAssertionConsumer"/>), which the identity provider's
+    /// page posts to cross-site: it never uses the sign-in cookie, and SAML's own state cookie binds it to the browser.
     /// </summary>
     public static WebApplication UseCsrfProtection(this WebApplication app)
     {
@@ -173,6 +177,7 @@ public static class UserAuthentication
             var safe = HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method) || HttpMethods.IsOptions(request.Method);
             if (!safe
                 && !ApiKeyAuthentication.IsIngestEndpoint(http)
+                && !SamlAuthentication.IsAssertionConsumer(http)
                 && (request.Cookies.ContainsKey(CookieName)
                     || (request.Path.StartsWithSegments(AuthEndpoints.Path) && !AccessTokenAuthentication.TryGetToken(request, out _)))
                 && string.IsNullOrEmpty(request.Headers[CsrfHeader]))

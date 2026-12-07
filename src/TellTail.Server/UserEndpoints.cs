@@ -449,8 +449,8 @@ public static class UserEndpoints
             .ToDictionary(g => g.Key, g => g.Select(e => e.Description).ToArray()));
 
     /// <summary>
-    /// <see cref="Sso"/>: the user signs in through the OIDC provider; <see cref="Ldap"/>: with a directory account;
-    /// <see cref="Windows"/>: with Windows integrated sign-in.
+    /// <see cref="Sso"/>: the user signs in through an OIDC or SAML identity provider; <see cref="Ldap"/>: with a directory
+    /// account; <see cref="Windows"/>: with Windows integrated sign-in.
     /// </summary>
     public sealed record UserSummary(string Id, string UserName, string? Role, bool Disabled, bool Sso, bool Ldap, bool Windows);
 

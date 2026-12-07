@@ -9,6 +9,7 @@ import {
   authStateQuery,
   login,
   oidcLoginHref,
+  samlLoginHref,
   setup,
   windowsLoginHref,
   type AuthUser,
@@ -63,9 +64,10 @@ export function LoginPage() {
     ? `Use your TellTail or ${auth.ldap.displayName} account.`
     : 'Sign in to TellTail.'
 
-  // Single sign-on buttons (OIDC, Windows) come first; with any, the password form doesn't take the focus.
+  // Single sign-on buttons (OIDC, SAML, Windows) come first; with any, the password form doesn't take the focus.
   const sso: { href: string; displayName: string; onClick?: () => void }[] = []
   if (auth?.oidc) sso.push({ href: oidcLoginHref(redirect), displayName: auth.oidc.displayName })
+  if (auth?.saml) sso.push({ href: samlLoginHref(redirect), displayName: auth.saml.displayName })
   if (auth?.windows) {
     // Choosing it is signing in again: the login page may start it on its own from now on.
     sso.push({ href: windowsLoginHref(redirect), displayName: auth.windows.displayName, onClick: () => signedOut.set(false) })
