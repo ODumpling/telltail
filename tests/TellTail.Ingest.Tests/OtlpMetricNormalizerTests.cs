@@ -61,7 +61,13 @@ public sealed class OtlpMetricNormalizerTests
         var histogram = new Histogram { AggregationTemporality = AggregationTemporality.Delta };
         histogram.DataPoints.Add(new HistogramDataPoint
         {
-            TimeUnixNano = T, Count = 6, Sum = 400, Min = 1, Max = 500, ExplicitBounds = { 10, 100 }, BucketCounts = { 2, 3, 1 },
+            TimeUnixNano = T,
+            Count = 6,
+            Sum = 400,
+            Min = 1,
+            Max = 500,
+            ExplicitBounds = { 10, 100 },
+            BucketCounts = { 2, 3, 1 },
         });
         histogram.DataPoints.Add(new HistogramDataPoint { TimeUnixNano = T, Count = 3, Sum = 9 });
 

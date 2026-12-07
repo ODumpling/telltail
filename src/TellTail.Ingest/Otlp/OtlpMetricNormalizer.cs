@@ -135,7 +135,9 @@ public static class OtlpMetricNormalizer
         Metric.DataOneofCase.ExponentialHistogram => metric.ExponentialHistogram.DataPoints.Select<ExponentialHistogramDataPoint, Func<MetricPoint, MetricPoint?>>(
             p => t => Exponential(p, t with
             {
-                Type = MetricType.Histogram, Temporality = Temporality(metric.ExponentialHistogram.AggregationTemporality), Monotonic = true,
+                Type = MetricType.Histogram,
+                Temporality = Temporality(metric.ExponentialHistogram.AggregationTemporality),
+                Monotonic = true,
             })),
         Metric.DataOneofCase.Summary => metric.Summary.DataPoints.Select<SummaryDataPoint, Func<MetricPoint, MetricPoint?>>(
             _ => _ => throw new InvalidEventException("Summary metrics aren't supported; send histograms instead.")),
