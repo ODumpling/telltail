@@ -90,6 +90,20 @@ public static class EventPatterns
     }
 
     /// <summary>
+    /// Whether <paramref name="e"/>'s template is one though its message is the same (all its properties missing): sent
+    /// apart from the message (<see cref="LogEvent.ExplicitTemplate"/>), or, for an event read back (stored or queued, which
+    /// don't keep that), given the template's pattern. Forwarding sends such a template as one, so the receiver gives the
+    /// event the same pattern.
+    /// </summary>
+    public static bool IsTemplateAlone(LogEvent e)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        return string.Equals(e.MessageTemplate, e.Message, StringComparison.Ordinal)
+            && MessageTemplates.HasProperty(e.MessageTemplate)
+            && (e.ExplicitTemplate || (e.Pattern is { } key && Key('t', e.MessageTemplate) == key));
+    }
+
+    /// <summary>
     /// <paramref name="events"/> with their <see cref="LogEvent.Pattern"/> set (a new list; the events are copies). An event
     /// whose pattern can't be worked out (a bug: it would throw) gets none and is passed to <paramref name="failed"/>: a
     /// bug here must cost an event its pattern, never the request that carried it (which a client would retry for good).

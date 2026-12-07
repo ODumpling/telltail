@@ -21,6 +21,7 @@ Every event gets a pattern when it is ingested, stored with it as [`@Pattern`](/
 | `Can't open 'report final.pdf': not found` | `Can't open <str>: not found` |
 | `status=500 took=12ms id=abc123 host=10.0.0.1:443` | `status=<n> took=<*> id=<*> host=<ip>:<n>` |
 | `msg="user 42 signed in" peer="10.0.0.1" user="ada"` | `msg="user <n> signed in" peer="<ip>" user=<str>` |
+| `{"status":"ok","user":"ada","agent":"curl/8.4.0"}` | `{"status":"ok","user":<str>,"agent":<str>}` |
 | `{"level":"warn","msg":"cache miss","key":"user:42"}` | `{"level":"warn","msg":"cache miss","key":<str>}` |
 | `Pod payments-7d9f8c6b5-x2k4p restarted` | `Pod payments-<pod> restarted` |
 
@@ -38,13 +39,22 @@ What is masked:
 | `<hex>` | `0x1f`, or seven or more hex digits with a letter and either two digits or digits and letters interleaved (commit ids, short ones too, and trace ids; a word with one digit after it, `facade1`, is `facade<n>`) |
 | `<id>` | Random-looking ids: twelve or more letters and digits that alternate at least three times, or twenty or more with a digit |
 | `<jwt>` | JSON web tokens |
-| `<str>` | Quoted text (`'…'`, `"…"`, `` `…` ``, curly quotes) of at most 500 characters on one line, when the quote opens a word; but a key (`{"level":`, `{'host':`) keeps its quotes and has its text masked like any other, and so does a key's value that says something: under `msg`, `message`, `error`, `err`, `level`, `lvl`, `severity` or `event` (`"level":"info"`, `msg="started"`), with whitespace in it (`"note":"request done"`), or only placeholders once masked (`"host":"10.0.0.1"` is `"<ip>"`). So JSON and `key="value"` messages that say different things don't share a pattern, while one-word values of other keys (`"user":"alice"`, `user="bob"`) are `<str>` |
+| `<str>` | Quoted text (`'…'`, `"…"`, `` `…` ``, curly quotes) of at most 500 characters on one line, when the quote opens a word; but a key (`{"level":`, `{'host' :`) keeps its quotes and has its text masked like any other, and a key's value follows the rule for [keys' values](#keys-values) |
 | `-<pod>` | A Kubernetes pod name's generated suffix |
-| `<*>` | The value of a `key=value` pair that is neither a plain word nor one of the above; `status=ok` stays as it is |
+| `<*>` | The value of a `key=value` pair that varies whole (see [keys' values](#keys-values)) |
+
+### Keys' values
+
+A key's value in JSON (`"key":"value"`, also between single quotes) and in `key=value` pairs (quoted or not) follows one rule:
+
+- Under a key that holds a message, an error, a reason or a level (`msg`, `message` or any key ending in `message`, `error`, `err`, `reason`, `description`, `detail`, `event`, `level`, `lvl`, `severity`; any case), the value is masked like any other text, so `{"msg":"request done"}` and `{"msg":"cache miss"}` are two patterns.
+- A value that is only placeholders once masked is those: `"host":"10.0.0.1:443"` is `"<ip>:<n>"`, `when=2026-12-07T10:00:00Z` is `when=<ts>`.
+- A short plain word (up to 24 letters, with `-` or `_` inside: `ok`, `failed`, `hit`, `miss`, `GET`) stays, so `status=ok` and `{"status":"failed"}` keep what they say; but not under a key that names one of many things: `user`, `username`, `userid`, `uid`, `name`, `id`, any key ending in an id (`user_id`, `trace-id`, `span.id`, `requestId`), `host`, `hostname`, `ip`, `email`, `trace`, `traceparent`, `span`, `session`, `request`.
+- Anything else varies whole: `<str>` when quoted, `<*>` when not. That is several words (`"user":"Alice Smith"`), a token with digits or `/ ( ; . :` (a user agent, `curl/8.4.0`, `main.go`, a URL) and a user's or host's name, so `user=alice` and `user=bob` share a pattern.
 
 Runs of whitespace become one space. Only the first 4096 characters of a message are read, and a pattern is at most 500 characters (then `…`); a template longer than that is cut the same way.
 
-Masking is plain text matching, so it doesn't know what a word means: `retry 3 of 5` and `retry 4 of 5` share a pattern, but `cache hit` and `cache miss` don't, and neither do messages whose words change (a name that is not quoted, or the text of a message in a JSON or `key="value"` value). Send a message template for full control over what groups together.
+Masking is plain text matching, so it doesn't know what a word means: `retry 3 of 5` and `retry 4 of 5` share a pattern, but `cache hit` and `cache miss` don't, and neither do messages whose words change (a name that is not quoted, or the text of a message in a JSON or `key=value` value). Send a message template for full control over what groups together.
 
 `@Pattern` is a key, 16 lowercase hex digits, the same for the same template or masked text on every server and version of the masking (a change to it would come with new keys, not new meanings for old ones). Templated and untemplated patterns never share a key, even when their text is the same. If working out a pattern ever fails, the event is stored without one rather than refused, counted by the `telltail.ingest.pattern.failed` metric and logged at most once a minute.
 
@@ -54,7 +64,7 @@ On **Events**, pick **Patterns** next to the time range. The view uses the same 
 
 - **Pattern**: the template or masked message, with what varies highlighted (a template's `{holes}`, a message's `<placeholders>`), and the latest event's message under it. A **Template** badge marks a message template.
 - **Events** and **Share**: the pattern's events, and their part of every matching event.
-- **Trend**: the pattern's events over the time range, in at most 40 buckets shared by every pattern (without a start, from the day of the oldest event; without an end, up to now, and events dated later count in the last bucket). Each line is scaled to its own peak, so compare shapes, not heights. Every bucket of every listed pattern is a row, so the buckets are fewer when `Query:MaxRows` is small; when it can't hold two buckets for each pattern, the patterns are listed without trends and the view says so.
+- **Trend**: the pattern's events over the time range, in at most 40 buckets shared by every pattern (without a start, from the day of the oldest event; without an end, up to now, and events dated later count in the last bucket; a range is clamped to the times events can have, 1970 to 2149-06-06, and one of over 40 years takes buckets of whole days, as many as it needs). The counts and the trends come from separate queries, so events stored in between can make a trend differ from its count by those. Each line is scaled to its own peak, so compare shapes, not heights. Every bucket of every listed pattern is a row, so the buckets are fewer when `Query:MaxRows` is small; when it can't hold two buckets for each pattern, the patterns are listed without trends and the view says so.
 
 Sort by events or by pattern text by clicking a column header. When there are more patterns than listed, the line above the table says how many. Each row has three actions:
 

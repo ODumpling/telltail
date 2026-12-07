@@ -194,6 +194,90 @@ public abstract partial class StorageConformanceTests<TBackend>
         }
     }
 
+    [Theory]
+    [InlineData("from=0001-01-01T00:00:00Z&to=2026-12-07T00:00:00Z", "1970-01-01T00:00:00Z", "2026-12-07T00:00:00Z")]
+    [InlineData("from=1970-01-01T00:00:00Z&to=9999-12-31T00:00:00Z", "1970-01-01T00:00:00Z", "2149-06-07T00:00:00Z")]
+    [InlineData("to=9999-12-31T23:59:59Z", "2026-12-05T00:00:00Z", "2149-06-07T00:00:00Z")]
+    [InlineData("from=2026-12-05T00:00:00Z&to=9999-12-31T23:59:59Z", "2026-12-05T00:00:00Z", "2149-06-07T00:00:00Z")]
+    public async Task Pattern_trends_of_a_range_past_the_times_events_can_have_are_bounded(string query, string from, string to)
+    {
+        // The range is clamped to the times events can have (1970 to 2149-06-06), and a range longer than 40 of the widest
+        // step (366d) takes whole days, as many as the buckets need.
+        var result = await PatternsAsync(query);
+
+        Assert.Equal(10, result.GetProperty("total").GetInt64());
+        Assert.Equal(DateTimeOffset.Parse(from, CultureInfo.InvariantCulture), result.GetProperty("from").GetDateTimeOffset());
+        Assert.Equal(DateTimeOffset.Parse(to, CultureInfo.InvariantCulture), result.GetProperty("to").GetDateTimeOffset());
+        AssertTrends(result, 10);
+    }
+
+    [Fact]
+    public async Task Pattern_trends_without_from_reach_back_to_an_event_from_1970_in_at_most_the_bucket_limit()
+    {
+        var data = Backend.New();
+        var now = DateTimeOffset.UtcNow;
+        string Event(DateTimeOffset at, int ms) =>
+            $$"""{ "timestamp": "{{at.ToString("O", CultureInfo.InvariantCulture)}}", "message": "Connection from 10.0.0.1 closed after {{ms}} ms" }""";
+        await Backend.SeedAsync(data, $"[{Event(DateTimeOffset.UnixEpoch.AddSeconds(1), 5)}, {Event(now.AddMinutes(-5), 6)}]");
+
+        using var response = await data.Client.GetAsync("/api/events/patterns", Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+
+        Assert.Equal(DateTimeOffset.UnixEpoch, result.GetProperty("from").GetDateTimeOffset());
+        AssertTrends(result, 2);
+        var trend = result.GetProperty("patterns")[0].GetProperty("trend").EnumerateArray().Select(c => c.GetInt64()).ToList();
+        Assert.Equal(1, trend[0]);
+        Assert.Equal(1, trend[^1]);
+    }
+
+    [Fact]
+    public async Task Patterns_from_after_now_without_to_end_at_from()
+    {
+        var data = await Backend.DatasetAsync("patterns", PatternData);
+        var from = DateTimeOffset.UtcNow.AddYears(1);
+        using var response = await data.Client.GetAsync(
+            "/api/events/patterns?from=" + Uri.EscapeDataString(from.ToString("O", CultureInfo.InvariantCulture)), Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+
+        Assert.Equal(0, result.GetProperty("total").GetInt64());
+        Assert.Equal(result.GetProperty("from").GetDateTimeOffset(), result.GetProperty("to").GetDateTimeOffset());
+        Assert.Equal(0, result.GetProperty("times").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Patterns_leave_out_a_stored_key_tql_cant_hold()
+    {
+        // Ingest never gives a key with NUL in it; one stored (another writer's) is left out rather than failing the list.
+        // (The embedded store cuts text at a NUL, so there the key is 'bad', listed as any other.)
+        var data = Backend.New();
+        var at = DateTimeOffset.Parse("2026-12-05T11:00:00Z", CultureInfo.InvariantCulture);
+        await Backend.SeedAsync(data, PatternData[0], new[] { LegacyEvent(at.ToString("O"), "Odd {N}", "Odd 1") with { Pattern = "bad\0key" } });
+        using var response = await data.Client.GetAsync("/api/events/patterns?" + PatternRange, Ct);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>(Ct);
+
+        var keys = result.GetProperty("patterns").EnumerateArray().Select(p => p.GetProperty("key").GetString()!).ToList();
+        Assert.Equal(new[] { SignedIn, Closed }.Order(StringComparer.Ordinal), keys.Take(2).Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(keys, k => k.Contains('\0', StringComparison.Ordinal));
+        AssertTrends(result, keys.Count == 3 ? 5 : 4);
+    }
+
+    // Trends of at most MaxBuckets buckets within the range, each pattern's summing to its count, together to total.
+    private static void AssertTrends(JsonElement result, long total)
+    {
+        var times = result.GetProperty("times").EnumerateArray().Select(t => t.GetDateTimeOffset()).ToList();
+        Assert.InRange(times.Count, 2, TellTail.Server.PatternEndpoints.MaxBuckets);
+        Assert.True(times[0] <= result.GetProperty("from").GetDateTimeOffset());
+        Assert.True(times[^1] < result.GetProperty("to").GetDateTimeOffset());
+        Assert.All(times.Zip(times.Skip(1)), p => Assert.Equal(times[1] - times[0], p.Second - p.First));
+        var patterns = result.GetProperty("patterns").EnumerateArray().ToList();
+        Assert.All(patterns, p => Assert.Equal(times.Count, p.GetProperty("trend").GetArrayLength()));
+        Assert.All(patterns, p => Assert.Equal(p.GetProperty("count").GetInt64(), p.GetProperty("trend").EnumerateArray().Sum(c => c.GetInt64())));
+        Assert.Equal(total, patterns.Sum(p => p.GetProperty("count").GetInt64()));
+    }
+
     [Fact]
     public async Task Patterns_are_listed_without_trends_when_max_rows_cant_hold_them()
     {

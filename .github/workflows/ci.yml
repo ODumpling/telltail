@@ -53,7 +53,7 @@ jobs:
           dotnet test --no-build -c Release
           --results-directory "${{ runner.temp }}/test-results"
           --hangdump --hangdump-timeout 5m --hangdump-type Heap
-          --diagnostic --diagnostic-verbosity Information --diagnostic-output-directory "${{ runner.temp }}/test-diagnostics"
+          --diagnostic --diagnostic-synchronous-write --diagnostic-verbosity Information --diagnostic-output-directory "${{ runner.temp }}/test-diagnostics"
 
       # Also when cancelled: a late hang's dump can run into the job's timeout.
       - name: List tests running at a hang

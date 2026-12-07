@@ -201,19 +201,25 @@ public sealed class Redactor(RedactionRuleSet keyRules, RedactionRuleSet default
 
         // A message rendered from the template is rendered again from the properties left (client renderings can't be
         // trusted any more); dropped values leave their placeholder as text.
-        var message = attributes is null || e.Message == e.MessageTemplate ? e.Message : MessageTemplates.Render(e.MessageTemplate, attributes);
+        var rendered = attributes is not null && e.Message != e.MessageTemplate;
+        var message = rendered ? MessageTemplates.Render(e.MessageTemplate, attributes!) : e.Message;
         if (secrets is not null)
         {
             attributes = Scrub(attributes ?? new Dictionary<string, JsonElement>(e.Attributes, StringComparer.Ordinal), secrets);
             resource = Scrub(resource ?? new Dictionary<string, string>(e.Resource, StringComparer.Ordinal), secrets);
         }
 
+        message = Scrub(message, secrets)!;
+        var template = Scrub(e.MessageTemplate, secrets)!; // a message without a template is its own template
         return e with
         {
             Attributes = attributes ?? e.Attributes,
             Resource = resource ?? e.Resource,
-            Message = Scrub(message, secrets)!,
-            MessageTemplate = Scrub(e.MessageTemplate, secrets)!, // a message without a template is its own template
+            Message = message,
+            MessageTemplate = template,
+
+            // Rendered with every property dropped, the message is its template, which it still is (its pattern).
+            ExplicitTemplate = e.ExplicitTemplate || (rendered && message == template),
             Exception = Scrub(e.Exception, secrets),
             Service = Scrub(Derived(e.Service, e.Resource, ServiceKeys), secrets), // taken from resource attributes
             Environment = Scrub(Derived(e.Environment, e.Resource, EnvironmentKeys), secrets),

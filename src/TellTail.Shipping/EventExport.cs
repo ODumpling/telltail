@@ -5,6 +5,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TellTail.Core.Events;
+using TellTail.Ingest.Text;
 
 namespace TellTail.Shipping;
 
@@ -194,7 +195,13 @@ public sealed partial class EventExportWriter : IDisposable
         _json.WriteStartObject();
         _json.WriteString("@t", e.Timestamp.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
         _json.WriteString("@mt", e.MessageTemplate);
-        _json.WriteString("@m", e.Message);
+        if (!EventPatterns.IsTemplateAlone(e))
+        {
+            // A template alone (all its properties missing) goes without the message, as it came, so CLEF ingest reads it
+            // as a template: the same pattern.
+            _json.WriteString("@m", e.Message);
+        }
+
         _json.WriteString("@l", e.Level);
         if (e.Exception is not null)
         {

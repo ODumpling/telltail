@@ -84,18 +84,22 @@ public sealed class MessageMaskerTests
     [InlineData("Payload {\"id\":42,\"name\":\"Ada\"}", "Payload {\"id\":<n>,\"name\":<str>}")]
     [InlineData("{\"level\": \"info\", \"user\": \"u-42\", \"tags\": [\"a b\"]}", "{\"level\": \"info\", \"user\": <str>, \"tags\": [<str>]}")]
     [InlineData("{'retries': 3, 'host': '10.0.0.1'}", "{'retries': <n>, 'host': '<ip>'}")]
+    [InlineData("{\"msg\" : \"hello there\", \"user\" :\"ada\"}", "{\"msg\" : \"hello there\", \"user\" :<str>}")]
     [InlineData("Said “hello there” and ‘bye’", "Said <str> and <str>")]
     [InlineData("Escaped \"a \\\"b\\\" c\" ok", "Escaped <str> ok")]
     [InlineData("Unclosed \"quote here", "Unclosed \"quote here")]
     // key=value pairs.
-    [InlineData("status=ok method=GET user=ada", "status=ok method=GET user=ada")]
+    [InlineData("status=ok method=GET cache=cache_miss user=ada", "status=ok method=GET cache=cache_miss user=<*>")]
+    [InlineData("status=\"ok\" agent=\"curl/8.4.0\" ua=\"Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0\"", "status=\"ok\" agent=<str> ua=<str>")]
+    [InlineData("msg=starting error=EOF reason=timeout_after_30s", "msg=starting error=EOF reason=timeout_after_<n>s")]
+    [InlineData("caller=main.go logger=com.acme.Orders tag=a.b", "caller=<*> logger=<*> tag=<*>")]
     [InlineData("status=500 took=12ms id=abc123 host=10.0.0.1:443", "status=<n> took=<*> id=<*> host=<ip>:<n>")]
     [InlineData("msg=\"request done\" path=/api/v1/x", "msg=\"request done\" path=<path>")]
     [InlineData("msg=\"user 42 signed in from 10.0.0.1\"", "msg=\"user <n> signed in from <ip>\"")]
     [InlineData("user=\"alice\" action=login lvl='warn'", "user=<str> action=login lvl='warn'")]
     [InlineData("x \"name\":\"alice\" and \"msg\":\"hi there\"", "x <str>:<str> and <str>:<str>")]
     [InlineData("a=b=c x==y z!=1", "a=b=c x==y z!=<n>")]
-    [InlineData("url=https://example.com/a?b=1 ok", "url=https://example.com/<path> ok")]
+    [InlineData("url=https://example.com/a?b=1 ok", "url=<*> ok")]
     [InlineData("when=2026-12-07T10:00:00Z", "when=<ts>")]
     [InlineData("ids=1,2,3 next", "ids=<n> next")]
     // Whitespace.
@@ -132,28 +136,51 @@ public sealed class MessageMaskerTests
     [Fact]
     public void Structured_messages_keep_their_keys_and_what_their_values_say()
     {
-        // JSON and logfmt: the keys stay, and a quoted value that says something (a message, an error, a level, or text
-        // with spaces) is masked like any text rather than replaced whole, so messages that say different things don't
-        // share a pattern...
-        Assert.NotEqual(
-            MessageMasker.Mask("{\"level\":\"info\",\"msg\":\"request done\"}"),
-            MessageMasker.Mask("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"));
-        Assert.NotEqual(MessageMasker.Mask("{\"msg\":\"request done\"}"), MessageMasker.Mask("{\"msg\":\"cache miss\"}"));
-        Assert.NotEqual(MessageMasker.Mask("{\"level\":\"info\"}"), MessageMasker.Mask("{\"level\":\"warn\"}"));
-        Assert.NotEqual(MessageMasker.Mask("msg=\"starting server\""), MessageMasker.Mask("msg=\"request failed\""));
-        Assert.NotEqual(MessageMasker.Mask("MSG=\"started\""), MessageMasker.Mask("MSG=\"stopped\""));
-        Assert.NotEqual(MessageMasker.Mask("{\"error\": \"timeout\"}"), MessageMasker.Mask("{\"error\": \"refused\"}"));
+        // JSON and logfmt, quoted or not, the same rule: the keys stay; a value under a key that holds a message, an error,
+        // a reason or a level is masked like any text; a short plain word (ok, failed, hit, miss, GET) stays unless its key
+        // names one of many things (a user, a host, an id); anything else varies whole. So values that say different
+        // things don't share a pattern...
+        string[][] different =
+        [
+            ["{\"level\":\"info\",\"msg\":\"request done\"}", "{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"],
+            ["{\"msg\":\"request done\"}", "{\"msg\":\"cache miss\"}"],
+            ["{\"level\":\"info\"}", "{\"level\":\"warn\"}"],
+            ["msg=\"starting server\"", "msg=\"request failed\""],
+            ["MSG=\"started\"", "MSG=\"stopped\""],
+            ["{\"error\": \"timeout\"}", "{\"error\": \"refused\"}"],
+            ["{\"error_message\":\"disk full\"}", "{\"error_message\":\"bad gateway\"}"],
+            ["{\"errorMessage\":\"disk full\"}", "{\"errorMessage\":\"bad gateway\"}"],
+            ["{\"reason\":\"Evicted\"}", "{\"reason\":\"OOMKilled\"}"],
+            ["{\"status\":\"ok\"}", "{\"status\":\"failed\"}"],
+            ["{\"cache\":\"hit\"}", "{\"cache\":\"miss\"}"],
+            ["status=ok", "status=failed"],
+            ["status=\"ok\"", "status=\"failed\""],
+            ["{'user': 'alice', 'role': 'admin'}", "{'user': 'bob', 'role': 'viewer'}"],
+        ];
+
+        foreach (var lines in different)
+        {
+            Assert.Equal(lines.Length, lines.Select(MessageMasker.Mask).Distinct().Count());
+        }
+
         Assert.Equal("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":<str>}", MessageMasker.Mask("{\"level\":\"warn\",\"msg\":\"cache miss\",\"key\":\"user:42\"}"));
         Assert.Equal("{\"host\":\"<ip>:<n>\",\"user\":<str>}", MessageMasker.Mask("{\"host\":\"10.0.0.1:443\",\"user\":\"ada\"}"));
+        Assert.Equal("{\"status\":\"ok\",\"cache\":\"miss\",\"name\":<str>,\"userId\":<str>,\"trace_id\":<str>}",
+            MessageMasker.Mask("{\"status\":\"ok\",\"cache\":\"miss\",\"name\":\"ada\",\"userId\":\"ada\",\"trace_id\":\"abc\"}"));
 
-        // ... while a one-word value under any other key (a user, a name, an id) varies whole, as do the numbers, ids and
-        // addresses in them.
+        // ... while a value that names one of many things (a user, a host, an id, even as a plain word), several words or a
+        // token (a user agent, a version) varies whole, as do the numbers, ids and addresses in any value.
         string[][] same =
         [
             ["{\"user\":\"alice\"}", "{\"user\":\"bob\"}"],
+            ["{\"user\":\"Alice Smith\"}", "{\"user\":\"Bob Jones\"}"],
             ["{\"msg\":\"signed in\",\"user\":\"alice\"}", "{\"msg\":\"signed in\",\"user\":\"bob\"}"],
             ["user=\"alice\" action=login", "user=\"bob\" action=login"],
-            ["{'user': 'alice', 'role': 'admin'}", "{'user': 'bob', 'role': 'viewer'}"],
+            ["user=alice action=login", "user=bob action=login"],
+            ["host=web hostname=alpha sessionId=x", "host=db hostname=beta sessionId=y"],
+            ["{\"http_user_agent\":\"Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0\"}", "{\"http_user_agent\":\"curl/8.4.0\"}"],
+            ["{\"city\":\"New York\"}", "{\"city\":\"Los Angeles\"}"],
+            ["{'user': 'alice'}", "{'user': 'bob'}"],
             ["x \"name\":\"alice\"", "x \"name\":\"bob\""],
             ["{\"msg\":\"user 42 signed in\",\"id\":\"3f2504e0-4f89-11d3-9a0c-0305e82c3301\"}", "{\"msg\":\"user 7 signed in\",\"id\":\"9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\"}"],
             ["msg=\"took 12ms\" peer=\"10.0.0.1:443\"", "msg=\"took 340ms\" peer=\"10.0.0.2:8443\""],
@@ -376,11 +403,22 @@ public sealed class MessageMaskerTests
     [InlineData("Unclosed {X")]
     [InlineData("got status {200} after 3 retries")]
     [InlineData("handled request {Method:GET Path:/users/42} in 15 ms")]
+    [InlineData("handled {Method:GET Path:'x'} and {Status:ok done}")]
     public void Plain_text_with_braces_but_no_property_is_masked(string message)
     {
         Assert.False(MessageTemplates.HasProperty(message));
         Assert.False(EventPatterns.Of(message, message).Templated);
         Assert.False(EventPatterns.Of(message, message, explicitTemplate: true).Templated);
+    }
+
+    [Theory]
+    [InlineData("Backup at {Timestamp:yyyy-MM-dd HH:mm:ss} done")]
+    [InlineData("Backup at {Timestamp:dd MMM yyyy 'at' h:mm tt} done")]
+    [InlineData("Took {Elapsed:0.00} ms")]
+    public void A_property_with_a_date_and_time_format_is_one(string template)
+    {
+        Assert.True(MessageTemplates.HasProperty(template));
+        Assert.True(EventPatterns.Of(template, template, explicitTemplate: true).Templated);
     }
 
     [Fact]
