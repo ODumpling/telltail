@@ -11,7 +11,8 @@ namespace TellTail.Query;
 /// Strings are single- or double-quoted. A string standing alone as a condition is a
 /// message search (<c>@Message ci_contains</c>); <c>has(property)</c> tests that a property is present and not null.
 /// <see cref="ParseAggregate"/> parses <c>select aggregate, ... [where filter] [group by key, ...] [having condition]
-/// [order by key [asc|desc], ...] [limit n]</c>.
+/// [order by key [asc|desc], ...] [limit n]</c>. <c>$name</c> is a computed field (see <see cref="ComputedFields"/>), where
+/// the caller passes the fields a query can use.
 /// </summary>
 public static partial class TqlParser
 {
@@ -50,12 +51,56 @@ public static partial class TqlParser
     /// Parses a filter: a condition on events, or on spans when <paramref name="target"/> is
     /// <see cref="TqlTarget.Spans"/> (span built-ins; a string on its own then searches <c>@Name</c>).
     /// </summary>
+    /// <param name="computed">
+    /// The computed fields the filter can name (<c>$name</c>); null where none can be used (a <c>$name</c> is then an
+    /// error). Spans have none.
+    /// </param>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static Predicate Parse(string text, TqlTarget target = TqlTarget.Events) => new Parser(CheckLength(text), target).ParseFilter();
+    public static Predicate Parse(string text, TqlTarget target = TqlTarget.Events, ComputedFields? computed = null) =>
+        new Parser(CheckLength(text), target, computed).ParseFilter();
 
     /// <summary>Parses an aggregate query: <c>select ... [where ...] [group by ...] [having ...] [order by ...] [limit n]</c>.</summary>
+    /// <param name="computed">The computed fields the query can name (<c>$name</c>); null where none can be used.</param>
     /// <exception cref="TqlException">The query is invalid; the exception says what and where.</exception>
-    public static AggregateQuery ParseAggregate(string text) => new Parser(CheckLength(text), TqlTarget.Events).ParseSelect();
+    public static AggregateQuery ParseAggregate(string text, ComputedFields? computed = null) =>
+        new Parser(CheckLength(text), TqlTarget.Events, computed).ParseSelect();
+
+    /// <summary>
+    /// Parses a computed field's definition: a property (<c>Http.Request.Path</c>, <c>@Resource.host.name</c>), or a
+    /// number or text expression of an event's properties (<c>Bytes / 1024</c>, <c>extract(@Message, 'user=(\w+)')</c>,
+    /// <c>if StatusCode >= 500 then 'error' else 'ok'</c>), at most <see cref="ComputedFields.MaxDefinitionLength"/>
+    /// characters. Not a condition, a value written in it, a boolean, <c>@Timestamp</c>, <c>@Id</c>, an array element
+    /// (<c>[?]</c>, <c>[*]</c>), an aggregate or another computed field.
+    /// </summary>
+    /// <exception cref="TqlException">The definition is invalid; the exception says what and where.</exception>
+    public static Operand ParseComputedField(string text) =>
+        new Parser(CheckLength(text, ComputedFields.MaxDefinitionLength, "Definition"), TqlTarget.Events, null, definition: true).ParseDefinition();
+
+    /// <summary>
+    /// The computed fields <paramref name="text"/> names (<c>$name</c>, as written), in order, without parsing it: all of
+    /// them for a query that parses, those before the first unreadable token for one that doesn't.
+    /// </summary>
+    public static IReadOnlyList<string> ComputedFieldReferences(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var names = new List<string>();
+        var lexer = new TqlLexer(text);
+        try
+        {
+            for (var token = lexer.Next(); token.Kind != TokenKind.End; token = lexer.Next())
+            {
+                if (token.Kind == TokenKind.Computed)
+                {
+                    names.Add(token.Text);
+                }
+            }
+        }
+        catch (TqlException)
+        {
+        }
+
+        return names;
+    }
 
     /// <summary>
     /// Whether the text is an aggregate query rather than a filter: it starts with <c>select</c> followed by a name
@@ -82,18 +127,20 @@ public static partial class TqlParser
     private static bool IsWord(Token token, string word) =>
         token.Kind == TokenKind.Identifier && token.Text.Equals(word, StringComparison.OrdinalIgnoreCase);
 
-    private static string CheckLength(string text)
+    private static string CheckLength(string text, int max = MaxLength, string what = "Query")
     {
         ArgumentNullException.ThrowIfNull(text);
-        return text.Length > MaxLength
-            ? throw new TqlException($"Query is too long (over {MaxLength} characters).", new TextSpan(MaxLength, text.Length - MaxLength))
+        return text.Length > max
+            ? throw new TqlException($"{what} is too long (over {max} characters).", new TextSpan(max, text.Length - max))
             : text;
     }
 
     [GeneratedRegex(@"^\s*\d{4}-\d{2}-\d{2}")]
     private static partial Regex IsoDate();
 
-    private sealed class Parser(string text, TqlTarget target)
+    // computed: the fields $name can name (null: none can be used here); definition: parsing a computed field's own
+    // definition, which can't name one.
+    private sealed class Parser(string text, TqlTarget target, ComputedFields? computed, bool definition = false)
     {
         private const int OrPrecedence = 1;
         private const int AndPrecedence = 2;
@@ -113,6 +160,74 @@ public static partial class TqlParser
 
         // While an order by key is parsed: the group keys' text, for errors about a property that's (in) one.
         private IReadOnlyList<string> _groupKeys = [];
+
+        // The length of the definitions the computed field references so far add (see ComputedFields.MaxExpansion).
+        private int _expansion;
+
+        public Operand ParseDefinition()
+        {
+            Advance();
+            if (_current.Kind == TokenKind.End)
+            {
+                throw new TqlException("Enter a definition, such as extract(@Message, 'user=(\\w+)') or Bytes / 1024.", _current.Span);
+            }
+
+            var node = ParseExpression(0);
+            if (_current.Kind != TokenKind.End)
+            {
+                throw _current.Kind == TokenKind.RightParen ? new TqlException("Unmatched ')'.", _current.Span) : Unexpected("Expected the end of the definition.");
+            }
+
+            if (node is not Operand operand)
+            {
+                throw new TqlException("A computed field holds a value, not a condition; to give one value or another, use if ... then ... else ...", node.Span);
+            }
+
+            if (operand is Literal and not (NowLiteral or DurationLiteral))
+            {
+                throw new TqlException("A computed field is computed from each event; use a property or an expression of one.", operand.Span);
+            }
+
+            RequireValueOperand(operand);
+            RequireNoElement(operand);
+            return operand switch
+            {
+                Property => operand,
+                _ when operand.Types() is ValueTypes.Number or ValueTypes.String => operand,
+                _ when operand.Types() == ValueTypes.Any => throw UnknownType(operand),
+                _ => throw new TqlException($"A computed field holds a number or text; this is {Describe(operand.Types())}.", operand.Span),
+            };
+        }
+
+        // $name: the field it names.
+        private ComputedProperty Computed(Token token)
+        {
+            if (definition)
+            {
+                throw new TqlException("A computed field can't use another one; write out what it computes instead.", token.Span);
+            }
+
+            if (target == TqlTarget.Spans)
+            {
+                throw new TqlException("Computed fields are computed from events; span filters can't use them.", token.Span);
+            }
+
+            if (computed is null)
+            {
+                throw new TqlException($"Computed fields such as ${token.Text} can't be used here; use the property or expression itself.", token.Span);
+            }
+
+            var (name, text, value) = computed.Resolve(token.Text, token.Span);
+            _expansion += text.Length;
+            if (_expansion > ComputedFields.MaxExpansion)
+            {
+                throw new TqlException(
+                    $"Too many computed field references: their definitions add up to over {ComputedFields.MaxExpansion} characters. Use fewer, or shorter definitions.",
+                    token.Span);
+            }
+
+            return new ComputedProperty(name, value, token.Span);
+        }
 
         public Predicate ParseFilter()
         {
@@ -618,13 +733,15 @@ public static partial class TqlParser
                 };
             }
 
-            if (argument is Property and not AttributeProperty)
+            // A computed field that is a property is that property; one that is an expression, that expression.
+            var resolved = Resolve(argument);
+            if (resolved is Property and not AttributeProperty and not ComputedProperty)
             {
                 var plain = function.ToString().ToLowerInvariant();
                 throw new TqlException($"{plain}() takes a numeric attribute, such as {plain}(Elapsed); {argument} isn't one.", argument.Span);
             }
 
-            return argument is AttributeProperty ? argument : RequireNumber(argument, name);
+            return resolved is AttributeProperty ? argument : RequireNumber(argument, name);
         }
 
         // An expression grouped or counted by: its type has to be known, and be a number or text.
@@ -704,6 +821,7 @@ public static partial class TqlParser
         {
             TokenKind.Identifier => Attribute(token),
             TokenKind.BuiltIn => BuiltIn(token),
+            TokenKind.Computed => Computed(token),
             _ => null,
         };
 
@@ -879,7 +997,7 @@ public static partial class TqlParser
 
                     var operand = ParseExpression(precedence);
                     left = Quantify(TextOperator(op) is { } textOperator
-                        ? BindTextMatch(left, op, textOperator, operand, text, _clause)
+                        ? BindTextMatch(left, op, textOperator, operand, _clause)
                         : BindComparison(left, op, operand));
                     continue;
                 }
@@ -958,7 +1076,7 @@ public static partial class TqlParser
                         return property;
                     }
 
-                case TokenKind.BuiltIn:
+                case TokenKind.BuiltIn or TokenKind.Computed:
                     return PropertyOf(token)!;
                 case TokenKind.Duration:
                     return new DurationLiteral(Duration(token), token.Span);
@@ -1064,6 +1182,7 @@ public static partial class TqlParser
                 "hour_of_day" => BindFunction(TqlFunction.HourOfDay, arguments, span),
                 "day_of_week" => BindFunction(TqlFunction.DayOfWeek, arguments, span),
                 "typeof" => BindFunction(TqlFunction.TypeOf, arguments, span),
+                "extract" => BindExtract(arguments, span),
                 _ => throw new TqlException(
                     $"Unknown function {name.Text}(); use one of {string.Join(", ", FunctionNames.Select(n => n + "()"))}.", name.Span),
             };
@@ -1084,6 +1203,46 @@ public static partial class TqlParser
 
             return new TextTest(RequireText(arguments[0], name), op, RequireText(arguments[1], name), span);
         }
+
+        // extract(text, 'regex'): the pattern is a string written in the query, checked as matches checks one.
+        private FunctionCall BindExtract(List<TqlNode> arguments, TextSpan span)
+        {
+            const string Example = "extract(@Message, 'user=(\\w+)')";
+            if (arguments.Count != 2)
+            {
+                throw new TqlException($"extract() takes two arguments, the text and a regular expression, such as {Example}.", span);
+            }
+
+            var source = RequireText(arguments[0], "extract()");
+            if (arguments[1] is not StringLiteral pattern)
+            {
+                throw new TqlException($"extract() takes its regular expression as a quoted string, such as {Example}.", arguments[1].Span);
+            }
+
+            CheckRegex(pattern);
+            return CheckDepth(new FunctionCall(TqlFunction.Extract, [source, pattern], span));
+        }
+
+        // A TqlRegex pattern, its errors pointing at the characters of the string literal in the query.
+        private void CheckRegex(StringLiteral pattern)
+        {
+            try
+            {
+                TqlRegex.Compile(pattern.Value);
+            }
+            catch (TqlException e)
+            {
+                // The error's span is within the pattern's value; point at the same characters in the query.
+                var start = SourceOffset(text, pattern.Span, e.Span.Start);
+                var end = SourceOffset(text, pattern.Span, Math.Min(e.Span.End, pattern.Value.Length));
+                throw new TqlException(e.Message, new TextSpan(start, Math.Max(end - start, 1)));
+            }
+        }
+
+        // What a computed field stands for, when its definition is a property (an alias); else the operand itself.
+        private static Operand Resolve(Operand operand) => operand is ComputedProperty { Alias: { } alias } ? alias : operand;
+
+        private static Property Resolve(Property property) => property is ComputedProperty { Alias: { } alias } ? alias : property;
 
         private static FunctionCall BindFunction(TqlFunction function, List<TqlNode> arguments, TextSpan span)
         {
@@ -1107,7 +1266,7 @@ public static partial class TqlParser
                 TqlFunction.HourOfDay or TqlFunction.DayOfWeek => arguments[0] is BuiltInProperty { Field: Query.BuiltIn.Timestamp } timestamp
                     ? [timestamp]
                     : throw new TqlException($"{name} takes @Timestamp, such as {example}.", arguments[0].Span),
-                TqlFunction.TypeOf => arguments[0] is AttributeProperty or ElementProperty
+                TqlFunction.TypeOf => arguments[0] is AttributeProperty or ElementProperty or ComputedProperty { Alias: AttributeProperty }
                     ? [(Property)arguments[0]]
                     : throw new TqlException($"{name} takes an attribute, such as {example}; built-ins and resource attributes have fixed types.", arguments[0].Span),
                 TqlFunction.Substring => [RequireText(arguments[0], name), .. arguments.Skip(1).Select(a => RequireCount(a, name))],
@@ -1209,7 +1368,7 @@ public static partial class TqlParser
         // Whether the token after if starts its condition, rather than if being an attribute (if = 1, if in [1]).
         private bool StartsCondition(Token next) => next.Kind switch
         {
-            TokenKind.LeftParen or TokenKind.BuiltIn or TokenKind.String or TokenKind.Number or TokenKind.Minus
+            TokenKind.LeftParen or TokenKind.BuiltIn or TokenKind.Computed or TokenKind.String or TokenKind.Number or TokenKind.Minus
                 or TokenKind.True or TokenKind.False or TokenKind.Null => true,
             TokenKind.Not => !IsWord(_lexer.Peek(), "in"),
             TokenKind.Identifier => TextOperator(next) is null && !IsWord(next, "in") && !IsWord(next, "then") && !IsWord(next, "else"),
@@ -1217,7 +1376,7 @@ public static partial class TqlParser
         };
 
         // Whether the token can start a value (a property, literal, arithmetic, if or a parenthesized expression).
-        private static bool StartsValue(Token token) => token.Kind is TokenKind.Identifier or TokenKind.BuiltIn or TokenKind.String
+        private static bool StartsValue(Token token) => token.Kind is TokenKind.Identifier or TokenKind.BuiltIn or TokenKind.Computed or TokenKind.String
             or TokenKind.Number or TokenKind.Minus or TokenKind.True or TokenKind.False or TokenKind.Null or TokenKind.LeftParen;
 
         private static Operand RequireValue(TqlNode node) => node as Operand
@@ -1310,6 +1469,7 @@ public static partial class TqlParser
             OrPredicate o => Math.Max(Depth(o.Left), Depth(o.Right)),
             NotPredicate n => Depth(n.Operand),
             ValueComparison v => Math.Max(Depth(v.Left), Depth(v.Right)),
+            ComputedProperty c => Depth(c.Value),
             _ => 0,
         };
 
@@ -1381,6 +1541,7 @@ public static partial class TqlParser
             static bool ReadsLevel(Operand operand) => operand switch
             {
                 BuiltInProperty { Field: Query.BuiltIn.Level } => true,
+                ComputedProperty c => ReadsLevel(c.Value),
                 Conditional c => ReadsLevel(c.Then) || ReadsLevel(c.Else),
                 _ => false,
             };
@@ -1427,7 +1588,13 @@ public static partial class TqlParser
                 }
 
                 // Each value is typed as it would be for property = value.
-                values.Add(Typed(property, ComparisonOperator.Equal, ParseListValue()));
+                var value = Typed(property, ComparisonOperator.Equal, ParseListValue());
+                if (property is ComputedProperty { Alias: null } field && value is not NullLiteral && (field.Types() & value.Types()) == 0)
+                {
+                    throw new TqlException($"{field} is {Describe(field.Types())} and {value} is {Describe(value.Types())}, so they can't be compared.", value.Span);
+                }
+
+                values.Add(value);
             }
             while (TrySkip(TokenKind.Comma));
 
@@ -1465,7 +1632,7 @@ public static partial class TqlParser
             }
         }
 
-        private TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string source, string? clause)
+        private TextMatch BindTextMatch(TqlNode left, Token opToken, TextMatchOperator op, TqlNode right, string? clause)
         {
             var name = op.Keyword();
             if (right is Predicate)
@@ -1490,24 +1657,19 @@ public static partial class TqlParser
                 throw new TqlException($"Put a property before {name} and a quoted string after it, such as Path {name} {example}.", span);
             }
 
-            if (property is BuiltInProperty builtIn && !builtIn.Field.IsText())
+            if (Resolve(property) is BuiltInProperty builtIn && !builtIn.Field.IsText())
             {
-                throw new TqlException($"{builtIn} isn't text, so it can't be used with {name}.", opToken.Span);
+                throw new TqlException($"{property} isn't text, so it can't be used with {name}.", opToken.Span);
+            }
+
+            if (Resolve(property) is ComputedProperty field && (field.Types() & ValueTypes.String) == 0)
+            {
+                throw new TqlException($"{field} is {Describe(field.Types())}, not text, so it can't be used with {name}.", opToken.Span);
             }
 
             if (op == TextMatchOperator.Matches)
             {
-                try
-                {
-                    TqlRegex.Compile(pattern.Value);
-                }
-                catch (TqlException e)
-                {
-                    // The error's span is within the pattern's value; point at the same characters in the query.
-                    var start = SourceOffset(source, pattern.Span, e.Span.Start);
-                    var end = SourceOffset(source, pattern.Span, Math.Min(e.Span.End, pattern.Value.Length));
-                    throw new TqlException(e.Message, new TextSpan(start, Math.Max(end - start, 1)));
-                }
+                CheckRegex(pattern);
             }
 
             return new TextMatch(property, op, pattern, span);
@@ -1563,6 +1725,13 @@ public static partial class TqlParser
 
             var op = Operator(opToken.Kind);
             var span = TextSpan.Between(left.Span, right.Span);
+
+            // A computed field that is an expression compares as that expression does.
+            if ((left, right) is (ComputedProperty { Alias: null }, Literal) or (Literal, ComputedProperty { Alias: null }))
+            {
+                return BindValueComparison((Operand)left, op, (Operand)right, opToken, span);
+            }
+
             var (property, literal) = (left, right) switch
             {
                 (Property p, Literal l) => (p, l),
@@ -1596,6 +1765,8 @@ public static partial class TqlParser
         // Built-in columns have fixed types; attributes can hold any JSON value, so any literal goes.
         private static Literal Typed(Property property, ComparisonOperator op, Literal literal)
         {
+            // A computed field that is a property is typed as that property.
+            property = Resolve(property);
             if (literal is NowLiteral && property is not BuiltInProperty { Field: Query.BuiltIn.Timestamp })
             {
                 throw NowOnlyWithTimestamp(literal.Span);

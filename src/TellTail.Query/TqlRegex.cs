@@ -6,8 +6,9 @@ using System.Text.RegularExpressions;
 namespace TellTail.Query;
 
 /// <summary>
-/// Regular expressions for <c>p matches 'regex'</c>: a subset of RE2 syntax. The stores run the pattern as is (both
-/// use RE2); <see cref="Compile"/> translates it to a .NET regex that matches the same strings, for live tail.
+/// Regular expressions for <c>p matches 'regex'</c> and <c>extract(text, 'regex')</c>: a subset of RE2 syntax. The
+/// stores run the pattern as is (both use RE2); <see cref="Compile"/> translates it to a .NET regex that matches the same
+/// strings (and extracts the same text), for live tail.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -15,7 +16,14 @@ namespace TellTail.Query;
 /// <c>^</c>/<c>$</c> match only at the start/end of the value, <c>\d</c>, <c>\w</c>, <c>\s</c> and <c>\b</c> are ASCII,
 /// and <c>[^a]</c>, <c>\D</c>, <c>\W</c>, <c>\S</c> match <c>\n</c>. Flags <c>(?i)</c> (case-insensitive: simple Unicode
 /// case folding, as RE2), <c>(?s)</c> (<c>.</c> matches <c>\n</c>), <c>(?m)</c> (<c>^</c>/<c>$</c> at line breaks),
-/// <c>(?U)</c> (ungreedy; no effect on whether a value matches), also as <c>(?i:...)</c> and <c>(?-i)</c>.
+/// <c>(?U)</c> (ungreedy; no effect on whether a value matches, only on what is extracted), also as <c>(?i:...)</c> and
+/// <c>(?-i)</c>.
+/// </para>
+/// <para>
+/// Extraction (<see cref="Matcher.Extract"/>): the first (leftmost) match, as RE2 and .NET's backtracking engine both
+/// choose it (alternatives in order, greedy repeats as long as they can be, lazy ones such as <c>*?</c>, or every repeat
+/// under <c>(?U)</c>, as short); of that match its first capturing group <c>(...)</c>, or the whole match when the pattern
+/// has none. A group that didn't take part in the match gives empty text. Groups are numbered by where they open.
 /// </para>
 /// <para>
 /// Rejected, because RE2 lacks them or the two engines would disagree: backreferences, lookaround, atomic and named
@@ -28,13 +36,15 @@ namespace TellTail.Query;
 /// <para>
 /// Live tail runs .NET's backtracking engine for <see cref="BacktrackingTimeout"/>, then finishes the value with the
 /// linear-time NonBacktracking engine (so a pattern like <c>(a+)+$</c> can't hang it); past <see cref="MatchTimeout"/>
-/// there, or when the pattern is too large for that engine, the value doesn't match. After one such timeout the pattern
-/// goes straight to the linear-time engine, so a pattern that backtracks badly costs one timeout, not one per value.
+/// there, or when the pattern is too large for that engine, the value doesn't match (and nothing is extracted). After one
+/// such timeout the pattern goes straight to the linear-time engine, so a pattern that backtracks badly costs one
+/// timeout, not one per value.
 /// </para>
 /// <para>
-/// Known differences: live tail's <c>\b</c>/<c>\B</c> also count non-ASCII letters and digits as word characters,
-/// and case folding and <c>\p{...}</c> follow each engine's Unicode tables (.NET's, and the RE2 builds of DuckDB and
-/// ClickHouse, differ in version), so newer or unusual characters can fold or classify differently.
+/// Known differences: live tail's <c>\b</c>/<c>\B</c> also count non-ASCII letters and digits as word characters; once
+/// a pattern has timed out, the linear-time engine can extract another iteration of a group inside a repeat; and case
+/// folding and <c>\p{...}</c> follow each engine's Unicode tables (.NET's, and the RE2 builds of DuckDB and ClickHouse,
+/// differ in version), so newer or unusual characters can fold or classify differently.
 /// </para>
 /// </remarks>
 public static class TqlRegex
@@ -60,7 +70,7 @@ public static class TqlRegex
     /// <exception cref="TqlException">The pattern is invalid or unsupported; the span is an offset range in <paramref name="pattern"/>.</exception>
     /// <remarks>
     /// Recent patterns are cached, so the parser's check and live tail's compile of the same filter share one matcher
-    /// (safe to use from several threads) and its lazily built linear-time regex.
+    /// (safe to use from several threads) and its lazily built linear-time and capturing regexes.
     /// </remarks>
     public static Matcher Compile(string pattern)
     {
@@ -70,7 +80,8 @@ public static class TqlRegex
             return cached;
         }
 
-        var matcher = new Matcher(new Parser(pattern).Run());
+        var parser = new Parser(pattern);
+        var matcher = new Matcher(pattern, parser.Run(), parser.Groups);
         if (Cache.Count >= CacheSize)
         {
             Cache.Clear();
@@ -90,18 +101,35 @@ public static class TqlRegex
 
         private readonly Lazy<Regex?> _linear;
 
+        // The capturing translation (for Extract), built on first use: both engines.
+        private readonly Lazy<(Regex Backtracking, Lazy<Regex?> Linear)> _capturing;
+
         // Set once the backtracking engine times out: later values (for every subscriber sharing this matcher) skip it.
         private volatile bool _linearFirst;
 
-        internal Matcher(string translated)
-        {
-            _backtracking = new Regex(translated, RegexOptions.CultureInvariant, BacktrackingTimeout);
+        // The same for Extract.
+        private volatile bool _linearFirstExtract;
 
-            // The never-matching \Z[a] branch steers NonBacktracking around a bug that misses matches ending at a final
-            // \n when the pattern has many classes (\p{L}\n on "done\n"), but it raises the engine's size estimate about
-            // fivefold: large patterns go without it. Null when even that is past the engine's limit.
-            _linear = new(() => Linear($"(?:{translated})|\\Z[a]") ?? Linear(translated));
+        internal Matcher(string pattern, string translated, int groups)
+        {
+            Groups = groups;
+            _backtracking = new Regex(translated, RegexOptions.CultureInvariant, BacktrackingTimeout);
+            _linear = new(() => LinearOf(translated));
+            _capturing = new(() =>
+            {
+                var capturing = new Parser(pattern, capture: true).Run();
+                return (new Regex(capturing, RegexOptions.CultureInvariant, BacktrackingTimeout), new Lazy<Regex?>(() => LinearOf(capturing)));
+            });
         }
+
+        /// <summary>The number of capturing groups <c>(...)</c> in the pattern; <see cref="Extract"/> takes the first, if any.</summary>
+        public int Groups { get; }
+
+        // The never-matching \Z[a] branch steers NonBacktracking around a bug that misses matches ending at a final \n
+        // when the pattern has many classes (\p{L}\n on "done\n"), but it raises the engine's size estimate about
+        // fivefold: large patterns go without it. Null when even that is past the engine's limit. The wrapper doesn't
+        // capture, so group numbers stay the pattern's.
+        private static Regex? LinearOf(string translated) => Linear($"(?:{translated})|\\Z[a]") ?? Linear(translated);
 
         private static Regex? Linear(string pattern)
         {
@@ -159,14 +187,67 @@ public static class TqlRegex
                 }
             }
         }
+
+        /// <summary>
+        /// What the pattern extracts from <paramref name="value"/> (see <see cref="TqlRegex"/>): of its first match, the
+        /// first capturing group (empty when that group didn't take part), or the whole match when the pattern has no
+        /// group; null when it doesn't match, or the match timed out.
+        /// </summary>
+        public string? Extract(string value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (_linearFirstExtract)
+            {
+                return LinearExtract(value);
+            }
+
+            try
+            {
+                return Extracted(_capturing.Value.Backtracking.Match(value));
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                _linearFirstExtract = _capturing.Value.Linear.Value is not null;
+                return LinearExtract(value);
+            }
+        }
+
+        // The linear-time engine alone (what Extract falls back to), for tests.
+        internal string? LinearExtract(string value)
+        {
+            if (_capturing.Value.Linear.Value is not { } linear)
+            {
+                return null;
+            }
+
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return Extracted(linear.Match(value));
+                }
+                catch (RegexMatchTimeoutException) when (attempt == 0)
+                {
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    return null;
+                }
+            }
+        }
+
+        private string? Extracted(Match match) => !match.Success ? null : Groups > 0 ? match.Groups[1].Value : match.Value;
     }
 
-    /// <summary>The .NET pattern <see cref="Compile"/> uses (for tests and diagnostics).</summary>
+    /// <summary>
+    /// The .NET pattern <see cref="Compile"/> uses (for tests and diagnostics); <paramref name="capture"/>: the one
+    /// <see cref="Matcher.Extract"/> uses, which keeps capturing groups and lazy repeats.
+    /// </summary>
     /// <exception cref="TqlException">The pattern is invalid or unsupported.</exception>
-    public static string Translate(string pattern)
+    public static string Translate(string pattern, bool capture = false)
     {
         ArgumentNullException.ThrowIfNull(pattern);
-        return new Parser(pattern).Run();
+        return new Parser(pattern, capture).Run();
     }
 
     [Flags]
@@ -176,17 +257,25 @@ public static class TqlRegex
         IgnoreCase = 1,
         DotAll = 2,
         Multiline = 4,
+
+        // (?U): repeats are lazy, and a ? after one makes it greedy. Only extraction can tell.
+        Ungreedy = 8,
     }
 
     // A translated piece: .NET text that is one atom when Atomic, its estimated size, and the product of the repeat
     // counts nested in it.
     private readonly record struct Node(string Text, long Size, long Repeats, bool Atomic, bool CannotRepeat = false);
 
-    private sealed class Parser(string pattern)
+    // capture: keeps capturing groups and lazy repeats (for extraction); else every group is non-capturing and every
+    // repeat greedy, which matches the same values.
+    private sealed class Parser(string pattern, bool capture = false)
     {
         private int _position;
 
         private int _depth;
+
+        /// <summary>The capturing groups read (all of them, after <see cref="Run"/>).</summary>
+        public int Groups { get; private set; }
 
         public string Run()
         {
@@ -245,9 +334,16 @@ public static class TqlRegex
                         throw Error($"Nothing to repeat before '{pattern.Substring(start, length)}'; escape it to match it literally.", start, length);
                     }
 
+                    var lazy = (flags & Flags.Ungreedy) != 0;
                     if (Peek() == '?')
                     {
                         _position++;
+                        lazy = !lazy;
+                    }
+
+                    if (capture && lazy)
+                    {
+                        quantifier += "?";
                     }
 
                     if (TryQuantifier(out _, out _, out var again))
@@ -386,7 +482,8 @@ public static class TqlRegex
             }
 
             var inner = flags;
-            if (Peek() == '?')
+            var capturing = Peek() != '?';
+            if (!capturing)
             {
                 _position++;
                 switch (Peek())
@@ -415,6 +512,12 @@ public static class TqlRegex
                 }
             }
 
+            // Counted (and so numbered) in the order they open, as RE2 numbers them.
+            if (capturing)
+            {
+                Groups++;
+            }
+
             var node = Alternation(inner, out _);
             if (Peek() != ')')
             {
@@ -423,7 +526,7 @@ public static class TqlRegex
 
             _position++;
             _depth--;
-            return new Node($"(?:{node.Text})", node.Size + 1, node.Repeats, Atomic: true);
+            return new Node($"{(capture && capturing ? "(" : "(?:")}{node.Text})", node.Size + 1, node.Repeats, Atomic: true);
         }
 
         // After "(?": flags [imsU]* ['-' [imsU]+] then ')' (true) or ':' (false).
@@ -436,7 +539,7 @@ public static class TqlRegex
                 switch (c)
                 {
                     case 'i' or 'm' or 's' or 'U':
-                        var flag = c switch { 'i' => Flags.IgnoreCase, 'm' => Flags.Multiline, 's' => Flags.DotAll, _ => Flags.None };
+                        var flag = c switch { 'i' => Flags.IgnoreCase, 'm' => Flags.Multiline, 's' => Flags.DotAll, _ => Flags.Ungreedy };
                         flags = negated ? flags & ~flag : flags | flag;
                         any = true;
                         sawMinus = false;

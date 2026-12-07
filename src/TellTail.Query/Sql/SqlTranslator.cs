@@ -25,7 +25,11 @@ public delegate string? AttributeColumns(string key, SqlType type);
 /// text-to-text map <c>resource</c>). Every literal, pattern, attribute path and resource key becomes a parameter;
 /// query text never reaches the SQL.
 /// </summary>
-/// <remarks>The result is never NULL for a row, so <c>not</c> is plain boolean negation (see <see cref="Comparison"/>).</remarks>
+/// <remarks>
+/// The result is never NULL for a row, so <c>not</c> is plain boolean negation (see <see cref="Comparison"/>). A computed
+/// field (<see cref="ComputedProperty"/>) is written out where it is used: its property, or its expression (compared as
+/// <see cref="ValueComparison"/> compares).
+/// </remarks>
 public static partial class SqlTranslator
 {
     public const string AttributesColumn = "attributes";
@@ -300,6 +304,7 @@ public static partial class SqlTranslator
         // A property's value to group or count by: the column, or the attribute's JSON text; NULL when missing or null.
         private string Value(Property property) => property switch
         {
+            ComputedProperty c => KeyValue(c.Value),
             BuiltInProperty b => Column(b.Field).Column,
             AttributeProperty a => dialect.JsonText(AttributesColumn, Key(dialect.JsonPath(a.Path))),
             ResourceProperty r => Resource(r),
@@ -354,7 +359,7 @@ public static partial class SqlTranslator
             }
 
             // A property compared as more than one type (a = b: text, number and boolean) is read once for all of them.
-            var read = types.Count > 1 ? new[] { c.Left, c.Right }.OfType<Property>().Where(IsJson).ToList() : [];
+            var read = types.Count > 1 ? new[] { c.Left, c.Right }.Select(Resolve).OfType<Property>().Where(IsJson).ToList() : [];
             return read.Count > 0 ? ReadEach(read, exact: false, Terms) : Terms();
         }
 
@@ -380,6 +385,7 @@ public static partial class SqlTranslator
             },
             Negation n => MayBeNaN(n.Operand),
             Conditional c => MayBeNaN(c.Then) || MayBeNaN(c.Else),
+            ComputedProperty c => MayBeNaN(c.Value),
             _ => false,
         };
 
@@ -388,6 +394,7 @@ public static partial class SqlTranslator
             NumberLiteral or BuiltInProperty or FunctionCall or AggregateValue => false,
             Negation n => MayBeInfinite(n.Operand),
             Conditional c => MayBeInfinite(c.Then) || MayBeInfinite(c.Else),
+            ComputedProperty c => MayBeInfinite(c.Value),
 
             // Arithmetic can overflow, a remainder too: 1e300 % 1e-300 overflows a / b.
             _ => true,
@@ -398,6 +405,7 @@ public static partial class SqlTranslator
             NumberLiteral n => n.Value == 0,
             Negation n => MayBeZero(n.Operand),
             Conditional c => MayBeZero(c.Then) || MayBeZero(c.Else),
+            ComputedProperty c => MayBeZero(c.Value),
             _ => true,
         };
 
@@ -406,6 +414,8 @@ public static partial class SqlTranslator
         {
             switch (operand)
             {
+                case ComputedProperty c:
+                    return Typed(c.Value, type);
                 case NumberLiteral n:
                     return type == SqlType.Number ? dialect.Double(Bind(n.Value, SqlType.Number)) : null;
                 case StringLiteral s:
@@ -473,14 +483,17 @@ public static partial class SqlTranslator
                     return dialect.ToLower(Text(arguments[0]));
                 case TqlFunction.Upper:
                     return dialect.ToUpper(Text(arguments[0]));
-                case TqlFunction.Length when arguments[0] is AttributeProperty or ElementProperty:
-                    return ReadEach([(Property)arguments[0]], exact: false, () =>
+                case TqlFunction.Length when Resolve(arguments[0]) is AttributeProperty or ElementProperty:
                     {
-                        // Text's code points (from a typed column, when the source has one), else an array's elements.
-                        var text = dialect.Length(Text(arguments[0]));
-                        var (column, path, _) = Json((Property)arguments[0]);
-                        return $"coalesce({text}, {dialect.JsonArrayLength(column, path)})";
-                    });
+                        var property = (Property)Resolve(arguments[0]);
+                        return ReadEach([property], exact: false, () =>
+                        {
+                            // Text's code points (from a typed column, when the source has one), else an array's elements.
+                            var text = dialect.Length(Text(property));
+                            var (column, path, _) = Json(property);
+                            return $"coalesce({text}, {dialect.JsonArrayLength(column, path)})";
+                        });
+                    }
 
                 case TqlFunction.Length:
                     return dialect.Length(Text(arguments[0]));
@@ -501,8 +514,15 @@ public static partial class SqlTranslator
                     return dialect.DayOfWeek(Column(BuiltIn.Timestamp).Column);
                 case TqlFunction.TypeOf:
                     {
-                        var (column, path, _) = Json((Property)arguments[0]);
+                        var (column, path, _) = Json((Property)Resolve(arguments[0]));
                         return dialect.JsonTypeName(column, path);
+                    }
+
+                case TqlFunction.Extract:
+                    {
+                        var pattern = ((StringLiteral)arguments[1]).Value;
+                        var groups = TqlRegex.Compile(pattern).Groups;
+                        return dialect.Extract(Text(arguments[0]), Bind(dialect.RegexPattern(pattern), SqlType.String), groups);
                     }
                 default:
                     throw new NotSupportedException($"Unsupported function {f.Function}.");
@@ -552,6 +572,14 @@ public static partial class SqlTranslator
 
         private string Comparison(Comparison c)
         {
+            if (c.Property is ComputedProperty computed)
+            {
+                // Its property's comparison, or its expression compared as a value (= null: it has no value of its type).
+                return computed.Alias is { } alias
+                    ? Comparison(c with { Property = alias })
+                    : ValueComparison(new ValueComparison(computed.Value, c.Operator, c.Value, c.Span));
+            }
+
             if (IsJson(c.Property) && c.Value is NumberLiteral { IsBeyondDouble: true } && !_read.ContainsKey(c.Property))
             {
                 // Read twice (exactly, and as a double), from one read of the value. (An in list reads it for all its
@@ -633,6 +661,19 @@ public static partial class SqlTranslator
         // value are plain comparisons. Resource values are text, so other types can't match.
         private string InList(InList list)
         {
+            if (list.Property is ComputedProperty computed)
+            {
+                if (computed.Alias is { } alias)
+                {
+                    return InList(list with { Property = alias });
+                }
+
+                // The OR of the expression = each value.
+                var terms = list.Comparisons.Select(Comparison).ToList();
+                var any = terms.Count == 1 ? terms[0] : $"({string.Join(" OR ", terms)})";
+                return list.Negated ? $"(NOT {any})" : any;
+            }
+
             _listKeys = [];
             try
             {
@@ -719,8 +760,14 @@ public static partial class SqlTranslator
 
         private string TextMatch(TextMatch m)
         {
+            if (m.Property is ComputedProperty { Alias: { } alias })
+            {
+                return TextMatch(m with { Property = alias });
+            }
+
             var (expression, nullable) = m.Property switch
             {
+                ComputedProperty c => (Text(c.Value), true),
                 BuiltInProperty b => (Column(b.Field).Column, Column(b.Field).Nullable),
                 AttributeProperty or ElementProperty => (Attribute(m.Property, SqlType.String), true),
                 ResourceProperty r => (Resource(r), true),
@@ -783,6 +830,9 @@ public static partial class SqlTranslator
         }
 
         private static bool IsJson(Property property) => property is AttributeProperty or ElementProperty;
+
+        // The property a computed field stands for, when it is one; else the operand itself.
+        private static Operand Resolve(Operand operand) => operand is ComputedProperty { Alias: { } alias } ? alias : operand;
 
         // The columns ArrayMatch conditions read their elements from, innermost on top.
         private readonly Stack<string> _elements = new();

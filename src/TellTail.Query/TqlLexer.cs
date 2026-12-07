@@ -8,6 +8,7 @@ internal enum TokenKind
     End,
     Identifier,
     BuiltIn,
+    Computed,
     String,
     Number,
     And,
@@ -35,7 +36,10 @@ internal enum TokenKind
     GreaterOrEqual,
 }
 
-/// <param name="Text">An identifier's source text (quotes included); a built-in's name (without <c>@</c>); the unescaped value of a string; a duration's unit.</param>
+/// <param name="Text">
+/// An identifier's source text (quotes included); a built-in's name (without <c>@</c>); a computed field's (without
+/// <c>$</c>); the unescaped value of a string; a duration's unit.
+/// </param>
 /// <param name="Number">A number's value; a duration's count of <see cref="Text"/> units.</param>
 /// <param name="Path">An identifier's key path, unquoted; the keys after a built-in's name (<c>@Resource.a.b</c>), else empty.</param>
 /// <param name="Integer">A number's exact value when written as digits only (<see cref="NumberLiteral.ParseInteger"/>).</param>
@@ -52,7 +56,8 @@ internal readonly record struct Token(
 /// names, each either bare (letters, digits, <c>_</c>; not starting with a digit) or backtick-quoted, for any other
 /// key (<c>`http.method`</c>, <c>Customer.`a-b`</c>; write <c>``</c> for a backtick inside one). A quoted name is never
 /// a keyword. An attribute path can step into arrays, right after a name: <c>[0]</c> (an element), <c>[?]</c> (any
-/// element) or <c>[*]</c> (every element), as in <c>Items[0].Sku</c>.
+/// element) or <c>[*]</c> (every element), as in <c>Items[0].Sku</c>. <c>$name</c> names a computed field (it has no
+/// keys or elements).
 /// </summary>
 internal sealed class TqlLexer(string text)
 {
@@ -152,6 +157,8 @@ internal sealed class TqlLexer(string text)
                 return new Token(TokenKind.BuiltIn, new TextSpan(start, _position - start), name, Path: keys);
             case '`':
                 return ReadIdentifier();
+            case '$':
+                return ReadComputed();
         }
 
         if (char.IsAsciiDigit(c) || (c == '.' && char.IsAsciiDigit(Peek(1))))
@@ -165,6 +172,26 @@ internal sealed class TqlLexer(string text)
         }
 
         throw new TqlException($"Unexpected character '{c}'.", new TextSpan(start, char.IsSurrogatePair(text, start) ? 2 : 1));
+    }
+
+    // $name: a bare name, with no path after it.
+    private Token ReadComputed()
+    {
+        var start = _position++;
+        if (!IsIdentifierStart(Peek(0)))
+        {
+            throw new TqlException("Expected a computed field name after '$', such as $user.", new TextSpan(start, 1));
+        }
+
+        ReadIdentifierPart();
+        if (Peek(0) is '.' or '[')
+        {
+            throw new TqlException(
+                $"{text[start.._position]} is a computed field, which has no keys or elements; define another field for the value inside it.",
+                new TextSpan(start, _position + 1 - start));
+        }
+
+        return new Token(TokenKind.Computed, new TextSpan(start, _position - start), text[(start + 1).._position]);
     }
 
     private char Peek(int offset) => _position + offset < text.Length ? text[_position + offset] : '\0';

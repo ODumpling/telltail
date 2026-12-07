@@ -251,4 +251,59 @@ public sealed class TqlRegexTests
         Assert.Equal(expected, regex.IsMatch(value));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
     }
+
+    // What RE2 extracts (regexp_extract / extract): the first match, its first capturing group or the whole match.
+    [Theory]
+    [InlineData(@"user=(\w+)", "x user=bob y user=amy", "bob")]
+    [InlineData(@"\d+", "a 12 b 345", "12")]
+    [InlineData(@"user=(\w+)", "nobody", null)]
+    [InlineData(@"(a)|(b)", "b", "")]
+    [InlineData(@"(?:x)(\d)", "x1", "1")]
+    [InlineData(@"((a)b)", "ab", "ab")]
+    [InlineData(@"a(b*)", "abbb", "bbb")]
+    [InlineData(@"a(b*?)", "abbb", "")]
+    [InlineData(@"(?U)a(b*)", "abbb", "")]
+    [InlineData(@"(?U)a(b*?)", "abbb", "bbb")]
+    [InlineData(@"<(.+)>", "<a><b>", "a><b")]
+    [InlineData(@"<(.+?)>", "<a><b>", "a")]
+    [InlineData(@"(a|ab)(c|bcd)", "abcd", "a")]
+    [InlineData(@"(a+)+", "aaa", "aaa")]
+    [InlineData(@"(?i)NAME=(\S+)", "name=Zoë!", "Zoë!")]
+    [InlineData(@"^(.)", "😀x", "😀")]
+    [InlineData(@"(\d)+", "123", "3")]
+    [InlineData(@"(?s)a(.)", "a\n", "\n")]
+    [InlineData(@"a(.)", "a\n", null)]
+    [InlineData("", "abc", "")]
+    public void Extracts_what_re2_extracts(string pattern, string value, string? expected)
+    {
+        var matcher = TqlRegex.Compile(pattern);
+
+        Assert.Equal(expected, matcher.Extract(value));
+        Assert.Equal(expected, matcher.LinearExtract(value));
+    }
+
+    [Theory]
+    [InlineData(@"user=(\w+)", 1)]
+    [InlineData(@"(?:a)(?i:b)", 0)]
+    [InlineData(@"((a)(b))", 3)]
+    public void Counts_capturing_groups(string pattern, int groups) => Assert.Equal(groups, TqlRegex.Compile(pattern).Groups);
+
+    [Fact]
+    public void Extraction_keeps_groups_and_lazy_repeats_matching_does_not()
+    {
+        Assert.Equal("(?:a)b*", TqlRegex.Translate("(a)b*?"));
+        Assert.Equal("(a)b*?", TqlRegex.Translate("(a)b*?", capture: true));
+        Assert.Equal("a*?b*", TqlRegex.Translate("(?U)a*b*?", capture: true));
+    }
+
+    [Fact]
+    public void Extraction_falls_back_to_the_linear_engine()
+    {
+        // Catastrophic backtracking: the backtracking engine times out, the linear one finishes.
+        var matcher = TqlRegex.Compile("(a+)+b");
+        var value = new string('a', 5000) + "b";
+
+        Assert.Equal(new string('a', 5000), matcher.Extract(value));
+        Assert.Null(matcher.Extract(new string('a', 40)));
+    }
 }

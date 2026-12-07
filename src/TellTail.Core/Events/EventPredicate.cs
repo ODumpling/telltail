@@ -13,7 +13,8 @@ namespace TellTail.Core.Events;
 /// (UTF-8 byte order); <c>ci_contains</c>, <c>lower()</c> and <c>upper()</c> change case one code point at a time with the
 /// store's own mapping (<see cref="IEventQuery.CaseMappingAsync"/>: simple case mapping, U+0130 to <c>i</c>); text
 /// functions count code points; <c>now()</c> is the time each event is tested; <c>matches</c> runs <see cref="TqlRegex"/>'s
-/// .NET translation of the RE2 pattern (time-limited per value, see <see cref="TqlRegex.Matcher"/>); attribute paths
+/// .NET translation of the RE2 pattern (time-limited per value, see <see cref="TqlRegex.Matcher"/>), as does
+/// <c>extract()</c>; a computed field (<c>$name</c>) is its definition, evaluated for each event; attribute paths
 /// follow JSON Pointer rules (the first of duplicate keys; array elements by a canonical index); numbers compare as
 /// doubles, so a JSON number too large for one is ±infinity.
 /// </remarks>
@@ -36,6 +37,33 @@ public sealed class EventPredicate
         return e => test(new Scope(e, null));
     }
 
+    /// <summary>
+    /// Builds a function giving <paramref name="value"/>'s value for an event (a computed field's, for event details), as
+    /// the store reads it: an attribute's JSON value (a clone), a number as a double, or text; null when it has none (a
+    /// number that isn't finite has none, as results hold no infinity). <paramref name="caseMapping"/> and
+    /// <paramref name="time"/> as for <see cref="Compile"/>.
+    /// </summary>
+    public static Func<LogEvent, object?> CompileValue(Operand value, CaseMapping? caseMapping = null, TimeProvider? time = null)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        var predicate = new EventPredicate(caseMapping ?? CaseMapping.Embedded, time ?? TimeProvider.System);
+        var resolved = value is ComputedProperty { Alias: { } alias } ? alias : value;
+        if (resolved is AttributeProperty attribute)
+        {
+            var json = Json(attribute);
+            return e => json(new Scope(e, null)) is { ValueKind: not JsonValueKind.Null } v ? v.Clone() : null;
+        }
+
+        if (resolved.Types() == ValueTypes.Number)
+        {
+            var number = predicate.Number(resolved);
+            return e => number(new Scope(e, null)) is { } n && double.IsFinite(n) ? n : null;
+        }
+
+        var text = predicate.Text(resolved);
+        return e => text(new Scope(e, null));
+    }
+
     /// <summary>What a test reads: the event, and the array element the innermost <see cref="ArrayMatch"/> is testing.</summary>
     private readonly record struct Scope(LogEvent Event, JsonElement? Element);
 
@@ -48,19 +76,24 @@ public sealed class EventPredicate
         AndPredicate both => ChangesCase(both.Left) || ChangesCase(both.Right),
         OrPredicate either => ChangesCase(either.Left) || ChangesCase(either.Right),
         NotPredicate negated => ChangesCase(negated.Operand),
-        TextMatch m => m.Operator == TextMatchOperator.CiContains,
+        TextMatch m => m.Operator == TextMatchOperator.CiContains || ChangesCase(m.Property),
+        Comparison c => ChangesCase(c.Property),
+        InList l => ChangesCase(l.Property),
+        HasPredicate h => ChangesCase(h.Property),
         ValueComparison c => ChangesCase(c.Left) || ChangesCase(c.Right),
         TextTest t => ChangesCase(t.Text) || ChangesCase(t.Affix),
         ArrayMatch m => ChangesCase(m.Condition),
         _ => false,
     };
 
-    private static bool ChangesCase(Operand operand) => operand switch
+    /// <summary>Whether <paramref name="operand"/> changes the case of text (<c>lower()</c>, <c>upper()</c>), as <see cref="ChangesCase(Predicate)"/>.</summary>
+    public static bool ChangesCase(Operand operand) => operand switch
     {
         Arithmetic a => ChangesCase(a.Left) || ChangesCase(a.Right),
         Negation n => ChangesCase(n.Operand),
         Conditional c => ChangesCase(c.Condition) || ChangesCase(c.Then) || ChangesCase(c.Else),
         FunctionCall f => f.Function.ChangesCase() || f.Arguments.Any(ChangesCase),
+        ComputedProperty c => ChangesCase(c.Value),
         _ => false,
     };
 
@@ -157,6 +190,14 @@ public sealed class EventPredicate
 
     private Func<Scope, bool> Comparison(Comparison c)
     {
+        if (c.Property is ComputedProperty computed)
+        {
+            // Its property's comparison, or its expression compared as a value (as SqlTranslator).
+            return computed.Alias is { } alias
+                ? Build(c with { Property = alias })
+                : Build(new ValueComparison(computed.Value, c.Operator, c.Value, c.Span));
+        }
+
         var op = c.Operator;
         if (c.Value is NullLiteral)
         {
@@ -289,6 +330,8 @@ public sealed class EventPredicate
     {
         switch (operand)
         {
+            case ComputedProperty c:
+                return Number(c.Value);
             case NumberLiteral { Value: var value }:
                 return _ => value;
             case AttributeProperty or ElementProperty:
@@ -317,10 +360,10 @@ public sealed class EventPredicate
                     return e => condition(e) ? then(e) : otherwise(e);
                 }
 
-            case FunctionCall { Function: TqlFunction.Length, Arguments: [AttributeProperty or ElementProperty] } f:
+            case FunctionCall { Function: TqlFunction.Length, Arguments: [AttributeProperty or ElementProperty or ComputedProperty { Alias: AttributeProperty or ElementProperty }] } f:
                 {
                     // An array's elements, else text's code points.
-                    var json = Json((Property)f.Arguments[0]);
+                    var json = Json(Resolve((Property)f.Arguments[0]));
                     return e => json(e) switch
                     {
                         { ValueKind: JsonValueKind.Array } a => a.GetArrayLength(),
@@ -357,6 +400,14 @@ public sealed class EventPredicate
     {
         switch (operand)
         {
+            case ComputedProperty c:
+                return Text(c.Value);
+            case FunctionCall { Function: TqlFunction.Extract } f:
+                {
+                    var (text, regex) = (Text(f.Arguments[0]), TqlRegex.Compile(((StringLiteral)f.Arguments[1]).Value));
+                    return e => text(e) is { } t ? regex.Extract(t) : null;
+                }
+
             case StringLiteral { Value: var value }:
                 return _ => value;
             case AttributeProperty or ElementProperty:
@@ -397,7 +448,7 @@ public sealed class EventPredicate
 
             case FunctionCall { Function: TqlFunction.TypeOf, Arguments: [Property property] }:
                 {
-                    var json = Json(property);
+                    var json = Json(Resolve(property));
                     return e => json(e)?.ValueKind switch
                     {
                         JsonValueKind.String => "string",
@@ -420,6 +471,8 @@ public sealed class EventPredicate
     {
         switch (operand)
         {
+            case ComputedProperty c:
+                return Boolean(c.Value);
             case BooleanLiteral { Value: var value }:
                 return _ => value;
             case AttributeProperty or ElementProperty:
@@ -466,12 +519,13 @@ public sealed class EventPredicate
 
     private Func<Scope, bool> TextMatch(TextMatch m)
     {
-        Func<Scope, string?> value = m.Property switch
+        Func<Scope, string?> value = Resolve(m.Property) switch
         {
+            ComputedProperty c => Text(c.Value),
             BuiltInProperty b => Text(b.Field),
             AttributeProperty or ElementProperty => Text(m.Property),
             ResourceProperty r => e => e.Event.Resource.TryGetValue(r.Key, out var s) ? s : null,
-            _ => throw Unsupported(m.Property),
+            var other => throw Unsupported(other),
         };
 
         if (m.Operator == TextMatchOperator.Matches)
@@ -490,11 +544,16 @@ public sealed class EventPredicate
         return e => value(e) is { } s && like(s);
     }
 
-    // Missing or null: a nullable built-in without a value, a missing resource key, an attribute that is absent or JSON null.
-    private static Func<Scope, bool> IsNull(Property property)
+    // Missing or null: a nullable built-in without a value, a missing resource key, an attribute that is absent or JSON null;
+    // a computed field's property, or its expression without a value of its type.
+    private Func<Scope, bool> IsNull(Property property)
     {
         switch (property)
         {
+            case ComputedProperty { Alias: { } alias }:
+                return IsNull(alias);
+            case ComputedProperty c:
+                return Build(new ValueComparison(c.Value, ComparisonOperator.Equal, new NullLiteral(c.Span), c.Span));
             case BuiltInProperty b when b.Field.IsText():
                 var text = Text(b.Field);
                 return e => text(e) is null;
@@ -714,6 +773,9 @@ public sealed class EventPredicate
             return true;
         };
     }
+
+    // The property a computed field stands for, when it is one; else the property itself.
+    private static Property Resolve(Property property) => property is ComputedProperty { Alias: { } alias } ? alias : property;
 
     private static NotSupportedException Unsupported(Property property) => new($"Unsupported property {property.GetType().Name}.");
 }

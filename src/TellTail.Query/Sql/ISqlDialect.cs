@@ -78,6 +78,14 @@ public interface ISqlDialect
     string Matches(string expression, string pattern);
 
     /// <summary>
+    /// SQL expression: what the RE2 regular expression bound at <paramref name="pattern"/> (a <see cref="RegexPattern"/>
+    /// value of a TQL pattern with <paramref name="groups"/> capturing groups) extracts from text
+    /// <paramref name="expression"/>: of its first match, the TQL pattern's first capturing group (empty text when that
+    /// group didn't take part), or the whole match when it has none; NULL when it doesn't match or the text is NULL.
+    /// </summary>
+    string Extract(string expression, string pattern, int groups);
+
+    /// <summary>
     /// SQL expression: the JSON value at <paramref name="path"/> in <paramref name="column"/> as canonical JSON text,
     /// equal for equal values (so it groups and counts distinct values); NULL when the path is missing or holds JSON null.
     /// A JSON integer keeps its digits; any other number is keyed by its double value: integer text when it's integral

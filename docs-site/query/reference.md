@@ -100,6 +100,23 @@ The key's dot-separated segments follow the attribute name rules: a segment that
 
 Resource values are always text and follow the usual rules: comparing with a number or boolean is false (so `!=` with one is true), and `= null` / `has()` test whether the key is present.
 
+### Computed fields
+
+`$name` reads a [computed field](/features/computed-fields): a value defined once in **Settings › Computed fields** and computed from each event when a query reads it, such as a user name picked out of the message with a regular expression. Nothing is stored, so it works on events ingested before the field was defined.
+
+```tql
+$user = 'alice'
+$user in ['alice', 'bob'] and $kb > 10
+$route like '/api/%'
+select count(*), avg($kb) group by $user
+```
+
+- **Anywhere a property goes:** comparisons, `in`, `like`, `ci_contains`, `matches`, `has()`, arithmetic, functions, `if`, aggregates and `group by`, in searches, live tail, signals, dashboards and alert rules. A result column is named after it (`$user`).
+- **Its value is its definition's.** A field defined as a property (`Http.Route`) is that property, with its type and rules. A field defined as an expression has the expression's type, a number or text: comparing it with a value of the other type is an error, and a comparison is false when it has no value (`extract()` that doesn't match, an attribute that is missing or of another type), so `!=` is then true and `= null` / `has()` test whether it has one.
+- **Names** are letters, digits and `_`, not starting with a digit, and match ignoring case (`$User` is `$user`). `$` followed by anything else is an error, and a computed field has no keys or elements (`$user.name`, `$tags[0]`).
+- **Not everywhere:** span filters, ingest filters, event forwarding and retention rules can't use them (a definition change would quietly change what is dropped, sent or deleted), and a definition can't use another computed field.
+- An unknown name is an error, and so is a field whose stored definition no longer parses.
+
 ## Values
 
 | Literal | Examples |
@@ -225,13 +242,13 @@ Code matches '^ERR-\d{4}$'
 ```
 
 - **Search:** true when the pattern matches anywhere in the value. `^` and `$` match only at its start and end (`$` not before a final `\n`).
-- **Flags:** `(?i)` case-insensitive, `(?s)` lets `.` match `\n` (by default it doesn't), `(?m)` makes `^` and `$` match around each `\n` (only LF counts as a line break, not `\r`); also scoped, as `(?i:...)`, or turned off, as `(?-i)`. `(?U)` (ungreedy) is accepted and changes nothing, since only whether the value matches counts.
+- **Flags:** `(?i)` case-insensitive, `(?s)` lets `.` match `\n` (by default it doesn't), `(?m)` makes `^` and `$` match around each `\n` (only LF counts as a line break, not `\r`); also scoped, as `(?i:...)`, or turned off, as `(?-i)`. `(?U)` (ungreedy) makes repeats lazy (and a `?` after one greedy): it changes what [`extract()`](#functions) picks out, never whether a value matches.
 - **Characters:** `.` and classes match one Unicode code point (`😀` is one). `\d`, `\w`, `\s` and `\b` are ASCII (`\d` is `[0-9]`); use `\p{L}`, `\p{Nd}` (and other general categories, `\pL`, `\P{L}`) for Unicode. `[[:alpha:]]`-style classes are ASCII too. `[^a]`, `\D`, `\W` and `\S` match `\n`.
 - **Escapes:** `\` before any punctuation matches it literally (`\.`, `\(`, `\{`, `\\`). `\t`, `\n`, `\r`, `\f`, `\v`, `\a`, `\x41`, `\x{1F600}`.
 - **Case-insensitive** matching uses simple Unicode case folding: `(?i)k` also matches the Kelvin sign `K` (U+212A) and `(?i)σ` all three sigmas, but `(?i)ß` never matches `ss`, and Turkish dotted/dotless `İ` and `ı` don't fold to `i`/`I`.
 - **Not supported** (an error): backreferences (`\1`), lookahead and lookbehind, atomic and named groups, `\Q...\E`, octal escapes, a repeat with nothing before it (`*a`), on an anchor (`^*`) or right after another (`a**`), `{` that isn't a repeat (`a{x`, `a{02}`; write `\{`). Of Unicode classes, only general categories are supported: not scripts (`\p{Greek}`) and not `\p{C}` (use `\p{Cc}`, `\p{Cf}` or `\p{Co}`).
 - **Size:** a repeat count is at most 1000 (`{n,m}`), and so is the product of nested ones (`(a{10}){100}`); a pattern whose compiled form would be too large (such as a Unicode class repeated more than about 100 times, `\p{L}{200}`) is an error. Stores match in time linear in the value's length, so no pattern can hang a query.
-- **Differences:** live tail's `\b` and `\B` also count non-ASCII letters, digits and marks as word characters (stored queries count only `[0-9A-Za-z_]`). Unicode categories and case folding come from each engine's Unicode tables (the embedded store's, ClickHouse's and live tail's are different versions), so they can disagree on newer or unusual characters: for example ClickHouse folds the ligatures `ﬅ` and `ﬆ` together under `(?i)` and the embedded store doesn't. Live tail runs .NET's regex engine and, if a value takes it more than 20 ms (a pattern like `(a+)+$`), finishes that value, and from then on the pattern, with .NET's linear-time engine; a value that takes longer than 250 ms there (only possible for very large values), or a pattern too large for that engine (a few dozen repeats of a Unicode class can be), counts as not matching.
+- **Differences:** live tail's `\b` and `\B` also count non-ASCII letters, digits and marks as word characters (stored queries count only `[0-9A-Za-z_]`). Unicode categories and case folding come from each engine's Unicode tables (the embedded store's, ClickHouse's and live tail's are different versions), so they can disagree on newer or unusual characters: for example ClickHouse folds the ligatures `ﬅ` and `ﬆ` together under `(?i)` and the embedded store doesn't. Live tail runs .NET's regex engine and, if a value takes it more than 20 ms (a pattern like `(a+)+$`), finishes that value, and from then on the pattern, with .NET's linear-time engine; a value that takes longer than 250 ms there (only possible for very large values), or a pattern too large for that engine (a few dozen repeats of a Unicode class can be), counts as not matching, and `extract()` gives null for it. After such a timeout, `extract()` of a group inside a repeat (`(\d)+`) can pick another of its iterations than the stores do.
 
 ## has()
 
@@ -256,6 +273,7 @@ not has(UserId)
 | `hour_of_day(@Timestamp)` | The hour, 0 to 23, in UTC |
 | `day_of_week(@Timestamp)` | The day of the week, 0 (Sunday) to 6 (Saturday), in UTC |
 | `typeof(p)` | The JSON type of attribute `p`: `'string'`, `'number'`, `'boolean'`, `'null'`, `'object'` or `'array'`; null when it is missing |
+| `extract(text, 'regex')` | The text a [regular expression](#regular-expressions) picks out of `text`: of its first match, the first capturing group `(...)`, or the whole match when it has none; null when it doesn't match |
 | `now()` | The current time, to compare with `@Timestamp`; see [now()](#now) |
 
 ```tql
@@ -266,6 +284,7 @@ substring(Code, 0, 3) = 'ERR'
 index_of(UserAgent, 'bot') >= 0
 hour_of_day(@Timestamp) >= 22 or hour_of_day(@Timestamp) < 6
 typeof(Elapsed) = 'string'
+extract(@Message, 'order (\d+)') = '1042'
 @Timestamp > now() - 15m
 ```
 
@@ -274,6 +293,7 @@ typeof(Elapsed) = 'string'
 - **`lower` and `upper`** change case one character at a time with the store's Unicode data, as `ci_contains` does, and live tail does the same: the embedded store maps each character to one (`ß` upper-cases to `ẞ`); ClickHouse uses the server's data, which may map a character to several. A letter cased only in a newer Unicode version than the store knows stays as it is.
 - **`substring`** takes its start and length as whole numbers written in the query (0 or more), not expressions.
 - **`hour_of_day` and `day_of_week`** take `@Timestamp` (a span's start on the Traces page) and count in UTC. Group by them to see when events happen: `select count(*) group by hour_of_day(@Timestamp)`.
+- **`extract`** takes its pattern as a quoted string written in the query, with the syntax of `matches`. The match is the leftmost one, chosen as the stores and live tail both choose it: alternatives in order, each repeat taking as much as it can (as little with `*?`, `+?`, `??` or `(?U)`). Groups are numbered by their `(`, and `(?:...)` doesn't count; a group that took no part in the match (`(a)|b` on `b`) gives `''`. The result is text, so compare it with strings (`extract(@Message, 'took (\d+) ms') = '12'`); to reuse it, define a [computed field](#computed-fields).
 - **`typeof`** takes an attribute; built-ins and resource attributes have fixed types. `typeof(p) = null` matches events without `p`, and `typeof(p) = 'null'` events where it is JSON `null`. A number too large for 64 bits is still a `'number'`.
 - Functions are values like properties: compare them, do arithmetic with numeric ones, use them in `if`, aggregate, count and group by them. `like`, `ci_contains`, `matches` and `in` take a property, not a function (`starts_with(lower(Path), '/api')` rather than `lower(Path) like '/api%'`).
 - A name is only a function when `(` follows it and it isn't quoted, so attributes can still be called `length` or `lower` (`length = 1`).
@@ -419,6 +439,9 @@ A word like `select`, `where`, `group`, `by`, `time`, `having`, `order` or `limi
 | `time()` bucket width | 1s to 366d |
 | `now()` offset | 36525 days either way |
 | Values in one `in [...]` list | 256 |
+| Computed field definition | 1000 characters |
+| Computed fields | 100 |
+| Computed field definitions one query's references add (each reference counts its definition's length) | 4096 characters |
 | `[?]` and `[*]` in one property path | 4 |
 | `matches` repeat count `{n,m}` (and nested repeats, multiplied) | 1000 |
 | Events per page (`GET /api/events` `limit`) | default 100, max 1000 |
