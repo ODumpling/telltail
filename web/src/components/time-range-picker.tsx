@@ -13,8 +13,16 @@ import {
   type TimeRange,
 } from '@/lib/time-range'
 
-/** Relative presets (incl. all time) plus an absolute from/to form, in a popover. */
-export function TimeRangePicker({ value, onChange }: { value: TimeRange; onChange: (range: TimeRange) => void }) {
+/** Relative presets (incl. all time, unless `allTime` is false) plus an absolute from/to form, in a popover. */
+export function TimeRangePicker({
+  value,
+  onChange,
+  allTime = true,
+}: {
+  value: TimeRange
+  onChange: (range: TimeRange) => void
+  allTime?: boolean
+}) {
   const [open, setOpen] = useState(false)
   const choose = (range: TimeRange) => {
     onChange(range)
@@ -32,9 +40,11 @@ export function TimeRangePicker({ value, onChange }: { value: TimeRange; onChang
       </PopoverTrigger>
       <PopoverContent align="end" className="flex w-80 flex-col gap-4">
         <div role="group" aria-label="Relative ranges" className="grid grid-cols-2 gap-1">
-          <PresetButton pressed={isAll} onClick={() => choose({})}>
-            All time
-          </PresetButton>
+          {allTime && (
+            <PresetButton pressed={isAll} onClick={() => choose({})}>
+              All time
+            </PresetButton>
+          )}
           {rangePresets.map((preset) => (
             <PresetButton key={preset.key} pressed={value.range === preset.key} onClick={() => choose({ range: preset.key })}>
               {preset.label}
