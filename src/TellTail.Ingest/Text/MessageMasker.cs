@@ -1,0 +1,1052 @@
+using System.Text;
+
+namespace TellTail.Ingest.Text;
+
+/// <summary>
+/// Masks what varies between occurrences of a log message, so lines that differ only in their values read the same:
+/// <c>User 42 signed in from 10.0.0.7</c> and <c>User 7 signed in from 10.0.0.9</c> both become
+/// <c>User &lt;n&gt; signed in from &lt;ip&gt;</c>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// What is masked, and its placeholder: JWTs <c>&lt;jwt&gt;</c>, URLs (scheme and host kept, path, query and fragment
+/// <c>/&lt;path&gt;</c>), e-mail addresses <c>&lt;email&gt;</c>, GUIDs <c>&lt;guid&gt;</c>, dates and times
+/// (<c>2026-12-07T10:00:00Z</c>, <c>2026/12/07 10:00:00,123</c>, <c>10:00:00</c>) <c>&lt;ts&gt;</c>, MAC addresses
+/// <c>&lt;mac&gt;</c>, IPv4 and IPv6 addresses <c>&lt;ip&gt;</c>, Unix paths of two or more segments and Windows paths
+/// <c>&lt;path&gt;</c>, quoted text (<c>'…'</c>, <c>"…"</c>, <c>`…`</c>, curly quotes; up to 500 characters on one
+/// line, opening at the start of a word) <c>&lt;str&gt;</c>, hex (<c>0x1f</c>, or 8 or more hex digits with a digit
+/// and a letter) <c>&lt;hex&gt;</c>, random-looking ids (12 or more letters and digits alternating at least three
+/// times, or 20 or more with a digit) <c>&lt;id&gt;</c>, Kubernetes pod name suffixes (<c>payments-7d9f8c6b5-x2k4p</c>
+/// to <c>payments-&lt;pod&gt;</c>), the value of a <c>key=value</c> pair that isn't a plain word <c>&lt;*&gt;</c> (or the
+/// placeholder of what it is), and numbers (<c>42</c>, <c>1.5</c>, <c>1,024</c>, also inside words: <c>v2</c> to
+/// <c>v&lt;n&gt;</c>) <c>&lt;n&gt;</c>. Runs of whitespace become one space. The placeholders are those error grouping's
+/// message normalisation uses, plus <c>&lt;ts&gt;</c>, <c>&lt;ip&gt;</c>, <c>&lt;mac&gt;</c>, <c>&lt;id&gt;</c> and
+/// <c>&lt;*&gt;</c>.
+/// </para>
+/// <para>
+/// Deterministic and linear: one pass over the first <see cref="MaxInputLength"/> characters, where each position is
+/// read a bounded number of times (every look-ahead stops within a word, or within a fixed number of characters), with no
+/// regular expressions. The result is at most <see cref="MaxLength"/> characters, then <c>…</c> when cut (never inside a
+/// placeholder or between the halves of a surrogate pair).
+/// </para>
+/// </remarks>
+public static class MessageMasker
+{
+    /// <summary>Characters of a message read; the rest is cut (and the result ends in <c>…</c>).</summary>
+    public const int MaxInputLength = 4096;
+
+    /// <summary>Longest result, before the <c>…</c> that marks a cut.</summary>
+    public const int MaxLength = 500;
+
+    /// <summary>Longest quoted text masked as <c>&lt;str&gt;</c>, quotes excluded.</summary>
+    public const int MaxQuotedLength = 500;
+
+    /// <summary>Appended to a result that was cut.</summary>
+    public const char Cut = '…';
+
+    private const int MaxSchemeLength = 16;
+    private const int MaxAuthorityLength = 255;
+    private const int MaxEmailLocalLength = 64;
+    private const int MaxDomainLabelLength = 63;
+    private const int MaxDomainLabels = 9;
+    private const int MaxIpv6Length = 45;
+    private const int MaxPlainValueLength = 32;
+
+    // Kubernetes generates pod template hashes and pod suffixes from this alphabet (no vowels, no 0, 1 or 3).
+    private const string PodAlphabet = "bcdfghjklmnpqrstvwxz2456789";
+
+    /// <summary>
+    /// <paramref name="message"/> with what varies masked (see <see cref="MessageMasker"/>): at most
+    /// <see cref="MaxLength"/> characters, plus <see cref="Cut"/> when cut.
+    /// </summary>
+    public static string Mask(string message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        var input = message.AsSpan();
+        var cut = false;
+        if (input.Length > MaxInputLength)
+        {
+            input = input[..(char.IsHighSurrogate(input[MaxInputLength - 1]) ? MaxInputLength - 1 : MaxInputLength)];
+            cut = true;
+        }
+
+        var output = new StringBuilder(Math.Min(input.Length, MaxLength) + 1);
+        cut |= !new Scanner(input, output).Run();
+        if (cut)
+        {
+            output.Append(Cut);
+        }
+
+        return output.ToString();
+    }
+
+    // Reads the input once, left to right, appending literal text and placeholders to the output.
+    private ref struct Scanner(ReadOnlySpan<char> text, StringBuilder output)
+    {
+        private readonly ReadOnlySpan<char> _text = text;
+        private readonly StringBuilder _output = output;
+
+        // Per kind of quote: where the last scan for its closing quote stopped, and whether an opening quote before there
+        // can still close (the scan hit its length limit) or can't (it hit a line break, the end, or a closing quote
+        // followed by a letter or digit). Each character is then scanned about once per kind of quote, however many open.
+        private (int Stop, bool Final)[]? _quotes;
+
+        // Whole-input checks that let most messages skip the rarer matchers.
+        private readonly bool _hasAt = text.Contains('@');
+        private readonly bool _hasScheme = text.IndexOf("://", StringComparison.Ordinal) >= 0;
+        private readonly bool _hasJwt = text.IndexOf("eyJ", StringComparison.Ordinal) >= 0;
+
+        // False when the output reached MaxLength (and was cut there).
+        public bool Run()
+        {
+            var i = 0;
+            while (i < _text.Length)
+            {
+                var c = _text[i];
+                if (char.IsWhiteSpace(c))
+                {
+                    var end = i + 1;
+                    while (end < _text.Length && char.IsWhiteSpace(_text[end]))
+                    {
+                        end++;
+                    }
+
+                    // One space between words, none at either end.
+                    if (_output.Length > 0 && end < _text.Length && !Append(" "))
+                    {
+                        return false;
+                    }
+
+                    i = end;
+                    continue;
+                }
+
+                if (Token(i, _text.Length) is { Length: > 0 } token)
+                {
+                    if (!Append(token.Output))
+                    {
+                        return false;
+                    }
+
+                    i += token.Length;
+                    continue;
+                }
+
+                // A surrogate pair is appended whole.
+                var length = char.IsHighSurrogate(c) && i + 1 < _text.Length && char.IsLowSurrogate(_text[i + 1]) ? 2 : 1;
+                if (!Append(_text.Slice(i, length)))
+                {
+                    return false;
+                }
+
+                i += length;
+            }
+
+            return true;
+        }
+
+        private bool Append(ReadOnlySpan<char> value)
+        {
+            if (_output.Length + value.Length > MaxLength)
+            {
+                return false;
+            }
+
+            _output.Append(value);
+            return true;
+        }
+
+        // What starts at i (reading no further than end), if anything does: its length and what it becomes.
+        private Match Token(int i, int end)
+        {
+            var c = _text[i];
+            var previous = i > 0 ? _text[i - 1] : ' ';
+            var start = i == 0 || !char.IsLetterOrDigit(previous);
+
+            if (IsQuote(c) && OpensQuote(previous, i) && Quoted(i, end) is { Length: > 0 } quoted)
+            {
+                return quoted;
+            }
+
+            if (c == '=' && i > 0 && Value(i, end) is { Length: > 0 } pair)
+            {
+                return pair;
+            }
+
+            if (c == '-' && i > 0 && IsLowerAlphanumeric(previous) && Pod(i, end) is { Length: > 0 } pod)
+            {
+                return pod;
+            }
+
+            if (start && Starting(i, end, previous) is { Length: > 0 } token)
+            {
+                return token;
+            }
+
+            // Numbers inside words too (v2, user42), from the start of a run of digits.
+            if (char.IsAsciiDigit(c) && !char.IsAsciiDigit(previous))
+            {
+                return new Match(Number(i, end), "<n>");
+            }
+
+            return default;
+        }
+
+        // The matchers that only start a word (after a character that isn't a letter or digit).
+        private Match Starting(int i, int end, char previous)
+        {
+            var c = _text[i];
+            if (_hasJwt && c == 'e' && !IsTokenCharacter(previous) && Jwt(i, end) is > 0 and var jwt)
+            {
+                return new Match(jwt, "<jwt>");
+            }
+
+            if (_hasScheme && char.IsAsciiLetter(c) && Url(i, end) is { Length: > 0 } url)
+            {
+                return url;
+            }
+
+            if (_hasAt && IsEmailLocal(c) && !IsEmailLocal(previous) && Email(i, end) is > 0 and var email)
+            {
+                return new Match(email, "<email>");
+            }
+
+            if (char.IsAsciiHexDigit(c))
+            {
+                if (Guid(i, end) is > 0 and var guid)
+                {
+                    return new Match(guid, "<guid>");
+                }
+
+                if (Mac(i, end) is > 0 and var mac)
+                {
+                    return new Match(mac, "<mac>");
+                }
+            }
+
+            if (char.IsAsciiDigit(c))
+            {
+                if (Timestamp(i, end) is > 0 and var timestamp)
+                {
+                    return new Match(timestamp, "<ts>");
+                }
+
+                if (Ipv4(i, end) is > 0 and var ipv4)
+                {
+                    return new Match(ipv4, "<ip>");
+                }
+            }
+
+            if ((char.IsAsciiHexDigit(c) || c == ':') && Ipv6(i, end) is > 0 and var ipv6)
+            {
+                return new Match(ipv6, "<ip>");
+            }
+
+            if ((c is '/' or '~' or '.' && !IsPathNeighbour(previous)) && UnixPath(i, end) is > 0 and var unixPath)
+            {
+                return new Match(unixPath, "<path>");
+            }
+
+            if ((char.IsAsciiLetter(c) || c == '\\') && WindowsPath(i, end) is > 0 and var windowsPath)
+            {
+                return new Match(windowsPath, "<path>");
+            }
+
+            if (char.IsAsciiHexDigit(c) && Hex(i, end) is > 0 and var hex)
+            {
+                return new Match(hex, "<hex>");
+            }
+
+            if (char.IsAsciiLetterOrDigit(c) && Id(i, end) is > 0 and var id)
+            {
+                return new Match(id, "<id>");
+            }
+
+            return default;
+        }
+
+        // A whole value of a key=value pair, if one matcher takes all of [i, end): what it becomes.
+        private string? Whole(int i, int end)
+        {
+            var c = _text[i];
+            var match = Starting(i, end, '=');
+            if (match.Length == end - i)
+            {
+                return match.Output;
+            }
+
+            return char.IsAsciiDigit(c) && Number(i, end) == end - i ? "<n>" : null;
+        }
+
+        // `key=value`: the value (quoted, a whole token, or anything but a plain word) masked; `=` itself is kept.
+        private Match Value(int i, int end)
+        {
+            var key = _text[i - 1];
+            if (!(char.IsLetterOrDigit(key) || key is '_' or '.' or '-') || i + 1 >= end)
+            {
+                return default;
+            }
+
+            var first = _text[i + 1];
+            if (char.IsWhiteSpace(first) || first == '=')
+            {
+                return default;
+            }
+
+            if (IsQuote(first))
+            {
+                return Quoted(i + 1, end) is { Length: > 0 } quoted ? new Match(quoted.Length + 1, "=" + quoted.Output) : default;
+            }
+
+            // A whole token (a URL with its own query string, a number list), up to where a value ends.
+            var token = Starting(i + 1, end, '=');
+            if (token.Length == 0 && char.IsAsciiDigit(first))
+            {
+                token = new Match(Number(i + 1, end), "<n>");
+            }
+
+            var after = i + 1 + token.Length;
+            if (token.Length > 0 && (after == end || char.IsWhiteSpace(_text[after]) || (IsValueEnd(_text[after]) && _text[after] != '=')))
+            {
+                return new Match(token.Length + 1, "=" + token.Output);
+            }
+
+            var stop = i + 1;
+            while (stop < end && !char.IsWhiteSpace(_text[stop]) && !IsValueEnd(_text[stop]))
+            {
+                stop++;
+            }
+
+            if (stop == i + 1)
+            {
+                return default;
+            }
+
+            var value = _text[(i + 1)..stop];
+            if (IsPlainWord(value))
+            {
+                return default;
+            }
+
+            if (Whole(i + 1, stop) is { } whole)
+            {
+                return new Match(stop - i, "=" + whole);
+            }
+
+            // Masked as any text is when that leaves only placeholders and punctuation (10.0.0.1:443 is <ip>:<n>);
+            // anything else varies as a whole.
+            var masked = new StringBuilder(value.Length);
+            new Scanner(value, masked).Run();
+            return new Match(stop - i, "=" + (IsMasked(masked) ? masked.ToString() : "<*>"));
+        }
+
+        // Quoted text from the quote at i to its closing quote, on one line, followed by the end or not a letter or digit.
+        private Match Quoted(int i, int end)
+        {
+            var open = _text[i];
+            var close = ClosingQuote(open);
+            var kind = QuoteKind(open);
+            var limit = Math.Min(end, i + 1 + MaxQuotedLength + 1);
+            var j = i + 1;
+            _quotes ??= new (int, bool)[5];
+            if (i < _quotes[kind].Stop)
+            {
+                if (_quotes[kind].Final)
+                {
+                    return default;
+                }
+
+                // Nothing before where the last scan stopped closes it.
+                j = _quotes[kind].Stop;
+            }
+
+            for (; j < limit; j++)
+            {
+                var c = _text[j];
+                if (c is '\n' or '\r')
+                {
+                    _quotes[kind] = (j, true);
+                    return default;
+                }
+
+                if (c == '\\' && close is '"' or '\'' or '`')
+                {
+                    // An escaped character (\" inside "...") doesn't close it.
+                    j++;
+                    continue;
+                }
+
+                if (c == close)
+                {
+                    if (j + 1 < end && char.IsLetterOrDigit(_text[j + 1]))
+                    {
+                        _quotes[kind] = (j, true);
+                        return default;
+                    }
+
+                    return new Match(j + 1 - i, "<str>");
+                }
+            }
+
+            _quotes[kind] = (j, j >= end);
+            return default;
+        }
+
+        // eyJ<base64url>.<base64url>.<base64url, maybe empty>
+        private int Jwt(int i, int end)
+        {
+            if (!_text[i..end].StartsWith("eyJ", StringComparison.Ordinal))
+            {
+                return 0;
+            }
+
+            var j = i;
+            for (var part = 0; part < 3; part++)
+            {
+                var from = j;
+                while (j < end && IsBase64Url(_text[j]))
+                {
+                    j++;
+                }
+
+                if (part < 2 && (j == from || j >= end || _text[j] != '.'))
+                {
+                    return 0;
+                }
+
+                if (part < 2)
+                {
+                    j++;
+                }
+            }
+
+            return j - i;
+        }
+
+        // scheme://authority[/path?query#fragment]: the scheme and the (masked) authority stay, anything after is /<path>.
+        private Match Url(int i, int end)
+        {
+            var j = i + 1;
+            while (j < end && j - i <= MaxSchemeLength && (char.IsAsciiLetterOrDigit(_text[j]) || _text[j] is '+' or '.' or '-'))
+            {
+                j++;
+            }
+
+            if (j - i > MaxSchemeLength || !_text[j..end].StartsWith("://", StringComparison.Ordinal))
+            {
+                return default;
+            }
+
+            var scheme = _text[i..j];
+            var authorityStart = j + 3;
+            var stop = authorityStart;
+            while (stop < end && !IsUrlEnd(_text[stop]))
+            {
+                stop++;
+            }
+
+            // Trailing punctuation ends a sentence rather than the URL.
+            while (stop > authorityStart && _text[stop - 1] is '.' or ',' or ';' or ':' or ')' or ']' or '!' or '?')
+            {
+                stop--;
+            }
+
+            if (stop == authorityStart)
+            {
+                return default;
+            }
+
+            var k = authorityStart;
+            while (k < stop && _text[k] is not ('/' or '?' or '#'))
+            {
+                k++;
+            }
+
+            var authority = _text[authorityStart..Math.Min(k, authorityStart + MaxAuthorityLength)];
+            var path = k < stop;
+            var masked = new StringBuilder(scheme.Length + 3 + authority.Length + 7).Append(scheme).Append("://");
+            var at = authority.LastIndexOf('@');
+            if (at >= 0)
+            {
+                masked.Append("<*>@");
+                authority = authority[(at + 1)..];
+            }
+
+            // The host and port, masked as any text is (an IP address, numbers).
+            var host = new StringBuilder(authority.Length);
+            new Scanner(authority, host).Run();
+            masked.Append(host);
+            if (path)
+            {
+                masked.Append("/<path>");
+            }
+
+            return new Match(stop - i, masked.ToString());
+        }
+
+        // local@domain.tld: a local part of up to 64 characters, then two to nine domain labels.
+        private int Email(int i, int end)
+        {
+            var j = i;
+            while (j < end && j - i <= MaxEmailLocalLength && IsEmailLocal(_text[j]))
+            {
+                j++;
+            }
+
+            if (j == i || j - i > MaxEmailLocalLength || j >= end || _text[j] != '@')
+            {
+                return 0;
+            }
+
+            j++;
+            var labels = 0;
+            var stop = 0;
+            while (labels < MaxDomainLabels)
+            {
+                var from = j;
+                while (j < end && j - from < MaxDomainLabelLength && (char.IsLetterOrDigit(_text[j]) || _text[j] is '-' or '_'))
+                {
+                    j++;
+                }
+
+                if (j == from)
+                {
+                    break;
+                }
+
+                labels++;
+                stop = j;
+                if (j + 1 < end && _text[j] == '.' && char.IsLetterOrDigit(_text[j + 1]))
+                {
+                    j++;
+                    continue;
+                }
+
+                break;
+            }
+
+            return labels >= 2 ? stop - i : 0;
+        }
+
+        // 8-4-4-4-12 hex digits.
+        private int Guid(int i, int end)
+        {
+            const int length = 36;
+            if (end - i < length || (i + length < end && char.IsLetterOrDigit(_text[i + length])))
+            {
+                return 0;
+            }
+
+            for (var k = 0; k < length; k++)
+            {
+                var c = _text[i + k];
+                if (k is 8 or 13 or 18 or 23 ? c != '-' : !char.IsAsciiHexDigit(c))
+                {
+                    return 0;
+                }
+            }
+
+            return length;
+        }
+
+        // Six pairs of hex digits, all separated by ':' or all by '-'.
+        private int Mac(int i, int end)
+        {
+            const int length = 17;
+            if (end - i < length || (i + length < end && (char.IsLetterOrDigit(_text[i + length]) || _text[i + length] is ':' or '-')))
+            {
+                return 0;
+            }
+
+            var separator = _text[i + 2];
+            if (separator is not (':' or '-'))
+            {
+                return 0;
+            }
+
+            for (var k = 0; k < length; k++)
+            {
+                var c = _text[i + k];
+                if (k % 3 == 2 ? c != separator : !char.IsAsciiHexDigit(c))
+                {
+                    return 0;
+                }
+            }
+
+            return length;
+        }
+
+        // A date (yyyy-MM-dd or yyyy/MM/dd) with an optional time, or a time (h:mm:ss), with optional fraction and zone.
+        private int Timestamp(int i, int end)
+        {
+            var j = i;
+            if (Digits(j, end, 4) && j + 4 < end && _text[j + 4] is '-' or '/')
+            {
+                var separator = _text[j + 4];
+                if (!(Digits(j + 5, end, 2) && j + 7 < end && _text[j + 7] == separator && Digits(j + 8, end, 2)))
+                {
+                    return 0;
+                }
+
+                j += 10;
+                if (j + 1 < end && _text[j] is 'T' or 't' or ' ' or '_' && Time(j + 1, end, afterDate: true) is > 0 and var time)
+                {
+                    j += 1 + time;
+                }
+            }
+            else if (Time(j, end, afterDate: false) is > 0 and var time)
+            {
+                j += time;
+            }
+            else
+            {
+                return 0;
+            }
+
+            return j < end && char.IsLetterOrDigit(_text[j]) ? 0 : j - i;
+        }
+
+        // h:mm:ss or hh:mm:ss (a date's time may skip the seconds), a fraction (. or ,) and a zone (Z, ±hh[:]mm, ±hh).
+        private int Time(int i, int end, bool afterDate)
+        {
+            var hours = Digits(i, end, 2) ? 2 : i < end && char.IsAsciiDigit(_text[i]) ? 1 : 0;
+            var j = i + hours;
+            if (hours == 0 || !(j + 2 < end && _text[j] == ':' && Digits(j + 1, end, 2)))
+            {
+                return 0;
+            }
+
+            j += 3;
+            var seconds = j + 2 < end && _text[j] == ':' && Digits(j + 1, end, 2);
+            if (!seconds && (hours == 1 || !afterDate))
+            {
+                // A time on its own needs its seconds (12:30 could be anything).
+                return 0;
+            }
+
+            if (seconds)
+            {
+                j += 3;
+                if (j + 1 < end && _text[j] is '.' or ',' && char.IsAsciiDigit(_text[j + 1]))
+                {
+                    j++;
+                    while (j < end && char.IsAsciiDigit(_text[j]))
+                    {
+                        j++;
+                    }
+                }
+            }
+
+            if (j < end && _text[j] is 'Z' or 'z')
+            {
+                j++;
+            }
+            else if (j + 2 < end && _text[j] is '+' or '-' && Digits(j + 1, end, 2))
+            {
+                j += 3;
+                if (j + 2 < end && _text[j] == ':' && Digits(j + 1, end, 2))
+                {
+                    j += 3;
+                }
+                else if (Digits(j, end, 2))
+                {
+                    j += 2;
+                }
+            }
+
+            return j - i;
+        }
+
+        // a.b.c.d (each 0-255), an optional /prefix; not part of a longer dotted number.
+        private int Ipv4(int i, int end)
+        {
+            var j = i;
+            for (var part = 0; part < 4; part++)
+            {
+                if (part > 0)
+                {
+                    if (j >= end || _text[j] != '.')
+                    {
+                        return 0;
+                    }
+
+                    j++;
+                }
+
+                var from = j;
+                var value = 0;
+                while (j < end && j - from < 3 && char.IsAsciiDigit(_text[j]))
+                {
+                    value = (value * 10) + (_text[j] - '0');
+                    j++;
+                }
+
+                if (j == from || value > 255 || (j < end && char.IsAsciiDigit(_text[j])))
+                {
+                    return 0;
+                }
+            }
+
+            if (j + 1 < end && _text[j] == '.' && char.IsAsciiDigit(_text[j + 1]))
+            {
+                return 0;
+            }
+
+            if (j + 1 < end && _text[j] == '/' && char.IsAsciiDigit(_text[j + 1]))
+            {
+                var prefix = j + 1;
+                while (prefix < end && prefix - j <= 2 && char.IsAsciiDigit(_text[prefix]))
+                {
+                    prefix++;
+                }
+
+                j = prefix;
+            }
+
+            return j < end && char.IsLetterOrDigit(_text[j]) ? 0 : j - i;
+        }
+
+        // Groups of up to four hex digits separated by ':', with one '::' or eight groups; maybe an IPv4 tail.
+        private int Ipv6(int i, int end)
+        {
+            var j = i;
+            var colons = 0;
+            var doubleColon = false;
+            var digits = 0;
+            var group = 0;
+            while (j < end && j - i < MaxIpv6Length)
+            {
+                var c = _text[j];
+                if (char.IsAsciiHexDigit(c))
+                {
+                    if (++group > 4)
+                    {
+                        return 0;
+                    }
+
+                    digits++;
+                }
+                else if (c == ':')
+                {
+                    if (j + 1 < end && _text[j + 1] == ':')
+                    {
+                        if (doubleColon)
+                        {
+                            return 0;
+                        }
+
+                        doubleColon = true;
+                        colons++;
+                        j++;
+                    }
+
+                    colons++;
+                    group = 0;
+                }
+                else if (c == '.' && colons >= 2 && Ipv4(j - group, end) is > 0 and var tail)
+                {
+                    // ::ffff:10.0.0.1
+                    j = j - group + tail;
+                    group = 0;
+                    break;
+                }
+                else
+                {
+                    break;
+                }
+
+                j++;
+            }
+
+            // A trailing single ':' belongs to the text (a label).
+            if (j > i && _text[j - 1] == ':' && !(j - 2 >= i && _text[j - 2] == ':'))
+            {
+                j--;
+                colons--;
+            }
+
+            var valid = digits > 0 && (doubleColon ? colons >= 2 : colons == 7);
+            return valid && !(j < end && (char.IsLetterOrDigit(_text[j]) || _text[j] is ':' or '.')) ? j - i : 0;
+        }
+
+        // [~ | . | ..]/segment/segment[/...][/]: two or more segments.
+        private int UnixPath(int i, int end)
+        {
+            var j = i;
+            if (_text[j] == '~')
+            {
+                j++;
+            }
+            else if (_text[j] == '.')
+            {
+                j++;
+                if (j < end && _text[j] == '.')
+                {
+                    j++;
+                }
+            }
+
+            var segments = 0;
+            while (j + 1 < end && _text[j] == '/' && IsPathSegment(_text[j + 1]))
+            {
+                j++;
+                while (j < end && IsPathSegment(_text[j]))
+                {
+                    j++;
+                }
+
+                segments++;
+            }
+
+            if (segments < 2)
+            {
+                return 0;
+            }
+
+            return j < end && _text[j] == '/' ? j + 1 - i : j - i;
+        }
+
+        // C:\dir\file or \\server\share\...: up to whitespace or a quote.
+        private int WindowsPath(int i, int end)
+        {
+            int j;
+            if (char.IsAsciiLetter(_text[i]))
+            {
+                if (!(i + 2 < end && _text[i + 1] == ':' && _text[i + 2] == '\\'))
+                {
+                    return 0;
+                }
+
+                j = i + 3;
+            }
+            else if (i + 2 < end && _text[i + 1] == '\\' && char.IsLetterOrDigit(_text[i + 2]))
+            {
+                j = i + 2;
+            }
+            else
+            {
+                return 0;
+            }
+
+            while (j < end && !char.IsWhiteSpace(_text[j]) && !IsQuote(_text[j]) && _text[j] is not ('<' or '>' or '|'))
+            {
+                j++;
+            }
+
+            while (j > i + 3 && _text[j - 1] is '.' or ',' or ';' or ':' or ')' or ']')
+            {
+                j--;
+            }
+
+            return j - i;
+        }
+
+        // 0x1f, or 8+ hex digits with both a digit and a letter; a whole word.
+        private int Hex(int i, int end)
+        {
+            var j = i;
+            if (i + 2 < end && _text[i] == '0' && _text[i + 1] is 'x' or 'X' && char.IsAsciiHexDigit(_text[i + 2]))
+            {
+                j = i + 2;
+                while (j < end && char.IsAsciiHexDigit(_text[j]))
+                {
+                    j++;
+                }
+
+                return j < end && char.IsLetterOrDigit(_text[j]) ? 0 : j - i;
+            }
+
+            bool digit = false, letter = false;
+            while (j < end && char.IsAsciiHexDigit(_text[j]))
+            {
+                digit |= char.IsAsciiDigit(_text[j]);
+                letter |= char.IsAsciiLetter(_text[j]);
+                j++;
+            }
+
+            return j - i >= 8 && digit && letter && !(j < end && char.IsLetterOrDigit(_text[j])) ? j - i : 0;
+        }
+
+        // A random-looking run of letters and digits: 12+ alternating at least three times, or 20+ with a digit.
+        private int Id(int i, int end)
+        {
+            var j = i;
+            var changes = 0;
+            var digits = 0;
+            while (j < end && char.IsAsciiLetterOrDigit(_text[j]))
+            {
+                var digit = char.IsAsciiDigit(_text[j]);
+                digits += digit ? 1 : 0;
+                if (j > i && digit != char.IsAsciiDigit(_text[j - 1]))
+                {
+                    changes++;
+                }
+
+                j++;
+            }
+
+            var length = j - i;
+            var random = (length >= 12 && changes >= 3) || (length >= 20 && digits > 0 && digits < length);
+            return random && !(j < end && char.IsLetterOrDigit(_text[j])) ? length : 0;
+        }
+
+        // -<hash>-<suffix> of a Deployment's pod (6-10 and 5 characters of PodAlphabet, a digit among them).
+        private Match Pod(int i, int end)
+        {
+            var j = i + 1;
+            var digit = false;
+            while (j < end && j - i <= 11 && PodAlphabet.Contains(_text[j]))
+            {
+                digit |= char.IsAsciiDigit(_text[j]);
+                j++;
+            }
+
+            var hash = j - i - 1;
+            if (hash is < 6 or > 10 || j >= end || _text[j] != '-')
+            {
+                return default;
+            }
+
+            var suffix = j + 1;
+            j = suffix;
+            while (j < end && j - suffix < 6 && PodAlphabet.Contains(_text[j]))
+            {
+                digit |= char.IsAsciiDigit(_text[j]);
+                j++;
+            }
+
+            if (j - suffix != 5 || !digit || (j < end && (char.IsAsciiLetterOrDigit(_text[j]) || _text[j] is '_' or '-')))
+            {
+                return default;
+            }
+
+            return new Match(j - i, "-<pod>");
+        }
+
+        // 42, 1.5, 1,024, 1.2.3: digits, then any number of [.,]digits.
+        private int Number(int i, int end)
+        {
+            var j = i;
+            while (j < end && char.IsAsciiDigit(_text[j]))
+            {
+                j++;
+            }
+
+            while (j + 1 < end && _text[j] is '.' or ',' && char.IsAsciiDigit(_text[j + 1]))
+            {
+                j += 2;
+                while (j < end && char.IsAsciiDigit(_text[j]))
+                {
+                    j++;
+                }
+            }
+
+            return j - i;
+        }
+
+        private bool Digits(int i, int end, int count)
+        {
+            if (i < 0 || i + count > end)
+            {
+                return false;
+            }
+
+            for (var k = i; k < i + count; k++)
+            {
+                if (!char.IsAsciiDigit(_text[k]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // Quoted text opens at the start of the message, after whitespace, or after one of = : ( [ { , <.
+        private bool OpensQuote(char previous, int i) =>
+            i == 0 || char.IsWhiteSpace(previous) || previous is '=' or ':' or '(' or '[' or '{' or ',' or '<';
+    }
+
+    private readonly record struct Match(int Length, string Output);
+
+    private static bool IsQuote(char c) => c is '\'' or '"' or '`' or '‘' or '“';
+
+    private static int QuoteKind(char open) => open switch
+    {
+        '\'' => 0,
+        '"' => 1,
+        '`' => 2,
+        '‘' => 3,
+        _ => 4,
+    };
+
+    private static char ClosingQuote(char open) => open switch
+    {
+        '‘' => '’',
+        '“' => '”',
+        _ => open,
+    };
+
+    private static bool IsLowerAlphanumeric(char c) => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c);
+
+    private static bool IsTokenCharacter(char c) => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-';
+
+    private static bool IsBase64Url(char c) => char.IsAsciiLetterOrDigit(c) || c is '_' or '-';
+
+    private static bool IsEmailLocal(char c) => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '%' or '+' or '-';
+
+    private static bool IsPathSegment(char c) => char.IsLetterOrDigit(c) || c is '_' or '.' or '@' or '~' or '+' or '-';
+
+    // A path doesn't start after these (it would be part of a longer token: a URL, a/b/c ratios, a relative name).
+    private static bool IsPathNeighbour(char c) => char.IsLetterOrDigit(c) || c is '_' or '/' or ':' or '.' or '<' or '>' or '~' or '-';
+
+    private static bool IsUrlEnd(char c) => char.IsWhiteSpace(c) || IsQuote(c) || c is '<' or '>' or '’' or '”';
+
+    // Also '=': a value never holds another pair (a=b=c is two), so masking a value never nests.
+    private static bool IsValueEnd(char c) => IsQuote(c) || c is ',' or ';' or '&' or '|' or ')' or ']' or '}' or '>' or '=';
+
+    // Only placeholders and punctuation: no letter or digit outside <...>.
+    private static bool IsMasked(StringBuilder text)
+    {
+        var inside = false;
+        foreach (var chunk in text.GetChunks())
+        {
+            foreach (var c in chunk.Span)
+            {
+                if (c == '<')
+                {
+                    inside = true;
+                }
+                else if (c == '>')
+                {
+                    inside = false;
+                }
+                else if (!inside && char.IsLetterOrDigit(c))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    // A value that names something rather than varies (status=ok, method=GET): letters with - _ . inside, kept as it is.
+    private static bool IsPlainWord(ReadOnlySpan<char> value)
+    {
+        if (value.Length > MaxPlainValueLength || !char.IsLetter(value[0]) || !char.IsLetter(value[^1]))
+        {
+            return false;
+        }
+
+        foreach (var c in value)
+        {
+            if (!(char.IsLetter(c) || c is '-' or '_' or '.'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}
