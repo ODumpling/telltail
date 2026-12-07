@@ -174,11 +174,12 @@ public sealed class RateChangeTests(TellTailFactory factory) : IClassFixture<Tel
     [Fact]
     public async Task A_value_past_the_ten_compared_that_a_filter_cant_name_still_truncates()
     {
-        // Shard 1-10 on three spike events each, then an object on two and 11 on one; none in the baseline. The value
-        // after the ten compared is the object (not returned), but 11 after it changed enough to report.
+        // Shard 1-10 on three spike events each (in turn, so each is seen across the spike: not a request id), then an
+        // object on two and 11 on one; none in the baseline. The value after the ten compared is the object (not
+        // returned), but 11 after it changed enough to report.
         await using var server = TellTailFactory.With(new Dictionary<string, string>());
         var client = server.CreateAuthenticatedClient();
-        var shards = Enumerable.Range(0, 30).Select(i => $"{1 + (i / 3)}").Concat(["""{ "a": 1 }""", """{ "a": 1 }""", "11"]).ToList();
+        var shards = Enumerable.Range(0, 30).Select(i => $"{1 + (i % 10)}").Concat(["""{ "a": 1 }""", """{ "a": 1 }""", "11"]).ToList();
         var events = Enumerable.Range(0, 33).Select(i => Event(11, i, "\"Color\": \"red\""))
             .Concat(shards.Select((shard, i) => Event(12, i, $"\"Color\": \"red\", \"Shard\": {shard}")));
         await IngestAsync(client, events);
