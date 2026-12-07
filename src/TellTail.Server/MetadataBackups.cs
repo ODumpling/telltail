@@ -340,6 +340,7 @@ public sealed partial class MetadataBackups(
     {
         services.GetService<IngestFilters>()?.Invalidate();
         services.GetService<ParsingPipelines>()?.Invalidate();
+        services.GetService<LookupTableCache>()?.Invalidate();
         services.GetService<IngestRedaction>()?.Invalidate();
         services.GetService<HttpCheckScheduler>()?.Invalidate();
         if (services.GetService<PluginSupervisor>() is { } plugins)

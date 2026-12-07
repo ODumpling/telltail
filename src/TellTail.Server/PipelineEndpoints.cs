@@ -6,6 +6,7 @@ using TellTail.Core.Pipelines;
 using TellTail.Core.Redaction;
 using TellTail.Data.ApiKeys;
 using TellTail.Data.Audit;
+using TellTail.Data.LookupTables;
 using TellTail.Data.Pipelines;
 using TellTail.Ingest;
 using TellTail.Ingest.Pipelines;
@@ -32,7 +33,8 @@ public static class PipelineEndpoints
     private static readonly string[] Types =
     [
         ExtractProcessor.TypeName, SplitProcessor.TypeName, JsonParseProcessor.TypeName, KeyValueProcessor.TypeName, RenameProcessor.TypeName,
-        RemoveProcessor.TypeName, SetProcessor.TypeName, TimestampProcessor.TypeName, LevelProcessor.TypeName,
+        RemoveProcessor.TypeName, SetProcessor.TypeName, TimestampProcessor.TypeName, LevelProcessor.TypeName, GeoIpProcessor.TypeName,
+        UserAgentProcessor.TypeName, LookupProcessor.TypeName,
     ];
 
     public static RouteGroupBuilder MapPipelineEndpoints(this RouteGroupBuilder api)
@@ -55,16 +57,20 @@ public static class PipelineEndpoints
         PipelineService service,
         ParsingPipelines pipelines,
         IngestRedaction redaction,
+        PipelineEnrichment enrichment,
         IAuditLog audit,
         CancellationToken cancellationToken)
     {
         var saved = await service.GetGlobalAsync(cancellationToken);
-        if (Parse(request.Processors, Pipeline.MaxGlobalProcessors, saved, out var processors, out var warnings) is { } errors)
+        var tables = await enrichment.TablesAsync(cancellationToken);
+        if (Parse(request.Processors, Pipeline.MaxGlobalProcessors, saved, tables, out var processors, out var warnings) is { } errors)
         {
             return TypedResults.ValidationProblem(errors);
         }
 
-        SecretWarnings(processors, await redaction.GetAsync(null, cancellationToken), warnings, await service.GetKeysWithPipelinesAsync(cancellationToken));
+        var redactor = await redaction.GetAsync(null, cancellationToken);
+        SecretWarnings(processors, redactor, warnings, await service.GetKeysWithPipelinesAsync(cancellationToken));
+        await enrichment.WarnAsync(processors, redactor, tables, warnings, cancellationToken);
         var before = await service.SaveGlobalAsync(processors, cancellationToken);
         pipelines.Invalidate();
         await audit.RecordAsync(AuditActions.PipelineUpdate, PipelineTarget, Changes(before, processors), cancellationToken: cancellationToken);
@@ -72,7 +78,13 @@ public static class PipelineEndpoints
     }
 
     private static async Task<IResult> SaveKeyPipeline(
-        int id, PipelineRequest request, PipelineService service, IngestRedaction redaction, IAuditLog audit, CancellationToken cancellationToken)
+        int id,
+        PipelineRequest request,
+        PipelineService service,
+        IngestRedaction redaction,
+        PipelineEnrichment enrichment,
+        IAuditLog audit,
+        CancellationToken cancellationToken)
     {
         if (await service.FindKeyAsync(id, cancellationToken) is not { } found)
         {
@@ -84,12 +96,15 @@ public static class PipelineEndpoints
             return conflict;
         }
 
-        if (Parse(request.Processors, Pipeline.MaxKeyProcessors, found.Pipeline, out var processors, out var warnings) is { } errors)
+        var tables = await enrichment.TablesAsync(cancellationToken);
+        if (Parse(request.Processors, Pipeline.MaxKeyProcessors, found.Pipeline, tables, out var processors, out var warnings) is { } errors)
         {
             return TypedResults.ValidationProblem(errors);
         }
 
-        SecretWarnings(processors, await redaction.GetAsync(found, cancellationToken), warnings);
+        var redactor = await redaction.GetAsync(found, cancellationToken);
+        SecretWarnings(processors, redactor, warnings);
+        await enrichment.WarnAsync(processors, redactor, tables, warnings, cancellationToken);
         if (await service.SaveKeyPipelineAsync(id, processors, cancellationToken) is not var (key, before))
         {
             return TypedResults.NotFound();
@@ -126,6 +141,7 @@ public static class PipelineEndpoints
         ParsingPipelines pipelines,
         PipelineService service,
         IngestRedaction redaction,
+        PipelineEnrichment enrichment,
         TimeProvider time,
         CancellationToken cancellationToken)
     {
@@ -135,7 +151,8 @@ public static class PipelineEndpoints
             "key" => true,
             _ => (bool?)null,
         };
-        var errors = Parse(request.Processors, asKey == true ? Pipeline.MaxKeyProcessors : Pipeline.MaxGlobalProcessors, null, out var processors, out var warnings)
+        var tables = await enrichment.TablesAsync(cancellationToken);
+        var errors = Parse(request.Processors, asKey == true ? Pipeline.MaxKeyProcessors : Pipeline.MaxGlobalProcessors, null, tables, out var processors, out var warnings)
             ?? new Dictionary<string, string[]>();
         if (asKey is null)
         {
@@ -188,8 +205,9 @@ public static class PipelineEndpoints
             return TypedResults.ValidationProblem(errors);
         }
 
-        SecretWarnings(
-            processors, await redaction.GetAsync(key, cancellationToken), warnings, asKey == true ? null : await service.GetKeysWithPipelinesAsync(cancellationToken));
+        var redactor = await redaction.GetAsync(key, cancellationToken);
+        SecretWarnings(processors, redactor, warnings, asKey == true ? null : await service.GetKeysWithPipelinesAsync(cancellationToken));
+        await enrichment.WarnAsync(processors, redactor, tables, warnings, cancellationToken);
         var (output, steps) = await pipelines.TestAsync(input, processors, asKey == true, cancellationToken);
         return TypedResults.Ok(new PipelineTestResult(
             input,
@@ -217,6 +235,7 @@ public static class PipelineEndpoints
         IReadOnlyList<ProcessorDto?>? input,
         int max,
         IReadOnlyList<PipelineProcessor>? saved,
+        IReadOnlyDictionary<string, LookupTableInfo> tables,
         out List<PipelineProcessor> processors,
         out Dictionary<string, string[]> warnings)
     {
@@ -283,6 +302,12 @@ public static class PipelineEndpoints
             try
             {
                 _ = PipelineCompiler.Compile(processor);
+                if (processor is LookupProcessor lookup && PipelineEnrichment.CheckLookup(lookup, tables) is { } problem)
+                {
+                    errors[$"{key}.{problem.Setting}"] = [problem.Message];
+                    continue;
+                }
+
                 processors.Add(processor);
             }
             catch (PipelineConfigException ex)
@@ -459,6 +484,17 @@ public static class PipelineEndpoints
                 Field = dto.Field ?? PipelineFields.Level,
                 Mapping = (dto.Mapping ?? new Dictionary<string, string?>()).ToDictionary(m => m.Key, m => m.Value ?? "", StringComparer.Ordinal),
             },
+            GeoIpProcessor.TypeName => new GeoIpProcessor { Field = dto.Field ?? "", Target = Blank(dto.Target) },
+            UserAgentProcessor.TypeName => new UserAgentProcessor { Field = dto.Field ?? "", Target = Blank(dto.Target) },
+            LookupProcessor.TypeName => new LookupProcessor
+            {
+                Field = dto.Field ?? "",
+                Table = dto.Table?.Trim() ?? "",
+                KeyColumn = dto.KeyColumn?.Trim() ?? "",
+                Columns = [.. (dto.Columns ?? []).Select(c => c ?? "")],
+                Prefix = dto.Prefix ?? "",
+                IgnoreCase = dto.IgnoreCase ?? false,
+            },
             _ => null,
         };
         return processor is null ? null : processor with { Condition = Blank(dto.Condition), IgnoreFailure = dto.IgnoreFailure ?? false };
@@ -483,6 +519,17 @@ public static class PipelineEndpoints
             SetProcessor p => dto with { Field = p.Field, Value = p.Value, CopyFrom = p.CopyFrom },
             TimestampProcessor p => dto with { Field = p.Field, Formats = [.. p.Formats], TimeZone = p.TimeZone },
             LevelProcessor p => dto with { Field = p.Field, Mapping = p.Mapping.ToDictionary(m => m.Key, m => (string?)m.Value, StringComparer.Ordinal) },
+            GeoIpProcessor p => dto with { Field = p.Field, Target = p.Target },
+            UserAgentProcessor p => dto with { Field = p.Field, Target = p.Target },
+            LookupProcessor p => dto with
+            {
+                Field = p.Field,
+                Table = p.Table,
+                KeyColumn = p.KeyColumn,
+                Columns = [.. p.Columns],
+                Prefix = p.Prefix,
+                IgnoreCase = p.IgnoreCase,
+            },
             _ => dto,
         };
     }
@@ -566,6 +613,15 @@ public static class PipelineEndpoints
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public IReadOnlyDictionary<string, string?>? Mapping { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Table { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? KeyColumn { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? IgnoreCase { get; init; }
     }
 
     public sealed record PipelineRequest(IReadOnlyList<ProcessorDto?>? Processors);

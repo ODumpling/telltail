@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -103,6 +104,9 @@ public sealed class AuditTests : IAsyncDisposable
                 $"/api/apikeys/{keyId}/pipeline", new { processors = new[] { new { type = "set", field = "x", value = "secret-ish pipeline" } } }, Ct)),
             ("SavePipeline", AuditActions.PipelineUpdate, () => admin.PutAsJsonAsync(
                 "/api/pipelines", new { processors = new object[] { new { type = "kv" }, new { type = "extract", pattern = "user=%{word:secret_ish_user}" } } }, Ct)),
+            ("SaveLookupTable", AuditActions.LookupTableCreate, () => admin.PutAsync(
+                "/api/lookup-tables/teams", new StringContent("service,team\nbilling,lookup-cell-value\n", Encoding.UTF8, "text/csv"), Ct)),
+            ("DeleteLookupTable", AuditActions.LookupTableDelete, () => admin.DeleteAsync("/api/lookup-tables/teams", Ct)),
             ("RevokeApiKey", AuditActions.ApiKeyRevoke, () => admin.DeleteAsync($"/api/apikeys/{keyId}", Ct)),
             ("SaveRetention", AuditActions.RetentionUpdate, () => admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)),
             ("RunRetention", AuditActions.RetentionRun, () => admin.PostAsync("/api/retention/run", null, Ct)),
@@ -325,8 +329,10 @@ public sealed class AuditTests : IAsyncDisposable
         Assert.Contains(entries, e => e is { Action: AuditActions.IngestFilterUpdate, TargetName: "Ingest filters", Details: "2 filters (2 drop, 0 keep); was 0 filters" });
         Assert.Contains(entries, e => e is { Action: AuditActions.ApiKeyPipelineUpdate, TargetName: "ci", Details: "1 processor (set); was 0 processors" });
         Assert.Contains(entries, e => e is { Action: AuditActions.PipelineUpdate, TargetName: "Parsing pipeline", Details: "2 processors (kv, extract); was 0 processors" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.LookupTableCreate, TargetType: AuditTargets.LookupTable, TargetName: "teams", Details: "2 columns, 1 row, 1 KiB" });
+        Assert.Contains(entries, e => e is { Action: AuditActions.LookupTableDelete, TargetName: "teams", Details: "2 columns, 1 row, 1 KiB" });
         Assert.Contains(entries, e => e is { Action: AuditActions.StorageMigrationStart, Outcome: AuditOutcome.Failure, TargetName: "127.0.0.1:9/telltail" });
-        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
+        string[] secrets = [Password, NewPassword, MigrationPassword, "a wrong password guess", "webhook-url-secret", "webhook-secret", token, key.TokenHash, key.TokenPrefix, "secret-ish value", "secret-ish search", "secret-ish saved", "secret-ish filter", "secret-ish pipeline", "secret_ish_user", "lookup-cell-value", "forward-url-secret", "forward-api-key-secret", "secret-ish forward filter", "check-url-secret", "check-header-secret", "check-body-secret", "plugin-secret-value", "pager-routing-key-secret", accessToken, adminUser.PasswordHash!, adminUser.SecurityStamp!, BackupTests.Passphrase];
         var text = string.Join("\n", entries.Select(e => string.Join("|", e.ActorId, e.ActorName, e.Action, e.TargetId, e.TargetName, e.Details, e.UserAgent)));
         foreach (var secret in secrets)
         {

@@ -22,10 +22,19 @@ namespace TellTail.Server;
 /// id and compared with the JSON the key's pipeline was read from (<see cref="StoredPipeline.Json"/>) on use. A stored
 /// processor that no longer compiles (or whose condition doesn't), or that this server can't read
 /// (<see cref="UnknownProcessor"/>), is logged once, by position (again after that pipeline changes), and left out. Spans
-/// are not processed.
+/// are not processed. The enrichment processors look things up in what <see cref="PipelineServices"/> hold (the GeoIP
+/// databases, the user agent parser, the lookup tables cached per node); one whose database or table is missing does
+/// nothing (that is logged once), never failing ingest.
 /// </remarks>
 public sealed partial class ParsingPipelines(
-    IServiceScopeFactory scopes, IngestFilters filters, IngestMetrics metrics, TimeProvider time, ILogger<ParsingPipelines> logger)
+    IServiceScopeFactory scopes,
+    IngestFilters filters,
+    IngestMetrics metrics,
+    PipelineServices enrichment,
+    LookupTableCache lookupTables,
+    GeoIpDatabases geoIp,
+    TimeProvider time,
+    ILogger<ParsingPipelines> logger)
 {
     public static readonly TimeSpan RefreshInterval = IngestFilters.RefreshInterval;
 
@@ -66,6 +75,8 @@ public sealed partial class ParsingPipelines(
         {
             return events;
         }
+
+        await PrepareAsync([.. global.Processors.Select(p => p.Type), .. own.Processors.Select(p => p.Type)], cancellationToken);
 
         var globalCounts = global.IsEmpty ? null : new PipelineCounters(global.Processors.Count);
         var ownCounts = own.IsEmpty ? null : new PipelineCounters(own.Processors.Count);
@@ -121,10 +132,11 @@ public sealed partial class ParsingPipelines(
             }
 
             var condition = draft[i].Condition is { } text ? (await filters.CompileAsync(text, cancellationToken)).Test : null;
-            processors.Add(new CompiledProcessor(i, draft[i].Type, PipelineCompiler.Compile(draft[i], time), condition, draft[i].IgnoreFailure));
+            processors.Add(new CompiledProcessor(i, draft[i].Type, PipelineCompiler.Compile(draft[i], time, enrichment), condition, draft[i].IgnoreFailure));
         }
 
         var global = asKey ? await GetGlobalAsync(cancellationToken) : CompiledPipeline.Empty;
+        await PrepareAsync([.. global.Processors.Select(p => p.Type), .. processors.Select(p => p.Type)], cancellationToken);
         var pipeline = new CompiledPipeline(asKey ? KeyName : GlobalName, processors);
         var deadline = Stopwatch.GetTimestamp() + BudgetTicks;
         if (global.Run(state, trace: steps, deadline: deadline))
@@ -138,6 +150,23 @@ public sealed partial class ParsingPipelines(
         }
 
         return (state.Event, steps);
+    }
+
+    /// <summary>
+    /// Readies what the processors of these types look things up in: lookup tables brought up to date with the store (at
+    /// most every few seconds), the GeoIP databases' first load after startup. Never throws but for cancellation.
+    /// </summary>
+    private async ValueTask PrepareAsync(IReadOnlyList<string> types, CancellationToken cancellationToken)
+    {
+        if (types.Contains(LookupProcessor.TypeName))
+        {
+            await lookupTables.RefreshAsync(cancellationToken);
+        }
+
+        if (types.Contains(GeoIpProcessor.TypeName))
+        {
+            await geoIp.WhenLoadedAsync(cancellationToken);
+        }
     }
 
     /// <summary>Forgets the cached global pipeline (and which of its processors were warned about), so the next batch reads it again.</summary>
@@ -250,7 +279,7 @@ public sealed partial class ParsingPipelines(
             Func<LogEvent, bool>? condition = null;
             try
             {
-                steps[i] = reuse?[i] ?? PipelineCompiler.Compile(processor, time);
+                steps[i] = reuse?[i] ?? PipelineCompiler.Compile(processor, time, enrichment);
                 if (processor.Condition is { } text)
                 {
                     (condition, var storeCase) = await filters.CompileAsync(text, cancellationToken);
