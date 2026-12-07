@@ -42,51 +42,7 @@ A processor whose field is missing (or null) does nothing; that isn't a failure.
 
 On `203.0.113.9 GET /orders?id=7 200 0.25` this sets `client` to `"203.0.113.9"`, `method` to `"GET"`, `path` to `"/orders?id=7"`, `status` to `200` and `elapsed` to `0.25`. A regular group `(?<user>\w+)` captures text: `user=(?<user>\w+)` sets `user`. Groups without a name don't capture. The processor fails when the pattern doesn't match.
 
-Patterns run on a linear-time regular expression engine (.NET's non-backtracking engine), so no pattern can take more time than its text's length allows: lookarounds, backreferences, atomic groups and conditionals aren't supported. A pattern reads only the first 64 KiB (65,536 characters) of its field: text past that is never matched, and `# Parsing pipelines
-
-Plain-text messages are opaque: you can search their text, but there are no fields to filter, group or chart on. A parsing pipeline turns them into structured events as they arrive: it extracts fields from the message, parses JSON or `key=value` pairs embedded in it, sets the timestamp and level from what the text says, and renames, removes or sets properties.
-
-Admins edit pipelines under **Settings › Pipelines**: the global pipeline, or one API key's own pipeline (pick the key in **Pipeline for**). The **Test** pane runs a sample line or event through the pipeline being edited, before you save it, and shows what each processor did.
-
-## Processors
-
-A pipeline is a list of processors, run in order on each log event. Each processor has:
-
-- a **type** (below) and its settings;
-- an optional **condition**, a TQL filter written like a search on the Events page: the processor runs only on events that match it (`@Service = 'nginx'`, `@Message like '%=%'`). A processor without a condition runs on every event;
-- **ignore failure**: when set, a failure is only counted in the metrics; the event isn't tagged (see [Failures](#failures)).
-
-Processors name the fields they read and write. A field is a built-in, `@Message`, `@MessageTemplate`, `@Level`, `@Exception`, `@Service`, `@Environment`, `@TraceId` or `@SpanId`, or any other name, which is one top-level attribute: `http.status` is one attribute called `http.status`, not a path. `@Timestamp` is set only by a [timestamp](#timestamp) processor. Field values read as text are the text of a string, or the JSON of a number, boolean, object or array.
-
-| Type | What it does | Settings |
-| --- | --- | --- |
-| [`extract`](#extract) | Extracts fields with a regular expression and named patterns | `field` (default `@Message`), `pattern` |
-| [`split`](#split) | Splits text on a delimiter into named columns | `field` (default `@Message`), `delimiter` (default `,`), `columns`, `trim` (default true) |
-| [`json`](#json) | Parses a JSON object embedded in text | `field` (default `@Message`), `target` |
-| [`kv`](#kv) | Parses `key=value` pairs | `field` (default `@Message`), `pairSeparator` (default white space), `valueSeparator` (default `=`), `prefix` |
-| [`rename`](#rename-remove-and-set) | Moves a field's value to another field | `field`, `to` |
-| [`remove`](#rename-remove-and-set) | Removes fields | `fields` |
-| [`set`](#rename-remove-and-set) | Sets a field to a value, or to another field's value | `field`, `value` or `copyFrom` |
-| [`timestamp`](#timestamp) | Sets `@Timestamp` from a field | `field`, `formats` (default `iso8601`), `timeZone` |
-| [`level`](#level) | Sets `@Level` from a field | `field` (default `@Level`), `mapping` |
-
-A processor whose field is missing (or null) does nothing; that isn't a failure.
-
-### extract
-
-`pattern` is a regular expression searched for in the field's text (anchor it with `^` and `$` to match the whole text). Each named group sets the attribute of its name, and **named patterns** stand for common pieces of text:
-
-- `%{name}` matches the pattern without capturing it;
-- `%{name:field}` captures it into `field`, which may be a built-in (`%{greedy:@Message}` sets the message to the rest of the text);
-- `%{name:field:type}` captures it as `number` or `string`, whatever the pattern's default.
-
-```
-^%{ip:client} %{word:method} %{uripath:path} %{int:status} %{number:elapsed}
-```
-
-On `203.0.113.9 GET /orders?id=7 200 0.25` this sets `client` to `"203.0.113.9"`, `method` to `"GET"`, `path` to `"/orders?id=7"`, `status` to `200` and `elapsed` to `0.25`. A regular group `(?<user>\w+)` captures text: `user=(?<user>\w+)` sets `user`. Groups without a name don't capture. The processor fails when the pattern doesn't match.
-
- matches the end of that part. A match that takes over 100 ms counts as a failure (and is counted in `telltail.ingest.pipeline.processor.timeouts`). Patterns can be up to 2000 characters, and up to 20,000 with their named patterns expanded. Group names can't start with `_np`.
+Patterns run on a linear-time regular expression engine (.NET's non-backtracking engine), so no pattern can take more time than its text's length allows: lookarounds, backreferences, atomic groups and conditionals aren't supported. A pattern reads only the first 64 KiB (65,536 characters) of its field: text past that is never matched, and `$` matches the end of that part. A match that takes over 100 ms counts as a failure (and is counted in `telltail.ingest.pipeline.processor.timeouts`). Patterns can be up to 2000 characters, and up to 20,000 with their named patterns expanded. Group names can't start with `_np`.
 
 #### Named patterns
 
