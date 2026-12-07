@@ -57,9 +57,6 @@ public static class ClickHouseSchema
         return ran;
     }
 
-    /// <summary>Every schema step's version, in order: a database migrated to the latest has one <c>schema_migrations</c> row per entry.</summary>
-    public static IReadOnlyList<int> Versions { get; } = [.. Steps().Select(s => s.Version)];
-
     // Tables start without a TTL: each retention pass sets it from the retention policy (see ClickHouseEventStore).
     private static IEnumerable<(int Version, string Sql)> Steps()
     {
@@ -159,9 +156,24 @@ public static class ClickHouseSchema
             SETTINGS materialize_ttl_recalculate_only = 1
             """);
 
+        // Error groups: the fingerprint ingest gives an event with an exception or a span with status Error (null for rows
+        // stored before). The bloom filters let a group's lookups (its events, a sample, alert queries) skip granules.
+        yield return (5,
+            """
+            ALTER TABLE events
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
+        yield return (6,
+            """
+            ALTER TABLE spans
+                ADD COLUMN IF NOT EXISTS error_group Nullable(String),
+                ADD INDEX IF NOT EXISTS idx_error_group error_group TYPE bloom_filter GRANULARITY 4
+            """);
+
         // Profile samples: one distinct stack of one profile per row, frames root first. A flame graph reads one service's
         // profile type over a time range and sums by stack_id; frames repeat across rows, so they are LowCardinality.
-        yield return (5,
+        yield return (7,
             """
             CREATE TABLE IF NOT EXISTS profile_samples (
                 timestamp    DateTime64(9, 'UTC') CODEC(Delta, ZSTD),
@@ -186,6 +198,9 @@ public static class ClickHouseSchema
             SETTINGS materialize_ttl_recalculate_only = 1, allow_nullable_key = 1
             """);
     }
+
+    /// <summary>Every step's version, in order: a database migrated to the latest has these in <see cref="MigrationsTable"/>.</summary>
+    public static IReadOnlyList<int> Versions => [.. Steps().Select(s => s.Version)];
 
     private static string Identifier(string name) => "`" + name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("`", "\\`", StringComparison.Ordinal) + "`";
 }

@@ -132,9 +132,12 @@
   "rule": {
     "id": 7,
     "title": "Checkout <errors> & timeouts",
+    "kind": "query",
     "query": "select avg(Elapsed) where Elapsed > 100 group by @Service, Region",
     "condition": "avg(Elapsed) >= 250 in 5m",
-    "signals": []
+    "signals": [],
+    "service": null,
+    "environment": null
   },
   "group": {
     "id": "00ecebf90e23c362166bcde38a0f4bd0",
@@ -151,7 +154,9 @@
   "window": "5m",
   "firingSince": "2026-12-03T12:00:00+00:00",
   "at": "2026-12-03T12:00:00+00:00",
-  "url": "https://logs.example.com/telltail/events?filter=%28Elapsed%20%3E%20100%29%20and%20%40Service%20%3D%20%27checkout%27%20and%20Region%20%3D%20null&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z"
+  "url": "https://logs.example.com/telltail/events?filter=%28Elapsed%20%3E%20100%29%20and%20%40Service%20%3D%20%27checkout%27%20and%20Region%20%3D%20null&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z",
+  "errorGroups": null,
+  "errorGroupsFound": null
 }
 == email subject ==
 [FIRING] Checkout <errors> & timeouts — @Service = checkout, Region = (none): avg(Elapsed) = 312.5 (avg(Elapsed) >= 250 in 5m)
@@ -184,3 +189,11 @@ Sent by TellTail
 <p><a href="https://logs.example.com/telltail/events?filter=%28Elapsed%20%3E%20100%29%20and%20%40Service%20%3D%20%27checkout%27%20and%20Region%20%3D%20null&amp;from=2026-12-03T11%3A55%3A00Z&amp;to=2026-12-03T12%3A00%3A00Z">Open events</a></p>
 <p style="color: #777; font-size: 12px;">Sent by TellTail</p>
 </body></html>
+== default body template ==
+Firing: Checkout <errors> & timeouts — @Service = checkout, Region = (none)
+Value: 312.5
+Condition: avg(Elapsed) >= 250 in 5m
+Group: @Service = checkout, Region = (none)
+Firing since: 2026-12-03 12:00:00 UTC
+Query: select avg(Elapsed) where Elapsed > 100 group by @Service, Region
+Events: https://logs.example.com/telltail/events?filter=%28Elapsed%20%3E%20100%29%20and%20%40Service%20%3D%20%27checkout%27%20and%20Region%20%3D%20null&from=2026-12-03T11%3A55%3A00Z&to=2026-12-03T12%3A00%3A00Z

@@ -62,6 +62,7 @@ export default defineConfig({
         text: 'Features',
         items: [
           { text: 'Traces', link: '/features/traces' },
+          { text: 'Error groups', link: '/features/error-groups' },
           { text: 'Service performance', link: '/features/service-performance' },
           { text: 'Service map', link: '/features/service-map' },
           { text: 'Metrics', link: '/features/metrics' },

@@ -89,12 +89,15 @@ public sealed class ClickHouseMigration : IDisposable
             "timestamp",
             "id",
             "toString(id)",
-            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id",
+            "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group",
             "timestamp DateTime64(6, 'UTC'), ingested_at DateTime64(6, 'UTC'), id FixedString(16), level String, message_template String, " +
             "message String, template_hash UInt32, exception Nullable(String), service Nullable(String), environment Nullable(String), " +
-            "trace_id Nullable(String), span_id Nullable(String), attributes String, resource Map(String, String), api_key_id Nullable(UInt32)",
+            "trace_id Nullable(String), span_id Nullable(String), attributes String, resource Map(String, String), api_key_id Nullable(UInt32), " +
+            "error_group Nullable(String)",
             // DuckDB writes a UUID as its 16 bytes (Parquet UUID type), which ClickHouse doesn't convert by itself.
-            new Dictionary<string, string> { ["id"] = "toUUID(UUIDNumToString(id))" }),
+            new Dictionary<string, string> { ["id"] = "toUUID(UUIDNumToString(id))" },
+            // Segments written before error grouping (SegmentInfo.Format 0) don't have it.
+            ["error_group"]),
         new(
             "spans",
             DuckDbEventStore.SpanSegmentsFolder,
@@ -102,11 +105,13 @@ public sealed class ClickHouseMigration : IDisposable
             // A span sent twice (client retry) is stored twice, ingested at different times; reads show it once.
             "(trace_id, span_id, ingested_at)",
             "concat(trace_id, '/', span_id, '/', toString(ingested_at))",
-            "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id",
+            "trace_id, span_id, parent_span_id, name, kind, start, duration_ns, status, status_message, attributes, events, links, service, environment, resource, ingested_at, api_key_id, error_group",
             "trace_id String, span_id String, parent_span_id Nullable(String), name String, kind String, start DateTime64(6, 'UTC'), " +
             "duration_ns Int64, status String, status_message Nullable(String), attributes String, events String, links String, " +
-            "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
-            new Dictionary<string, string>()),
+            "service Nullable(String), environment Nullable(String), resource Map(String, String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32), " +
+            "error_group Nullable(String)",
+            new Dictionary<string, string>(),
+            ["error_group"]),
         new(
             "metric_points",
             DuckDbEventStore.MetricSegmentsFolder,
@@ -121,7 +126,8 @@ public sealed class ClickHouseMigration : IDisposable
             "hist_sum Nullable(Float64), hist_min Nullable(Float64), hist_max Nullable(Float64), bounds Array(Float64), bucket_counts Array(Int64), " +
             "service Nullable(String), environment Nullable(String), attributes String, resource Map(String, String), scope_name Nullable(String), " +
             "scope_version Nullable(String), ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
-            new Dictionary<string, string>()),
+            new Dictionary<string, string>(),
+            []),
         new(
             "profile_samples",
             DuckDbEventStore.ProfileSegmentsFolder,
@@ -135,7 +141,8 @@ public sealed class ClickHouseMigration : IDisposable
             "timestamp DateTime64(6, 'UTC'), end_time DateTime64(6, 'UTC'), service Nullable(String), environment Nullable(String), " +
             "profile_type String, unit String, stack_id UInt64, stack Array(String), value Int64, trace_id Nullable(String), span_id Nullable(String), " +
             "labels String, resource Map(String, String), profile_id String, ingested_at DateTime64(6, 'UTC'), api_key_id Nullable(UInt32)",
-            new Dictionary<string, string>()),
+            new Dictionary<string, string>(),
+            []),
     ];
 
     /// <summary>How long a redo waits for an earlier copy of its segment to stop in ClickHouse.</summary>
@@ -423,11 +430,18 @@ public sealed class ClickHouseMigration : IDisposable
         await _client.ExecuteNonQueryAsync($"DROP TABLE IF EXISTS {staging}", null, null, cancellationToken);
         await _client.ExecuteNonQueryAsync($"CREATE TABLE {staging} AS {signal.Table}", null, null, cancellationToken);
 
+        await CheckColumnsAsync(signal, path, file, cancellationToken);
         var select = string.Join(", ", signal.ColumnList.Select(c => signal.Conversions.TryGetValue(c, out var e) ? $"{e} AS {c}" : c));
         var insert = $"INSERT INTO {staging} ({signal.Columns}) SELECT {select} FROM input({Literal(signal.ParquetStructure)}) FORMAT Parquet";
         await using (var stream = File.OpenRead(file))
         {
-            using var response = await _client.PostStreamAsync(insert, stream, isCompressed: false, cancellationToken, new QueryOptions { QueryId = queryId + "load" });
+            using var response = await _client.PostStreamAsync(insert, stream, isCompressed: false, cancellationToken, new QueryOptions
+            {
+                QueryId = queryId + "load",
+                // Segments written before a column existed (SegmentInfo.Format) don't have it: it reads NULL. Only the
+                // signal's MayBeMissing columns can be (CheckColumnsAsync), so nothing else is silently left NULL.
+                CustomSettings = new Dictionary<string, object> { ["input_format_parquet_allow_missing_columns"] = 1 },
+            });
         }
 
         var fileDays = await CountParquetDaysAsync(signal, [file], cancellationToken);
@@ -547,6 +561,28 @@ public sealed class ClickHouseMigration : IDisposable
         return days;
     }
 
+    // The load lets a column be missing (input_format_parquet_allow_missing_columns) for segments written before it
+    // existed; a file missing any other column would load it as NULL or defaults without a word, so it is refused.
+    private async Task CheckColumnsAsync(Signal signal, string path, string file, CancellationToken cancellationToken)
+    {
+        var present = new HashSet<string>(StringComparer.Ordinal);
+        await using (var command = _parquet.CreateCommand())
+        {
+            command.CommandText = $"SELECT * FROM read_parquet({Literal(file)}) LIMIT 0";
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            for (var i = 0; i < reader.FieldCount; i++)
+            {
+                present.Add(reader.GetName(i));
+            }
+        }
+
+        var missing = signal.ColumnList.Where(c => !present.Contains(c) && !signal.MayBeMissing.Contains(c)).ToList();
+        if (missing.Count > 0)
+        {
+            throw new EventMigrationException($"Segment {path} doesn't have the column(s) {string.Join(", ", missing)}.");
+        }
+    }
+
     private async Task<Dictionary<DateOnly, (long Rows, long Unique)>> CountParquetDaysAsync(
         Signal signal, IReadOnlyList<string> files, CancellationToken cancellationToken)
     {
@@ -639,9 +675,10 @@ public sealed class ClickHouseMigration : IDisposable
     /// <param name="Key">Identifies a row: dedupes the copy against rows already there.</param>
     /// <param name="FixKey">The key as text, for attribute fixes.</param>
     /// <param name="ParquetStructure">The segment file's columns as ClickHouse reads them.</param>
+    /// <param name="MayBeMissing">Columns an older segment file may not have (they read NULL); every other one must be there.</param>
     private sealed record Signal(
         string Name, string Folder, string Time, string Key, string FixKey, string Columns, string ParquetStructure,
-        IReadOnlyDictionary<string, string> Conversions)
+        IReadOnlyDictionary<string, string> Conversions, IReadOnlyList<string> MayBeMissing)
     {
         public string Table => Name;
 

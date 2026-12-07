@@ -77,6 +77,10 @@ public sealed record ChannelTemplate(
 /// <summary>An alert rule; its signals and channels by title and name.</summary>
 /// <param name="Operator"><c>&gt;</c>, <c>&gt;=</c>, <c>&lt;</c> or <c>&lt;=</c>.</param>
 /// <param name="SuppressFor">Least time between firing notifications; null: <c>0s</c>.</param>
+/// <param name="Kind"><c>errorGroups</c> for a new-or-regressed error group rule (whose query, operator, threshold, window and
+/// suppression are not used); null for a query rule.</param>
+/// <param name="Service">An error-group rule's service, if it has one.</param>
+/// <param name="Environment">An error-group rule's environment, if it has one.</param>
 public sealed record AlertRuleTemplate(
     string Title,
     string Query,
@@ -87,7 +91,10 @@ public sealed record AlertRuleTemplate(
     string? SuppressFor = null,
     bool Muted = false,
     IReadOnlyList<string>? Signals = null,
-    IReadOnlyList<string>? Channels = null);
+    IReadOnlyList<string>? Channels = null,
+    string? Kind = null,
+    string? Service = null,
+    string? Environment = null);
 
 /// <summary>A problem with a template document: where (<c>Source</c>: a file or <c>document 2</c>; <c>Path</c> in it) and what.</summary>
 public sealed record TemplateError(string Source, string? Path, string Message)

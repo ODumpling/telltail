@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using TellTail.Core.Cluster;
+using TellTail.Core.Errors;
 using TellTail.Core.Events;
 using TellTail.Core.Metrics;
 using TellTail.Core.Profiles;
@@ -15,8 +16,9 @@ namespace TellTail.Server;
 public static class EventStorage
 {
     /// <summary>
-    /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/> and <see cref="IEventQuery"/>
-    /// and <see cref="ISpanStore"/> / <see cref="ITraceQuery"/>, <see cref="IMetricStore"/> / <see cref="IMetricQuery"/>, <see cref="IProfileStore"/> / <see cref="IProfileQuery"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>
+    /// Registers the event store selected by <c>Storage:Provider</c> as <see cref="IEventStore"/> and <see cref="IEventQuery"/>,
+    /// <see cref="ISpanStore"/> / <see cref="ITraceQuery"/>, <see cref="IMetricStore"/> / <see cref="IMetricQuery"/>,
+    /// <see cref="IProfileStore"/> / <see cref="IProfileQuery"/> and <see cref="IErrorGroupQuery"/> (plus the autocomplete <see cref="PropertyCatalogCache"/>
     /// and the retention job). Embedded (default): DuckDB, with the background jobs that seal hot events and spans into
     /// Parquet segments and compact them; its writes go through <see cref="DualWriteStore"/>. ClickHouse: one database, no sealing. Without a
     /// configured provider, a cut-over event migration (<see cref="EventMigrationState"/>) selects ClickHouse.
@@ -44,6 +46,7 @@ public static class EventStorage
             builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
+            builder.Services.AddSingleton<IErrorGroupQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddSingleton<IServicePerformanceQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
             builder.Services.AddSingleton<IMetricStore>(sp => sp.GetRequiredService<DualWriteStore>());
             builder.Services.AddSingleton<IMetricQuery>(sp => sp.GetRequiredService<DuckDbEventStore>());
@@ -122,6 +125,7 @@ public static class EventStorage
         builder.Services.AddSingleton<IEventQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<ISpanStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<ITraceQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
+        builder.Services.AddSingleton<IErrorGroupQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IServicePerformanceQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IMetricStore>(sp => sp.GetRequiredService<ClickHouseEventStore>());
         builder.Services.AddSingleton<IMetricQuery>(sp => sp.GetRequiredService<ClickHouseEventStore>());

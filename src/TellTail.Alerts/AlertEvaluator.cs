@@ -64,6 +64,7 @@ public sealed record AlertGroupResult(IReadOnlyList<(AlertGroupKey Key, double? 
 /// </summary>
 public sealed partial class AlertEvaluator(
     IEventQuery events,
+    ErrorGroupAlerts errorGroups,
     IMetricQuery metrics,
     AlertNotifications notifications,
     AlertDeliveryGate gate,
@@ -119,6 +120,11 @@ public sealed partial class AlertEvaluator(
     {
         var entries = new List<AlertHistoryEntry>();
         rule.LastEvaluatedAt = now;
+        if (rule.Kind == AlertRuleKind.ErrorGroups)
+        {
+            return await EvaluateErrorGroupsAsync(rule, now, entries, cancellationToken);
+        }
+
         IReadOnlyList<GroupKey> groupBy;
         double? noData;
         double? value = null;
@@ -191,6 +197,100 @@ public sealed partial class AlertEvaluator(
             cancellationToken.ThrowIfCancellationRequested();
         }
 
+        return entries;
+    }
+
+    /// <summary>
+    /// An <see cref="AlertRuleKind.ErrorGroups"/> rule: the groups that became new or regressed since the last evaluation
+    /// (<see cref="ErrorGroupAlerts"/>). None: OK (nothing is sent; a rule that fired before resolves without a
+    /// notification). Some: firing, and one notification lists them, to every channel (no suppression or reminders; each
+    /// group fires once). Muted, or without channels, it is recorded and the groups are passed over. When no channel got it
+    /// (each failed), the span read isn't moved on, so the next evaluation finds those groups again and sends them with
+    /// any new ones; when some did, the others are recorded as failed and not sent again.
+    /// </summary>
+    private async Task<IReadOnlyList<AlertHistoryEntry>> EvaluateErrorGroupsAsync(
+        AlertRule rule, DateTimeOffset now, List<AlertHistoryEntry> entries, CancellationToken cancellationToken)
+    {
+        if (rule.Groups.Count > 0)
+        {
+            // A grouped query rule before: its groups go (no resolve is sent; it is another kind of rule now).
+            rule.Groups.Clear();
+            rule.GroupsCapped = false;
+        }
+
+        ErrorGroupFind found;
+        try
+        {
+            found = await QueryTimeout.RunAsync(limits.Value.AlertTimeout, ct => errorGroups.FindAsync(rule, now, ct), cancellationToken);
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            var message = Truncate(ex.Message);
+            if (rule.LastError != message)
+            {
+                entries.Add(Entry(rule, null, now, AlertHistoryKind.Error, null, AlertDelivery.None, message));
+            }
+
+            rule.LastError = message;
+            return entries;
+        }
+
+        rule.LastError = null;
+        rule.LastValue = found.Total;
+        if (found.Total == 0)
+        {
+            (rule.Status, rule.FiringSince, rule.FiringNotified) = (AlertStatus.Ok, null, false);
+            rule.ErrorGroupsCheckedUntil = found.Until;
+            return entries;
+        }
+
+        (rule.Status, rule.FiringSince, rule.FiringNotified) = (AlertStatus.Firing, now, false);
+        if (rule.Muted || !AlertNotifications.AnyConfigured(rule))
+        {
+            rule.ErrorGroupsCheckedUntil = found.Until;
+            entries.Add(Entry(rule, null, now, AlertHistoryKind.Fired, found.Total, rule.Muted ? AlertDelivery.Muted : AlertDelivery.None, null));
+            return entries;
+        }
+
+        var notification = new AlertNotification(AlertNotificationKind.Firing, rule, found.Total, now, now)
+        {
+            Gate = gate.For(rule),
+            ErrorGroups = found.Groups,
+        };
+        var results = await notifications.SendAsync(notification, rule.Channels, cancellationToken);
+        foreach (var (channel, result) in results)
+        {
+            if (rule.ChannelStates.FirstOrDefault(l => l.ChannelId == channel.Id) is not { } link)
+            {
+                continue;
+            }
+
+            if (result.Delivered)
+            {
+                link.NotificationError = null;
+                link.LastNotifiedAt = now;
+            }
+            else if (!result.Stopped)
+            {
+                link.NotificationError = Truncate(result.Error);
+            }
+        }
+
+        rule.NotificationError = DescribeErrors(rule);
+        var (outcome, error) = AlertNotifications.Summarize(results);
+        if (outcome == AlertDelivery.Sent)
+        {
+            rule.FiringNotified = true;
+            rule.LastNotifiedAt = now;
+            rule.ErrorGroupsCheckedUntil = found.Until;
+        }
+        else if (cancellationToken.IsCancellationRequested)
+        {
+            // Nothing got out before the stop: the next leader finds the same groups and sends them.
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        entries.Add(Entry(rule, null, now, AlertHistoryKind.Fired, found.Total, outcome, error));
         return entries;
     }
 

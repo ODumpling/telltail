@@ -32,6 +32,7 @@ public static partial class AlertTemplate
         ("at", "When the rule was evaluated"),
         ("link", "The Events page for the rule's events; empty without Alerts:PublicUrl"),
         ("signals", "The signals narrowing the query, in words; empty for none"),
+        ("errorGroups", "An error-group rule's groups, one per line (- title (new): link); empty for other rules"),
     ];
 
     /// <summary>The default title of the paging kinds (PagerDuty, Opsgenie).</summary>
@@ -49,6 +50,7 @@ public static partial class AlertTemplate
         "Firing since: {{firingSince}}\n" +
         "Signals: {{signals}}\n" +
         "Query: {{rule.query}}\n" +
+        "Error groups: {{errorGroups}}\n" +
         "Events: {{link}}";
 
     private static readonly HashSet<string> Names = [.. Placeholders.Select(p => p.Name)];
@@ -92,14 +94,14 @@ public static partial class AlertTemplate
                 }
 
                 placeholders++;
-                var value = Value(name, message);
+                var value = name == "errorGroups" ? ErrorGroups(message, escape) : Value(name, message);
                 if (value.Length == 0)
                 {
                     empty++;
                     return "";
                 }
 
-                return escape is null ? value : escape(name, value);
+                return escape is null || name == "errorGroups" ? value : escape(name, value);
             });
             if (placeholders == 0 || empty < placeholders)
             {
@@ -167,5 +169,33 @@ public static partial class AlertTemplate
             "signals" => m.Signals ?? "",
             _ => "",
         };
+    }
+
+    /// <summary>
+    /// <c>{{errorGroups}}</c>: on the lines after it, <c>- title (new): link</c> per group (the fingerprint instead of the
+    /// link without <c>Alerts:PublicUrl</c>), then how many more were found; each title through <paramref name="escape"/>
+    /// (as <c>title</c>), the links as they are.
+    /// </summary>
+    private static string ErrorGroups(AlertMessage m, Func<string, string, string>? escape)
+    {
+        if (m.ErrorGroups is not { Count: > 0 } groups)
+        {
+            return "";
+        }
+
+        var text = new StringBuilder();
+        foreach (var g in groups)
+        {
+            var title = escape is null ? g.Title : escape("title", g.Title);
+            text.Append("\n- ").Append(title).Append(" (").Append(g.Status)
+                .Append(g.Link is { } link ? $"): {link}" : $", fingerprint {g.Fingerprint})");
+        }
+
+        if (m.ErrorGroupsFound > groups.Count)
+        {
+            text.Append(CultureInfo.InvariantCulture, $"\n- …and {m.ErrorGroupsFound - groups.Count} more");
+        }
+
+        return text.ToString();
     }
 }

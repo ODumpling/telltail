@@ -47,6 +47,12 @@ public sealed record LogEvent
     /// <summary>API key the event was ingested with, if any.</summary>
     public uint? ApiKeyId { get; init; }
 
+    /// <summary>
+    /// The error group (fingerprint, 16 lowercase hex digits) of the event's exception, set at ingest; null without an exception,
+    /// and for events stored before error grouping.
+    /// </summary>
+    public string? ErrorGroup { get; init; }
+
     private static readonly IReadOnlyDictionary<string, JsonElement> EmptyAttributes = new Dictionary<string, JsonElement>();
     private static readonly IReadOnlyDictionary<string, string> EmptyResource = new Dictionary<string, string>();
 }

@@ -31,7 +31,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
     // Columns in the shared logical event schema order.
     private const string Columns =
         "timestamp, ingested_at, id, level, message_template, message, template_hash, exception, " +
-        "service, environment, trace_id, span_id, attributes, resource, api_key_id";
+        "service, environment, trace_id, span_id, attributes, resource, api_key_id, error_group";
 
     private const string Schema =
         """
@@ -50,8 +50,10 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             span_id          VARCHAR,
             attributes       JSON NOT NULL,
             resource         MAP(VARCHAR, VARCHAR) NOT NULL,
-            api_key_id       UINTEGER
+            api_key_id       UINTEGER,
+            error_group      VARCHAR
         );
+        ALTER TABLE events ADD COLUMN IF NOT EXISTS error_group VARCHAR;
         """;
 
     // The appender cannot write MAP values, so batches land in a per-connection staging table
@@ -74,7 +76,8 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
             attributes       VARCHAR,
             resource_keys    VARCHAR[],
             resource_values  VARCHAR[],
-            api_key_id       UINTEGER
+            api_key_id       UINTEGER,
+            error_group      VARCHAR
         );
         """;
 
@@ -82,7 +85,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
         $"""
         INSERT INTO events ({Columns})
         SELECT timestamp, ingested_at, id, level, message_template, message, template_hash, exception,
-               service, environment, trace_id, span_id, attributes, map(resource_keys, resource_values), api_key_id
+               service, environment, trace_id, span_id, attributes, map(resource_keys, resource_values), api_key_id, error_group
         FROM events_staging;
         DROP TABLE events_staging;
         """;
@@ -207,6 +210,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
                     .AppendValue(e.Resource.Keys.ToList())
                     .AppendValue(e.Resource.Values.ToList())
                     .AppendValue(e.ApiKeyId)
+                    .AppendValue(e.ErrorGroup)
                     .EndRow();
             }
         }
@@ -375,6 +379,7 @@ public sealed partial class DuckDbEventStore : IEventStore, IEventQuery, IDispos
                 Attributes = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(reader.GetString(12))!,
                 Resource = reader.GetFieldValue<Dictionary<string, string>>(13),
                 ApiKeyId = reader.IsDBNull(14) ? null : reader.GetFieldValue<uint>(14),
+                ErrorGroup = GetNullableString(reader, 15),
             });
         }
 
