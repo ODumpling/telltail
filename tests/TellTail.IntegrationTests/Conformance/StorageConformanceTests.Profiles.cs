@@ -291,6 +291,10 @@ public abstract partial class StorageConformanceTests<TBackend>
             "total 125/0; -a 70/0; --b 60/0; ---c 40/40; -d 30/0; --e 30/0; ---f 30/30",
             string.Join("; ", graph.Nodes.Select(n => $"{new string('-', Depth(graph, n))}{graph.Names[n.Name]} {n.Total}/{n.Self}")));
         Assert.True(graph.Truncated);
+        // The functions count the first 7 names read (a to g): h, z and q are left out.
+        Assert.Equal(
+            [("c", 40L, 40L), ("f", 30L, 30L), ("a", 0L, 70L), ("b", 0L, 60L), ("d", 0L, 30L), ("e", 0L, 30L), ("g", 0L, 25L)],
+            graph.Functions.Select(f => (graph.Names[f.Name], f.Self, f.Total)));
     }
 
     private static int Depth(FlameGraph graph, FlameNode node)

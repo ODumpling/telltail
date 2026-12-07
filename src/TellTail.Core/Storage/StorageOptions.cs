@@ -46,7 +46,8 @@ public sealed class SealOptions
 
     /// <summary>
     /// Seal profile samples once their stacks' sizes (frame names' UTF-8 bytes plus 32 a frame) sum to at least this: a
-    /// seal sorts the whole hot table, and a few small requests can store many large stacks. 1 GiB.
+    /// seal sorts the whole hot table (sealing 1 GiB of stacks can take a few GB of memory), and a few small requests can
+    /// store many large stacks. 1 GiB; at least 1.
     /// </summary>
     public long MaxProfileStackBytes { get; set; } = 1L << 30;
 }

@@ -75,8 +75,9 @@ public sealed class FlameGraphTests
         // total, main, a, x, b, y: z and other would be the 7th and 8th nodes.
         Assert.Equal("total 110/5; -main 100/0; --a 70/0; ---x 50/50; --b 30/0; ---y 30/30", Render(graph));
         Assert.True(graph.Truncated);
-        // Functions still count every frame given.
+        // Functions count the frames of the first 6 distinct names: z, not other.
         Assert.Contains(graph.Functions, f => graph.Names[f.Name] == "z" && f.Self == 20);
+        Assert.DoesNotContain(graph.Functions, f => graph.Names[f.Name] == "other");
         Assert.False(FlameGraph.Build(Stacks(100, ("main;a;x", 50), ("main;b;y", 50)), maxTreeNodes: 6, cancellationToken: Ct).Truncated);
     }
 
@@ -103,6 +104,29 @@ public sealed class FlameGraphTests
         Assert.Equal((total, 0L), (graph.Nodes[0].Total, graph.Nodes[0].Self));
         Assert.Equal(("r0", 2000L), (graph.Names[graph.Nodes[1].Name], graph.Nodes[1].Total));
         Assert.True(allocated < 64L * 1024 * 1024, $"Allocated {allocated / 1024 / 1024} MB.");
+    }
+
+    // The probe: 1728 stacks of 1024 distinct 6 character names (1.77M names at 38 bytes a frame, the 64 MiB read budget)
+    // counted every name and sorted them all: 317 MB and ~0.35 s for every flame graph read. The functions now count the
+    // first 256 Ki names (those of the 256 largest stacks) and pick the top 200 with a bounded heap: ~75 MB (~34 MB of it
+    // the full call tree), ~0.15 s.
+    [Fact]
+    public void A_flame_graph_of_many_distinct_names_counts_at_most_the_call_tree_limit_of_them()
+    {
+        var stacks = Enumerable.Range(0, 1728)
+            .Select(i => new StackValue([.. Enumerable.Range(i * 1024, 1024).Select(n => n.ToString("x6"))], 2000 - i))
+            .ToArray();
+        var total = stacks.Sum(s => s.Value);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var graph = FlameGraph.Build(new ProfileStacks(stacks, total, stacks.Length), cancellationToken: Ct);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.True(graph.Truncated);
+        Assert.Equal(
+            Enumerable.Range(0, FlameGraph.MaxFunctions).Select(i => (((i * 1024) + 1023).ToString("x6"), 2000L - i)),
+            graph.Functions.Select(f => (graph.Names[f.Name], f.Self)));
+        Assert.True(allocated < 96L * 1024 * 1024, $"Allocated {allocated / 1024 / 1024} MB.");
     }
 
     [Fact]

@@ -115,6 +115,9 @@ public sealed class ProfileSampleBuilder(ProfileSampleBuilder.Profile profile, P
     /// </summary>
     internal void Drop(IEnumerable<long> values) => Dropped += values.Count(v => v != 0);
 
+    /// <summary>What <see cref="Add"/> does with a <paramref name="value"/> that <see cref="Counts"/> doesn't, without its stack.</summary>
+    internal void Drop(long value) => Dropped += value != 0 ? 1 : 0;
+
     /// <summary>
     /// Adds <paramref name="value"/> for <paramref name="stack"/>. A zero value is skipped; a negative one or one past
     /// <see cref="ProfileSample.MaxValue"/> is dropped. A <see cref="TraceIdLabel"/> or <see cref="SpanIdLabel"/> label

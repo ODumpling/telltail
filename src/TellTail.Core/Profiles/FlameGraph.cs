@@ -8,11 +8,15 @@ namespace TellTail.Core.Profiles;
 /// </summary>
 /// <param name="Names">Function names the nodes and functions index into.</param>
 /// <param name="Truncated">
-/// Nodes or stacks were left out: the smallest subtrees past the node limit or the call tree's
+/// Nodes, stacks or names were left out: the smallest subtrees past the node limit or the call tree's
 /// (<see cref="MaxTreeNodes"/>; their value stays in their parent's total, not its self: the total less the self and the
-/// kept children's totals), or stacks past the stack or size limit (their samples count in the root's self).
+/// kept children's totals), stacks past the stack or size limit (their samples count in the root's self), or function
+/// names first read past the call tree's limit (not counted in <paramref name="Functions"/>).
 /// </param>
-/// <param name="Functions">The functions with the most self value (then total), each counted once per stack it is in.</param>
+/// <param name="Functions">
+/// The functions with the most self value (then total), each counted once per stack it is in, from the first
+/// <see cref="MaxTreeNodes"/> distinct names read.
+/// </param>
 public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<FlameNode> Nodes, long Total, bool Truncated, IReadOnlyList<FunctionValue> Functions)
 {
     public const string RootName = "total";
@@ -42,7 +46,7 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
     /// that would make one more stops at the node before it, as a subtree past the node limit is left out: its value stays
     /// in that node's total (and its ancestors'), not in any self. Stacks come largest first, so what is cut is the tails
     /// of the smallest. Without it, the 2 Mi frames of distinct stacks <see cref="MaxStackSize"/> allows made 2 Mi nodes,
-    /// half a gigabyte for each flame graph read.
+    /// half a gigabyte for each flame graph read. It also bounds the distinct names the functions count.
     /// </summary>
     public const int MaxTreeNodes = 256 * 1024;
 
@@ -52,30 +56,42 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
     /// <summary>
     /// Merges <paramref name="stacks"/> into a tree of at most <paramref name="maxNodes"/> nodes (clamped to
     /// [<see cref="MinNodes"/>, <see cref="MaxNodes"/>]), keeping the largest subtrees: a node is kept only with its parent.
-    /// The tree is merged from at most <paramref name="maxTreeNodes"/> nodes (<see cref="MaxTreeNodes"/>); the functions
-    /// count every frame given.
+    /// The tree is merged from at most <paramref name="maxTreeNodes"/> nodes (<see cref="MaxTreeNodes"/>), and the functions
+    /// count the frames of at most that many distinct names: a name first seen past it is not counted (stacks come largest
+    /// first, so what is left out is the smallest), and the graph is truncated.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     public static FlameGraph Build(
         ProfileStacks stacks, int maxNodes = DefaultMaxNodes, int maxTreeNodes = MaxTreeNodes, CancellationToken cancellationToken = default)
     {
         maxNodes = Math.Clamp(maxNodes, MinNodes, MaxNodes);
-        var tree = new Tree(Math.Max(1, maxTreeNodes));
-        var functions = new Dictionary<string, (long Self, long Total)>(StringComparer.Ordinal);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        maxTreeNodes = Math.Max(1, maxTreeNodes);
+        var functions = new NameTable(maxTreeNodes);
+        var tree = new Tree(maxTreeNodes);
         var cut = false;
         long rootCut = 0; // stacks cut before their first node: in the root's total, not its self
+        var stackNumber = 0;
         foreach (var (stack, value) in stacks.Stacks)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            stackNumber++;
             var node = Tree.Root;
             var whole = true;
-            seen.Clear();
+            var leaf = -1;
             foreach (var frame in stack)
             {
+                // -1 past the name limit: not counted, and never in the tree, which is full by then (every name seen
+                // before it fills is a node's).
+                var name = functions.Id(frame);
+                leaf = name;
+                if (name < 0)
+                {
+                    cut = true;
+                }
+
                 if (whole)
                 {
-                    var child = tree.Child(node, frame);
+                    var child = name >= 0 ? tree.Child(node, name) : -1;
                     if (child >= 0)
                     {
                         node = child;
@@ -92,10 +108,14 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
                     }
                 }
 
-                if (seen.Add(frame))
+                if (name >= 0)
                 {
-                    var f = functions.GetValueOrDefault(frame);
-                    functions[frame] = (f.Self, Add(f.Total, value));
+                    ref var count = ref functions.Counts[name];
+                    if (count.Stack != stackNumber)
+                    {
+                        count.Stack = stackNumber;
+                        count.Total = Add(count.Total, value);
+                    }
                 }
             }
 
@@ -104,14 +124,15 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
                 tree.Nodes[node].Self = Add(tree.Nodes[node].Self, value);
             }
 
-            if (stack.Count > 0)
+            if (leaf >= 0)
             {
-                var leaf = functions[stack[^1]];
-                functions[stack[^1]] = (Add(leaf.Self, value), leaf.Total);
+                ref var count = ref functions.Counts[leaf];
+                count.Self = Add(count.Self, value);
             }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        var names = functions.Names;
         var nodes = tree.Nodes;
         var childTotals = rootCut;
         for (var child = nodes[Tree.Root].FirstChild; child >= 0; child = nodes[child].NextSibling)
@@ -124,8 +145,8 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
 
         // Keep the largest nodes whose parent is kept: a max-heap over the kept nodes' children.
         var kept = new HashSet<int> { Tree.Root };
-        var frontier = new PriorityQueue<int, (long, string)>(Comparer<(long Total, string Name)>.Create(
-            (a, b) => b.Total.CompareTo(a.Total) is var c && c != 0 ? c : string.CompareOrdinal(a.Name, b.Name)));
+        var frontier = new PriorityQueue<int, (long, int)>(Comparer<(long Total, int Name)>.Create(
+            (a, b) => b.Total.CompareTo(a.Total) is var c && c != 0 ? c : string.CompareOrdinal(names[a.Name], names[b.Name])));
         void Enqueue(int parent)
         {
             for (var child = nodes[parent].FirstChild; child >= 0; child = nodes[child].NextSibling)
@@ -141,15 +162,15 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
             Enqueue(next);
         }
 
-        var names = new List<string>();
-        var nameIndex = new Dictionary<string, int>(StringComparer.Ordinal);
-        int Name(string name)
+        var graphNames = new List<string>();
+        var graphIndex = new Dictionary<int, int>();
+        int Name(int name)
         {
-            if (!nameIndex.TryGetValue(name, out var index))
+            if (!graphIndex.TryGetValue(name, out var index))
             {
-                index = names.Count;
-                nameIndex[name] = index;
-                names.Add(name);
+                index = graphNames.Count;
+                graphIndex[name] = index;
+                graphNames.Add(names[name]);
             }
 
             return index;
@@ -174,20 +195,18 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
             }
 
             // Pushed in reverse so they pop (and are numbered) by name.
-            children.Sort((a, b) => string.CompareOrdinal(nodes[b].Name, nodes[a].Name));
+            children.Sort((a, b) => string.CompareOrdinal(names[nodes[b].Name], names[nodes[a].Name]));
             foreach (var child in children)
             {
                 pending.Push((child, index));
             }
         }
 
-        var top = functions
-            .OrderByDescending(f => f.Value.Self).ThenByDescending(f => f.Value.Total).ThenBy(f => f.Key, StringComparer.Ordinal)
-            .Take(MaxFunctions)
-            .Select(f => new FunctionValue(Name(f.Key), f.Value.Self, f.Value.Total))
+        var top = functions.Top(MaxFunctions)
+            .Select(f => new FunctionValue(Name(f), functions.Counts[f].Self, functions.Counts[f].Total))
             .ToList();
         var truncated = cut || frontier.Count > 0 || stacks.StackCount > stacks.Stacks.Count;
-        return new FlameGraph(names, result, stacks.Total, truncated, top);
+        return new FlameGraph(graphNames, result, stacks.Total, truncated, top);
     }
 
     // Both within ±2^53 (the stores clamp every sum): no overflow before the clamp.
@@ -195,20 +214,20 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
 
     /// <summary>
     /// The call tree: one array of nodes, each linked to its first child and next sibling, and one map from a parent and a
-    /// name to the child, rather than an object and a map for every node.
+    /// name id to the child, rather than an object and a map for every node.
     /// </summary>
     private sealed class Tree(int maxNodes)
     {
         public const int Root = 0;
 
-        private readonly Dictionary<(int Parent, string Name), int> _children = [];
+        private readonly Dictionary<(int Parent, int Name), int> _children = [];
         private int _count = 1;
 
         /// <summary>The nodes made, then unused ones.</summary>
-        public TreeNode[] Nodes { get; private set; } = [new TreeNode(RootName), .. new TreeNode[15]];
+        public TreeNode[] Nodes { get; private set; } = [new TreeNode(NameTable.Root), .. new TreeNode[15]];
 
         /// <summary><paramref name="parent"/>'s child named <paramref name="name"/>, made if new: -1 when that would pass the limit.</summary>
-        public int Child(int parent, string name)
+        public int Child(int parent, int name)
         {
             if (_children.TryGetValue((parent, name), out var child))
             {
@@ -235,13 +254,110 @@ public sealed record FlameGraph(IReadOnlyList<string> Names, IReadOnlyList<Flame
         }
     }
 
-    private struct TreeNode(string name)
+    private struct TreeNode(int name)
     {
-        public readonly string Name = name;
+        public readonly int Name = name;
         public int FirstChild = -1;
         public int NextSibling = -1;
         public long Total;
         public long Self;
+    }
+
+    /// <summary>
+    /// The frame names seen, each given an id once (<see cref="Root"/>: the root's name), with its function's counts: at
+    /// most <c>maxNames</c> besides the root's. Without the limit, the 2 Mi distinct names <see cref="MaxStackSize"/> allows
+    /// were each counted and then sorted, over 300 MB for one flame graph read.
+    /// </summary>
+    private sealed class NameTable(int maxNames)
+    {
+        public const int Root = 0;
+
+        private readonly Dictionary<string, int> _ids = new(StringComparer.Ordinal) { [RootName] = Root };
+
+        /// <summary>Each id's name.</summary>
+        public List<string> Names { get; } = [RootName];
+
+        /// <summary>Each id's function counts, then unused ones.</summary>
+        public FunctionCount[] Counts { get; private set; } = new FunctionCount[16];
+
+        /// <summary><paramref name="name"/>'s id, given one if new: -1 when that would pass the limit.</summary>
+        public int Id(string name)
+        {
+            if (_ids.TryGetValue(name, out var id))
+            {
+                return id;
+            }
+
+            if (Names.Count > maxNames)
+            {
+                return -1;
+            }
+
+            id = Names.Count;
+            _ids[name] = id;
+            Names.Add(name);
+            if (id == Counts.Length)
+            {
+                var grown = Counts;
+                Array.Resize(ref grown, (int)Math.Min(maxNames + 1L, Counts.Length * 2L));
+                Counts = grown;
+            }
+
+            return id;
+        }
+
+        /// <summary>
+        /// The ids of the <paramref name="max"/> functions seen with the most self value, then total, then by name: a
+        /// bounded heap rather than a sort of every name.
+        /// </summary>
+        public int[] Top(int max)
+        {
+            if (max <= 0)
+            {
+                return [];
+            }
+
+            // A min-heap by rank: the lowest kept is replaced by a higher one.
+            var heap = new PriorityQueue<int, int>(max + 1, Comparer<int>.Create(Rank));
+            for (var id = 0; id < Names.Count; id++)
+            {
+                if (Counts[id].Stack == 0)
+                {
+                    continue; // never in a stack (the root's name)
+                }
+
+                if (heap.Count < max)
+                {
+                    heap.Enqueue(id, id);
+                }
+                else if (Rank(id, heap.Peek()) > 0)
+                {
+                    heap.DequeueEnqueue(id, id);
+                }
+            }
+
+            var top = new int[heap.Count];
+            for (var i = top.Length - 1; i >= 0; i--)
+            {
+                top[i] = heap.Dequeue();
+            }
+
+            return top;
+        }
+
+        // Lower first: less self, then less total, then the later name.
+        private int Rank(int a, int b) =>
+            Counts[a].Self.CompareTo(Counts[b].Self) is var self and not 0 ? self
+            : Counts[a].Total.CompareTo(Counts[b].Total) is var total and not 0 ? total
+            : string.CompareOrdinal(Names[b], Names[a]);
+    }
+
+    /// <summary>A function's counts; <see cref="Stack"/> is the last stack (numbered from 1) that counted its total.</summary>
+    private struct FunctionCount
+    {
+        public long Self;
+        public long Total;
+        public int Stack;
     }
 }
 

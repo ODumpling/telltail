@@ -143,7 +143,7 @@ public static class OtlpProfileNormalizer
             if (!ProfileSampleBuilder.Counts(value))
             {
                 // Adds nothing (as in pprof): its references are checked and its value dropped, its stack and labels never built.
-                builder.Drop([value]);
+                builder.Drop(value);
                 continue;
             }
 
