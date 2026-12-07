@@ -19,6 +19,7 @@ import {
   type PipelineProcessor,
   type PipelineStep,
   type PipelineTestResult,
+  type PipelineWarnings,
   type ProcessorType,
   type StepOutcome,
 } from '@/lib/api'
@@ -98,6 +99,8 @@ type Draft = {
   formats: string
   timeZone: string
   mapping: string
+  /** A saved processor this server can't read (`type` is the type it was saved with): kept and sent back as it is. */
+  raw?: unknown
 }
 
 /** Errors by setting (`type`, `condition`, a setting, or `row` for the processor as a whole). */
@@ -133,6 +136,7 @@ function newDraft(id: number, type: ProcessorType): Draft {
 }
 
 function fromProcessor(p: PipelineProcessor, id: number): Draft {
+  if (p.raw !== undefined) return { ...newDraft(id, 'extract'), type: p.type, raw: p.raw }
   const draft = newDraft(id, p.type)
   const valueKind: ValueKind = p.copyFrom !== undefined ? 'copy' : typeof p.value === 'string' || p.value === undefined ? 'text' : 'json'
   return {
@@ -165,6 +169,7 @@ const list = (text: string, separator: string | RegExp) =>
 
 /** The processor to send, or the errors that stop it being sent (by setting). */
 function toProcessor(d: Draft): { processor: PipelineProcessor } | { errors: RowErrors } {
+  if (d.raw !== undefined) return { processor: { type: d.type, raw: d.raw } }
   const p: PipelineProcessor = { type: d.type, ignoreFailure: d.ignoreFailure }
   if (d.condition.trim()) p.condition = d.condition.trim()
   const settings = settingsOf[d.type]
@@ -220,6 +225,17 @@ function errorsByRow(error: Error, sent: Draft[]): { rows: Record<number, RowErr
   return { rows, rest }
 }
 
+/** Warnings keyed `processors[i].setting` (or `processors[i]`), moved onto the rows they were sent as. */
+function warningsByRow(warnings: PipelineWarnings | undefined, sent: Draft[]): Record<number, string[]> {
+  const rows: Record<number, string[]> = {}
+  for (const [key, messages] of Object.entries(warnings ?? {})) {
+    const match = /^processors\[(\d+)\]/.exec(key)
+    const row = match ? sent[Number(match[1])] : undefined
+    if (row) rows[row.id] = [...(rows[row.id] ?? []), ...messages]
+  }
+  return rows
+}
+
 /** The processors to send, or each row's local errors. */
 function collect(rows: Draft[]): { processors: PipelineProcessor[] } | { errors: Record<number, RowErrors> } {
   const processors: PipelineProcessor[] = []
@@ -237,7 +253,8 @@ export function PipelinesPage() {
   const pipeline = useQuery(pipelineQuery)
   const keys = useQuery(apiKeysQuery)
   const [scope, setScope] = useState(globalScope)
-  const activeKeys = (keys.data ?? []).filter((k) => !k.revokedAt)
+  // Only keys that send events can have a pipeline (the server refuses the others).
+  const activeKeys = (keys.data ?? []).filter((k) => !k.revokedAt && k.permissions.includes('ingest'))
   const key = activeKeys.find((k) => String(k.id) === scope)
   // A selected key that is gone (revoked meanwhile) falls back to the global pipeline, in the selector too.
   const selected = key ? scope : globalScope
@@ -300,20 +317,24 @@ function PipelineEditor({ processors: saved, apiKey }: { processors: PipelinePro
   const nextId = useRef(saved.length)
   const [rows, setRows] = useState<Draft[]>(() => saved.map((p, i) => fromProcessor(p, i)))
   const [rowErrors, setRowErrors] = useState<Record<number, RowErrors>>({})
+  const [rowWarnings, setRowWarnings] = useState<Record<number, string[]>>({})
   const [formError, setFormError] = useState<string>()
   const [adding, setAdding] = useState<ProcessorType>('extract')
 
   const save = useMutation({
     mutationFn: async ({ processors }: { processors: PipelineProcessor[]; sent: Draft[] }) => {
       if (apiKey) {
-        await saveApiKeyPipeline(apiKey.id, processors)
+        const saved = await saveApiKeyPipeline(apiKey.id, processors)
         await queryClient.invalidateQueries({ queryKey: apiKeysQuery.queryKey })
-      } else {
-        queryClient.setQueryData(pipelineQuery.queryKey, await savePipeline(processors))
+        return saved
       }
+      const saved = await savePipeline(processors)
+      queryClient.setQueryData(pipelineQuery.queryKey, { processors: saved.processors })
+      return saved
     },
-    onSuccess: () => {
+    onSuccess: (saved, { sent }) => {
       setRowErrors({})
+      setRowWarnings(warningsByRow(saved.warnings, sent))
       setFormError(undefined)
     },
     onError: (error, { sent }) => {
@@ -326,6 +347,7 @@ function PipelineEditor({ processors: saved, apiKey }: { processors: PipelinePro
   function update(next: Draft[], edited?: number, setting?: string) {
     setRows(next)
     save.reset()
+    setRowWarnings({})
     if (edited !== undefined && rowErrors[edited]) {
       const { [setting ?? '']: _, row: __, ...others } = rowErrors[edited]
       setRowErrors({ ...rowErrors, [edited]: setting === undefined ? {} : others })
@@ -377,6 +399,7 @@ function PipelineEditor({ processors: saved, apiKey }: { processors: PipelinePro
                 index={i}
                 count={rows.length}
                 errors={rowErrors[row.id] ?? {}}
+                warnings={rowWarnings[row.id] ?? []}
                 onChange={(patch, setting) => change(row, patch, setting)}
                 onMove={(by) => move(i, by)}
                 onRemove={() =>
@@ -442,7 +465,7 @@ function PipelineEditor({ processors: saved, apiKey }: { processors: PipelinePro
 
       <TestPane
         rows={rows}
-        asKey={apiKey !== undefined}
+        keyId={apiKey?.id}
         onErrors={(byRow) => {
           setRowErrors(byRow)
           save.reset()
@@ -488,6 +511,7 @@ function ProcessorCard({
   index,
   count,
   errors,
+  warnings,
   onChange,
   onMove,
   onRemove,
@@ -496,6 +520,7 @@ function ProcessorCard({
   index: number
   count: number
   errors: RowErrors
+  warnings: string[]
   onChange: (patch: Partial<Draft>, setting: string) => void
   onMove: (by: number) => void
   onRemove: () => void
@@ -561,25 +586,30 @@ function ProcessorCard({
     }
   }
 
+  const unread = row.raw !== undefined
   return (
     <li className="flex flex-col gap-3 rounded-md border p-3" aria-label={`Processor ${n}`}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium text-muted-foreground">{n}.</span>
-        <select
-          aria-label={`Type ${n}`}
-          value={row.type}
-          onChange={(e) => {
-            const type = e.target.value as ProcessorType
-            onChange({ type, field: row.field || defaultField(type) }, 'type')
-          }}
-          className={selectClass}
-        >
-          {processorTypes.map((t) => (
-            <option key={t.type} value={t.type}>
-              {t.label}
-            </option>
-          ))}
-        </select>
+        {unread ? (
+          <span className="font-mono text-sm">{row.type}</span>
+        ) : (
+          <select
+            aria-label={`Type ${n}`}
+            value={row.type}
+            onChange={(e) => {
+              const type = e.target.value as ProcessorType
+              onChange({ type, field: row.field || defaultField(type) }, 'type')
+            }}
+            className={selectClass}
+          >
+            {processorTypes.map((t) => (
+              <option key={t.type} value={t.type}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        )}
         <div className="ml-auto flex items-center gap-1">
           <Button type="button" variant="ghost" size="icon" aria-label={`Move processor ${n} up`} disabled={index === 0} onClick={() => onMove(-1)}>
             <ArrowUp aria-hidden />
@@ -599,6 +629,50 @@ function ProcessorCard({
           </Button>
         </div>
       </div>
+      {warnings.length > 0 && (
+        <ul role="status" aria-label={`Warnings ${n}`} className="flex flex-col gap-1 text-sm text-amber-700 dark:text-amber-400">
+          {warnings.map((warning) => (
+            <li key={warning}>{warning}</li>
+          ))}
+        </ul>
+      )}
+      {unread ? (
+        <>
+          <p className="text-sm text-muted-foreground">
+            This server can’t read this processor: a newer version may have added its type. It is kept as it is and
+            saved back unchanged, but doesn’t run here. Move or remove it, or edit it on a server that knows its type.
+          </p>
+          <FieldError id={errorId('type')} error={errors.type ?? errors.row} />
+          <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">{JSON.stringify(row.raw, null, 2)}</pre>
+        </>
+      ) : (
+        <ProcessorSettings row={row} n={n} help={help} errors={errors} errorId={errorId} index={index} setting={setting} onChange={onChange} />
+      )}
+    </li>
+  )
+}
+
+function ProcessorSettings({
+  row,
+  n,
+  help,
+  errors,
+  errorId,
+  index,
+  setting,
+  onChange,
+}: {
+  row: Draft
+  n: number
+  help?: string
+  errors: RowErrors
+  errorId: (setting: string) => string
+  index: number
+  setting: (name: Setting) => ReactNode
+  onChange: (patch: Partial<Draft>, setting: string) => void
+}) {
+  return (
+    <>
       {help && <p className="text-sm text-muted-foreground">{help}</p>}
       <FieldError id={errorId('type')} error={errors.type ?? errors.row} />
 
@@ -629,7 +703,7 @@ function ProcessorCard({
         />
         Ignore failures {n} <span className="text-muted-foreground">(count them, but don’t tag the event)</span>
       </label>
-    </li>
+    </>
   )
 }
 
@@ -694,15 +768,16 @@ const outcomeLabels: Record<StepOutcome, string> = {
   failed: 'Failed',
 }
 
-function TestPane({ rows, asKey, onErrors }: { rows: Draft[]; asKey: boolean; onErrors: (byRow: Record<number, RowErrors>) => void }) {
+function TestPane({ rows, keyId, onErrors }: { rows: Draft[]; keyId?: number; onErrors: (byRow: Record<number, RowErrors>) => void }) {
   const id = useId()
+  const asKey = keyId !== undefined
   const [kind, setKind] = useState<'line' | 'event'>('line')
   const [sample, setSample] = useState('')
   const [localError, setLocalError] = useState<string>()
 
   const run = useMutation({
     mutationFn: async ({ processors, event }: { processors: PipelineProcessor[]; sent: Draft[]; event?: unknown }) =>
-      testPipeline({ processors, scope: asKey ? 'key' : 'global', ...(kind === 'line' ? { line: sample } : { event }) }),
+      testPipeline({ processors, scope: asKey ? 'key' : 'global', keyId, ...(kind === 'line' ? { line: sample } : { event }) }),
     onError: (error, { sent }) => {
       const { rows: byRow, rest } = errorsByRow(error, sent)
       onErrors(byRow)
@@ -802,8 +877,18 @@ function TestResult({ result }: { result: PipelineTestResult }) {
     ...(output.spanId ? { spanId: output.spanId } : {}),
     attributes: output.attributes,
   }
+  const warnings = Object.entries(result.warnings ?? {})
   return (
     <div className="flex flex-col gap-3" aria-label="Test result" role="region">
+      {warnings.length > 0 && (
+        <ul aria-label="Warnings" className="flex flex-col gap-1 text-sm text-amber-700 dark:text-amber-400">
+          {warnings.map(([key, messages]) => (
+            <li key={key}>
+              {rowName(key)}: {messages.join(' ')}
+            </li>
+          ))}
+        </ul>
+      )}
       {result.steps.length === 0 ? (
         <p className="text-sm text-muted-foreground">No processors ran.</p>
       ) : (
@@ -819,6 +904,12 @@ function TestResult({ result }: { result: PipelineTestResult }) {
       </div>
     </div>
   )
+}
+
+/** `processors[2].to` → `Processor 3`. */
+function rowName(key: string) {
+  const match = /^processors\[(\d+)\]/.exec(key)
+  return match ? `Processor ${Number(match[1]) + 1}` : key
 }
 
 function StepRow({ step }: { step: PipelineStep }) {

@@ -23,6 +23,8 @@ public sealed class IngestMetrics
     private readonly Counter<long> _processorMatches;
     private readonly Counter<long> _processorFailures;
     private readonly Histogram<double> _processorDuration;
+    private readonly Counter<long> _processorTimeouts;
+    private readonly Counter<long> _pipelineOutOfTime;
 
     public IngestMetrics(IMeterFactory meterFactory)
     {
@@ -46,6 +48,10 @@ public sealed class IngestMetrics
             "telltail.ingest.pipeline.processor.failures", "{event}", "Events a parsing pipeline processor failed on (the event is kept and tagged).");
         _processorDuration = _meter.CreateHistogram<double>(
             "telltail.ingest.pipeline.processor.duration", "s", "Time a parsing pipeline processor took on one batch, its condition included.");
+        _processorTimeouts = _meter.CreateCounter<long>(
+            "telltail.ingest.pipeline.processor.timeouts", "{event}", "Events on which a parsing pipeline processor's pattern took too long (counted as failures too).");
+        _pipelineOutOfTime = _meter.CreateCounter<long>(
+            "telltail.ingest.pipeline.budget_exceeded", "{event}", "Events whose parsing pipeline time budget ran out: the processors left didn't run on them.");
     }
 
     /// <param name="scope"><c>global</c> or <c>key</c> (the list that dropped them), recorded as the <c>scope</c> tag.</param>
@@ -57,10 +63,16 @@ public sealed class IngestMetrics
 
     /// <summary>
     /// Records one batch's counts for each processor of <paramref name="pipeline"/>, tagged <c>pipeline</c> (<c>global</c> or
-    /// <c>key</c>), <c>processor</c> (its position) and <c>type</c>.
+    /// <c>key</c>), <c>processor</c> (its position) and <c>type</c>; <c>key</c> series add up every key's pipeline (no key id,
+    /// to keep the number of series bounded).
     /// </summary>
     internal void PipelineRan(CompiledPipeline pipeline, PipelineCounters counters)
     {
+        if (counters.OutOfTime > 0)
+        {
+            _pipelineOutOfTime.Add(counters.OutOfTime, new KeyValuePair<string, object?>("pipeline", pipeline.Name));
+        }
+
         for (var i = 0; i < pipeline.Processors.Count; i++)
         {
             if (counters.Ticks[i] == 0 && counters.Runs[i] == 0)
@@ -88,6 +100,11 @@ public sealed class IngestMetrics
             if (counters.Failures[i] > 0)
             {
                 _processorFailures.Add(counters.Failures[i], tags);
+            }
+
+            if (counters.Timeouts[i] > 0)
+            {
+                _processorTimeouts.Add(counters.Timeouts[i], tags);
             }
 
             _processorDuration.Record(Stopwatch.GetElapsedTime(0, counters.Ticks[i]).TotalSeconds, tags);

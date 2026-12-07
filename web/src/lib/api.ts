@@ -693,7 +693,13 @@ export type ProcessorType = 'extract' | 'split' | 'json' | 'kv' | 'rename' | 're
  * built-in (`@Message`, `@Level`, ...) or one top-level attribute name.
  */
 export type PipelineProcessor = {
+  /** A processor type; for one this server can't read (`raw` set), the type it was saved with. */
   type: ProcessorType
+  /**
+   * Set on a saved processor this server can't read (a type a newer version added): the processor as stored. Send it
+   * back unchanged to keep it; it doesn't run on this server.
+   */
+  raw?: unknown
   /** A TQL filter: the processor runs only on events that match it. */
   condition?: string
   /** When true a failure is only counted, not tagged on the event. */
@@ -730,12 +736,21 @@ export const namedPatternsQuery = queryOptions({
   staleTime: Infinity,
 })
 
-export async function savePipeline(processors: PipelineProcessor[]): Promise<{ processors: PipelineProcessor[] }> {
-  return (await (await send('PUT', '/api/pipelines', { processors })).json()) as { processors: PipelineProcessor[] }
+/**
+ * What saved but may not do what was meant, keyed like validation errors (`processors[i].setting`): a processor kept
+ * without this server reading it, or a rename or copy that moves a value out of redaction's reach.
+ */
+export type PipelineWarnings = Record<string, string[]>
+
+export type SavedPipeline = { processors: PipelineProcessor[]; warnings?: PipelineWarnings }
+
+export async function savePipeline(processors: PipelineProcessor[]): Promise<SavedPipeline> {
+  return (await (await send('PUT', '/api/pipelines', { processors })).json()) as SavedPipeline
 }
 
-export async function saveApiKeyPipeline(id: number, processors: PipelineProcessor[]): Promise<{ processors: PipelineProcessor[] }> {
-  return (await (await send('PUT', `/api/apikeys/${id}/pipeline`, { processors })).json()) as { processors: PipelineProcessor[] }
+/** 409 when the key is revoked or can't send events. */
+export async function saveApiKeyPipeline(id: number, processors: PipelineProcessor[]): Promise<SavedPipeline> {
+  return (await (await send('PUT', `/api/apikeys/${id}/pipeline`, { processors })).json()) as SavedPipeline
 }
 
 /** `skipped`: its condition didn't match; `nothing`: its field was missing. */
@@ -753,17 +768,18 @@ export type PipelineStep = {
   changes: FieldChange[]
 }
 
-export type PipelineTestResult = { input: LogEvent; output: LogEvent; steps: PipelineStep[] }
+export type PipelineTestResult = { input: LogEvent; output: LogEvent; steps: PipelineStep[]; warnings: PipelineWarnings }
 
 /**
- * Runs `processors` (unsaved) on a sample `line` or `event`; with `scope: 'key'` the saved global pipeline runs first.
- * Nothing is stored.
+ * Runs `processors` (unsaved) on a sample `line` or `event`; with `scope: 'key'` the saved global pipeline runs first
+ * (and `keyId` picks the key whose redaction rules the warnings check). Nothing is stored.
  */
 export async function testPipeline(request: {
   processors: PipelineProcessor[]
   line?: string
   event?: unknown
   scope: 'global' | 'key'
+  keyId?: number
 }): Promise<PipelineTestResult> {
   return (await (await send('POST', '/api/pipelines/test', request)).json()) as PipelineTestResult
 }

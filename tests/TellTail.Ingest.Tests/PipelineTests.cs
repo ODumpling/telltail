@@ -342,6 +342,146 @@ public sealed class PipelineTests
         Assert.IsType<SetProcessor>(back[1]);
     }
 
+    [Fact]
+    public void Stored_processors_this_server_cant_read_are_kept_as_placeholders_and_written_back_unchanged()
+    {
+        const string Json = """[{"type":"future","settings":{"a":[1,2.50]}},{"type":"set","field":"x","value":1,"ignoreFailure":false},{"type":"extract","pattern":5},null]""";
+        var processors = Pipeline.Deserialize(Json);
+
+        Assert.Equal(Json, processors.Json);
+        var future = Assert.IsType<UnknownProcessor>(processors[0]);
+        Assert.Equal("future", future.Type);
+        Assert.IsType<SetProcessor>(processors[1]);
+        Assert.Equal("extract", Assert.IsType<UnknownProcessor>(processors[2]).Type);
+        Assert.Equal(UnknownProcessor.UnknownTypeName, Assert.IsType<UnknownProcessor>(processors[3]).Type);
+        Assert.Equal(Json, Pipeline.Serialize(processors));
+        Assert.Equal("type", Assert.Throws<PipelineConfigException>(() => PipelineCompiler.Compile(future)).Field);
+
+        // Not an array, or not JSON at all: still read, and kept.
+        Assert.Equal("""[{"type":"future"}]""", Pipeline.Serialize(Pipeline.Deserialize("""{"type":"future"}""")));
+        Assert.IsType<UnknownProcessor>(Assert.Single(Pipeline.Deserialize("not json")));
+        Assert.Empty(Pipeline.Deserialize("null"));
+    }
+
+    [Fact]
+    public void Times_without_a_year_take_the_current_year_or_the_one_before_when_more_than_a_day_ahead()
+    {
+        var clock = new FixedTime(new DateTimeOffset(2027, 1, 2, 0, 30, 0, TimeSpan.Zero));
+        DateTimeOffset At(string text, string? zone = null)
+        {
+            var state = new PipelineEvent(Plain("m", ("ts", text)));
+            var processor = new TimestampProcessor { Field = "ts", Formats = ["MMM dd HH:mm:ss"], TimeZone = zone };
+            new CompiledPipeline("global", [new CompiledProcessor(0, processor.Type, PipelineCompiler.Compile(processor, clock), null, false)]).Run(state);
+            Assert.False(state.Event.Attributes.ContainsKey(Pipeline.ErrorAttribute));
+            return state.Event.Timestamp;
+        }
+
+        Assert.Equal(new DateTimeOffset(2026, 12, 31, 23, 59, 0, TimeSpan.Zero), At("Dec 31 23:59:00"));
+        Assert.Equal(new DateTimeOffset(2027, 1, 1, 10, 0, 0, TimeSpan.Zero), At("Jan 01 10:00:00"));
+        Assert.Equal(new DateTimeOffset(2027, 1, 3, 0, 0, 0, TimeSpan.Zero), At("Jan 03 00:00:00"));
+        Assert.Equal(new DateTimeOffset(2026, 1, 3, 12, 0, 0, TimeSpan.Zero), At("Jan 03 12:00:00"));
+
+        // The year is the time zone's: still 2027 in Tokyo, where Jan 02 09:00 is now.
+        Assert.Equal(new DateTimeOffset(2027, 1, 2, 9, 0, 0, TimeSpan.FromHours(9)), At("Jan 02 09:00:00", "Asia/Tokyo"));
+
+        Assert.True(PipelineCompiler.IsYearLess("MMM dd HH:mm:ss"));
+        Assert.True(PipelineCompiler.IsYearLess("MMM d 'year' HH:mm"));
+        Assert.False(PipelineCompiler.IsYearLess("yyyy-MM-dd"));
+        Assert.False(PipelineCompiler.IsYearLess("HH:mm:ss"));
+    }
+
+    [Theory]
+    [InlineData("unix")]
+    [InlineData("unix_ns")]
+    public void Huge_unix_times_are_out_of_range_not_an_overflow(string format)
+    {
+        var e = Run(Plain("m", ("ts", "79228162514264337593543950335")), new TimestampProcessor { Field = "ts", Formats = [format] });
+
+        Assert.Equal("global[0] timestamp: the time is before 1970 or after 2149-06-06", Attr(e, Pipeline.ErrorAttribute).GetString());
+    }
+
+    [Fact]
+    public void Extract_reads_only_the_first_64_KiB_of_its_field()
+    {
+        var text = "start " + new string('x', PipelineCompiler.MaxExtractInput) + " end";
+
+        Assert.Equal("start", Attr(Run(Plain(text), new ExtractProcessor { Pattern = "^%{word:first}" }), "first").GetString());
+        Assert.Equal(
+            "global[0] extract: the pattern didn't match",
+            Attr(Run(Plain(text), new ExtractProcessor { Pattern = "(?<last>end)$" }), Pipeline.ErrorAttribute).GetString());
+        Assert.Equal("end", Attr(Run(Plain("start end"), new ExtractProcessor { Pattern = "(?<last>end)$" }), "last").GetString());
+    }
+
+    [Fact]
+    public void An_extract_or_split_that_fails_part_way_writes_nothing()
+    {
+        var extracted = Run(Plain("abc \0def"), new ExtractProcessor { Pattern = "^%{word:first} %{greedy:@Message}$" });
+        Assert.False(extracted.Attributes.ContainsKey("first"));
+        Assert.Equal("abc \0def", extracted.Message);
+        Assert.Equal("global[0] extract: @Message can't contain NUL characters", Attr(extracted, Pipeline.ErrorAttribute).GetString());
+
+        var split = Run(Plain("abc|\0def"), new SplitProcessor { Delimiter = "|", Columns = ["first", "@Service"] });
+        Assert.False(split.Attributes.ContainsKey("first"));
+        Assert.Null(split.Service);
+    }
+
+    [Fact]
+    public void A_pipeline_error_the_event_arrived_with_is_replaced_not_added_to()
+    {
+        var e = Run(Plain("text", (Pipeline.ErrorAttribute, "forged")), new ExtractProcessor { Pattern = "^%{int:n}$" }, new JsonParseProcessor());
+
+        Assert.Equal(
+            "global[0] extract: the pattern didn't match; global[1] json: there is no JSON object",
+            Attr(e, Pipeline.ErrorAttribute).GetString());
+
+        // Without a failure, it is left as sent.
+        Assert.Equal("kept", Attr(Run(Plain("1", (Pipeline.ErrorAttribute, "kept")), new ExtractProcessor { Pattern = "^%{int:n}$" }), Pipeline.ErrorAttribute).GetString());
+    }
+
+    [Fact]
+    public void Once_the_time_budget_runs_out_the_processors_left_dont_run_and_the_event_is_tagged()
+    {
+        var pipeline = Compile([new SetProcessor { Field = "a", Value = JsonSerializer.SerializeToElement(1) }, new KeyValueProcessor()]);
+        var state = new PipelineEvent(Plain("k=v"));
+        var counters = new PipelineCounters(2);
+        var trace = new List<StepTrace>();
+
+        Assert.False(pipeline.Run(state, counters, trace, deadline: 0));
+        Assert.False(state.Event.Attributes.ContainsKey("a"));
+        Assert.Equal("global[0]: time budget exceeded, it and later processors didn't run", Attr(state.Event, Pipeline.ErrorAttribute).GetString());
+        Assert.Equal(1, counters.OutOfTime);
+        Assert.Equal([0, 0], counters.Runs);
+        Assert.All(trace, s => Assert.Equal((StepOutcome.Skipped, "time budget exceeded"), (s.Outcome, s.Error)));
+        Assert.Equal(2, trace.Count);
+
+        Assert.True(pipeline.Run(new PipelineEvent(Plain("k=v")), deadline: long.MaxValue));
+    }
+
+    [Fact]
+    public void A_pattern_that_times_out_is_counted()
+    {
+        var counters = new PipelineCounters(1);
+        var pipeline = new CompiledPipeline("global", [new CompiledProcessor(0, "extract", new ThrowingStep(), null, false)]);
+        var state = new PipelineEvent(Plain("m"));
+
+        pipeline.Run(state, counters);
+
+        Assert.Equal(1, counters.Timeouts[0]);
+        Assert.Equal(1, counters.Failures[0]);
+        Assert.Equal("global[0] extract: the pattern took too long", Attr(state.Event, Pipeline.ErrorAttribute).GetString());
+    }
+
+    private sealed class ThrowingStep : ProcessorStep
+    {
+        public override string? Apply(PipelineEvent e, out bool applied) =>
+            throw new System.Text.RegularExpressions.RegexMatchTimeoutException("m", "p", TimeSpan.FromMilliseconds(100));
+    }
+
+    private sealed class FixedTime(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
     private static CompiledPipeline Compile(IReadOnlyList<PipelineProcessor> processors, Func<string, Func<LogEvent, bool>?>? condition = null) =>
         new("global", [.. processors.Select((p, i) => new CompiledProcessor(
             i, p.Type, PipelineCompiler.Compile(p), p.Condition is null ? null : condition!(p.Condition), p.IgnoreFailure))]);

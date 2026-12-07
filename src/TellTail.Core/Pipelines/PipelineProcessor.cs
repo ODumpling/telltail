@@ -192,3 +192,51 @@ public sealed record LevelProcessor : PipelineProcessor
     /// <summary>Values (text, or numbers as written) to canonical level names.</summary>
     public IReadOnlyDictionary<string, string> Mapping { get; init; } = new Dictionary<string, string>();
 }
+
+
+/// <summary>
+/// A stored processor this server can't read: a type it doesn't know (added by a newer version, read during a rolling
+/// upgrade or after a rollback) or settings of the wrong shape. It is never run (the pipeline skips it and logs a warning
+/// once), and is written back exactly as stored (<see cref="RawJson"/>), so saving the pipeline here doesn't lose it.
+/// Not a JSON derived type: only <see cref="Pipeline.Serialize"/> and <see cref="Pipeline.Deserialize"/> handle it.
+/// </summary>
+public sealed record UnknownProcessor : PipelineProcessor
+{
+    /// <summary>The <see cref="Type"/> of an element without a readable type name.</summary>
+    public const string UnknownTypeName = "unknown";
+
+    private const int MaxTypeNameLength = 64;
+
+    public UnknownProcessor(string rawJson)
+    {
+        RawJson = rawJson;
+        Type = TypeNameOf(rawJson);
+    }
+
+    /// <summary>Its stored <c>type</c> when that is a short name (letters, digits, <c>_ - .</c>), else <see cref="UnknownTypeName"/>.</summary>
+    [JsonIgnore]
+    public override string Type { get; }
+
+    /// <summary>The processor as stored: one JSON value.</summary>
+    [JsonIgnore]
+    public string RawJson { get; }
+
+    private static string TypeNameOf(string rawJson)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(rawJson);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("type", out var type)
+                && type.ValueKind == JsonValueKind.String
+                && type.GetString() is { Length: > 0 and <= MaxTypeNameLength } name
+                && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.')
+                ? name
+                : UnknownTypeName;
+        }
+        catch (JsonException)
+        {
+            return UnknownTypeName;
+        }
+    }
+}

@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TellTail.Core.Pipelines;
 using TellTail.Data;
 using TellTail.Data.Users;
@@ -332,6 +333,132 @@ public sealed class ParsingPipelineTests
     }
 
     [Fact]
+    public async Task Stored_processors_of_an_unknown_type_are_skipped_with_one_warning_and_kept_when_saved()
+    {
+        var logs = new ListLoggerProvider();
+        await using var factory = TellTailFactory.With(new Dictionary<string, string>(), services => services.AddSingleton<ILoggerProvider>(logs));
+        var admin = factory.CreateAuthenticatedClient();
+        var created = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "edge" }, Ct))
+            .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        var keyId = created.ApiKey.Id;
+
+        // Saved by a newer server (a rolling upgrade, or after a rollback): a type this one doesn't know.
+        const string GlobalJson = """[{"type":"future","x":1.50},{"type":"set","field":"g","value":"global"}]""";
+        const string KeyJson = """[{"type":"set","field":"k","value":"key"},{"type":"future"}]""";
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            await db.Database.ExecuteSqlRawAsync("""UPDATE "PipelineSettings" SET "Processors" = {0}""", [GlobalJson], Ct);
+            await db.Database.ExecuteSqlRawAsync("""UPDATE "ApiKeys" SET "Pipeline" = {0} WHERE "Id" = {1}""", [KeyJson, keyId], Ct);
+        }
+
+        // Ingest still works, the other processors run, and each unknown processor is logged once.
+        var withKey = factory.CreateClient();
+        withKey.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", created.Token);
+        var run = Run();
+        for (var i = 0; i < 2; i++)
+        {
+            var json = $$"""[{"message":"m","Run":"{{run}}"}]""";
+            Assert.Equal(HttpStatusCode.OK, (await withKey.PostAsync("/api/ingest/json", new StringContent(json, Encoding.UTF8, "application/json"), Ct)).StatusCode);
+        }
+
+        var events = await EventsOfRun(factory, run);
+        Assert.Equal(2, events.Count);
+        Assert.All(events, e =>
+        {
+            Assert.Equal("global", e.Attributes["g"].GetString());
+            Assert.Equal("key", e.Attributes["k"].GetString());
+            Assert.False(e.Attributes.ContainsKey(Pipeline.ErrorAttribute));
+        });
+        var warnings = logs.Messages.Where(m => m.Level == LogLevel.Warning && m.Text.Contains("future", StringComparison.Ordinal)).Select(m => m.Text).ToList();
+        Assert.Equal(2, warnings.Count);
+        Assert.Contains(warnings, w => w.Contains("processors[0] (global, future)", StringComparison.Ordinal));
+        Assert.Contains(warnings, w => w.Contains($"processors[1] (API key {keyId}, future)", StringComparison.Ordinal));
+
+        // Listed as stored; saved back unchanged (with a warning), but not edited.
+        var listed = Assert.Single((await admin.GetFromJsonAsync<List<ApiKeyEndpoints.ApiKeyDto>>("/api/apikeys", Ct))!);
+        Assert.Equal("future", listed.Pipeline[1].Type);
+        Assert.Equal(JsonValueKind.Object, listed.Pipeline[1].Raw?.ValueKind);
+        var global = (await admin.GetFromJsonAsync<PipelineEndpoints.PipelineDto>("/api/pipelines", Ct))!;
+        Assert.Equal("future", global.Processors[0].Type);
+        Assert.Null(global.Warnings);
+
+        var saved = await admin.PutAsJsonAsync("/api/pipelines", new { processors = global.Processors }, Ct);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        var dto = (await saved.Content.ReadFromJsonAsync<PipelineEndpoints.PipelineDto>(Ct))!;
+        Assert.Contains("doesn't know the processor type future", Assert.Single(dto.Warnings!["processors[0].type"]), StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync($"/api/apikeys/{keyId}/pipeline", new { processors = listed.Pipeline }, Ct)).StatusCode);
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            var stored = await db.Database.SqlQueryRaw<string>("""SELECT "Processors" AS "Value" FROM "PipelineSettings" """).SingleAsync(Ct);
+            Assert.StartsWith("""[{"type":"future","x":1.50},""", stored, StringComparison.Ordinal);
+            var key = await db.Database.SqlQueryRaw<string>("""SELECT "Pipeline" AS "Value" FROM "ApiKeys" """).SingleAsync(Ct);
+            Assert.EndsWith(""",{"type":"future"}]""", key, StringComparison.Ordinal);
+        }
+
+        var edited = await admin.PutAsJsonAsync(
+            "/api/pipelines", new { processors = new object[] { new { type = "future", raw = new { type = "future", x = 2 } } } }, Ct);
+        Assert.Equal(HttpStatusCode.BadRequest, edited.StatusCode);
+        Assert.Contains("processors[0].type", (await edited.Content.ReadFromJsonAsync<ValidationProblem>(Ct))!.Errors.Keys);
+    }
+
+    [Fact]
+    public async Task Moving_a_redacted_field_where_redaction_doesnt_reach_saves_with_a_warning()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        object[] processors =
+        [
+            new { type = "rename", field = "password", to = "pw" },
+            new { type = "set", field = "@Message", copyFrom = "api_token" },
+            new { type = "rename", field = "password", to = "old_password" },
+            new { type = "rename", field = "pin", to = "p" },
+        ];
+        var saved = await admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct);
+        Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
+        var warnings = (await saved.Content.ReadFromJsonAsync<PipelineEndpoints.PipelineDto>(Ct))!.Warnings!;
+        Assert.Equal(["processors[0].to", "processors[1].field"], warnings.Keys.Order(StringComparer.Ordinal));
+        Assert.Contains("no rule matches pw", warnings["processors[0].to"][0], StringComparison.Ordinal);
+        Assert.Contains("built-ins such as @Message are never redacted", warnings["processors[1].field"][0], StringComparison.Ordinal);
+
+        var tested = await admin.PostAsJsonAsync("/api/pipelines/test", new { processors, line = "x" }, Ct);
+        Assert.Equal(HttpStatusCode.OK, tested.StatusCode);
+        Assert.Equal(warnings.Keys.Order(StringComparer.Ordinal), (await tested.Content.ReadFromJsonAsync<TestResult>(Ct))!.Warnings.Keys.Order(StringComparer.Ordinal));
+
+        // A key's own rules count for its pipeline.
+        var created = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "app" }, Ct))
+            .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        Assert.Equal(HttpStatusCode.OK, (await admin.PutAsJsonAsync(
+            $"/api/apikeys/{created.ApiKey.Id}/redaction", new { rules = new[] { new { pattern = "pin", action = "mask" } } }, Ct)).StatusCode);
+        var own = await admin.PutAsJsonAsync($"/api/apikeys/{created.ApiKey.Id}/pipeline", new { processors = new[] { processors[3] } }, Ct);
+        Assert.Equal(["processors[0].to"], (await own.Content.ReadFromJsonAsync<PipelineEndpoints.PipelineDto>(Ct))!.Warnings!.Keys);
+        var ownTest = await admin.PostAsJsonAsync(
+            "/api/pipelines/test", new { processors = new[] { processors[3] }, line = "x", scope = "key", keyId = created.ApiKey.Id }, Ct);
+        Assert.Equal(["processors[0].to"], (await ownTest.Content.ReadFromJsonAsync<TestResult>(Ct))!.Warnings.Keys);
+    }
+
+    [Fact]
+    public async Task Only_keys_that_send_events_can_have_a_pipeline()
+    {
+        await using var factory = new TellTailFactory();
+        var admin = factory.CreateAuthenticatedClient();
+        var body = new { processors = new[] { new { type = "set", field = "a", value = "b" } } };
+        var readOnly = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "reader", permissions = new[] { "read" } }, Ct))
+            .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        var revoked = (await (await admin.PostAsJsonAsync("/api/apikeys", new { title = "old" }, Ct))
+            .Content.ReadFromJsonAsync<ApiKeyEndpoints.CreatedApiKey>(Ct))!;
+        Assert.Equal(HttpStatusCode.NoContent, (await admin.DeleteAsync($"/api/apikeys/{revoked.ApiKey.Id}", Ct)).StatusCode);
+
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PutAsJsonAsync($"/api/apikeys/{readOnly.ApiKey.Id}/pipeline", body, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await admin.PutAsJsonAsync($"/api/apikeys/{revoked.ApiKey.Id}/pipeline", body, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await admin.PutAsJsonAsync("/api/apikeys/9999/pipeline", body, Ct)).StatusCode);
+        Assert.All(
+            (await admin.GetFromJsonAsync<List<ApiKeyEndpoints.ApiKeyDto>>("/api/apikeys", Ct))!,
+            k => Assert.Empty(k.Pipeline));
+    }
+
+    [Fact]
     public async Task Only_admins_can_see_change_or_test_pipelines()
     {
         await using var factory = new TellTailFactory();
@@ -364,7 +491,7 @@ public sealed class ParsingPipelineTests
 
     private sealed record ValidationProblem(Dictionary<string, string[]> Errors);
 
-    private sealed record TestResult(EventDto Input, EventDto Output, List<StepResult> Steps);
+    private sealed record TestResult(EventDto Input, EventDto Output, List<StepResult> Steps, Dictionary<string, string[]> Warnings);
 
     private sealed record StepResult(string Pipeline, int Index, string Type, string Outcome, string? Error, List<ChangeResult> Changes);
 

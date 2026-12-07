@@ -20,6 +20,10 @@ public sealed class PipelineService(MetadataDbContext db)
         return before;
     }
 
+    /// <summary>The key (not tracked), or null if there is no such key.</summary>
+    public Task<ApiKey?> FindKeyAsync(int keyId, CancellationToken cancellationToken = default) =>
+        db.ApiKeys.AsNoTracking().SingleOrDefaultAsync(k => k.Id == keyId, cancellationToken);
+
     /// <summary>Replaces a key's pipeline; returns the key and its previous pipeline, or null if there is no such key.</summary>
     public async Task<(ApiKey Key, IReadOnlyList<PipelineProcessor> Before)?> SaveKeyPipelineAsync(
         int keyId, IReadOnlyList<PipelineProcessor> processors, CancellationToken cancellationToken = default)

@@ -148,6 +148,7 @@ describe('Settings > Pipelines', () => {
         { pipeline: 'global', index: 0, type: 'kv', outcome: 'applied', error: null, changes: [{ field: 'user', before: null, after: 'ada' }] },
         { pipeline: 'global', index: 1, type: 'json', outcome: 'failed', error: 'there is no JSON object', changes: [] },
       ],
+      warnings: { 'processors[1].field': ['A warning about the second processor.'] },
     }
     const fetchMock = stub([{ type: 'kv' }, { type: 'json', field: '@Message' }], { 'POST /api/pipelines/test': () => Response.json(result) })
 
@@ -166,6 +167,7 @@ describe('Settings > Pipelines', () => {
     expect(within(region).getByText('Failed')).toBeInTheDocument()
     expect(within(region).getByText('there is no JSON object')).toBeInTheDocument()
     expect(within(region).getByText('user')).toBeInTheDocument()
+    expect(within(region).getByRole('list', { name: 'Warnings' })).toHaveTextContent('Processor 2: A warning about the second processor.')
     expect(bodies(fetchMock, '/api/pipelines/test', 'POST')).toEqual([
       {
         processors: [
@@ -202,6 +204,7 @@ describe('Settings > Pipelines', () => {
       {
         processors: [{ type: 'kv', ignoreFailure: true, field: '@Message', pairSeparator: '&', valueSeparator: '=', prefix: 'q.' }],
         scope: 'key',
+        keyId: 7,
         event: { message: 'a=1' },
       },
     ])
@@ -229,6 +232,38 @@ describe('Settings > Pipelines', () => {
       },
     ])
     expect(bodies(fetchMock, '/api/pipelines')).toEqual([])
+  })
+
+  it('keeps a processor this server can’t read, and shows the warnings a save returns', async () => {
+    const user = userEvent.setup()
+    const raw = { type: 'future', x: 1 }
+    const fetchMock = stub([{ type: 'future' as PipelineProcessor['type'], raw }, { type: 'rename', field: 'password', to: 'pw' }], {
+      'PUT /api/pipelines': (body) =>
+        Response.json({
+          ...(body as object),
+          warnings: {
+            'processors[0].type': ['This server doesn’t know the processor type future.'],
+            'processors[1].to': ['Redaction masks password, but no rule matches pw.'],
+          },
+        }),
+    })
+
+    renderApp('/settings/pipelines')
+
+    expect(await screen.findByText(/This server can’t read this processor/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Type 1')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Type 2')).toHaveValue('rename')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    expect(await screen.findByRole('status', { name: 'Warnings 2' })).toHaveTextContent('no rule matches pw')
+    expect(screen.getByRole('status', { name: 'Warnings 1' })).toHaveTextContent('doesn’t know the processor type future')
+    expect(bodies(fetchMock, '/api/pipelines')).toEqual([
+      { processors: [{ type: 'future', raw }, { type: 'rename', ignoreFailure: false, field: 'password', to: 'pw' }] },
+    ])
+
+    // Warnings are for what was saved: an edit clears them.
+    await user.type(screen.getByLabelText('To 2'), 'd')
+    expect(screen.queryByRole('status', { name: 'Warnings 2' })).not.toBeInTheDocument()
   })
 
   it('is hidden from non-Admins', async () => {

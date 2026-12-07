@@ -25,6 +25,12 @@ public sealed class PipelineCounters(int processors)
 
     /// <summary><see cref="Stopwatch"/> ticks spent in each processor, its condition included.</summary>
     public long[] Ticks { get; } = new long[processors];
+
+    /// <summary>Runs whose pattern took longer than <see cref="PipelineCompiler.MatchTimeout"/> (counted as failures too).</summary>
+    public long[] Timeouts { get; } = new long[processors];
+
+    /// <summary>Events whose time budget ran out in this pipeline (later processors didn't run on them).</summary>
+    public long OutOfTime { get; set; }
 }
 
 /// <param name="Field">A built-in (<c>@Message</c>) or attribute name.</param>
@@ -53,16 +59,29 @@ public sealed class CompiledPipeline(string name, IReadOnlyList<CompiledProcesso
     /// <summary>
     /// Runs the processors on <paramref name="e"/>. <paramref name="counters"/> (when given) add up what each did;
     /// <paramref name="trace"/> (when given) gets a step per processor; <paramref name="conditionFailed"/> hears of a
-    /// condition that threw (the processor is skipped).
+    /// condition that threw (the processor is skipped). Once <see cref="Stopwatch.GetTimestamp"/> passes
+    /// <paramref name="deadline"/> (the event's <see cref="Core.Pipelines.Pipeline.TimeBudget"/>), no more processors run:
+    /// the event is tagged and false is returned (true when every processor had its turn).
     /// </summary>
-    public void Run(PipelineEvent e, PipelineCounters? counters = null, List<StepTrace>? trace = null, Action<CompiledProcessor, Exception>? conditionFailed = null)
+    public bool Run(
+        PipelineEvent e,
+        PipelineCounters? counters = null,
+        List<StepTrace>? trace = null,
+        Action<CompiledProcessor, Exception>? conditionFailed = null,
+        long deadline = long.MaxValue)
     {
         for (var i = 0; i < Processors.Count; i++)
         {
             var processor = Processors[i];
-            var started = counters is null ? 0 : Stopwatch.GetTimestamp();
+            var started = Stopwatch.GetTimestamp();
+            if (started > deadline)
+            {
+                OutOfTime(e, i, counters, trace);
+                return false;
+            }
+
             var before = trace is null ? null : e.Snapshot();
-            var (outcome, error) = RunOne(processor, e, conditionFailed);
+            var (outcome, error) = RunOne(processor, e, conditionFailed, out var timedOut);
             if (counters is not null)
             {
                 counters.Ticks[i] += Stopwatch.GetTimestamp() - started;
@@ -79,6 +98,11 @@ public sealed class CompiledPipeline(string name, IReadOnlyList<CompiledProcesso
                 {
                     counters.Failures[i]++;
                 }
+
+                if (timedOut)
+                {
+                    counters.Timeouts[i]++;
+                }
             }
 
             if (outcome == StepOutcome.Failed && !processor.IgnoreFailure)
@@ -88,10 +112,30 @@ public sealed class CompiledPipeline(string name, IReadOnlyList<CompiledProcesso
 
             trace?.Add(new StepTrace(Name, processor.Index, processor.Type, outcome, error, Diff(before!, e.Event)));
         }
+
+        return true;
     }
 
-    private static (StepOutcome, string?) RunOne(CompiledProcessor processor, PipelineEvent e, Action<CompiledProcessor, Exception>? conditionFailed)
+    /// <summary>The time budget ran out before processor <paramref name="from"/>: it and the ones after it don't run.</summary>
+    private void OutOfTime(PipelineEvent e, int from, PipelineCounters? counters, List<StepTrace>? trace)
     {
+        const string Error = "time budget exceeded";
+        e.AddError($"{Name}[{Processors[from].Index}]: {Error}, it and later processors didn't run");
+        if (counters is not null)
+        {
+            counters.OutOfTime++;
+        }
+
+        for (var i = from; trace is not null && i < Processors.Count; i++)
+        {
+            trace.Add(new StepTrace(Name, Processors[i].Index, Processors[i].Type, StepOutcome.Skipped, Error, []));
+        }
+    }
+
+    private static (StepOutcome, string?) RunOne(
+        CompiledProcessor processor, PipelineEvent e, Action<CompiledProcessor, Exception>? conditionFailed, out bool timedOut)
+    {
+        timedOut = false;
         if (processor.Condition is { } condition)
         {
             bool matches;
@@ -120,6 +164,7 @@ public sealed class CompiledPipeline(string name, IReadOnlyList<CompiledProcesso
         }
         catch (RegexMatchTimeoutException)
         {
+            timedOut = true;
             return (StepOutcome.Failed, "the pattern took too long");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)

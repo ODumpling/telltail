@@ -22,12 +22,47 @@ public static class PipelineCompiler
     /// <summary>How long an extraction pattern may run on one value before it counts as failing.</summary>
     public static readonly TimeSpan MatchTimeout = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>
+    /// How much of its field an extraction pattern reads: the first 64 KiB (characters); text past it is never matched, so
+    /// a pattern anchored at the end (<c>$</c>) matches the end of that part.
+    /// </summary>
+    public const int MaxExtractInput = 64 * 1024;
+
+    /// <summary>Whether a custom format names a month (<c>M</c>) but no year (<c>y</c>), outside quoted or escaped text.</summary>
+    public static bool IsYearLess(string format)
+    {
+        bool month = false, year = false;
+        for (var i = 0; i < format.Length; i++)
+        {
+            var c = format[i];
+            if (c is '\'' or '"')
+            {
+                var end = format.IndexOf(c, i + 1);
+                i = end < 0 ? format.Length : end;
+            }
+            else if (c == '\\')
+            {
+                i++;
+            }
+            else
+            {
+                month |= c == 'M';
+                year |= c == 'y';
+            }
+        }
+
+        return month && !year;
+    }
+
     /// <summary>Timestamp formats that aren't .NET custom formats.</summary>
     public static IReadOnlyList<string> TimestampKeywords { get; } = ["iso8601", "unix", "unix_ms", "unix_us", "unix_ns"];
 
-    /// <summary>Builds the processor's step (its condition is compiled by the caller).</summary>
+    /// <summary>
+    /// Builds the processor's step (its condition is compiled by the caller). <paramref name="time"/> is the clock a custom
+    /// timestamp format without a year reads the year from (the system clock when null).
+    /// </summary>
     /// <exception cref="PipelineConfigException">It isn't valid.</exception>
-    public static ProcessorStep Compile(PipelineProcessor processor) => processor switch
+    public static ProcessorStep Compile(PipelineProcessor processor, TimeProvider? time = null) => processor switch
     {
         ExtractProcessor p => CompileExtract(p),
         SplitProcessor p => CompileSplit(p),
@@ -36,8 +71,10 @@ public static class PipelineCompiler
         RenameProcessor p => CompileRename(p),
         RemoveProcessor p => CompileRemove(p),
         SetProcessor p => CompileSet(p),
-        TimestampProcessor p => CompileTimestamp(p),
+        TimestampProcessor p => CompileTimestamp(p, time ?? TimeProvider.System),
         LevelProcessor p => CompileLevel(p),
+        UnknownProcessor p => throw new PipelineConfigException(
+            "type", $"This server doesn't know the processor type {p.Type} (a newer version may have added it), so it doesn't run here."),
         _ => throw new PipelineConfigException("type", $"Unknown processor type {processor.Type}."),
     };
 
@@ -225,8 +262,7 @@ public static class PipelineCompiler
             };
             if (!ok)
             {
-                throw new PipelineConfigException(
-                    "value", PipelineFields.Optional.Contains(builtIn) ? $"{builtIn} takes text, or null." : $"{builtIn} takes text.");
+                throw new PipelineConfigException("value", $"{builtIn} takes text.");
             }
         }
         else if (EventNormalizer.HasNumberToRewrite(value))
@@ -237,7 +273,7 @@ public static class PipelineCompiler
         return new SetStep(field, value.Clone(), null);
     }
 
-    private static TimestampStep CompileTimestamp(TimestampProcessor p)
+    private static TimestampStep CompileTimestamp(TimestampProcessor p, TimeProvider time)
     {
         var field = Source(p.Field);
         if (p.Formats is null || p.Formats.Count == 0 || p.Formats.Count > Pipeline.MaxListLength)
@@ -294,7 +330,7 @@ public static class PipelineCompiler
             }
         }
 
-        return new TimestampStep(field, [.. formats], zone);
+        return new TimestampStep(field, [.. formats], zone, time);
     }
 
     private static LevelStep CompileLevel(LevelProcessor p)
@@ -391,19 +427,33 @@ internal sealed class ExtractStep(string field, Regex regex, (string Group, stri
             return null;
         }
 
-        var match = regex.Match(text);
+        var match = text.Length > PipelineCompiler.MaxExtractInput ? regex.Match(text, 0, PipelineCompiler.MaxExtractInput) : regex.Match(text);
         if (!match.Success)
         {
             return "the pattern didn't match";
         }
 
+        // Every capture is checked before any is written: a failure leaves the event as it was.
+        var values = new (string Field, JsonElement Value)[captures.Length];
+        var count = 0;
         foreach (var (group, target, number) in captures)
         {
             var g = match.Groups[group];
-            if (g.Success && e.Set(target, number ? PipelineValues.NumberOrString(g.Value) : PipelineValues.String(g.Value)) is { } error)
+            if (g.Success)
             {
-                return error;
+                var value = number ? PipelineValues.NumberOrString(g.Value) : PipelineValues.String(g.Value);
+                if (PipelineEvent.Check(target, value) is { } error)
+                {
+                    return error;
+                }
+
+                values[count++] = (target, value);
             }
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            e.Set(values[i].Field, values[i].Value);
         }
 
         applied = true;
@@ -427,11 +477,25 @@ internal sealed class SplitStep(string field, string delimiter, string[] columns
             return $"found {parts.Length} parts, expected {columns.Length}";
         }
 
+        // Every part is checked before any is written: a failure leaves the event as it was.
+        var values = new JsonElement[columns.Length];
         for (var i = 0; i < columns.Length; i++)
         {
-            if (columns[i].Length > 0 && e.Set(columns[i], PipelineValues.String(trim ? parts[i].Trim() : parts[i])) is { } error)
+            if (columns[i].Length > 0)
             {
-                return error;
+                values[i] = PipelineValues.String(trim ? parts[i].Trim() : parts[i]);
+                if (PipelineEvent.Check(columns[i], values[i]) is { } error)
+                {
+                    return error;
+                }
+            }
+        }
+
+        for (var i = 0; i < columns.Length; i++)
+        {
+            if (columns[i].Length > 0)
+            {
+                e.Set(columns[i], values[i]);
             }
         }
 
@@ -681,9 +745,12 @@ internal sealed class SetStep(string field, JsonElement? value, string? copyFrom
     }
 }
 
-internal sealed class TimestampStep(string field, string[] formats, TimeZoneInfo? zone) : ProcessorStep
+internal sealed class TimestampStep(string field, string[] formats, TimeZoneInfo? zone, TimeProvider time) : ProcessorStep
 {
     private const DateTimeStyles Styles = DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.RoundtripKind;
+
+    /// <summary>Custom formats with a month but no year: read in the current year, or the one before (see <see cref="YearLess"/>).</summary>
+    private readonly HashSet<string> _yearLess = [.. formats.Where(f => !PipelineCompiler.TimestampKeywords.Contains(f) && PipelineCompiler.IsYearLess(f))];
 
     public override string? Apply(PipelineEvent e, out bool applied)
     {
@@ -728,8 +795,28 @@ internal sealed class TimestampStep(string field, string[] formats, TimeZoneInfo
             case "iso8601":
                 return EventNormalizer.TryParseIsoDateTime(text, out _) ? Local(text, null) : null;
             default:
-                return Local(text, format);
+                return _yearLess.Contains(format) ? YearLess(text, format) : Local(text, format);
         }
+    }
+
+    /// <summary>
+    /// A time whose format has no year (<c>MMM dd HH:mm:ss</c>, as syslog writes): read in the current year of <c>time</c>
+    /// (in <see cref="zone"/>), or in the year before when that puts it more than a day ahead of now (December's lines
+    /// read in January).
+    /// </summary>
+    private DateTimeOffset? YearLess(string text, string format)
+    {
+        var now = time.GetUtcNow();
+        var year = (zone is null ? now : TimeZoneInfo.ConvertTime(now, zone)).Year;
+        var withYear = format + "'|'yyyy";
+        var at = Local(text + "|" + year.ToString("D4", CultureInfo.InvariantCulture), withYear);
+        if (at is null || at > now.AddDays(1))
+        {
+            // Also a February 29th that the current year doesn't have.
+            at = Local(text + "|" + (year - 1).ToString("D4", CultureInfo.InvariantCulture), withYear) ?? at;
+        }
+
+        return at;
     }
 
     private static DateTimeOffset? Unix(string text, decimal ticksPerUnit)
@@ -739,11 +826,11 @@ internal sealed class TimestampStep(string field, string[] formats, TimeZoneInfo
             return null;
         }
 
-        // Past the latest time an event can have (or before 1970): out of range, not a number to multiply.
-        var ticks = units * ticksPerUnit;
-        return ticks < 0 || ticks > EventNormalizer.MaxTimestamp.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks
+        // Past the latest time an event can have (or before 1970): out of range, checked before multiplying (which could
+        // overflow).
+        return units < 0 || units > (EventNormalizer.MaxTimestamp.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / ticksPerUnit
             ? DateTimeOffset.MinValue
-            : DateTimeOffset.UnixEpoch.AddTicks((long)decimal.Round(ticks));
+            : DateTimeOffset.UnixEpoch.AddTicks((long)decimal.Round(units * ticksPerUnit));
     }
 
     /// <summary>The time, in <see cref="zone"/> (UTC when null) when it has no offset of its own.</summary>

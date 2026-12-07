@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -34,6 +36,12 @@ public static class Pipeline
     public const int MaxValueLength = 4000;
 
     /// <summary>
+    /// Most time the pipelines may spend on one event (the global and the key's pipeline together). Once it runs out, the
+    /// processors left don't run on that event, which is tagged with <see cref="ErrorAttribute"/> and stored.
+    /// </summary>
+    public static readonly TimeSpan TimeBudget = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>
     /// The attribute a failing processor adds to the event (unless it ignores failures): which processors failed and why,
     /// such as <c>global[2] extract: the pattern didn't match</c>; several are separated by <c>; </c>.
     /// </summary>
@@ -44,17 +52,105 @@ public static class Pipeline
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        AllowOutOfOrderMetadataProperties = true,
     };
 
-    public static string Serialize(IReadOnlyList<PipelineProcessor> processors) =>
-        JsonSerializer.Serialize(processors, Json);
+    /// <summary>The stored form: a JSON array, <see cref="UnknownProcessor"/>s written back exactly as they were read.</summary>
+    public static string Serialize(IReadOnlyList<PipelineProcessor> processors)
+    {
+        if (!processors.Any(p => p is UnknownProcessor))
+        {
+            return JsonSerializer.Serialize(processors, Json);
+        }
 
-    public static List<PipelineProcessor> Deserialize(string json) =>
-        JsonSerializer.Deserialize<List<PipelineProcessor>>(json, Json) ?? [];
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartArray();
+            foreach (var processor in processors)
+            {
+                if (processor is UnknownProcessor unknown)
+                {
+                    writer.WriteRawValue(unknown.RawJson);
+                }
+                else
+                {
+                    JsonSerializer.Serialize(writer, processor, Json);
+                }
+            }
+
+            writer.WriteEndArray();
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    /// <summary>
+    /// Reads a stored pipeline element by element: one this server can't read (a type added by a newer version, or settings
+    /// of the wrong shape) becomes an <see cref="UnknownProcessor"/> holding its JSON, so the rest still load and run and
+    /// saving writes it back unchanged. Never throws.
+    /// </summary>
+    public static StoredPipeline Deserialize(string json)
+    {
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            // Not JSON at all: kept, as a JSON string, rather than lost.
+            return new StoredPipeline(json) { new UnknownProcessor(JsonSerializer.Serialize(json)) };
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Null)
+            {
+                return new StoredPipeline(json);
+            }
+
+            if (root.ValueKind != JsonValueKind.Array)
+            {
+                return new StoredPipeline(json) { new UnknownProcessor(root.GetRawText()) };
+            }
+
+            var processors = new StoredPipeline(json);
+            foreach (var element in root.EnumerateArray())
+            {
+                processors.Add(Read(element));
+            }
+
+            return processors;
+        }
+    }
+
+    /// <summary>One stored processor, or an <see cref="UnknownProcessor"/> when this server can't read it.</summary>
+    public static PipelineProcessor Read(JsonElement element)
+    {
+        try
+        {
+            return element.Deserialize<PipelineProcessor>(Json) ?? new UnknownProcessor(element.GetRawText());
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
+        {
+            return new UnknownProcessor(element.GetRawText());
+        }
+    }
 
     /// <summary>Whether two pipelines are the same (records with lists compare lists by reference, so this compares their JSON).</summary>
     public static bool SameAs(IReadOnlyList<PipelineProcessor> a, IReadOnlyList<PipelineProcessor> b) =>
         ReferenceEquals(a, b) || (a.Count == b.Count && (a.Count == 0 || Serialize(a) == Serialize(b)));
+}
+
+/// <summary>
+/// A pipeline as read from the store, remembering the JSON it was read from (<see cref="Json"/>): a cheap way to tell whether
+/// a pipeline read again is the same, without serializing it. Changing the list doesn't change <see cref="Json"/>.
+/// </summary>
+public sealed class StoredPipeline(string json) : List<PipelineProcessor>
+{
+    public string Json { get; } = json;
 }
 
 /// <summary>

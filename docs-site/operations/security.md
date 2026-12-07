@@ -106,6 +106,15 @@ As environment variables, replace `:` with `__` (`Auth__Oidc__Authority`). Keep 
 - OIDC is refused until setup has created the first Admin.
 - Behind a TLS proxy, set `ASPNETCORE_FORWARDEDHEADERS_ENABLED=true` (see [HTTPS](#https)) so the redirect URI uses `https`.
 
+## Redaction and parsing pipelines
+
+[Redaction](/ingest/redaction) masks or drops properties by name, after the [parsing pipelines](/ingest/pipelines) run. Two things follow for Admins who edit pipelines:
+
+- Built-ins (`@Message`, `@Exception`, `@Service`, ...) are never redacted by name.
+- A pipeline that renames or copies a property moves its value out of the rules that match its name: renaming `password` to `pw`, or copying `api_token` into `@Message`, stores the secret unredacted.
+
+Saving such a pipeline warns about it (the default rules, and for a key's pipeline the key's rules over them, are checked), but doesn't stop it. See [Pipelines and redaction](/ingest/pipelines#pipelines-and-redaction).
+
 ## Audit log
 
 Every change is recorded in an append-only audit log: who (a user; anonymous for failed sign-ins; the server itself for OIDC role mapping), what, the target, the outcome, when, and the client IP and user agent. Passwords, tokens and key hashes are never recorded. Recorded actions:

@@ -12,6 +12,7 @@ namespace TellTail.Ingest.Pipelines;
 public sealed class PipelineEvent(LogEvent e)
 {
     private Dictionary<string, JsonElement>? _attributes;
+    private string? _errors;
 
     public LogEvent Event { get; private set; } = e;
 
@@ -70,30 +71,9 @@ public sealed class PipelineEvent(LogEvent e)
             return null;
         }
 
-        string? text;
-        switch (value.ValueKind)
+        if (BuiltInValue(builtIn, value, out var text) is { } error)
         {
-            case JsonValueKind.String:
-                text = value.GetString()!;
-                break;
-            case JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False:
-                text = value.GetRawText();
-                break;
-            case JsonValueKind.Null or JsonValueKind.Undefined:
-                text = null;
-                break;
-            default:
-                return $"{builtIn} can't be set to {(value.ValueKind == JsonValueKind.Object ? "an object" : "an array")}";
-        }
-
-        if (text is null && !PipelineFields.Optional.Contains(builtIn))
-        {
-            return $"{builtIn} can't be null";
-        }
-
-        if (text is not null && text.Contains('\0'))
-        {
-            return $"{builtIn} can't contain NUL characters";
+            return error;
         }
 
         var e = Event;
@@ -113,6 +93,37 @@ public sealed class PipelineEvent(LogEvent e)
         };
         Changed = true;
         return null;
+    }
+
+    /// <summary>Why <see cref="Set"/> would refuse the value for the field, or null (checks without changing anything).</summary>
+    public static string? Check(string field, JsonElement value) =>
+        PipelineFields.BuiltIn(field) is { } builtIn ? BuiltInValue(builtIn, value, out _) : null;
+
+    /// <summary>A built-in's value as text (null: missing), or why it can't take the value.</summary>
+    private static string? BuiltInValue(string builtIn, JsonElement value, out string? text)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.String:
+                text = value.GetString()!;
+                break;
+            case JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False:
+                text = value.GetRawText();
+                break;
+            case JsonValueKind.Null or JsonValueKind.Undefined:
+                text = null;
+                break;
+            default:
+                text = null;
+                return $"{builtIn} can't be set to {(value.ValueKind == JsonValueKind.Object ? "an object" : "an array")}";
+        }
+
+        if (text is null && !PipelineFields.Optional.Contains(builtIn))
+        {
+            return $"{builtIn} can't be null";
+        }
+
+        return text is not null && text.Contains('\0') ? $"{builtIn} can't contain NUL characters" : null;
     }
 
     public void SetAttribute(string name, JsonElement value)
@@ -150,13 +161,14 @@ public sealed class PipelineEvent(LogEvent e)
         }
     }
 
-    /// <summary>Adds a failure to <see cref="Pipeline.ErrorAttribute"/> (after any already there).</summary>
+    /// <summary>
+    /// Adds a failure to <see cref="Pipeline.ErrorAttribute"/>, after the ones this run added before. A value the event
+    /// arrived with (or a processor wrote there) is replaced, never added to: the attribute only holds this run's failures.
+    /// </summary>
     public void AddError(string error)
     {
-        var text = Event.Attributes.TryGetValue(Pipeline.ErrorAttribute, out var existing) && existing.ValueKind == JsonValueKind.String
-            ? existing.GetString() + "; " + error
-            : error;
-        SetAttribute(Pipeline.ErrorAttribute, PipelineValues.String(text));
+        _errors = _errors is null ? error : _errors + "; " + error;
+        SetAttribute(Pipeline.ErrorAttribute, PipelineValues.String(_errors));
     }
 
     /// <summary>Whether the field is a built-in, with its text (null when missing).</summary>
