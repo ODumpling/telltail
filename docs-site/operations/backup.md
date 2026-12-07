@@ -9,6 +9,7 @@ Every table of the metadata store, so a restored server is the one you backed up
 
 - users (with their password hashes and security stamps), roles, single sign-on links, and personal access tokens (hashes)
 - API keys (hashes), with their applied properties, redaction rules, ingest filters and parsing pipelines
+- lookup tables (with their contents)
 - signals, dashboards, workspaces, saved queries and default workspaces, pinned events and query history
 - alert rules with their state, groups and history, notification channels (with their secrets and tokens)
 - HTTP checks (with their headers and bodies), plugin instances (with their settings), forwarding outputs (with their API keys)
@@ -23,6 +24,8 @@ Not included:
 - **Events and spans.** They live in the event store (embedded storage or ClickHouse), not the metadata. Back up the data
   folder (`Storage:DataPath`) while the server is stopped, or use ClickHouse's own backups; to move events between stores
   see [Migration](/operations/migration).
+- **GeoIP databases.** The `.mmdb` files [`Enrichment:GeoIp`](/ingest/enrichment#databases) points at are files on
+  each node, not metadata: download them again, or back up the data folder.
 - **The audit log.** It is the record of what happened on this server, so a restore never rewrites it: the restore itself
   is recorded there (`backup.restore`).
 - **The sign-in cookie keys** (in the data folder, or the metadata database in [scaled mode](/operations/scaling)). They
@@ -71,7 +74,7 @@ ids and the ones used before, so no id is handed out twice. Afterwards:
   access token of a user who is in the backup unchanged keeps working, and anyone else's (a user added since the backup,
   or a server's own first admin when restoring into a new server) stops: sign in again with the backup's credentials. API
   keys are the backup's too.
-- This node reloads its parsing pipelines, ingest filters, redaction rules, HTTP checks, plugin instances and forwarding outputs at once;
+- This node reloads its parsing pipelines, lookup tables, ingest filters, redaction rules, HTTP checks, plugin instances and forwarding outputs at once;
   other nodes pick the changes up on their next refresh (within seconds).
 - Alert evaluations and HTTP check runs on the node that restores are paused: the restore waits for one that is saving
   its result, and an evaluation or run that read its rule or check before the restore finished doesn't save its result

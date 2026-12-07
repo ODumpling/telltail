@@ -46,7 +46,15 @@ internal static class MetadataSamples
         token = await CreateApiKey(admin);
         (await admin.PutAsJsonAsync("/api/retention", new { eventsDays = 30, auditDays = 90 }, Ct)).EnsureSuccessStatusCode();
         (await admin.PutAsJsonAsync("/api/ingest-filters", new { filters = new[] { new { filter = "Noise = true", mode = "drop" } } }, Ct)).EnsureSuccessStatusCode();
-        (await admin.PutAsJsonAsync("/api/pipelines", new { processors = new[] { new { type = "kv", condition = "@Level = 'Debug'" } } }, Ct)).EnsureSuccessStatusCode();
+        // A lookup table, and a pipeline using it (on events the sample doesn't send, so they are stored as sent).
+        Assert.Equal(HttpStatusCode.Created, (await admin.PutAsync(
+            "/api/lookup-tables/teams", new StringContent("service,team\nbilling,payments\n", System.Text.Encoding.UTF8, "text/csv"), Ct)).StatusCode);
+        object[] processors =
+        [
+            new { type = "kv", condition = "@Level = 'Debug'" },
+            new { type = "lookup", field = "Service", table = "teams", keyColumn = "service", condition = "@Level = 'Debug'" },
+        ];
+        (await admin.PutAsJsonAsync("/api/pipelines", new { processors }, Ct)).EnsureSuccessStatusCode();
         var forwardTo = new { name = "Central", kind = "clef", url = "https://central.example.com/ingest/clef", apiKey = "forward-key", filter = "@Level = 'Error'", enabled = false };
         Assert.Equal(HttpStatusCode.Created, (await admin.PostAsJsonAsync("/api/forwarding/outputs", forwardTo, Ct)).StatusCode);
         // A plugin instance (the webhook plugin built with the tests, installed in the data folder) and an output using it.

@@ -108,6 +108,59 @@ describe('Settings > Pipelines', () => {
     ])
   })
 
+  it('edits the enrichment processors, choosing a lookup table and its key column from those uploaded', async () => {
+    const user = userEvent.setup()
+    const teams = { name: 'teams', columns: ['service', 'team', 'owner'], rows: 2, bytes: 40, createdAt: '2026-12-07T00:00:00Z', updatedAt: '2026-12-07T00:00:00Z', usedBy: [] }
+    const fetchMock = stub([{ type: 'lookup', field: 'svc', table: 'gone', keyColumn: 'id', columns: [], prefix: '', ignoreCase: false }], {
+      'GET /api/lookup-tables': () => Response.json([teams]),
+    })
+
+    renderApp('/settings/pipelines')
+
+    // A saved table that isn't there any more stays chosen (the server warns about it), its column typed.
+    await waitFor(() => expect(screen.getByLabelText('Lookup table 1')).toHaveDisplayValue('gone'))
+    expect(screen.getByLabelText('Key column 1')).toHaveValue('id')
+    await user.click(screen.getByRole('button', { name: 'Remove processor 1' }))
+
+    await user.selectOptions(screen.getByLabelText('Processor to add'), 'geoip')
+    await user.click(screen.getByRole('button', { name: 'Add processor' }))
+    expect(screen.getByLabelText('Field 1')).toHaveValue('')
+    expect(screen.getByLabelText('Into attribute 1')).toHaveAccessibleDescription(/the field’s name \+ _geo/)
+    await user.type(screen.getByLabelText('Field 1'), 'client')
+
+    await user.selectOptions(screen.getByLabelText('Processor to add'), 'useragent')
+    await user.click(screen.getByRole('button', { name: 'Add processor' }))
+    await user.type(screen.getByLabelText('Field 2'), 'ua')
+    await user.type(screen.getByLabelText('Into attribute 2'), 'browser')
+
+    await user.selectOptions(screen.getByLabelText('Processor to add'), 'lookup')
+    await user.click(screen.getByRole('button', { name: 'Add processor' }))
+    await user.type(screen.getByLabelText('Field 3'), 'svc')
+    await user.selectOptions(screen.getByLabelText('Lookup table 3'), 'teams')
+    await user.selectOptions(screen.getByLabelText('Key column 3'), 'service')
+    expect(within(screen.getByLabelText('Key column 3')).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Choose a column',
+      'service',
+      'team',
+      'owner',
+    ])
+    await user.type(screen.getByLabelText('Columns to copy 3'), 'team')
+    await user.type(screen.getByLabelText('Attribute prefix 3'), 'team_')
+    await user.click(screen.getByLabelText(/Ignore case 3/))
+
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByRole('status')).toHaveTextContent('Saved.')
+    expect(bodies(fetchMock, '/api/pipelines')).toEqual([
+      {
+        processors: [
+          { type: 'geoip', ignoreFailure: false, field: 'client' },
+          { type: 'useragent', ignoreFailure: false, field: 'ua', target: 'browser' },
+          { type: 'lookup', ignoreFailure: false, field: 'svc', table: 'teams', keyColumn: 'service', columns: ['team'], prefix: 'team_', ignoreCase: true },
+        ],
+      },
+    ])
+  })
+
   it('shows local errors, and the server’s errors by processor and setting, moving with their row', async () => {
     const user = userEvent.setup()
     const fetchMock = stub([{ type: 'kv' }, { type: 'extract', field: '@Message', pattern: '(?<=x)' }], {

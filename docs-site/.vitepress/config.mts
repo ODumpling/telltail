@@ -47,6 +47,7 @@ export default defineConfig({
           { text: 'Logging library setups', link: '/ingest/examples' },
           { text: 'Redaction', link: '/ingest/redaction' },
           { text: 'Parsing pipelines', link: '/ingest/pipelines' },
+          { text: 'Enrichment', link: '/ingest/enrichment' },
           { text: 'Ingest filters', link: '/ingest/filters' },
         ],
       },
