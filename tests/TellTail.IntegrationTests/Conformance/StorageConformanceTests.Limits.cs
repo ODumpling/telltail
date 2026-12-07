@@ -2,6 +2,9 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using TellTail.Core.Events;
+using TellTail.Storage.ClickHouse;
 
 namespace TellTail.IntegrationTests;
 
@@ -39,19 +42,41 @@ public abstract partial class StorageConformanceTests<TBackend>
         // The store refused the cancelled queries and still answers the next ones.
         // A slow runner can take longer than the 200 ms on a cold query, so one that times out is retried.
         stalled.Stalled = false;
-        foreach (var (name, request) in reads)
+        var clickHouse = data.Server.Services.GetService<ClickHouseEventStore>() is not null;
+        var limits = data.Server.Services.GetRequiredService<IOptions<QueryLimitOptions>>().Value;
+        var timeout = limits.Timeout;
+        try
         {
-            HttpStatusCode status;
-            var attempts = 0;
-            do
+            foreach (var (name, request) in reads)
             {
-                using var response = await data.Client.SendAsync(request(), Ct);
-                status = response.StatusCode;
-            }
-            while (status == HttpStatusCode.ServiceUnavailable && ++attempts < 5);
+                // On ClickHouse the service map's query takes 130-230 ms on CI over no spans, nearly all of it analysis and
+                // planning (its pipeline ran in 1-7 ms): it answers under a 2 s timeout here, on the same server, while the
+                // 200 ms one stopped it above. Each attempt's server time is reported.
+                var serviceMap = clickHouse && name == "service map";
+                limits.Timeout = serviceMap ? TimeSpan.FromSeconds(2) : TimeSpan.FromMilliseconds(200);
+                var since = serviceMap ? await ClickHouseQueryLog.NowAsync(data, Ct) : 0;
+                HttpStatusCode status;
+                var attempts = 0;
+                do
+                {
+                    attempts++;
+                    using var response = await data.Client.SendAsync(request(), Ct);
+                    status = response.StatusCode;
+                }
+                while (status == HttpStatusCode.ServiceUnavailable && attempts < 5);
 
-            // No span of the trace looked up is stored (404).
-            Assert.True((int)status is >= 200 and < 300 || (name == "traces detail" && status == HttpStatusCode.NotFound), $"{name}: {status}");
+                if (since != 0)
+                {
+                    await ClickHouseQueryLog.ReportServiceMapAsync(data, since, $"no spans, after a cancelled one ({attempts} attempts, {status})", Ct);
+                }
+
+                // No span of the trace looked up is stored (404).
+                Assert.True((int)status is >= 200 and < 300 || (name == "traces detail" && status == HttpStatusCode.NotFound), $"{name}: {status}");
+            }
+        }
+        finally
+        {
+            limits.Timeout = timeout;
         }
     }
 
@@ -108,6 +133,8 @@ public abstract partial class StorageConformanceTests<TBackend>
         const string wider = "from=2026-12-03T10:00:00Z&to=2026-12-03T11:00:01Z";
 
         Assert.Equal(2, (await data.PageAsync("?" + within)).Events.Count);
+        Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync("/api/traces/service-map?" + within, Ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await data.Client.GetAsync("/api/traces/service-map", Ct)).StatusCode);
         foreach (var query in new[] { "", "?" + wider, "?to=2026-12-03T11:00:00Z", "?from=2026-01-01T00:00:00Z" })
         {
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/events" + query, Ct));
@@ -116,7 +143,8 @@ public abstract partial class StorageConformanceTests<TBackend>
             await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces" + query, Ct));
             if (query.Contains("from=", StringComparison.Ordinal))
             {
-                // Service performance defaults to the hour before to (Query:MaxRange when shorter).
+                // The service map and service performance default to the hour before to (Query:MaxRange when shorter).
+                await AssertRangeTooLargeAsync(await data.Client.GetAsync("/api/traces/service-map" + query, Ct));
                 foreach (var path in ServicePerformancePaths)
                 {
                     await AssertRangeTooLargeAsync(await data.Client.GetAsync(path + query, Ct));
@@ -190,6 +218,7 @@ public abstract partial class StorageConformanceTests<TBackend>
         ("properties", () => new HttpRequestMessage(HttpMethod.Get, "/api/properties")),
         ("traces list", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces")),
         ("traces detail", () => new HttpRequestMessage(HttpMethod.Get, $"/api/traces/{TraceId}")),
+        ("service map", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/service-map")),
         ("storage usage", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=service")),
         ("storage usage by signal", () => new HttpRequestMessage(HttpMethod.Get, "/api/admin/storage/usage?by=signal")),
         ("service performance", () => new HttpRequestMessage(HttpMethod.Get, "/api/traces/services")),

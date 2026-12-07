@@ -9,11 +9,6 @@ namespace TellTail.Storage.ClickHouse;
 // Service performance: requests per service and operation, both periods in one pass (see IServicePerformanceQuery).
 public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
 {
-    // Stored span starts lie in the range a Date holds (ingest refuses others), so the bounds are clamped to it: they then
-    // always prune partitions (no identity()), and stay in DateTime64's range. (The service map clamps the same way.)
-    private static readonly DateTimeOffset PerformanceStoredFrom = DateTimeOffset.UnixEpoch;
-    private static readonly DateTimeOffset PerformanceStoredTo = new(2149, 6, 7, 0, 0, 0, TimeSpan.Zero);
-
     // A request: a server or consumer span, or a root (no parent, or itself as its parent).
     private const string IsRequest =
         $"(kind IN ('{SpanKinds.Server}', '{SpanKinds.Consumer}') OR parent_span_id IS NULL OR parent_span_id = span_id)";
@@ -47,7 +42,6 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
                    countIf(NOT is_current) AS previous_requests
             FROM ({{requests}})
             GROUP BY bucket
-            {{Spill}}
             """;
 
         return await ReadAsync(sql, parameters, async reader =>
@@ -62,7 +56,7 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return LatencyBuckets.Fill(counts);
-        }, cancellationToken);
+        }, cancellationToken, settings: PerformanceSettings());
     }
 
     /// <inheritdoc />
@@ -85,7 +79,6 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             FROM ({{requests}})
             GROUP BY step_index
             ORDER BY step_index
-            {{Spill}}
             """;
 
         return await ReadAsync(sql, parameters, async reader =>
@@ -99,7 +92,7 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return points;
-        }, cancellationToken);
+        }, cancellationToken, settings: PerformanceSettings());
     }
 
     /// <summary>
@@ -159,7 +152,6 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             )
             WHERE is_total OR position <= {perf_limit:UInt32}{{pick}}
             ORDER BY is_total, position
-            {{Spill}}, force_grouping_standard_compatibility = 1
             """;
 
         return await ReadAsync(sql, parameters, async reader =>
@@ -187,13 +179,21 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
             }
 
             return ((IReadOnlyList<RequestStatsRow>)rows, total, chosen);
-        }, cancellationToken);
+        }, cancellationToken, settings: PerformanceSettings(groupingSets: true));
     }
 
-    // The deduplicating GROUP BY and the outer aggregation spill to disk past ServicePerformanceSpillBytes. A number
-    // computed here, never request text.
-    private string Spill =>
-        $"SETTINGS max_bytes_before_external_group_by = {ServicePerformanceSpillBytes.ToString(CultureInfo.InvariantCulture)}";
+    // The query settings of a service performance read: the deduplicating GROUP BY and the outer aggregation spill to
+    // disk past ServicePerformanceSpillBytes (as the service map's, query settings rather than a SETTINGS clause).
+    private Dictionary<string, object> PerformanceSettings(bool groupingSets = false)
+    {
+        var settings = new Dictionary<string, object> { ["max_bytes_before_external_group_by"] = ServicePerformanceSpillBytes };
+        if (groupingSets)
+        {
+            settings["force_grouping_standard_compatibility"] = 1;
+        }
+
+        return settings;
+    }
 
     /// <summary>
     /// The requests (of the service and operation when set) starting in [<paramref name="from"/>,
@@ -203,12 +203,9 @@ public sealed partial class ClickHouseEventStore : IServicePerformanceQuery
     /// </summary>
     private static string Requests(ServicePerformanceQuery query, DateTimeOffset from, ClickHouseParameterCollection parameters)
     {
-        static DateTime Clamp(DateTimeOffset time) =>
-            Microseconds(time < PerformanceStoredFrom ? PerformanceStoredFrom : time > PerformanceStoredTo ? PerformanceStoredTo : time);
-
-        parameters.AddParameter("perf_window_from", Clamp(from));
-        parameters.AddParameter("perf_from", Clamp(query.From));
-        parameters.AddParameter("perf_to", Clamp(query.To));
+        parameters.AddParameter("perf_window_from", StoredMicroseconds(from));
+        parameters.AddParameter("perf_from", StoredMicroseconds(query.From));
+        parameters.AddParameter("perf_to", StoredMicroseconds(query.To));
         var conditions = new List<string>
         {
             "start >= {perf_window_from:DateTime64(9, 'UTC')}",

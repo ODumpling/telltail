@@ -30,6 +30,7 @@ public sealed class ClickHouseStalledReadTests
     [InlineData("trace")]
     [InlineData("traces")]
     [InlineData("services")]
+    [InlineData("service map")]
     public async Task A_read_whose_body_stalls_after_the_headers_ends_on_cancellation_and_closes_its_connection(string read)
     {
         await using var server = new StallingServer(_ => Response.Stall([]));
@@ -40,8 +41,9 @@ public sealed class ClickHouseStalledReadTests
             "search" => store.SearchAsync(new EventSearch { Limit = 10 }, cancel),
             "aggregate" => store.AggregateAsync(new EventAggregation { Query = TqlParser.ParseAggregate("select count(*)") }, cancel),
             "trace" => store.GetTraceAsync("0af7651916cd43dd8448eb211c80319c", cancellationToken: cancel),
+            "traces" => store.ListTracesAsync(new TraceSearch { Limit = 10 }, cancel),
             "services" => store.GetServicesAsync(new ServicePerformanceQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
-            _ => store.ListTracesAsync(new TraceSearch { Limit = 10 }, cancel),
+            _ => store.GetServiceMapAsync(new ServiceMapQuery { From = DateTimeOffset.UnixEpoch, To = DateTimeOffset.UtcNow }, cancel),
         });
     }
 
