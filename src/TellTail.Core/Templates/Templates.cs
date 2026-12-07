@@ -48,8 +48,31 @@ public sealed record SignalTemplate(string Title, string Filter, string? Group =
 /// <param name="RefreshInterval"><c>10s</c> … <c>1h</c>; null: only on demand.</param>
 public sealed record DashboardTemplate(string Title, string? TimeRange = null, string? RefreshInterval = null, IReadOnlyList<PanelTemplate>? Panels = null);
 
-/// <param name="Visualization"><c>chart</c>, <c>table</c> or <c>value</c>.</param>
-public sealed record PanelTemplate(string Title, string Query, string Visualization, int Width, int Height);
+/// <param name="Visualization"><c>chart</c>, <c>table</c>, <c>value</c>, <c>pie</c>, <c>bar</c>, <c>heatmap</c>, <c>gauge</c> or <c>map</c>.</param>
+/// <param name="Options">How the result is drawn; null: the defaults.</param>
+public sealed record PanelTemplate(string Title, string Query, string Visualization, int Width, int Height, PanelOptionsTemplate? Options = null);
+
+/// <summary>A panel's drawing options; every one is optional.</summary>
+/// <param name="Donut">Pie: a ring rather than a full pie.</param>
+/// <param name="Orientation">Bar: <c>horizontal</c> or <c>vertical</c>.</param>
+/// <param name="Limit">Pie and bar: categories shown (1 to 50).</param>
+/// <param name="Min">Gauge: the low end of its scale.</param>
+/// <param name="Max">Gauge: the high end of its scale.</param>
+/// <param name="Unit">Value and gauge: shown after the number.</param>
+/// <param name="Colors">Series colours in order: palette names or <c>#rrggbb</c>.</param>
+/// <param name="Thresholds">Value → colour steps, ascending.</param>
+public sealed record PanelOptionsTemplate(
+    bool? Donut = null,
+    string? Orientation = null,
+    int? Limit = null,
+    double? Min = null,
+    double? Max = null,
+    string? Unit = null,
+    IReadOnlyList<string>? Colors = null,
+    IReadOnlyList<ThresholdTemplate>? Thresholds = null);
+
+/// <summary>Values from <see cref="Value"/> up take <see cref="Color"/> (a palette name or <c>#rrggbb</c>).</summary>
+public sealed record ThresholdTemplate(double Value, string Color);
 
 /// <summary>
 /// A notification channel without its secrets. <see cref="Secrets"/> names the secret settings the channel had where it

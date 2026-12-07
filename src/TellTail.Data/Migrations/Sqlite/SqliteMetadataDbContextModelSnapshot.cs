@@ -1646,6 +1646,61 @@ namespace TellTail.Data.Migrations.Sqlite
 
                             b1.WithOwner()
                                 .HasForeignKey("DashboardId");
+
+                            b1.OwnsOne("TellTail.Data.Dashboards.PanelOptions", "Options", b2 =>
+                                {
+                                    b2.Property<int>("DashboardPanelDashboardId");
+
+                                    b2.Property<int>("DashboardPanel__synthesizedOrdinal");
+
+                                    b2.PrimitiveCollection<string>("Colors")
+                                        .IsRequired();
+
+                                    b2.Property<bool?>("Donut");
+
+                                    b2.Property<int?>("Limit");
+
+                                    b2.Property<double?>("Max");
+
+                                    b2.Property<double?>("Min");
+
+                                    b2.Property<string>("Orientation");
+
+                                    b2.Property<string>("Unit");
+
+                                    b2.HasKey("DashboardPanelDashboardId", "DashboardPanel__synthesizedOrdinal");
+
+                                    b2.ToTable("Dashboards");
+
+                                    b2.WithOwner()
+                                        .HasForeignKey("DashboardPanelDashboardId", "DashboardPanel__synthesizedOrdinal");
+
+                                    b2.OwnsMany("TellTail.Data.Dashboards.PanelThreshold", "Thresholds", b3 =>
+                                        {
+                                            b3.Property<int>("PanelOptionsDashboardPanelDashboardId");
+
+                                            b3.Property<int>("PanelOptionsDashboardPanel__synthesizedOrdinal");
+
+                                            b3.Property<int>("__synthesizedOrdinal")
+                                                .ValueGeneratedOnAddOrUpdate();
+
+                                            b3.Property<string>("Color")
+                                                .IsRequired();
+
+                                            b3.Property<double>("Value");
+
+                                            b3.HasKey("PanelOptionsDashboardPanelDashboardId", "PanelOptionsDashboardPanel__synthesizedOrdinal", "__synthesizedOrdinal");
+
+                                            b3.ToTable("Dashboards");
+
+                                            b3.WithOwner()
+                                                .HasForeignKey("PanelOptionsDashboardPanelDashboardId", "PanelOptionsDashboardPanel__synthesizedOrdinal");
+                                        });
+
+                                    b2.Navigation("Thresholds");
+                                });
+
+                            b1.Navigation("Options");
                         });
 
                     b.Navigation("Panels");

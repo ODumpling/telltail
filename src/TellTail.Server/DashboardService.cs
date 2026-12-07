@@ -12,8 +12,23 @@ namespace TellTail.Server;
 public sealed record DashboardInput(
     string? Title, string? TimeRange, string? RefreshInterval, IReadOnlyList<PanelInput?>? Panels, int? Version = null);
 
-/// <param name="Visualization"><c>chart</c>, <c>table</c> or <c>value</c>.</param>
-public sealed record PanelInput(string? Title, string? Query, string? Visualization, int? Width, int? Height);
+/// <param name="Visualization">One of <see cref="DashboardService.Visualizations"/>.</param>
+/// <param name="Options">How the result is drawn; null or left out: the defaults.</param>
+public sealed record PanelInput(string? Title, string? Query, string? Visualization, int? Width, int? Height, PanelOptionsInput? Options = null);
+
+/// <summary>A panel's drawing options as submitted; every one is optional (see <see cref="PanelOptions"/>).</summary>
+/// <param name="Orientation"><c>horizontal</c> or <c>vertical</c>.</param>
+public sealed record PanelOptionsInput(
+    bool? Donut = null,
+    string? Orientation = null,
+    int? Limit = null,
+    double? Min = null,
+    double? Max = null,
+    string? Unit = null,
+    IReadOnlyList<string?>? Colors = null,
+    IReadOnlyList<ThresholdInput?>? Thresholds = null);
+
+public sealed record ThresholdInput(double? Value, string? Color);
 
 /// <summary>Validates and stores dashboards. Every panel query must parse as a TQL aggregate.</summary>
 public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
@@ -22,6 +37,15 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
     public static readonly string[] TimeRanges = ["5m", "15m", "1h", "4h", "24h", "7d", "30d"];
 
     public static readonly string[] RefreshIntervals = ["10s", "30s", "1m", "5m", "15m", "30m", "1h"];
+
+    /// <summary>Panel visualizations, as the API spells them.</summary>
+    public static readonly string[] Visualizations = [.. Enum.GetValues<PanelVisualization>().Select(Name)];
+
+    /// <summary><see cref="PanelVisualization.Chart"/> → <c>chart</c>.</summary>
+    public static string Name(PanelVisualization visualization) => visualization.ToString().ToLowerInvariant();
+
+    /// <summary><see cref="BarOrientation.Horizontal"/> → <c>horizontal</c>.</summary>
+    public static string Name(BarOrientation orientation) => orientation.ToString().ToLowerInvariant();
 
     public async Task<IReadOnlyList<Dashboard>> ListAsync(CancellationToken cancellationToken = default) =>
         (await db.Dashboards.AsNoTracking().ToListAsync(cancellationToken))
@@ -204,17 +228,14 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
             }
         }
 
-        PanelVisualization? visualization = input.Visualization?.Trim().ToLowerInvariant() switch
-        {
-            "chart" => PanelVisualization.Chart,
-            "table" => PanelVisualization.Table,
-            "value" => PanelVisualization.Value,
-            _ => null,
-        };
+        var name = input.Visualization?.Trim().ToLowerInvariant();
+        PanelVisualization? visualization = Enum.GetValues<PanelVisualization>().Where(v => Name(v) == name).Select(v => (PanelVisualization?)v).FirstOrDefault();
         if (visualization is null)
         {
-            errors[$"{key}.visualization"] = ["Choose chart, table or value."];
+            errors[$"{key}.visualization"] = [$"Choose one of {string.Join(", ", Visualizations)}."];
         }
+
+        var options = Options(input.Options, $"{key}.options", errors);
 
         if (input.Width is not (>= 1 and <= DashboardPanel.Columns))
         {
@@ -235,8 +256,117 @@ public sealed class DashboardService(MetadataDbContext db, TimeProvider time)
                 Visualization = visualization!.Value,
                 Width = input.Width!.Value,
                 Height = input.Height!.Value,
+                Options = options,
             };
     }
+
+    /// <summary>The options to save (null when none is set), adding any errors under <paramref name="key"/>.</summary>
+    private static PanelOptions? Options(PanelOptionsInput? input, string key, Dictionary<string, string[]> errors)
+    {
+        if (input is null)
+        {
+            return null;
+        }
+
+        var options = new PanelOptions { Donut = input.Donut, Min = input.Min, Max = input.Max, Limit = input.Limit };
+
+        var orientation = input.Orientation?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(orientation))
+        {
+            options.Orientation = Enum.GetValues<BarOrientation>().Where(o => Name(o) == orientation).Select(o => (BarOrientation?)o).FirstOrDefault();
+            if (options.Orientation is null)
+            {
+                errors[$"{key}.orientation"] = ["Choose horizontal or vertical."];
+            }
+        }
+
+        if (input.Limit is { } limit && limit is < 1 or > PanelOptions.MaxLimit)
+        {
+            errors[$"{key}.limit"] = [$"Show 1–{PanelOptions.MaxLimit} categories."];
+        }
+
+        if (input.Min is { } min && !double.IsFinite(min))
+        {
+            errors[$"{key}.min"] = ["Enter a number."];
+        }
+
+        if (input.Max is { } max && !double.IsFinite(max))
+        {
+            errors[$"{key}.max"] = ["Enter a number."];
+        }
+        else if (input.Min is { } low && input.Max is { } high && double.IsFinite(low) && high <= low)
+        {
+            errors[$"{key}.max"] = ["Make the maximum larger than the minimum."];
+        }
+
+        var unit = input.Unit?.Trim();
+        if (unit is { Length: > PanelOptions.MaxUnitLength } || unit?.Any(char.IsControl) == true)
+        {
+            errors[$"{key}.unit"] = [$"Use at most {PanelOptions.MaxUnitLength} characters."];
+        }
+
+        options.Unit = string.IsNullOrEmpty(unit) ? null : unit;
+
+        var colors = input.Colors ?? [];
+        if (colors.Count > PanelOptions.MaxColors)
+        {
+            errors[$"{key}.colors"] = [$"Choose at most {PanelOptions.MaxColors} colours."];
+        }
+        else
+        {
+            for (var i = 0; i < colors.Count; i++)
+            {
+                if (PanelColors.Normalize(colors[i]) is { } color)
+                {
+                    options.Colors.Add(color);
+                }
+                else
+                {
+                    errors[$"{key}.colors[{i.ToString(CultureInfo.InvariantCulture)}]"] = [ColorError];
+                }
+            }
+        }
+
+        var thresholds = input.Thresholds ?? [];
+        if (thresholds.Count > PanelOptions.MaxThresholds)
+        {
+            errors[$"{key}.thresholds"] = [$"Add at most {PanelOptions.MaxThresholds} thresholds."];
+        }
+        else
+        {
+            for (var i = 0; i < thresholds.Count; i++)
+            {
+                var at = $"{key}.thresholds[{i.ToString(CultureInfo.InvariantCulture)}]";
+                var threshold = thresholds[i];
+                if (threshold?.Value is not { } value || !double.IsFinite(value))
+                {
+                    errors[$"{at}.value"] = ["Enter a number."];
+                }
+                else if (options.Thresholds.Count > 0 && value <= options.Thresholds[^1].Value)
+                {
+                    errors[$"{at}.value"] = ["Enter thresholds from lowest to highest, each larger than the one before."];
+                }
+
+                var color = PanelColors.Normalize(threshold?.Color);
+                if (color is null)
+                {
+                    errors[$"{at}.color"] = [ColorError];
+                }
+
+                if (threshold?.Value is { } v && double.IsFinite(v) && color is not null)
+                {
+                    options.Thresholds.Add(new PanelThreshold { Value = v, Color = color });
+                }
+            }
+        }
+
+        // Nothing set is the same as no options: saved as none, so it reads back (and exports) as before.
+        return options is { Donut: null, Orientation: null, Limit: null, Min: null, Max: null, Unit: null, Colors: [], Thresholds: [] }
+            ? null
+            : options;
+    }
+
+    private static readonly string ColorError = $"Choose one of {string.Join(", ", PanelColors.Names)}, or #rrggbb.";
 
     private static string? ValidTitle(string? value)
     {

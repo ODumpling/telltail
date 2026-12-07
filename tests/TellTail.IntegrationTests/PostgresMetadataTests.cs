@@ -306,7 +306,11 @@ public sealed class PostgresMetadataTests(PostgresFixture postgres) : IClassFixt
             (await viewer.PostAsJsonAsync("/api/auth/login", new { userName = "viewer", password = TellTailFactory.AdminPassword }, Ct)).EnsureSuccessStatusCode();
             await IngestAsync(server.CreateClient(), token);
 
-            Assert.Equal("Ops", (await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{dashboardId}", Ct)).GetProperty("title").GetString());
+            var dashboard = await admin.GetFromJsonAsync<JsonElement>($"/api/dashboards/{dashboardId}", Ct);
+            Assert.Equal("Ops", dashboard.GetProperty("title").GetString());
+            // Panel options (nested in the panels' JSON) are copied too.
+            var options = dashboard.GetProperty("panels")[1].GetProperty("options");
+            Assert.Equal(("gauge", "ms", "red"), (dashboard.GetProperty("panels")[1].GetProperty("visualization").GetString(), options.GetProperty("unit").GetString(), options.GetProperty("thresholds")[0].GetProperty("color").GetString()));
             Assert.Equal(dashboardId + 1, await CreateDashboard(admin, "After"));
             var migratedAlerts = (await admin.GetFromJsonAsync<JsonElement>("/api/alerts", Ct)).EnumerateArray().ToList();
             Assert.Equal(2, migratedAlerts.Count);

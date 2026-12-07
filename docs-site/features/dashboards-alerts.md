@@ -4,13 +4,13 @@
 
 A dashboard is a grid of panels, each running one [aggregate query](/query/reference#aggregate-queries) or [metric query](/query/reference#metric-queries) over the dashboard's time range.
 
-- **Panels** show a **chart** (best for `group by time(...)`), a **table** or a **single value**. Each has a title, a width of 1 to 12 grid columns and a height of 1 to 4 rows; in edit mode, move panels earlier or later and change their size. Every panel runs its own query and shows its own error.
+- **Panels** show their result as one of the [panel types](#panel-types): a chart, table, single value, pie, bar, heatmap, gauge or map. Each has a title, a width of 1 to 12 grid columns and a height of 1 to 4 rows; in edit mode, move panels earlier or later and change their size. Every panel runs its own query and shows its own error.
 - **Default time range**: `5m`, `15m`, `1h`, `4h`, `24h`, `7d`, `30d` or all time. The range picker overrides it for the current view (in the URL).
 - **Auto-refresh**: off, `10s`, `30s`, `1m`, `5m`, `15m`, `30m` or `1h`.
 - Up to 50 panels per dashboard; panel queries up to 4000 characters.
 - **Download** on a panel saves its result as CSV or JSON ([formats](/query/#export)).
 - **Signals** narrows every panel by the [signals](/features/live-tail-signals#signals) you pick (any signal of a group, and every group), for the current view only: they are in the URL (`?signals=1,4`), not saved with the dashboard. A link that selects more than 50 uses the first 50 and says so. Signals filter events, so metric panels ignore them.
-- Click a panel's title, chart, table or value to open its query in Events over the same time range and with the same signals. A metric panel opens in the [metrics explorer](/features/metrics) instead.
+- Click a panel's title or result to open its query in Events over the same time range and with the same signals. A metric panel opens in the [metrics explorer](/features/metrics) instead. From the keyboard, Tab reaches each panel's title and result (its summary is read out), and Enter on either opens it.
 - If someone else saves a dashboard while you edit it, your save is refused rather than overwriting theirs: cancel to see their version, then edit again.
 
 Everyone can view dashboards; Editors and Admins create, edit and delete them.
@@ -21,6 +21,55 @@ select percentile(Elapsed, 95) where @Service = 'checkout' group by time(1m)
 select count(*) where @Level >= 'Error' group by @Service
 metric rate(http.server.request.duration) group by time(1m), @Service
 ```
+
+### Panel types
+
+Each type needs its query's result in a certain shape. When the result doesn't have it (or is cut off at the row limit), the panel shows a table and says why.
+
+| Type | Query shape | Shows |
+| --- | --- | --- |
+| **Chart** | `group by time(...)`, plus any other keys | One line per other key and number aggregate (the 8 largest) |
+| **Table** | Anything | Every row |
+| **Single value** | One number: `select avg(Elapsed)` | The first aggregate of the first row, large |
+| **Pie** | A category, not `time()`: `select count(*) group by @Service` | Each group's share; optionally a donut, with the total in the middle |
+| **Bar** | A category, not `time()` | One bar per group, with its value; horizontal (the default) or vertical |
+| **Heatmap** | `time(...)` and exactly one other key | Time across, the other key's values up (numbers ascending, then text), each cell shaded by its value |
+| **Gauge** | One number | A half-circle from its minimum to its maximum, with threshold bands |
+| **Map** | A country code, or latitude and longitude | A world map shaded by country, or circles sized by value |
+
+Pie and bar panels show the largest groups first (in the query's order with `order by`), 6 for a pie and 10 for bars unless you choose another number (1 to 50). For `count` and `sum` the rest are added up as **Other**; for other aggregates, adding them up would mean nothing, so the panel says how many it left out. A pie shows only positive values.
+
+A **heatmap** of a number over time needs buckets: group by the value rounded down, as in a latency histogram over time:
+
+```tql
+select count(*) where has(Elapsed) group by time(5m), Elapsed - Elapsed % 100
+select count(*) group by time(1h), @Level
+```
+
+The first puts each event in a 100 ms wide bucket (`0`, `100`, `200`, ...); see [arithmetic](/query/reference#arithmetic) for `%`. Empty cells of a `count` are zero.
+
+A **map** reads the location the [`geoip` enrichment](/ingest/enrichment#ip-geolocation-geoip) stores. By country, it matches ISO 3166-1 alpha-2 codes (`GB`, `us`) or English country names; values it can't place are counted as "not on the map". By latitude and longitude, the two keys' names must end in `latitude` (or `lat`) and `longitude` (or `lon`, `lng`):
+
+```tql
+select count(*) group by client_geo.country_code
+select count(*) group by client_geo.latitude, client_geo.longitude
+```
+
+The world outline is bundled with TellTail (Natural Earth's 1:110m countries, in the public domain, without Antarctica) and loaded only when a dashboard shows a map, so maps work offline, with no tile server or other outside request.
+
+### Colours and thresholds
+
+In edit mode, each panel's **Options** show the settings its type reads. They are kept when you switch a panel's type, so switching back restores them.
+
+- **Colours** are a palette name (`blue`, `orange`, `teal`, `yellow`, `pink`, `green`, `purple`, `red`, `gray`), which has a light and a dark theme variant, or a custom `#rrggbb`. Charts and pies take up to 8 series colours, in order, in place of the palette's first ones (the rest of the series keep the palette's). Bars, gauges, heatmaps and maps take one colour: heatmaps and maps shade it from light (low) to dark (high).
+- **Thresholds** (single value, gauge and bar; up to 10) are steps from lowest to highest, each a value and a colour: a value takes the colour of the highest step at or below it, and below the first step the panel's own colour. A single value shows a bar in its step's colour and names the step (`≥ 1,000 ms`), so the colour is never the only sign; a gauge colours its arc and draws the steps around it; bars take their step's colour.
+- **Minimum** and **maximum** (gauge): the scale's ends. Without a maximum, the gauge uses a round number above the value and the highest threshold.
+- **Unit** (single value and gauge): up to 16 characters shown after the number (`ms`, `%`).
+- **Categories** (pie and bar), **Donut** (pie) and **Bars** horizontal or vertical (bar).
+
+Every shape has a tooltip with its value, and each panel's result has a text summary for screen readers; pies, maps and gauges also show their largest values or the value as text.
+
+Dashboards saved before panel types and options existed keep working unchanged: their panels have no options and use the defaults. Panel options are part of a dashboard's [templates](/features/templates) and of `GET`/`PUT /api/dashboards/{id}` ([API](/reference/api#dashboards)).
 
 ## Alerts
 

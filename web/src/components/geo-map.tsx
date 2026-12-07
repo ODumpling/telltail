@@ -1,0 +1,90 @@
+import { useMemo } from 'react'
+import type { PanelOptions } from '@/lib/api'
+// Bundled, not fetched: works offline. Natural Earth 1:110m countries (public domain); see countries-110m.mjs.
+import countries from '@/lib/geo/countries-110m.json'
+import { countryKey, formatNumber, seriesColor, type MapData } from '@/lib/panels'
+
+type Country = { c: string; n: string; d: string }
+
+const world = countries as Country[]
+
+/** A country by its code or English name, upper-cased (both as `countryKey` makes them). */
+const byKey = new Map<string, Country>(world.flatMap((c) => [...(c.c ? [[c.c, c] as const] : []), [countryKey(c.n), c] as const]))
+// The common English name where Natural Earth's short one differs.
+byKey.set('UNITED STATES', byKey.get('US')!)
+
+/** How many places the caption names. */
+const topCount = 5
+
+/**
+ * World map (equirectangular, Antarctica left out) of counts by country, shaded light to dark in the panel's first
+ * colour, or by latitude and longitude, as circles sized by value. Places have tooltips; the largest are also
+ * listed as text. Loaded on demand: the outline is ~110 kB.
+ */
+export default function GeoMap({ data, options, label }: { data: MapData; options?: PanelOptions | null; label: string }) {
+  const color = seriesColor(options, 0)
+  const shade = (value: number) => 0.15 + 0.85 * (data.max > 0 ? value / data.max : 0)
+
+  const { matched, unmatched } = useMemo(() => {
+    if (data.kind !== 'countries') return { matched: new Map<Country, number>(), unmatched: 0 }
+    const found = new Map<Country, number>()
+    let missing = data.unmatched
+    for (const [key, value] of data.values) {
+      const country = byKey.get(key)
+      if (country) found.set(country, (found.get(country) ?? 0) + value)
+      else missing += value
+    }
+    return { matched: found, unmatched: missing }
+  }, [data])
+
+  const top =
+    data.kind === 'countries'
+      ? [...matched].sort((a, b) => b[1] - a[1]).map(([c, v]) => `${c.n} ${formatNumber(v)}`)
+      : [...data.points].sort((a, b) => b.value - a.value).map((p) => `${p.lat.toFixed(1)}, ${p.lon.toFixed(1)}: ${formatNumber(p.value)}`)
+  const places = data.kind === 'countries' ? matched.size : data.points.length
+  const summary = `${label}: ${data.aggregate} ${data.kind === 'countries' ? 'by country' : 'by location'}, ${places.toLocaleString()} ${places === 1 ? 'place' : 'places'}${top.length > 0 ? `; most: ${top.slice(0, 10).join(', ')}` : ''}`
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-1">
+      <svg viewBox="0 4 360 144" role="img" aria-label={summary} className="min-h-0 w-full flex-1">
+        {world.map((country, i) => {
+          const value = matched.get(country)
+          return (
+            <path
+              key={i}
+              d={country.d}
+              fill={value === undefined ? 'var(--muted)' : color}
+              fillOpacity={value === undefined ? 1 : shade(value)}
+              stroke="var(--background)"
+              strokeWidth={0.25}
+              data-country={country.c || undefined}
+            >
+              <title>{value === undefined ? country.n : `${country.n}: ${formatNumber(value)}`}</title>
+            </path>
+          )
+        })}
+        {data.kind === 'points' &&
+          [...data.points]
+            .sort((a, b) => b.value - a.value)
+            .map((p, i) => (
+              <circle
+                key={i}
+                cx={p.lon + 180}
+                cy={90 - p.lat}
+                r={0.8 + 4 * Math.sqrt(data.max > 0 ? p.value / data.max : 0)}
+                fill={color}
+                fillOpacity={0.6}
+                stroke="var(--background)"
+                strokeWidth={0.3}
+              >
+                <title>{`${p.lat.toFixed(2)}, ${p.lon.toFixed(2)}: ${formatNumber(p.value)}`}</title>
+              </circle>
+            ))}
+      </svg>
+      <p className="truncate text-[10px] text-muted-foreground" title={top.join(' · ')}>
+        {top.length === 0 ? 'No locations matched.' : top.slice(0, topCount).join(' · ')}
+        {unmatched > 0 && ` · ${formatNumber(unmatched)} not on the map`}
+      </p>
+    </div>
+  )
+}

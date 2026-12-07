@@ -264,6 +264,11 @@ public abstract class MetadataDbContext(DbContextOptions options) : IdentityDbCo
         {
             panel.ToJson();
             panel.Property(p => p.Visualization).HasConversion<string>();
+            panel.OwnsOne(p => p.Options, options =>
+            {
+                options.Property(o => o.Orientation).HasConversion<string>();
+                options.OwnsMany(o => o.Thresholds);
+            });
         });
 
         var signal = modelBuilder.Entity<Signal>();

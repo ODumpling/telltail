@@ -1838,10 +1838,47 @@ export async function testAlert(id: number): Promise<AlertHistoryEntry> {
   return (await (await send('POST', `/api/alerts/${id}/test`)).json()) as AlertHistoryEntry
 }
 
-export type PanelVisualization = 'chart' | 'table' | 'value'
+export const panelVisualizations = ['chart', 'table', 'value', 'pie', 'bar', 'heatmap', 'gauge', 'map'] as const
+
+export type PanelVisualization = (typeof panelVisualizations)[number]
+
+/** Palette names a panel colour may use (the theme's series colours, light and dark), besides `#rrggbb`. */
+export const panelColorNames = ['blue', 'orange', 'teal', 'yellow', 'pink', 'green', 'purple', 'red', 'gray'] as const
+
+/** Values from `value` up take `color` (a palette name or `#rrggbb`). */
+export type PanelThreshold = { value: number; color: string }
+
+/**
+ * How a panel draws its result; every setting is optional (null or missing: the default) and kept whatever the
+ * visualization. `limit`: categories a pie or bar shows (1–50); `min`/`max`: a gauge's scale; `unit`: after a value
+ * or gauge's number; `colors`: series colours in order; `thresholds`: ascending value → colour steps.
+ */
+export type PanelOptions = {
+  donut?: boolean | null
+  orientation?: 'horizontal' | 'vertical' | null
+  limit?: number | null
+  min?: number | null
+  max?: number | null
+  unit?: string | null
+  colors?: string[] | null
+  thresholds?: PanelThreshold[] | null
+}
+
+/** Server limits (`PanelOptions`). */
+export const panelMaxColors = 8
+export const panelMaxThresholds = 10
+export const panelMaxLimit = 50
+export const panelMaxUnitLength = 16
 
 /** One query-backed panel; its place in the grid is its index. `width` is in columns (of 12), `height` in rows. */
-export type DashboardPanel = { title: string; query: string; visualization: PanelVisualization; width: number; height: number }
+export type DashboardPanel = {
+  title: string
+  query: string
+  visualization: PanelVisualization
+  width: number
+  height: number
+  options?: PanelOptions | null
+}
 
 /** `timeRange` is the default relative range (`1h`; null = all time); `refreshInterval` is null when off. */
 export type DashboardInput = { title: string; timeRange: RangePreset | null; refreshInterval: string | null; panels: DashboardPanel[] }

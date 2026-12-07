@@ -277,7 +277,16 @@ internal static class MetadataSamples
         {
             title,
             timeRange = "1h",
-            panels = new[] { new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 } },
+            panels = new object[]
+            {
+                new { title = "Errors", query = "select count(*) group by time(5m)", visualization = "chart", width = 12, height = 2 },
+                // Nested options (a list of thresholds) are copied with the dashboard.
+                new
+                {
+                    title = "Latency", query = "select avg(Elapsed)", visualization = "gauge", width = 4, height = 1,
+                    options = new { max = 2000.0, unit = "ms", colors = new[] { "teal" }, thresholds = new[] { new { value = 1000.0, color = "red" } } },
+                },
+            },
         }, Ct);
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         return (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("id").GetInt32();

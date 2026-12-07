@@ -1,9 +1,23 @@
-import { useId, useMemo, useRef, useState, type CSSProperties, type FormEvent, type MouseEvent, type ReactNode } from 'react'
+import {
+  lazy,
+  Suspense,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouter, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, ArrowRight, ArrowUpRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { ResultTable, TimeSeriesChart } from '@/components/aggregate-results'
 import { ExportMenu } from '@/components/export-menu'
+import { PanelOptionsEditor } from '@/components/panel-options-editor'
+import { BarChart, Gauge, HeatmapChart, PieChart, SingleValue } from '@/components/panel-visualizations'
 import { QueryEditor } from '@/components/query-editor'
 import { SignalPicker } from '@/components/signal-picker'
 import { TimeRangePicker } from '@/components/time-range-picker'
@@ -31,6 +45,7 @@ import {
   type Dashboard,
   type DashboardInput,
   type DashboardPanel,
+  panelVisualizations,
   type PanelVisualization,
   type SelectedSignals,
   workspacesQuery,
@@ -39,7 +54,21 @@ import { hasRole } from '@/lib/auth'
 import { aggregateExportOptions, saveAggregate } from '@/lib/export'
 import { formatSignalIds, maxSelectedSignals, selectSignals, signalIds } from '@/lib/signals'
 import { rangePresets, type RangePreset, type TimeRange } from '@/lib/time-range'
-import { formatValue, toTimeSeries } from '@/lib/time-series'
+import {
+  defaultLimit,
+  numberAggregate,
+  seriesColor,
+  singleNumber,
+  toCategories,
+  toHeatmap,
+  compactOptions,
+  toMapData,
+  visualizationLabels,
+  type Categories,
+  type Heatmap,
+  type MapData,
+} from '@/lib/panels'
+import { formatValue, toTimeSeries, type TimeSeries } from '@/lib/time-series'
 import type { DashboardSearch } from '@/routes/dashboards.$dashboardId'
 
 const selectClass =
@@ -230,6 +259,14 @@ function PanelView({
   // Where the pointer went down: a drag (zooming the chart, selecting text) ends in a click that isn't one.
   const down = useRef<{ x: number; y: number } | null>(null)
 
+  // Enter on the focused result opens it too (the title link is the other keyboard route).
+  function openFromKeyboard(event: KeyboardEvent) {
+    if (event.key !== 'Enter' || event.target !== event.currentTarget) return
+    event.preventDefault()
+    if (event.metaKey || event.ctrlKey || event.shiftKey) window.open(router.buildLocation(events).href, '_blank', 'noopener')
+    else void navigate(events)
+  }
+
   function openEvents(event: MouseEvent) {
     const start = down.current
     if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4) return
@@ -263,10 +300,15 @@ function PanelView({
           />
         )}
       </div>
+      {/* Focusable, so keyboard users reach each panel's result and hear its summary (and Enter opens it). */}
       <div
-        className="flex min-h-0 flex-1 cursor-pointer flex-col"
+        role="group"
+        tabIndex={0}
+        aria-label={`${panel.title} (${visualizationLabels[panel.visualization].toLowerCase()})`}
+        className="-m-1 flex min-h-0 flex-1 cursor-pointer flex-col rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
         onMouseDown={(e) => (down.current = { x: e.clientX, y: e.clientY })}
         onClick={openEvents}
+        onKeyDown={openFromKeyboard}
       >
         {isPending ? (
           <p className="text-sm text-muted-foreground">Running query…</p>
@@ -282,50 +324,108 @@ function PanelView({
   )
 }
 
-function PanelResult({ panel, result, chartHeight }: { panel: DashboardPanel; result: AggregateQueryResult; chartHeight: number }) {
-  const series = useMemo(() => (panel.visualization === 'chart' ? toTimeSeries(result) : null), [panel.visualization, result])
-  if (panel.visualization === 'value') return <SingleValue result={result} />
-  if (series) return <TimeSeriesChart data={series} height={chartHeight} label={`Chart: ${panel.title}`} />
-  return (
-    <>
-      {panel.visualization === 'chart' && (
-        <p className="mb-1 text-xs text-muted-foreground">
-          {result.truncated
-            ? 'Too many rows to chart; showing a table.'
-            : result.rows.length === 0
-              ? 'No groups matched.'
-              : result.columns.some((c) => c.type === 'time')
-              ? 'No number aggregate to chart; showing a table.'
-              : 'Group by time(…) to chart this; showing a table.'}
-        </p>
-      )}
-      <ResultTable result={result} label={panel.title} />
-    </>
-  )
+/** What a panel draws: its visualization's shape of the result, or null when the result doesn't have that shape. */
+type Shaped =
+  | { kind: 'chart'; series: TimeSeries }
+  | { kind: 'categories'; data: Categories }
+  | { kind: 'heatmap'; data: Heatmap }
+  | { kind: 'map'; data: MapData }
+  | null
+
+function shape(panel: DashboardPanel, result: AggregateQueryResult): Shaped {
+  switch (panel.visualization) {
+    case 'chart': {
+      const series = toTimeSeries(result)
+      return series && { kind: 'chart', series }
+    }
+    case 'pie':
+    case 'bar': {
+      if (result.truncated || result.rows.length === 0) return null
+      const data = toCategories(result, panel.options?.limit ?? defaultLimit[panel.visualization])
+      // A pie of negative shares means nothing.
+      return data && (panel.visualization === 'bar' || data.items.some((c) => c.value > 0)) ? { kind: 'categories', data } : null
+    }
+    case 'heatmap': {
+      const data = toHeatmap(result)
+      return data && { kind: 'heatmap', data }
+    }
+    case 'map': {
+      if (result.truncated) return null
+      const data = toMapData(result)
+      return data && { kind: 'map', data }
+    }
+    default:
+      return null
+  }
 }
 
-/** The first aggregate of the first row, large. */
-function SingleValue({ result }: { result: AggregateQueryResult }) {
-  const index = result.columns.findIndex((c) => c.kind === 'aggregate')
-  const value = index >= 0 ? result.rows[0]?.[index] : undefined
-  const text =
-    value === null || value === undefined
-      ? '—'
-      : typeof value === 'number'
-        ? value.toLocaleString(undefined, { maximumFractionDigits: 3 })
-        : formatValue(value)
+/** Why a panel shows a table instead of its visualization. */
+function fallbackNote(visualization: PanelVisualization, result: AggregateQueryResult): string {
+  if (result.truncated) return `Too many rows to show as a ${visualizationLabels[visualization].toLowerCase()}; showing a table.`
+  if (result.rows.length === 0) return 'No groups matched.'
+  if (numberAggregate(result) < 0) return 'No number aggregate to show; showing a table.'
+  const hasTime = result.columns.some((c) => c.type === 'time')
+  switch (visualization) {
+    case 'chart':
+      return 'Group by time(…) to chart this; showing a table.'
+    case 'pie':
+      return hasTime ? 'A pie groups by a category, not time(…); showing a table.' : 'Nothing positive to show as a pie; showing a table.'
+    case 'bar':
+      return 'Bars group by a category, not time(…); showing a table.'
+    case 'heatmap':
+      return hasTime
+        ? 'Group by time(…) and one other key (a bucket such as Elapsed - Elapsed % 100) for a heatmap; showing a table.'
+        : 'Group by time(…) and one other key for a heatmap; showing a table.'
+    case 'map':
+      return 'Group by a country code (client_geo.country_code), or by latitude and longitude, for a map; showing a table.'
+    default:
+      return ''
+  }
+}
+
+const GeoMap = lazy(() => import('@/components/geo-map'))
+
+function PanelResult({ panel, result, chartHeight }: { panel: DashboardPanel; result: AggregateQueryResult; chartHeight: number }) {
+  const shaped = useMemo(() => shape(panel, result), [panel, result])
+  const colors = useMemo(() => panel.options?.colors?.map((_, i) => seriesColor(panel.options, i)), [panel.options])
+  const label = `${visualizationLabels[panel.visualization]}: ${panel.title}`
+
+  if (panel.visualization === 'value' || panel.visualization === 'gauge') {
+    const number = singleNumber(result)
+    if (panel.visualization === 'gauge' && number)
+      return <Gauge value={number.value} name={number.name} options={panel.options} label={label} />
+    const index = result.columns.findIndex((c) => c.kind === 'aggregate')
+    const value = index >= 0 ? result.rows[0]?.[index] : undefined
+    const text = value === null || value === undefined ? '—' : formatValue(value)
+    return (
+      <SingleValue
+        value={typeof value === 'number' ? value : null}
+        text={text}
+        name={index >= 0 ? result.columns[index].name : undefined}
+        rows={result.rows.length}
+        options={panel.options}
+      />
+    )
+  }
+  if (shaped?.kind === 'chart') return <TimeSeriesChart data={shaped.series} height={chartHeight} label={label} colors={colors} />
+  if (shaped?.kind === 'categories')
+    return panel.visualization === 'pie' ? (
+      <PieChart data={shaped.data} options={panel.options} label={label} />
+    ) : (
+      <BarChart data={shaped.data} options={panel.options} label={label} />
+    )
+  if (shaped?.kind === 'heatmap') return <HeatmapChart data={shaped.data} options={panel.options} label={label} />
+  if (shaped?.kind === 'map')
+    return (
+      <Suspense fallback={<p className="text-sm text-muted-foreground">Loading map…</p>}>
+        <GeoMap data={shaped.data} options={panel.options} label={label} />
+      </Suspense>
+    )
   return (
-    <div className="flex flex-1 flex-col justify-center">
-      <p className="truncate text-4xl font-semibold tracking-tight tabular-nums" title={text}>
-        {text}
-      </p>
-      {index >= 0 && (
-        <p className="truncate font-mono text-xs text-muted-foreground">
-          {result.columns[index].name}
-          {result.rows.length > 1 && ` (first of ${result.rows.length.toLocaleString()} rows)`}
-        </p>
-      )}
-    </div>
+    <>
+      {panel.visualization !== 'table' && <p className="mb-1 text-xs text-muted-foreground">{fallbackNote(panel.visualization, result)}</p>}
+      <ResultTable result={result} label={panel.title} />
+    </>
   )
 }
 
@@ -348,6 +448,18 @@ function move(draft: Draft, index: number, by: number): Draft {
   const [panel] = panels.splice(index, 1)
   panels.splice(index + by, 0, panel)
   return { ...draft, panels }
+}
+
+/** The query shape each visualization needs, under its settings. */
+const visualizationHints: Record<PanelVisualization, string> = {
+  chart: 'Group by time(…); each other key and aggregate is a line.',
+  table: 'Any aggregate query.',
+  value: 'The first aggregate of the first row.',
+  pie: 'Group by a category (not time): select count(*) group by @Service.',
+  bar: 'Group by a category (not time): select count(*) group by @Service.',
+  heatmap: 'Group by time(…) and one bucket: select count(*) group by time(5m), Elapsed - Elapsed % 100.',
+  gauge: 'One number: select avg(Elapsed).',
+  map: 'Group by client_geo.country_code, or by client_geo.latitude, client_geo.longitude (geoip enrichment).',
 }
 
 const widthLabel = (columns: number) => (columns === panelColumns ? 'Full width' : `${columns} of ${panelColumns} columns`)
@@ -434,7 +546,11 @@ function DashboardEditor({ dashboard, onDone }: { dashboard: Dashboard; onDone: 
       title: draft.title.trim(),
       timeRange: draft.timeRange,
       refreshInterval: draft.refreshInterval,
-      panels: draft.panels.map(({ key: _key, ...panel }) => ({ ...panel, title: panel.title.trim(), query: panel.query.trim() })),
+      panels: draft.panels.map(({ key: _key, options, ...panel }) => {
+        // Only the settings that are set; none at all is sent as no options.
+        const set = compactOptions(options)
+        return { ...panel, title: panel.title.trim(), query: panel.query.trim(), ...(set && { options: set }) }
+      }),
     })
   }
 
@@ -584,6 +700,11 @@ function PanelEditor({
       </p>
     ) : null
   const describedBy = (field: string) => (errors[key(field)] ? `${id}-${field}-error` : undefined)
+  // The server's errors for this panel's options, keyed below `options.` (`limit`, `thresholds[1].value`).
+  const optionsKey = key('options.')
+  const optionErrors = Object.fromEntries(
+    Object.entries(errors).flatMap(([field, message]) => (field.startsWith(optionsKey) ? [[field.slice(optionsKey.length), message]] : [])),
+  )
   const select = (field: 'visualization' | 'width' | 'height', label: string, options: ReactNode) => (
     <div className="flex flex-col gap-1.5">
       <Label htmlFor={`${id}-${field}`} className="text-xs">
@@ -649,11 +770,11 @@ function PanelEditor({
         {select(
           'visualization',
           'Show as',
-          <>
-            <option value="chart">Chart</option>
-            <option value="table">Table</option>
-            <option value="value">Single value</option>
-          </>,
+          panelVisualizations.map((v) => (
+            <option key={v} value={v}>
+              {visualizationLabels[v]}
+            </option>
+          )),
         )}
         {select(
           'width',
@@ -677,6 +798,14 @@ function PanelEditor({
       {error('visualization')}
       {error('width')}
       {error('height')}
+      <p className="text-xs text-muted-foreground">{visualizationHints[panel.visualization]}</p>
+      <PanelOptionsEditor
+        visualization={panel.visualization}
+        options={panel.options}
+        onChange={(options) => onChange({ options })}
+        errors={optionErrors}
+        panel={`Panel ${n}`}
+      />
     </fieldset>
   )
 }

@@ -2,6 +2,9 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using TellTail.Data;
 using static TellTail.Server.DashboardEndpoints;
 
 namespace TellTail.IntegrationTests;
@@ -136,7 +139,7 @@ public sealed class DashboardTests : IAsyncDisposable
                 Panel("Fine", "select count(*)"),
                 Panel("Filter, not aggregate", "@Level = 'Error'"),
                 Panel("Broken", "select count(* group by"),
-                Panel("", "select count(*)", "pie", 0, 5)),
+                Panel("", "select count(*)", "sparkline", 0, 5)),
             Ct);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
@@ -151,6 +154,118 @@ public sealed class DashboardTests : IAsyncDisposable
         var full = await editor.PostAsJsonAsync("/api/dashboards", Board(panels: tooMany), Ct);
         Assert.Equal(HttpStatusCode.BadRequest, full.StatusCode);
         Assert.True((await full.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors").TryGetProperty("panels", out _));
+    }
+
+    [Fact]
+    public async Task Every_panel_type_saves_with_its_options_normalized()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        var created = await editor.PostAsJsonAsync(
+            "/api/dashboards",
+            Board(
+                "Types",
+                panels:
+                [
+                    new { title = "Pie", query = "select count(*) group by @Service", visualization = "pie", width = 4, height = 2, options = new { donut = true, limit = 5, colors = new[] { "Blue", " #00AA88 " } } },
+                    new { title = "Bar", query = "select count(*) group by @Service", visualization = "BAR", width = 4, height = 2, options = new { orientation = "Vertical", limit = 10 } },
+                    new { title = "Heat", query = "select count(*) group by time(5m), Elapsed - Elapsed % 100", visualization = "heatmap", width = 4, height = 2, options = new { colors = new[] { "purple" } } },
+                    new
+                    {
+                        title = "Gauge", query = "select avg(Elapsed)", visualization = "gauge", width = 3, height = 1,
+                        options = new { min = 0.0, max = 2000.0, unit = " ms ", thresholds = new[] { new { value = 500.0, color = "yellow" }, new { value = 1000.0, color = "red" } } },
+                    },
+                    new { title = "Map", query = "select count(*) group by client_geo.country_code", visualization = "map", width = 6, height = 2, options = new { } },
+                    new { title = "Value", query = "select count(*)", visualization = "value", width = 3, height = 1, options = new { thresholds = new[] { new { value = 10.0, color = "green" } } } },
+                ]),
+            Ct);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var dashboard = (await created.Content.ReadFromJsonAsync<DashboardDto>(Ct))!;
+
+        var read = (await editor.GetFromJsonAsync<DashboardDto>($"/api/dashboards/{dashboard.Id}", Ct))!;
+        Assert.Equal(["pie", "bar", "heatmap", "gauge", "map", "value"], read.Panels.Select(p => p.Visualization));
+        var pie = read.Panels[0].Options!;
+        Assert.Equal((true, 5), (pie.Donut, pie.Limit));
+        Assert.Equal(["blue", "#00aa88"], pie.Colors!);
+        Assert.Null(pie.Thresholds);
+        Assert.Equal(("vertical", 10), (read.Panels[1].Options!.Orientation, read.Panels[1].Options!.Limit));
+        Assert.Equal(["purple"], read.Panels[2].Options!.Colors!);
+        var gauge = read.Panels[3].Options!;
+        Assert.Equal((0.0, 2000.0, "ms"), (gauge.Min, gauge.Max, gauge.Unit));
+        Assert.Equal([new ThresholdDto(500, "yellow"), new ThresholdDto(1000, "red")], gauge.Thresholds!);
+        // Options with nothing set are saved as none.
+        Assert.Null(read.Panels[4].Options);
+        Assert.Equal([new ThresholdDto(10, "green")], read.Panels[5].Options!.Thresholds!);
+
+        // An unchanged save is audited as no change; a changed threshold colour as a panel change.
+        var panels = read.Panels.Select(p => new { p.Title, p.Query, p.Visualization, p.Width, p.Height, p.Options }).ToList();
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", new { title = "Types", timeRange = "1h", refreshInterval = "30s", panels }, Ct)).StatusCode);
+        panels[3] = panels[3] with { Options = gauge with { Thresholds = [new ThresholdDto(500, "yellow"), new ThresholdDto(1000, "#ff0000")] } };
+        Assert.Equal(HttpStatusCode.OK, (await editor.PutAsJsonAsync($"/api/dashboards/{dashboard.Id}", new { title = "Types", timeRange = "1h", refreshInterval = "30s", panels }, Ct)).StatusCode);
+        var audit = await _server.CreateAuthenticatedClient().GetFromJsonAsync<JsonElement>("/api/audit?action=dashboard.update", Ct);
+        Assert.Equal(
+            ["Changed panels; 6 panels", "No change; 6 panels"],
+            audit.GetProperty("entries").EnumerateArray().Select(e => e.GetProperty("details").GetString()));
+    }
+
+    [Fact]
+    public async Task Invalid_panel_options_are_rejected_field_by_field()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        var response = await editor.PostAsJsonAsync(
+            "/api/dashboards",
+            Board(
+                panels:
+                [
+                    new
+                    {
+                        title = "Gauge", query = "select count(*)", visualization = "gauge", width = 3, height = 1,
+                        options = new
+                        {
+                            orientation = "diagonal",
+                            limit = 0,
+                            min = 10.0,
+                            max = 10.0,
+                            unit = new string('u', 17),
+                            colors = new[] { "blue", "#12345", "chartreuse" },
+                            thresholds = new object[] { new { value = 5.0, color = "red" }, new { value = 5.0, color = "green" }, new { color = "nope" } },
+                        },
+                    },
+                    new
+                    {
+                        title = "Many", query = "select count(*)", visualization = "pie", width = 3, height = 1,
+                        options = new { colors = Enumerable.Repeat("blue", 9).ToArray(), thresholds = Enumerable.Range(0, 11).Select(i => new { value = (double)i, color = "red" }).ToArray() },
+                    },
+                ]),
+            Ct);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var errors = (await response.Content.ReadFromJsonAsync<JsonElement>(Ct)).GetProperty("errors");
+        Assert.Equal(
+            [
+                "panels[0].options.colors[1]", "panels[0].options.colors[2]", "panels[0].options.limit", "panels[0].options.max",
+                "panels[0].options.orientation", "panels[0].options.thresholds[1].value", "panels[0].options.thresholds[2].color",
+                "panels[0].options.thresholds[2].value", "panels[0].options.unit", "panels[1].options.colors", "panels[1].options.thresholds",
+            ],
+            errors.EnumerateObject().Select(e => e.Name).Order(StringComparer.Ordinal));
+        Assert.Empty(await editor.GetFromJsonAsync<List<DashboardDto>>("/api/dashboards", Ct) ?? []);
+    }
+
+    /// <summary>Panels saved before panel options (and new types) existed read back unchanged, without options.</summary>
+    [Fact]
+    public async Task Panels_saved_before_options_existed_still_load()
+    {
+        var editor = _server.CreateAuthenticatedClient("Editor");
+        var created = await (await editor.PostAsJsonAsync("/api/dashboards", Board(panels: [Panel("Total", "select count(*)")]), Ct))
+            .Content.ReadFromJsonAsync<DashboardDto>(Ct);
+        await using (var scope = _server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<MetadataDbContext>();
+            const string Old = """[{"Height":2,"Query":"select count(*) group by time(5m)","Title":"Old","Visualization":"Chart","Width":6}]""";
+            await db.Database.ExecuteSqlAsync($"UPDATE \"Dashboards\" SET \"Panels\" = {Old} WHERE \"Id\" = {created!.Id}", Ct);
+        }
+
+        var read = await editor.GetFromJsonAsync<DashboardDto>($"/api/dashboards/{created.Id}", Ct);
+        Assert.Equal([new PanelDto("Old", "select count(*) group by time(5m)", "chart", 6, 2)], read!.Panels);
     }
 
     [Fact]

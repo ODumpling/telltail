@@ -257,7 +257,7 @@ The signed-in user's recently run queries; see [Recent queries](/query/#recent-q
 | --- | --- | --- | --- |
 | `GET` | `/api/dashboards` | Viewer | List dashboards |
 | `GET` | `/api/dashboards/{id}` | Viewer | One dashboard with its panels and `version` (goes up on every save) |
-| `POST` | `/api/dashboards` | Editor | `{ title, timeRange, refreshInterval, panels: [{ title, query, visualization, width, height }] }` |
+| `POST` | `/api/dashboards` | Editor | `{ title, timeRange, refreshInterval, panels: [{ title, query, visualization, width, height, options? }] }`. `visualization` is `chart`, `table`, `value`, `pie`, `bar`, `heatmap`, `gauge` or `map`; `options` (all optional) is `{ donut, orientation, limit, min, max, unit, colors, thresholds: [{ value, color }] }`: `orientation` `horizontal` or `vertical`, `limit` 1 to 50, `max` above `min`, `unit` up to 16 characters, up to 8 `colors` and 10 `thresholds` (ascending, each above the last), each colour a palette name (`blue`, `orange`, `teal`, `yellow`, `pink`, `green`, `purple`, `red`, `gray`) or `#rrggbb`. See [panel types](/features/dashboards-alerts#panel-types). Errors are keyed by path (`panels[0].options.thresholds[1].value`). Options with nothing set are saved, and returned, as `null` |
 | `PUT` | `/api/dashboards/{id}` | Editor | Replace a dashboard (same body, plus optional `version`: the `version` the edit started from). `409` if it was saved since, so two editors can't overwrite each other (also, with or without `version`, if another save of it committed while this one ran) |
 | `DELETE` | `/api/dashboards/{id}` | Editor | Delete |
 

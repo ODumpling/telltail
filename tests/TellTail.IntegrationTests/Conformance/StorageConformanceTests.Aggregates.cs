@@ -121,6 +121,20 @@ public abstract partial class StorageConformanceTests<TBackend>
         Assert.Equal("[[2]]", compared.GetProperty("rows").GetRawText());
     }
 
+    /// <summary>A heatmap panel's shape: time × a number rounded down to a bucket (a latency histogram over time).</summary>
+    [Fact]
+    public async Task Groups_by_time_and_a_number_bucket()
+    {
+        // Elapsed 100, 300, 50 at 10:00; 200 at 11:00; "slow" (text: no bucket) and 400 at 12:00.
+        var result = await QueryAsync(new { query = "select count(*) where has(Elapsed) group by time(1h), Elapsed - Elapsed % 200" });
+
+        // Named in canonical form, the remainder in parentheses.
+        Assert.Equal(
+            """[{"name":"time(1h)","type":"time","kind":"group"},{"name":"Elapsed - (Elapsed % 200)","type":"number","kind":"group"},{"name":"count(*)","type":"number","kind":"aggregate"}]""",
+            result.GetProperty("columns").GetRawText());
+        Assert.Equal(["10:00|0|2", "10:00|200|1", "11:00|200|1", "12:00|400|1", "12:00|null|1"], Rows(result));
+    }
+
     [Fact]
     public async Task Groups_by_functions()
     {
